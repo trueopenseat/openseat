@@ -453,6 +453,12 @@ impl<S: Store + 'static> Deployer<S> {
         let Some(mail) = self.mail() else {
             return Ok(report);
         };
+        // While the Hub may not work, its writes are refused: a mail sent
+        // now could not be marked done, and would be sent again at each
+        // look (C58(2)). The rows wait as they are.
+        if !self.may_start() {
+            return Ok(report);
+        }
         let rows = self.inner.store.due_mail(self.now(), BATCH).await?;
         // The rows of each run, in the order the runs came.
         let mut runs: Vec<(RunId, Vec<OutboxRow>)> = Vec::new();
@@ -667,6 +673,12 @@ impl<S: Store + 'static> Deployer<S> {
                     to: target.address.clone(),
                     why: target.why.clone(),
                 };
+                // No mail is sent while the Hub may not write: its row
+                // could not be marked, and it would go again (C58(2)).
+                if !self.may_start() {
+                    look.out_of_time = true;
+                    return Ok(());
+                }
                 let message = (mail.compose)(&facts);
                 match mail.sender.send(&message).await {
                     Ok(_) => {
@@ -840,6 +852,10 @@ impl<S: Store + 'static> Deployer<S> {
             deployment: row.deployment_id,
             to,
         };
+        if !self.may_start() {
+            look.out_of_time = true;
+            return Ok(());
+        }
         let message = (mail.compose_follow)(&facts);
         match mail.sender.send(&message).await {
             Ok(_) => {

@@ -2523,3 +2523,82 @@ async fn a_deployment_ended_during_the_first_heal_leaves_the_key_held() {
     assert!(build.await.unwrap_err().is_cancelled());
     cut_off_and_held(&set, &two, &key).await;
 }
+
+/// Stage 5, C58(2): while the Hub may not work, no step that changes
+/// something on a backend begins; stops, reads and lists still work, and
+/// once the Hub may work again everything begins as before.
+#[tokio::test]
+async fn while_the_hub_may_not_work_no_step_begins_on_any_backend() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let two = Two::new();
+    let set = two.set();
+    let may = Arc::new(AtomicBool::new(true));
+    let asked = may.clone();
+    set.gate_work(Arc::new(move || asked.load(Ordering::SeqCst)));
+    let (space, version) = two.space_on("b");
+    let instance = set.start(instance_spec(space, version)).await.unwrap();
+    let hanging = run_spec(space, version);
+    two.records.set_run(hanging.run_id, version);
+    two.b.push_run_behaviour(RunBehaviour::Hangs);
+    set.start_run(hanging.clone()).await.unwrap();
+    two.b.write_space_file(space, "data", "kept");
+    two.clear();
+
+    may.store(false, Ordering::SeqCst);
+    let unavailable = |result: Result<(), Error>| {
+        let e = result.unwrap_err();
+        assert_eq!(e.code, ErrorCode::StorageDatabaseUnavailable, "{e:?}");
+        assert_eq!(
+            e.message,
+            openseat_types::error::DATABASE_UNAVAILABLE_MESSAGE
+        );
+    };
+    unavailable(set.start(instance_spec(space, version)).await.map(drop));
+    unavailable(set.start_run(run_spec(space, version)).await.map(drop));
+    unavailable(
+        set.prepare(env_spec(space), LogSink::discard())
+            .await
+            .map(drop),
+    );
+    unavailable(set.prepare_space(space).await.map(drop));
+    unavailable(set.space_data_empty(space).await.map(drop));
+    unavailable(set.space_data_empty_on("b", space).await.map(drop));
+    unavailable(set.hand_over_space("b", space).await);
+    unavailable(set.take_space("b", space).await.map(drop));
+    unavailable(set.remove_space(space).await);
+    unavailable(set.remove_hub_socket_dir(&instance.instance_id).await);
+    for (_, result) in set.housekeeping_all().await {
+        unavailable(result);
+    }
+    // Stops, reads and lists begin nothing and still work.
+    set.status(&instance).await.unwrap();
+    assert_eq!(all_listed(&set).await.len(), 1);
+    let r = run_ref(&hanging);
+    set.stop_run(&r, grace()).await.unwrap();
+    set.finish_run(&r, false).await.unwrap();
+    unavailable(set.remove_run(&r).await);
+    set.stop(&instance, grace()).await.unwrap();
+    let begun = |calls: Vec<Call>| {
+        calls
+            .into_iter()
+            .filter(|call| {
+                !matches!(
+                    call,
+                    Call::Status { .. }
+                        | Call::List
+                        | Call::Stop { .. }
+                        | Call::StopRun { .. }
+                        | Call::FinishRun { .. }
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(begun(two.a.calls()).is_empty(), "{:?}", two.a.calls());
+    assert!(begun(two.b.calls()).is_empty(), "{:?}", two.b.calls());
+
+    // The Hub may work again: the same steps begin.
+    may.store(true, Ordering::SeqCst);
+    set.remove_run(&r).await.unwrap();
+    assert!(!set.space_data_empty(space).await.unwrap());
+    set.start(instance_spec(space, version)).await.unwrap();
+}

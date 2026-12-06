@@ -2292,9 +2292,10 @@ async fn a_run_of_a_stopped_backend_whose_cancel_failed_is_cancelled_again() {
     }
     let said = hub.deployer.uncancelled_runs();
     assert!(said[0].contains("tried 3 time(s)"), "{said:?}");
+    assert!(said[0].contains(hub.refusal_said()), "{said:?}");
     assert!(
-        said[0].contains(hub.refusal_said("the test refuses the cancel")),
-        "{said:?}"
+        !said[0].contains("the test refuses the cancel"),
+        "the database's text is for the log only: {said:?}"
     );
     assert_eq!(
         hub.deployer.run(going.id).await.unwrap().state,

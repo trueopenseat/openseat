@@ -45,3 +45,36 @@ async fn no_instance_starts_while_the_gate_is_shut_and_what_runs_goes_on() {
     change.wait().await.unwrap();
     assert!(h.starts() > 2);
 }
+
+/// C58(6), L5: a request refused because the gate is shut is answered
+/// with `storage.database_unavailable` and its one fixed text, as every
+/// answer with that code (P5, C47).
+#[tokio::test]
+async fn a_request_refused_while_the_gate_is_shut_has_the_one_fixed_text() {
+    let h = Hub::new();
+    h.d.gate_starts(Arc::new(|| false));
+    let app = App::request().tune(|s| {
+        s.capacity.wait_timeout = Some(openseat_types::units::Duration::from_secs(1));
+    });
+    let _change = h.d.set_spec(app.space, app.spec("h1"), Gate::ReadyFirst);
+    h.settle().await;
+    let d = h.d.clone();
+    let space = app.space;
+    let acquired =
+        tokio::spawn(async move { d.acquire(space, openseat_dispatch::Request::held()).await });
+    h.run(secs(3)).await;
+    let acquired = acquired.await.unwrap();
+    let refusal = match acquired {
+        openseat_dispatch::Acquired::AtCapacity(refusal) => refusal,
+        _ => panic!("the request was not refused"),
+    };
+    assert_eq!(
+        refusal.code,
+        openseat_types::error::ErrorCode::StorageDatabaseUnavailable
+    );
+    assert_eq!(
+        refusal.message,
+        openseat_types::error::DATABASE_UNAVAILABLE_MESSAGE
+    );
+    assert_eq!(h.starts(), 0);
+}

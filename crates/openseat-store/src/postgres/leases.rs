@@ -172,6 +172,11 @@ pub(crate) const LEASE_CHECK: &str = "SELECT 1 AS held FROM leases
 /// [`LEASE_CHECK`] and its `COMMIT` left (C57(1)).
 pub(crate) const GATE_SHARED: &str = "SELECT pg_advisory_xact_lock_shared($1)";
 
+/// How long a writer that holds the gate may be idle in its transaction
+/// before the server ends it (C58(1)): sent before [`GATE_SHARED`], well
+/// inside the `lock_timeout` a take or a renewal waits for the gate.
+pub(crate) const STALLED_WRITER: &str = "SET LOCAL idle_in_transaction_session_timeout = '2s'";
+
 /// The lease gate's advisory lock, alone, at the start of the transaction
 /// of a take, a renewal or a release (`$1` its key).
 const GATE_ALONE: &str = "SELECT pg_advisory_xact_lock($1)";
@@ -193,6 +198,10 @@ pub(crate) async fn read_lease_for_commit(
     let Some((holder, fencing, margin, key)) = fence.server_check() else {
         return Ok(None);
     };
+    // A client that stalls from here on holds the gate, and the row, for
+    // no more than this (C58(1)): the server ends a session idle in its
+    // transaction past it, and a take or a renewal waits no longer.
+    sql(STALLED_WRITER).execute(&mut *conn).await?;
     sql(GATE_SHARED).bind(key).execute(&mut *conn).await?;
     let row = sql(LEASE_CHECK)
         .bind(HUB_LEASE)
@@ -370,6 +379,14 @@ impl PgStore {
             return Err(e);
         }
         Ok(conn)
+    }
+
+    /// A session opened as the store opens its own, outside any of the
+    /// store's transactions: for the test that the server refuses a write
+    /// sent on it (C58(4)).
+    #[cfg(feature = "testing")]
+    pub async fn session_for_tests(&self) -> StoreResult<PgConnection> {
+        self.lease_connection().await
     }
 
     /// Asks the fence whether a write may be sent (C56).
@@ -651,7 +668,7 @@ async fn alone_at_the_gate<'q>(
     key: i64,
     statement: super::Query<'q>,
 ) -> Result<Option<PgRow>, sqlx::Error> {
-    let mut tx = conn.begin().await?;
+    let mut tx = conn.begin_with(super::tx::BEGIN_WRITING).await?;
     sql(GATE_ALONE).bind(key).execute(&mut *tx).await?;
     let row = statement.fetch_optional(&mut *tx).await?;
     tx.commit().await?;

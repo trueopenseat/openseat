@@ -972,13 +972,13 @@ impl Hub {
         self.on_the_database(&statement).await;
     }
 
-    /// What the store's error says of a refusal [`Hub::refuse_writes`]
-    /// made: SQLite passes the trigger's message on; the Postgres store
-    /// names only the SQLSTATE of what the server refused (P5).
-    pub fn refusal_said<'a>(&self, message: &'a str) -> &'a str {
+    /// What an administrator reads of a refusal [`Hub::refuse_writes`]
+    /// made: the store's own words and the database's code, never the
+    /// trigger's message, which is the database's text (C58(3)).
+    pub fn refusal_said(&self) -> &'static str {
         match &*self.host.at {
-            StoreAt::Sqlite(_) => message,
-            StoreAt::Postgres(_) => "SQLSTATE P0001",
+            StoreAt::Sqlite(_) => "SQLite refused a statement (SQLite code ",
+            StoreAt::Postgres(_) => "the database refused a statement (SQLSTATE P0001)",
         }
     }
 

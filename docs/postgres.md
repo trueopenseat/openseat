@@ -146,6 +146,19 @@ Hub carries the identity in its `application_name`.
     behind the renewal, so a busy Hub still renews in time. A lost fail-over, a
     stepped clock on the server or a paused machine therefore cost
     refused writes, never two Hubs that both commit.
+*   **A writer that stalls after that read** holds the lease row for at
+    most 2 seconds: the read sets `idle_in_transaction_session_timeout`
+    for its transaction, and the server ends a session that sends
+    nothing for that long. A take or a renewal waiting behind it is
+    then answered and, when it was cut off, tried again within its own
+    wait.
+*   **Every session of the Hub's pool is read-only**
+    (`default_transaction_read_only = on`). The store's own writing
+    transactions, the migrations and the lease's begin with
+    `BEGIN READ WRITE`; a write sent any other way is refused by the
+    server with SQLSTATE `25006`. The check above is in the store's
+    code; this one is the server's, and catches a write that bypasses
+    the store.
 *   **A Hub cut off from its database** that has not renewed the lease
     for 20 seconds sends no write any more: it starts no run, fires no
     schedule, starts no instance and builds no held environment again,
@@ -157,6 +170,15 @@ Hub carries the identity in its `application_name`.
     `access.max_stale` has passed. It keeps asking, and once the database
     answers and the lease still carries its fencing number, it renews
     the lease, also after it ran out, and carries on.
+*   **No step on a backend begins while the Hub may not work.** Before
+    each step that changes something on a backend (a start, a build, a
+    resolution, the preparation of a space's data, each step of a move,
+    a removal, a heal, a backend's housekeeping) the Hub asks whether it
+    may work. When it may not, the step does not begin and what was
+    under way stops where it is, for the next holder of the lease to
+    recover. A step already handed to a backend ends, and ends before
+    the Hub stops; what the Hub would write of it is refused. No mail is
+    sent while writes are refused. Stops, reads and probes still run.
 *   **A Hub that finds another holder** leaves at once with
     `storage.database_in_use`, and leaves its runs and instances as they
     are: it lets go of its runs first, as at a stop, and stops or removes
@@ -177,7 +199,9 @@ Hub carries the identity in its `application_name`.
 *   **Migrations.** A new, empty schema is migrated when the first Hub
     starts. A schema that has tables is migrated only by the Hub that
     holds the lease: a newer release started beside a running Hub waits,
-    and never changes the schema under it.
+    and never changes the schema under it. An empty schema is looked at
+    again under the migration lock: when another Hub migrated it in the
+    meantime, nothing is applied before the lease is held.
 
 ## Managed services
 

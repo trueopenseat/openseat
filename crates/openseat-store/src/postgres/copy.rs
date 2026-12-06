@@ -22,7 +22,9 @@ use sqlx::postgres::{PgConnection, PgRow};
 use sqlx::{Connection, Row as _};
 use tokio::sync::mpsc;
 
-const BEGIN: &str = "BEGIN";
+/// Sessions are read-only by default (C58(4)); the copy's transaction
+/// asks to write.
+const BEGIN: &str = "BEGIN READ WRITE";
 /// A copy may take longer than a request (C50).
 const NO_STATEMENT_TIMEOUT: &str = "SET LOCAL statement_timeout = 0";
 /// References are checked at the end, so that tables are written in any

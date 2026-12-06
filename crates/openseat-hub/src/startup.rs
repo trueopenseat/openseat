@@ -1412,6 +1412,12 @@ pub async fn heal_held(app: &App) {
 }
 
 pub async fn housekeeping(app: &App) {
+    // The clean-up removes remains and runs each backend's own clean-up:
+    // steps on backends, which a Hub that may not work does not begin
+    // (C58(2)); each step asks again in the backends' set.
+    if !app.holding.can_work() {
+        return;
+    }
     let report = app.deployer.run_once(now_ms()).await;
     tracing::info!(?report, "clean-up done");
     // A space's lock whose commit landed after this Hub gave it up

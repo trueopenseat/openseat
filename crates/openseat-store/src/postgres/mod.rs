@@ -292,6 +292,11 @@ fn options(settings: &PgSettings) -> StoreResult<PgConnectOptions> {
             ("statement_timeout", millis(settings.statement_timeout)),
             ("lock_timeout", millis(settings.lock_timeout)),
             ("idle_in_transaction_session_timeout", "60000".to_owned()),
+            // Every session is read-only by default (C58(4)): only the
+            // store's fenced transaction (`Tx`), the migrations, the
+            // lease's own transactions and the copy begin `READ WRITE`,
+            // so the server itself refuses a write sent outside them.
+            ("default_transaction_read_only", "on".to_owned()),
             // A space inside an option is escaped for the server.
             (
                 "default_transaction_isolation",
@@ -473,10 +478,11 @@ async fn migrate_within_limit(
     now: Millis,
     fence: Option<&leases::Fence>,
     adopt: Option<&str>,
+    only_new: bool,
 ) -> StoreResult<()> {
     tokio::time::timeout(
         migrate::MIGRATION_LIMIT,
-        migrate::migrate(conn, schema, now, fence, adopt),
+        migrate::migrate(conn, schema, now, fence, adopt, only_new),
     )
     .await
     .map_err(|_| {
@@ -544,7 +550,8 @@ impl PgStore {
                 Migrations::None => false,
             };
             if migrate_now {
-                migrate_within_limit(&mut conn, &schema, now, None, None).await?;
+                let only_new = migrations == Migrations::IfEmpty;
+                migrate_within_limit(&mut conn, &schema, now, None, None, only_new).await?;
             } else {
                 migrate::refuse_newer(&mut conn).await?;
             }
@@ -613,6 +620,7 @@ impl PgStore {
                 now,
                 Some(&self.inner.fence),
                 adopt,
+                false,
             )
             .await?;
             migrate::installation_id(&mut conn).await
@@ -709,17 +717,24 @@ impl PgStore {
     /// Runs a read on a connection of the pool, under the client-side
     /// timeout; a connection that does not answer in time is dropped.
     async fn rows(&self, query: Query<'_>) -> StoreResult<Vec<PgRow>> {
-        let mut conn = self.connection().await?;
-        let answered =
-            tokio::time::timeout(self.client_timeout(), query.fetch_all(&mut *conn)).await;
+        // One limit over the wait for a connection and the read (C58(5)).
+        let started = tokio::time::Instant::now();
+        let late = || {
+            StoreError::Unavailable(format!(
+                "the database did not answer within {} s",
+                self.client_timeout().as_secs()
+            ))
+        };
+        let mut conn = tokio::time::timeout(self.client_timeout(), self.connection())
+            .await
+            .map_err(|_| late())??;
+        let left = self.client_timeout().saturating_sub(started.elapsed());
+        let answered = tokio::time::timeout(left, query.fetch_all(&mut *conn)).await;
         match answered {
             Ok(rows) => rows.map_err(map_error),
             Err(_) => {
                 drop(conn.detach());
-                Err(StoreError::Unavailable(format!(
-                    "the database did not answer within {} s",
-                    self.client_timeout().as_secs()
-                )))
+                Err(late())
             }
         }
     }

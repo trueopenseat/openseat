@@ -2352,6 +2352,85 @@ async fn the_code_guards_its_grant() {
     .await;
 }
 
+/// C58(4), L4: a schema found empty is looked at again under the
+/// migration lock. A Hub that found it empty, and that another Hub
+/// migrated meanwhile, applies nothing before it holds the lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_schema_migrated_after_the_empty_look_is_not_migrated_before_the_lease() {
+    let Some(case) = case().await else { return };
+    let settings = case.settings();
+    let mut holder = case.admin().await;
+    let key = openseat_store::postgres::tx::advisory_key(&case.schema, "migrations", "");
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(key)
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    let (opened, ()) = tokio::join!(
+        PgStore::open_with(&settings, NOW, Migrations::IfEmpty),
+        async {
+            // Once the store found the schema empty and waits for the
+            // lock, the schema gets the record of another Hub's first
+            // migration, made as the case's role.
+            let mut waited = 0;
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+                       AND classid::bigint = (($1::bigint >> 32) & 4294967295)
+                       AND objid::bigint = ($1::bigint & 4294967295)",
+                )
+                .bind(key)
+                .fetch_one(&mut holder)
+                .await
+                .unwrap();
+                if waiting > 0 {
+                    break;
+                }
+                waited += 1;
+                assert!(
+                    waited < 600,
+                    "the store did not wait for the migration lock"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            sqlx::query("SELECT set_config('role', $1, false)")
+                .bind(&case.role)
+                .execute(&mut holder)
+                .await
+                .unwrap();
+            sqlx::query(
+                "CREATE TABLE schema_migrations (
+                    number bigint PRIMARY KEY NOT NULL, applied_at bigint NOT NULL)",
+            )
+            .execute(&mut holder)
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO schema_migrations VALUES (17, 0)")
+                .execute(&mut holder)
+                .await
+                .unwrap();
+            sqlx::query("RESET ROLE")
+                .execute(&mut holder)
+                .await
+                .unwrap();
+            sqlx::query("SELECT pg_advisory_unlock($1)")
+                .bind(key)
+                .execute(&mut holder)
+                .await
+                .unwrap();
+        }
+    );
+    opened
+        .expect("the store opens and leaves the schema to the lease's holder")
+        .close()
+        .await;
+    let applied: Vec<i64> = sqlx::query_scalar("SELECT number FROM schema_migrations")
+        .fetch_all(&mut holder)
+        .await
+        .unwrap();
+    assert_eq!(applied, [17], "a migration was applied before the lease");
+}
+
 // ---------------------------------------------------------------------
 // The `hub` lease (C44).
 
@@ -2374,6 +2453,37 @@ impl Case {
             .await
             .expect("the store opens")
     }
+
+    /// As [`Case::open_as`], with a `lock_timeout` of 30 s: for a test
+    /// that looks at a wait for a lock, which must not end by the time
+    /// limit while the test looks (C58(5)).
+    async fn open_patient_as(&self, identity: &str) -> PgStore {
+        let mut settings = self.settings();
+        settings.identity = identity.to_owned();
+        settings.lock_timeout = Duration::from_secs(30);
+        PgStore::open(&settings, NOW)
+            .await
+            .expect("the store opens")
+    }
+}
+
+/// Waits, for up to 60 s, until the `hub` lease has run out by the
+/// server's clock.
+async fn until_the_lease_ran_out(admin: &mut PgConnection) {
+    for _ in 0..600 {
+        let out: bool = sqlx::query_scalar(
+            "SELECT expires_at <= (extract(epoch FROM clock_timestamp()) * 1000)::bigint
+             FROM leases WHERE name = 'hub'",
+        )
+        .fetch_one(&mut *admin)
+        .await
+        .unwrap();
+        if out {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the lease did not run out");
 }
 
 /// How many server sessions carry the identity `identity`.
@@ -2395,6 +2505,64 @@ async fn a_write(store: &PgStore, name: &str) -> Result<(), StoreError> {
         .acquire_lease(name, "test", 60_000, NOW)
         .await
         .map(|_| ())
+}
+
+/// C58(4): every session of the store is read-only by default; only the
+/// store's own transactions ask to write, so a write sent outside them is
+/// refused by the server, whatever its spelling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_outside_the_store_s_transactions_is_refused_by_the_server() {
+    let Some(store) = fresh().await else { return };
+    let mut session = store.session_for_tests().await.unwrap();
+    let setting: String = sqlx::query_scalar("SHOW default_transaction_read_only")
+        .fetch_one(&mut session)
+        .await
+        .unwrap();
+    assert_eq!(setting, "on");
+    let refused = |e: sqlx::Error| {
+        e.as_database_error()
+            .and_then(|db| db.code())
+            .map(|code| code.into_owned())
+    };
+    // Outside any transaction.
+    for (what, sent) in [
+        (
+            "an update",
+            sqlx::query("UPDATE installation SET id = id")
+                .execute(&mut session)
+                .await,
+        ),
+        (
+            "a delete",
+            sqlx::query("delete   from leases")
+                .execute(&mut session)
+                .await,
+        ),
+        (
+            "a table",
+            sqlx::query("CREATE TABLE later (id bigint)")
+                .execute(&mut session)
+                .await,
+        ),
+        (
+            "an emptying",
+            sqlx::query("TRUNCATE leases").execute(&mut session).await,
+        ),
+    ] {
+        let e = sent.expect_err(what);
+        assert_eq!(refused(e).as_deref(), Some("25006"), "{what}");
+    }
+    // In a transaction that did not ask to write.
+    sqlx::query("BEGIN").execute(&mut session).await.unwrap();
+    let e = sqlx::query("DELETE FROM leases")
+        .execute(&mut session)
+        .await
+        .unwrap_err();
+    assert_eq!(refused(e).as_deref(), Some("25006"));
+    sqlx::query("ROLLBACK").execute(&mut session).await.unwrap();
+    session.close().await.unwrap();
+    // The store's own transaction writes.
+    a_write(&store, "other").await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2667,17 +2835,24 @@ async fn the_server_alone_stops_a_holder_whose_lease_another_took() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_take_waits_for_a_transaction_that_has_read_the_lease() {
     let Some(case) = case().await else { return };
-    let a = case.open_as("a2000000000000000000000000000001").await;
+    // Waits for a lock are looked at with a `lock_timeout` of 30 s, and the
+    // lease runs out 5 s after the margin, so that a slow runner neither
+    // ends the wait nor misses the read (C58(5)). The paused writer keeps
+    // its session busy, as a client that is there does: one that stalls
+    // is the test after this one.
+    let a = case
+        .open_patient_as("a2000000000000000000000000000001")
+        .await;
     let b_id = "b2000000000000000000000000000002";
-    let b = case.open_as(b_id).await;
+    let b = case.open_patient_as(b_id).await;
     b.keep_sessions_of_the_holder_before();
     // A margin of 2 s: the server asks for an expiry 2 s ahead.
     let _first = a
-        .hold_hub("hub", timing(10_000, 8_000, 5_000))
+        .hold_hub("hub", timing(10_000, 8_000, 30_000))
         .await
         .unwrap();
     let mut admin = case.admin().await;
-    expire_in(&mut admin, 3_000).await;
+    expire_in(&mut admin, 7_000).await;
     let mut pause = a.pause("acquire_lease", Point::AfterLeaseCheck);
     let writer = a.clone();
     let write = tokio::spawn(async move { a_write(&writer, "held").await });
@@ -2685,15 +2860,15 @@ async fn a_take_waits_for_a_transaction_that_has_read_the_lease() {
         .await
         .expect("the transaction read the lease row");
     // The lease runs out on the server while the transaction holds it.
-    tokio::time::sleep(Duration::from_millis(3_200)).await;
+    until_the_lease_ran_out(&mut admin).await;
     let taker = tokio::spawn(async move {
-        b.hold_hub("hub", timing(30_000, 20_000, 5_000))
+        b.hold_hub("hub", timing(30_000, 20_000, 30_000))
             .await
             .map(|lease| (lease, b))
     });
     // The take waits for the lock of the row.
     let mut waited = false;
-    for _ in 0..100 {
+    for _ in 0..1000 {
         let waiting: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity
              WHERE application_name = $1 AND wait_event_type = 'Lock'",
@@ -2722,10 +2897,79 @@ async fn a_take_waits_for_a_transaction_that_has_read_the_lease() {
     a_write(&b, "after").await.unwrap();
 }
 
-/// Waits up to 2 s until `n` sessions of the process `identity` wait for a
-/// lock; whether they did.
+/// Stage 5, C58(1): a writer whose client stalls after its lease read
+/// holds the lease gate for no more than 2 s: the server ends its session,
+/// nothing of it is committed, and neither the holder's renewal nor
+/// another Hub's take waits for it past the `lock_timeout` (5 s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writer_stalled_after_its_lease_read_stops_no_renewal_and_no_take() {
+    let Some(case) = case().await else { return };
+    let a = case.open_as("a6000000000000000000000000000001").await;
+    let b = case.open_as("b6000000000000000000000000000002").await;
+    b.keep_sessions_of_the_holder_before();
+    let mut admin = case.admin().await;
+    let mut lease = a
+        .hold_hub("hub", timing(30_000, 20_000, 30_000))
+        .await
+        .unwrap();
+    let fencing = lease.lease().fencing;
+
+    // The holder renews while a stalled writer has read the lease row.
+    let mut stall = a.stall("acquire_lease", Point::AfterLeaseCheck);
+    let writer = a.clone();
+    let write = tokio::spawn(async move { a_write(&writer, "stalled").await });
+    tokio::time::timeout(Duration::from_secs(30), stall.reached())
+        .await
+        .expect("the write read the lease row");
+    assert_eq!(lease.renew().await.unwrap().fencing, fencing);
+    stall.release();
+    assert!(write.await.unwrap().is_err(), "the stalled write was ended");
+    assert_eq!(written(&mut admin, "stalled").await, 0);
+
+    // Another Hub takes the lease once it has run out, while a writer of
+    // the holder before is stalled after its read: each take is answered,
+    // as held elsewhere until the lease runs out, never left to wait for
+    // the gate past its `lock_timeout`.
+    lease.release().await.unwrap();
+    let _short = a
+        .hold_hub("hub", timing(8_000, 7_000, 30_000))
+        .await
+        .unwrap();
+    let mut stall = a.stall("acquire_lease", Point::AfterLeaseCheck);
+    let writer = a.clone();
+    let write = tokio::spawn(async move { a_write(&writer, "stalled again").await });
+    tokio::time::timeout(Duration::from_secs(30), stall.reached())
+        .await
+        .expect("the write read the lease row");
+    let started = std::time::Instant::now();
+    let mut unanswered = Vec::new();
+    let taken = loop {
+        match b.hold_hub("hub", timing(30_000, 20_000, 30_000)).await {
+            Ok(taken) => break taken,
+            Err(StoreError::HeldElsewhere(_)) => {}
+            Err(other) => unanswered.push(other.to_string()),
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "no take succeeded: {unanswered:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(
+        unanswered.is_empty(),
+        "takes waited for the gate: {unanswered:?}"
+    );
+    assert!(taken.lease().fencing > fencing);
+    stall.release();
+    assert!(write.await.unwrap().is_err());
+    assert_eq!(written(&mut admin, "stalled again").await, 0);
+    a_write(&b, "after").await.unwrap();
+}
+
+/// Waits up to 20 s until `n` sessions of the process `identity` wait for
+/// a lock; whether they did.
 async fn waiting_on_locks(admin: &mut PgConnection, identity: &str, n: i64) -> bool {
-    for _ in 0..100 {
+    for _ in 0..1000 {
         let waiting: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity
              WHERE application_name = $1 AND wait_event_type = 'Lock'",
@@ -2750,9 +2994,11 @@ async fn waiting_on_locks(admin: &mut PgConnection, identity: &str, n: i64) -> b
 async fn a_write_that_comes_after_a_waiting_renewal_waits_behind_it() {
     let Some(case) = case().await else { return };
     let a_id = "a5000000000000000000000000000001";
-    let a = case.open_as(a_id).await;
+    // A `lock_timeout` and a time to answer of 30 s: the waits are looked
+    // at, and must not end by a limit meanwhile (C58(5)).
+    let a = case.open_patient_as(a_id).await;
     let mut lease = a
-        .hold_hub("hub", timing(30_000, 20_000, 5_000))
+        .hold_hub("hub", timing(30_000, 20_000, 30_000))
         .await
         .unwrap();
     let fencing = lease.lease().fencing;

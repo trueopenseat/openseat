@@ -80,17 +80,24 @@ const ADOPT_INSTALLATION: &str = "UPDATE installation SET id = $1";
 /// migration lock. `fence` is asked before each commit (C56). `adopt` is
 /// the id the data directory holds: when the migration that makes the
 /// installation's id runs on a schema that had migrations before, the
-/// schema takes it instead of a new one (C56).
+/// schema takes it instead of a new one (C56). With `only_new`, what a Hub
+/// does before it holds the lease, nothing is applied to a schema that has
+/// migrations by the time the migration lock is taken (C58(4)).
 pub(crate) async fn migrate(
     conn: &mut PgConnection,
     schema: &str,
     now: Millis,
     fence: Option<&super::leases::Fence>,
     adopt: Option<&str>,
+    only_new: bool,
 ) -> StoreResult<()> {
     let key = advisory_key(schema, "migrations", "");
+    let mut first = true;
     loop {
-        let mut tx = conn.begin().await.map_err(map_error)?;
+        let mut tx = conn
+            .begin_with(super::tx::BEGIN_WRITING)
+            .await
+            .map_err(map_error)?;
         sql(LOCK_WAIT).execute(&mut *tx).await.map_err(map_error)?;
         sql(SCRIPT_TIME)
             .execute(&mut *tx)
@@ -124,6 +131,15 @@ pub(crate) async fn migrate(
             .fetch_all(&mut *tx)
             .await
             .map_err(map_error)?;
+        // A schema found empty is looked at again under the migration
+        // lock (C58(4)): one that has migrations by now, made by a Hub
+        // started at the same time, is migrated further only by the Hub
+        // that holds the `hub` lease, never before the lease.
+        if only_new && first && !recorded.is_empty() {
+            tx.rollback().await.map_err(map_error)?;
+            return Ok(());
+        }
+        first = false;
         let Some((number, text)) = next(&recorded)? else {
             tx.rollback().await.map_err(map_error)?;
             return Ok(());

@@ -235,7 +235,13 @@ pub struct Backends {
     /// The pauses before a held key is tried again: the first, and the
     /// bound of their doubling.
     held_pauses: (Duration, Duration),
+    /// What is asked before a step on a backend begins (stage 5, C58(2)):
+    /// while it answers no, the Hub may not work, and no step begins.
+    work_gate: std::sync::OnceLock<WorkGate>,
 }
+
+/// What [`Backends::gate_work`] asks: whether the Hub may work now.
+pub type WorkGate = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// One environment key on this node.
 struct KeyGate {
@@ -289,7 +295,41 @@ impl Backends {
                 crate::backend::HELD_FIRST_PAUSE,
                 crate::backend::HELD_PAUSE_BOUND,
             ),
+            work_gate: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Sets what is asked before every step that changes something on a
+    /// backend, or builds, begins (stage 5, C58(2)): the start of an
+    /// instance or a run, a build or a resolution, the preparation of a
+    /// space's data, each operation of a move, a removal (of a space's
+    /// data, a run, an environment, a socket directory or a resolution),
+    /// a heal and each backend's housekeeping. While it answers no, none
+    /// begins: the step is answered `storage.database_unavailable`, and
+    /// its caller stops where it is, leaving what the next holder of the
+    /// database's lease recovers. A step already under way ends; what its
+    /// caller would write of it is refused by the store's fence, which
+    /// closes at the same moment (C56). Stops, reads and probes are not
+    /// asked: they begin nothing. Set once.
+    pub fn gate_work(&self, gate: WorkGate) {
+        let _ = self.work_gate.set(gate);
+    }
+
+    /// Whether a step may begin now; the refusal otherwise, with the
+    /// detail in the log.
+    fn may_begin(&self, step: &str, name: &str) -> Result<()> {
+        if self.work_gate.get().is_none_or(|gate| gate()) {
+            return Ok(());
+        }
+        tracing::warn!(
+            backend = %name,
+            "{step} was not begun: this Hub may not work now (its database's lease is not \
+             renewed, or another Hub holds it); the step is left where it is"
+        );
+        Err(Error::new(
+            ErrorCode::StorageDatabaseUnavailable,
+            openseat_types::error::DATABASE_UNAVAILABLE_MESSAGE,
+        ))
     }
 
     /// The same set, whose held keys are tried again after `first`, then
@@ -471,6 +511,9 @@ impl Backends {
             let Some(named) = self.get(name) else {
                 continue;
             };
+            if self.may_begin("a heal", name).is_err() {
+                break;
+            }
             match named.backend.heal(&key).await {
                 Ok(()) => {
                     self.put_right(&key, name);
@@ -820,6 +863,9 @@ impl Backends {
     async fn start_with(&self, named: &Named, spec: InstanceSpec) -> Result<InstanceRef> {
         // Before the backend's gate, which a change of its state waits for.
         let id = spec.instance_id.clone();
+        if let Err(e) = self.may_begin("the start of an instance", &named.name) {
+            return Err(self.refused(&id, e));
+        }
         let _environment = match self
             .using_environment(&named.name, Some(&spec.env_path))
             .await
@@ -913,6 +959,7 @@ impl Backends {
     }
 
     async fn start_run_with(&self, named: &Named, spec: RunSpec) -> Result<RunRef> {
+        self.may_begin("the start of a run", &named.name)?;
         let _environment = self
             .using_environment(&named.name, spec.env_path.as_deref())
             .await?;
@@ -982,6 +1029,7 @@ impl Backends {
         spec: EnvironmentSpec,
         log: LogSink,
     ) -> Result<EnvironmentRef> {
+        self.may_begin("a build", &named.name)?;
         // A key held because it could not be put right is refused, after
         // one more try when its pause has passed (C129(1)).
         self.check_held(Some(&named.name), &spec.key).await?;
@@ -1042,6 +1090,7 @@ impl Backends {
     }
 
     async fn prepare_space_with(&self, named: &Named, space: SpaceId) -> Result<PathBuf> {
+        self.may_begin("the preparation of a space's data", &named.name)?;
         let _starting = self.starting(named).await;
         self.check_starting(named).await?;
         named.backend.prepare_space(space).await
@@ -1049,18 +1098,18 @@ impl Backends {
 
     /// Whether the space's data directory on its recorded backend is empty.
     pub async fn space_data_empty(&self, space: SpaceId) -> Result<bool> {
-        self.of_space(space)
-            .await?
-            .backend
-            .space_data_empty(space)
-            .await
+        let named = self.of_space(space).await?;
+        self.may_begin("a move's look at a space's data", &named.name)?;
+        named.backend.space_data_empty(space).await
     }
 
     /// Whether the space's data directory on the backend `name` is empty:
     /// a move asks its source, which the record names, and gives the
     /// target's data back by name (C57). Works on a stopped backend.
     pub async fn space_data_empty_on(&self, name: &str, space: SpaceId) -> Result<bool> {
-        self.named(name)?.backend.space_data_empty(space).await
+        let named = self.named(name)?;
+        self.may_begin("a move's look at a space's data", &named.name)?;
+        named.backend.space_data_empty(space).await
     }
 
     /// Has the backend `name` hand the space's data to the Hub's user. The
@@ -1069,7 +1118,9 @@ impl Backends {
     /// Works on a stopped backend. The move's frame (4.1-E) and the kinds
     /// that move (4.3) may still reshape this.
     pub async fn hand_over_space(&self, name: &str, space: SpaceId) -> Result<()> {
-        self.named(name)?.backend.hand_over_space(space).await
+        let named = self.named(name)?;
+        self.may_begin("the hand-over of a space's data", &named.name)?;
+        named.backend.hand_over_space(space).await
     }
 
     /// Has the backend `name` take the space's handed-over data: a move's
@@ -1086,6 +1137,7 @@ impl Backends {
     /// nothing was changed (C119).
     pub async fn take_space(&self, name: &str, space: SpaceId) -> Result<PathBuf> {
         let named = self.named(name)?;
+        self.may_begin("the take of a space's data", &named.name)?;
         {
             let _starting = self.starting(named).await;
             self.check_starting(named).await?;
@@ -1125,6 +1177,7 @@ impl Backends {
         instance: &InstanceId,
     ) -> Result<HubSocketPlace> {
         let named = self.of_version(version).await?;
+        self.may_begin("the making of a socket directory", &named.name)?;
         let _starting = self.starting(named).await;
         self.check_starting(named).await?;
         self.node()
@@ -1169,7 +1222,11 @@ impl Backends {
     pub async fn remove_space_on(&self, name: Option<&str>, space: SpaceId) -> Result<()> {
         match name {
             None => Ok(()),
-            Some(name) => self.named(name)?.backend.remove_space(space).await,
+            Some(name) => {
+                let named = self.named(name)?;
+                self.may_begin("the removal of a space's data", &named.name)?;
+                named.backend.remove_space(space).await
+            }
         }
     }
 
@@ -1233,10 +1290,9 @@ impl Backends {
 
     /// Removes a Hub socket directory on the backend that holds it.
     pub async fn remove_hub_socket_dir(&self, instance: &InstanceId) -> Result<()> {
-        self.of_dir(instance)?
-            .backend
-            .remove_hub_socket_dir(instance)
-            .await?;
+        let named = self.of_dir(instance)?;
+        self.may_begin("the removal of a socket directory", &named.name)?;
+        named.backend.remove_hub_socket_dir(instance).await?;
         self.node().dirs.remove(instance);
         Ok(())
     }
@@ -1266,7 +1322,9 @@ impl Backends {
 
     /// Removes what the run left, and forgets its unit on this node.
     pub async fn remove_run(&self, run: &RunRef) -> Result<()> {
-        self.of_run(run).await?.backend.remove_run(run).await?;
+        let named = self.of_run(run).await?;
+        self.may_begin("the removal of a run", &named.name)?;
+        named.backend.remove_run(run).await?;
         let mut node = self.node();
         node.forget(&run.instance_id);
         node.dirs.remove(&run.instance_id);
@@ -1286,6 +1344,7 @@ impl Backends {
                 // failure is answered once all were asked.
                 let mut first = None;
                 for named in &self.named {
+                    self.may_begin("the removal of a run", &named.name)?;
                     if let Err(e) = named.backend.remove_run(run).await {
                         first.get_or_insert(e);
                     }
@@ -1455,6 +1514,7 @@ impl Backends {
         log: LogSink,
     ) -> Result<Resolved> {
         let named = self.of_space(space).await?;
+        self.may_begin("a resolution", &named.name)?;
         let id = request.id;
         match self
             .build(named, || Ok(()), named.backend.resolve(request, log))
@@ -1478,11 +1538,9 @@ impl Backends {
 
     /// Removes what a resolution for the space left on its backend.
     pub async fn discard_resolution(&self, space: SpaceId, id: BuildId) -> Result<()> {
-        self.of_space(space)
-            .await?
-            .backend
-            .discard_resolution(id)
-            .await
+        let named = self.of_space(space).await?;
+        self.may_begin("the removal of a resolution", &named.name)?;
+        named.backend.discard_resolution(id).await
     }
 
     /// Removes an environment on the backend recorded for it. An environment with none recorded is removed
@@ -1510,6 +1568,7 @@ impl Backends {
         let Some(name) = name else {
             return Ok(());
         };
+        self.may_begin("the removal of an environment", name)?;
         let backend = Arc::clone(&self.named(name)?.backend);
         if let Err(e) = backend.heal(key).await {
             // A note no build owns stays until an operator clears it: the
@@ -1534,6 +1593,11 @@ impl Backends {
     pub async fn heal_environments(&self) -> Vec<(String, Vec<(String, Error)>)> {
         let mut all = Vec::new();
         for named in &self.named {
+            // Refused, it is said in the log, and done at the next start.
+            if self.may_begin("a heal", &named.name).is_err() {
+                all.push((named.name.clone(), Vec::new()));
+                continue;
+            }
             let failed = named.backend.heal_all().await;
             // Held as a failure at use is (C129(1)): a restart leads to
             // the same held state, not to a key that is believed.
@@ -1558,7 +1622,11 @@ impl Backends {
     pub async fn housekeeping_all(&self) -> Vec<(String, Result<()>)> {
         let mut all = Vec::new();
         for named in &self.named {
-            all.push((named.name.clone(), named.backend.housekeeping().await));
+            let done = match self.may_begin("the backend's own clean-up", &named.name) {
+                Ok(()) => named.backend.housekeeping().await,
+                Err(e) => Err(e),
+            };
+            all.push((named.name.clone(), done));
         }
         all
     }

@@ -712,9 +712,8 @@ async fn records_for_check(
             _ if postgres => {
                 let _ = writeln!(
                     out,
-                    "  stored ids were not checked: the Hub keeps its records in the PostgreSQL \
-                     database `{}` (schema `{}`), which `check` does not open; a start checks \
-                     them there",
+                    "  stored ids were not checked: `check` does not read the stored ids in the \
+                     PostgreSQL database `{}` (schema `{}`); a start checks them there",
                     config.database.name, config.database.schema
                 );
             }
@@ -2039,6 +2038,10 @@ mod tests {
         assert!(ok, "{out}");
         assert!(out.contains("stored ids were not checked"), "{out}");
         assert!(out.contains("`hubrecords`"), "{out}");
+        // It says what is true: `check` opens that database for other
+        // lines, and does not read the ids in it (C58(6)).
+        assert!(out.contains("does not read the stored ids"), "{out}");
+        assert!(!out.contains("does not open"), "{out}");
         assert_eq!(files(), closed);
     }
 

@@ -274,10 +274,15 @@ pub(crate) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl<S> Deployer<S> {
     /// Sets what is asked before work starts: while it answers no, no
-    /// waiting run is started, no schedule fires and the dispatcher starts
-    /// no instance; what runs keeps running (stage 5, C57(3)). Set once.
+    /// waiting run is started, no schedule fires, no mail is sent, the
+    /// dispatcher starts no instance and no step on a backend begins; what
+    /// runs keeps running (stage 5, C57(3), C58(2)). Set once.
     pub fn gate_starts(&self, gate: openseat_dispatch::StartGate) {
         self.inner.dispatcher.gate_starts(Arc::clone(&gate));
+        // Every step on a backend asks it too, whoever begins it: a
+        // deployment, a move, a rebuild, a heal, a removal of remains and
+        // each backend's housekeeping (C58(2)).
+        self.inner.backends.gate_work(Arc::clone(&gate));
         let _ = self.inner.start_gate.set(gate);
     }
 

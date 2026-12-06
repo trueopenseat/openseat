@@ -109,10 +109,10 @@ impl SpaceCore {
             return self.refusal(refused.code, &refused.message);
         }
         if !self.ctx.may_start() {
+            // The one fixed text of this code (P5, C47).
             return self.refusal(
                 ErrorCode::StorageDatabaseUnavailable,
-                "the Hub cannot reach its database now, and starts no instance until it can; \
-                 try again shortly",
+                openseat_types::error::DATABASE_UNAVAILABLE_MESSAGE,
             );
         }
         if let Some(spec) = &self.current

@@ -260,6 +260,11 @@ pub struct Error {
     pub internal: Option<serde_json::Value>,
 }
 
+/// The message of every answer with `storage.database_unavailable`, on
+/// both databases (P5, C47): the cause goes to the log only.
+pub const DATABASE_UNAVAILABLE_MESSAGE: &str = "The Hub cannot reach its database at the \
+    moment. Try again shortly; if this lasts, the administrator finds the cause in the Hub's log.";
+
 impl Error {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {

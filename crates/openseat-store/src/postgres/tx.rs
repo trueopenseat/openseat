@@ -110,6 +110,10 @@ pub(crate) struct Attempt<'s> {
     method: &'static str,
     tries: u32,
     reconnected: bool,
+    /// One deadline over the whole call (C42, C58(5)): the wait for a
+    /// connection, each transaction, the waits between tries and the one
+    /// reconnect, so that no call takes longer than the client's limit.
+    deadline: tokio::time::Instant,
 }
 
 impl<'s> Attempt<'s> {
@@ -119,12 +123,29 @@ impl<'s> Attempt<'s> {
             method,
             tries: 0,
             reconnected: false,
+            deadline: tokio::time::Instant::now() + store.client_timeout(),
         }
+    }
+
+    /// What is left of the call's time.
+    pub(crate) fn remaining(&self) -> Duration {
+        self.deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+    }
+
+    fn late(&self) -> StoreError {
+        StoreError::Unavailable(format!(
+            "the database did not answer within {} s",
+            self.store.client_timeout().as_secs()
+        ))
     }
 
     pub(crate) async fn connection(&mut self) -> StoreResult<sqlx::pool::PoolConnection<Postgres>> {
         self.tries += 1;
-        self.store.connection().await
+        match tokio::time::timeout(self.remaining(), self.store.connection()).await {
+            Ok(conn) => conn,
+            Err(_) => Err(self.late()),
+        }
     }
 
     /// Whether to answer or to run the transaction again.
@@ -146,7 +167,11 @@ impl<'s> Attempt<'s> {
                     ))));
                 }
                 drop(conn);
-                tokio::time::sleep(backoff()).await;
+                let wait = backoff();
+                if wait >= self.remaining() {
+                    return ControlFlow::Break(Err(self.late()));
+                }
+                tokio::time::sleep(wait).await;
                 ControlFlow::Continue(())
             }
             Ok(Err(TxError::Connection(why))) => {
@@ -197,7 +222,7 @@ macro_rules! with_retry {
                 Err(e) => break Err(e),
             };
             let __committing = ::std::sync::atomic::AtomicBool::new(false);
-            let __ran = ::tokio::time::timeout(__store.client_timeout(), async {
+            let __ran = ::tokio::time::timeout(__attempt.remaining(), async {
                 let mut __tx =
                     $crate::postgres::tx::Tx::begin(&mut __conn, __store, __method).await?;
                 let __end: $crate::postgres::tx::TxResult<$crate::postgres::tx::End<_>> = {
@@ -214,6 +239,10 @@ macro_rules! with_retry {
         }
     }};
 }
+
+/// How every transaction that may write begins: sessions are read-only
+/// by default (C58(4)).
+pub(crate) const BEGIN_WRITING: &str = "BEGIN READ WRITE";
 
 /// One transaction of the wrapper.
 pub(crate) struct Tx<'c> {
@@ -233,7 +262,9 @@ impl<'c> Tx<'c> {
         // No transaction is begun once the `hub` lease's local deadline
         // has passed (C56).
         store.fence()?;
-        let tx = sqlx::Connection::begin(conn).await?;
+        // Sessions are read-only by default (C58(4)): this transaction,
+        // fenced as above, is the one that asks to write.
+        let tx = sqlx::Connection::begin_with(conn, BEGIN_WRITING).await?;
         let mut tx = Tx {
             tx,
             store,
@@ -421,12 +452,12 @@ impl<'c> Tx<'c> {
     }
 
     #[cfg(not(feature = "race-hooks"))]
-    fn unguarded(&self) -> bool {
+    pub(crate) fn unguarded(&self) -> bool {
         false
     }
 
     #[cfg(not(feature = "race-hooks"))]
-    async fn reached(&self, _point: Point) {}
+    async fn reached(&mut self, _point: Point) {}
 
     #[cfg(not(feature = "race-hooks"))]
     async fn fault_at_begin(&mut self) -> TxResult<()> {
@@ -501,6 +532,10 @@ mod hooks {
         point: Point,
         reached: watch::Sender<bool>,
         released: watch::Receiver<bool>,
+        /// Whether the client says nothing while held, as a stalled one
+        /// (C58(1)); otherwise it keeps its session busy, as a client
+        /// that is there.
+        silent: bool,
     }
 
     #[derive(Default)]
@@ -576,8 +611,21 @@ mod hooks {
 
     impl PgStore {
         /// Holds the next transaction of `method` that reaches `point`,
-        /// until the answer is released or dropped.
+        /// until the answer is released or dropped. The client stays
+        /// there meanwhile: it sends `SELECT 1` in the transaction every
+        /// half second, so that the server does not end it as idle.
         pub fn pause(&self, method: &'static str, point: Point) -> Pause {
+            self.hold_at(method, point, false)
+        }
+
+        /// As [`PgStore::pause`], but the client says nothing while held:
+        /// a client that stalled, as a paused machine or a lost network
+        /// does (C58(1)).
+        pub fn stall(&self, method: &'static str, point: Point) -> Pause {
+            self.hold_at(method, point, true)
+        }
+
+        fn hold_at(&self, method: &'static str, point: Point, silent: bool) -> Pause {
             let (reached_tx, reached_rx) = watch::channel(false);
             let (release_tx, release_rx) = watch::channel(false);
             self.inner.hooks.state().held.push(Held {
@@ -585,6 +633,7 @@ mod hooks {
                 point,
                 reached: reached_tx,
                 released: release_rx,
+                silent,
             });
             Pause {
                 reached: reached_rx,
@@ -614,7 +663,7 @@ mod hooks {
     }
 
     impl Tx<'_> {
-        pub(super) fn unguarded(&self) -> bool {
+        pub(crate) fn unguarded(&self) -> bool {
             self.store
                 .inner
                 .hooks
@@ -623,7 +672,7 @@ mod hooks {
                 .contains(self.method)
         }
 
-        pub(super) async fn reached(&self, point: Point) {
+        pub(super) async fn reached(&mut self, point: Point) {
             let held = {
                 let mut state = self.store.inner.hooks.state();
                 state
@@ -632,9 +681,29 @@ mod hooks {
                     .position(|h| h.method == self.method && h.point == point)
                     .map(|at| state.held.remove(at))
             };
-            if let Some(mut held) = held {
-                let _ = held.reached.send(true);
+            let Some(mut held) = held else { return };
+            let _ = held.reached.send(true);
+            if held.silent {
                 let _ = held.released.wait_for(|released| *released).await;
+                return;
+            }
+            loop {
+                if *held.released.borrow() {
+                    return;
+                }
+                tokio::select! {
+                    changed = held.released.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
+                        // Not recorded: a test's, not the method's.
+                        let _ = crate::postgres::sql("SELECT 1")
+                            .execute(&mut *self.tx)
+                            .await;
+                    }
+                }
             }
         }
 

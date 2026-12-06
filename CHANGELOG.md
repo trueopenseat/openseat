@@ -6975,3 +6975,49 @@ The `hub` lease follows C57, which amends C56(3) and (4).
   sends it to a caller.
 - Deploy's tests that make the database refuse a write do so on
   PostgreSQL too, through a trigger in its own syntax.
+
+### Stage 5, piece 5.1-C2: changed after the review of the join
+
+The lease follows C58 (1) to (6).
+
+- A writer that stalls after it read the lease row holds it for at most
+  2 s: the read sets `idle_in_transaction_session_timeout` for its
+  transaction. A take or a renewal that the server cut off waiting is
+  tried again within its own wait.
+- Before each step that changes something on a backend, the set of
+  backends asks whether the Hub may work. While it may not, no step
+  begins: a start, a build, a resolution, the preparation of a space's
+  data, each step of a move, a removal, a heal or a backend's
+  housekeeping. The caller stops where it is, and the next holder of
+  the lease recovers. A step already handed over ends; its result is
+  refused by the store's fence. No mail is sent while writes are
+  refused, and the housekeeping does not run.
+- A database's own words stay out of what a caller and the operator
+  read: an error carries the store's own sentence and the database's
+  code (`SQLSTATE …` or `SQLite code …`). A value SQLite cannot read is
+  named by its column, without the value.
+- Every session of the PostgreSQL pool is read-only. The store's
+  writing transactions, the migrations, the lease and the import of a
+  copy begin with `BEGIN READ WRITE`. A write outside them is refused by
+  the server. An empty schema is looked at again under the migration
+  lock before it is migrated.
+- The lease's tests wait 30 s for locks, and their leases run out no
+  sooner than the margin plus 5 s. No test asserts a fixed instant. The
+  hosted `postgres` job runs the Hub's `database::tests` and runs the
+  lease's tests a second time.
+- A space's container id waits for the deletion of its data row
+  (`LOCK_UID_OF_REMAINS`), so a deleted space's id is never handed out
+  again while its data is being removed.
+- `check` says that it does not read the stored ids on PostgreSQL; a
+  start checks them there.
+- Tests:
+  - A write outside the store's transactions is refused by the server.
+  - A schema migrated after the empty look is not migrated again.
+  - A writer stalled after its lease read stops no renewal and no take.
+  - A move begins no step while the Hub may not work; the next start
+    recovers it.
+  - While the Hub may not work, no step begins on any backend.
+  - A request refused while starts are gated has the one fixed text.
+  - The operator reads only the store's own words.
+  - A deleted space's id waits for the deletion of its data row.
+

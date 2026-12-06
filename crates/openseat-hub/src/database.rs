@@ -259,8 +259,11 @@ async fn open_postgres(
     ))
 }
 
-/// Takes the `hub` lease, trying again each second while another holder
-/// has it, for up to `wait`.
+/// Takes the `hub` lease, trying again each second for up to `wait` while
+/// another holder has it, and also while the take cannot be answered: the
+/// lease gate held by a stalled writer, which the server ends within 2 s,
+/// or the database away for a moment (C58(1)). Neither is fatal before
+/// `wait` has passed.
 #[cfg(feature = "postgres")]
 async fn take(store: &HubStore, holder: &str, wait: Duration) -> Result<HubHold, String> {
     let started = std::time::Instant::now();
@@ -268,7 +271,9 @@ async fn take(store: &HubStore, holder: &str, wait: Duration) -> Result<HubHold,
     loop {
         match store.hold_hub(holder, lease_timing()).await {
             Ok(hold) => return Ok(hold),
-            Err(StoreError::HeldElsewhere(why)) if started.elapsed() < wait => {
+            Err(StoreError::HeldElsewhere(why) | StoreError::Unavailable(why))
+                if started.elapsed() < wait =>
+            {
                 if !said {
                     tracing::warn!("{why}; waiting up to {} s for it", wait.as_secs());
                     said = true;
@@ -728,13 +733,43 @@ mod tests {
         let config = HubConfig::parse(&text).unwrap();
         crate::startup::ensure_layout_for(&crate::config::layout(&config), false).unwrap();
         let opened = open_for_command(&config, "a-test-command").await.unwrap();
-        tokio::time::sleep(STOP_WORK_AFTER + Duration::from_secs(5)).await;
-        assert!(opened.holding.can_work(), "the lease was not renewed");
-        opened
-            .store
-            .acquire_lease("probe", "test", 60_000, crate::state::now_ms())
-            .await
-            .expect("a write after 25 s");
+        let started = std::time::Instant::now();
+        // Past the 20 s a renewal lets the store write for: the lease was
+        // renewed meanwhile, which the age shows at some moment after
+        // them (C58(5): no assertion at one fixed instant).
+        tokio::time::sleep(STOP_WORK_AFTER + Duration::from_secs(1)).await;
+        let mut renewed = false;
+        while started.elapsed() < STOP_WORK_AFTER + Duration::from_secs(15) {
+            if opened.holding.age() < STOP_WORK_AFTER {
+                renewed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            renewed,
+            "the lease was not renewed after {:?}",
+            started.elapsed()
+        );
+        // A write after them succeeds; it is tried again for up to 10 s,
+        // as a command's own write would be after a renewal that failed.
+        let mut last = None;
+        while started.elapsed() < STOP_WORK_AFTER + Duration::from_secs(25) {
+            match opened
+                .store
+                .acquire_lease("probe", "test", 60_000, crate::state::now_ms())
+                .await
+            {
+                Ok(_) => {
+                    last = None;
+                    break;
+                }
+                Err(e) => last = Some(e),
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert!(last.is_none(), "no write after 20 s: {last:?}");
+        assert!(started.elapsed() > STOP_WORK_AFTER);
         opened.finish().await;
     }
 }

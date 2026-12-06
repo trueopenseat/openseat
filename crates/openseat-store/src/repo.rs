@@ -122,8 +122,7 @@ impl std::error::Error for StoreError {}
 /// The message of every answer with `storage.database_unavailable`, on
 /// both databases (P5): the cause, which can name a host or a table, goes
 /// to the log only.
-pub const UNAVAILABLE_MESSAGE: &str = "The Hub cannot reach its database at the moment. Try \
-    again shortly; if this lasts, the administrator finds the cause in the Hub's log.";
+pub const UNAVAILABLE_MESSAGE: &str = openseat_types::error::DATABASE_UNAVAILABLE_MESSAGE;
 
 /// What a caller is told of a database the store refuses to use; the
 /// reason goes to the log.
@@ -134,25 +133,83 @@ pub const UNUSABLE_MESSAGE: &str = "The Hub cannot use its database as it is set
 pub const IN_USE_MESSAGE: &str = "Another Hub holds this Hub's database; the administrator finds \
      the holder in the Hub's log.";
 
+/// Words that end a phrase badly once what followed them is cut off.
+const DANGLING: &[&str] = &[
+    "at", "by", "for", "from", "in", "is", "of", "on", "than", "the", "to", "within", "and",
+];
+
+/// The cause an administrator may read (C58(3)): only what the store
+/// composed itself, the kind of failure and the code the database gave
+/// (`SQLSTATE 55P03`, `SQLite code 5`), never the server's or the driver's
+/// text and never a value. `why` is the text of a [`StoreError`]; the kind
+/// is its opening phrase, cut where the first name, number, quotation or
+/// colon begins, since what follows can be the server's text (a TLS or an
+/// I/O error), a path, a holder or a stored value. The whole text goes to
+/// the log only (P5, C47).
+pub fn composed_cause(why: &str) -> String {
+    let end = why
+        .find(|c: char| !(c.is_ascii_alphabetic() || c == ' ' || c == '\'' || c == '-'))
+        .unwrap_or(why.len());
+    let mut words: Vec<&str> = why[..end].split_whitespace().collect();
+    while words.last().is_some_and(|w| DANGLING.contains(w)) {
+        words.pop();
+    }
+    let mut cause = if words.len() >= 2 {
+        words.join(" ")
+    } else {
+        "a failure the store does not name".to_owned()
+    };
+    // The code, from the store's own words only: before any colon.
+    let own = &why[..why.find(':').unwrap_or(why.len())];
+    if let Some(code) = database_code(own) {
+        cause.push_str(&format!(" ({code})"));
+    }
+    cause
+}
+
+/// The first `SQLSTATE XXXXX` or `SQLite code N` in `text`.
+fn database_code(text: &str) -> Option<String> {
+    for (label, len, valid) in [
+        (
+            "SQLSTATE ",
+            5,
+            (|c: char| c.is_ascii_digit() || c.is_ascii_uppercase()) as fn(char) -> bool,
+        ),
+        ("SQLite code ", 10, |c: char| c.is_ascii_digit()),
+    ] {
+        if let Some(at) = text.find(label) {
+            let code: String = text[at + label.len()..]
+                .chars()
+                .take_while(|c| valid(*c))
+                .take(len)
+                .collect();
+            if !code.is_empty() {
+                return Some(format!("{label}{code}"));
+            }
+        }
+    }
+    None
+}
+
 impl From<StoreError> for Error {
     fn from(e: StoreError) -> Error {
         match &e {
             StoreError::Unavailable(why) => {
                 tracing::warn!("the database is unavailable: {why}");
                 return Error::new(ErrorCode::StorageDatabaseUnavailable, UNAVAILABLE_MESSAGE)
-                    .with_cause(why.clone());
+                    .with_cause(composed_cause(why));
             }
             // The store's own refusal names schemas, the search path or a
             // holder: for the log, not for a caller (C56(8)).
             StoreError::Unsupported(why) => {
                 tracing::warn!("the database cannot be used: {why}");
                 return Error::new(ErrorCode::StorageDatabaseUnsupported, UNUSABLE_MESSAGE)
-                    .with_cause(why.clone());
+                    .with_cause(composed_cause(why));
             }
             StoreError::HeldElsewhere(why) => {
                 tracing::warn!("the database is in use: {why}");
                 return Error::new(ErrorCode::StorageDatabaseInUse, IN_USE_MESSAGE)
-                    .with_cause(why.clone());
+                    .with_cause(composed_cause(why));
             }
             _ => {}
         }
@@ -2162,5 +2219,54 @@ mod tests {
         let e = Error::from(StoreError::HeldElsewhere("hub pid 1 on host-a".to_owned()));
         assert_eq!(e.code, ErrorCode::StorageDatabaseInUse);
         assert_eq!(e.message, IN_USE_MESSAGE);
+    }
+
+    #[test]
+    fn the_operator_reads_only_the_store_s_own_words() {
+        let cause = |why: &str| {
+            let e = Error::from(StoreError::Unavailable(why.to_owned()));
+            assert_eq!(e.message, UNAVAILABLE_MESSAGE);
+            e.for_operator()
+        };
+        // The kind of failure and the SQLSTATE; the names after it go.
+        let said = cause("the database refused a statement (SQLSTATE P0001) (key runs_pkey)");
+        assert!(
+            said.ends_with("(the database refused a statement (SQLSTATE P0001))"),
+            "{said}"
+        );
+        assert!(!said.contains("runs_pkey"), "{said}");
+        // The driver's and the server's text stay in the log.
+        let said = cause("TLS with the database failed: certificate for db.example has expired");
+        assert!(said.ends_with("(TLS with the database failed)"), "{said}");
+        let said = cause("the connection failed: Connection refused (os error 111)");
+        assert!(said.ends_with("(the connection failed)"), "{said}");
+        // SQLite's code, without SQLite's text or the trigger's message.
+        let said = cause("SQLite refused a statement (SQLite code 1811): the test refuses it");
+        assert!(
+            said.ends_with("(SQLite refused a statement (SQLite code 1811))"),
+            "{said}"
+        );
+        assert!(!said.contains("the test refuses"), "{said}");
+        // No stored value, no path, no holder.
+        let said = cause(&format!("{CORRUPT} `settings`: `{{\"secret\": 1}}`"));
+        assert!(
+            said.ends_with("(the database holds an invalid value)"),
+            "{said}"
+        );
+        let said = cause("there is no database at /srv/hub/hub.db");
+        assert!(said.ends_with("(there is no database)"), "{said}");
+        let e = Error::from(StoreError::HeldElsewhere(
+            "the `hub` lease is held by `hub pid 1 on host-a` for 20 s more".to_owned(),
+        ));
+        assert!(!e.for_operator().contains("host-a"), "{}", e.for_operator());
+        // A text with no phrase of its own is not passed on either.
+        let said = cause("x: y");
+        assert!(
+            said.ends_with("(a failure the store does not name)"),
+            "{said}"
+        );
+        // The code is read from the store's words, not from what follows.
+        let said = cause("the connection failed: SQLSTATE 12345 in a message");
+        assert!(said.ends_with("(the connection failed)"), "{said}");
     }
 }

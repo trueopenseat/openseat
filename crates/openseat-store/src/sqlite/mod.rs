@@ -278,55 +278,6 @@ impl SqliteStore {
             let _ = file.unlock();
         }
     }
-
-    /// What the database at `path` says of its installation, read before
-    /// anything is migrated (C56): no table and no id when there is no
-    /// file. It only reads.
-    pub async fn peek_installation(path: &Path) -> StoreResult<crate::model::InstallationPeek> {
-        if !path.exists() {
-            return Ok(crate::model::InstallationPeek {
-                tables: false,
-                id: None,
-            });
-        }
-        let options = SqliteConnectOptions::new()
-            .filename(path)
-            .read_only(true)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await
-            .map_err(map_error)?;
-        let peeked = async {
-            let tables: i64 =
-                sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE type = 'table'")
-                    .fetch_one(&pool)
-                    .await
-                    .map_err(map_error)?;
-            let has_installation: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'installation'",
-            )
-            .fetch_one(&pool)
-            .await
-            .map_err(map_error)?;
-            let id = if has_installation > 0 {
-                sqlx::query_scalar("SELECT id FROM installation")
-                    .fetch_optional(&pool)
-                    .await
-                    .map_err(map_error)?
-            } else {
-                None
-            };
-            Ok(crate::model::InstallationPeek {
-                tables: tables > 0,
-                id,
-            })
-        }
-        .await;
-        pool.close().await;
-        peeked
-    }
 }
 
 /// Takes the lock that keeps a second process off the database. SQLite's own
@@ -479,11 +430,7 @@ async fn apply(
         .await
         .map_err(map_error)?;
     if let Some(id) = adopt {
-        sqlx::query("UPDATE installation SET id = ?")
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_error)?;
+        installation::adopt(&mut tx, id).await?;
     }
     let broken = sqlx::query("PRAGMA foreign_key_check")
         .fetch_all(&mut *tx)
@@ -521,12 +468,21 @@ fn map_error(e: sqlx::Error) -> StoreError {
             return StoreError::NoSpace;
         }
     }
-    StoreError::Unavailable(e.to_string())
+    // The store's own words and SQLite's code first: an administrator
+    // reads only those (C58(3)); SQLite's text goes to the log.
+    match &e {
+        sqlx::Error::Database(db) => StoreError::Unavailable(format!(
+            "SQLite refused a statement (SQLite code {}): {e}",
+            db.code().unwrap_or_default()
+        )),
+        _ => StoreError::Unavailable(format!("SQLite could not be used: {e}")),
+    }
 }
 
-/// A stored value that does not have the form its column must have.
-fn corrupt(column: &str, value: &str) -> StoreError {
-    StoreError::Unavailable(format!("{} `{column}`: `{value}`", crate::repo::CORRUPT))
+/// A stored value that does not have the form its column must have. The
+/// value is data and is not put in the text (C58(3)), as on PostgreSQL.
+fn corrupt(column: &str, _value: &str) -> StoreError {
+    StoreError::Unavailable(format!("{} `{column}`", crate::repo::CORRUPT))
 }
 
 /// Reads a text column and parses it.

@@ -251,7 +251,8 @@ fn a_second_hub_waits_for_the_lease_then_refuses_and_a_clean_stop_frees_it_at_on
     let waited = started.elapsed();
     assert!(!status.success());
     assert!(waited >= Duration::from_secs(34), "{waited:?}");
-    assert!(waited < Duration::from_secs(50), "{waited:?}");
+    // The spec's 35 s of waiting, and the start of the process (C58(5)).
+    assert!(waited < Duration::from_secs(40), "{waited:?}");
     let log = second.log();
     assert!(log.contains("storage.database_in_use"), "{log}");
     assert!(log.contains("hub pid"), "the holder is named: {log}");
@@ -285,8 +286,8 @@ fn a_hub_killed_and_started_again_waits_for_its_old_lease_to_run_out() {
     let waited = started.elapsed();
     // Renewed at most 10 s before the kill, for 30 s.
     assert!(waited >= Duration::from_secs(15), "{waited:?}");
-    // The rest of the 30 s, and the start itself on a loaded runner.
-    assert!(waited < Duration::from_secs(50), "{waited:?}");
+    // The rest of the 30 s, and the start itself (C58(5)).
+    assert!(waited < Duration::from_secs(40), "{waited:?}");
 }
 
 /// [5.1-C2] `rotate-keys` and `init-admin` while a Hub runs on the same
@@ -460,10 +461,10 @@ fn a_hub_cut_off_keeps_its_job_writes_nothing_and_leaves_when_another_took_over(
     std::thread::sleep(Duration::from_secs(21));
     let (late_user, took) = create_user(&first, &token, "late");
     assert_ne!(late_user.status, 201, "{}", late_user.text());
-    // No call waits longer than the client's limit: a free connection
-    // (`connect_timeout`, 5 s), the statement and 5 s, and room for a
-    // loaded two-core runner.
-    assert!(took <= Duration::from_secs(50), "{took:?}");
+    // No call waits longer than the client's limit, 35 s, which is one
+    // deadline over the wait for a connection, the transaction and its
+    // one reconnect (C58(5)); the HTTP round trip adds under a second.
+    assert!(took <= Duration::from_secs(36), "{took:?}");
     let late_run = first.api("POST", "/api/v1/spaces/ticking/runs", Some(&token), None);
     assert_ne!(late_run.status, 202, "{}", late_run.text());
     assert_eq!(live(&first), 200);
@@ -624,20 +625,19 @@ fn sixty_seconds_with_the_server_stopped_cost_no_job_and_no_row_twice() {
     sixty_seconds_without_the_database(
         "sixty_seconds_with_the_server_stopped",
         REFUSE,
-        Duration::from_secs(12),
+        Duration::from_secs(6),
     );
 }
 
 /// [5.1-C2, C56] The same with every packet to and from the server
-/// dropped for 60 seconds: no call waits longer than the client's limit
-/// (a free connection within `connect_timeout`, then `statement_timeout`
-/// and 5 s), with room for a loaded two-core runner.
+/// dropped for 60 seconds: no call waits longer than the client's limit,
+/// 35 s over the whole call (C58(5)), and the HTTP round trip.
 #[test]
 fn sixty_seconds_of_dropped_packets_cost_no_job_and_no_row_twice() {
     sixty_seconds_without_the_database(
         "sixty_seconds_of_dropped_packets",
         HOLD,
-        Duration::from_secs(50),
+        Duration::from_secs(36),
     );
 }
 

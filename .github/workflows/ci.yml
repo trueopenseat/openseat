@@ -364,6 +364,7 @@ jobs:
           if [ "$HUB_SUBSET" = "true" ]; then
             cargo build --locked -p openseat-cli
             cargo test --locked -p openseat-hub $HUB_TESTS --no-run
+            cargo test --locked -p openseat-hub --lib --no-run
             cargo test --locked -p openseat-deploy -p openseat-auth --no-run
           fi
         env:
@@ -384,6 +385,12 @@ jobs:
           exit 1
       - name: Test the Postgres store
         run: cargo test -p openseat-store --test postgres_conformance --locked
+      # The lease's tests a second time (C58(5)): a test that passes once
+      # by luck of timing shows itself here.
+      - name: Test the lease again
+        run: >-
+          cargo test -p openseat-store --test postgres_conformance --locked --
+          lease take renew holder stalled
       # The same programs as on SQLite, each Hub on a role and a schema of
       # its own, one program at a time; then the lease, the outages and the
       # health of a Hub on Postgres (`e2e_postgres.rs`). The deployer's and
@@ -398,6 +405,8 @@ jobs:
             --test e2e_integrations --test e2e_fastapi
         run: |
           cargo test --locked -p openseat-hub $HUB_TESTS
+          # The Hub's library tests of the database (C57(7), C58(5)).
+          cargo test --locked -p openseat-hub --lib database::tests
           # Timed against the lease's 20 and 30 seconds: one test at a time.
           cargo test --locked -p openseat-hub --test e2e_postgres -- --test-threads=1
           cargo test --locked -p openseat-deploy -p openseat-auth
