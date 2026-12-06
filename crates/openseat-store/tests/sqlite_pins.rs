@@ -129,8 +129,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/copy.rs",
-        4,
-        "bf3d9a3c62d9a0a50057a55a3dc277a3ebeba9a06f308e4e1039f8fc6656c3f3",
+        12,
+        "65b6f8c0d7bf84dc42464dc063d14a4902f265d0d234b2ec9b8bb55f95f82ac1",
     ),
     (
         "src/sqlite/deploys.rs",
