@@ -18,15 +18,23 @@
 # others and run first whatever is asked):
 #   BUILD    the Hub, the conformance test and the static shim, built from
 #            this checkout with the cargo of the user that ran sudo
-#            (OPENSEAT_HUB and OPENSEAT_SHIM name prebuilt ones); the shim
-#            installed where the kind's containers find it
-#            (/usr/lib/openseat/shim, as the package installs it)
+#            (OPENSEAT_HUB and OPENSEAT_SHIM name prebuilt ones); what the
+#            package installs under /usr/lib/openseat for the kind, put
+#            there as scripts/build-release.sh puts it: the shim and the
+#            system-call filter (packaging/seccomp.json, checked against
+#            the pin of scripts/verify-release.sh)
 #   SETUP    the host set-up as the Hub prints it (podman-step0b.sh V U Z,
 #            kept in place), then the runtime user's manager and socket
 #   IMAGE    the test image (tests/images/podman-test.Containerfile), as the
 #            runtime user
 #   SUITE    the exec crate's `podman_conformance` test as the Hub's user:
 #            the lifecycle, adoption, every protection Tested
+#
+# Every check that runs `check` first requires that the backend was
+# established (`check` printed no "NOT PROBED"): a backend left PENDING
+# because it refused its runtime proves nothing about the protection a
+# check looks at. The output of a failed check is printed, prefixed
+# with "  | ".
 #   RECORD   a start with nothing changed takes the record and starts no
 #            probe container (the suite's own test of it, which takes the
 #            record in one process as a serving Hub does); `check --again`
@@ -36,7 +44,9 @@
 #   NET      the address rules removed and the manager reloaded:
 #            establishment finds the reach and `allow` is refused
 #   DELEGATE the `Delegate=` drop-in removed and the manager restarted:
-#            `resource_limits` is not Tested
+#            the runtime is refused for the controller that is not
+#            delegated, by name (C116), or established without
+#            `resource_limits` Tested; a refusal for any other reason fails
 #   READ     as the runtime user, outside a container: the Hub's data
 #            directory and configuration cannot be read (each first shown
 #            readable to the Hub's user)
@@ -57,6 +67,7 @@ HUB=openseat
 RT=openseat-runtime
 SOCKDIR=/run/openseat-podman
 SHIM_PATH=/usr/lib/openseat/shim
+SECCOMP_PATH=/usr/lib/openseat/seccomp.json
 CLEAN_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 WORK=$(mktemp -d /tmp/os-43f.XXXXXX)
 chmod 755 "$WORK"
@@ -73,6 +84,9 @@ res() {
   echo "F43|$ARCH|$1|$2|$3"
   if [ "$2" = FAIL ]; then FAILED=1; fi
 }
+# The last lines of a log of the work directory, for a failed check (the
+# directory is removed at the end).
+show() { tail -n "${2:-40}" "$WORK/$1.log" 2>/dev/null | sed 's/^/  | /'; }
 sec() { echo; echo "================ $* ================"; }
 ruid() { id -u "$RT"; }
 asrt() {
@@ -160,6 +174,18 @@ hub_check() {
 }
 # The line of `check` for one protection.
 protection_line() { grep -E "^ *$2:" "$WORK/$1.log" | head -n 1; }
+# Whether that `check` established the backend: it probed now or took
+# the record, and printed no "NOT PROBED" (the runtime was refused).
+established() {
+  ! grep -q 'NOT PROBED:' "$WORK/$1.log" \
+    && grep -qE '^  probed now:|recorded for this Hub and runtime are taken' "$WORK/$1.log"
+}
+# Why it did not: the line `check` printed.
+not_probed() { grep -m1 'NOT PROBED:' "$WORK/$1.log" | sed 's/^ *//'; }
+# A panic of the conformance test, with its message (the next line).
+panics() {
+  grep -A1 -E 'panicked at|^skipped' "$WORK/$1.log" | grep -v '^--$' | head -n 6 | tr '\n' ' '
+}
 
 s_BUILD() {
   sec "BUILD: the Hub, the conformance test and the shim from this checkout"
@@ -191,18 +217,43 @@ s_BUILD() {
   if [ -z "$src" ]; then
     local rustup
     rustup=$(dirname "$(cargo_bin)")/rustup
-    [ -x "$rustup" ] && as_builder "$rustup" target add "$target" > /dev/null 2>&1
+    [ -x "$rustup" ] && as_builder "$rustup" target add "$target" > "$WORK/build-shim.log" 2>&1
     as_builder cargo build -q --locked --profile shim --target "$target" -p openseat-shim --bin shim \
-      --manifest-path "$ROOT/Cargo.toml" > "$WORK/build-shim.log" 2>&1 \
+      --manifest-path "$ROOT/Cargo.toml" >> "$WORK/build-shim.log" 2>&1 \
       && src=$ROOT/target/$target/shim/shim
   fi
-  # A dynamic shim fails in images without its C library: refused here.
-  if [ -n "$src" ] && [ -x "$src" ] && ! ldd "$src" > /dev/null 2>&1; then
+  # Static as scripts/build-release.sh checks it: no program interpreter
+  # and no shared library (`ldd` answers 0 for a static-pie program on
+  # some hosts), and it runs here.
+  local why=""
+  if [ -z "$src" ] || [ ! -x "$src" ]; then
+    why="not built: $(tail -n 3 "$WORK/build-shim.log" 2>/dev/null | tr '\n' ' ')"
+  elif ! command -v readelf > /dev/null; then
+    why="readelf (binutils) is not installed, so the shim cannot be shown static"
+  elif readelf -lW "$src" | grep -q 'program interpreter'; then
+    why="$src has a program interpreter"
+  elif readelf -dW "$src" | grep -q '(NEEDED)'; then
+    why="$src needs a shared library"
+  elif ! "$src" selftest > /dev/null 2>&1; then
+    why="$src selftest does not run"
+  fi
+  if [ -z "$why" ]; then
     install -d -m 0755 "$(dirname "$SHIM_PATH")"
     install -m 0755 -o root -g root "$src" "$SHIM_PATH"
     res BUILD-SHIM PASS "the static shim at $SHIM_PATH"
   else
-    res BUILD-SHIM FAIL "no static shim: $(tail -n 3 "$WORK/build-shim.log" 2>/dev/null | tr '\n' ' ')"
+    res BUILD-SHIM FAIL "no static shim: $why"
+    show build-shim 20
+  fi
+  # The kind's system-call filter, as the package installs it.
+  local pin
+  pin=$(sed -n 's/^SECCOMP_SHA256="\([0-9a-f]*\)"$/\1/p' "$ROOT/scripts/verify-release.sh")
+  if [ -n "$pin" ] && [ "$(sha256sum "$ROOT/packaging/seccomp.json" | cut -d' ' -f1)" = "$pin" ]; then
+    install -d -m 0755 "$(dirname "$SECCOMP_PATH")"
+    install -m 0644 -o root -g root "$ROOT/packaging/seccomp.json" "$SECCOMP_PATH"
+    res BUILD-SECCOMP PASS "the system-call filter at $SECCOMP_PATH"
+  else
+    res BUILD-SECCOMP FAIL "packaging/seccomp.json does not have the pinned SHA-256 (${pin:-no pin})"
   fi
 }
 
@@ -256,7 +307,8 @@ s_SUITE() {
   if suite suite && ! grep -q '^skipped' "$WORK/suite.log"; then
     res SUITE PASS "$(grep 'test result' "$WORK/suite.log" | tail -n 1)"
   else
-    res SUITE FAIL "$(grep -E '^skipped|panicked|test result' "$WORK/suite.log" | head -n 3 | tr '\n' ' ')"
+    res SUITE FAIL "$(panics suite) $(grep 'test result' "$WORK/suite.log" | tail -n 1)"
+    show suite 60
   fi
 }
 
@@ -275,19 +327,31 @@ s_RECORD() {
     && grep -q '1 passed' "$WORK/record.log"; then
     res RECORD PASS "the second establishment took the record and ran no probe"
   else
-    res RECORD FAIL "$(grep -E '^skipped|panicked|test result' "$WORK/record.log" | head -n 3 | tr '\n' ' ')"
+    res RECORD FAIL "$(panics record) $(grep 'test result' "$WORK/record.log" | tail -n 1)"
+    show record
   fi
   local since n
   since=$(date +%s)
   hub_check again --again
   local rc=$?
   n=$(probes_started "$since")
+  # It passes when the backend was established by probing (probe
+  # containers started) and `check` says that it stores nothing.
+  local why=""
   if [ "$rc" = 2 ]; then
-    res RECORD-AGAIN FAIL "check did not run: $(tail -n 2 "$WORK/again.log" | tr '\n' ' ')"
-  elif grep -q 'stores nothing' "$WORK/again.log" && [ "$n" -gt 0 ]; then
+    why="check did not run: $(tail -n 2 "$WORK/again.log" | tr '\n' ' ')"
+  elif ! established again; then
+    why="the backend was not established: $(not_probed again)"
+  elif [ "$n" -eq 0 ]; then
+    why="check --again started no probe container"
+  elif ! grep -q 'stores nothing' "$WORK/again.log"; then
+    why="check --again does not say that it stores nothing"
+  fi
+  if [ -z "$why" ]; then
     res RECORD-AGAIN PASS "check --again probed ($n probe containers) and says it stores nothing"
   else
-    res RECORD-AGAIN FAIL "check --again: $n probe containers; $(grep -m1 'probed again' "$WORK/again.log")"
+    res RECORD-AGAIN FAIL "$why"
+    show again
   fi
 }
 
@@ -299,17 +363,18 @@ s_RESTART() {
   systemctl restart "user@$u.service"
   runtime_up
   hub_check restart --again
-  case $? in
-    0) res RESTART PASS "check passes after the restart" ;;
-    2) res RESTART FAIL "check did not run: $(tail -n 2 "$WORK/restart.log" | tr '\n' ' ')" ;;
-    *)
-      if grep -q 'containers recover --print' "$WORK/restart.log"; then
-        res RESTART PASS "check names containers recover --print"
-      else
-        res RESTART FAIL "$(tail -n 3 "$WORK/restart.log" | tr '\n' ' ')"
-      fi
-      ;;
-  esac
+  local rc=$?
+  # Established again after the restart, or refused with the way out.
+  if [ "$rc" = 2 ]; then
+    res RESTART FAIL "check did not run: $(tail -n 2 "$WORK/restart.log" | tr '\n' ' ')"
+  elif established restart; then
+    res RESTART PASS "the backend is established again after the restart (check exit $rc)"
+  elif grep -q 'containers recover --print' "$WORK/restart.log"; then
+    res RESTART PASS "check names containers recover --print: $(not_probed restart)"
+  else
+    res RESTART FAIL "the backend was not established: $(not_probed restart)"
+    show restart
+  fi
 }
 
 s_NET() {
@@ -330,6 +395,8 @@ s_NET() {
   local rc=$?
   if [ "$rc" = 2 ]; then
     res NET FAIL "check did not run: $(tail -n 2 "$WORK/net.log" | tr '\n' ' ')"
+  elif ! established net; then
+    res NET FAIL "the backend was not established: $(not_probed net)"
   elif grep -qF "\`allow\` is refused" "$WORK/net.log"; then
     res NET PASS "establishment found the reach and refuses allow"
   else
@@ -360,6 +427,14 @@ s_DELEGATE() {
   line=$(protection_line delegate resource_limits)
   if [ "$rc" = 2 ]; then
     res DELEGATE FAIL "check did not run: $(tail -n 2 "$WORK/delegate.log" | tr '\n' ' ')"
+  elif ! established delegate; then
+    # Refused: the finding only when the refusal is for the controllers.
+    if not_probed delegate | grep -qE 'controller .(cpu|memory|pids). is not delegated'; then
+      res DELEGATE PASS "the runtime is refused: $(not_probed delegate)"
+    else
+      res DELEGATE FAIL "the backend was not established, not for the controllers: $(not_probed delegate)"
+      show delegate
+    fi
   elif [ -z "$line" ]; then
     res DELEGATE FAIL "check names no resource_limits"
   elif echo "$line" | grep -q 'present (tested)'; then
