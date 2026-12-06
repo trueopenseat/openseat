@@ -746,10 +746,12 @@ async fn a_move_whose_activation_was_stored_is_finished_and_never_undone() {
     )
     .await;
     hub.fake.write_space_file(space.id, "state.json", "{}");
-    hub.on_the_database(
-        "CREATE TRIGGER refuse_moves BEFORE UPDATE OF backend ON spaces \
-         WHEN NEW.backend IS NOT OLD.backend \
-         BEGIN SELECT RAISE(ABORT, 'the test refuses it'); END",
+    hub.refuse_writes(
+        ("refuse_moves", "the test refuses it"),
+        "UPDATE OF backend",
+        "spaces",
+        Some("NEW.backend IS NOT OLD.backend"),
+        Some("NEW.backend IS DISTINCT FROM OLD.backend"),
     )
     .await;
     let rebuild = hub
@@ -777,7 +779,7 @@ async fn a_move_whose_activation_was_stored_is_finished_and_never_undone() {
     assert_eq!(hub.fake.space_files(space.id), None);
     assert!(!hub.fake.handed_over(space.id));
 
-    hub.on_the_database("DROP TRIGGER refuse_moves").await;
+    hub.allow_writes("refuse_moves", "spaces").await;
     hub.until("the space's record to name `b`", || async {
         hub.clock.advance(Duration::from_secs(61));
         hub.reload(space.id).await.backend.as_deref() == Some("b")
@@ -2681,10 +2683,12 @@ async fn a_finished_move_never_leaves_its_deployment_failed() {
     hub.fake.write_space_file(space.id, "notes.txt", "kept");
     // The step after the activation's write fails: the environment's use
     // is refused once the space is recorded on the target.
-    hub.on_the_database(
-        "CREATE TRIGGER refuse_touch BEFORE UPDATE OF last_used_at ON environments \
-         WHEN EXISTS (SELECT 1 FROM spaces WHERE backend = 'b') \
-         BEGIN SELECT RAISE(ABORT, 'the test refuses it'); END",
+    hub.refuse_writes(
+        ("refuse_touch", "the test refuses it"),
+        "UPDATE OF last_used_at",
+        "environments",
+        Some("EXISTS (SELECT 1 FROM spaces WHERE backend = 'b')"),
+        Some("EXISTS (SELECT 1 FROM spaces WHERE backend = 'b')"),
     )
     .await;
     let rebuild = hub
@@ -2693,7 +2697,7 @@ async fn a_finished_move_never_leaves_its_deployment_failed() {
         .await
         .unwrap();
     let done = ended(&hub, rebuild.id).await;
-    hub.on_the_database("DROP TRIGGER refuse_touch").await;
+    hub.allow_writes("refuse_touch", "environments").await;
     let row = &done.spaces[0];
     assert_eq!(row.state, RebuildSpaceState::Succeeded, "{row:?}");
     let deployment = hub.deployment(row.deployment_id.unwrap()).await;
@@ -3261,10 +3265,13 @@ async fn a_move_whose_end_cannot_be_stored_stays_held_and_finishes_later() {
         on.sort();
         assert_eq!(on, ["a", "b"]);
 
-        hub.on_the_database(&format!(
-            "CREATE TRIGGER refused BEFORE {refused} ON remains \
-             BEGIN SELECT RAISE(ABORT, 'the store refuses'); END"
-        ))
+        hub.refuse_writes(
+            ("refused", "the store refuses"),
+            refused,
+            "remains",
+            None,
+            None,
+        )
         .await;
         b.fake.pause_move_operation("take_space", space.id, false);
         for _ in 0..200 {
@@ -3274,7 +3281,7 @@ async fn a_move_whose_end_cannot_be_stored_stays_held_and_finishes_later() {
         assert_eq!(hub.deployer.held_moves().len(), 1, "{refused}");
         assert!(hub.events.last("space.moved").is_none(), "{refused}");
 
-        hub.on_the_database("DROP TRIGGER refused").await;
+        hub.allow_writes("refused", "remains").await;
         hub.until("the move to finish", || async {
             hub.clock.advance(Duration::from_secs(5));
             hub.events.last("space.moved").is_some()

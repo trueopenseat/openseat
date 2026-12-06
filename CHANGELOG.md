@@ -6969,3 +6969,9 @@ The `hub` lease follows C57, which amends C56(3) and (4).
 - `check` takes the protections a running Hub recorded only from a
   SQLite database the configuration names. On PostgreSQL every kind
   probes again.
+- A run of a stopped backend whose cancel the store refused is named in
+  `admin status` with the store's cause again: an error keeps the cause
+  its message leaves out (P5) for the operator's own surfaces, and never
+  sends it to a caller.
+- Deploy's tests that make the database refuse a write do so on
+  PostgreSQL too, through a trigger in its own syntax.

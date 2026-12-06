@@ -2256,10 +2256,12 @@ async fn a_run_of_a_stopped_backend_whose_cancel_failed_is_cancelled_again() {
     let hub = Hub::on(host, config());
     hub.deployer.recover().await.unwrap();
     // The store refuses to record the cancel.
-    hub.on_the_database(
-        "CREATE TRIGGER refuse_cancel BEFORE UPDATE ON runs \
-         WHEN NEW.reason = 'run.cancelled' \
-         BEGIN SELECT RAISE(ABORT, 'the test refuses the cancel'); END",
+    hub.refuse_writes(
+        ("refuse_cancel", "the test refuses the cancel"),
+        "UPDATE",
+        "runs",
+        Some("NEW.reason = 'run.cancelled'"),
+        Some("NEW.reason = 'run.cancelled'"),
     )
     .await;
     let report = hub.deployer.resume_runs().await.unwrap();
@@ -2290,14 +2292,17 @@ async fn a_run_of_a_stopped_backend_whose_cancel_failed_is_cancelled_again() {
     }
     let said = hub.deployer.uncancelled_runs();
     assert!(said[0].contains("tried 3 time(s)"), "{said:?}");
-    assert!(said[0].contains("the test refuses the cancel"), "{said:?}");
+    assert!(
+        said[0].contains(hub.refusal_said("the test refuses the cancel")),
+        "{said:?}"
+    );
     assert_eq!(
         hub.deployer.run(going.id).await.unwrap().state,
         RunState::Running
     );
 
     // Once the store records it, the run is cancelled and no longer named.
-    hub.on_the_database("DROP TRIGGER refuse_cancel").await;
+    hub.allow_writes("refuse_cancel", "runs").await;
     let run = ended(&hub, going.id).await;
     assert_eq!(run.state, RunState::Cancelled, "{run:?}");
     assert!(hub.deployer.uncancelled_runs().is_empty());

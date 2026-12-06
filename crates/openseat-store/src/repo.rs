@@ -139,17 +139,20 @@ impl From<StoreError> for Error {
         match &e {
             StoreError::Unavailable(why) => {
                 tracing::warn!("the database is unavailable: {why}");
-                return Error::new(ErrorCode::StorageDatabaseUnavailable, UNAVAILABLE_MESSAGE);
+                return Error::new(ErrorCode::StorageDatabaseUnavailable, UNAVAILABLE_MESSAGE)
+                    .with_cause(why.clone());
             }
             // The store's own refusal names schemas, the search path or a
             // holder: for the log, not for a caller (C56(8)).
             StoreError::Unsupported(why) => {
                 tracing::warn!("the database cannot be used: {why}");
-                return Error::new(ErrorCode::StorageDatabaseUnsupported, UNUSABLE_MESSAGE);
+                return Error::new(ErrorCode::StorageDatabaseUnsupported, UNUSABLE_MESSAGE)
+                    .with_cause(why.clone());
             }
             StoreError::HeldElsewhere(why) => {
                 tracing::warn!("the database is in use: {why}");
-                return Error::new(ErrorCode::StorageDatabaseInUse, IN_USE_MESSAGE);
+                return Error::new(ErrorCode::StorageDatabaseInUse, IN_USE_MESSAGE)
+                    .with_cause(why.clone());
             }
             _ => {}
         }

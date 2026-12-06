@@ -940,6 +940,59 @@ impl Hub {
         }
     }
 
+    /// Makes the store refuse writes, as a broken database would: a
+    /// trigger `name` that fails every `before` (`UPDATE`, `UPDATE OF col`,
+    /// `INSERT`, `DELETE`) on `table` where the condition holds. Each
+    /// database gets its own syntax: `sqlite_when` is SQLite's `WHEN`,
+    /// `postgres_when` a condition in PL/pgSQL, both on `NEW` and `OLD`.
+    /// The refusal says `message`.
+    pub async fn refuse_writes(
+        &self,
+        (name, message): (&str, &str),
+        before: &str,
+        table: &str,
+        sqlite_when: Option<&str>,
+        postgres_when: Option<&str>,
+    ) {
+        let statement = match &*self.host.at {
+            StoreAt::Sqlite(_) => format!(
+                "CREATE TRIGGER {name} BEFORE {before} ON {table} {} \
+                 BEGIN SELECT RAISE(ABORT, '{message}'); END",
+                sqlite_when.map(|w| format!("WHEN {w}")).unwrap_or_default()
+            ),
+            StoreAt::Postgres(_) => format!(
+                "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $refuse$ \
+                 BEGIN IF {} THEN RAISE EXCEPTION '{message}'; END IF; \
+                 RETURN COALESCE(NEW, OLD); END $refuse$; \
+                 CREATE TRIGGER {name} BEFORE {before} ON {table} \
+                 FOR EACH ROW EXECUTE FUNCTION {name}()",
+                postgres_when.unwrap_or("true")
+            ),
+        };
+        self.on_the_database(&statement).await;
+    }
+
+    /// What the store's error says of a refusal [`Hub::refuse_writes`]
+    /// made: SQLite passes the trigger's message on; the Postgres store
+    /// names only the SQLSTATE of what the server refused (P5).
+    pub fn refusal_said<'a>(&self, message: &'a str) -> &'a str {
+        match &*self.host.at {
+            StoreAt::Sqlite(_) => message,
+            StoreAt::Postgres(_) => "SQLSTATE P0001",
+        }
+    }
+
+    /// Removes a trigger [`Hub::refuse_writes`] made.
+    pub async fn allow_writes(&self, name: &str, table: &str) {
+        let statement = match &*self.host.at {
+            StoreAt::Sqlite(_) => format!("DROP TRIGGER {name}"),
+            StoreAt::Postgres(_) => {
+                format!("DROP TRIGGER {name} ON {table}; DROP FUNCTION {name}()")
+            }
+        };
+        self.on_the_database(&statement).await;
+    }
+
     /// Whether a test that writes a trigger in SQLite's own syntax skips:
     /// on Postgres it does, with a line on the terminal.
     pub fn sqlite_only(&self, test: &str) -> bool {

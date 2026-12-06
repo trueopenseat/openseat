@@ -1349,7 +1349,7 @@ impl<S: Store + 'static> Deployer<S> {
                         space: run.space_id,
                         backend,
                         tries: 1,
-                        error: e.message,
+                        error: e.for_operator(),
                         at: self.now(),
                     },
                 );
@@ -1397,7 +1397,7 @@ impl<S: Store + 'static> Deployer<S> {
                 Err(e) if e.code != ErrorCode::RequestNotFound => {
                     if let Some(entry) = uncancelled.get_mut(&id) {
                         entry.tries = entry.tries.saturating_add(1);
-                        entry.error = e.message;
+                        entry.error = e.for_operator();
                         entry.at = self.now();
                     }
                 }
@@ -1436,7 +1436,7 @@ impl<S: Store + 'static> Deployer<S> {
                 }
                 Err(e) => {
                     if let Some(entry) = locked(&self.inner.jobs.unknown).get_mut(&id) {
-                        entry.error = e.message;
+                        entry.error = e.for_operator();
                         entry.at = self.now();
                     }
                 }
