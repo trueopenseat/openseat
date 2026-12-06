@@ -1225,6 +1225,54 @@ fn probe_and_selftest_print_one_json_object() {
     }
 }
 
+/// [4.3-G] `selftest --out <file>` appends its object to the file, as one
+/// line, and prints nothing; a file it cannot open ends it with 1 before
+/// anything runs; a link is not followed.
+#[test]
+fn selftest_writes_its_answer_to_its_out_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("answer.log");
+    std::fs::write(&out, "").unwrap();
+    let output = Command::new(&*SHIM)
+        .args([
+            "selftest",
+            "--out",
+            out.to_str().unwrap(),
+            "--interpreter",
+            "/bin/sh",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let written = std::fs::read_to_string(&out).unwrap();
+    assert_eq!(written.lines().count(), 1, "{written}");
+    assert!(
+        written.contains(r#""path":"/bin/sh","ran":true"#),
+        "{written}"
+    );
+    // No file: nothing is created and the self-test ends with 1.
+    let missing = dir.path().join("missing.log");
+    let output = Command::new(&*SHIM)
+        .args(["selftest", "--out", missing.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(!missing.exists());
+    // A link is not followed.
+    let link = dir.path().join("link.log");
+    std::os::unix::fs::symlink(&out, &link).unwrap();
+    let output = Command::new(&*SHIM)
+        .args(["selftest", "--out", link.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), written);
+}
+
 // ------------------------------------------------- attacks of the review
 
 /// Whether a new pid namespace can be made here for `test`: root and

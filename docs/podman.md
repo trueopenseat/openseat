@@ -12,9 +12,10 @@ backend: a `[[backends]]` entry of kind `podman` with its
 the socket, the runtime user and `accept_version` from the entry, and the
 defaults below without one. Since piece 4.3-F the backend itself exists:
 it checks the host, establishes its protections and runs instances (see
-"The backend at work" below). Until piece 4.3-G chooses an image for a
-deployment, nothing the Hub deploys runs on it yet; builds and runs
-answer "not supported" until 4.3-G and 4.3-H.
+"The backend at work" below). Since piece 4.3-G a deployment chooses one
+of its images and builds Python environments in it (see "Images" and
+"Environments" below). Runs answer "not supported" until piece 4.3-H.
+R environments are refused on this backend for now.
 
 An installation without a `podman` backend does not need any of this.
 The package is the same with or without it: the set-up is a separate,
@@ -550,6 +551,108 @@ trees by their owner. While it runs, a start of that space is refused
 ("being removed"); the mark ends with the removal. A foreign container
 of the space fails the removal, and the space is kept.
 
+## Images
+
+An image is where an app's environment is built and where the app runs.
+The operator builds or loads each image as the runtime user and lists it
+in `[[images]]`. The Hub never pulls an image: one that is not in the
+runtime user's storage is `backend.image_missing`.
+
+**The image contract.** An image the Hub can use:
+
+*   runs the Hub's shim, which is mounted into every container: a glibc
+    or musl system with `/bin/sh` is enough, and the image's own entry
+    point and command are not used;
+*   is built for the host's architecture;
+*   has each interpreter `[[images]]` lists for it, at the path given,
+    reporting that version to `--version`;
+*   has each tool it lists, as a program named after the tool in the
+    directory given; a Python environment needs the tool `uv`;
+*   carries no label that begins with `openseat.`, and labels of at most
+    16 KiB.
+
+A small example, built as the runtime user:
+
+```text
+FROM docker.io/library/python:3.12-slim-bookworm
+COPY --from=ghcr.io/astral-sh/uv:0.8.0 /uv /opt/uv/uv
+```
+
+```toml
+[[images]]
+name = "python"
+reference = "localhost/openseat-python:1"
+python = [{ version = "3.12", path = "/usr/local/bin/python3.12" }]
+tools = { uv = "/opt/uv" }
+```
+
+**The self-test.** When the backend first sees an image id, it starts a
+container of the role `selftest` from it: no network, the probes' id, its
+own runtime directory and log. The shim inside runs
+`<interpreter> --version` and `<tool>/<name> --version` and writes what
+it found to the log: the image's `os-release`, its architecture and each
+answer. The image is `unusable` when the shim gave no answer, the
+architecture is not the host's, an interpreter is missing or reports
+another version, or a tool does not run. Its platform (the `ID` and
+`VERSION_ID` of its `os-release`, and the architecture) is what its
+environments are built for. The verdict is kept for the life of the Hub
+process; a restart examines each id again.
+
+The Hub records each image id it finds in the store, at its start and
+before each deployment to the backend: its name, its platform, and the
+interpreters and tools configured for it when the id was first seen.
+
+**The choice.** A deployment to the backend takes the image the project
+file names (`[backend] image`, see [project-file.md](./project-file.md)).
+Without one, it takes the first usable image, in the order of
+`[[images]]`, with a Python (or R) interpreter that matches what the
+bundle's lockfile asks for, or `[runtime] python`. The errors:
+
+| Error | When |
+| --- | --- |
+| `backend.image_unknown` | No `[[images]]` entry has the name the project file gives. |
+| `backend.image_unusable` | The image failed its self-test; the message says why. |
+| `backend.image_missing` | The image is not in the runtime user's storage. |
+| `restore.interpreter_unavailable` | No usable image has a matching interpreter. |
+
+The version records the image's id, and its instances run in that image.
+
+## Environments
+
+An environment is built in its image, in place, in
+`<runtime root>/data/envs/<key>`. The image's id is part of the key, so
+another image is another environment.
+
+1.  The Hub writes the build's project (the lockfile, the project file of
+    a `uv.lock` and the launch scripts) into
+    `<data dir>/podman-builds/<build>`. Maintenance copies it into a
+    scratch tree `data/envs/build-<build>` and makes `data/envs/<key>`.
+    Both belong to the build's own container id: the lowest id of
+    `build_uids` that no build holds.
+2.  The build's proxy listens on a socket in `<runtime root>/b/<name>`
+    that only the build's id may use. A build container has no network.
+    `shim relay` inside listens on `127.0.0.1:3128` and passes each
+    connection to that socket, so the proxy and its `allowed_hosts` are
+    the build's only way out.
+3.  Each step (`uv venv`, then `uv sync` or `uv pip sync`, then the launch
+    scripts copied in by the image's Python) runs in a container of its
+    own. Each container is checked against its plan before it starts,
+    and deleted after it ends. All steps together have `builds.timeout`.
+    A build container has `builds.memory` and `builds.cpu`.
+4.  Maintenance's `finish-build` checks the tree and makes it the runtime
+    user's and read-only. Then the Hub writes its record in
+    `<data dir>/podman-envs/<key>.json`.
+
+A failed build removes everything it made. A build the Hub's stop cut
+off leaves a note (`<data dir>/podman-envs/building-<key>.json`); the
+next build or removal of the key, or the Hub's next start, removes what
+it made. Instances mount the environment read-only.
+
+Only the cache strategy `none` exists: each build has a cache of its own.
+Not yet on this backend: R environments (refused with
+`backend.image_unusable`), the build steps of a content type (refused as
+not supported), and resolutions of a bundle without a lockfile.
+
 ## When Podman refuses to work after a restart
 
 A restart of the runtime user's manager (`systemctl restart
@@ -634,6 +737,13 @@ In the research runs the undo, done by hand, left every path of the
 package as it was before the set-up (ZU1).
 
 ## What was not tried
+
+*   Images and environments (piece 4.3-G) on a real Podman: the
+    self-test, a build with `uv` through the relay and the proxy,
+    `finish-build` on a real environment, and an instance that runs in
+    it. They were tried against the fake Podman only.
+    `tests/research/podman-43f.sh` holds the real checks (`IMG-*` and
+    `ENV-*` lines).
 
 *   The backend of piece 4.3-F on any host with Podman: everything in
     "The backend at work" was tried only against a fake Podman, the

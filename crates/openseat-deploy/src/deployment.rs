@@ -174,6 +174,10 @@ struct Planned {
     /// The move this deployment is part of: the backend the space is on,
     /// and the target, where everything is prepared (C57).
     moving: Option<crate::moving::MoveEnds>,
+    /// The image chosen on a backend whose kind has images (stage 4.3,
+    /// §4): the environment is planned and built in it, and the version
+    /// records its id.
+    image: Option<openseat_store::model::ImageRow>,
 }
 
 impl Planned {
@@ -1273,10 +1277,17 @@ impl<S: Store + 'static> Deployer<S> {
                 log.hub(&line);
             }
         }
-        if let Some(image) = &project.backend.image {
+        // The image, on a backend whose kind has images (§4): chosen
+        // before the content type plans, which sees its platform.
+        let image = self
+            .choose_image_for(&backend, &project, bundle_dir, log)
+            .await?;
+        if image.is_none()
+            && let Some(name) = &project.backend.image
+        {
             log.hub(&format!(
                 "`[backend] image = \"{}\"` has no effect: the backend `{backend}` has no images",
-                image.escape_default()
+                name.escape_default()
             ));
         }
         // A space without a type takes the bundle's, and the kind of that
@@ -1361,7 +1372,10 @@ impl<S: Store + 'static> Deployer<S> {
             base_path: inner.config.space_address(&primary).base_path,
             params: params.clone(),
         };
-        let platform = inner.config.platform.clone();
+        let platform = match &image {
+            Some(row) => crate::images::content_platform(row),
+            None => inner.config.platform.clone(),
+        };
         let content_type = space.content_type.clone();
         let runtime = project.runtime.clone();
         let dir = bundle_dir.to_path_buf();
@@ -1541,7 +1555,54 @@ impl<S: Store + 'static> Deployer<S> {
             params,
             backend,
             moving,
+            image,
         })
+    }
+
+    /// The image of a deployment to `backend` (§4, [`crate::images`]):
+    /// `None` when its kind has no images. Every image id the backend
+    /// reports is recorded first, so that a version refers to a row.
+    async fn choose_image_for(
+        &self,
+        backend: &str,
+        project: &ProjectFile,
+        bundle_dir: &std::path::Path,
+        log: &DeployLog,
+    ) -> Result<Option<openseat_store::model::ImageRow>> {
+        let inner = &self.inner;
+        let Some(named) = inner.backends.get(backend) else {
+            return Ok(None);
+        };
+        if named.backend.capabilities().platforms.is_empty() {
+            return Ok(None);
+        }
+        let found = named.backend.images().await?;
+        let now = self.now();
+        for image in &found {
+            if let Some(row) = crate::images::row_of(backend, image, now) {
+                inner.store.record_image(&row).await?;
+            }
+        }
+        let records = inner.store.images(backend).await?;
+        let needs = crate::images::Needs::of_bundle(bundle_dir, &project.runtime);
+        let chosen = crate::images::choose_image(
+            backend,
+            project.backend.image.as_deref(),
+            &needs,
+            &found,
+            &records,
+        )?;
+        if let Some(row) = &chosen {
+            log.hub(&format!(
+                "the image `{}` ({}) is chosen: {} {} on {}",
+                row.name,
+                &row.image_id[..row.image_id.len().min(12)],
+                row.os,
+                row.os_version,
+                row.arch
+            ));
+        }
+        Ok(chosen)
     }
 
     /// Checks the variants of `settings` for a version with `params` and
@@ -1777,8 +1838,13 @@ impl<S: Store + 'static> Deployer<S> {
                 step.command.join(" ").escape_default()
             );
         }
-        let spec = tokio::task::spawn_blocking(move || {
-            environments.plan_with_steps(&env_plan, &dir, space_id, &steps, &bundle)
+        // On a backend with images, inside the image chosen (§4).
+        let image = planned.image.as_ref().map(crate::images::use_of);
+        let spec = tokio::task::spawn_blocking(move || match &image {
+            Some(image) => {
+                environments.plan_on_image(&env_plan, &dir, space_id, &steps, &bundle, image)
+            }
+            None => environments.plan_with_steps(&env_plan, &dir, space_id, &steps, &bundle),
         })
         .await
         .map_err(|e| internal(format!("planning the environment failed: {e}")))??;
@@ -2061,7 +2127,7 @@ impl<S: Store + 'static> Deployer<S> {
             },
             params: planned.params.clone(),
             backend: Some(restored.backend.clone()),
-            image_id: None,
+            image_id: planned.image.as_ref().map(|row| row.image_id.clone()),
         };
         if let VersionPlan::Job(job) = &planned.plan {
             // A job starts no instance. A document is rendered now, so
@@ -2304,7 +2370,7 @@ impl<S: Store + 'static> Deployer<S> {
                 settings: started.settings.clone(),
                 params: planned.params.clone(),
                 backend: Some(restored.backend.clone()),
-                image_id: None,
+                image_id: planned.image.as_ref().map(|row| row.image_id.clone()),
             })
             .await?;
         if version.number != started.number {

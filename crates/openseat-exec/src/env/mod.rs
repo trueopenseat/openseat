@@ -608,6 +608,58 @@ impl BuildSlots {
     }
 }
 
+/// The plan of an environment inside an image (stage 4.3, C81), as a kind
+/// with images makes it: the interpreter is chosen among the image's
+/// (`image.interpreters`), the platform is the image's, the image's id is
+/// in the key, and uv is the image's own (its tool `uv`, whose version the
+/// image's id fixes). Then the plan's steps ([`with_steps`]).
+///
+/// A Python environment in an image without the tool `uv` is refused
+/// with `backend.image_unusable`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_on_image(
+    layout: &Layout,
+    settings: &BuildSettings,
+    plan: &EnvironmentPlan,
+    bundle_dir: &Path,
+    space: SpaceId,
+    steps: &[PlanStep],
+    bundle: &str,
+    image: &crate::backend::ImageUse,
+) -> Result<EnvironmentSpec> {
+    let mut settings = settings.clone();
+    let own = |list: &[openseat_types::config::Interpreter]| {
+        list.iter()
+            .map(|i| crate::backend::Interpreter {
+                version: i.version.clone(),
+                path: i.path.clone(),
+            })
+            .collect::<Vec<_>>()
+    };
+    settings.python = own(&image.interpreters.python);
+    settings.r = own(&image.interpreters.r);
+    if let Some(r_platform) = &image.r_platform {
+        settings.r_platform = r_platform.clone();
+    }
+    let uv_version = match (plan, image.tools.get("uv")) {
+        (EnvironmentPlan::PythonUv { .. }, None) => {
+            return Err(Error::new(
+                ErrorCode::BackendImageUnusable,
+                "the image has no tool `uv`, which builds its Python environments; add                  `tools = { uv = \"<directory of uv>\" }` to its `[[images]]` entry",
+            ));
+        }
+        (_, Some(dir)) => {
+            settings.uv = dir.join("uv");
+            format!("uv of the image, at {}", settings.uv.display())
+        }
+        (_, None) => String::new(),
+    };
+    let builder = EnvBuilder::with_platform(layout.clone(), settings, image.platform.clone())
+        .with_uv_version(uv_version);
+    let spec = builder.plan_in_image(plan, bundle_dir, space, &image.id)?;
+    Ok(with_steps(spec, steps, bundle_dir, bundle))
+}
+
 /// Plans and builds environments for one backend.
 #[derive(Debug)]
 pub struct EnvBuilder {
@@ -653,9 +705,22 @@ impl EnvBuilder {
         }
     }
 
+    /// The builder with the version of uv given, not read from `tools.uv`
+    /// on this host: a kind with images builds with the uv inside the
+    /// image, and names it by the image (the image's id is in every key).
+    #[must_use]
+    pub fn with_uv_version(self, version: String) -> Self {
+        let _ = self.uv_version.set(version);
+        self
+    }
+
     /// The slots its builds take their turn from.
     pub fn slots(&self) -> &BuildSlots {
         &self.slots
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.layout
     }
 
     pub fn settings(&self) -> &BuildSettings {
@@ -1653,7 +1718,7 @@ fn lockfile_in_bundle(bundle_dir: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn read_lockfile(path: &Path) -> Result<String> {
+pub(crate) fn read_lockfile(path: &Path) -> Result<String> {
     let missing = |why: String| {
         Error::new(
             ErrorCode::PlanLockfileMissing,
@@ -1676,7 +1741,12 @@ fn read_lockfile(path: &Path) -> Result<String> {
 
 /// Why a build's command failed, from what the proxy saw and what the tool
 /// printed.
-fn classify_failure(step: usize, code: Option<i32>, tail: &str, proxy: &ProxyReport) -> Error {
+pub(crate) fn classify_failure(
+    step: usize,
+    code: Option<i32>,
+    tail: &str,
+    proxy: &ProxyReport,
+) -> Error {
     let last_lines: Vec<&str> = tail.lines().rev().take(12).collect();
     let last_lines: String = last_lines.into_iter().rev().collect::<Vec<_>>().join("\n");
     let detail = serde_json::json!({
@@ -1739,7 +1809,7 @@ fn classify_failure(step: usize, code: Option<i32>, tail: &str, proxy: &ProxyRep
     .with_detail(detail)
 }
 
-fn log_tail(path: &Path, bytes: u64) -> String {
+pub(crate) fn log_tail(path: &Path, bytes: u64) -> String {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut file) = std::fs::File::open(path) else {
         return String::new();
@@ -1751,7 +1821,7 @@ fn log_tail(path: &Path, bytes: u64) -> String {
     String::from_utf8_lossy(&data).into_owned()
 }
 
-fn now_millis() -> i64 {
+pub(crate) fn now_millis() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()

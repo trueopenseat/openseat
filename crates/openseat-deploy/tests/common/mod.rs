@@ -341,7 +341,7 @@ impl Backend for Scripted {
         None
     }
     async fn images(&self) -> Result<Vec<openseat_exec::FoundImage>> {
-        Ok(Vec::new())
+        Backend::images(&self.fake).await
     }
 }
 
@@ -375,7 +375,19 @@ impl Environments for Scripted {
         bundle: &str,
         image: &openseat_exec::ImageUse,
     ) -> Result<EnvironmentSpec> {
-        Environments::plan_on_image(&*self.envs(), plan, bundle_dir, space, steps, bundle, image)
+        // As a kind with images plans (4.3-G): the image's interpreters,
+        // platform and uv.
+        let envs = self.envs();
+        openseat_exec::env::plan_on_image(
+            envs.layout(),
+            envs.settings(),
+            plan,
+            bundle_dir,
+            space,
+            steps,
+            bundle,
+            image,
+        )
     }
     fn platform_changed(&self, key: &str) -> Option<bool> {
         Environments::platform_changed(&*self.envs(), key)

@@ -185,6 +185,14 @@ impl Real {
             },
             keys_dir: config.server.keys_dir.clone(),
             observe: false,
+            builds: openseat_exec::env::BuildSettings {
+                backend: "podman".into(),
+                allowed_hosts: config.repositories.allowed_hosts.clone(),
+                timeout: config.builds.timeout.as_std(),
+                ..openseat_exec::env::BuildSettings::default()
+            },
+            slots: openseat_exec::env::BuildSlots::new(2),
+            build_limits: openseat_exec::podman::kind::build_limits(&config.builds),
         };
         assert!(
             !settings.images.is_empty(),
@@ -463,5 +471,120 @@ async fn the_allowed_network_is_judged_as_the_rules_say() {
             assert!(note.contains(ALLOW_REFUSED), "{note}");
         }
         _ => eprintln!("OPENSEAT_PODMAN_EXPECT_REACH is not set: nothing asserted"),
+    }
+}
+
+/// One check of piece 4.3-G for `tests/research/podman-43f.sh`, which
+/// prints each as an `F43` line.
+fn check_line(name: &str, detail: &str) {
+    println!("F43-CHECK|{name}|{}", detail.replace('\n', " "));
+}
+
+/// [4.3-G] On a real Podman: the configured image is present and passes
+/// its self-test (its platform is the host's architecture); a small
+/// Python environment is built in it through the relay and the proxy,
+/// finished read-only, recorded and reused; its removal removes it; an
+/// image the runtime does not hold has no id, and nothing is pulled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn images_and_a_python_build_on_the_real_podman() {
+    use openseat_exec::backend::Environments;
+    let Some(real) = Real::read() else {
+        return;
+    };
+    let backend = PodmanBackend::installed(real.settings.clone(), real.records.clone());
+    backend
+        .establish()
+        .await
+        .expect("the backend is established");
+    let found = backend.images().await.expect("the images can be examined");
+    let image = found.first().expect("one image is configured").clone();
+    assert!(image.id.is_some(), "IMG-PRESENT: {image:?}");
+    check_line(
+        "IMG-PRESENT",
+        &format!("{} is {:?}", image.reference, image.id),
+    );
+    assert_eq!(
+        image.state,
+        openseat_types::api::images::ImageState::Usable,
+        "IMG-SELFTEST: {image:?}"
+    );
+    let platform = image
+        .platform
+        .clone()
+        .expect("a usable image has a platform");
+    assert_eq!(
+        platform.arch,
+        std::env::consts::ARCH,
+        "IMG-SELFTEST: {image:?}"
+    );
+    check_line("IMG-SELFTEST", &format!("{platform:?}"));
+
+    let bundle = real.settings.layout.data_dir().join("env-43g-bundle");
+    let _ = std::fs::remove_dir_all(&bundle);
+    std::fs::create_dir_all(&bundle).expect("the bundle's directory is made");
+    std::fs::write(bundle.join("uv.lock"), include_str!("fixtures/uv/uv.lock"))
+        .expect("the lockfile is written");
+    let use_ = openseat_exec::ImageUse {
+        backend: real.settings.name.clone(),
+        id: image.id.clone().unwrap(),
+        platform,
+        interpreters: image.interpreters.clone(),
+        tools: image.tools.clone(),
+        r_platform: None,
+    };
+    let plan = openseat_types::plan::EnvironmentPlan::PythonUv {
+        lockfile: "uv.lock".into(),
+        python: None,
+    };
+    let space = SpaceId::new();
+    let spec = backend
+        .plan_on_image(&plan, &bundle, space, &[], "b", &use_)
+        .expect("ENV-BUILD: the environment is planned in the image");
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let heard = lines.clone();
+    let sink = openseat_exec::backend::LogSink::new(move |l| {
+        heard.lock().unwrap().push(l.to_owned());
+    });
+    let built = backend.prepare(spec.clone(), sink.clone()).await;
+    let log = lines.lock().unwrap().join("\n");
+    let built = built.unwrap_or_else(|e| panic!("ENV-BUILD: {e}\nthe build's log:\n{log}"));
+    assert!(!built.reused, "ENV-BUILD: {built:?}");
+    check_line(
+        "ENV-BUILD",
+        &format!(
+            "{} with {}",
+            &spec.key[..12],
+            spec.interpreter.path.display()
+        ),
+    );
+    // Reused: maintenance found the tree the runtime user's and 0555, as
+    // `finish-build` leaves it, and the Hub's record.
+    let again = backend
+        .prepare(spec.clone(), sink)
+        .await
+        .expect("ENV-RECORD: the environment is reused");
+    assert!(again.reused, "ENV-RECORD: {again:?}");
+    assert_eq!(
+        backend.platform_changed(&spec.key),
+        Some(false),
+        "ENV-RECORD"
+    );
+    check_line("ENV-RECORD", "reused, finished read-only, recorded");
+    backend
+        .remove(&spec.key, None)
+        .await
+        .expect("ENV-REMOVE: the environment is removed");
+    assert_eq!(backend.platform_changed(&spec.key), None, "ENV-REMOVE");
+    check_line("ENV-REMOVE", "record and tree removed");
+    let _ = std::fs::remove_dir_all(&bundle);
+
+    // An image the runtime does not hold: no id, nothing pulled.
+    let mut settings = real.settings.clone();
+    settings.images[0].reference = "localhost/openseat-absent-43g:1".into();
+    let absent = PodmanBackend::installed(settings, real.records.clone());
+    absent.establish().await.ok();
+    if let Ok(found) = absent.images().await {
+        assert_eq!(found[0].id, None, "IMG-MISSING: {found:?}");
+        check_line("IMG-MISSING", "no id, image_missing at a deployment");
     }
 }

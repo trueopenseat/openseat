@@ -147,6 +147,13 @@ struct Knobs {
     /// given to `host`, while a removal's `remove-owned` runs: after the
     /// removal's first look, before its second.
     appears_during_removal: Option<(PathBuf, String, u32, u32)>,
+    /// What every interpreter's `--version` prints in a self-test (4.3-G);
+    /// `None`: the self-test gives no answer (the shim does not run).
+    selftest_says: Option<String>,
+    /// The architecture a self-test reports.
+    selftest_arch: String,
+    /// The build step (counted from 0) that ends with status 1.
+    build_fails_at: Option<usize>,
 }
 
 impl Default for Knobs {
@@ -164,6 +171,9 @@ impl Default for Knobs {
             ignores_term: false,
             space_dirs_stay: false,
             appears_during_removal: None,
+            selftest_says: Some("Python 3.12.3".into()),
+            selftest_arch: std::env::consts::ARCH.into(),
+            build_fails_at: None,
         }
     }
 }
@@ -212,6 +222,8 @@ struct World {
     bodies: Vec<Value>,
     /// The probes started, by their mode's name.
     probes_started: Vec<String>,
+    /// The self-test and build containers started, by name (4.3-G).
+    builds_started: Vec<String>,
     /// The spaces' data directories maintenance made (`data/spaces/<S>`).
     spaces: BTreeSet<String>,
 }
@@ -592,6 +604,7 @@ impl Fake {
                             Some(id) => {
                                 let c = world.alive.get(&id).unwrap().clone();
                                 let mut started = None;
+                                let mut built: Option<String> = None;
                                 let mut not_running = false;
                                 let mut maint: Option<Vec<String>> = None;
                                 let c2 = world.alive.get_mut(&id).unwrap();
@@ -670,6 +683,71 @@ impl Fake {
                                             c2.status = "running".into();
                                             scope(&id, Some(true), knobs_now.scopes_hidden);
                                         }
+                                        // The self-test writes its answer
+                                        // to its `--out` (4.3-G).
+                                        "selftest" => {
+                                            let args = c.body["command"].as_array().unwrap();
+                                            let log_in = args[2].as_str().unwrap();
+                                            let file = log_in
+                                                .strip_prefix(&format!("{DATA_ROOT}/logs/"))
+                                                .unwrap();
+                                            if let Some(says) = &knobs_now.selftest_says {
+                                                let mut interpreters = Vec::new();
+                                                let mut tools = Vec::new();
+                                                let mut it = args.iter().skip(3);
+                                                while let (Some(flag), Some(path)) =
+                                                    (it.next(), it.next())
+                                                {
+                                                    let ran = json!({
+                                                        "path": path, "ran": true, "status": 0,
+                                                        "output": if flag == "--tool" {
+                                                            "uv 0.8.0"
+                                                        } else {
+                                                            says.as_str()
+                                                        },
+                                                    });
+                                                    if flag == "--tool" {
+                                                        tools.push(ran);
+                                                    } else {
+                                                        interpreters.push(ran);
+                                                    }
+                                                }
+                                                let answer = json!({
+                                                    "os_release": {"ID": "debian", "VERSION_ID": "12"},
+                                                    "arch": knobs_now.selftest_arch,
+                                                    "interpreters": interpreters,
+                                                    "tools": tools,
+                                                });
+                                                std::fs::write(
+                                                    logs.join(file),
+                                                    format!("{answer}\n"),
+                                                )
+                                                .unwrap();
+                                            }
+                                            c2.status = "exited".into();
+                                            c2.exit_code = if knobs_now.selftest_says.is_some() {
+                                                0
+                                            } else {
+                                                127
+                                            };
+                                            built = Some(c.name.clone());
+                                        }
+                                        "build" => {
+                                            let step = c
+                                                .name
+                                                .rsplit('-')
+                                                .next()
+                                                .and_then(|n| n.parse::<usize>().ok());
+                                            c2.status = "exited".into();
+                                            c2.exit_code = if step.is_some()
+                                                && step == knobs_now.build_fails_at
+                                            {
+                                                1
+                                            } else {
+                                                0
+                                            };
+                                            built = Some(c.name.clone());
+                                        }
                                         _ => {
                                             c2.status = "exited".into();
                                             c2.exit_code = 0;
@@ -685,6 +763,7 @@ impl Fake {
                                     }
                                 }
                                 world.probes_started.extend(started);
+                                world.builds_started.extend(built);
                                 // Maintenance of the spaces' data
                                 // directories, as the shim would answer.
                                 if let Some(args) = maint {
@@ -1074,6 +1153,14 @@ impl Place {
             },
             keys_dir: r.join("keys"),
             observe: false,
+            builds: openseat_exec::env::BuildSettings {
+                backend: "podman".into(),
+                ..openseat_exec::env::BuildSettings::default()
+            },
+            slots: openseat_exec::env::BuildSlots::new(2),
+            build_limits: openseat_exec::podman::kind::build_limits(
+                &openseat_types::config::BuildsConfig::default(),
+            ),
         };
         let bundle = r.join("bundle");
         std::fs::create_dir(&bundle).unwrap();
@@ -3019,4 +3106,392 @@ async fn the_second_look_finds_a_container_running_as_the_space_and_a_directory_
     assert!(e.message.contains("still name its host id"), "{e}");
     place.fake.set(|k| k.appears_during_removal = None);
     backend.remove_space(space).await.unwrap();
+}
+
+// ---------------------------------------------------------------------
+// Images and environments (4.3-G)
+
+/// The place's image with a Python 3.12 and uv, as `[[images]]` gives it.
+fn with_python_image(place: &mut Place) {
+    let image = &mut place.settings.images[0];
+    image.python = vec![openseat_types::config::Interpreter {
+        version: "3.12".into(),
+        path: "/usr/bin/python3.12".into(),
+    }];
+    image.tools = BTreeMap::from([("uv".to_owned(), PathBuf::from("/opt/uv"))]);
+}
+
+fn started_of(place: &Place) -> Vec<String> {
+    place.fake.world.lock().unwrap().builds_started.clone()
+}
+
+fn bodies_of(place: &Place, role: &str) -> Vec<Value> {
+    place
+        .fake
+        .bodies()
+        .into_iter()
+        .filter(|b| b["labels"][ROLE_LABEL] == role)
+        .collect()
+}
+
+/// [4.3-G] `images()`: the reference resolved to an id, the id examined
+/// by a self-test container (no network, the probes' id, the Hub's and
+/// the maker's labels, `shim selftest --out` with each interpreter and
+/// tool), its platform from the answer; once per id in a process.
+#[tokio::test]
+async fn an_image_is_resolved_and_self_tested_once() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let found = backend.images().await.unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    let image = &found[0];
+    assert_eq!(
+        image.state,
+        openseat_types::api::images::ImageState::Usable,
+        "{image:?}"
+    );
+    assert_eq!(image.id.as_deref().map(str::len), Some(64));
+    let platform = image.platform.clone().unwrap();
+    assert_eq!(
+        (platform.os.as_str(), platform.os_version.as_str()),
+        ("debian", "12")
+    );
+    assert_eq!(platform.arch, std::env::consts::ARCH);
+    assert_eq!(image.interpreters.python.len(), 1);
+    let tests = bodies_of(&place, "selftest");
+    assert_eq!(tests.len(), 1);
+    let body = &tests[0];
+    assert_eq!(body["netns"]["nsmode"], "none");
+    assert_ne!(body["user"], "0:0");
+    assert!(
+        body["labels"][HUB_LABEL]
+            .as_str()
+            .unwrap()
+            .starts_with("hub-")
+    );
+    assert!(body["labels"]["openseat.maker"].is_string());
+    let command: Vec<&str> = body["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    assert_eq!(command[..2], ["selftest", "--out"]);
+    assert!(command.contains(&"/usr/bin/python3.12"), "{command:?}");
+    assert!(command.contains(&"/opt/uv/uv"), "{command:?}");
+    // Its directory and log are gone, and it is deleted.
+    assert!(
+        place
+            .fake
+            .alive_names()
+            .iter()
+            .all(|n| !n.contains("selftest"))
+    );
+    // Asked again: no second self-test.
+    backend.images().await.unwrap();
+    assert_eq!(bodies_of(&place, "selftest").len(), 1);
+}
+
+/// [4.3-G] An image whose interpreter reports another version, or whose
+/// self-test gives no answer, is `unusable` with the reason; one the
+/// runtime does not hold has no id, and no self-test runs for it.
+#[tokio::test]
+async fn an_image_that_fails_its_self_test_is_unusable() {
+    if as_root() {
+        return;
+    }
+    use openseat_types::api::images::ImageState;
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    place
+        .fake
+        .set(|k| k.selftest_says = Some("Python 3.11.2".into()));
+    let backend = established(&place).await;
+    let found = backend.images().await.unwrap();
+    assert_eq!(found[0].state, ImageState::Unusable);
+    assert!(
+        found[0].reason.as_deref().unwrap().contains("3.11.2"),
+        "{found:?}"
+    );
+
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    place.fake.set(|k| k.selftest_says = None);
+    let backend = established(&place).await;
+    let found = backend.images().await.unwrap();
+    assert_eq!(found[0].state, ImageState::Unusable);
+    assert!(
+        found[0].reason.as_deref().unwrap().contains("shim"),
+        "{found:?}"
+    );
+
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    place.fake.set(|k| k.selftest_arch = "riscv64".into());
+    let backend = established(&place).await;
+    let found = backend.images().await.unwrap();
+    assert!(
+        found[0].reason.as_deref().unwrap().contains("riscv64"),
+        "{found:?}"
+    );
+
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    place.fake.set(|k| k.image_missing = true);
+    let found = backend.images().await.unwrap();
+    assert_eq!(found[0].id, None);
+    assert_eq!(found[0].state, ImageState::Unusable);
+    assert!(bodies_of(&place, "selftest").is_empty());
+}
+
+/// The plan of the fixture's `uv.lock` in the place's image.
+async fn planned(
+    place: &Place,
+    backend: &kind::PodmanBackend,
+    space: SpaceId,
+) -> openseat_exec::backend::EnvironmentSpec {
+    use openseat_exec::backend::Environments;
+    let found = backend.images().await.unwrap().remove(0);
+    let bundle = place.root.path().join("env-bundle");
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/uv/uv.lock"),
+        bundle.join("uv.lock"),
+    )
+    .unwrap();
+    let image = openseat_exec::ImageUse {
+        backend: place.settings.name.clone(),
+        id: found.id.clone().unwrap(),
+        platform: found.platform.clone().unwrap(),
+        interpreters: found.interpreters.clone(),
+        tools: found.tools.clone(),
+        r_platform: None,
+    };
+    let plan = openseat_types::plan::EnvironmentPlan::PythonUv {
+        lockfile: "uv.lock".into(),
+        python: None,
+    };
+    backend
+        .plan_on_image(&plan, &bundle, space, &[], "b", &image)
+        .unwrap()
+}
+
+/// [4.3-G] A Python environment is built in its image: build containers
+/// of a build id (no network, the build's own id from `build_uids`, the
+/// Hub's labels, `shim relay` to the proxy's socket in `b/<build>`), the
+/// environment's tree the build's while it runs, `finish-build` after the
+/// last step, the Hub's record; a second prepare reuses it, and its
+/// removal removes the record and the tree.
+#[tokio::test]
+async fn a_python_environment_is_built_in_its_image() {
+    if as_root() {
+        return;
+    }
+    use openseat_exec::backend::Environments;
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let space = SpaceId::new();
+    place.records.add_space(space);
+    let spec = planned(&place, &backend, space).await;
+    assert_eq!(spec.image.as_deref().map(str::len), Some(64));
+    assert_eq!(spec.interpreter.path, Path::new("/usr/bin/python3.12"));
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let heard = lines.clone();
+    let sink =
+        openseat_exec::backend::LogSink::new(move |l| heard.lock().unwrap().push(l.to_owned()));
+    let made = backend.prepare(spec.clone(), sink.clone()).await.unwrap();
+    assert!(!made.reused);
+    assert!(made.path.ends_with(&spec.key));
+    let builds = bodies_of(&place, "build");
+    assert_eq!(builds.len(), 2, "uv venv and uv sync");
+    assert_eq!(
+        started_of(&place)
+            .iter()
+            .filter(|n| n.starts_with("openseat-build-"))
+            .count(),
+        2
+    );
+    let (first, last) = place.settings.podman.build_uids;
+    for body in &builds {
+        assert_eq!(body["netns"]["nsmode"], "none");
+        assert_eq!(body["user"], format!("{first}:{first}"));
+        assert!(first <= last);
+        assert_eq!(body["labels"]["openseat.build"], spec.build_id.to_string());
+        let command: Vec<&str> = body["command"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        assert_eq!(command[0], "relay");
+        assert!(
+            command[2].starts_with(&format!("{RUN_ROOT}/b/")),
+            "{command:?}"
+        );
+        assert!(command.contains(&"/opt/uv/uv"), "{command:?}");
+    }
+    // `uv venv` makes the environment at its place in the kind's tree,
+    // which the build mounts writable.
+    let venv = builds[0]["command"].to_string();
+    assert!(
+        venv.contains(&format!("{DATA_ROOT}/data/envs/{}", spec.key)),
+        "{venv}"
+    );
+    // Maintenance made the trees and finished the environment.
+    let maint: Vec<String> = bodies_of(&place, "maint")
+        .iter()
+        .map(|b| b["command"].to_string())
+        .collect();
+    assert!(
+        maint.iter().any(|c| c.contains("finish-build")),
+        "{maint:?}"
+    );
+    assert!(maint.iter().any(|c| c.contains("\"unpack\"")), "{maint:?}");
+    // Everything of the build is gone, but the environment and its record.
+    let records = place.root.path().join("hub-data/podman-envs");
+    assert!(records.join(format!("{}.json", spec.key)).is_file());
+    assert!(!records.join(format!("building-{}.json", spec.key)).exists());
+    assert!(
+        std::fs::read_dir(&place.trees.run_b)
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    assert!(
+        place
+            .fake
+            .alive_names()
+            .iter()
+            .all(|n| !n.starts_with("openseat-build-"))
+    );
+    assert!(!lines.lock().unwrap().is_empty());
+    assert_eq!(backend.platform_changed(&spec.key), Some(false));
+    // Reused.
+    let again = backend.prepare(spec.clone(), sink).await.unwrap();
+    assert!(again.reused);
+    assert_eq!(bodies_of(&place, "build").len(), 2);
+    // Removed: the record goes, and maintenance removes the tree.
+    backend.remove(&spec.key, None).await.unwrap();
+    assert!(!records.join(format!("{}.json", spec.key)).exists());
+    assert_eq!(backend.platform_changed(&spec.key), None);
+    let removes = bodies_of(&place, "maint")
+        .iter()
+        .filter(|b| b["command"].to_string().contains(&spec.key))
+        .filter(|b| b["command"].to_string().contains("\"remove\""))
+        .count();
+    assert!(removes >= 1);
+}
+
+/// [4.3-G] A failed step: `restore.package_build_failed`, and nothing of
+/// the build is left: no record, no note, no container, its trees
+/// removed by maintenance.
+#[tokio::test]
+async fn a_failed_build_leaves_nothing() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let space = SpaceId::new();
+    place.records.add_space(space);
+    let spec = planned(&place, &backend, space).await;
+    place.fake.set(|k| k.build_fails_at = Some(1));
+    let e = backend
+        .prepare(spec.clone(), openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::RestorePackageBuildFailed, "{e}");
+    let records = place.root.path().join("hub-data/podman-envs");
+    assert!(!records.join(format!("{}.json", spec.key)).exists());
+    assert!(!records.join(format!("building-{}.json", spec.key)).exists());
+    assert!(
+        place
+            .fake
+            .alive_names()
+            .iter()
+            .all(|n| !n.starts_with("openseat-build-"))
+    );
+    assert!(
+        std::fs::read_dir(&place.trees.run_b)
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    // The next build takes the same id again.
+    place.fake.set(|k| k.build_fails_at = None);
+    backend
+        .prepare(spec, openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap();
+    let (first, _) = place.settings.podman.build_uids;
+    assert!(
+        bodies_of(&place, "build")
+            .iter()
+            .all(|b| b["user"] == format!("{first}:{first}"))
+    );
+}
+
+/// [4.3-G] A `podman` backend plans on an image only; an R environment
+/// is refused with `backend.image_unusable` until the R image exists
+/// (C108); a spec without image is refused before anything is made.
+#[tokio::test]
+async fn plans_without_an_image_and_r_are_refused() {
+    if as_root() {
+        return;
+    }
+    use openseat_exec::backend::Environments;
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let space = SpaceId::new();
+    let plan = openseat_types::plan::EnvironmentPlan::PythonUv {
+        lockfile: "uv.lock".into(),
+        python: None,
+    };
+    let e = backend.plan(&plan, &place.bundle, space).unwrap_err();
+    assert_eq!(
+        openseat_exec::error::Error::of(&e),
+        Some(openseat_exec::error::Error::Unsupported),
+        "{e}"
+    );
+    let image = openseat_exec::ImageUse {
+        backend: place.settings.name.clone(),
+        id: "a".repeat(64),
+        platform: openseat_exec::env::Platform {
+            os: "debian".into(),
+            os_version: "12".into(),
+            arch: std::env::consts::ARCH.into(),
+        },
+        interpreters: Default::default(),
+        tools: BTreeMap::new(),
+        r_platform: None,
+    };
+    let r = openseat_types::plan::EnvironmentPlan::RRenv {
+        lockfile: "renv.lock".into(),
+        r: None,
+    };
+    let e = backend
+        .plan_on_image(&r, &place.bundle, space, &[], "b", &image)
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendImageUnusable, "{e}");
+    let mut spec = planned(&place, &backend, space).await;
+    spec.image = None;
+    let creates = place.fake.bodies().len();
+    let e = backend
+        .prepare(spec, openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        openseat_exec::error::Error::of(&e),
+        Some(openseat_exec::error::Error::Unsupported),
+        "{e}"
+    );
+    assert_eq!(place.fake.bodies().len(), creates);
 }

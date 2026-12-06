@@ -34,6 +34,7 @@ pub mod deploy_log;
 pub mod deployment;
 pub mod follower;
 pub mod foreign;
+pub mod images;
 pub mod moving;
 pub mod outbox;
 pub mod output;

@@ -1,10 +1,14 @@
 //! `shim selftest`: what an image is, as the Hub records it (C81).
 //!
 //! ```text
-//! shim selftest [--interpreter <path>...] [--tool <path>...]
+//! shim selftest [--out <file>] [--interpreter <path>...] [--tool <path>...]
 //! ```
 //!
-//! Prints one JSON object on standard output: the image's `os-release`
+//! Prints one JSON object on standard output, or appends it as one line
+//! to `--out`'s file (opened with `O_WRONLY | O_APPEND | O_NOFOLLOW`, as
+//! `probe` does: a self-test container's log driver is `none`, so the Hub
+//! reads the answer from a file of its own that the container has
+//! mounted, 4.3-G). The object holds the image's `os-release`
 //! (`/etc/os-release`, else `/usr/lib/os-release`; each only as a regular
 //! file, not through a link, and within 10 s), the architecture, and
 //! for each interpreter and tool what `<path> --version` printed (the
@@ -270,6 +274,14 @@ fn version(path: &OsString) -> String {
 pub fn run(args: &[OsString]) -> u8 {
     let mut interpreters = Vec::new();
     let mut tools = Vec::new();
+    let mut out = None;
+    let args = match args {
+        [flag, file, rest @ ..] if flag == "--out" => {
+            out = Some(file.clone());
+            rest
+        }
+        _ => args,
+    };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let list = match flag.to_str() {
@@ -277,7 +289,7 @@ pub fn run(args: &[OsString]) -> u8 {
             Some("--tool") => &mut tools,
             _ => {
                 eprintln!(
-                    "openseat-shim: `selftest` takes `--interpreter <path>` and `--tool <path>`, not `{}`",
+                    "openseat-shim: `selftest` takes `--out <file>` first, then `--interpreter <path>` and `--tool <path>`, not `{}`",
                     flag.to_string_lossy()
                 );
                 return 2;
@@ -289,6 +301,20 @@ pub fn run(args: &[OsString]) -> u8 {
         };
         list.push(path.clone());
     }
+    // The file is opened before anything runs, so that a wrong one ends
+    // the self-test at once.
+    let out = match out.as_ref().map(open_out).transpose() {
+        Ok(out) => out,
+        Err(e) => {
+            eprintln!(
+                "openseat-shim: cannot open {} for the self-test's answer: {e}",
+                out.as_deref()
+                    .map(|o| o.to_string_lossy())
+                    .unwrap_or_default()
+            );
+            return 1;
+        }
+    };
     // What a `--version` leaves behind becomes this process's child, so
     // that it can be ended (`sweep`).
     sweep::become_reaper();
@@ -298,12 +324,32 @@ pub fn run(args: &[OsString]) -> u8 {
         .collect();
     let interpreters: Vec<String> = interpreters.iter().map(version).collect();
     let tools: Vec<String> = tools.iter().map(version).collect();
-    println!(
-        "{{\"os_release\":{{{}}},\"arch\":{},\"interpreters\":[{}],\"tools\":[{}]}}",
+    let line = format!(
+        "{{\"os_release\":{{{}}},\"arch\":{},\"interpreters\":[{}],\"tools\":[{}]}}\n",
         release.join(","),
         json::string(std::env::consts::ARCH),
         interpreters.join(","),
         tools.join(",")
     );
+    match out {
+        Some(mut file) => {
+            use std::io::Write;
+            if let Err(e) = file.write_all(line.as_bytes()) {
+                eprintln!("openseat-shim: cannot write the self-test's answer: {e}");
+                return 1;
+            }
+        }
+        None => print!("{line}"),
+    }
     0
+}
+
+/// Opens `--out`'s file for appending, never following a link.
+fn open_out(path: &OsString) -> std::io::Result<std::fs::File> {
+    let fd = rustix::fs::open(
+        path.as_os_str(),
+        OFlags::WRONLY | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok(std::fs::File::from(fd))
 }

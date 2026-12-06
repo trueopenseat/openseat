@@ -6474,3 +6474,60 @@ The `podman` kind after its first review (C134).
   - `the_result_file_and_systemds_record_give_one_answer` has three stops.
   - `a_run_stopped_from_outside_is_lost_and_not_failed_by_a_signal` now
     expects "stopped by a signal".
+
+### Stage 4, piece 4.3-G: images and environments on `podman`
+
+- **Images.**
+  - The `podman` kind reports its `[[images]]` entries in the order of
+    the configuration. An image the runtime user's storage does not hold
+    has no id and is unusable; nothing is ever pulled.
+  - Each image id is self-tested once per Hub process: a container named
+    `openseat-probe-selftest-<hex>` runs `shim selftest` as the probe id,
+    with no network and small limits. The image passes when its system
+    has the host's architecture, each configured interpreter reports the
+    configured version and each tool runs.
+  - `shim selftest` now takes `--out <file>` first and writes its answer
+    there as one line. It prints nothing.
+  - The Hub records each image it is told of, at its start and at each
+    deployment to a backend with images.
+- **The choice of an image (§4).**
+  - `[backend] image` names the image; a name no entry has is
+    `backend.image_unknown`.
+  - Otherwise the first usable image, in the order of the configuration,
+    with an interpreter for the bundle's lockfile or `[runtime]`. None:
+    `restore.interpreter_unavailable`.
+  - An unusable image is `backend.image_unusable`; one not in the
+    runtime's storage is `backend.image_missing`.
+  - The version records the image's id. Its instances' specs carry it,
+    and the API's versions and deployments show it.
+  - A backend without images chooses none, and `[backend] image` has no
+    effect there.
+- **Environments on `podman`.**
+  - A Python environment is planned on the image's interpreters and its
+    `uv` tool, and built in place in the image: one build container per
+    step, as a build id, with no network but a relay to the Hub's build
+    proxy through a socket.
+  - Maintenance finishes the tree read-only and gives it to the runtime
+    id. The record is kept in `podman-envs/<key>.json`. A build that
+    fails leaves nothing.
+  - R is refused with `backend.image_unusable`. Content types' build
+    steps are refused on this kind.
+  - The protections of builds are now derived from those of instances,
+    and no longer reported as pending.
+- Tests:
+  - New in `crates/openseat-deploy/tests/images.rs`: six tests of the
+    choice.
+  - New in `crates/openseat-exec/tests/podman_fake.rs`:
+    `an_image_is_resolved_and_self_tested_once`,
+    `an_image_that_fails_its_self_test_is_unusable`,
+    `a_python_environment_is_built_in_its_image`,
+    `a_failed_build_leaves_nothing`,
+    `plans_without_an_image_and_r_are_refused`.
+  - New in `crates/openseat-exec/tests/podman_conformance.rs`, for a real
+    Podman: `images_and_a_python_build_on_the_real_podman`. The research
+    script `tests/research/podman-43f.sh` has a new section `ENV` for it.
+  - New in `crates/openseat-shim/tests/exec.rs`:
+    `selftest_writes_its_answer_to_its_out_file`.
+  - `the_attempts_make_the_declarations` now expects the builds'
+    protections derived from the instances', not pending.
+  - The test image installs `uv` at `/opt/uv/uv`.

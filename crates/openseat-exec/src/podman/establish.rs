@@ -28,7 +28,7 @@
 //!
 //! `survives_hub_restart` is derived: the containers are the runtime
 //! user's, under its manager, and the Hub is not their parent. Builds'
-//! protections stay `Pending` until builds exist (4.3-G).
+//! protections are derived from the instances' ([`builds_of`], 4.3-G).
 //!
 //! An allowed network that reaches anything makes `network_policy`
 //! `Missing` (item 8 of section 12 of the review of 4.3-E's fixes) and
@@ -694,7 +694,6 @@ fn attempt(result: Option<&Value>, refused_by: &[&str]) -> (ProbeOutcome, String
 /// attempt was refused, `Missing` when one succeeded, `Pending` when one
 /// could not be judged or made, and none at all `Pending`.
 pub fn reports(attempts: &[ProbeCheck]) -> Vec<ProtectionReport> {
-    let builds = Established::pending("builds run on this kind from piece 4.3-G on");
     Protection::ALL
         .into_iter()
         .map(|protection| {
@@ -717,13 +716,29 @@ pub fn reports(attempts: &[ProbeCheck]) -> Vec<ProtectionReport> {
             } else {
                 Established::Tested
             };
+            let builds = builds_of(&instances);
             ProtectionReport {
                 protection,
                 instances,
-                builds: builds.clone(),
+                builds,
             }
         })
         .collect()
+}
+
+/// What builds have of a protection (piece 4.3-G): a build container is
+/// made by the same body as an instance's, with the build's own id and no
+/// network (the proxy is its only way out, C8), so it has what the probes
+/// found the instances have. A protection the instances lack, or that is
+/// not decided, is the same for builds.
+pub fn builds_of(instances: &Established) -> Established {
+    match instances {
+        Established::Tested | Established::Derived { .. } => Established::Derived {
+            from: "a build container is made by the same body as an instance's, with the                    build's own id and no network; the probes tested the instances'"
+                .into(),
+        },
+        other => other.clone(),
+    }
 }
 
 /// Every protection pending, with `why`.
@@ -1566,10 +1581,24 @@ mod tests {
             of(Protection::SurvivesHubRestart).instances,
             Established::Derived { .. }
         ));
-        assert!(
-            r.iter()
-                .all(|x| matches!(x.builds, Established::Pending { .. }))
-        );
+        // [4.3-G] Builds have what the instances have: derived where the
+        // instances' was tested or derived, the same where it is not.
+        assert!(matches!(
+            of(Protection::FsIsolation).builds,
+            Established::Derived { .. }
+        ));
+        assert!(matches!(
+            of(Protection::SurvivesHubRestart).builds,
+            Established::Derived { .. }
+        ));
+        assert!(matches!(
+            of(Protection::DistinctIdentity).builds,
+            Established::Missing { .. }
+        ));
+        assert!(matches!(
+            of(Protection::PeerIsolation).builds,
+            Established::Pending { .. }
+        ));
     }
 
     /// [C137(6)] Each branch of the memory probe's verdict. Mutations
