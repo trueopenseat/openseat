@@ -6249,6 +6249,18 @@ The `podman` kind after its first review (C134).
   Tested with the rules before NET, names what NET reached, and narrows
   the delegation to `pids` for DELEGATE (systemd 252 and later delegate
   the three controllers by default).
+- After the third run on a real Podman (C135): NET removed only the
+  manager's drop-in of the address rules; the set-up puts them on the
+  runtime user's slice too, which still filtered, so the probe could not
+  reach anything. The script now removes both drop-ins, stops and starts
+  the manager and the slice, prints the rules in force on each unit above
+  the containers for both halves, and runs the suite's new test
+  `the_allowed_network_is_judged_as_the_rules_say` with
+  `OPENSEAT_PODMAN_EXPECT_REACH=none` (rules in force) and `=reach` (rules
+  removed: a listener of the Hub reached, `allow` refused). The allowed
+  network's verdict names each target and what it got. The real-Podman
+  test's backend tells its records of each space before a start, as the
+  Hub's store holds a space before anything of it starts.
 
 ### Run states: changed after their third review and a hosted CI failure (C136)
 
