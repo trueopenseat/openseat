@@ -16,7 +16,6 @@ use crate::copy::{
     ColumnKind, CopyError, Digest, Digester, Row, TableSpec, Target, Value, differences,
 };
 use crate::ident;
-use crate::repo::StoreError;
 use futures_util::TryStreamExt;
 use sqlx::postgres::{PgConnection, PgRow};
 use sqlx::{Connection, Row as _};
@@ -27,6 +26,11 @@ use tokio::sync::mpsc;
 const BEGIN: &str = "BEGIN READ WRITE";
 /// A copy may take longer than a request (C50).
 const NO_STATEMENT_TIMEOUT: &str = "SET LOCAL statement_timeout = 0";
+/// The transaction waits, idle, while the source's side of a large table
+/// is read and digested; the sessions' idle limit (60 s) would end it
+/// (C59(8)). The commit sets the 2 s of a stalled writer again before it
+/// reads the lease (C58(1)).
+const NO_IDLE_LIMIT: &str = "SET LOCAL idle_in_transaction_session_timeout = 0";
 /// References are checked at the end, so that tables are written in any
 /// order (every reference of the schema is deferrable).
 const DEFER_REFERENCES: &str = "SET CONSTRAINTS ALL DEFERRED";
@@ -87,7 +91,7 @@ impl PgStore {
             conn: Some(conn),
         };
         let conn = import.conn();
-        for statement in [BEGIN, NO_STATEMENT_TIMEOUT, DEFER_REFERENCES] {
+        for statement in [BEGIN, NO_STATEMENT_TIMEOUT, NO_IDLE_LIMIT, DEFER_REFERENCES] {
             sql(statement).execute(&mut *conn).await.map_err(failed)?;
         }
         import.refuse_rows().await?;
@@ -96,6 +100,25 @@ impl PgStore {
             sql(statement).execute(&mut *conn).await.map_err(failed)?;
         }
         Ok(import)
+    }
+}
+
+/// What a failed `COMMIT` means. The server's refusal is an answer:
+/// nothing was committed. Any other failure (the connection lost, the
+/// answer not read) leaves the outcome unknown (C59(2)): the server may
+/// have committed before the answer was lost.
+fn commit_failed(e: sqlx::Error) -> CopyError {
+    match e {
+        sqlx::Error::Database(_) => failed(e),
+        other => {
+            let why = map_error(other);
+            tracing::warn!("the copy's commit has no answer: {why}");
+            CopyError::Unknown(format!(
+                "the answer to the copy's commit was lost ({}): the copy may have committed, \
+                 or not",
+                crate::repo::composed_cause(&why.to_string())
+            ))
+        }
     }
 }
 
@@ -216,13 +239,7 @@ impl PgImport {
         let mut conn = self.conn.take().expect("the connection is there");
         let committed = sql(COMMIT).execute(&mut conn).await;
         let _ = conn.close().await;
-        committed.map(|_| ()).map_err(|e| match e {
-            sqlx::Error::Database(_) => failed(e),
-            other => CopyError::Store(StoreError::Unavailable(format!(
-                "outcome unknown: {other} while the commit was under way. The target has rows \
-                 if the copy committed, and none if it did not"
-            ))),
-        })
+        committed.map(|_| ()).map_err(commit_failed)
     }
 
     /// Rolls the transaction back and closes the connection.
@@ -378,5 +395,29 @@ impl Target for PgImport {
             digester.add(&read_row(table, &row).map_err(failed)?);
         }
         Ok(digester.finish())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// C59(2): a commit without an answer is unknown, never "nothing was
+    /// committed"; the server's refusal is an answer.
+    #[test]
+    fn a_commit_without_an_answer_is_unknown() {
+        let lost = commit_failed(sqlx::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "reset by peer at 192.0.2.1",
+        )));
+        let CopyError::Unknown(why) = lost else {
+            panic!("{lost:?}");
+        };
+        assert!(why.contains("may have committed"), "{why}");
+        assert!(!why.contains("192.0.2.1"), "{why}");
+        assert!(!why.contains("nothing was committed"), "{why}");
+        for other in [sqlx::Error::PoolClosed, sqlx::Error::WorkerCrashed] {
+            assert!(matches!(commit_failed(other), CopyError::Unknown(_)));
+        }
     }
 }

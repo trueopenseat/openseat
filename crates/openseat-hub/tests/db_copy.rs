@@ -21,7 +21,7 @@ use openseat_store::testing_postgres::{self as pg, TestDatabase, TestServer};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const ADMIN_PASSWORD: &str = "the administrator's long password";
 const PAGE: &str = "<p>a page copied to PostgreSQL</p>";
@@ -537,7 +537,6 @@ fn a_hub_started_on_the_target_during_a_copy_waits_for_it() {
         ))
         .unwrap();
     hub.launch();
-    let started = Instant::now();
     assert!(
         hub.ended_within(Duration::from_secs(5)).is_none(),
         "the Hub did not wait for the copy:\n{}",
@@ -554,7 +553,6 @@ fn a_hub_started_on_the_target_during_a_copy_waits_for_it() {
         let listens = std::net::TcpStream::connect(("127.0.0.1", hub.port)).is_ok();
         (listens && hub.api("GET", "/api/v1/meta", None, None).status == 200).then_some(())
     });
-    assert!(started.elapsed() >= Duration::from_secs(5));
     assert!(hub.log().contains("waiting up to"), "{}", hub.log());
     serves_the_page(&hub);
     hub.stop();
@@ -630,8 +628,10 @@ fn a_backup_on_postgres_restores_into_a_hub_that_serves_as_before() {
         hub.stop();
         return;
     };
-    let dumped = shell(&dump, &bin, &db);
+    // A shell whose mask lets others read what it writes (C59(6)).
+    let dumped = shell(&format!("umask 022; {dump}"), &bin, &db);
     assert_eq!(dumped.code, 0, "{dump}: {}", dumped.all());
+    assert_eq!(mode(&dir.join("backup.dump")), 0o600);
     hub.stop();
 
     // A new, empty schema owned by the role, then the documented list.
@@ -648,7 +648,18 @@ fn a_backup_on_postgres_restores_into_a_hub_that_serves_as_before() {
     );
     let restored = shell(&restore, &bin, &db);
     assert_eq!(restored.code, 0, "{restore}: {}", restored.all());
+    // The dump holds no row of `leases`: the restored Hub waits for no
+    // holder (C59(6)).
+    let listed = std::fs::read_to_string(&list).unwrap();
+    assert!(listed.contains("TABLE DATA"), "{listed}");
+    assert!(
+        !listed
+            .lines()
+            .any(|line| line.contains("TABLE DATA") && line.contains(" leases ")),
+        "{listed}"
+    );
     hub.start();
+    assert!(!hub.log().contains("waiting up to"), "{}", hub.log());
     serves_the_page(&hub);
     assert_eq!(deployments(&hub, "site"), 1);
     hub.stop();

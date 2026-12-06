@@ -347,6 +347,24 @@ impl PgStore {
         Ok(lease)
     }
 
+    /// The holder of the `hub` lease while it is valid by the server's
+    /// clock; `None` when no one holds it, or its holder's lease ran out
+    /// (C59(4)). Only reads: no holder is displaced.
+    pub async fn hub_holder(&self) -> StoreResult<Option<String>> {
+        let mut conn = self.connection().await?;
+        let row = sql(HOLDER)
+            .bind(HUB_LEASE)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_error)?;
+        Ok(row.and_then(|row| {
+            let holder: String = row.get("holder");
+            let until: i64 = row.get("expires_at");
+            let now: i64 = row.get("now");
+            (until > now).then_some(holder)
+        }))
+    }
+
     /// This store's identity (C56).
     pub fn identity(&self) -> &str {
         &self.inner.identity

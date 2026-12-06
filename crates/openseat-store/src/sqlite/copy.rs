@@ -174,6 +174,14 @@ impl SqliteExport {
         &self.before
     }
 
+    /// Hashes the files again, while the lock is still held: whether they
+    /// are as they were when the database was opened. The copy asks this
+    /// before it commits, and gives the lock up only once its marker is
+    /// final (C59(1)).
+    pub fn unchanged(&self) -> Result<bool, CopyError> {
+        Ok(file_hashes(&self.path)? == self.before)
+    }
+
     /// Closes the database, hashes its files again and gives the lock up.
     /// Whether the files are as they were when it was opened.
     pub async fn finish(mut self) -> Result<bool, CopyError> {

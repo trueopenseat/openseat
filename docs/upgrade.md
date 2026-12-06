@@ -60,7 +60,9 @@ and token is invalid. Keep a backup's `keys/` as secret as the originals.
 
 On PostgreSQL the database is in the server, and `backup` writes the keys,
 `layout_version` and the `[database]` table, and prints the `pg_dump`
-command for the database: see [postgres.md](./postgres.md#backup-and-restore).
+command for the database. That command writes its dump with mode 0600 and
+leaves out the rows of `leases`: see
+[postgres.md](./postgres.md#backup-and-restore).
 
 ## Backup
 
@@ -572,7 +574,10 @@ The move, step by step:
     ```
 
     It prints the number of tables and rows copied, and writes
-    `<data_dir>/database_moved`.
+    `<data_dir>/database_moved`: `pending` before it commits, `final`
+    after. When it says that the answer to its commit was lost, or it was
+    stopped before it ended, run the same command again: it reads the
+    target and settles the marker.
 6.  Put the new configuration in place of the old one, check it, and
     start the Hub:
 
@@ -591,7 +596,8 @@ stopped are adopted as at any restart.
 From now on the SQLite database is no longer the installation's. While
 `database_moved` exists, a Hub, `backup` and `rotate-keys` with the old
 configuration refuse with `storage.database_moved`: a Hub started on the
-old file would split the installation in two.
+old file would split the installation in two. A pending marker refuses
+in the same way, until `db copy` or the Hub on PostgreSQL settles it.
 
 **The way back.** Until the Hub has started on PostgreSQL, go back by
 putting the old configuration in place again and removing

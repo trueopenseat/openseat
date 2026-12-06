@@ -167,6 +167,12 @@ pub async fn open(
                 .map_err(|e| {
                     format!("{e}. If a Hub is running on this data directory, stop it first.")
                 })?;
+            // Again under the lock: a `db copy` that held it until its
+            // marker was written is over now (C59(1)).
+            if let Err(why) = refuse_moved(data_dir) {
+                store.close().await;
+                return Err(why);
+            }
             Opened {
                 store: HubStore::from(store),
                 holding: Holding::start(DatabaseKind::Sqlite, HubHold::File),
@@ -219,8 +225,25 @@ async fn open_postgres(
             .peek_installation()
             .await
             .map_err(|e| store_refusal(&e))?;
-        // A new schema is migrated before the lease, which lives in it.
-        if !peek.tables {
+        if peek.tables {
+            // Read before the lease is taken, so that a data directory of
+            // another installation displaces no holder (C59(4)). During a
+            // `db copy` into the schema its id is the one its migrations
+            // made until the copy commits: a Hub then waits for the copy's
+            // lease, and compares again under its own (C30).
+            if let Err(why) = compare_installation(kept.as_deref(), &peek, data_dir) {
+                let copying = store
+                    .hub_holder()
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|holder| holder.starts_with(crate::db_copy::HOLDER));
+                if !copying {
+                    return Err(why);
+                }
+            }
+        } else {
+            // A new schema is migrated before the lease, which lives in it.
             compare_installation(kept.as_deref(), &peek, data_dir)?;
             store
                 .migrate(now, None)
@@ -254,6 +277,13 @@ async fn open_postgres(
             .peek_installation()
             .await
             .map_err(|e| store_refusal(&e))?;
+        // A copy into this schema that stopped between its commit and its
+        // final marker is settled here, under the lease (C59(1)).
+        if let Ok(Moved::Pending(to)) = moved(data_dir)
+            && to.names(&settings)
+        {
+            settle_pending(data_dir, &to, peek.id.as_deref())?;
+        }
         let adopt = compare_installation(kept.as_deref(), &peek, data_dir)?;
         store
             .migrate(now, adopt.as_deref())
@@ -338,22 +368,183 @@ pub(crate) async fn take(
     }
 }
 
-/// Refuses a data directory that `db copy` moved to PostgreSQL (C48).
+/// Where a `database_moved` marker says the installation went: the
+/// installation's id and the target `db copy` named (C48, C59(1)).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MovedTo {
+    pub installation: String,
+    pub host: String,
+    pub port: u16,
+    pub database: String,
+    pub schema: String,
+}
+
+impl MovedTo {
+    /// Whether `settings` name the database this marker names.
+    #[cfg(feature = "postgres")]
+    pub fn names(&self, settings: &openseat_store::postgres::PgSettings) -> bool {
+        self.host == settings.host
+            && self.port == settings.port
+            && self.database == settings.name
+            && self.schema == settings.schema
+    }
+
+    /// The marker's text, in `state` ("pending" or "final").
+    pub fn marker(&self, state: &str, schema_version: i64) -> String {
+        let quoted = |value: &str| toml::Value::String(value.to_owned()).to_string();
+        format!(
+            "# Written by `openseat-hub db copy`: this installation moved, or is moving, to \
+             PostgreSQL.\n\
+             # \"pending\": written before the copy committed; \"final\": after it committed.\n\
+             state = {}\nmoved_at = {}\nschema_version = {schema_version}\ninstallation = {}\n\
+             host = {}\nport = {}\ndatabase = {}\nschema = {}\n",
+            quoted(state),
+            quoted(
+                &openseat_types::api::Timestamp::from_millis(crate::state::now_ms()).to_string()
+            ),
+            quoted(&self.installation),
+            quoted(&self.host),
+            self.port,
+            quoted(&self.database),
+            quoted(&self.schema),
+        )
+    }
+}
+
+/// What the data directory's `database_moved` says (C48, C59(1)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Moved {
+    /// There is none.
+    No,
+    /// Written by `db copy` before its commit: the copy may have
+    /// committed. Settled by reading the target.
+    Pending(MovedTo),
+    /// The copy committed: the installation is on PostgreSQL.
+    Final(MovedTo),
+}
+
+/// Reads the marker strictly (C59(7)): one that cannot be looked at or
+/// read, anything but a plain file in its place (a dangling link, a
+/// directory), and a text this release does not understand are refused
+/// with the reason, as a marker is.
+pub fn moved(data_dir: &Path) -> Result<Moved, String> {
+    let marker = data_dir.join(MOVED_MARKER);
+    match std::fs::symlink_metadata(&marker) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Moved::No),
+        Err(e) => return Err(format!("{} cannot be looked at: {e}", marker.display())),
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(format!(
+                "{} is not a plain file (a link or a directory is in its place)",
+                marker.display()
+            ));
+        }
+        Ok(_) => {}
+    }
+    let text = std::fs::read_to_string(&marker)
+        .map_err(|e| format!("{} cannot be read: {e}", marker.display()))?;
+    let table: toml::Table = text
+        .parse()
+        .map_err(|_| format!("{} is not a marker this release reads", marker.display()))?;
+    let text_of = |key: &str| {
+        table
+            .get(key)
+            .and_then(toml::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let to = MovedTo {
+        installation: text_of("installation"),
+        host: text_of("host"),
+        port: table
+            .get("port")
+            .and_then(toml::Value::as_integer)
+            .and_then(|port| u16::try_from(port).ok())
+            .unwrap_or(0),
+        database: text_of("database"),
+        schema: text_of("schema"),
+    };
+    match table.get("state").map(|state| state.as_str()) {
+        // A marker without a state is final, as the first markers were.
+        None | Some(Some("final")) => Ok(Moved::Final(to)),
+        Some(Some("pending")) if !to.installation.is_empty() => Ok(Moved::Pending(to)),
+        _ => Err(format!(
+            "{} is not a marker this release reads",
+            marker.display()
+        )),
+    }
+}
+
+/// Refuses a data directory that `db copy` moved to PostgreSQL (C48), or
+/// may have moved (C59(1)), or whose marker cannot be read (C59(7)).
 pub fn refuse_moved(data_dir: &Path) -> Result<(), String> {
     let marker = data_dir.join(MOVED_MARKER);
-    if marker.exists() {
-        return Err(with_code(
-            format!(
-                "{} exists: this installation was moved to PostgreSQL, and the SQLite \
-                 database in {} is no longer its database. Use the configuration with \
-                 [database] kind = \"postgres\"",
-                marker.display(),
-                data_dir.display()
-            ),
-            ErrorCode::StorageDatabaseMoved,
-        ));
+    let refusal = |why: String| with_code(why, ErrorCode::StorageDatabaseMoved);
+    match moved(data_dir) {
+        Ok(Moved::No) => Ok(()),
+        Ok(Moved::Final(_)) => Err(refusal(format!(
+            "{} exists: this installation was moved to PostgreSQL, and the SQLite database in \
+             {} is no longer its database. Use the configuration with [database] kind = \
+             \"postgres\"",
+            marker.display(),
+            data_dir.display()
+        ))),
+        Ok(Moved::Pending(to)) => Err(refusal(format!(
+            "{} says that a `db copy` to the schema {} of the database {} on {} was under way \
+             and may have committed: this installation may have moved to PostgreSQL. Run the \
+             same `db copy` again, which reads the target and settles it, or start the Hub \
+             with the PostgreSQL configuration",
+            marker.display(),
+            to.schema,
+            to.database,
+            to.host
+        ))),
+        Err(why) => Err(refusal(format!(
+            "{why}. It is read as a marker that this installation moved to PostgreSQL. Look at \
+             it; remove it only when no `db copy` moved this installation"
+        ))),
     }
-    Ok(())
+}
+
+/// Settles a pending marker by what the target holds, read under its
+/// lease (C59(1)): when it holds the installation's rows the marker is
+/// made final; otherwise the copy did not commit, and the marker goes.
+/// What the marker says now.
+pub fn settle_pending(
+    data_dir: &Path,
+    to: &MovedTo,
+    target_installation: Option<&str>,
+) -> Result<Moved, String> {
+    let marker = data_dir.join(MOVED_MARKER);
+    if target_installation == Some(to.installation.as_str()) {
+        let version = SqliteStore::schema_version();
+        write_private(&marker, &to.marker("final", version))?;
+        tracing::warn!(
+            "{} was pending, and the target holds this installation: the earlier copy \
+             committed, and the marker is final",
+            marker.display()
+        );
+        Ok(Moved::Final(to.clone()))
+    } else {
+        match std::fs::remove_file(&marker) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{} cannot be removed: {e}", marker.display())),
+        }
+        sync_dir(data_dir);
+        tracing::warn!(
+            "{} was pending, and the target does not hold this installation: the earlier \
+             copy did not commit, and the marker is removed",
+            marker.display()
+        );
+        Ok(Moved::No)
+    }
+}
+
+/// Makes a change to the directory's entries durable.
+pub(crate) fn sync_dir(dir: &Path) {
+    if let Ok(dir) = std::fs::File::open(dir) {
+        let _ = dir.sync_all();
+    }
 }
 
 /// The installation's id the data directory holds, if any. An empty file

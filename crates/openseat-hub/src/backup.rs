@@ -152,7 +152,10 @@ fn shell_word(text: &str) -> String {
 /// The `pg_dump` command that writes the database's copy into `dir`:
 /// the schema alone, in the custom format, with no owner and no rights,
 /// so that it is restored into a schema the role owns. No password: the
-/// tool asks for it, or reads the operator's own password file.
+/// tool asks for it, or reads the operator's own password file. It runs
+/// under `umask 077`, so that the dump has mode 0600 whatever the shell's
+/// mask, and leaves out the rows of `leases`: a restored Hub waits for no
+/// holder that is gone (C59(6)).
 pub fn pg_dump_command(database: &openseat_types::config::DatabaseConfig, dir: &Path) -> String {
     use openseat_types::config::DatabaseTls;
     let mut words = Vec::new();
@@ -181,6 +184,10 @@ pub fn pg_dump_command(database: &openseat_types::config::DatabaseConfig, dir: &
     words.push("--no-privileges".to_owned());
     words.push(format!("--schema={}", shell_word(&database.schema)));
     words.push(format!(
+        "--exclude-table-data={}",
+        shell_word(&format!("{}.leases", database.schema))
+    ));
+    words.push(format!(
         "--host={}",
         shell_word(database.host.as_deref().unwrap_or_default())
     ));
@@ -191,7 +198,7 @@ pub fn pg_dump_command(database: &openseat_types::config::DatabaseConfig, dir: &
         "--file={}",
         shell_word(&dir.join(DUMP_FILE).display().to_string())
     ));
-    words.join(" ")
+    format!("(umask 077 && {})", words.join(" "))
 }
 
 /// The backup on PostgreSQL: the keys, the layout version and the

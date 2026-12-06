@@ -7397,3 +7397,53 @@ point; these are the ones of the lease and the work gate.
   (deploy, `jobs`),
   `a_refusal_of_the_credentials_is_lasting_and_a_lost_connection_is_not`
   (store).
+
+### Stage 5, piece 5.1-D1: changed after its review (C59)
+
+- **Never two databases that both start** (C59(1)). `db copy` writes
+  `database_moved` with `state = "pending"` before it commits, and makes
+  it `final` after. It holds the lock on the SQLite file and the target's
+  lease until the marker is final; the SQLite files are hashed before the
+  commit, with the lock still held (`SqliteExport::unchanged`). A Hub on
+  SQLite looks at the marker again once it holds the lock. A pending
+  marker refuses the old configuration as a final one does. It is
+  settled by reading the target under its lease: by `db copy` run again
+  (final when the target holds the installation, and nothing is copied
+  again; otherwise the marker goes and the copy is made), or by a Hub
+  started with the PostgreSQL configuration and the same data directory.
+  The marker now names the installation's id and the target's port.
+- **An unknown commit is said as unknown** (C59(2)). A `COMMIT` whose
+  answer was lost is `CopyError::Unknown`: the message says that the copy
+  may have committed, or not, and to run the command again; the marker
+  stays pending. A commit the server refused removes the pending marker,
+  and says that nothing was committed.
+- **The data directory is compared before a holder is displaced**
+  (C59(4)). On a schema with tables a starting Hub compares the
+  installation's id by a read before it takes the lease, and refuses a
+  data directory of another installation without ending the holder's
+  sessions. Only while the lease's holder is a `db copy`
+  (`PgStore::hub_holder`) does it wait, and compare again under the
+  lease.
+- **A backup holds nothing readable by others and no lease** (C59(6)).
+  The printed `pg_dump` command runs under `umask 077` and leaves out the
+  rows of `leases` (`--exclude-table-data`).
+- **The marker is read strictly** (C59(7)): one that cannot be read, or
+  a dangling link or a directory in its place, refuses with
+  `storage.database_moved` and the reason.
+- **The copy's transaction has no idle limit** (C59(8)) while the source
+  of a large table is read; the commit sets the 2 s of a stalled writer
+  again before it reads the lease.
+- Tests (C59(9)), in the Hub's library, on PostgreSQL:
+  `a_copy_stopped_after_its_commit_leaves_the_old_database_refused`,
+  `a_hub_on_the_target_settles_a_pending_marker`,
+  `a_commit_whose_answer_is_lost_is_settled_by_running_the_copy_again`,
+  `a_lease_lost_during_the_import_commits_nothing_and_leaves_no_marker`,
+  `a_hub_started_during_the_command_s_copy_waits_and_starts_on_the_copy`,
+  `a_hub_of_another_installation_displaces_no_holder`; and
+  `a_marker_that_cannot_be_read_refuses`. In the store:
+  `a_commit_without_an_answer_is_unknown`. `tests/db_copy.rs`: the
+  backup's dump has mode 0600 under a mask of 022, holds no row of
+  `leases`, and the restored Hub waits for no holder; the always-true
+  check of 5 seconds is gone from the test of a Hub started during a
+  copy.
+- Docs: `postgres.md`, `upgrade.md`, `cli.md`, `troubleshooting.md`.

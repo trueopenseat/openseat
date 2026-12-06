@@ -1120,6 +1120,9 @@ pub enum CopyError {
     InUse(String),
     /// The database failed.
     Store(StoreError),
+    /// The commit was sent and its answer was lost (stage 5, C59(2)): the
+    /// copy may have committed, or not. Only a read of the target tells.
+    Unknown(String),
 }
 
 impl From<StoreError> for CopyError {
@@ -1131,7 +1134,9 @@ impl From<StoreError> for CopyError {
 impl fmt::Display for CopyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            CopyError::Refused(why) | CopyError::InUse(why) => f.write_str(why),
+            CopyError::Refused(why) | CopyError::InUse(why) | CopyError::Unknown(why) => {
+                f.write_str(why)
+            }
             CopyError::Store(e) => e.fmt(f),
         }
     }

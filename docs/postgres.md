@@ -239,7 +239,8 @@ gives the whole move step by step. The copy:
     lease with the holder `db-copy`, without waiting: it refuses with
     `storage.database_in_use` while a Hub holds it, and a Hub started on
     the schema during the copy waits for it. It renews the lease as a Hub
-    does, and gives it up at the end;
+    does, and gives it up at the end. When the lease cannot be taken
+    because a writer stalled, it asks again for up to 5 seconds;
 3.  refuses a source or a target at another schema version than the
     release's, a target with rows (the two counters at their first value,
     the schema's own installation id and its lease aside), and tables or
@@ -252,18 +253,51 @@ gives the whole move step by step. The copy:
     a flag that is not 0 or 1 are refused, naming the table, the column
     and the row's id; nothing is written;
 5.  reads every table back from both sides, in the order of its key, and
-    compares the number of rows and a SHA-256 over the values. It commits
-    only when all are equal, and only while it holds the lease;
-6.  hashes the SQLite files again: they must not have changed. Then it
-    writes `<data_dir>/database_moved` (mode 0600): the time, the schema
-    version and the target's host, database and schema.
+    compares the number of rows and a SHA-256 over the values. The
+    transaction has no idle limit while the source's side of a large
+    table is read;
+6.  hashes the SQLite files again: they must not have changed;
+7.  writes `<data_dir>/database_moved` (mode 0600) with `state =
+    "pending"`, the time, the schema version, the installation's id and
+    the target's host, port, database and schema. Then it commits, only
+    when every count and digest is equal, and only while it holds the
+    lease. Then it makes the marker `state = "final"`;
+8.  only then gives up the lock on the SQLite file and the target's
+    lease.
 
-While `database_moved` exists, a Hub with the old configuration refuses
+So from before the commit on, a Hub with the old configuration refuses
 to start, and `backup` and `rotate-keys` with it refuse, with
-`storage.database_moved`; `check` reports it. The installation's id moves
-with the data: a Hub on PostgreSQL with the same data directory finds the
-id it knows. A failed copy commits nothing, says why, and can be run
-again; it has written nothing to the SQLite file.
+`storage.database_moved`; `check` reports it. A Hub on SQLite looks at
+the marker again once it holds the lock on the file. A marker that
+cannot be read, or anything but a plain file in its place (a dangling
+link, a directory), is refused in the same way, with the reason.
+
+The installation's id moves with the data: a Hub on PostgreSQL with the
+same data directory finds the id it knows. A copy that fails before its
+commit commits nothing, removes the pending marker, says why, and can be
+run again; it has written nothing to the SQLite file.
+
+**A pending marker** is left when the command stopped between the
+marker and the end (a kill, a lost power supply, a full disk), and when
+the answer to the commit was lost. In the second case the command says
+that the copy may have committed, or not; it never says that nothing was
+committed. A pending marker is settled by reading the target, under its
+lease:
+
+*   run the same `db copy` again. When the target holds this
+    installation, the marker is made final and nothing is copied again.
+    Otherwise the marker is removed and the copy is made;
+*   or start the Hub with the PostgreSQL configuration and the same data
+    directory: it settles the marker the same way before it migrates.
+
+Until it is settled, a Hub with the old configuration refuses to start.
+
+**A Hub started with a data directory of another installation** is
+refused by a read made before it takes the lease, so it does not end the
+sessions of the Hub that holds it, also when that Hub's lease ran out.
+Only while the lease's holder is a `db copy` does a Hub whose
+installation's id differs wait for the lease, and compare the ids again
+once it holds it.
 
 Runs and deployments in progress when the Hub stopped are copied as they
 are, and the first start on PostgreSQL treats them as any start treats
@@ -285,6 +319,13 @@ configuration and no password. Run it as the operator; `pg_dump` asks for
 the role's password, or reads it from the operator's own password file.
 Its version must be the server's or newer. The dump is consistent while
 the Hub runs.
+
+The printed command runs `pg_dump` under `umask 077`, so `backup.dump`
+has mode 0600 too, whatever the shell's mask: it holds every user's data
+and the sealed secrets. Keep it as private as the keys beside it. The
+command leaves out the rows of `leases`: a dump made while the Hub runs
+would otherwise hold that Hub's lease, and a restored Hub would wait for
+a holder that is gone.
 
 To restore, with the Hub stopped:
 

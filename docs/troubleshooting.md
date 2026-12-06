@@ -1184,9 +1184,20 @@ The Hub is configured for SQLite, and the installation was moved to
 PostgreSQL: the file `<data_dir>/database_moved` exists. Starting on the old
 file would split the installation in two, so `serve`, `backup`,
 `rotate-keys` and `db copy` refuse, and `check` reports it. `db copy`
-wrote the file when it committed. The operator points the configuration
-at the PostgreSQL database. To go back to SQLite before anything was
-written to PostgreSQL, the operator removes the file.
+wrote the file before it committed, with `state = "pending"`, and made it
+`final` after the commit. The operator points the configuration at the
+PostgreSQL database. To go back to SQLite before anything was written to
+PostgreSQL, the operator removes the file.
+
+A pending file means that a copy stopped, or lost the answer to its
+commit, and may have committed. The message names the target. The
+operator runs the same `db copy` again, which reads the target and makes
+the file final when the target holds this installation, or removes it
+and copies when it does not; or starts the Hub with the PostgreSQL
+configuration, which settles it the same way. A file that cannot be read,
+or a link or a directory in its place, is refused with this code too,
+with the reason: the operator looks at it, and removes it only when no
+copy moved this installation.
 
 ### `storage.installation_mismatch`
 
