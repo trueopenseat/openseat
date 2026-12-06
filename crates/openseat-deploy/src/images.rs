@@ -276,7 +276,7 @@ pub fn choose_image(
     }
 }
 
-fn unusable(backend: &str, name: &str, reason: Option<&str>) -> Error {
+pub(crate) fn unusable(backend: &str, name: &str, reason: Option<&str>) -> Error {
     Error::new(
         ErrorCode::BackendImageUnusable,
         format!(
@@ -321,6 +321,92 @@ fn no_interpreter(backend: &str, needs: &Needs, rows: &[ImageRow]) -> Error {
             offered.join("; ")
         ),
     )
+}
+
+impl<S: openseat_store::repo::Store + 'static> crate::Deployer<S> {
+    /// `GET /api/v1/admin/images` (§5, piece 4.3-I): each configured image
+    /// of each backend with images, in the order of the configuration,
+    /// with the id its reference resolves to now and its state, and each
+    /// older id recorded under its name that stored versions still need,
+    /// oldest first; each id with how many stored versions are on it and
+    /// how many spaces those belong to. Stage 1's retention of versions
+    /// decides when an id is no longer needed; the kind then removes its
+    /// keep tag. A backend that cannot list its images fails the answer:
+    /// what is not seen is never shown as gone.
+    pub async fn image_list(&self) -> Result<Vec<openseat_types::api::images::ImageInfo>> {
+        use openseat_types::api::images::{ImageIdInfo, ImageInfo};
+        let store = &self.inner.store;
+        let mut out = Vec::new();
+        for (backend, found) in self.inner.backends.images().await {
+            let found = found?;
+            if found.is_empty() {
+                continue;
+            }
+            let rows = store.images(&backend).await?;
+            for image in &found {
+                let current = match &image.id {
+                    Some(id) => {
+                        let (versions, spaces) = store.image_use(id).await?;
+                        let row = rows.iter().find(|r| r.image_id == *id);
+                        let platform = image.platform.clone().or_else(|| {
+                            row.map(|r| Platform {
+                                os: r.os.clone(),
+                                os_version: r.os_version.clone(),
+                                arch: r.arch.clone(),
+                            })
+                        });
+                        let unknown = || "unknown".to_owned();
+                        Some(ImageIdInfo {
+                            id: id.clone(),
+                            state: if image.state == ImageState::Usable && !image.undecided {
+                                ImageState::Usable
+                            } else {
+                                ImageState::Unusable
+                            },
+                            reason: image.reason.clone(),
+                            os: platform.as_ref().map_or_else(unknown, |p| p.os.clone()),
+                            os_version: platform
+                                .as_ref()
+                                .map_or_else(unknown, |p| p.os_version.clone()),
+                            arch: platform.as_ref().map_or_else(unknown, |p| p.arch.clone()),
+                            versions,
+                            spaces,
+                        })
+                    }
+                    None => None,
+                };
+                let mut older = Vec::new();
+                for row in rows.iter().filter(|r| {
+                    r.name == image.name && Some(r.image_id.as_str()) != image.id.as_deref()
+                }) {
+                    let (versions, spaces) = store.image_use(&row.image_id).await?;
+                    if versions == 0 {
+                        continue;
+                    }
+                    older.push(ImageIdInfo {
+                        id: row.image_id.clone(),
+                        state: match row.state {
+                            StoredImageState::Usable => ImageState::Usable,
+                            _ => ImageState::Unusable,
+                        },
+                        reason: row.reason.clone(),
+                        os: row.os.clone(),
+                        os_version: row.os_version.clone(),
+                        arch: row.arch.clone(),
+                        versions,
+                        spaces,
+                    });
+                }
+                out.push(ImageInfo {
+                    name: image.name.clone(),
+                    reference: image.reference.clone(),
+                    current,
+                    older,
+                });
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]

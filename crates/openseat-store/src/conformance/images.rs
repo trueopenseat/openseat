@@ -450,6 +450,12 @@ pub async fn images_gone_and_unused_are_forgotten<S: Store>(store: &S) {
         store.environment(built.id).await.unwrap().unwrap().image_id,
         Some(id('c'))
     );
+    // The ids the kinds keep (piece 4.3-I): a version's and an
+    // environment's, once each.
+    let mut twice = version(&files);
+    twice.image_id = Some(id('b'));
+    store.insert_version(&twice).await.unwrap();
+    assert_eq!(store.images_needed().await.unwrap(), [id('b'), id('c')]);
 
     let gone = store.forget_images("containers", &[id('d')]).await.unwrap();
     assert_eq!(gone, 2);

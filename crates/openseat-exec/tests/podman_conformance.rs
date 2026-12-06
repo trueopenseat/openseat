@@ -1103,3 +1103,360 @@ async fn runs_on_the_real_podman() {
     .await;
     assert!(failed.is_empty(), "the checks that failed: {failed:?}");
 }
+
+/// The gate directory `tests/research/podman-43f.sh` shares with
+/// [`living_with_images_on_the_real_podman`] (`OPENSEAT_PODMAN_GATES`),
+/// and the reference of the image it built twice
+/// (`OPENSEAT_PODMAN_CUJ_IMAGE`, now on its first id; its second id is
+/// tagged `<repository>:next`).
+struct Gates {
+    dir: PathBuf,
+}
+
+impl Gates {
+    /// Says that the test reached `step`, with what the script needs.
+    fn open(&self, step: &str, text: &str) {
+        if let Err(e) = std::fs::write(self.dir.join(step), text) {
+            println!("\nF43-GATE-ERROR|{step}|{e}");
+        }
+    }
+
+    /// Waits until the script opens `step`, polling the file; `Err` after
+    /// ten minutes (the script ends long before). No fixed delay decides
+    /// anything: the poll only waits for the file.
+    async fn wait(&self, step: &str) -> std::result::Result<String, String> {
+        let path = self.dir.join(step);
+        let deadline = std::time::Instant::now() + Duration::from_secs(600);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                return Ok(text);
+            }
+            if std::time::Instant::now() > deadline {
+                return Err(format!(
+                    "the script did not open the gate {}",
+                    path.display()
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+/// [4.3-I] CUJ-C3 on a real Podman: living with an image whose reference
+/// moves. `tests/research/podman-43f.sh` (section LIVE) builds two images
+/// in the job, both `FROM` the test image, the first under
+/// `OPENSEAT_PODMAN_CUJ_IMAGE` and the second under the tag `next` of the
+/// same repository, and takes the steps an operator takes between the
+/// test's gates (`OPENSEAT_PODMAN_GATES`):
+///
+/// 1.  The test: the image's id now is the first (CUJ-OLD-ID). A version
+///     on it is needed (the records say so): housekeeping adds its keep
+///     tag. An instance starts on it. Gate `kept`, with the id.
+/// 2.  The script: the keep tag is on that id (CUJ-KEEP); the reference
+///     moves to the second id; `podman image prune` removes nothing a
+///     version needs (CUJ-PRUNE). Gate `moved`.
+/// 3.  The test: the instance goes on answering (CUJ-CONTINUE); the
+///     image's id now is the second (CUJ-NEWID); a new instance of the
+///     old version starts on the old id (CUJ-OLD-START). As after
+///     `rebuild --image`, only the second id is needed: housekeeping
+///     moves the keep tag (CUJ-REBUILD). Gate `rebuilt`, with both ids.
+/// 4.  The script: the old id's keep tag is gone and the new id has one
+///     (CUJ-UNKEPT); the old id is removed. Gate `gone`.
+/// 5.  The test: with a version that still needs the old id, housekeeping
+///     says it absent and a start on it is `backend.image_missing`
+///     (CUJ-GONE). Every keep tag is removed at the end.
+///
+/// Each check prints its own `F43-CHECK` or `F43-FAILED` line; a check
+/// whose step before it failed says so. Every gate is opened, so the
+/// script never waits on a test that went away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn living_with_images_on_the_real_podman() {
+    use openseat_exec::set::Records;
+    let Some(real) = Real::read() else {
+        return;
+    };
+    let (Some(gates), Some(reference)) = (
+        std::env::var_os("OPENSEAT_PODMAN_GATES"),
+        std::env::var("OPENSEAT_PODMAN_CUJ_IMAGE").ok(),
+    ) else {
+        eprintln!(
+            "skipped: OPENSEAT_PODMAN_GATES and OPENSEAT_PODMAN_CUJ_IMAGE are not set \
+             (tests/research/podman-43f.sh LIVE sets them)"
+        );
+        return;
+    };
+    let gates = Gates {
+        dir: PathBuf::from(gates),
+    };
+    let mut failed: Vec<String> = Vec::new();
+    fn fail(name: &str, why: String, failed: &mut Vec<String>) {
+        println!("\nF43-FAILED|{name}|{}", why.replace('\n', " "));
+        failed.push(name.to_owned());
+    }
+    // The image of the CUJ as a second entry: the first stays the
+    // maintenance image.
+    let mut settings = real.settings.clone();
+    let mut entry = settings.images[0].clone();
+    entry.name = "cuj".into();
+    entry.reference = reference.clone();
+    settings.images.push(entry);
+    let records = real.records.clone();
+    let backend = WithImage {
+        inner: PodmanBackend::installed(settings.clone(), records.clone()),
+        records: records.clone(),
+        image: reference.clone(),
+    };
+    let harness = real.harness();
+    let found_id = |found: &[FoundImage]| {
+        found
+            .iter()
+            .find(|f| f.name == "cuj")
+            .map(|f| (f.id.clone(), f.state, f.reason.clone()))
+    };
+
+    // Step 1.
+    let mut old_id = None;
+    let mut first = None;
+    match backend.establish().await {
+        Err(e) => fail(
+            "CUJ-OLD-ID",
+            format!("the backend is not established: {e}"),
+            &mut failed,
+        ),
+        Ok(_) => match backend.images().await {
+            Err(e) => fail(
+                "CUJ-OLD-ID",
+                format!("the images cannot be examined: {e}"),
+                &mut failed,
+            ),
+            Ok(found) => match found_id(&found) {
+                Some((Some(id), openseat_types::api::images::ImageState::Usable, _)) => {
+                    check_line("CUJ-OLD-ID", &format!("{reference} is {id}"));
+                    old_id = Some(id);
+                }
+                other => fail(
+                    "CUJ-OLD-ID",
+                    format!("{reference} has no usable id: {other:?}"),
+                    &mut failed,
+                ),
+            },
+        },
+    }
+    if let Some(old) = &old_id {
+        records.set_images_needed(&[old.as_str()]);
+        if let Err(e) = backend.housekeeping().await {
+            println!("\nF43-INFO|CUJ-KEEP|housekeeping said: {e}");
+        }
+        let mut spec = harness.spec(&[]);
+        spec.image = Some(old.clone());
+        match backend.start(spec).await {
+            Ok(instance) => {
+                openseat_exec::conformance::wait_ready(
+                    &backend,
+                    &instance,
+                    Duration::from_secs(60),
+                )
+                .await;
+                first = Some(instance);
+            }
+            Err(e) => fail(
+                "CUJ-CONTINUE",
+                format!("the first instance did not start on {old}: {e}"),
+                &mut failed,
+            ),
+        }
+    }
+    gates.open("kept", old_id.as_deref().unwrap_or(""));
+
+    // Step 3.
+    if let Err(e) = gates.wait("moved").await {
+        fail("CUJ-NEWID", e, &mut failed);
+    }
+    match &first {
+        Some(instance) => match openseat_exec::conformance::http_get(&backend, instance, "/").await
+        {
+            Ok((200, _)) => check_line(
+                "CUJ-CONTINUE",
+                "the instance started on the old id answers after the reference moved and the prune",
+            ),
+            other => fail(
+                "CUJ-CONTINUE",
+                format!("the instance on the old id answers {other:?}"),
+                &mut failed,
+            ),
+        },
+        None if old_id.is_some() => {}
+        None => fail(
+            "CUJ-CONTINUE",
+            "not reached: CUJ-OLD-ID failed".into(),
+            &mut failed,
+        ),
+    }
+    let mut new_id = None;
+    match backend.images().await {
+        Err(e) => fail(
+            "CUJ-NEWID",
+            format!("the images cannot be examined: {e}"),
+            &mut failed,
+        ),
+        Ok(found) => match (found_id(&found), &old_id) {
+            (Some((Some(id), openseat_types::api::images::ImageState::Usable, _)), Some(old))
+                if id != *old =>
+            {
+                check_line("CUJ-NEWID", &format!("{reference} is now {id}, was {old}"));
+                new_id = Some(id);
+            }
+            (other, old) => fail(
+                "CUJ-NEWID",
+                format!("{reference} after the move: {other:?}; before: {old:?}"),
+                &mut failed,
+            ),
+        },
+    }
+    match &old_id {
+        Some(old) => {
+            let mut spec = harness.spec(&[]);
+            spec.image = Some(old.clone());
+            match backend.start(spec).await {
+                Ok(instance) => {
+                    openseat_exec::conformance::wait_ready(
+                        &backend,
+                        &instance,
+                        Duration::from_secs(60),
+                    )
+                    .await;
+                    let answer =
+                        openseat_exec::conformance::http_get(&backend, &instance, "/").await;
+                    let _ = backend.stop(&instance, Duration::from_secs(5)).await;
+                    match answer {
+                        Ok((200, _)) => check_line(
+                            "CUJ-OLD-START",
+                            &format!("a new instance of the old version started on {old}"),
+                        ),
+                        other => fail(
+                            "CUJ-OLD-START",
+                            format!("the new instance on {old} answers {other:?}"),
+                            &mut failed,
+                        ),
+                    }
+                }
+                Err(e) => fail(
+                    "CUJ-OLD-START",
+                    format!("a new instance on the old id {old} did not start: {e}"),
+                    &mut failed,
+                ),
+            }
+        }
+        None => fail(
+            "CUJ-OLD-START",
+            "not reached: CUJ-OLD-ID failed".into(),
+            &mut failed,
+        ),
+    }
+    // As after `rebuild --image cuj`: the space runs on the new id and no
+    // version needs the old one.
+    if let Some(instance) = first.take() {
+        let _ = backend.stop(&instance, Duration::from_secs(5)).await;
+    }
+    match &new_id {
+        Some(new) => {
+            let mut spec = harness.spec(&[]);
+            spec.image = Some(new.clone());
+            match backend.start(spec).await {
+                Ok(instance) => {
+                    openseat_exec::conformance::wait_ready(
+                        &backend,
+                        &instance,
+                        Duration::from_secs(60),
+                    )
+                    .await;
+                    let _ = backend.stop(&instance, Duration::from_secs(5)).await;
+                    records.set_images_needed(&[new.as_str()]);
+                    match backend.housekeeping().await {
+                        Ok(()) => check_line(
+                            "CUJ-REBUILD",
+                            &format!("an instance on {new} started; only it is needed now"),
+                        ),
+                        Err(e) => fail(
+                            "CUJ-REBUILD",
+                            format!("housekeeping after the rebuild: {e}"),
+                            &mut failed,
+                        ),
+                    }
+                }
+                Err(e) => fail(
+                    "CUJ-REBUILD",
+                    format!("an instance on the new id {new} did not start: {e}"),
+                    &mut failed,
+                ),
+            }
+        }
+        None => fail(
+            "CUJ-REBUILD",
+            "not reached: CUJ-NEWID failed".into(),
+            &mut failed,
+        ),
+    }
+    gates.open(
+        "rebuilt",
+        &format!(
+            "{} {}",
+            old_id.as_deref().unwrap_or("-"),
+            new_id.as_deref().unwrap_or("-")
+        ),
+    );
+
+    // Step 5.
+    if let Err(e) = gates.wait("gone").await {
+        fail("CUJ-GONE", e, &mut failed);
+    }
+    match (&old_id, &new_id) {
+        (Some(old), Some(new)) => {
+            records.set_images_needed(&[old.as_str(), new.as_str()]);
+            let housekept = backend.housekeeping().await;
+            let absent = records.images_absent(&settings.name);
+            let mut spec = harness.spec(&[]);
+            spec.image = Some(old.clone());
+            let started = backend.start(spec).await;
+            match (&absent, started) {
+                (absent, Err(e))
+                    if absent.contains(old)
+                        && e.code == openseat_types::error::ErrorCode::BackendImageMissing =>
+                {
+                    check_line(
+                        "CUJ-GONE",
+                        &format!(
+                            "housekeeping says {old} absent; a start on it: {}: {}",
+                            e.code.as_str(),
+                            e.message
+                        ),
+                    );
+                }
+                (absent, started) => {
+                    if let Ok(instance) = &started {
+                        let _ = backend.stop(instance, Duration::from_secs(5)).await;
+                    }
+                    fail(
+                        "CUJ-GONE",
+                        format!(
+                            "said absent: {absent:?}; housekeeping: {housekept:?}; a start on \
+                             {old}: {:?}",
+                            started.map(|i| i.instance_id.to_string())
+                        ),
+                        &mut failed,
+                    );
+                }
+            }
+        }
+        _ => fail(
+            "CUJ-GONE",
+            "not reached: CUJ-OLD-ID or CUJ-NEWID failed".into(),
+            &mut failed,
+        ),
+    }
+    // No keep tag is left behind.
+    records.set_images_needed(&[]);
+    let _ = backend.housekeeping().await;
+    gates.open("done", "");
+    assert!(failed.is_empty(), "the checks that failed: {failed:?}");
+}

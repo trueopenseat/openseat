@@ -197,6 +197,15 @@ struct Knobs {
     /// The tree a `pack` of a run's output archives, as maintenance
     /// would (the fake's maintenance makes no trees of its own).
     run_output: Option<PathBuf>,
+    /// Image ids the store holds besides the fixture's (piece 4.3-I):
+    /// listed, inspected by id, tagged.
+    extra_images: Vec<String>,
+    /// Image ids the store no longer holds: their inspect and their
+    /// create answer 404, and they are not listed.
+    removed_images: Vec<String>,
+    /// A create of a container of this image answers 404, as when the
+    /// image went between the Hub's inspect and the create.
+    create_404: Option<String>,
 }
 
 /// The host's architecture in the runtime's words.
@@ -243,6 +252,9 @@ impl Default for Knobs {
             run_writes: b"hello from the run\n".to_vec(),
             run_started_ago: Duration::ZERO,
             run_output: None,
+            extra_images: Vec::new(),
+            removed_images: Vec::new(),
+            create_404: None,
         }
     }
 }
@@ -303,6 +315,8 @@ struct World {
     /// The runs whose tree (`data/runs/<run>`) a maintenance `remove`
     /// removed: a later `pack` of their output finds nothing.
     runs_removed: BTreeSet<String>,
+    /// The tags the Hub added to images, by image id (4.3-I).
+    tags: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl World {
@@ -710,18 +724,77 @@ impl Fake {
                         (200, serde_json::to_vec(&info).unwrap())
                     } else if path == "/version" {
                         (200, serde_json::to_vec(&recorded("version")).unwrap())
+                    } else if path == "/images/json" {
+                        let fixture = recorded("image-inspect")["Id"].as_str().unwrap().to_owned();
+                        let world = world.lock().unwrap();
+                        let mut list = Vec::new();
+                        for id in std::iter::once(&fixture).chain(&knobs_now.extra_images) {
+                            if knobs_now.removed_images.contains(id) {
+                                continue;
+                            }
+                            let mut names: Vec<String> = world
+                                .tags
+                                .get(id)
+                                .map(|t| t.iter().cloned().collect())
+                                .unwrap_or_default();
+                            if *id == fixture {
+                                names.insert(0, IMAGE_REF.to_owned());
+                            }
+                            list.push(json!({"Id": id, "RepoTags": names, "Names": names}));
+                        }
+                        (200, serde_json::to_vec(&list).unwrap())
+                    } else if path.starts_with("/images/")
+                        && (path.ends_with("/tag") || path.ends_with("/untag"))
+                    {
+                        let (rest, untag) = match path.strip_suffix("/untag") {
+                            Some(rest) => (rest, true),
+                            None => (path.strip_suffix("/tag").unwrap(), false),
+                        };
+                        let id = percent_decode(rest.trim_start_matches("/images/"));
+                        let query = target.split_once('?').map(|q| q.1).unwrap_or_default();
+                        let param = |key: &str| {
+                            query
+                                .split('&')
+                                .find_map(|p| p.strip_prefix(&format!("{key}=")))
+                                .map(percent_decode)
+                                .unwrap_or_default()
+                        };
+                        let name = format!("{}:{}", param("repo"), param("tag"));
+                        let fixture = recorded("image-inspect")["Id"].as_str().unwrap().to_owned();
+                        let held = (id == fixture || knobs_now.extra_images.contains(&id))
+                            && !knobs_now.removed_images.contains(&id);
+                        let mut world = world.lock().unwrap();
+                        let tags = world.tags.entry(id).or_default();
+                        if !held || (untag && !tags.contains(&name)) {
+                            (404, br#"{"message":"no such image or tag"}"#.to_vec())
+                        } else {
+                            if untag {
+                                tags.remove(&name);
+                            } else {
+                                tags.insert(name);
+                            }
+                            (201, Vec::new())
+                        }
                     } else if path.starts_with("/images/") {
                         let reference = percent_decode(
                             path.trim_start_matches("/images/")
                                 .trim_end_matches("/json"),
                         );
-                        if knobs_now.image_missing || knobs_now.missing_refs.contains(&reference) {
+                        if knobs_now.image_missing
+                            || knobs_now.missing_refs.contains(&reference)
+                            || knobs_now.removed_images.contains(&reference)
+                        {
                             (404, br#"{"message":"no such image"}"#.to_vec())
                         } else {
                             let mut image = recorded("image-inspect");
                             image["Architecture"] = json!(knobs_now.image_arch);
                             let own = image["Id"].as_str().unwrap().to_owned();
-                            if !knobs_now.one_id && reference != IMAGE_REF && reference != own {
+                            if knobs_now.extra_images.contains(&reference) {
+                                image["Id"] = json!(reference);
+                            } else if !knobs_now.one_id
+                                && reference != IMAGE_REF
+                                && reference != own
+                            {
                                 use std::hash::{Hash, Hasher};
                                 let mut h = std::collections::hash_map::DefaultHasher::new();
                                 reference.hash(&mut h);
@@ -729,6 +802,15 @@ impl Fake {
                             }
                             (200, serde_json::to_vec(&image).unwrap())
                         }
+                    } else if path == "/containers/create"
+                        && serde_json::from_slice::<Value>(&body).is_ok_and(|b| {
+                            b["image"].as_str().is_some_and(|i| {
+                                knobs_now.removed_images.iter().any(|r| r == i)
+                                    || knobs_now.create_404.as_deref() == Some(i)
+                            })
+                        })
+                    {
+                        (404, br#"{"message":"no such image"}"#.to_vec())
                     } else if path == "/containers/create" {
                         let body: Value = serde_json::from_slice(&body).unwrap();
                         let mut world = world.lock().unwrap();
@@ -1302,6 +1384,13 @@ impl Fake {
     /// The calls with their query, and when each came.
     fn timed(&self) -> Vec<(std::time::Instant, String)> {
         self.world.lock().unwrap().timed.clone()
+    }
+
+    /// The tags the Hub added, by image id (4.3-I).
+    fn tags(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let mut tags = self.world.lock().unwrap().tags.clone();
+        tags.retain(|_, t| !t.is_empty());
+        tags
     }
 
     fn bodies(&self) -> Vec<Value> {
@@ -6167,5 +6256,130 @@ async fn a_spaces_removal_takes_its_runs() {
     assert_eq!(
         backend.run_status(&other_run).await.unwrap(),
         RunStatus::Running
+    );
+}
+
+/// The id of the fixture's image, as the fake's inspect gives it.
+fn fixture_image_id() -> String {
+    recorded("image-inspect")["Id"].as_str().unwrap().to_owned()
+}
+
+/// [4.3-I, §5] The keep tags follow the ids the records say are needed,
+/// in the housekeeping: a needed id gets `localhost/openseat/keep:<id>`
+/// once, the tag of an id no longer needed is removed, the image itself
+/// is never removed, and records that do not know the needed ids leave
+/// every tag as it is. Mutation caught: the pass removing the tags when
+/// the records answer `Unsupported`.
+#[tokio::test]
+async fn the_keep_tags_follow_the_ids_versions_need() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let old = fixture_image_id();
+    let new = "e".repeat(64);
+    place.fake.set(|k| k.extra_images = vec![new.clone()]);
+    let backend = established(&place).await;
+    let keep = |id: &str| format!("localhost/openseat/keep:{id}");
+    // Not known: nothing is tagged, and the pass is no error.
+    backend.housekeeping().await.unwrap();
+    assert!(place.fake.tags().is_empty(), "{:?}", place.fake.tags());
+    // Versions on the old id.
+    place.records.set_images_needed(&[&old]);
+    backend.housekeeping().await.unwrap();
+    assert_eq!(
+        place.fake.tags(),
+        BTreeMap::from([(old.clone(), BTreeSet::from([keep(&old)]))])
+    );
+    let tagged = |place: &Place| {
+        place
+            .fake
+            .calls()
+            .iter()
+            .filter(|c| c.ends_with("/tag"))
+            .count()
+    };
+    // Again: tagged once.
+    backend.housekeeping().await.unwrap();
+    assert_eq!(tagged(&place), 1);
+    // The spaces rebuilt onto the new id, and the old versions gone by
+    // retention: the old tag goes, the new id gets one.
+    place.records.set_images_needed(&[&new]);
+    backend.housekeeping().await.unwrap();
+    assert_eq!(
+        place.fake.tags(),
+        BTreeMap::from([(new.clone(), BTreeSet::from([keep(&new)]))])
+    );
+    assert!(
+        !place
+            .fake
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("DELETE /images")),
+        "the Hub never removes an image"
+    );
+    // Records that no longer know: the tags stay.
+    let unknowing = PodmanBackend::new(
+        place.settings.clone(),
+        place.host.clone(),
+        Arc::new(MemoryRecords::new()),
+    );
+    unknowing.establish().await.unwrap();
+    unknowing.housekeeping().await.unwrap();
+    assert_eq!(place.fake.tags().len(), 1);
+}
+
+/// [4.3-I, §5] An id versions need that the runtime no longer holds is
+/// said absent to the records by the keep tags' pass (`platform_changed`
+/// with `image_missing`), and present again once it is back; a start or
+/// a run naming it is `backend.image_missing`, also when it is the create
+/// that answers `404`, and nothing is pulled.
+#[tokio::test]
+async fn a_gone_image_versions_need_is_said_absent_and_image_missing() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let gone = "f".repeat(64);
+    place.fake.set(|k| {
+        k.extra_images = vec![gone.clone()];
+        k.removed_images = vec![gone.clone()];
+    });
+    let backend = established(&place).await;
+    place
+        .records
+        .set_images_needed(&[&gone, &fixture_image_id()]);
+    backend.housekeeping().await.unwrap();
+    assert_eq!(
+        place.records.images_absent(&place.settings.name),
+        std::slice::from_ref(&gone)
+    );
+    assert!(!place.fake.tags().contains_key(&gone));
+    // A start naming it: image_missing, nothing made.
+    let creates = place.fake.bodies().len();
+    let mut spec = place.spec(Network::Deny);
+    spec.image = Some(gone.clone());
+    let e = backend.start(spec).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendImageMissing, "{e}");
+    assert_eq!(place.fake.bodies().len(), creates);
+    // Back: present again at the next pass, and kept.
+    place.fake.set(|k| k.removed_images.clear());
+    backend.housekeeping().await.unwrap();
+    assert!(place.records.images_absent(&place.settings.name).is_empty());
+    assert!(place.fake.tags().contains_key(&gone));
+    // A create that answers 404 (the image went between the inspect and
+    // the create) is image_missing too, and said absent.
+    place.fake.set(|k| k.create_404 = Some(gone.clone()));
+    let mut spec = place.spec(Network::Deny);
+    spec.image = Some(gone.clone());
+    let e = backend.start(spec).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendImageMissing, "{e}");
+    assert_eq!(
+        place.records.images_absent(&place.settings.name),
+        std::slice::from_ref(&gone)
+    );
+    assert!(
+        !place.fake.calls().iter().any(|c| c.contains("pull")),
+        "nothing is pulled"
     );
 }

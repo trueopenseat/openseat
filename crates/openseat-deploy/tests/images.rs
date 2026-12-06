@@ -392,3 +392,198 @@ async fn a_run_whose_image_has_no_record_is_image_missing() {
     assert!(message.contains(&id('a')), "{message}");
     assert_eq!(hub.fake.run_specs().len(), started, "nothing was started");
 }
+
+/// An administrator, who starts the rebuilds.
+async fn admin(hub: &Hub) -> openseat_types::id::UserId {
+    use openseat_store::model::{ServerRole, User};
+    use openseat_store::repo::UserRepo;
+    let now = hub.now();
+    let user = User {
+        id: openseat_types::id::UserId::new(),
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+        name: "operator".into(),
+        email: None,
+        role: ServerRole::Admin,
+        password_hash: Some("x".into()),
+        must_change_password: false,
+        otp_expires_at: None,
+        disabled: false,
+        mail_off: false,
+        email_verified: true,
+    };
+    hub.store.insert_user(&user).await.unwrap();
+    user.id
+}
+
+/// Waits until the rebuild is no longer running.
+async fn rebuilt(
+    hub: &Hub,
+    id: openseat_types::id::RebuildId,
+) -> openseat_types::api::rebuilds::Rebuild {
+    use openseat_types::api::rebuilds::RebuildState;
+    for _ in 0..4000 {
+        let rebuild = hub.deployer.rebuild(id).await.unwrap().unwrap();
+        if rebuild.state != RebuildState::Running {
+            return rebuild;
+        }
+        hub.breathe().await;
+    }
+    panic!("the rebuild did not end");
+}
+
+fn by_image(name: &str) -> openseat_types::api::rebuilds::RebuildRequest {
+    openseat_types::api::rebuilds::RebuildRequest {
+        image: Some(name.into()),
+        ..Default::default()
+    }
+}
+
+/// [4.3-I] `rebuild --image default` takes only the spaces whose active
+/// version runs on an older id of `default`: not a space on its current
+/// id, not one on another image, not one without an active version. The
+/// space is deployed again onto the current id, by the administrator,
+/// with the trigger `rebuild`. An unknown name, a name whose current
+/// image is missing, and `image` beside another selection are refused,
+/// and nothing is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_by_image_takes_the_spaces_on_an_older_id_of_it() {
+    use openseat_types::api::deployments::DeploymentTrigger;
+    use openseat_types::api::rebuilds::{RebuildRequest, RebuildSpaceState};
+    let hub = Hub::new().await;
+    let admin = admin(&hub).await;
+    hub.fake.set_images(vec![
+        image("default", 'a', &["3.12"]),
+        image("other", 'b', &["3.12"]),
+    ]);
+    let old = hub.space("old").await;
+    let deployed = hub.deploy(old.id, &files_with(&project("old", ""))).await;
+    assert_eq!(deployed.state, DeploymentState::Succeeded);
+    let elsewhere = hub.space("elsewhere").await;
+    let project_b = project("elsewhere", "[backend]\nimage = \"other\"\n");
+    hub.deploy(elsewhere.id, &files_with(&project_b)).await;
+    let _never = hub.space("never").await;
+    // The operator loads a rebuilt `default` under the same reference:
+    // a new id.
+    hub.fake.set_images(vec![
+        image("default", 'c', &["3.12"]),
+        image("other", 'b', &["3.12"]),
+    ]);
+    let current = hub.space("current").await;
+    hub.deploy(current.id, &files_with(&project("current", "")))
+        .await;
+    assert_eq!(hub.active_version(old.id).await.image_id, Some(id('a')));
+    assert_eq!(hub.active_version(current.id).await.image_id, Some(id('c')));
+    assert_eq!(
+        hub.active_version(elsewhere.id).await.image_id,
+        Some(id('b'))
+    );
+
+    // Refused, nothing stored.
+    let mut missing = image("default", 'c', &["3.12"]);
+    missing.id = None;
+    missing.state = ImageState::Unusable;
+    for (request, code) in [
+        (by_image("nonesuch"), ErrorCode::BackendImageUnknown),
+        (
+            RebuildRequest {
+                all: true,
+                ..by_image("default")
+            },
+            ErrorCode::RequestInvalid,
+        ),
+        (
+            RebuildRequest {
+                to_backend: Some(DEFAULT.into()),
+                ..by_image("default")
+            },
+            ErrorCode::RequestInvalid,
+        ),
+    ] {
+        let e = hub
+            .deployer
+            .start_rebuild(admin, request.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, code, "{request:?}: {e}");
+    }
+    hub.fake
+        .set_images(vec![missing, image("other", 'b', &["3.12"])]);
+    let e = hub
+        .deployer
+        .start_rebuild(admin, by_image("default"))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendImageMissing, "{e}");
+    assert!(hub.events.last("rebuild.started").is_none());
+
+    hub.fake.set_images(vec![
+        image("default", 'c', &["3.12"]),
+        image("other", 'b', &["3.12"]),
+    ]);
+    let started = hub
+        .deployer
+        .start_rebuild(admin, by_image("default"))
+        .await
+        .unwrap();
+    let names: Vec<&str> = started.spaces.iter().map(|s| s.space.as_str()).collect();
+    assert_eq!(names, ["old"]);
+    assert_eq!(
+        hub.events.last("rebuild.started").unwrap().detail["image"],
+        "default"
+    );
+    let ended = rebuilt(&hub, started.id).await;
+    assert_eq!(
+        ended.spaces[0].state,
+        RebuildSpaceState::Succeeded,
+        "{ended:?}"
+    );
+    let version = hub.active_version(old.id).await;
+    assert_eq!(version.image_id, Some(id('c')));
+    assert_eq!(version.number, 2);
+    let row = hub.deployment(ended.spaces[0].deployment_id.unwrap()).await;
+    assert_eq!(row.trigger, DeploymentTrigger::Rebuild);
+    // Again: no space is left on an older id of `default`.
+    let again = hub
+        .deployer
+        .start_rebuild(admin, by_image("default"))
+        .await
+        .unwrap();
+    assert!(again.spaces.is_empty(), "{again:?}");
+    rebuilt(&hub, again.id).await;
+}
+
+/// [4.3-I, §5] A start refused with `backend.image_missing` says the
+/// image absent: a space whose active version runs on it is
+/// `platform_changed` (`image_missing`); a space on another id is not.
+/// The store says which ids versions and environments need.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_refused_for_a_missing_image_marks_its_spaces() {
+    use openseat_exec::fake::Behaviour;
+    let hub = Hub::new().await;
+    hub.fake.set_images(vec![
+        image("default", 'a', &["3.12"]),
+        image("other", 'b', &["3.12"]),
+    ]);
+    let on_a = hub.space("on-a").await;
+    hub.deploy(on_a.id, &files_with(&project("on-a", ""))).await;
+    let on_b = hub.space("on-b").await;
+    let named = project("on-b", "[backend]\nimage = \"other\"\n");
+    hub.deploy(on_b.id, &files_with(&named)).await;
+    assert_eq!(hub.store.images_needed().await.unwrap(), [id('a'), id('b')]);
+    assert!(!hub.deployer.image_missing(on_a.id).await.unwrap());
+    // The next start of an instance on `a` finds the image gone.
+    hub.fake
+        .push_behaviour(Behaviour::StartFails(openseat_types::error::Error::new(
+            ErrorCode::BackendImageMissing,
+            "the image is not in the runtime user's storage",
+        )));
+    let begun = hub.begin(on_a.id, &files_with(&project("on-a", ""))).await;
+    let again = hub.finish(begun.id).await;
+    assert_eq!(again.state, DeploymentState::Failed);
+    assert!(hub.deployer.image_missing(on_a.id).await.unwrap());
+    assert!(hub.deployer.platform_changed(on_a.id).await.unwrap());
+    assert!(!hub.deployer.image_missing(on_b.id).await.unwrap());
+    assert!(!hub.deployer.platform_changed(on_b.id).await.unwrap());
+}

@@ -98,6 +98,16 @@ impl ImageRepo for PgStore {
         .await
     }
 
+    async fn images_needed(&self) -> StoreResult<Vec<String>> {
+        self.fetch_list(
+            sql("SELECT image_id FROM versions WHERE image_id IS NOT NULL
+                 UNION SELECT image_id FROM environments WHERE image_id IS NOT NULL
+                 ORDER BY image_id"),
+            |row: &PgRow| get(row, "image_id"),
+        )
+        .await
+    }
+
     async fn forget_images(&self, backend: &str, on_host: &[String]) -> StoreResult<u64> {
         // Kind R: one statement, whose condition is on the rows it
         // deletes.

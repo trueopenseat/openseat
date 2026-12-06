@@ -136,8 +136,11 @@ fn counts(spaces: &[RebuildSpaceRow]) -> serde_json::Value {
 }
 
 impl<S: Store + 'static> Deployer<S> {
-    /// Starts a rebuild of the named spaces, or with `all` of every space
-    /// with an active version, and returns it as stored. The spaces that
+    /// Starts a rebuild of the named spaces, with `all` of every space
+    /// with an active version, or with `image` of every space whose active
+    /// version runs on an older id of that configured image
+    /// ([`Deployer::spaces_on_older_image`], piece 4.3-I), and returns it
+    /// as stored. The spaces that
     /// are skipped come first, each with its reason; the others follow in
     /// the order asked, or by name for `all`.
     ///
@@ -146,8 +149,10 @@ impl<S: Store + 'static> Deployer<S> {
     /// be moved refuses the request, with the refusal of
     /// [`Deployer::move_refusal`].
     ///
-    /// Errors: `request.invalid` for a request with neither or both of
-    /// `spaces` and `all`, or with `allow_weaker` and no `to_backend`;
+    /// Errors: `request.invalid` for a request with none or more than one
+    /// of `spaces`, `all` and `image`, with `image` and `to_backend`, or
+    /// with `allow_weaker` and no `to_backend`; the errors of a rebuild by
+    /// image;
     /// `request.not_found` for a name that is no space;
     /// `rebuild.in_progress` while a rebuild runs; and the refusals of a
     /// move.
@@ -159,10 +164,21 @@ impl<S: Store + 'static> Deployer<S> {
                 "`allow_weaker` applies only to a move; name the backend with `to_backend`",
             ));
         }
-        if request.all == !request.spaces.is_empty() {
+        let selections = usize::from(!request.spaces.is_empty())
+            + usize::from(request.all)
+            + usize::from(request.image.is_some());
+        if selections != 1 {
             return Err(Error::new(
                 ErrorCode::RequestInvalid,
-                "name the spaces to rebuild, or ask for all of them; not both",
+                "name the spaces to rebuild, ask for all of them, or name an image (`image`): \
+                 exactly one of the three",
+            ));
+        }
+        if request.image.is_some() && request.to_backend.is_some() {
+            return Err(Error::new(
+                ErrorCode::RequestInvalid,
+                "a rebuild by image rebuilds the spaces on the backend they are on; leave out \
+                 `to_backend`, or name the spaces to move",
             ));
         }
         if let Some((running, _)) = store.running_rebuild().await? {
@@ -170,7 +186,9 @@ impl<S: Store + 'static> Deployer<S> {
             self.drive_rebuild();
             return Err(in_progress(&running));
         }
-        let spaces = if request.all {
+        let spaces = if let Some(image) = request.image.as_deref() {
+            self.spaces_on_older_image(image).await?
+        } else if request.all {
             let mut all: Vec<Space> = store
                 .list_spaces()
                 .await?
@@ -270,6 +288,9 @@ impl<S: Store + 'static> Deployer<S> {
         let mut detail = counts(&rows);
         detail["rebuild"] = json!(id.to_string());
         detail["include_owner_integrations"] = json!(request.include_owner_integrations);
+        if let Some(image) = &request.image {
+            detail["image"] = json!(image);
+        }
         if let Some(to) = &request.to_backend {
             detail["to_backend"] = json!(to);
             detail["allow_weaker"] = json!(request.allow_weaker);
@@ -280,6 +301,90 @@ impl<S: Store + 'static> Deployer<S> {
         let started = self.rebuild(id).await;
         self.drive_rebuild();
         started?.ok_or_else(|| not_found(format!("there is no rebuild `{id}`")))
+    }
+
+    /// The spaces a rebuild by image takes (§5, piece 4.3-I), by name:
+    /// each space whose active version runs on an image id the Hub
+    /// recorded under the configured name `image`, other than the id the
+    /// name resolves to now, on each backend with an image of that name.
+    /// A space that named its image keeps the name at its deployment; one
+    /// that did not is given the image §4's rule chooses, as at any
+    /// deployment.
+    ///
+    /// Errors: `backend.image_unknown` when no backend has an image of
+    /// that name; `backend.image_missing` or `backend.image_unusable` when
+    /// the name's current image cannot be deployed to, since every space's
+    /// deployment would fail; a backend that cannot list its images
+    /// refuses the request with its error: a space on an older id is never
+    /// left out because its backend did not answer.
+    async fn spaces_on_older_image(&self, image: &str) -> Result<Vec<Space>> {
+        use openseat_types::api::images::ImageState;
+        let store = &self.inner.store;
+        let mut known = Vec::new();
+        let mut names = BTreeSet::new();
+        let mut older = BTreeSet::new();
+        for (backend, found) in self.inner.backends.images().await {
+            let found = found?;
+            names.extend(found.iter().map(|f| f.name.clone()));
+            let Some(now) = found.iter().find(|f| f.name == image) else {
+                continue;
+            };
+            known.push(backend.clone());
+            let Some(current) = now.id.clone() else {
+                return Err(Error::new(
+                    ErrorCode::BackendImageMissing,
+                    format!(
+                        "the image `{image}` (`{}`) of the backend `{backend}` is not in the \
+                         runtime user's storage, so no space can be rebuilt onto it. Load or \
+                         build it as the runtime user and restart the Hub, then rebuild",
+                        now.reference
+                    ),
+                ));
+            };
+            if now.state != ImageState::Usable || now.undecided {
+                return Err(crate::images::unusable(
+                    &backend,
+                    image,
+                    now.reason.as_deref(),
+                ));
+            }
+            for row in store.images(&backend).await? {
+                if row.name == image && row.image_id != current {
+                    older.insert((backend.clone(), row.image_id));
+                }
+            }
+        }
+        if known.is_empty() {
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            return Err(Error::new(
+                ErrorCode::BackendImageUnknown,
+                format!(
+                    "no backend has an image named `{}`; the images are: {}",
+                    image.escape_default(),
+                    if names.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        names.join(", ")
+                    }
+                ),
+            ));
+        }
+        let mut on = Vec::new();
+        for space in store.list_spaces().await? {
+            let Some(version_id) = space.active_version_id else {
+                continue;
+            };
+            let Some(version) = store.version(version_id).await? else {
+                continue;
+            };
+            if let (Some(backend), Some(id)) = (version.backend, version.image_id)
+                && older.contains(&(backend, id))
+            {
+                on.push(space);
+            }
+        }
+        on.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+        Ok(on)
     }
 
     /// Why a space is not rebuilt, if it is not. Asked when the rebuild
