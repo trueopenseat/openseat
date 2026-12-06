@@ -2,7 +2,8 @@
 //! container (C82, C94, C95).
 //!
 //! ```text
-//! shim exec --env <dir>/env --log <file> [--deadline <secs>] [--exit <dir>/exit] -- <command...>
+//! shim exec --env <dir>/env --log <file> [--deadline <secs>] [--exit <dir>/exit]
+//!           [--watch <bytes>:<entries>:<dir>]... [--watch-every <ms>] -- <command...>
 //! shim relay --socket <proxy socket> --port <port> --log <file> [--env <dir>/env]
 //!            [--deadline <secs>] [--exit <dir>/exit] -- <build command...>
 //! ```
@@ -47,7 +48,11 @@
 //! else, it makes itself the reaper of its descendants. `TERM`, `INT`,
 //! `HUP`, `QUIT`, `USR1` and `USR2` sent to the shim are passed on to the
 //! workload's process group, each as it comes. At the deadline it sends
-//! `TERM` to the group and, [`GRACE`] later, `KILL`. When the workload's
+//! `TERM` to the group and, [`GRACE`] later, `KILL`. Each `--watch`ed
+//! tree is measured every [`WATCH_EVERY`] (or `--watch-every`, for tests),
+//! and the workload is ended the same way once one passes its limits
+//! (C140(2), [`openseat_shim::watch`]); the shim then exits with
+//! [`TREE_LIMIT_STATUS`]. When the workload's
 //! first process has ended, the rest of its group is killed and, as the
 //! first process, every other process of the container; all of them are
 //! reaped. Then `oom_kill` is read again, the
@@ -59,6 +64,7 @@ use crate::signals::{self, Group};
 use crate::sweep;
 use nix::sys::wait::{Id, WaitPidFlag, WaitStatus};
 use openseat_shim::exit::{self, ExitRecord, Failure};
+use openseat_shim::watch::{self, Measured, TREE_LIMIT_STATUS, WATCH_EVERY, Watched};
 use openseat_shim::{envfile, relay};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
@@ -92,17 +98,26 @@ pub struct Options {
     pub exit: Option<PathBuf>,
     /// For `relay`: the proxy's socket and the port to listen on.
     pub relay: Option<(PathBuf, u16)>,
+    /// The trees measured while the workload runs (C140(2)).
+    pub watch: Vec<Watched>,
+    /// How often they are measured: [`WATCH_EVERY`] unless a test asks.
+    pub watch_every: Duration,
     pub command: Vec<OsString>,
 }
+
+/// The shortest and the longest interval of `--watch-every`, in ms.
+const WATCH_EVERY_RANGE: std::ops::RangeInclusive<u64> = 10..=600_000;
 
 /// Reads the options of `exec` (`relay == false`) or `relay`.
 pub fn options(args: &[OsString], relaying: bool) -> Result<Options, String> {
     let mode = if relaying { "relay" } else { "exec" };
     let usage = if relaying {
         "`relay` takes --socket <path> --port <port> --log <file> [--env <file>] \
-         [--deadline <secs>] [--exit <file>] -- <command>"
+         [--deadline <secs>] [--exit <file>] [--watch <bytes>:<entries>:<dir>]... \
+         [--watch-every <ms>] -- <command>"
     } else {
-        "`exec` takes --env <file> --log <file> [--deadline <secs>] [--exit <file>] -- <command>"
+        "`exec` takes --env <file> --log <file> [--deadline <secs>] [--exit <file>] \
+         [--watch <bytes>:<entries>:<dir>]... [--watch-every <ms>] -- <command>"
     };
     let Some(dashes) = args.iter().position(|a| a == "--") else {
         return Err(usage.to_owned());
@@ -115,10 +130,25 @@ pub fn options(args: &[OsString], relaying: bool) -> Result<Options, String> {
         return Err(usage.to_owned());
     }
     let mut found: Vec<(&str, &OsString)> = Vec::new();
+    let mut watch = Vec::new();
     let mut it = flags.iter();
     while let Some(flag) = it.next() {
         let name = match flag.to_str() {
-            Some(name @ ("--env" | "--log" | "--deadline" | "--exit")) => name,
+            Some("--watch") => {
+                let value = it
+                    .next()
+                    .and_then(|v| v.to_str())
+                    .ok_or_else(|| format!("`--watch` needs a value; {usage}"))?;
+                if watch.len() >= watch::MAX_WATCHED {
+                    return Err(format!(
+                        "`--watch` is given more than {} times",
+                        watch::MAX_WATCHED
+                    ));
+                }
+                watch.push(Watched::parse(value)?);
+                continue;
+            }
+            Some(name @ ("--env" | "--log" | "--deadline" | "--exit" | "--watch-every")) => name,
             Some(name @ ("--socket" | "--port")) if relaying => name,
             _ => {
                 return Err(format!(
@@ -178,12 +208,23 @@ pub fn options(args: &[OsString], relaying: bool) -> Result<Options, String> {
     } else {
         None
     };
+    let watch_every = match get("--watch-every") {
+        None => WATCH_EVERY,
+        Some(v) => v
+            .to_str()
+            .and_then(|t| t.parse::<u64>().ok())
+            .filter(|ms| WATCH_EVERY_RANGE.contains(ms))
+            .map(Duration::from_millis)
+            .ok_or("`--watch-every` is not a number of milliseconds from 10 to 600000")?,
+    };
     Ok(Options {
         env,
         log,
         deadline,
         exit: path("--exit")?,
         relay,
+        watch,
+        watch_every,
         command: command.to_vec(),
     })
 }
@@ -218,10 +259,13 @@ impl Say {
     }
 
     /// Closes the shim's end of the log and, for a log socket, waits up
-    /// to [`FORWARD_END`] for what is in the pipe to reach the socket.
+    /// to [`FORWARD_END`] for what is in the pipe to reach the socket. The
+    /// copy is told when the wait began, so that its last line fits in it
+    /// (R8).
     fn close(&mut self) {
         self.log = None;
         if let Some(forwarding) = self.forward.take() {
+            let _ = forwarding.ending.set(std::time::Instant::now());
             let _ = forwarding.done.recv_timeout(FORWARD_END);
         }
     }
@@ -247,6 +291,36 @@ pub const CONNECT_WAIT: Duration = Duration::from_millis(200);
 /// it has ended.
 struct Forwarding {
     done: std::sync::mpsc::Receiver<()>,
+    /// When the shim began to wait for the copy's end.
+    ending: Arc<std::sync::OnceLock<std::time::Instant>>,
+}
+
+/// What the copy keeps of [`FORWARD_END`] for itself after its last line:
+/// the line is given up rather than cut by the shim's exit.
+const FORWARD_SLACK: Duration = Duration::from_millis(500);
+
+/// Writes `bytes` to the log socket, within its write time limit. On a
+/// failure, how many bytes were not written, and whether a line was left
+/// torn (R8): only what did not go is counted as lost.
+fn write_counted(
+    conn: &mut std::os::unix::net::UnixStream,
+    bytes: &[u8],
+) -> Result<(), (u64, bool)> {
+    let mut done = 0;
+    while done < bytes.len() {
+        match conn.write(&bytes[done..]) {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    if done == bytes.len() {
+        Ok(())
+    } else {
+        let torn = done > 0 && bytes[done - 1] != b'\n';
+        Err(((bytes.len() - done) as u64, torn))
+    }
 }
 
 /// Connects to the log socket at `path` in a thread of its own, so that a
@@ -275,25 +349,34 @@ fn connect_aside(path: &Path) -> std::sync::mpsc::Receiver<std::os::unix::net::U
 /// is to be written and at the end. A new connection's first line says
 /// how many bytes were lost. Ends when every writer of the pipe has
 /// closed it.
-fn forward(from: std::io::PipeReader, conn: std::os::unix::net::UnixStream, path: PathBuf) {
+fn forward(
+    from: std::io::PipeReader,
+    conn: std::os::unix::net::UnixStream,
+    path: PathBuf,
+    ending: &std::sync::OnceLock<std::time::Instant>,
+) {
     use std::io::Read;
     use std::sync::mpsc::TryRecvError;
     let _ = conn.set_write_timeout(Some(LOG_WRITE_TIMEOUT));
     let mut from = from;
     let mut conn = Some(conn);
     let mut lost: u64 = 0;
+    // A line the old connection left torn: the next line begins anew.
+    let mut torn = false;
     let mut tried = std::time::Instant::now();
     let mut pending: Option<std::sync::mpsc::Receiver<std::os::unix::net::UnixStream>> = None;
     let mut buf = vec![0u8; 64 * 1024];
     // A connection made aside, given the count of what was lost.
-    let take = |stream: std::os::unix::net::UnixStream, lost: &mut u64| {
+    let take = |stream: std::os::unix::net::UnixStream, lost: &mut u64, torn: &mut bool| {
         let mut stream = stream;
         let line = format!(
-            "openseat-shim: {lost} bytes of the log were lost while nothing listened or read\n",
+            "{}openseat-shim: {lost} bytes of the log were lost while nothing listened or read\n",
+            if *torn { "\n" } else { "" },
             lost = *lost
         );
         stream.write_all(line.as_bytes()).ok()?;
         *lost = 0;
+        *torn = false;
         Some(stream)
     };
     loop {
@@ -307,7 +390,7 @@ fn forward(from: std::io::PipeReader, conn: std::os::unix::net::UnixStream, path
             match pending.as_ref().map(std::sync::mpsc::Receiver::try_recv) {
                 Some(Ok(stream)) => {
                     pending = None;
-                    conn = take(stream, &mut lost);
+                    conn = take(stream, &mut lost, &mut torn);
                 }
                 Some(Err(TryRecvError::Disconnected)) => pending = None,
                 Some(Err(TryRecvError::Empty)) => {}
@@ -315,7 +398,7 @@ fn forward(from: std::io::PipeReader, conn: std::os::unix::net::UnixStream, path
                     tried = std::time::Instant::now();
                     let answer = connect_aside(&path);
                     match answer.recv_timeout(CONNECT_WAIT) {
-                        Ok(stream) => conn = take(stream, &mut lost),
+                        Ok(stream) => conn = take(stream, &mut lost, &mut torn),
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => pending = Some(answer),
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
                     }
@@ -323,20 +406,39 @@ fn forward(from: std::io::PipeReader, conn: std::os::unix::net::UnixStream, path
                 None => {}
             }
         }
-        let written = conn
-            .as_mut()
-            .is_some_and(|c| c.write_all(&buf[..n]).is_ok());
-        if !written {
+        let written = match conn.as_mut() {
+            Some(c) => write_counted(c, &buf[..n]),
+            None => Err((n as u64, false)),
+        };
+        if let Err((missed, left_torn)) = written {
             if conn.take().is_some() {
                 tried = std::time::Instant::now();
+                torn = left_torn;
             }
-            lost = lost.saturating_add(n as u64);
+            lost = lost.saturating_add(missed);
         }
     }
     if conn.is_none() && lost > 0 {
+        // Within what is left of the shim's wait for this copy (R8): the
+        // wait began when the shim closed its end, at the latest now.
+        let began = ending
+            .get()
+            .copied()
+            .unwrap_or_else(std::time::Instant::now);
+        let left = (began + FORWARD_END)
+            .saturating_duration_since(std::time::Instant::now())
+            .saturating_sub(FORWARD_SLACK);
+        if left.is_zero() {
+            return;
+        }
         let answer = pending.unwrap_or_else(|| connect_aside(&path));
-        if let Ok(stream) = answer.recv_timeout(LOG_WRITE_TIMEOUT) {
-            let _ = take(stream, &mut lost);
+        let waited = std::time::Instant::now();
+        if let Ok(stream) = answer.recv_timeout(left.min(LOG_WRITE_TIMEOUT)) {
+            let rest = left.saturating_sub(waited.elapsed());
+            if !rest.is_zero() {
+                let _ = stream.set_write_timeout(Some(rest.min(LOG_WRITE_TIMEOUT)));
+                let _ = take(stream, &mut lost, &mut torn);
+            }
         }
     }
 }
@@ -357,14 +459,19 @@ fn open_log(path: &Path) -> Result<(File, Option<Forwarding>), String> {
             std::io::pipe().map_err(|e| format!("cannot make the log's pipe: {e}"))?;
         let (tell, done) = std::sync::mpsc::channel();
         let path = path.to_path_buf();
+        let ending = Arc::new(std::sync::OnceLock::new());
+        let told = Arc::clone(&ending);
         std::thread::Builder::new()
             .name("log".to_owned())
             .spawn(move || {
-                forward(reader, stream, path);
+                forward(reader, stream, path, &told);
                 let _ = tell.send(());
             })
             .map_err(|e| format!("cannot copy the log to its socket: {e}"))?;
-        return Ok((File::from(OwnedFd::from(writer)), Some(Forwarding { done })));
+        return Ok((
+            File::from(OwnedFd::from(writer)),
+            Some(Forwarding { done, ending }),
+        ));
     }
     let flags = OFlags::WRONLY
         | OFlags::APPEND
@@ -625,6 +732,10 @@ pub fn run(options: &Options) -> u8 {
             return failed(place, &mut say, Failure::Start, 126);
         }
     };
+    // The command keeps the log's ends it gave the child: dropped now, the
+    // log's copy reads its end when the workload's last process is gone,
+    // not [`FORWARD_END`] later.
+    drop(command);
     let Some(leader) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) else {
         say.line("the command has no process id");
         sweep::end_all();
@@ -661,6 +772,56 @@ pub fn run(options: &Options) -> u8 {
             sweep::signal_all(nix::sys::signal::Signal::SIGKILL);
         }
     }
+    // The trees' watch (C140(2)): ended as at the deadline, once, and not
+    // after the deadline ended it.
+    let tree_hit = Arc::new(AtomicBool::new(false));
+    let tree_why: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+    if !options.watch.is_empty() {
+        let (hit, deadline) = (Arc::clone(&tree_hit), Arc::clone(&deadline_hit));
+        let to = Arc::clone(&group);
+        let (watched, every) = (options.watch.clone(), options.watch_every);
+        // The reason, for the shim's line once the command has ended: the
+        // watch holds no end of the log, which would keep the log's copy
+        // from its end.
+        let said = Arc::clone(&tree_why);
+        let started = std::thread::Builder::new()
+            .name("watch".to_owned())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(every);
+                    if deadline.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let Some(why) = watched.iter().find_map(|w| match watch::measure(w) {
+                        Measured::Over(why) => Some(why),
+                        Measured::Within { .. } => None,
+                    }) else {
+                        continue;
+                    };
+                    if deadline.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    eprintln!(
+                        "openseat-shim: a tree of the run is past its limit, {why}: the command \
+                         is ended"
+                    );
+                    if let Ok(mut said) = said.lock() {
+                        *said = Some(why);
+                    }
+                    hit.store(true, Ordering::SeqCst);
+                    to.send(nix::sys::signal::Signal::SIGTERM);
+                    sweep::signal_all(nix::sys::signal::Signal::SIGTERM);
+                    std::thread::sleep(GRACE);
+                    to.send(nix::sys::signal::Signal::SIGKILL);
+                    sweep::signal_all(nix::sys::signal::Signal::SIGKILL);
+                    return;
+                }
+            });
+        if started.is_err() {
+            say.line("cannot watch the run's trees: the command is ended");
+            sweep::signal_all(nix::sys::signal::Signal::SIGKILL);
+        }
+    }
     let ended = wait_for(leader, &group);
     // Nothing of the workload is left before the record is written: as
     // the first process, no other process of the namespace.
@@ -692,6 +853,21 @@ pub fn run(options: &Options) -> u8 {
     if record.deadline {
         say.line("the command was ended at its deadline");
     }
+    // Ended for a tree past its limit, and not at its deadline: the status
+    // says so (C140(2)).
+    let status = if tree_hit.load(Ordering::SeqCst) && !record.deadline {
+        let why = tree_why
+            .lock()
+            .ok()
+            .and_then(|why| why.clone())
+            .unwrap_or_else(|| "its measure was not kept".to_owned());
+        say.line(&format!(
+            "a tree of the run is past its limit, {why}: the command was ended"
+        ));
+        TREE_LIMIT_STATUS
+    } else {
+        status
+    };
     if !init && !sweep::descendants().is_empty() {
         say.line("a process of the command could not be ended");
     }
@@ -749,6 +925,45 @@ mod tests {
             &[],
         ] {
             assert!(options(&args(bad), false).is_err(), "{bad:?}");
+        }
+    }
+
+    /// [C140(2)] `--watch` is given up to four times, each a tree and its
+    /// limits; `--watch-every` is for tests.
+    #[test]
+    fn exec_takes_the_trees_it_watches() {
+        let base = ["--env", "/e", "--log", "/l"];
+        let with = |more: &[&str]| {
+            let mut all: Vec<&str> = base.to_vec();
+            all.extend_from_slice(more);
+            all.extend_from_slice(&["--", "app"]);
+            options(&args(&all), false)
+        };
+        let read = with(&["--watch", "10:2:/w", "--watch", "30:4:/o"]).unwrap();
+        assert_eq!(
+            read.watch,
+            vec![
+                Watched::parse("10:2:/w").unwrap(),
+                Watched::parse("30:4:/o").unwrap()
+            ]
+        );
+        assert_eq!(read.watch_every, WATCH_EVERY);
+        assert_eq!(
+            with(&["--watch-every", "50"]).unwrap().watch_every,
+            Duration::from_millis(50)
+        );
+        assert!(with(&[]).unwrap().watch.is_empty());
+        for bad in [
+            &["--watch", "10:2:w"][..],
+            &["--watch"],
+            &["--watch-every", "0"],
+            &["--watch-every", "x"],
+            &[
+                "--watch", "1:1:/a", "--watch", "1:1:/b", "--watch", "1:1:/c", "--watch", "1:1:/d",
+                "--watch", "1:1:/e",
+            ],
+        ] {
+            assert!(with(bad).is_err(), "{bad:?}");
         }
     }
 

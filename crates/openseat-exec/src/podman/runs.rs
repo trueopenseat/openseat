@@ -6,8 +6,12 @@
 //! run id ([`RUN_LABEL`]). It runs as the space's container-side id, in
 //! the image the version records, with the instance's shape: the same
 //! limits, network rules, capabilities, `/tmp` and runtime directory
-//! (C91's entries); so the instances' probes cover it (C138(7)), and no
-//! protection of its own is declared.
+//! (C91's entries). The runs have a column of their own (C139(2)): file
+//! and peer isolation are probed with run-shaped attempts, and the other
+//! protections are those of the instances (C138(7)). `resource_limits` is
+//! processor, memory and process count, present for runs as for instances
+//! (C140(1)); the run's work copy and output are watched by the shim while
+//! it runs (C140(2)), which is no bound.
 //!
 //! 1.  **The Hub's note** of the run (`<data dir>/podman-runs/<run>/`,
 //!     never mounted in a container) is written before anything is made:
@@ -123,6 +127,10 @@ const LIMIT: &str = "limit";
 const END: &str = "end.json";
 /// The run's scope as Podman reported it, noted at its start (C139(5)).
 const SCOPE: &str = "scope";
+/// Written only when the start failed before any container of the run was
+/// made: the one note from which a run Podman does not know is lost
+/// without a scope to look at (R5).
+const NOT_MADE: &str = "not-made";
 /// The kills for memory the Hub read in the run's scope (C139(6)).
 const OOM: &str = "oom";
 const FINISHED: &str = "finished.json";
@@ -138,6 +146,13 @@ pub struct RunNote {
     pub timeout_ms: u64,
     /// The run has its own read-only copy of the bundle (no working copy).
     pub bundle_copy: bool,
+}
+
+/// Of a run whose container Podman does not know.
+enum Gone {
+    Lost,
+    /// Not decided, and why.
+    Undecided(String),
 }
 
 fn note_dir(data_dir: &Path, run: RunId) -> PathBuf {
@@ -176,7 +191,9 @@ fn write_file(data_dir: &Path, run: RunId, name: &str, bytes: &[u8]) -> std::io:
         .create(&top)?;
     let dir = note_dir(data_dir, run);
     match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-        Ok(()) => {}
+        // The new directory's entry is synced too (R16): a note whose
+        // file is synced is never lost with its directory.
+        Ok(()) => std::fs::File::open(&top)?.sync_all()?,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e),
     }
@@ -322,6 +339,12 @@ fn ran_for(found: &ContainerInspect) -> Option<Duration> {
         .map(Duration::from_nanos)
 }
 
+/// The shim's deadline for a time limit: whole seconds, rounded up, at
+/// least one (as [`PodmanBackend::run_plan`] gives it).
+pub fn shim_deadline(limit: Duration) -> Duration {
+    Duration::from_secs((limit.as_secs() + u64::from(limit.subsec_nanos() > 0)).max(1))
+}
+
 /// What the kind knows of a run's end beside Podman's state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EndNotes {
@@ -385,10 +408,16 @@ pub fn run_end(
     if ended.oom_killed == Some(true) || notes.seen_kills > 0 {
         return without(RunEnd::OomKilled);
     }
-    let at_limit = match (notes.timeout, ran_for(found)) {
-        (Some(limit), Some(ran)) => {
-            ran >= limit
-                || (ran.saturating_add(LIMIT_TOLERANCE) >= limit
+    // Compared with the shim's deadline, the limit rounded up to whole
+    // seconds (R10): a run of a 2.5 s limit that ends by itself at 2.7 s
+    // did not run its limit. In the last second before it, an end by
+    // `TERM` or `KILL` is read as the limit's: the shim's claim is mostly
+    // unreadable, and a workload that ends so by itself then is not told
+    // apart; that reading blames the limit, not the content.
+    let at_limit = match (notes.timeout.map(shim_deadline), ran_for(found)) {
+        (Some(deadline), Some(ran)) => {
+            ran >= deadline
+                || (ran.saturating_add(LIMIT_TOLERANCE) >= deadline
                     && (matches!(code, Some(143 | 137)) || ended.deadline))
         }
         _ => false,
@@ -398,6 +427,11 @@ pub fn run_end(
     }
     if notes.stopped && (matches!(code, Some(143 | 137)) || signalled.is_some()) {
         return without(RunEnd::Stopped);
+    }
+    // The shim ended it for a tree past its limits (C140(2)). A workload
+    // that exits with that status itself reads the same.
+    if code == Some(i32::from(openseat_shim::watch::TREE_LIMIT_STATUS)) {
+        return without(RunEnd::TreeLimit);
     }
     if code == Some(0) {
         return RunStatus::Ended {
@@ -540,6 +574,21 @@ fn serve_log(
     })
 }
 
+/// The line that says a run's log was not read for a while (R7): the
+/// shim counts what it could not deliver, but not what a Hub that stopped
+/// had read and not yet written, nor what a run wrote at its end while no
+/// Hub listened.
+fn unread_line(when: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    format!(
+        "\nopenseat: the Hub was not reading this log between an earlier Hub's stop and {when} \
+         {}; lines of the run may be missing here\n",
+        openseat_types::api::Timestamp::from_millis(now)
+    )
+}
+
 impl PodmanBackend {
     fn data_dir(&self) -> PathBuf {
         self.settings.layout.data_dir().to_path_buf()
@@ -570,14 +619,15 @@ impl PodmanBackend {
 
     /// Notes the run's scope and the kills for memory the Hub read in it,
     /// on disk, so that a later Hub decides from them too (C139(5), (6)).
-    /// A failure to write is said and tried again at the next look.
+    /// A failure to write is said and answered: the start fails for it
+    /// (R5); a look tries again at the next one.
     async fn note_scope(
         &self,
         live: &Live,
         run: RunId,
         name: &str,
         found: Option<&ContainerInspect>,
-    ) {
+    ) -> std::result::Result<(), String> {
         if let Some(found) = found {
             self.note_cgroup(live, name, found);
         }
@@ -606,13 +656,14 @@ impl PodmanBackend {
             Ok(Err(e)) => Some(e.to_string()),
             Err(e) => Some(e.to_string()),
         };
-        if let Some(e) = failed {
+        if let Some(e) = &failed {
             tracing::warn!(
                 backend = %self.name(),
                 run = %run,
                 "the run's scope or its kills for memory could not be noted: {e}"
             );
         }
+        failed.map_or(Ok(()), Err)
     }
 
     /// The runs whose note names `space`.
@@ -685,10 +736,18 @@ impl PodmanBackend {
                 if let Some(parent) = log.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                let file = std::fs::OpenOptions::new()
+                let mut file = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
                     .open(&log)?;
+                // A log that holds something, and no server of this
+                // object's: an earlier Hub read it, and what the run wrote
+                // since that Hub stopped, before this one listens, may be
+                // missing (R7).
+                if file.metadata()?.len() > 0 {
+                    use std::io::Write;
+                    write!(file, "{}", unread_line("until"))?;
+                }
                 Ok((listener, file))
             },
         )
@@ -705,9 +764,10 @@ impl PodmanBackend {
 
     /// Stops serving the run's log: no new connection, and what is
     /// connected has [`LOG_DRAIN`] to come; a tail cut then is said by a
-    /// line in the log (C139(3)).
-    async fn stop_log(&self, run: RunId) {
+    /// line in the log (C139(3)). Answers whether this object served it.
+    async fn stop_log(&self, run: RunId) -> bool {
         let server = lock(&self.run_logs).remove(&run);
+        let served = server.is_some();
         if let Some(mut server) = server {
             if let Some(stop) = server.stop.take() {
                 let _ = stop.send(());
@@ -717,6 +777,7 @@ impl PodmanBackend {
                 server.task.abort();
             }
         }
+        served
     }
 
     /// The pairs of [`translate`] for a run.
@@ -766,6 +827,29 @@ impl PodmanBackend {
         }
         pairs.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
         pairs
+    }
+
+    /// The trees of a run its shim watches, with their limits (C140(2)).
+    pub(super) fn run_watches(&self, spec: &RunSpec) -> Vec<openseat_shim::watch::Watched> {
+        let output = self.settings.output_limits;
+        let bundle = self.settings.bundle_limits;
+        let run_id = spec.run_id.to_string();
+        let mut watched = Vec::new();
+        if spec.work_path.is_some() {
+            watched.push(openseat_shim::watch::Watched {
+                max_bytes: bundle.max_bytes.saturating_add(output.size).max(1),
+                max_entries: bundle.max_entries.saturating_add(output.files).max(1),
+                path: Tree::RunTree(run_id.clone(), false).path(),
+            });
+        }
+        if spec.output_path.is_some() {
+            watched.push(openseat_shim::watch::Watched {
+                max_bytes: output.size.max(1),
+                max_entries: output.files.max(1),
+                path: Tree::RunTree(run_id, true).path(),
+            });
+        }
+        watched
     }
 
     /// The container's plan for a run: an instance's shape (C138(7)),
@@ -821,8 +905,7 @@ impl PodmanBackend {
             (RUN_LABEL.to_owned(), run_id),
         ]);
         // Whole seconds, at least one: the shim's deadline.
-        let timeout = spec.timeout.as_std();
-        let deadline = timeout.as_secs() + u64::from(timeout.subsec_nanos() > 0);
+        let deadline = shim_deadline(spec.timeout.as_std()).as_secs();
         let mut shim_args: Vec<String> = [
             "exec".to_owned(),
             "--env".to_owned(),
@@ -832,10 +915,16 @@ impl PodmanBackend {
             "--exit".to_owned(),
             format!("{run}/{}", rundir::EXIT_FILE),
             "--deadline".to_owned(),
-            deadline.max(1).to_string(),
-            "--".to_owned(),
+            deadline.to_string(),
         ]
         .into();
+        // The run's trees, watched while it runs (C140(2)): the output by
+        // its own limits, the work copy by the bundle's and the output's.
+        for watched in self.run_watches(spec) {
+            shim_args.push("--watch".to_owned());
+            shim_args.push(watched.to_arg());
+        }
+        shim_args.push("--".to_owned());
         shim_args.extend(spec.command.iter().map(|w| translate(&pairs, w)));
         let limits = spec::Limits::from_spec(&spec.limits);
         ContainerPlan {
@@ -963,11 +1052,34 @@ impl PodmanBackend {
                 lock(&self.lifetimes)
                     .owners
                     .insert(spec.instance_id.clone(), host);
-                // Its scope, as the start read it, for a later Hub.
-                self.note_scope(live, spec.run_id, &name, None).await;
+                // Its scope, as the start read it, for a later Hub, before
+                // the start is answered: a run whose scope could not be
+                // noted is not started (R5).
+                if let Err(why) = self.note_scope(live, spec.run_id, &name, None).await {
+                    if let Err(left) = self.remove_run_parts(live, &note, None).await {
+                        tracing::warn!(
+                            backend = %self.name(),
+                            run = %spec.run_id,
+                            "what a run whose scope was not noted made is not all removed: {}",
+                            left.message
+                        );
+                    }
+                    return Err(Error::new(
+                        ErrorCode::BackendRuntimeUnavailable,
+                        format!(
+                            "the run's scope could not be noted ({why}), so a later Hub could \
+                             not tell how it ended: it was not started"
+                        ),
+                    ));
+                }
                 Ok(())
             }
             Err((e, container)) => {
+                if container.is_none() {
+                    // Nothing was made: a note left by a removal that
+                    // fails below says so (R5).
+                    let _ = self.note_file(spec.run_id, NOT_MADE, Vec::new()).await;
+                }
                 if let Err(left) = self
                     .remove_run_parts(live, &note, container.as_deref())
                     .await
@@ -1392,45 +1504,66 @@ impl PodmanBackend {
         }
     }
 
-    /// A run whose container Podman does not know (C139(5)): lost when no
-    /// scope was noted for it (it never ran here) or the noted scope is
-    /// empty or gone; while its scope still holds processes, or cannot be
-    /// read, not decided.
+    /// A run whose container Podman does not know (C139(5)): lost when
+    /// there is no note of its start (nothing was asked here), when its
+    /// note says nothing was made, or when the noted scope is empty or
+    /// gone; while its scope still holds processes, or cannot be read, or
+    /// no scope was noted although a container may have been made (a Hub
+    /// stopped before it noted it, a host without the manager's cgroup, a
+    /// run of an earlier release), not decided (R5). The runner gives an
+    /// undecided run up once its time limit is long past.
     async fn not_found(&self, run: &RunRef, noted: bool) -> Result<RunStatus> {
+        Ok(match self.scope_of_gone(run, noted).await? {
+            Gone::Lost => RunStatus::Lost,
+            Gone::Undecided(why) => {
+                return Err(Error::new(ErrorCode::BackendRuntimeUnavailable, why));
+            }
+        })
+    }
+
+    /// What [`Self::not_found`] decides, for the removal as well (R14).
+    async fn scope_of_gone(&self, run: &RunRef, noted: bool) -> Result<Gone> {
         if !noted {
-            return Ok(RunStatus::Lost);
+            return Ok(Gone::Lost);
         }
         let data = self.data_dir();
         let id = run.run_id;
-        let scope = maint::blocking(move || read_file(&data, id, SCOPE))
-            .await
-            .map_err(|e| self.maint_error("the run's note", e))?
-            .map_err(|e| self.note_unreadable(run.run_id, SCOPE, &e))?;
+        let (scope, not_made) = maint::blocking(move || -> std::io::Result<_> {
+            Ok((
+                read_file(&data, id, SCOPE)?,
+                read_file(&data, id, NOT_MADE)?.is_some(),
+            ))
+        })
+        .await
+        .map_err(|e| self.maint_error("the run's note", e))?
+        .map_err(|e| self.note_unreadable(run.run_id, SCOPE, &e))?;
+        if not_made {
+            return Ok(Gone::Lost);
+        }
         let Some(scope) = scope else {
-            return Ok(RunStatus::Lost);
+            return Ok(Gone::Undecided(format!(
+                "the runtime does not know run `{run}`'s container, and no scope was noted for \
+                 it (the Hub may have stopped before it noted one, the host gives none, or an \
+                 earlier release started it): whether it still runs cannot be told, and \
+                 nothing is decided"
+            )));
         };
         let path = String::from_utf8_lossy(&scope).into_owned();
         let root = self.host.cgroup_root.clone();
         let state = maint::blocking(move || lifetime::scope_state(&root, &path, true))
             .await
             .unwrap_or(lifetime::Scope::Unknown);
-        match state {
-            lifetime::Scope::Empty => Ok(RunStatus::Lost),
-            lifetime::Scope::Populated => Err(Error::new(
-                ErrorCode::BackendRuntimeUnavailable,
-                format!(
-                    "the runtime does not know run `{run}`'s container, but its scope still \
-                     holds processes: nothing is decided until it is empty"
-                ),
+        Ok(match state {
+            lifetime::Scope::Empty => Gone::Lost,
+            lifetime::Scope::Populated => Gone::Undecided(format!(
+                "the runtime does not know run `{run}`'s container, but its scope still holds \
+                 processes: nothing is decided until it is empty"
             )),
-            lifetime::Scope::Unknown => Err(Error::new(
-                ErrorCode::BackendRuntimeUnavailable,
-                format!(
-                    "the runtime does not know run `{run}`'s container, and whether its scope \
-                     still holds processes cannot be told: nothing is decided"
-                ),
+            lifetime::Scope::Unknown => Gone::Undecided(format!(
+                "the runtime does not know run `{run}`'s container, and whether its scope still \
+                 holds processes cannot be told: nothing is decided"
             )),
-        }
+        })
     }
 
     /// The error of a note of a run that cannot be read (C139(5)): it
@@ -1474,7 +1607,7 @@ impl PodmanBackend {
             self.note_cgroup(live, &name, found);
             return Ok(RunStatus::Running);
         };
-        self.note_scope(live, run.run_id, &name, Some(found)).await;
+        let _ = self.note_scope(live, run.run_id, &name, Some(found)).await;
         if !lock(&self.run_logs).contains_key(&run.run_id) {
             match self.space_host(live, note.space).await {
                 Ok(host) => {
@@ -1551,7 +1684,22 @@ impl PodmanBackend {
             .await
             .map_err(|e| self.maint_error("the run's note", e))?
             .map_err(|e| self.note_unreadable(run.run_id, FINISHED, &e))?;
-        if let Some(stored) = stored {
+        if let Some(mut stored) = stored {
+            // R1: the output recorded as taken was handed over: the
+            // runner moved it to its place. Answering its old path again
+            // would have a restarted runner replace the published output
+            // with nothing; there is no output left to take.
+            if let OutputTree::Accepted { path, .. } = &stored.output {
+                let path = path.clone();
+                let gone = maint::blocking(move || {
+                    matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                })
+                .await
+                .unwrap_or(false);
+                if gone {
+                    stored.output = OutputTree::None;
+                }
+            }
             return Ok(stored);
         }
         let deadline = tokio::time::Instant::now() + FINISH_WAIT;
@@ -1579,7 +1727,17 @@ impl PodmanBackend {
             });
         };
         let live = self.live()?;
-        self.stop_log(run.run_id).await;
+        if !self.stop_log(run.run_id).await {
+            // No server of this object's saw the run's end: it ended while
+            // no Hub read its log, and its last lines may be missing (R7).
+            let log = runs::run_log(&self.settings.layout, run.run_id);
+            let _ = maint::blocking(move || -> std::io::Result<()> {
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new().append(true).open(&log)?;
+                write!(file, "{}", unread_line("the run's end, found at"))
+            })
+            .await;
+        }
         let succeeded = matches!(
             status,
             RunStatus::Ended {
@@ -1587,9 +1745,11 @@ impl PodmanBackend {
                 ..
             }
         );
-        let out = output_dir.clone();
-        let there = maint::blocking(move || out.is_dir()).await.unwrap_or(false);
-        let output = if keep && succeeded && there {
+        // Whether there is an output to take is the kind's tree's to say,
+        // not the Hub's directory's, which a take cut off may have left
+        // removed (R6).
+        let there = keep && succeeded && self.run_tree_left(run.run_id).await?;
+        let output = if there {
             self.take_output(&live, run.run_id, &output_dir).await?
         } else {
             let out = output_dir.clone();
@@ -1654,25 +1814,37 @@ impl PodmanBackend {
         // A fault of the Hub's side leaves the output directory there and
         // empty, so that finishing again takes the output again (C139(1),
         // (4)): the run's own tree is still there.
+        // A failure of it is said (R6): the error names it as well.
         let emptied = |out: PathBuf| async move {
-            let _ = maint::blocking(move || -> std::io::Result<()> {
+            match maint::blocking(move || -> std::io::Result<()> {
                 use std::os::unix::fs::DirBuilderExt;
                 runs::remove_tree(&out)?;
                 std::fs::DirBuilder::new().mode(0o700).create(&out)
             })
-            .await;
+            .await
+            {
+                Ok(Ok(())) => String::new(),
+                Ok(Err(e)) => format!(" (and the Hub's output directory was not made again: {e})"),
+                Err(e) => format!(" (and the Hub's output directory was not made again: {e})"),
+            }
         };
+        let kept = format!(
+            "the run's output is kept in the kind's tree `{}/data/runs/{run}/output` for the \
+             next try",
+            openseat_types::podman::DATA_ROOT
+        );
         match crossed {
             Ok(_) => {}
             // The packer's or the unpacker's kind, a typed field, tells a
             // refusal of the content from one at a limit, and both from a
             // fault of reading or writing, which is the Hub's (C139(4)).
             Err(MaintError::Transfer(TransferError::Refused(refusal))) => {
-                if refusal.kind == RefusalKind::Io {
-                    emptied(into.to_path_buf()).await;
+                let also = if refusal.kind == RefusalKind::Io {
+                    emptied(into.to_path_buf()).await
                 } else {
                     gone(into.to_path_buf()).await;
-                }
+                    String::new()
+                };
                 let reason = format!("the run's output was refused: {refusal}");
                 return match refusal.kind {
                     RefusalKind::Limit => Ok(OutputTree::TooLarge { reason }),
@@ -1688,7 +1860,7 @@ impl PodmanBackend {
                         format!(
                             "the run's output could not be copied for the Hub ({refusal}); this \
                              is the Hub's side, not the output's, and finishing the run again \
-                             tries again"
+                             tries again; {kept}{also}"
                         ),
                     )),
                 };
@@ -1704,14 +1876,31 @@ impl PodmanBackend {
                 });
             }
             Err(e) => {
-                emptied(into.to_path_buf()).await;
-                return Err(self.maint_error("the run's output", e));
+                let also = emptied(into.to_path_buf()).await;
+                let mut e = self.maint_error("the run's output", e);
+                e.message = format!("{}; {kept}{also}", e.message);
+                return Err(e);
             }
         }
         let checked = into.to_path_buf();
-        maint::blocking(move || runs::check_output(&checked, limits))
+        match maint::blocking(move || runs::check_hub_copy(&checked, limits))
             .await
-            .map_err(|e| self.maint_error("the run's output", e))
+            .map_err(|e| self.maint_error("the run's output", e))?
+        {
+            Ok(tree) => Ok(tree),
+            // The Hub's own reading of its own copy (R4): its fault.
+            Err(e) => {
+                let also = emptied(into.to_path_buf()).await;
+                Err(Error::new(
+                    ErrorCode::BackendRuntimeUnavailable,
+                    format!(
+                        "the Hub could not read its copy of the run's output ({e}); this is the \
+                         Hub's side, not the output's, and finishing the run again tries again; \
+                         {kept}{also}"
+                    ),
+                ))
+            }
+        }
     }
 
     /// Removes a run's parts (C139(5)): the container looked at is the one
@@ -1764,6 +1953,17 @@ impl PodmanBackend {
                 return Ok(());
             }
         };
+        if found.is_none() && !self.has_note_file(run.run_id, END).await {
+            // Podman does not know the container: its trees are removed
+            // only when the run is surely over, as `not_found` decides it
+            // (R14); a run whose scope still holds processes keeps them.
+            if let Gone::Undecided(why) = self.scope_of_gone(run, true).await? {
+                return Err(Error::new(
+                    ErrorCode::BackendRuntimeUnavailable,
+                    format!("{why}; the run's trees are not removed"),
+                ));
+            }
+        }
         if found.is_some() && !ours {
             // Another container has the instance id the note names: never
             // touched.

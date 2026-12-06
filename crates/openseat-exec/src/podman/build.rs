@@ -78,6 +78,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -181,7 +182,19 @@ pub struct Builds {
     /// of directories takes it to write, and skips its pass while a build
     /// holds it.
     pub sweep: Arc<tokio::sync::RwLock<()>>,
+    /// The passes of the sweep skipped in a row because a build held
+    /// [`Builds::sweep`] (R17).
+    pub skipped_sweeps: std::sync::atomic::AtomicU32,
 }
+
+/// After this many passes skipped in a row, the sweep waits for the builds
+/// under way, at most [`SWEEP_WAIT`], instead of skipping again: builds that
+/// overlap without end do not starve it (R17). Builds that begin
+/// meanwhile wait behind it.
+pub const SWEEP_SKIPS: u32 = 6;
+
+/// How long a sweep that skipped [`SWEEP_SKIPS`] passes waits.
+pub const SWEEP_WAIT: Duration = Duration::from_secs(120);
 
 impl Builds {
     fn key_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -365,12 +378,27 @@ pub fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The most a build's scratch tree may hold while a step runs, watched by
+/// the shim (C140(2)). No key of the configuration sets it: a choice of
+/// this kind, far above what an environment's build needs, against a
+/// step that fills the disk.
+pub const BUILD_SCRATCH_BYTES: u64 = 16 << 30;
+
+/// The most entries of a build's scratch tree while a step runs.
+pub const BUILD_SCRATCH_ENTRIES: u64 = 2_000_000;
+
 /// The end of the name of a file [`write_whole`] is writing.
 pub const TEMP_SUFFIX: &str = ".new";
 
-/// Whether `file` is what a [`write_whole`] of another process left: its
-/// own writes, which may be under way, are never.
-pub fn stale_temp(file: &str) -> bool {
+/// A temporary file of another process older than this is left over,
+/// whatever its pid says (a pid is used again).
+pub const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Whether `file` is what a [`write_whole`] of another process left (R11):
+/// never this process's own, which may be under way; another process's
+/// only when that process is gone, or the file is older than
+/// [`STALE_TEMP_AGE`]. `age` is the file's age, `None` when unknown.
+pub fn stale_temp(file: &str, age: Option<std::time::Duration>) -> bool {
     let Some(rest) = file.strip_suffix(TEMP_SUFFIX) else {
         return false;
     };
@@ -378,7 +406,16 @@ pub fn stale_temp(file: &str) -> bool {
         .rsplit_once('.')
         .and_then(|(_, tag)| tag.split_once('-'))
         .and_then(|(pid, _)| pid.parse::<u32>().ok());
-    writer != Some(std::process::id())
+    if writer == Some(std::process::id()) {
+        return false;
+    }
+    if age.is_some_and(|age| age >= STALE_TEMP_AGE) {
+        return true;
+    }
+    let alive = writer
+        .and_then(|pid| i32::try_from(pid).ok())
+        .is_none_or(|pid| (super::lifetime::kill_zero())(pid) != super::lifetime::Presence::NoSuch);
+    !alive
 }
 
 fn not_found_ok(r: std::io::Result<()>) -> std::io::Result<()> {
@@ -677,6 +714,13 @@ impl LogServer {
 }
 
 impl PodmanBackend {
+    /// The lock a build and the sweep of builds' leftovers share
+    /// (C139(8)), for tests that hold it as a sweep does.
+    #[doc(hidden)]
+    pub fn builds_sweep_lock(&self) -> Arc<tokio::sync::RwLock<()>> {
+        self.builds.sweep.clone()
+    }
+
     fn records_dir(&self) -> PathBuf {
         self.settings.layout.data_dir().join(RECORDS_DIR)
     }
@@ -1425,6 +1469,14 @@ impl PodmanBackend {
                 format!("{scratch_in}/env-{number}"),
                 "--deadline".to_owned(),
                 now_secs(left).to_string(),
+                // The build's scratch tree, watched while it runs (C140(2)).
+                "--watch".to_owned(),
+                openseat_shim::watch::Watched {
+                    max_bytes: BUILD_SCRATCH_BYTES,
+                    max_entries: BUILD_SCRATCH_ENTRIES,
+                    path: PathBuf::from(&scratch_in),
+                }
+                .to_arg(),
                 "--".to_owned(),
             ]
             .to_vec();
@@ -1464,6 +1516,19 @@ impl PodmanBackend {
             };
             match self.run_step(live, &plan, left).await {
                 Ok(0) => {}
+                Ok(code) if code == i32::from(openseat_shim::watch::TREE_LIMIT_STATUS) => {
+                    outcome = Err(Error::new(
+                        ErrorCode::RestorePackageBuildFailed,
+                        format!(
+                            "step {} of the build was ended: its scratch tree grew past {} or \
+                             {} entries (the build's log names it)",
+                            number + 1,
+                            openseat_types::units::ByteSize::from_bytes(BUILD_SCRATCH_BYTES),
+                            BUILD_SCRATCH_ENTRIES
+                        ),
+                    ));
+                    break;
+                }
                 Ok(code) if code == 137 && started.elapsed() >= timeout => {
                     outcome = Err(timed_out(timeout));
                     break;
@@ -1666,7 +1731,25 @@ impl PodmanBackend {
         // holds: projects, socket directories, logs; never while a build
         // is under way (C139(8)): its pass is skipped, and the next one
         // sweeps.
-        let sweeping = self.builds.sweep.clone().try_write_owned().ok();
+        let sweeping = match self.builds.sweep.clone().try_write_owned() {
+            Ok(held) => Some(held),
+            Err(_) if self.builds.skipped_sweeps.load(Ordering::Relaxed) >= SWEEP_SKIPS => {
+                tokio::time::timeout(SWEEP_WAIT, self.builds.sweep.clone().write_owned())
+                    .await
+                    .ok()
+            }
+            Err(_) => None,
+        };
+        if sweeping.is_some() {
+            self.builds.skipped_sweeps.store(0, Ordering::Relaxed);
+        } else {
+            let skipped = self.builds.skipped_sweeps.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::info!(
+                backend = %self.name(),
+                skipped,
+                "the sweep of builds' leftovers is skipped while a build is under way"
+            );
+        }
         match sweeping.as_ref().map(|_| self.notes()) {
             None => {}
             Some(Ok(notes)) => {
@@ -1728,8 +1811,15 @@ impl PodmanBackend {
         // What a write cut short left beside the records: never a write
         // of this process's, which may be under way (C139(8)).
         if let Ok(files) = crate::hub_dir::list(&self.records_dir()) {
-            for file in files.iter().filter(|f| stale_temp(f)) {
-                let _ = std::fs::remove_file(self.records_dir().join(file));
+            for file in &files {
+                let path = self.records_dir().join(file);
+                let age = std::fs::symlink_metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|m| m.elapsed().ok());
+                if stale_temp(file, age) {
+                    let _ = std::fs::remove_file(path);
+                }
             }
         }
         // The ids builds before this process may still use, read anew.
@@ -1819,10 +1909,22 @@ mod tests {
             .collect();
         assert_eq!(left, vec![std::ffi::OsString::from("image.json")]);
         let mine = format!("image.json.{}-7.new", std::process::id());
-        assert!(!stale_temp(&mine));
-        assert!(stale_temp("image.json.1-7.new") || std::process::id() == 1);
-        assert!(stale_temp("image.new"));
-        assert!(!stale_temp("image.json"));
+        assert!(!stale_temp(&mine, None));
+        assert!(!stale_temp(&mine, Some(STALE_TEMP_AGE * 2)));
+        // R11: another process's, while it lives, only when old.
+        let parent = format!("image.json.{}-7.new", std::os::unix::process::parent_id());
+        assert!(!stale_temp(&parent, None));
+        assert!(!stale_temp(
+            &parent,
+            Some(std::time::Duration::from_secs(5))
+        ));
+        assert!(stale_temp(&parent, Some(STALE_TEMP_AGE)));
+        // A process that is gone: at once. The largest pid is never one.
+        assert!(stale_temp(&format!("image.json.{}-7.new", i32::MAX), None));
+        // No pid to look at: only when old.
+        assert!(!stale_temp("image.new", None));
+        assert!(stale_temp("image.new", Some(STALE_TEMP_AGE)));
+        assert!(!stale_temp("image.json", Some(STALE_TEMP_AGE)));
     }
 
     #[test]

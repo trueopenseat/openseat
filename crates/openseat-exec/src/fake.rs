@@ -274,6 +274,9 @@ struct Inner {
     prepare_with: Option<PrepareWith>,
     /// `finish_run` waits, once it is recorded, while this is set.
     held_finishes: bool,
+    /// How many `finish_run` with `keep_output` still fail, as a fault of
+    /// the Hub's side does (R3).
+    failing_finishes: u32,
     /// What `run_status` answers instead of a status, while set.
     failing_status: Option<Error>,
     /// What `list` and `hub_socket_dirs` answer instead, while set.
@@ -403,6 +406,7 @@ impl FakeBackend {
                 held_stops: false,
                 held_prepares: false,
                 held_finishes: false,
+                failing_finishes: 0,
                 failing_status: None,
                 failing_list: None,
                 started_runs: Vec::new(),
@@ -991,6 +995,24 @@ impl FakeBackend {
         self.lock().held_finishes = hold;
     }
 
+    /// The next `count` calls of `finish_run` that keep the output fail
+    /// with an error of the Hub's side, the run's tree kept (R3).
+    pub fn fail_run_finishes(&self, count: u32) {
+        self.lock().failing_finishes = count;
+    }
+
+    /// What a run that is still held leaves in its output directory.
+    /// Answers whether there was such a run.
+    pub fn set_run_output(&self, run: RunId, output: FakeOutput) -> bool {
+        match self.lock().runs.get_mut(&run) {
+            Some(held) => {
+                held.output = output;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The stop of this run works again, after [`FakeBackend::fail_stops_of`].
     pub fn allow_stops_of(&self, run: RunId) {
         self.lock().stuck_stops.remove(&run);
@@ -1522,6 +1544,20 @@ impl Backend for FakeBackend {
             tokio::task::yield_now().await;
         }
         let mut inner = self.lock();
+        if keep_output
+            && inner.failing_finishes > 0
+            && inner
+                .runs
+                .get(&run.run_id)
+                .is_some_and(|held| held.finished.is_none() && held.status != RunStatus::Running)
+        {
+            inner.failing_finishes -= 1;
+            return Err(Error::new(
+                ErrorCode::BackendRuntimeUnavailable,
+                "the fake backend could not copy the run's output (a fault of the Hub's side); \
+                 the run's output is kept in the fake's tree for the next try",
+            ));
+        }
         let Some(held) = inner.runs.get_mut(&run.run_id) else {
             return Ok(RunFinished {
                 status: RunStatus::Lost,
@@ -1606,7 +1642,20 @@ impl Backend for FakeBackend {
                 "another request is working on this run; ask again when it is done",
             ));
         }
-        if inner.runs.remove(&run.run_id).is_some() {
+        if let Some(held) = inner.runs.remove(&run.run_id) {
+            // As the kinds: the run's own trees go with it, the output
+            // handed over among them; the Hub moved what it keeps first.
+            for tree in [&held.spec.output_path, &held.spec.work_path]
+                .into_iter()
+                .flatten()
+            {
+                crate::runs::remove_tree(tree).map_err(|e| {
+                    Error::new(
+                        ErrorCode::RunLost,
+                        format!("the fake backend cannot remove {}: {e}", tree.display()),
+                    )
+                })?;
+            }
             inner.removed_runs.push(run.run_id);
         }
         Ok(())

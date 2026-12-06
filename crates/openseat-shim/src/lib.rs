@@ -32,6 +32,7 @@ pub mod exit;
 mod names;
 pub mod relay;
 pub mod walk;
+pub mod watch;
 
 use std::fmt;
 
@@ -116,6 +117,20 @@ impl RefusalKind {
                 RefusalKind::Io
             }
             _ => RefusalKind::Content,
+        }
+    }
+
+    /// The kind of a failure of making or changing an entry in a tree the
+    /// unpacking made itself (R12): no space is no space, a name the
+    /// system cannot take is the archive's, and every other error is a
+    /// fault of the side that unpacks (`EACCES`, `EPERM`, `EROFS` among
+    /// them), never the content's.
+    pub fn of_make(e: rustix::io::Errno) -> RefusalKind {
+        use rustix::io::Errno;
+        match e {
+            Errno::NOSPC | Errno::DQUOT => RefusalKind::NoSpace,
+            Errno::NAMETOOLONG | Errno::INVAL | Errno::ILSEQ => RefusalKind::Content,
+            _ => RefusalKind::Io,
         }
     }
 

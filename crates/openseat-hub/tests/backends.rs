@@ -401,12 +401,18 @@ fn a_backend_lacking_a_protection_it_requires_refuses_its_own_spaces_only() {
     assert_eq!(code, ErrorCode::IsolationProtectionMissing, "{message}");
     assert!(message.contains("`b`"), "{message}");
     // The API's own check names the backend too.
-    let (name, missing) = hub.app.missing_protections(&on_b).unwrap();
+    let (name, missing) = hub
+        .app
+        .missing_protections(&on_b, &openseat_hub::state::DEPLOYMENT_WORK)
+        .unwrap();
     assert_eq!(
         (name.as_str(), missing),
         ("b", vec![openseat_types::config::Protection::FsIsolation])
     );
-    let (name, missing) = hub.app.missing_protections(&on_a).unwrap();
+    let (name, missing) = hub
+        .app
+        .missing_protections(&on_a, &openseat_hub::state::DEPLOYMENT_WORK)
+        .unwrap();
     assert_eq!((name.as_str(), missing), ("a", Vec::new()));
     // Nothing of `b`'s space was prepared anywhere.
     assert!(!has(&fakes.b, |c| matches!(c, Call::PrepareSpace { .. })));
@@ -710,7 +716,9 @@ fn refuses_everywhere(hub: &Hub, fakes: &Fakes, service: &Space, job: &Space, co
         RunState::Succeeded
     );
     // The space's backend is named, not another's protections.
-    let missing = hub.app.missing_protections(service);
+    let missing = hub
+        .app
+        .missing_protections(service, &openseat_hub::state::DEPLOYMENT_WORK);
     if code == ErrorCode::BackendMissing {
         assert_eq!(missing.unwrap_err().code, ErrorCode::BackendMissing);
     }
@@ -1469,4 +1477,94 @@ fn a_space_with_a_secret_or_public_does_not_move_onto_an_unprotected_backend() {
     });
     assert_eq!(done["spaces"][0]["state"], "succeeded", "{done}");
     hub.stop();
+}
+
+/// [R2, C139(2)] Each column gates its own work at the API too: a backend
+/// whose runs' column lacks a required protection that its instances'
+/// and builds' have deploys and is ready, and refuses a run of a job
+/// with `isolation.protection_missing`; one whose instances' column
+/// lacks it, the runs' having it, refuses deployments and is not ready,
+/// and does not refuse runs for it. The fake's columns are set apart
+/// (its `set_protection` copies the instances' state into the runs').
+/// Mutation caught: `has_protection` reading every column.
+#[test]
+fn the_api_gates_each_work_by_its_own_column() {
+    use openseat_exec::Work;
+    use openseat_hub::state::{DEPLOYMENT_WORK, RUN_WORK};
+    let dir = temp();
+    let fakes = Fakes::new();
+    fakes.a.set_protection_for(
+        Protection::FsIsolation,
+        Work::Runs,
+        Established::missing("not for runs on this fake"),
+    );
+    // The default backend requires it: `admin status` speaks of it.
+    let mut config = config(dir.path(), false, "");
+    config.backends[0].require = Some(vec![openseat_types::config::Protection::FsIsolation]);
+    let hub = Hub::build(runtime(), &fakes, config, false).unwrap();
+    let token = hub.token();
+    let job = hub.space("job", "script-bash", None);
+    hub.deploy(job.id, &script(&project("job", "script-bash")))
+        .unwrap();
+    assert_eq!(
+        hub.app
+            .missing_protections(&job, &DEPLOYMENT_WORK)
+            .unwrap()
+            .1,
+        Vec::new()
+    );
+    assert_eq!(
+        hub.app.missing_protections(&job, &RUN_WORK).unwrap().1,
+        vec![openseat_types::config::Protection::FsIsolation]
+    );
+    let status = hub.api(&token, "GET", "/api/v1/admin/status", None);
+    assert_eq!(status.status, 200, "{}", status.body);
+    assert_eq!(status.body["backend"]["ready"], true, "{}", status.body);
+    let refused = hub.api(
+        &token,
+        "POST",
+        "/api/v1/spaces/job/runs",
+        Some(serde_json::json!({})),
+    );
+    assert_eq!(
+        refused.code.as_deref(),
+        Some("isolation.protection_missing"),
+        "{}",
+        refused.body
+    );
+
+    // The other way round: the instances' column lacks it.
+    fakes
+        .a
+        .set_protection_for(Protection::FsIsolation, Work::Runs, Established::Tested);
+    fakes.a.set_protection_for(
+        Protection::FsIsolation,
+        Work::Instances,
+        Established::missing("not for instances on this fake"),
+    );
+    assert_eq!(
+        hub.app
+            .missing_protections(&job, &DEPLOYMENT_WORK)
+            .unwrap()
+            .1,
+        vec![openseat_types::config::Protection::FsIsolation]
+    );
+    assert_eq!(
+        hub.app.missing_protections(&job, &RUN_WORK).unwrap().1,
+        Vec::new()
+    );
+    let status = hub.api(&token, "GET", "/api/v1/admin/status", None);
+    assert_eq!(status.body["backend"]["ready"], false, "{}", status.body);
+    let asked = hub.api(
+        &token,
+        "POST",
+        "/api/v1/spaces/job/runs",
+        Some(serde_json::json!({})),
+    );
+    assert_ne!(
+        asked.code.as_deref(),
+        Some("isolation.protection_missing"),
+        "{}",
+        asked.body
+    );
 }

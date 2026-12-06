@@ -649,6 +649,9 @@ pub(crate) fn make_backends(
     observe: bool,
 ) -> Result<Vec<Made>, String> {
     let builds = config::build_settings(config);
+    // The runner's limit of a run's log, which a kind's log server follows
+    // (R13).
+    let run_log_limit = config::deploy_config(config).runs.log_limit;
     // One limit of concurrent builds for the whole Hub.
     let slots = BuildSlots::new(builds.max_concurrent);
     let mut given: HashMap<String, Arc<dyn KindBackend>> = given.into_iter().collect();
@@ -671,6 +674,7 @@ pub(crate) fn make_backends(
                 &slots,
                 Arc::clone(&records),
                 observe,
+                run_log_limit,
             )?,
         };
         kinds::check_declarations(&backend.capabilities())
@@ -1525,7 +1529,7 @@ fn announce_missing(app: &App, name: &str) {
     };
     let caps = named.backend.capabilities();
     let required = crate::state::config_protections(&named.required);
-    for missing in crate::state::missing_protections(&caps, &required) {
+    for missing in crate::state::missing_protections(&caps, &required, &openseat_exec::Work::ALL) {
         let reason = caps
             .protections
             .iter()

@@ -3221,3 +3221,112 @@ async fn a_cancel_after_the_hub_let_go_of_its_runs_is_carried_out_by_the_next_hu
     assert_eq!(run.state, RunState::Cancelled, "{run:?}");
     assert!(!hub.fake.running_runs().contains(&going.id));
 }
+
+/// [R1] A Hub that stopped after it moved a run's output to its place and
+/// before it recorded the run's end: the next Hub finds the output where
+/// it was moved, publishes it once, and the run succeeds. The fake answers
+/// the old place again, as a stored record of the backend's can. Mutation
+/// caught: the output found in its place removed because the backend's
+/// place is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_output_moved_before_the_hub_stopped_is_published_once() {
+    use openseat_exec::Backend as _;
+    use openseat_types::spec::OutputTree;
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "");
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one")]));
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    let first = current(&hub, space.id).await.unwrap();
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    let going = until_running(&hub, going.id).await;
+
+    let host = hub.host.clone();
+    hub.deployer.release_runs();
+    drop(hub);
+    // What the stopped Hub did before it stopped: the run ended, its
+    // output was taken over, and moved to its place.
+    assert!(host.fake.set_run_output(
+        going.id,
+        FakeOutput::Files(vec![("index.html".into(), "two".into())])
+    ));
+    assert!(host.fake.end_run(going.id, RunEnd::Success, Some(0)));
+    let target = openseat_exec::RunRef {
+        run_id: going.id,
+        instance_id: going.instance_id.clone().unwrap(),
+    };
+    let finished = host.fake.finish_run(&target, true).await.unwrap();
+    let OutputTree::Accepted { path, .. } = finished.output else {
+        panic!("{finished:?}");
+    };
+    let dest = host
+        .layout
+        .output(space.id, going.id.to_string().parse().unwrap());
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    std::fs::rename(&path, &dest).unwrap();
+
+    let hub = Hub::on(host, config());
+    hub.deployer.recover().await.unwrap();
+    let report = hub.deployer.resume_runs().await.unwrap();
+    assert_eq!(report.watched, vec![going.id]);
+    hub.deployer.load_outputs().await.unwrap();
+    hub.deployer.start_runner();
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Succeeded, "{:?}", run.message);
+    let now = current(&hub, space.id).await.unwrap();
+    assert_ne!(now.id, first.id);
+    assert_eq!(now.run_id, going.id);
+    assert_eq!(page(&hub, space.id, "index.html"), "two");
+    let outputs = hub.store.list_outputs(space.id).await.unwrap();
+    assert_eq!(
+        outputs.iter().filter(|o| o.run_id == going.id).count(),
+        1,
+        "{outputs:?}"
+    );
+}
+
+/// [R3] A fault of finishing a run whose output is kept is the Hub's, and
+/// is tried again: the run is not recorded lost, its traces are not
+/// removed before a finish works, and the output is published. Past five
+/// tries the error is said once in the run's log. Mutation caught: a
+/// failed finish recorded as `run.lost` and its run removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fault_of_finishing_a_run_is_tried_again_and_its_output_is_kept() {
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "");
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one")]));
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    hub.fake
+        .set_run_behaviour(RunBehaviour::succeeds(&[("index.html", "two")]));
+    hub.fake.fail_run_finishes(7);
+    // The fake makes no logs: the directory a kind makes for them.
+    std::fs::create_dir_all(hub.layout.run_logs()).unwrap();
+    let id = request(&hub, space.id).await.id;
+    let run = ended(&hub, id).await;
+    assert_eq!(run.state, RunState::Succeeded, "{:?}", run.message);
+    assert_eq!(page(&hub, space.id, "index.html"), "two");
+    let calls = hub.fake.calls();
+    let finish = |c: &Call| matches!(c, Call::FinishRun { run, keep_output: true } if *run == id);
+    assert_eq!(calls.iter().filter(|c| finish(c)).count(), 8, "{calls:?}");
+    let last_finish = calls.iter().rposition(finish).unwrap();
+    assert!(
+        calls
+            .iter()
+            .position(|c| matches!(c, Call::RemoveRun { run } if *run == id))
+            .is_none_or(|removed| removed > last_finish),
+        "{calls:?}"
+    );
+    let log = std::fs::read_to_string(openseat_exec::runs::run_log(&hub.layout, id)).unwrap();
+    assert_eq!(
+        log.matches("could not be taken over after 5 tries").count(),
+        1,
+        "{log}"
+    );
+    assert!(log.contains("kept in the fake's tree"), "{log}");
+}

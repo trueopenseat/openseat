@@ -306,12 +306,8 @@ async fn a_start_with_nothing_changed_takes_the_record() {
         .protections
         .iter()
         .filter(|r| {
-            // The runs' `resource_limits` is `Partial` on this kind
-            // (C139(3)), and the record is taken with it.
-            let runs_settled = r.runs.is_present()
-                || (r.protection == Protection::ResourceLimits
-                    && matches!(r.runs, openseat_exec::Established::Partial { .. }));
-            !r.instances.is_present() || !runs_settled
+            // Since C140(1) every runs' answer is present on this kind.
+            !r.instances.is_present() || !r.runs.is_present()
         })
         .map(|r| format!("{}: {:?}; runs {:?}", r.protection, r.instances, r.runs))
         .collect();
@@ -747,7 +743,9 @@ where
 /// the notes when it fails), one stopped (RUN-CANCEL), one taken up by a
 /// new backend object as after a restart of the Hub, waiting on a gate the
 /// test opens (RUN-RESTART), outputs that hold what an output may not
-/// (RUN-OUTPUT-REFUSED), a log bounded by the Hub (RUN-LOG-BOUND), a
+/// (RUN-OUTPUT-REFUSED), an output past its limit while the run writes
+/// it, ended by the shim's watch (RUN-TREE-WATCH, C140(2)), a log bounded
+/// by the Hub (RUN-LOG-BOUND), a
 /// published output removed by retention (RUN-RETENTION), and nothing
 /// left after removal (RUN-REMOVED).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -798,7 +796,11 @@ async fn runs_on_the_real_podman() {
                 exit_code: None
             }
         );
-        if !timed_out || took < Duration::from_millis(1500) {
+        // Ended at its deadline, after the shim's grace at most (TERM is
+        // obeyed here at once): not held by the log's copy, whose own bound
+        // is 10 s (on 12e27e9 it read 12 s).
+        let longest = Duration::from_secs(2) + Duration::from_secs(5) + Duration::from_secs(3);
+        if !timed_out || took < Duration::from_millis(1500) || took > longest {
             // What the end was decided from, before anything is removed.
             let evidence = backend.inner.run_evidence(&run).await;
             let _ = backend.finish_run(&run, false).await;
@@ -873,6 +875,66 @@ async fn runs_on_the_real_podman() {
         )
     })
     .await;
+    checked("RUN-TREE-WATCH", &mut failed, async {
+        // A backend object whose output limit is 1 MiB, established from
+        // the record the first one took.
+        let last = LastEstablished {
+            hub_version: openseat_types::VERSION.to_owned(),
+            kind_version: backend.kind_version(),
+            capabilities: caps.clone(),
+        };
+        let mut settings = real.settings.clone();
+        settings.output_limits = openseat_exec::runs::OutputLimits {
+            size: 1 << 20,
+            files: 1000,
+        };
+        let small = WithImage {
+            inner: PodmanBackend::installed(settings, real.records.clone()),
+            records: real.records.clone(),
+            image: real.settings.images[0].reference.clone(),
+        };
+        small.establish_needed(Some(last)).await;
+        small
+            .establish()
+            .await
+            .map_err(|e| format!("a backend of a small output limit: {e}"))?;
+        let mut spec =
+            harness.run_spec("head -c 4000000 /dev/zero > \"$OUT/big\"; echo written; sleep 300");
+        spec.timeout = openseat_types::units::Duration::from_secs(240);
+        let run = small
+            .start_run(spec)
+            .await
+            .map_err(|e| format!("the run did not start: {e}"))?;
+        let started = std::time::Instant::now();
+        let status = runs::wait_ended(&small, &run, Duration::from_secs(120)).await;
+        let took = started.elapsed();
+        let _ = small.finish_run(&run, false).await;
+        let log = std::fs::read_to_string(openseat_exec::runs::run_log(
+            &real.settings.layout,
+            run.run_id,
+        ))
+        .unwrap_or_default();
+        let evidence = small.inner.run_evidence(&run).await;
+        let removed = small.remove_run(&run).await;
+        let ended = matches!(
+            status,
+            RunStatus::Ended {
+                end: RunEnd::TreeLimit,
+                exit_code: None
+            }
+        );
+        if !ended || took > Duration::from_secs(60) || !log.contains("past its limit") {
+            return Err(format!(
+                "a run that wrote 4 MB into an output of 1 MiB ended {status:?} after {took:?}; \
+                 log: {log:?}; {evidence}"
+            ));
+        }
+        removed.map_err(|e| format!("remove: {e}"))?;
+        Ok(format!(
+            "a run past its output's limit was ended by the shim's watch after {took:?}"
+        ))
+    })
+    .await;
     checked("RUN-LOG-BOUND", &mut failed, async {
         let mut spec =
             harness.run_spec("head -c 70000000 /dev/zero | tr '\\0' x; echo; echo after the cut");
@@ -882,14 +944,14 @@ async fn runs_on_the_real_podman() {
             .await
             .map_err(|e| format!("the run did not start: {e}"))?;
         let status = runs::wait_ended(&backend, &run, Duration::from_secs(300)).await;
+        // Read once finishing has taken in all the log (R15).
+        let _ = backend.finish_run(&run, false).await;
         let log = openseat_exec::runs::run_log(&real.settings.layout, run.run_id);
         let size = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
-        let cap =
-            openseat_exec::podman::kind::runs::run_log_cap(openseat_types::spec::RUN_LOG_LIMIT);
+        let cap = openseat_exec::podman::kind::runs::run_log_cap(real.settings.run_log_limit);
         let tail = std::fs::read(&log)
             .map(|b| String::from_utf8_lossy(&b[b.len().saturating_sub(300)..]).into_owned())
             .unwrap_or_default();
-        let _ = backend.finish_run(&run, false).await;
         let removed = backend.remove_run(&run).await;
         if size <= cap || size > cap + 4096 || !tail.contains("cut here") {
             return Err(format!(
@@ -911,6 +973,7 @@ async fn runs_on_the_real_podman() {
              echo x > \"$OUT/sub/deeper/a.txt\" && chmod 0444 \"$OUT/sub/deeper/a.txt\" && \
              chmod 0555 \"$OUT/sub/deeper\" \"$OUT/sub\"",
         );
+        let space = spec.space_id;
         let run = backend
             .start_run(spec)
             .await
@@ -920,16 +983,35 @@ async fn runs_on_the_real_podman() {
             .finish_run(&run, true)
             .await
             .map_err(|e| format!("finish: {e}"))?;
-        backend
-            .remove_run(&run)
-            .await
-            .map_err(|e| format!("remove: {e}"))?;
-        let OutputTree::Accepted { path, files, .. } = finished.output else {
+        let OutputTree::Accepted {
+            path: taken, files, ..
+        } = finished.output
+        else {
             return Err(format!(
                 "the output was not handed over: {:?}; status {status:?}",
                 finished.output
             ));
         };
+        // Moved to its place before the run is removed, as the runner
+        // does: the run's removal removes the run's own directory.
+        let path = real
+            .settings
+            .layout
+            .outputs(space)
+            .join(run.run_id.to_string());
+        std::fs::create_dir_all(real.settings.layout.outputs(space))
+            .and_then(|()| std::fs::rename(&taken, &path))
+            .map_err(|e| format!("the output cannot be moved to its place: {e}"))?;
+        backend
+            .remove_run(&run)
+            .await
+            .map_err(|e| format!("remove: {e}"))?;
+        if !path.join("sub/deeper/a.txt").is_file() {
+            return Err(format!(
+                "{} is not there after the run's removal",
+                path.display()
+            ));
+        }
         openseat_exec::runs::remove_tree(&path)
             .map_err(|e| format!("retention cannot remove {}: {e}", path.display()))?;
         if std::fs::symlink_metadata(&path).is_ok() {
@@ -942,6 +1024,7 @@ async fn runs_on_the_real_podman() {
     .await;
     checked("RUN-REMOVED", &mut failed, async {
         let spec = harness.run_spec("echo ok > \"$OUT/index.html\"");
+        let space = spec.space_id;
         let run = backend
             .start_run(spec)
             .await
@@ -951,6 +1034,20 @@ async fn runs_on_the_real_podman() {
             .finish_run(&run, true)
             .await
             .map_err(|e| format!("finish: {e}"))?;
+        // The output handed over lies in the run's own directory, which
+        // the removal removes: the Hub moves it to its place first, as the
+        // runner does (`store_output`), and the moved copy is what must
+        // stay.
+        let published = real
+            .settings
+            .layout
+            .outputs(space)
+            .join(run.run_id.to_string());
+        if let OutputTree::Accepted { path, .. } = &finished.output {
+            std::fs::create_dir_all(real.settings.layout.outputs(space))
+                .and_then(|()| std::fs::rename(path, &published))
+                .map_err(|e| format!("the output cannot be moved to its place: {e}"))?;
+        }
         backend
             .remove_run(&run)
             .await
@@ -984,10 +1081,8 @@ async fn runs_on_the_real_podman() {
         let status = backend.run_status(&run).await;
         // The Hub's published output stays: the run's removal is not
         // retention.
-        let kept = match &finished.output {
-            OutputTree::Accepted { path, .. } => path.is_dir(),
-            _ => false,
-        };
+        let kept = matches!(&finished.output, OutputTree::Accepted { .. })
+            && published.join("index.html").is_file();
         if !left.is_empty()
             || !container.contains("(status 404)")
             || !matches!(status, Ok(RunStatus::Lost))
@@ -998,9 +1093,7 @@ async fn runs_on_the_real_podman() {
                  {status:?}; the Hub's output kept: {kept}"
             ));
         }
-        if let OutputTree::Accepted { path, .. } = &finished.output {
-            let _ = openseat_exec::runs::remove_tree(path);
-        }
+        let _ = openseat_exec::runs::remove_tree(&published);
         Ok(
             "no container (404), runtime or socket directory, tree, scratch or note of the run \
             is left; the Hub's output is"

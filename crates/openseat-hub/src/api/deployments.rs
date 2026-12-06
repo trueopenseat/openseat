@@ -101,10 +101,18 @@ async fn warnings_of(app: &App, deployment: &model::Deployment) -> ApiResult<Vec
         Some(name) => Some(name),
         None => app.store.space_backend(deployment.space_id).await?,
     };
+    // A space with jobs is told of its runs' column too (R9).
+    let jobs = {
+        use openseat_store::repo::SpaceRepo;
+        app.store
+            .space(deployment.space_id)
+            .await?
+            .is_some_and(|s| s.kind == model::SpaceKind::Job)
+    };
     Ok(name
         .and_then(|name| {
             app.capabilities(&name)
-                .map(|caps| openseat_deploy::deploy_log::backend_lines(&name, &caps))
+                .map(|caps| openseat_deploy::deploy_log::backend_lines(&name, &caps, jobs))
         })
         .unwrap_or_default())
 }
@@ -128,7 +136,7 @@ pub async fn create(
         None => app.backends.names().len() == 1,
     };
     let (backend, missing) = if known {
-        app.missing_protections(&granted.space)?
+        app.missing_protections(&granted.space, &crate::state::DEPLOYMENT_WORK)?
     } else {
         (String::new(), Vec::new())
     };

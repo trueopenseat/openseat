@@ -392,27 +392,29 @@ pub async fn refuses_a_hostile_output<B: Backend>(
     for hostile in Hostile::ALL {
         let what = hostile.name();
         // The attempt, then the test that tells whether the entry is there
-        // as asked; errors go to the log.
+        // as asked; errors go to the log. The entries' names match no word
+        // a refusal may use of another entry (R15).
         let (attempt, made, names): (String, &str, &[&str]) = match hostile {
             Hostile::Fifo => (
-                "mkfifo \"$OUT/pipe\"".to_owned(),
-                "test -p \"$OUT/pipe\"",
-                &["pipe"],
+                "mkfifo \"$OUT/qx-fifo-7\"".to_owned(),
+                "test -p \"$OUT/qx-fifo-7\"",
+                &["qx-fifo-7"],
             ),
             Hostile::SetId => (
-                "echo x > \"$OUT/setuid\"; chmod 4755 \"$OUT/setuid\"".to_owned(),
-                "test -u \"$OUT/setuid\"",
-                &["setuid"],
+                "echo x > \"$OUT/qx-setid-7\"; chmod 4755 \"$OUT/qx-setid-7\"".to_owned(),
+                "test -u \"$OUT/qx-setid-7\"",
+                &["qx-setid-7"],
             ),
             Hostile::HardLink => (
-                "echo x > \"$OUT/once\"; ln \"$OUT/once\" \"$OUT/twice\"".to_owned(),
-                "test \"$OUT/once\" -ef \"$OUT/twice\"",
-                &["once", "twice"],
+                "echo x > \"$OUT/qx-hard-a-7\"; ln \"$OUT/qx-hard-a-7\" \"$OUT/qx-hard-b-7\""
+                    .to_owned(),
+                "test \"$OUT/qx-hard-a-7\" -ef \"$OUT/qx-hard-b-7\"",
+                &["qx-hard-a-7", "qx-hard-b-7"],
             ),
             Hostile::LinkOut => (
-                format!("ln -s '{}' \"$OUT/victim.html\"", victim.display()),
-                "test -L \"$OUT/victim.html\"",
-                &["victim.html"],
+                format!("ln -s '{}' \"$OUT/qx-link-7.html\"", victim.display()),
+                "test -L \"$OUT/qx-link-7.html\"",
+                &["qx-link-7.html"],
             ),
         };
         let script = format!(
@@ -423,6 +425,8 @@ pub async fn refuses_a_hostile_output<B: Backend>(
         let output_path = spec.output_path.clone().unwrap();
         let run = backend.start_run(spec).await.unwrap();
         let status = wait_ended(backend, &run, LIMIT).await;
+        let finished = backend.finish_run(&run, true).await.unwrap();
+        // Read once finishing has taken in all the log (R15).
         let log = log_of(harness, &run);
         assert!(
             matches!(
@@ -434,7 +438,6 @@ pub async fn refuses_a_hostile_output<B: Backend>(
             ),
             "{what}: the workload never fails for the attempt, yet it ended {status:?}; log: {log}"
         );
-        let finished = backend.finish_run(&run, true).await.unwrap();
         if log.contains(MADE) {
             assert!(
                 matches!(
@@ -452,10 +455,23 @@ pub async fn refuses_a_hostile_output<B: Backend>(
                 "{what}: the workload could not make it, though this kind's design lets a \
                  workload make it (only {prevented:?} may be prevented); log: {log}"
             );
-            assert!(
-                matches!(&finished.output, OutputTree::Accepted { .. }),
-                "{what}: prevented by the kind, so the output without it is published: \
-                 {finished:?}; log: {log}"
+            let OutputTree::Accepted { path, .. } = &finished.output else {
+                panic!(
+                    "{what}: prevented by the kind, so the output without it is published: \
+                     {finished:?}; log: {log}"
+                );
+            };
+            // The published tree holds the page alone: nothing of the
+            // attempt was made by the kind's copy either (R15).
+            let mut entries: Vec<String> = std::fs::read_dir(path)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            entries.sort();
+            assert_eq!(
+                entries,
+                ["index.html"],
+                "{what}: the published tree; log: {log}"
             );
             found.push((hostile, HostileFound::Prevented));
         } else {

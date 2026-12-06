@@ -6765,6 +6765,7 @@ The `podman` kind after its first review (C134).
   - `resource_limits` is `partial` for runs on `podman`: nothing bounds a
     run's working copy and output while it runs. **With the default
     `isolation.require`, runs on `podman` are therefore refused.**
+    (Replaced by C140, below: runs are no longer refused for it.)
     `docs/podman.md` says so and names the smallest mechanism that would
     bound the trees (a project quota, or a filesystem of a bounded size),
     which is not built. A build's scratch tree is not bounded either.
@@ -6875,3 +6876,112 @@ The `podman` kind after its first review (C134).
   - The fixes of H1, the gating of builds and of runs, H3, DH1, the
     runs' probes, G2-3 and G2-5 were each checked by undoing them: the
     test fails.
+
+### Stage 4, piece 4.3-H: changed after its second review (C140)
+
+- **`resource_limits` means the same on every kind (C140(1)).** It is the
+  processor, the memory and the number of processes of the work; disk use
+  is not part of it. The runs' column of `podman` is no longer `partial`
+  for the runs' trees, and **runs on `podman` are no longer refused by
+  the default `isolation.require`**. A record of the establishment taken
+  with the old `partial` is not taken: the Hub probes again, and the
+  runs' column becomes present.
+- **A run's trees are watched while it runs, on `podman` (C140(2)).**
+  The shim takes `--watch <bytes>:<entries>:<path>` (up to four) and
+  measures each tree every 5 seconds (`openseat_shim::watch`); past a
+  limit it ends the workload as at its deadline and exits with 251
+  (`TREE_LIMIT_STATUS`). The output is watched against
+  `limits.output_size` and `limits.output_files`, the working copy
+  against the bundle's limits and the output's together. The kind reads
+  251 as the new end `tree_limit` (`RunEnd::TreeLimit`), and the runner
+  records it as `run.output_too_large`. A build's scratch tree is watched
+  the same way (16 GiB, 2,000,000 entries, constants of the kind), and a
+  step ended so fails the build naming the limit.
+- **A watch is not a bound (C140(3)).** `docs/podman.md` ("A run's
+  trees") and `docs/jobs.md` ("Disk use while a run goes") say so for
+  both kinds and name the remedy: a filesystem of its own, or a quota,
+  for the runs' directory. `check` prints one line of information
+  (`runs' disk (information)`) for each `podman` and `systemd` backend;
+  it is never a refusal.
+- **Fixes of the review of the first round:**
+  - A Hub that stopped after the runner moved a run's output, and before
+    it recorded the run's end, deleted the published output when it
+    started again. The kind now answers that there is no output to take
+    when the place it recorded is gone, and the runner keeps an output
+    found in its place when the backend's place is gone (R1).
+  - Each API gate asks only the column of its work: deployments and
+    rebuilds the instances' and builds', runs the runs'. `admin status`
+    is ready when deployments are (R2). `has_protection` and
+    `missing_protections` take the `Work` they gate.
+  - A fault of the Hub's side while a run is finished is tried again:
+    twice as long after each try, up to a minute; the error is said once
+    in the run's log after five tries; the run stays to be finished and
+    its tree is kept. It is never recorded lost and removed for it (R3).
+    The kind's error names the kept tree.
+  - The Hub's own reading of its copy of an output is the Hub's fault,
+    never the output's refusal (`runs::check_hub_copy`, R4). Whether
+    there is an output to take is asked of the kind's tree, and a failure
+    to make the Hub's output directory again is said (R6).
+  - A run Podman does not know, with no noted scope, is not decided
+    (R5): the scope is noted before the start is answered, and a start
+    whose scope cannot be noted fails; a note says when nothing was made.
+    A removal whose container is gone does the same check first (R14).
+  - The log says where it may have a gap across a Hub's stop (R7). The
+    shim's last line of lost bytes fits in its wait at the end, and only
+    bytes that were not written are counted (R8).
+  - A move of a space with jobs, and the warnings of its deployments,
+    count the runs' column (R9).
+  - A run's limit is compared with the shim's deadline, the limit rounded
+    up to whole seconds (R10). An end by `TERM` or `KILL` in the last
+    second is still read as the limit's; the documents say why.
+  - A temporary file of another process is removed only when that
+    process is gone or the file is an hour old (R11).
+  - Errors of making or changing entries while unpacking are the
+    unpacker's fault, not the content's (`RefusalKind::of_make`, R12).
+  - The kind's log cap follows the runner's `runs.log_limit`
+    (`kinds::make` takes it, R13).
+  - A new note directory is synced into its parent (R16).
+  - The sweep of builds' leftovers, skipped six passes in a row, waits up
+    to two minutes for the builds under way (R17).
+- After the hosted real-Podman checks of 12e27e9:
+  - RUN-REMOVED failed on real Podman: the output handed over lies in
+    the run's own directory, which the run's removal removes on every
+    kind, as `remove_run` says; the runner moves it to its place first.
+    The check looked for it where it was handed over. RUN-REMOVED and
+    RUN-RETENTION now move it as the runner does, and check the moved
+    copy outlives the removal (RUN-RETENTION had passed only because the
+    removal had already removed what retention was to remove). The
+    in-crate fake's `remove_run` now removes the run's output and work
+    copy as the kinds do, and the planned run's test on the Podman
+    stand-in moves the output before the removal.
+  - The shim kept the ends of the log's pipe it gave the command (held
+    by the spawned `Command`) until it exited: a run, or a build's step,
+    whose log is a socket ended 10 seconds (the copy's bound at the
+    end) after its workload. RUN-LIMIT read 12 s for a limit of 2 s. The
+    shim drops them once the command is started, and the watch of the
+    run's trees holds no end of the log: its line is written once the
+    command has ended. RUN-LIMIT now fails past 2 s, the 5 s grace and
+    3 s of margin.
+- Changed statements of tests:
+  - RUN-REMOVED and RUN-RETENTION check the output moved to its place,
+    not the one handed over; RUN-LIMIT has an upper bound.
+  - `the_runs_have_probes_of_their_own` expects the runs'
+    `resource_limits` derived from the instances', not `partial`.
+  - The real-Podman record test no longer excepts a `partial` runs'
+    `resource_limits`.
+  - `stale_temp` takes the file's age: a file of another living process,
+    or with no process named, is removed only when old.
+  - The `check` report of one `systemd` backend has the information line
+    of the runs' disk.
+  - `refuses_a_hostile_output` names its entries `qx-…-7`, reads the log
+    after the run is finished, and lists the published tree of a
+    prevented entry.
+- New tests: the shim's watch (`watch.rs` and three in `tests/exec.rs`),
+  R1 (`a_good_output_is_never_lost_to_a_stop_while_finishing`, now with
+  the runner's move; `an_output_moved_before_the_hub_stopped_is_published_once`),
+  R2 (`the_api_gates_each_work_by_its_own_column`), R3
+  (`a_fault_of_finishing_a_run_is_tried_again_and_its_output_is_kept`),
+  R4 (`a_fault_of_reading_the_hubs_copy_is_no_refusal`), R5 and R14 (in
+  `a_run_the_runtime_forgot_is_lost_only_once_its_scope_is_empty`), R9,
+  R12, RUN-TREE-WATCH among the real Podman checks, and
+  `a_run_with_a_log_socket_ends_with_its_workload` (shim).

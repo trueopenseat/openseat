@@ -417,11 +417,11 @@ fn close(
     if let Some(mode) = open.mode {
         if let Some((uid, gid)) = owner {
             rustix::fs::fchown(&open.fd, Some(uid), Some(gid)).map_err(|e| {
-                refuse(format!("cannot be given its owner: {e}")).of(RefusalKind::of_errno(e))
+                refuse(format!("cannot be given its owner: {e}")).of(RefusalKind::of_make(e))
             })?;
         }
         rustix::fs::fchmod(&open.fd, Mode::from_bits_truncate(mode)).map_err(|e| {
-            refuse(format!("cannot be given its mode: {e}")).of(RefusalKind::of_errno(e))
+            refuse(format!("cannot be given its mode: {e}")).of(RefusalKind::of_make(e))
         })?;
     }
     Ok(())
@@ -578,7 +578,7 @@ pub fn unpack_as(
         let parent = stack.last().map_or(into, |open| open.fd.as_fd());
         let made = |e: Errno| match e {
             Errno::EXIST => refuse("is in the archive twice, or is in the tree already".to_owned()),
-            e => refuse(format!("cannot be made: {e}")).of(RefusalKind::of_errno(e)),
+            e => refuse(format!("cannot be made: {e}")).of(RefusalKind::of_make(e)),
         };
         let mode = h.mode & 0o777;
         match kind {
@@ -623,7 +623,7 @@ pub fn unpack_as(
                 let fd = rustix::fs::openat(parent, *last, flags, Mode::from_bits_truncate(0o600))
                     .map_err(made)?;
                 let stat = rustix::fs::fstat(&fd).map_err(|e| {
-                    refuse(format!("cannot be looked at: {e}")).of(RefusalKind::of_errno(e))
+                    refuse(format!("cannot be looked at: {e}")).of(RefusalKind::of_make(e))
                 })?;
                 if walk::file_type(&stat) != FileType::RegularFile {
                     return Err(refuse(
@@ -658,11 +658,11 @@ pub fn unpack_as(
                 if let Some((uid, gid)) = owner {
                     rustix::fs::fchown(&file, Some(uid), Some(gid)).map_err(|e| {
                         refuse(format!("cannot be given its owner: {e}"))
-                            .of(RefusalKind::of_errno(e))
+                            .of(RefusalKind::of_make(e))
                     })?;
                 }
                 rustix::fs::fchmod(&file, Mode::from_bits_truncate(mode)).map_err(|e| {
-                    refuse(format!("cannot be given its mode: {e}")).of(RefusalKind::of_errno(e))
+                    refuse(format!("cannot be given its mode: {e}")).of(RefusalKind::of_make(e))
                 })?;
                 summary.files += 1;
                 summary.bytes = summary.bytes.saturating_add(h.size);
@@ -800,5 +800,43 @@ mod tests {
             RefusalKind::of_errno(rustix::io::Errno::ACCESS),
             RefusalKind::Content
         );
+        // R12: making or changing an entry in the unpacker's own tree: a
+        // permission, a read-only system or a fault is the unpacker's;
+        // only a name the system cannot take is the archive's.
+        for (errno, kind) in [
+            (rustix::io::Errno::ACCESS, RefusalKind::Io),
+            (rustix::io::Errno::PERM, RefusalKind::Io),
+            (rustix::io::Errno::ROFS, RefusalKind::Io),
+            (rustix::io::Errno::IO, RefusalKind::Io),
+            (rustix::io::Errno::NOSPC, RefusalKind::NoSpace),
+            (rustix::io::Errno::NAMETOOLONG, RefusalKind::Content),
+        ] {
+            assert_eq!(RefusalKind::of_make(errno), kind, "{errno}");
+        }
+    }
+
+    /// [R12] Unpacking into a tree the unpacker cannot write is its own
+    /// fault, never the content's refusal. Mutation caught: `of_errno`
+    /// for the unpacker's own writes.
+    #[test]
+    fn an_unpacking_that_cannot_write_its_own_tree_is_a_fault() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("index.html"), "ok").unwrap();
+        let fd = rustix::fs::open(&src, walk::DIR_FLAGS, Mode::empty()).unwrap();
+        let mut archive = Vec::new();
+        pack(fd.as_fd(), &mut archive, WIDE).unwrap();
+        let into = tmp.path().join("into");
+        std::fs::create_dir(&into).unwrap();
+        std::fs::set_permissions(&into, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let target = rustix::fs::open(&into, walk::DIR_FLAGS, Mode::empty()).unwrap();
+        if rustix::fs::mkdirat(target.as_fd(), "probe", Mode::from_bits_truncate(0o700)).is_ok() {
+            // Root writes it anyway: nothing to try here.
+            return;
+        }
+        let r = unpack(&mut archive.as_slice(), target.as_fd(), WIDE).unwrap_err();
+        assert_eq!(r.kind, RefusalKind::Io, "{r}");
     }
 }
