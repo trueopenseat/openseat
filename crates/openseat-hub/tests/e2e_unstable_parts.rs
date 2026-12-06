@@ -53,6 +53,14 @@ impl Site {
                 types.join(name),
             )
             .unwrap();
+            // A copy keeps the source's mode, which a checkout made with
+            // another umask leaves open to the group; the Hub skips a
+            // definition others can write.
+            std::fs::set_permissions(
+                types.join(name),
+                <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o644),
+            )
+            .unwrap();
         }
         let mut config = std::fs::read_to_string(hub.config_path()).unwrap();
         config.push_str(&format!(
