@@ -41,9 +41,14 @@
 #            says that it stores nothing
 #   RESTART  `systemctl restart user@<uid>.service`: `check --again` passes
 #            or names `containers recover --print`
-#   NET      first with the rules: `network_policy` Tested (NET-BASE);
-#            then the address rules removed and the manager restarted:
-#            the probe reaches a target, named, and `allow` is refused
+#   NET      the suite's test of the allowed network, both halves of C135:
+#            with the rules nothing is reached and `network_policy` is
+#            Tested (NET-BASE); with both drop-ins of the rules removed
+#            (the manager's and the slice's) and the slice made anew, a
+#            listener the Hub opened on an address of the host is reached
+#            and `allow` is refused (NET). The rules in force on each unit
+#            above the containers, and each target with what the probe got,
+#            are printed for both
 #   DELEGATE the `Delegate=` drop-in removed (shown: systemd 252 and later
 #            delegate the three controllers by default) and the delegation
 #            narrowed to `pids` by a test drop-in, the manager restarted:
@@ -383,50 +388,85 @@ s_RESTART() {
   fi
 }
 
-s_NET() {
-  sec "NET: the address rules removed"
-  write_config
-  local u dropin line
+# The address rules in force on every unit above the runtime user's
+# containers, as systemd reports them (C135: shown for both halves).
+rules_in_force() {
+  local u unit
   u=$(ruid)
-  # With the rules: the allowed network's probe reaches none of its
-  # targets, so that what it reaches below is the rules' doing.
-  hub_check net-base --again
-  line=$(protection_line net-base network_policy)
-  if ! established net-base; then
-    res NET-BASE FAIL "the backend was not established: $(not_probed net-base)"
-  elif echo "$line" | grep -q 'present (tested)'; then
-    res NET-BASE PASS "with the address rules the allowed network reaches none of its targets"
+  for unit in "user@$u.service" "user-$u.slice" user.slice -.slice; do
+    printf '%s: deny=[%s] allow=[%s]; ' "$unit" \
+      "$(systemctl show -p IPAddressDeny --value -- "$unit" 2>&1)" \
+      "$(systemctl show -p IPAddressAllow --value -- "$unit" 2>&1)"
+  done
+}
+
+# The suite's test of the allowed network, expecting $2 (none or reach);
+# its output, which names each target and what the probe got, in
+# $WORK/$1.log.
+net_test() {
+  ashub env OPENSEAT_PODMAN_CONFIG="$CONFIG" OPENSEAT_PODMAN_EXPECT_REACH="$2" "$SUITEBIN" \
+    --test-threads=1 --nocapture --exact the_allowed_network_is_judged_as_the_rules_say \
+    > "$WORK/$1.log" 2>&1 && grep -q '1 passed' "$WORK/$1.log"
+}
+net_targets() { grep -m1 '^allow-reach:' "$WORK/$1.log"; }
+
+# The runtime user's manager and slice stopped and started again, so that
+# the slice's rules are made anew from the files.
+restart_slice() {
+  local u
+  u=$(ruid)
+  systemctl daemon-reload
+  systemctl stop "user@$u.service" "user-$u.slice" > /dev/null 2>&1
+  runtime_up
+}
+
+s_NET() {
+  sec "NET: with the address rules, then without them (C135)"
+  write_config
+  local u files f
+  u=$(ruid)
+  if [ ! -x "$SUITEBIN" ]; then
+    res NET-BASE FAIL "the test was not built"
+    return
+  fi
+  # With the rules: nothing reached, network_policy tested.
+  res NET-RULES INFO "with the rules: $(rules_in_force)"
+  if net_test net-base none; then
+    res NET-BASE PASS "with the rules nothing is reached: $(net_targets net-base)"
   else
-    res NET-BASE FAIL "$line"
+    res NET-BASE FAIL "$(net_targets net-base) $(panics net-base)"
     show net-base
   fi
-  dropin=$(grep -l 'IPAddressDeny' /etc/systemd/system/user@"$u".service.d/*.conf 2>/dev/null | head -n 1)
-  if [ -z "$dropin" ]; then
+  # The rules are in two drop-ins: the runtime user's manager and its
+  # slice (the set-up's step 5); both go.
+  files=$(ls /etc/systemd/system/user@"$u".service.d/openseat-network.conf \
+    /etc/systemd/system/user-"$u".slice.d/openseat-network.conf 2>/dev/null)
+  if [ -z "$files" ]; then
     res NET FAIL "no drop-in with the address rules"
     return
   fi
-  mv "$dropin" "$WORK/rules-saved"
-  systemctl daemon-reload
-  systemctl restart "user@$u.service"
-  runtime_up
-  hub_check net --again
-  local rc=$?
-  if [ "$rc" = 2 ]; then
-    res NET FAIL "check did not run: $(tail -n 2 "$WORK/net.log" | tr '\n' ' ')"
-  elif ! established net; then
-    res NET FAIL "the backend was not established: $(not_probed net)"
-  elif grep -q 'an allowed network reached [^n]' "$WORK/net.log" \
-    && grep -qF "\`allow\` is refused" "$WORK/net.log"; then
-    # What it reached, by target, for the record of the run.
-    res NET PASS "without the rules: $(grep -o 'an allowed network reached [^;.]*' "$WORK/net.log" | head -n 1); allow is refused"
+  install -d "$WORK/rules-saved"
+  for f in $files; do
+    install -D -m 0644 "$f" "$WORK/rules-saved$f"
+    rm -f "$f"
+  done
+  restart_slice
+  local left
+  left=$(rules_in_force)
+  res NET-NORULES INFO "without the rules: $left"
+  if echo "$left" | grep -qE 'deny=\[[^]]'; then
+    res NET FAIL "rules are still in force after their drop-ins were removed: $left"
+  elif net_test net reach; then
+    res NET PASS "without the rules the probe reaches a listener of the Hub and allow is refused: $(net_targets net)"
   else
-    res NET FAIL "without the rules nothing was found reached: $(protection_line net network_policy)"
+    res NET FAIL "$(net_targets net) $(panics net)"
     show net
   fi
-  mv "$WORK/rules-saved" "$dropin"
-  systemctl daemon-reload
-  systemctl restart "user@$u.service"
-  runtime_up
+  for f in $files; do
+    install -D -m 0644 "$WORK/rules-saved$f" "$f"
+  done
+  restart_slice
+  res NET-RESTORED INFO "the rules back: $(rules_in_force)"
 }
 
 s_DELEGATE() {

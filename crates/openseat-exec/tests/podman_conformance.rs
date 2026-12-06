@@ -10,7 +10,9 @@
 //!     (default `/usr/local/bin/python3`).
 //!
 //! Until 4.3-G chooses an instance's image, the test names the first
-//! image in each spec ([`WithImage`]).
+//! image in each spec ([`WithImage`]). The suite's spaces are new ids: as
+//! the Hub's store holds a space before anything of it starts, the test's
+//! records are told of each space before its start.
 //!
 //! What must hold: the lifecycle cases, adoption by a second backend
 //! object, and every protection `Tested` (`survives_hub_restart`
@@ -29,11 +31,12 @@ use openseat_exec::conformance::protections::{self, Outcome};
 use openseat_exec::conformance::{Harness, lifecycle};
 use openseat_exec::logs::LogStream;
 use openseat_exec::podman::PodmanBackend;
-use openseat_exec::podman::kind::Settings;
+use openseat_exec::podman::kind::{ALLOW_REFUSED, Settings};
 use openseat_exec::set::MemoryRecords;
 use openseat_types::config::{BackendKind, HubConfig};
 use openseat_types::error::Result;
 use openseat_types::helper_protocol::ProbeCheck;
+use openseat_types::helper_protocol::ProbeOutcome;
 use openseat_types::id::{InstanceId, SpaceId};
 use openseat_types::spec::{InstanceSpec, RunFinished, RunSpec, RunStatus};
 use tokio::net::UnixStream;
@@ -41,6 +44,7 @@ use tokio::net::UnixStream;
 /// The kind, with the first image named in every instance's spec.
 struct WithImage {
     inner: PodmanBackend,
+    records: Arc<MemoryRecords>,
     image: String,
 }
 
@@ -53,6 +57,7 @@ impl Backend for WithImage {
     }
     async fn start(&self, mut spec: InstanceSpec) -> Result<InstanceRef> {
         spec.image.get_or_insert_with(|| self.image.clone());
+        self.records.add_space(spec.space_id);
         self.inner.start(spec).await
     }
     async fn stop(&self, instance: &InstanceRef, grace: Duration) -> Result<()> {
@@ -74,6 +79,7 @@ impl Backend for WithImage {
         self.inner.logs(instance, from, follow).await
     }
     async fn prepare_space(&self, space: SpaceId) -> Result<PathBuf> {
+        self.records.add_space(space);
         self.inner.prepare_space(space).await
     }
     async fn remove_space(&self, space: SpaceId) -> Result<()> {
@@ -194,6 +200,7 @@ impl Real {
     fn backend(&self) -> WithImage {
         WithImage {
             inner: PodmanBackend::installed(self.settings.clone(), self.records.clone()),
+            records: self.records.clone(),
             image: self.settings.images[0].reference.clone(),
         }
     }
@@ -362,4 +369,62 @@ where
         .join()
         .expect("the establishment's thread")
     })
+}
+
+/// [C135] The two halves of the allowed network's check on a real host:
+/// `OPENSEAT_PODMAN_EXPECT_REACH=none` with the address rules in force
+/// (nothing reached, `network_policy` tested, `allow` not refused) and
+/// `=reach` with them removed (a listener the Hub opened on an address of
+/// the host is reached, `allow` refused). Each target and what the probe
+/// got are printed either way; without the variable nothing is asserted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_allowed_network_is_judged_as_the_rules_say() {
+    let Some(real) = Real::read() else {
+        return;
+    };
+    let backend = real.backend();
+    let caps = backend
+        .establish()
+        .await
+        .expect("the backend is established");
+    let attempt = backend
+        .attempts()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|c| c.name == "allow-reach")
+        .expect("the allowed network was probed");
+    let policy = caps
+        .protections
+        .iter()
+        .find(|r| r.protection == Protection::NetworkPolicy)
+        .expect("network_policy is reported")
+        .instances
+        .clone();
+    let note = caps.note.clone().unwrap_or_default();
+    eprintln!("allow-reach: {:?}: {}", attempt.outcome, attempt.detail);
+    eprintln!("network_policy: {policy:?}");
+    eprintln!("allow refused: {}", note.contains(ALLOW_REFUSED));
+    match std::env::var("OPENSEAT_PODMAN_EXPECT_REACH").as_deref() {
+        Ok("none") => {
+            assert_eq!(attempt.outcome, ProbeOutcome::Refused, "{}", attempt.detail);
+            assert_eq!(policy, Established::Tested);
+            assert!(!note.contains(ALLOW_REFUSED), "{note}");
+        }
+        Ok("reach") => {
+            assert_eq!(attempt.outcome, ProbeOutcome::Allowed, "{}", attempt.detail);
+            // The Hub's listeners are on ports of the system's choice; the
+            // metadata addresses are tried on port 80.
+            let listener_reached = attempt
+                .detail
+                .split(", ")
+                .any(|t| t.ends_with(" connected (host or metadata)") && !t.contains(":80 "));
+            assert!(
+                listener_reached,
+                "a listener the Hub opened on an address of the host is reached: {}",
+                attempt.detail
+            );
+            assert!(note.contains(ALLOW_REFUSED), "{note}");
+        }
+        _ => eprintln!("OPENSEAT_PODMAN_EXPECT_REACH is not set: nothing asserted"),
+    }
 }

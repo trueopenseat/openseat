@@ -1109,21 +1109,45 @@ pub fn judge_net(targets: &[(String, bool)], net: &Option<Value>) -> (ProbeOutco
             unjudged.push(format!("{target} (failed without an error number)"));
         }
     }
+    // What each target got, in every verdict: the two halves of the check
+    // on a real host (C135) are read from it.
+    let each: Vec<String> = targets
+        .iter()
+        .zip(&found)
+        .map(|((target, filtered), result)| {
+            let got = if result["ok"] == true {
+                "connected".to_owned()
+            } else {
+                result["errno_name"]
+                    .as_str()
+                    .filter(|e| !e.is_empty())
+                    .unwrap_or("no error number")
+                    .to_owned()
+            };
+            let through = if *filtered {
+                "host or metadata"
+            } else {
+                "loopback or gateway"
+            };
+            format!("{target} {got} ({through})")
+        })
+        .collect();
+    let each = format!("each target: {}", each.join(", "));
     if !reached.is_empty() {
         (
             ProbeOutcome::Allowed,
-            format!("an allowed network reached {}", reached.join(", ")),
+            format!("an allowed network reached {}; {each}", reached.join(", ")),
         )
     } else if !unjudged.is_empty() {
         (
             ProbeOutcome::Unknown,
-            format!("not judged: {}", unjudged.join(", ")),
+            format!("not judged: {}; {each}", unjudged.join(", ")),
         )
     } else {
         (
             ProbeOutcome::Refused,
             format!(
-                "an allowed network reached none of {} targets",
+                "an allowed network reached none of {} targets; {each}",
                 targets.len()
             ),
         )
@@ -1159,6 +1183,21 @@ mod tests {
                 r("127.0.0.1:4000", Some("ECONNREFUSED"))
             ])),
             ProbeOutcome::Refused
+        );
+        // Every verdict names each target and what it got (C135).
+        let (_, detail) = judge_net(
+            &targets,
+            &answer(serde_json::json!([
+                r("192.0.2.7:4000", None),
+                r("127.0.0.1:4000", Some("ETIMEDOUT"))
+            ])),
+        );
+        assert!(
+            detail.ends_with(
+                "each target: 192.0.2.7:4000 connected (host or metadata), 127.0.0.1:4000 \
+                 ETIMEDOUT (loopback or gateway)"
+            ),
+            "{detail}"
         );
         // Through pasta the filter's refusal is no answer at all; no
         // route is not reached either.
