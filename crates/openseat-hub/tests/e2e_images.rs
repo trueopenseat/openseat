@@ -190,6 +190,7 @@ fn serving_hub() -> Result<Hub, String> {
     let mut retention = toml::Table::new();
     retention.insert("env_unused".into(), toml::Value::String("1s".into()));
     config.insert("retention".into(), toml::Value::Table(retention));
+    common::accept_podman_version(&mut config);
     let mut hub = Hub::with_config(|_, port| {
         if let Some(server) = config.get_mut("server").and_then(toml::Value::as_table_mut) {
             server.insert(

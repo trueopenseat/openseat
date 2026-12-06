@@ -72,8 +72,31 @@ HUBBIN=${OPENSEAT_HUB:-}
 HUBCONF=$WORK/hub.toml
 : > "$HUBCONF"
 chmod 0644 "$HUBCONF"
+# A Podman outside the tested line (4.9.x) on a test host: the exact
+# version, named as `accept_version` of the configuration's `podman`
+# entry, so that the printed set-up takes it. Unset, the configuration
+# stays empty, as before.
+ACCEPT_VERSION=${OPENSEAT_TEST_PODMAN_ACCEPT_VERSION:-}
+if [ -n "$ACCEPT_VERSION" ]; then
+  if ! [[ $ACCEPT_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "OPENSEAT_TEST_PODMAN_ACCEPT_VERSION=$ACCEPT_VERSION is not a version as Podman writes it, such as 5.4.2" >&2
+    exit 2
+  fi
+  printf '[[backends]]\nname = "pod"\nkind = "podman"\n\n[backends.podman]\naccept_version = "%s"\n' \
+    "$ACCEPT_VERSION" > "$HUBCONF"
+  echo "S0R|$ARCH|ACCEPT-VERSION|INFO|Podman $ACCEPT_VERSION is accepted by OPENSEAT_TEST_PODMAN_ACCEPT_VERSION (accept_version of the printing configuration); it is not a tested version (4.9.x)"
+fi
 
 res() { echo "S0R|$ARCH|$1|$2|$3"; }
+# Whether this host's Podman is the version the switch accepts, and not
+# one of the tested line (4.9.x).
+accepted_version() {
+  local v
+  [ -n "$ACCEPT_VERSION" ] || return 1
+  v=$(podman version -f '{{.Client.Version}}' 2>/dev/null)
+  case $v in 4.9.*) return 1 ;; esac
+  [ "$v" = "$ACCEPT_VERSION" ]
+}
 sec() { echo; echo "================ $* ================"; }
 show() {
   echo "+ $*"
@@ -293,6 +316,11 @@ s_V() {
     pinned_sum=$("$ROOT/scripts/seccomp.sh" --print-source 2>&1)
     if [ "$host_sum" = "$pinned_sum" ] && cmp -s "$SECCOMP" "$ROOT/packaging/seccomp.json"; then
       res V4 PASS "this host's Podman filter is the pinned source of scripts/seccomp.sh ($host_sum), and the filter made from it is packaging/seccomp.json"
+    elif accepted_version; then
+      # The pinned source is 4.9.x's; another version ships its own
+      # default filter. The Hub installs packaging/seccomp.json, not the
+      # host's, so this is the version's difference, not the Hub's.
+      res V4 INFO "a difference of Podman $ACCEPT_VERSION (OPENSEAT_TEST_PODMAN_ACCEPT_VERSION), not checked: this host's Podman filter is $host_sum, the pinned 4.9.x source $pinned_sum; the filter made here $(cmp -s "$SECCOMP" "$ROOT/packaging/seccomp.json" && echo equals || echo differs from) packaging/seccomp.json, which the Hub installs"
     else
       res V4 FAIL "this host's Podman filter is $host_sum, the pinned source $pinned_sum; the filter made here $(cmp -s "$SECCOMP" "$ROOT/packaging/seccomp.json" && echo equals || echo differs from) packaging/seccomp.json"
     fi

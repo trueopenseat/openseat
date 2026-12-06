@@ -244,6 +244,44 @@ pub fn trees_in_hub_data_only(what: &str) -> bool {
     }
 }
 
+/// The variable that names a Podman version outside the tested line
+/// (4.9.x) for a run on a test host that has another one. Set, every
+/// `podman` entry of a configuration a test writes names it as
+/// `accept_version`; unset, nothing changes.
+pub const ACCEPT_VERSION_VARIABLE: &str = "OPENSEAT_TEST_PODMAN_ACCEPT_VERSION";
+
+/// Names the version of [`ACCEPT_VERSION_VARIABLE`], when it is set, as
+/// `accept_version` of every `podman` entry of `config` (a configuration
+/// as a table).
+pub fn accept_podman_version(config: &mut toml::Table) {
+    let Ok(version) = std::env::var(ACCEPT_VERSION_VARIABLE) else {
+        return;
+    };
+    if version.is_empty() {
+        return;
+    }
+    let Some(backends) = config
+        .get_mut("backends")
+        .and_then(toml::Value::as_array_mut)
+    else {
+        return;
+    };
+    for entry in backends.iter_mut().filter_map(toml::Value::as_table_mut) {
+        if entry.get("kind").and_then(toml::Value::as_str) != Some("podman") {
+            continue;
+        }
+        let podman = entry
+            .entry("podman")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let Some(podman) = podman.as_table_mut() {
+            podman.insert(
+                "accept_version".into(),
+                toml::Value::String(version.clone()),
+            );
+        }
+    }
+}
+
 /// Whether the neutral test, or the part of it that follows, is left out
 /// on this run's backend by a decision of the plan: on `podman` it prints
 /// `LEFT OUT on podman (<row>): <what>` and returns true; elsewhere it
@@ -536,6 +574,7 @@ pub fn fresh_podman_config(port: u16, content: &str) -> String {
         .parse()
         .unwrap_or_else(|e| panic!("the [content] table of the test: {e}\n{content}"));
     table.insert("content".into(), toml::Value::Table(content));
+    accept_podman_version(&mut table);
     toml::to_string(&table).unwrap()
 }
 

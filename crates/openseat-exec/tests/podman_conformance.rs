@@ -182,11 +182,20 @@ impl Real {
             .iter()
             .find(|b| b.kind == BackendKind::Podman)
             .expect("the configuration has a `podman` entry");
+        let mut podman = entry
+            .podman_settings()
+            .expect("the `podman` entry has its settings");
+        // A test host with a Podman outside 4.9.x names it in this
+        // variable; unset, the configuration's own setting stands.
+        if let Some(version) = std::env::var("OPENSEAT_TEST_PODMAN_ACCEPT_VERSION")
+            .ok()
+            .filter(|v| !v.is_empty())
+        {
+            podman.accept_version = Some(version);
+        }
         let settings = Settings {
             name: entry.name.clone(),
-            podman: entry
-                .podman_settings()
-                .expect("the `podman` entry has its settings"),
+            podman,
             images: config.images.clone(),
             layout: openseat_exec::kinds::layout(&config),
             bundle_limits: openseat_shim::Limits {

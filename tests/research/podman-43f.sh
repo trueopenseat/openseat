@@ -191,6 +191,22 @@ IMAGE=localhost/openseat-test:1
 HUBBIN=$WORK/openseat-hub
 SUITEBIN=$WORK/podman_conformance
 FAILED=0
+# A Podman outside the tested line (4.9.x) on a test host: the exact
+# version, which every configuration this script writes then names as
+# `accept_version` of its `podman` entry, and which the tests it runs
+# pass on to the configurations they write. Unset, nothing changes.
+ACCEPT_VERSION=${OPENSEAT_TEST_PODMAN_ACCEPT_VERSION:-}
+if [ -n "$ACCEPT_VERSION" ] && ! [[ $ACCEPT_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "OPENSEAT_TEST_PODMAN_ACCEPT_VERSION=$ACCEPT_VERSION is not a version as Podman writes it, such as 5.4.2" >&2
+  exit 2
+fi
+export OPENSEAT_TEST_PODMAN_ACCEPT_VERSION=$ACCEPT_VERSION
+# The `[backends.podman]` table of a `podman` entry under the switch,
+# written right after the entry; nothing without it.
+podman_table() {
+  [ -n "$ACCEPT_VERSION" ] && printf '\n[backends.podman]\naccept_version = "%s"\n' "$ACCEPT_VERSION"
+  return 0
+}
 
 res() {
   echo "F43|$ARCH|$1|$2|$3"
@@ -208,7 +224,10 @@ asrt() {
     XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" "$@")
 }
 pm() { asrt podman "$@"; }
-ashub() { (cd / && sudo -u "$HUB" env -i PATH="$CLEAN_PATH" HOME=/ "$@"); }
+ashub() {
+  (cd / && sudo -u "$HUB" env -i PATH="$CLEAN_PATH" HOME=/ \
+    ${ACCEPT_VERSION:+OPENSEAT_TEST_PODMAN_ACCEPT_VERSION="$ACCEPT_VERSION"} "$@")
+}
 
 # The cargo of the user that ran sudo, run as that user with its own
 # directory first in PATH: sudo's secure_path does not hold it.
@@ -264,6 +283,7 @@ domain = "apps.test"
 name = "pod"
 kind = "podman"
 default = true
+$(podman_table)
 
 [[images]]
 name = "default"
@@ -988,6 +1008,7 @@ default = true
 [[backends]]
 name = "pod"
 kind = "podman"
+$(podman_table)
 
 [[images]]
 name = "default"
@@ -1219,6 +1240,7 @@ path = "$HOST_PYTHON"
 name = "pod"
 kind = "podman"
 default = true
+$(podman_table)
 EOF
   for image in "$@"; do
     name=${image%%=*}
@@ -1346,7 +1368,7 @@ s_CUJ() {
     res CUJ FAIL "the two images were not built: $(tail -n 3 "$WORK/cuj43l-build.log" | tr '\n' ' ')"
     return
   fi
-  local old new
+  local old new control=""
   old=$(pm image inspect -f '{{.Id}}' "$CUJ_REF")
   new=$(pm image inspect -f '{{.Id}}' "$CUJ_NEXT_REF")
   if [ -z "$old" ] || [ "$old" = "$new" ]; then
@@ -1394,11 +1416,17 @@ s_CUJ() {
   elif [ -n "$(on_image "$old" | tr -d ' ')" ]; then
     res CUJ-HUB-PRUNE FAIL "containers still hold $old, so a prune would prove nothing: $(on_image "$old")"
   else
+    # A dangling control image: the prune must remove it, or it proves
+    # nothing (as LIVE's CUJ-PRUNE).
+    printf 'FROM %s\nLABEL cuj43l="control"\n' "$IMAGE" > "$WORK/cuj43l/Containerfile.3"
+    control=$(timeout 600 pm build -q --pull=never -f "$WORK/cuj43l/Containerfile.3" "$WORK/cuj43l" 2> "$WORK/cuj43l-control.log" | tail -n 1)
     timeout 300 pm image prune -f > "$WORK/cuj43l-prune.log" 2>&1
-    if pm image exists "$old"; then
-      res CUJ-HUB-PRUNE PASS "no container on $old; the prune left it (tags: $(tags_of "$old")); it removed: $(tr '\n' ' ' < "$WORK/cuj43l-prune.log" | cut -c1-200)"
-    else
+    if ! timeout 60 pm image exists "$old"; then
       res CUJ-HUB-PRUNE FAIL "the prune removed $old, which versions need; its output: $(tr '\n' ' ' < "$WORK/cuj43l-prune.log" | cut -c1-300)"
+    elif [ -z "$control" ] || timeout 60 pm image exists "$control"; then
+      res CUJ-HUB-PRUNE FAIL "the prune did not remove a dangling control image ('$control'), so it proves nothing: $(tr '\n' ' ' < "$WORK/cuj43l-prune.log" | cut -c1-200) $(tail -n 2 "$WORK/cuj43l-control.log" | tr '\n' ' ')"
+    else
+      res CUJ-HUB-PRUNE PASS "no container on $old; the prune left it (tags: $(tags_of "$old")) and removed the dangling control image; it removed: $(tr '\n' ' ' < "$WORK/cuj43l-prune.log" | cut -c1-200)"
     fi
   fi
   gate_open s-pruned pruned
@@ -1463,12 +1491,15 @@ s_CUJ() {
     events_since CUJ-EVENTS "$since"
   fi
   remove_installation_containers "$CUJ_DATA" CUJ-CLEAN
-  timeout 120 pm rmi -f "$CUJ_REF" "$CUJ_NEXT_REF" "$old" "$new" > /dev/null 2>&1
+  timeout 120 pm rmi -f "$CUJ_REF" "$CUJ_NEXT_REF" "$old" "$new" ${control:+"$control"} > /dev/null 2>&1
 }
 
 sections=("$@")
 if [ ${#sections[@]} = 0 ]; then
   sections=(IMAGE SUITE RECORD RESTART NET DELEGATE READ ENV RUNS LIVE NEUTRAL CUJ MOVE)
+fi
+if [ -n "$ACCEPT_VERSION" ]; then
+  res ACCEPT-VERSION INFO "Podman $ACCEPT_VERSION is accepted by OPENSEAT_TEST_PODMAN_ACCEPT_VERSION (accept_version in every configuration written here); it is not a tested version (4.9.x), so what this run shows holds for $ACCEPT_VERSION only"
 fi
 s_BUILD
 s_SETUP
