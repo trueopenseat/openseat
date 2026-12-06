@@ -6233,3 +6233,19 @@ The `podman` kind after its first review (C134).
     rotation test has a hole between two runs of data; `check`'s
     read-only test makes the data directory unwritable and compares the
     database's inode and times.
+- After the second run on a real Podman 4.9.3 (both architectures): the
+  allowed network's probe counts a host or metadata target as not reached
+  when it is refused (`EPERM`, `EACCES`), gets no answer (`ETIMEDOUT`;
+  through pasta the filter refuses pasta's own connection and the
+  container sees nothing) or has no route; a reset or a failure without an
+  error number stays unjudged. The shim names a connection's time-out
+  `ETIMEDOUT`. Before, every real establishment left `network_policy`
+  pending, so every start probed again and `allow` was refused. New test
+  `an_allowed_network_that_gets_no_answer_through_pasta_is_not_reached`
+  (`podman_fake.rs`). `PodmanBackend::record_inputs` lists the inputs of
+  the record's key; the real-Podman record test prints them, and the
+  unsettled answers, when a second start would probe. The script counts
+  probe containers from the system journal, checks `network_policy`
+  Tested with the rules before NET, names what NET reached, and narrows
+  the delegation to `pids` for DELEGATE (systemd 252 and later delegate
+  the three controllers by default).

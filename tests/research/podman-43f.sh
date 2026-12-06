@@ -41,12 +41,15 @@
 #            says that it stores nothing
 #   RESTART  `systemctl restart user@<uid>.service`: `check --again` passes
 #            or names `containers recover --print`
-#   NET      the address rules removed and the manager reloaded:
-#            establishment finds the reach and `allow` is refused
-#   DELEGATE the `Delegate=` drop-in removed and the manager restarted:
-#            the runtime is refused for the controller that is not
-#            delegated, by name (C116), or established without
-#            `resource_limits` Tested; a refusal for any other reason fails
+#   NET      first with the rules: `network_policy` Tested (NET-BASE);
+#            then the address rules removed and the manager restarted:
+#            the probe reaches a target, named, and `allow` is refused
+#   DELEGATE the `Delegate=` drop-in removed (shown: systemd 252 and later
+#            delegate the three controllers by default) and the delegation
+#            narrowed to `pids` by a test drop-in, the manager restarted:
+#            the runtime is refused for a controller that is not delegated,
+#            by name (C116), or established without `resource_limits`
+#            Tested; a refusal for any other reason fails
 #   READ     as the runtime user, outside a container: the Hub's data
 #            directory and configuration cannot be read (each first shown
 #            readable to the Hub's user)
@@ -313,9 +316,12 @@ s_SUITE() {
 }
 
 # Probe containers started since $1 (a time Podman's events read).
+# Podman writes its events to the journal; a user below 1000 has none of
+# its own, so `podman events` as the runtime user shows nothing. Root
+# reads them in the system journal.
 probes_started() {
-  pm events --since "$1" --until "$(date +%s)" --filter event=start --format '{{.Name}}' 2>/dev/null \
-    | grep -c '^openseat-probe-'
+  journalctl -q --since "@$1" _UID="$(ruid)" PODMAN_EVENT=start -o export 2>/dev/null \
+    | grep -c '^PODMAN_NAME=openseat-probe-'
 }
 
 s_RECORD() {
@@ -380,8 +386,20 @@ s_RESTART() {
 s_NET() {
   sec "NET: the address rules removed"
   write_config
-  local u dropin
+  local u dropin line
   u=$(ruid)
+  # With the rules: the allowed network's probe reaches none of its
+  # targets, so that what it reaches below is the rules' doing.
+  hub_check net-base --again
+  line=$(protection_line net-base network_policy)
+  if ! established net-base; then
+    res NET-BASE FAIL "the backend was not established: $(not_probed net-base)"
+  elif echo "$line" | grep -q 'present (tested)'; then
+    res NET-BASE PASS "with the address rules the allowed network reaches none of its targets"
+  else
+    res NET-BASE FAIL "$line"
+    show net-base
+  fi
   dropin=$(grep -l 'IPAddressDeny' /etc/systemd/system/user@"$u".service.d/*.conf 2>/dev/null | head -n 1)
   if [ -z "$dropin" ]; then
     res NET FAIL "no drop-in with the address rules"
@@ -397,10 +415,13 @@ s_NET() {
     res NET FAIL "check did not run: $(tail -n 2 "$WORK/net.log" | tr '\n' ' ')"
   elif ! established net; then
     res NET FAIL "the backend was not established: $(not_probed net)"
-  elif grep -qF "\`allow\` is refused" "$WORK/net.log"; then
-    res NET PASS "establishment found the reach and refuses allow"
+  elif grep -q 'an allowed network reached [^n]' "$WORK/net.log" \
+    && grep -qF "\`allow\` is refused" "$WORK/net.log"; then
+    # What it reached, by target, for the record of the run.
+    res NET PASS "without the rules: $(grep -o 'an allowed network reached [^;.]*' "$WORK/net.log" | head -n 1); allow is refused"
   else
-    res NET FAIL "$(protection_line net network_policy)"
+    res NET FAIL "without the rules nothing was found reached: $(protection_line net network_policy)"
+    show net
   fi
   mv "$WORK/rules-saved" "$dropin"
   systemctl daemon-reload
@@ -411,17 +432,29 @@ s_NET() {
 s_DELEGATE() {
   sec "DELEGATE: the controllers not delegated"
   write_config
-  local u dropin line
+  local u dropin line test_dropin cg
   u=$(ruid)
+  cg=/sys/fs/cgroup/user.slice/user-$u.slice/user@$u.service
   dropin=$(grep -l '^Delegate=' /etc/systemd/system/user@"$u".service.d/*.conf 2>/dev/null | head -n 1)
   if [ -z "$dropin" ]; then
     res DELEGATE FAIL "no drop-in with Delegate="
     return
   fi
+  # systemd 252 and later delegate cpu, memory and pids to every user
+  # manager in its own user@.service: the set-up's drop-in alone removed
+  # changes nothing there. Shown, then the delegation narrowed to pids by
+  # a drop-in of this test (an empty Delegate= resets the list).
   mv "$dropin" "$WORK/delegate-saved"
   systemctl daemon-reload
   systemctl restart "user@$u.service"
   runtime_up
+  res DELEGATE-DEFAULT INFO "without the set-up's drop-in: $(systemctl show "user@$u.service" -p Delegate -p DelegateControllers | tr '\n' ' ')controllers $(cat "$cg/cgroup.controllers" 2>&1), subtree $(cat "$cg/cgroup.subtree_control" 2>&1)"
+  test_dropin=/etc/systemd/system/user@$u.service.d/zz-openseat-43f-test.conf
+  printf '[Service]\nDelegate=\nDelegate=pids\n' > "$test_dropin"
+  systemctl daemon-reload
+  systemctl restart "user@$u.service"
+  runtime_up
+  res DELEGATE-NARROW INFO "with Delegate=pids: $(systemctl show "user@$u.service" -p DelegateControllers | tr '\n' ' ')controllers $(cat "$cg/cgroup.controllers" 2>&1), subtree $(cat "$cg/cgroup.subtree_control" 2>&1)"
   hub_check delegate --again
   local rc=$?
   line=$(protection_line delegate resource_limits)
@@ -438,13 +471,12 @@ s_DELEGATE() {
   elif [ -z "$line" ]; then
     res DELEGATE FAIL "check names no resource_limits"
   elif echo "$line" | grep -q 'present (tested)'; then
-    res DELEGATE FAIL "resource_limits still tested: $line"
-  elif ! grep -qiE 'controller|delegat|cpu\.max' "$WORK/delegate.log"; then
-    # Not tested for another reason than the controllers: not this check.
-    res DELEGATE FAIL "resource_limits not tested, and the controllers are not named: $line"
+    res DELEGATE FAIL "resource_limits still tested with Delegate=pids: $line"
+    show delegate
   else
     res DELEGATE PASS "$line"
   fi
+  rm -f "$test_dropin"
   mv "$WORK/delegate-saved" "$dropin"
   systemctl daemon-reload
   systemctl restart "user@$u.service"

@@ -248,13 +248,39 @@ async fn a_start_with_nothing_changed_takes_the_record() {
     };
     let first = real.backend();
     let caps = first.establish().await.expect("the backend is established");
+    let inputs_first = first.inner.record_inputs().await;
+    // C134(5): a record with an answer not `Tested` or `Derived` is never
+    // taken; say so rather than blame the key.
+    let unsettled: Vec<String> = caps
+        .protections
+        .iter()
+        .filter(|r| {
+            !matches!(
+                r.instances,
+                openseat_exec::Established::Tested | openseat_exec::Established::Derived { .. }
+            )
+        })
+        .map(|r| format!("{}: {:?}", r.protection, r.instances))
+        .collect();
+    assert!(
+        unsettled.is_empty(),
+        "the first establishment left answers that are tried again at every start: {unsettled:?}"
+    );
     let last = LastEstablished {
         hub_version: openseat_types::VERSION.to_owned(),
         kind_version: first.kind_version(),
         capabilities: caps.clone(),
     };
     let second = real.backend();
-    assert!(!second.establish_needed(Some(last)).await);
+    if second.establish_needed(Some(last.clone())).await {
+        // Which input of the key differs between the two reads.
+        let inputs_second = second.inner.record_inputs().await;
+        panic!(
+            "a second start with nothing changed would probe again.\n  key of the first: {}\n  \
+             inputs of the first: {inputs_first:#?}\n  inputs now: {inputs_second:#?}",
+            last.kind_version
+        );
+    }
     let again = second
         .establish()
         .await

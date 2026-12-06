@@ -438,7 +438,14 @@ refusal is `backend.runtime_refused`, and a socket that does not answer
     opens on the host (its addresses and loopback, through the container's
     loopback and the gateway) and the metadata addresses: if anything is
     reached, `allow` is refused on this backend until the address rules
-    are in force, and the note says so.
+    are in force, and the note says so. Each target must answer: a host
+    address or a metadata address counts as not reached when the
+    connection is refused by the filter (`EPERM`, `EACCES`), gets no
+    answer (`ETIMEDOUT`) or has no route. Through pasta the filter refuses
+    pasta's own connection, and the container sees no answer at all, never
+    `EPERM` (Podman 4.9.3, both architectures). A reset
+    (`ECONNREFUSED`) or a failure without an error number is not judged:
+    the protection stays pending and `allow` refused.
 
 **The record.** At a Hub start the backend compares the record of its
 last establishment with the host. Its key is

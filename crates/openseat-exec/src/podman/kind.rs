@@ -737,34 +737,12 @@ impl PodmanBackend {
     async fn record_key(&self, checked: &check::Checked) -> Option<String> {
         use sha2::Digest;
         let mut digest = sha2::Sha256::new();
-        let mut part = |name: &str, bytes: &[u8]| {
+        for (name, bytes) in self.record_parts(checked).await? {
             digest.update((name.len() as u64).to_le_bytes());
             digest.update(name.as_bytes());
             digest.update((bytes.len() as u64).to_le_bytes());
-            digest.update(bytes);
-        };
-        for (name, path) in [
-            ("setup", &self.host.setup_file),
-            ("containers.conf", &self.host.containers_conf),
-            ("mounts", &self.host.mounts_file),
-            ("seccomp", &self.host.seccomp),
-        ] {
-            part(name, &std::fs::read(path).ok()?);
+            digest.update(&bytes);
         }
-        part(
-            "entry",
-            format!("{:?}", (&self.settings.podman, &self.settings.images)).as_bytes(),
-        );
-        let mut addresses = (self.host.addresses)().ok()?;
-        addresses.sort();
-        addresses.dedup();
-        part("addresses", format!("{addresses:?}").as_bytes());
-        let manager = format!("user@{}.service", checked.runtime.0);
-        let started = (self.host.show)(manager, "ExecMainStartTimestampMonotonic")
-            .await
-            .ok()?;
-        part("manager", started.as_bytes());
-        part("boot", &std::fs::read(&self.host.boot_id).ok()?);
         let hex: String = digest
             .finalize()
             .iter()
@@ -775,6 +753,62 @@ impl PodmanBackend {
             "{KIND} {}; setup {}; inputs {hex}",
             checked.info.version.version, checked.setup_version
         ))
+    }
+
+    /// The parts of [`PodmanBackend::record_key`]'s digest, by name.
+    async fn record_parts(&self, checked: &check::Checked) -> Option<Vec<(&'static str, Vec<u8>)>> {
+        let mut parts = Vec::new();
+        for (name, path) in [
+            ("setup", &self.host.setup_file),
+            ("containers.conf", &self.host.containers_conf),
+            ("mounts", &self.host.mounts_file),
+            ("seccomp", &self.host.seccomp),
+        ] {
+            parts.push((name, std::fs::read(path).ok()?));
+        }
+        parts.push((
+            "entry",
+            format!("{:?}", (&self.settings.podman, &self.settings.images)).into_bytes(),
+        ));
+        let mut addresses = (self.host.addresses)().ok()?;
+        addresses.sort();
+        addresses.dedup();
+        parts.push(("addresses", format!("{addresses:?}").into_bytes()));
+        let manager = format!("user@{}.service", checked.runtime.0);
+        let started = (self.host.show)(manager, "ExecMainStartTimestampMonotonic")
+            .await
+            .ok()?;
+        parts.push(("manager", started.into_bytes()));
+        parts.push(("boot", std::fs::read(&self.host.boot_id).ok()?));
+        Some(parts)
+    }
+
+    /// The inputs of the record's key as this object reads them now, each
+    /// by its name with a digest of its content (16 hexadecimal digits) and
+    /// its length, or why they cannot be read: what a test prints when two
+    /// keys differ.
+    pub async fn record_inputs(&self) -> std::result::Result<Vec<String>, String> {
+        use sha2::Digest;
+        let checked = check::run(&self.host, &self.settings.podman)
+            .await
+            .map_err(|e| format!("the checks do not pass: {e:?}"))?;
+        let parts = self
+            .record_parts(&checked)
+            .await
+            .ok_or("a part of the key cannot be read")?;
+        let mut out = vec![format!(
+            "versions: podman {}; setup {}",
+            checked.info.version.version, checked.setup_version
+        )];
+        out.extend(parts.into_iter().map(|(name, bytes)| {
+            let hex: String = sha2::Sha256::digest(&bytes)
+                .iter()
+                .take(8)
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            format!("{name}: {hex} ({} bytes)", bytes.len())
+        }));
+        Ok(out)
     }
 
     /// The containers of the runtime user that carry the Hub's labels with

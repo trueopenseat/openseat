@@ -110,6 +110,10 @@ struct Knobs {
     image_missing: bool,
     /// The allowed network's probe reaches its first target.
     net_reaches: bool,
+    /// How the allowed network's targets fail (default `EPERM`, the
+    /// cgroup's filter at the container's own socket); `ETIMEDOUT` is what
+    /// a real Podman 4.9.3 with pasta showed.
+    net_errno: &'static str,
     /// The probes (by mode) that end without writing an answer.
     silent: Vec<String>,
     /// The kill of the memory probe is not counted in the manager's
@@ -129,6 +133,7 @@ impl Default for Knobs {
             hang: false,
             image_missing: false,
             net_reaches: false,
+            net_errno: "EPERM",
             silent: Vec::new(),
             alloc_uncounted: false,
             scope_outlives: false,
@@ -338,7 +343,7 @@ fn probe_answer(body: &Value, knobs: &Knobs, limits: (u64, u64)) -> (Option<Valu
                     json!({"target": t, "ok": true})
                 } else {
                     // The cgroup's filter refuses every target.
-                    json!({"target": t, "ok": false, "errno_name": "EPERM"})
+                    json!({"target": t, "ok": false, "errno_name": knobs.net_errno})
                 })
                 .collect::<Vec<_>>(),
         }),
@@ -2252,4 +2257,54 @@ async fn housekeeping_removes_the_probes_of_a_maker_that_is_gone() {
     assert!(place.fake.id_of("openseat-probe-gone").is_none());
     assert!(place.fake.id_of("openseat-probe-mine").is_none());
     assert!(place.fake.id_of("openseat-probe-living").is_some());
+}
+
+/// [C134(6), 4.3-F on a real Podman] Through pasta a target the cgroup's
+/// filter refuses gives the container no answer (`ETIMEDOUT`), never
+/// `EPERM`; no route is not reached either. Those are judged not reached:
+/// `network_policy` is `Tested`, `allow` is not refused and the record is
+/// taken at the next start. A reset (`ECONNREFUSED`) came from somewhere:
+/// unknown. Mutation caught: only `EPERM` taken as not reached (the real
+/// host's answer leaves `network_policy` pending and every start probes
+/// again).
+#[tokio::test]
+async fn an_allowed_network_that_gets_no_answer_through_pasta_is_not_reached() {
+    if as_root() {
+        return;
+    }
+    for (errno, judged) in [
+        ("ETIMEDOUT", true),
+        ("ENETUNREACH", true),
+        ("ECONNREFUSED", false),
+    ] {
+        let place = Place::new();
+        place.fake.set(|k| k.net_errno = errno);
+        let backend = place.backend();
+        let caps = backend.establish().await.unwrap();
+        let net = caps
+            .protections
+            .iter()
+            .find(|r| r.protection == Protection::NetworkPolicy)
+            .unwrap();
+        let note = caps.note.clone().unwrap_or_default();
+        if judged {
+            assert_eq!(net.instances, Established::Tested, "{errno}: {net:?}");
+            assert!(!note.contains(ALLOW_REFUSED), "{errno}: {note}");
+            let last = LastEstablished {
+                hub_version: openseat_types::VERSION.to_owned(),
+                kind_version: backend.kind_version(),
+                capabilities: caps.clone(),
+            };
+            assert!(
+                !place.backend().establish_needed(Some(last)).await,
+                "{errno}: the record is taken"
+            );
+        } else {
+            assert!(
+                matches!(net.instances, Established::Pending { .. }),
+                "{errno}: {net:?}"
+            );
+            assert!(note.contains(ALLOW_REFUSED), "{errno}: {note}");
+        }
+    }
 }
