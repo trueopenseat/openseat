@@ -33,6 +33,14 @@ import time
 import urllib.parse
 
 
+def say(text, fd=1):
+    """Writes one line in one write: a line is never split by another,
+    not by a line of another thread, nor by the signal handler's line when
+    a signal comes while a line is written (`print` writes the text and
+    its end apart, so a second SIGTERM in between joined two lines)."""
+    os.write(fd, (text + "\n").encode())
+
+
 def flag(name, default=None):
     if name in sys.argv:
         at = sys.argv.index(name)
@@ -45,7 +53,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return "unix"
 
     def log_message(self, fmt, *args):
-        print("request: " + fmt % args, flush=True)
+        say("request: " + fmt % args)
 
     def answer(self, status, body):
         data = body.encode()
@@ -172,7 +180,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 os.umask(mask)
                 self.answer(200, "%04o" % mask)
             elif url.path == "/stderr":
-                print("a line on standard error", file=sys.stderr, flush=True)
+                say("a line on standard error", fd=2)
                 self.answer(200, "printed")
             else:
                 self.answer(404, "no such path")
@@ -189,13 +197,13 @@ def main():
     code = flag("--exit")
     if code is not None:
         for n in range(int(flag("--lines", "0"))):
-            print(f"line {n} of the output before the exit", flush=True)
-        print("exiting at start as asked", flush=True)
+            say(f"line {n} of the output before the exit")
+        say("exiting at start as asked")
         sys.exit(int(code))
     if "--ignore-term" in sys.argv:
-        signal.signal(signal.SIGTERM, lambda *_: print("ignoring SIGTERM", flush=True))
+        signal.signal(signal.SIGTERM, lambda *_: say("ignoring SIGTERM"))
     else:
-        signal.signal(signal.SIGTERM, lambda *_: (print("stopping on SIGTERM", flush=True), os._exit(0)))
+        signal.signal(signal.SIGTERM, lambda *_: (say("stopping on SIGTERM"), os._exit(0)))
     time.sleep(float(flag("--delay", "0")))
     if "--litter" in sys.argv:
         # What an application may leave beside its socket: a directory
@@ -206,7 +214,7 @@ def main():
             f.write("left behind\n")
         os.chmod(litter, 0o700)
     with Server(path, Handler) as server:
-        print("listening", flush=True)
+        say("listening")
         server.serve_forever()
 
 

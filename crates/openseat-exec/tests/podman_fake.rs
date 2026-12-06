@@ -6025,8 +6025,17 @@ async fn a_hostile_output_is_refused_and_names_its_entry() {
         backend.start_run(spec.clone()).await.unwrap();
         ended_status(&backend, &run).await;
         let finished = backend.finish_run(&run, true).await.unwrap();
+        // A file of two names is refused by whichever name the walk meets
+        // first, in the directory's own order: ext4 orders a directory by
+        // a hash seeded per filesystem, so either name may come first.
+        let names: &[&str] = if entry == "twice" {
+            &["once", "twice"]
+        } else {
+            &[entry]
+        };
         assert!(
-            matches!(&finished.output, OutputTree::Refused { reason } if reason.contains(entry)),
+            matches!(&finished.output, OutputTree::Refused { reason }
+                if names.iter().any(|n| reason.contains(n))),
             "{entry}: {finished:?}"
         );
         assert!(

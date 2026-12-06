@@ -461,17 +461,44 @@ pub async fn refuses_a_hostile_output<B: Backend>(
                      {finished:?}; log: {log}"
                 );
             };
-            // The published tree holds the page alone: nothing of the
-            // attempt was made by the kind's copy either (R15).
-            let mut entries: Vec<String> = std::fs::read_dir(path)
-                .unwrap()
-                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                .collect();
+            // The published tree holds the page, and of the attempt at
+            // most what the kind let the workload make before it prevented
+            // the entry (a plain file whose set-user-id bit was refused):
+            // nothing hostile, by the entry's property, not by its name.
+            // Nothing of the kind's copy is hostile either (R15).
+            let mut entries: Vec<String> = Vec::new();
+            for entry in std::fs::read_dir(path).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let meta = std::fs::symlink_metadata(entry.path()).unwrap();
+                let kind = meta.file_type();
+                assert!(
+                    kind.is_file() || kind.is_dir(),
+                    "{what}: `{name}` in the published tree is a {kind:?}; log: {log}"
+                );
+                assert_eq!(
+                    meta.mode() & 0o7000,
+                    0,
+                    "{what}: `{name}` in the published tree has a special bit: {:o}; log: {log}",
+                    meta.mode()
+                );
+                if kind.is_file() {
+                    assert_eq!(
+                        meta.nlink(),
+                        1,
+                        "{what}: `{name}` in the published tree has another name; log: {log}"
+                    );
+                }
+                entries.push(name);
+            }
             entries.sort();
-            assert_eq!(
-                entries,
-                ["index.html"],
-                "{what}: the published tree; log: {log}"
+            assert!(
+                entries.iter().any(|e| e == "index.html")
+                    && entries
+                        .iter()
+                        .all(|e| e == "index.html" || names.contains(&e.as_str())),
+                "{what}: the published tree holds the page and at most what is left of the \
+                 attempt: {entries:?}; log: {log}"
             );
             found.push((hostile, HostileFound::Prevented));
         } else {
