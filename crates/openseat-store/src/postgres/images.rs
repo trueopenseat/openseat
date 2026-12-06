@@ -3,7 +3,7 @@
 
 use super::tx::End;
 use super::{PgStore, corrupt, get, sql, word};
-use crate::model::{ImageRow, StoredImageState};
+use crate::model::{ImageRow, ImageUseCount, StoredImageState};
 use crate::repo::{ImageRepo, StoreResult};
 use sqlx::postgres::PgRow;
 
@@ -25,12 +25,16 @@ fn image_from(row: &PgRow) -> StoreResult<ImageRow> {
     })
 }
 
-fn use_from(row: &PgRow) -> StoreResult<(u64, u64)> {
+fn use_from(row: &PgRow) -> StoreResult<ImageUseCount> {
     let count = |column: &str| -> StoreResult<u64> {
         let n: i64 = get(row, column)?;
         u64::try_from(n).map_err(|_| corrupt("versions"))
     };
-    Ok((count("versions")?, count("spaces")?))
+    Ok(ImageUseCount {
+        versions: count("versions")?,
+        active_spaces: count("active_spaces")?,
+        environments: count("environments")?,
+    })
 }
 
 impl ImageRepo for PgStore {
@@ -86,12 +90,12 @@ impl ImageRepo for PgStore {
         .await
     }
 
-    async fn image_use(&self, image_id: &str) -> StoreResult<(u64, u64)> {
+    async fn image_use(&self, image_id: &str) -> StoreResult<ImageUseCount> {
         self.fetch_one(
-            sql(
-                "SELECT COUNT(*) AS versions, COUNT(DISTINCT space_id) AS spaces
-                 FROM versions WHERE image_id = $1",
-            )
+            sql("SELECT (SELECT COUNT(*) FROM versions WHERE image_id = $1) AS versions,
+                        (SELECT COUNT(*) FROM spaces JOIN versions ON versions.id = spaces.active_version_id
+                          WHERE versions.image_id = $1) AS active_spaces,
+                        (SELECT COUNT(*) FROM environments WHERE image_id = $1) AS environments")
             .bind(image_id),
             use_from,
         )
@@ -104,6 +108,14 @@ impl ImageRepo for PgStore {
                  UNION SELECT image_id FROM environments WHERE image_id IS NOT NULL
                  ORDER BY image_id"),
             |row: &PgRow| get(row, "image_id"),
+        )
+        .await
+    }
+
+    async fn versions_stored(&self) -> StoreResult<bool> {
+        self.fetch_one(
+            sql("SELECT EXISTS (SELECT 1 FROM versions) AS stored"),
+            |row: &PgRow| get(row, "stored"),
         )
         .await
     }

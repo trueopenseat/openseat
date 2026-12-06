@@ -7615,6 +7615,92 @@ point; these are the ones of the lease and the work gate.
   stops, a source that cannot count moving without the check, a count
   refused by the source ending the move before anything stops. In the
   shim: `maint measure`. Unit tests of the note and of the room.
+
+### Stage 4, piece 4.3-I: changed after its review (C141)
+
+- An id is kept from the moment it is chosen (C141(1)). The `podman`
+  kind adds the keep tag when a deployment chooses the image of an
+  environment, before the build starts, and at every start of an
+  instance and of a run on that id. The hourly pass only adds a tag
+  that went missing and removes tags. Before, only the pass added
+  tags, so `podman image prune` between a choice and the next pass
+  could remove the image.
+- Only this installation's keep tags are removed (C141(2)). The kind
+  records each id it tagged in `<data dir>/podman-images/keep-tags.json`
+  (written whole, then renamed), and the pass removes only recorded
+  tags of ids nothing needs. A keep tag it did not record is left, said
+  once in the log, and named by `openseat-hub check`. The pass and the
+  tag at a choice take one lock, and the pass reads the needed ids
+  after it lists the images, so a deployment's tag is never removed by a
+  pass that read the needed ids before it (the race of the review's
+  I13; the environment's row is stored before its build, and a
+  container holds its image while it exists). The store's records
+  answer `Unsupported` when no id is needed while versions are stored
+  (`ImageRepo::versions_stored`, new): nothing is removed then.
+- Missing is decided by asking about the image (C141(3)). After a
+  create that answers `404`, the kind inspects the image; only the
+  image's own `404` is `backend.image_missing` and marks the id absent.
+  A build whose image's inspect answers `404` marks it too. A
+  successful inspect or start clears the mark at once, and a backend
+  opened again asks again (`Deployer::platform_changed_with`, used by
+  `resume_space` without the mark).
+- `admin images` and the keep tags say the same (C141(4)). An id is
+  listed while a version or an environment refers to it. `ImageIdInfo`
+  has `spaces` (now the spaces whose active version is on the id),
+  `versions`, the new `environments`, and `examined`; `ImageInfo` has
+  `configured`. An id under a name no longer configured is listed,
+  marked not configured. The listing never starts a container
+  (`Backend::images_listed`, new, with a default that calls `images`;
+  `Backends::images_listed`): an image not examined yet is shown as
+  such. `ImageRepo::image_use` answers `ImageUseCount`. The CLI's
+  columns are `IMAGE WHICH ID STATE PLATFORM SPACES VERSIONS
+  ENVIRONMENTS`.
+- Smaller points (C141(6)):
+  - `rebuild --image` compares the protections of the backends that hold
+    the chosen spaces only (`Deployer::backends_of_image_rebuild`).
+  - A rebuild by image looks at each space again before its turn, and
+    skips one no longer on an older id, with the reason. The image is
+    kept in memory, not stored (no migration): after a restart of the
+    Hub, a rebuild under way goes on with the spaces it chose.
+  - `detect-interpreters --image` waits as long as every candidate may
+    take (54 candidates of 11 s and a minute) and reads an answer as
+    large as every candidate's whole output can be; meeting either is
+    `backend.image_unusable` naming the bound
+    (`SelfTest::run_bounded`, `images::detect_bounds`,
+    `PodmanBackend::detect_in_image_within`,
+    `establish::run_once_within`).
+  - The real check's gate files are written whole and renamed.
+- The real check (C141(5)). `living_with_images_on_the_real_podman`
+  and the section `LIVE` now stop the first instance before the gate
+  `kept`, check that no container is on the old id, and prune with only
+  the keep tag holding it: CUJ-PRUNE fails without the tag. A dangling
+  control image shows that the prune removes what nothing holds. The
+  keep tag comes from the start alone. CUJ-CONTINUE is replaced by
+  CUJ-STARTED (the instance answered and was stopped). The check covers
+  the backend, not a whole Hub: `admin images`, `rebuild --image`, a
+  deployment's build and the store's needed ids through a Hub are piece
+  4.3-L's.
+- Changed statements of tests:
+  - `podman_fake.rs`, `a_gone_image_versions_need_is_said_absent_and_image_missing`:
+    a create `404` while the image is there is not
+    `backend.image_missing` and marks nothing; only one whose image's
+    inspect also answers `404` is.
+  - the store's conformance (`image_use`): it counts versions, spaces
+    whose active version is on the id, and environments, and checks
+    `versions_stored`.
+  - `sqlite_pins.rs`: the pin of `src/sqlite/images.rs` counts the
+    statements of `image_use` and `versions_stored`.
+  - the CLI's `admin_images_lists_the_ids_and_rebuild_takes_an_image`:
+    the new columns, an image not examined, and a retired name.
+- New tests: `an_id_is_kept_from_the_moment_it_is_chosen`,
+  `only_the_keep_tags_this_hub_added_are_removed`,
+  `a_build_says_its_image_absent_and_a_start_clears_the_mark` and
+  `detection_says_which_bound_it_met` (fake Podman);
+  `the_bounds_of_detection_hold_every_candidate` (unit);
+  `an_empty_list_while_versions_exist_says_nothing` (deployer's
+  records); `a_space_moved_onto_the_current_id_before_its_turn_is_skipped`
+  (deployer); `an_older_id_is_listed_while_anything_refers_to_it` and
+  `a_rebuild_by_image_checks_only_the_backends_of_its_spaces` (Hub).
 - No migration, error code, route or table was added: 139 error codes,
   91 routes, 51 tables, 19 migrations.
 
@@ -7702,3 +7788,94 @@ point; these are the ones of the lease and the work gate.
   before the first stop.
 - No migration, error code, route or table was added: 139 error codes,
   91 routes, 51 tables, 19 migrations.
+
+### Stage 4, piece 4.3-L: the neutral suite on `podman`, and CUJ-C3 through a running Hub
+
+- The neutral suite (C46) knows a third backend: `OPENSEAT_TEST_BACKEND=podman`
+  (`TestBackend::Podman` in `crates/openseat-hub/tests/common/mod.rs`). Its
+  Hub takes its whole configuration from `OPENSEAT_HOST_CONFIG` (the
+  `podman` backend and the test image), on the test's port and with the
+  test's `[content]` table (`common::fresh_podman_config`). Each test
+  empties the shared data directory first, but keeps the entries whose
+  names begin with `podman-`: the kind's records of images and
+  environments, its notes and the installation's id, which name what
+  outlives a Hub on the host. A test checks that it runs as the owner of
+  that directory. `mechanism_only` skips on `podman` as on `systemd`.
+  `common::trees_in_hub_data_only` skips, by name, a part that reads the
+  environments in the Hub's data directory, which this kind keeps in its
+  own trees. `common::left_out_on_podman(what, row)` prints
+  `LEFT OUT on podman (<row>): <what>` for a part a decision keeps off the
+  kind. A Hub on `podman` has three minutes to answer at its start (it
+  establishes its protections before it listens). A failed test on
+  `podman` prints the end of its Hub's log.
+- Left out on `podman`, by name: the R tests of `e2e_jobs` (C108), its
+  Quarto and Pandoc tests (C138(4): a run's tools come from the image's
+  record, and the test image has neither), and the build step of a
+  content type in `e2e_unstable_parts` (C138(10)). `e2e_scheduler` writes
+  the `podman` configuration too and deletes its spaces at its end on
+  every backend but `process`. The test image gains bash, for the
+  scripts of the suite.
+- The value of an unknown test backend in the `check` job's step is now
+  `nonesuch`; the message names `process`, `systemd` and `podman`.
+- CUJ-C3 through a running Hub (C141(5)): the new test
+  `crates/openseat-hub/tests/e2e_images.rs` deploys two spaces on an
+  image, and with the section `CUJ` of `tests/research/podman-43f.sh`,
+  which does the operator's Podman commands, checks each step: the keep
+  tag from the moment the image was chosen, the reference moved, the
+  instance that goes on across the Hub's restart, `admin images` with the
+  new id current and the old one older with both spaces, a prune with no
+  container on the old id that leaves it, a new instance of the old
+  version on the old id, `admin rebuild --image`, `admin images` with no
+  space on the old id but its retained versions, and once each space
+  keeps one version and the unused environment is removed, the old id
+  neither listed nor in the store's ids needed, its keep tag gone and a
+  prune that removes it. Without the host the test fails, unless
+  `OPENSEAT_SKIP_HOST_TESTS=1` skips it aloud.
+- `tests/research/podman-43f.sh` has the sections `NEUTRAL` and `CUJ`
+  (default, before `MOVE`): each test of the nine files runs alone, as the
+  Hub's user, under a time limit, and prints a `NEUTRAL-<file>::<test>`
+  line; what a test left out is printed as a `NEUTRAL-LEFT` line with its
+  decision; a failure prints its panics, its output's end, the runtime's
+  containers and events of its time, and the suite's containers are then
+  removed. Both sections print the runtime's containers before they
+  begin and bound every step with `timeout`.
+- The `podman` job of `platforms.yml` installs uv and Python 3.13 and
+  lets the Hub's user into the checkout, as the `aarch64` job does, and
+  may take four hours.
+- No product code, migration, error code, route or table was changed.
+
+### Stage 4, piece 4.3-L: a container compared with its plan on a Podman that leaves empty fields out (C143)
+
+- Found on a test host with Podman 5.7.0 (systemd 259, crun 1.21),
+  accepted there by `accept_version`: the establishment refused the
+  runtime for four differences of the version.
+  `crates/openseat-exec/src/podman/drift.rs` now compares every container
+  (probes, instances, runs, build steps and maintenance containers: all go
+  through `drift::differences`) so:
+  - a time zone, sysctl list or `HostConfig.Init` that `inspect` leaves
+    out is the field empty, on every version, since the plan asks for none
+    (C143(1)); the version list `OMITS_EMPTY` is gone. Present with a
+    value, each is still a difference naming its field;
+  - `org.systemd.property.KillSignal` and
+    `org.systemd.property.TimeoutStopUSec`, which Podman 5.7 adds at
+    `init`, are accepted only when they say the plan's stop signal (15) and
+    stop timeout (`uint64 <microseconds>`, read strictly:
+    `drift::derived_annotation_right`) (C143(2)). Another value, another
+    `org.systemd.property.*` key or any other annotation not in the plan
+    is refused as before.
+- Nothing else changes for another version (C143(3)): it is refused unless
+  `accept_version` names it, `check` warns, and every protection is still
+  established by its probe.
+- The real-host scripts and tests take `OPENSEAT_TEST_PODMAN_ACCEPT_VERSION`
+  (C143(4)): set to an exact version, every configuration that
+  `tests/research/podman-step0b.sh` and `podman-43f.sh` write, and those
+  the tests write (`common::accept_podman_version`, the conformance test),
+  names it as `accept_version`; the scripts print an INFO line that it is
+  not a tested version. Under it, step0b's V4 reports a host default
+  system-call filter other than the pinned source as information.
+- Tests (`crates/openseat-exec/tests/podman_api.rs`):
+  `an_absent_key_is_empty_on_every_version_and_a_value_is_a_difference`
+  and `the_derived_stop_annotations_are_taken_only_when_they_say_the_plans`
+  (an instance and a maintenance container: each tolerated shape passes; a
+  wrong signal, a wrong or unreadable timeout and an unknown
+  `org.systemd.property.*` key are refused).

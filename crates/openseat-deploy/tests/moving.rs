@@ -992,6 +992,7 @@ async fn a_move_records_the_target_backend_and_its_image_together() {
         }),
         state: openseat_types::api::images::ImageState::Usable,
         reason: None,
+        examined: true,
         interpreters: openseat_types::config::InterpretersConfig {
             python: ["3.11", "3.12", "3.13"]
                 .iter()

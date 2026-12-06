@@ -139,13 +139,42 @@ pub const SELINUX_TYPE: &str = "container_t";
 /// inspect answer names them.
 pub const ULIMITS: [&str; 2] = ["RLIMIT_NOFILE", "RLIMIT_NPROC"];
 
-/// The Podman versions (by the start of `info`'s version) whose recorded
-/// inspect answers leave out `Config.Timezone`, `HostConfig.Sysctls` and
-/// `HostConfig.Init` when they are empty or false (Go's `omitempty`).
-/// For these, and only these, an absent key is read as the empty value;
-/// for any other version it is a difference (C120(6)): a later Podman that
-/// reports a key under another name must not look like one that has none.
-pub const OMITS_EMPTY: &[&str] = &["4.9."];
+/// The stop signal of every container of the Hub's (the body's
+/// `stop_signal`).
+pub const STOP_SIGNAL: u64 = 15;
+
+/// The annotations a runtime derives from the stop signal and the stop
+/// timeout at `init` (recorded on Podman 5.7.0 with the systemd cgroup
+/// manager; Podman 4.9 adds neither): accepted only when they say what the
+/// plan says (C143(2)). `KillSignal` is the signal's number;
+/// `TimeoutStopUSec` is `uint64 <microseconds>`, read strictly by
+/// [`derived_annotation_right`]. Any other key, and these with any other
+/// value, is a difference as before.
+pub const DERIVED_ANNOTATIONS: [&str; 2] = [
+    "org.systemd.property.KillSignal",
+    "org.systemd.property.TimeoutStopUSec",
+];
+
+/// Whether the annotation `key` with `value`, one the plan did not name,
+/// is one of [`DERIVED_ANNOTATIONS`] saying exactly the plan's stop signal
+/// or stop timeout of `stop_timeout_secs` seconds (C143(2)).
+/// `TimeoutStopUSec` must be `uint64 ` and a decimal number of
+/// microseconds with no sign, no leading zero and no other character.
+pub fn derived_annotation_right(key: &str, value: &str, stop_timeout_secs: u64) -> bool {
+    match key {
+        "org.systemd.property.KillSignal" => value == STOP_SIGNAL.to_string(),
+        "org.systemd.property.TimeoutStopUSec" => {
+            let Some(number) = value.strip_prefix("uint64 ") else {
+                return false;
+            };
+            let digits = !number.is_empty()
+                && number.bytes().all(|b| b.is_ascii_digit())
+                && (number == "0" || !number.starts_with('0'));
+            digits && number.parse::<u64>().ok() == stop_timeout_secs.checked_mul(1_000_000)
+        }
+        _ => false,
+    }
+}
 
 /// The options of a root's mask (C116(1)) as `HostConfig.Tmpfs` is
 /// assumed to report them: the body's options in order, but
@@ -430,15 +459,20 @@ fn caps(value: &Option<Value>) -> Option<BTreeSet<String>> {
 /// *   the state: one of [`COMPARED_STATES`]; in any other, nothing else is
 ///     compared and the state is the one difference;
 /// *   the annotations: exactly [`ANNOTATIONS`], and the set-up's canary
-///     ([`CONF_CANARY_KEY`]) when `setup` says the host has the set-up;
+///     ([`CONF_CANARY_KEY`]) when `setup` says the host has the set-up,
+///     besides [`DERIVED_ANNOTATIONS`] that say what the plan says;
 /// *   the environment: the plan's `PATH`, `LANG` and `HOME`
 ///     ([`spec::home_of`]) and `HOSTNAME` the short id, and nothing else;
 /// *   the time zone: none; no sysctl.
 ///
 /// What the answer or `info` does not say is a difference, never taken
-/// for a match. The one exception: for the versions of [`OMITS_EMPTY`],
-/// whose recorded answers leave them out when empty, an absent time zone,
-/// sysctl list or `HostConfig.Init` is read as empty (C120(6)).
+/// for a match. The one exception, on every version (C143(1)): a time
+/// zone, sysctl list or `HostConfig.Init` the answer leaves out is read as
+/// empty, as the plan asks for none of them (Go's `omitempty`; recorded so
+/// on Podman 4.9.3 and 5.7.0). Present with a value, each is a difference.
+///
+/// The annotations may also hold [`DERIVED_ANNOTATIONS`] when they say the
+/// plan's stop signal and stop timeout (C143(2)).
 pub fn differences(
     container: &ContainerInspect,
     info: &Info,
@@ -466,9 +500,6 @@ pub fn differences(
     };
     let security = &info.host.security;
     let config = &container.config;
-    let omits_empty = OMITS_EMPTY
-        .iter()
-        .any(|v| info.version.version.starts_with(v));
 
     // What `containers.conf` could add (C113(3)).
     let profile = container.apparmor_profile.as_deref();
@@ -532,18 +563,26 @@ pub fn differences(
     if setup {
         wanted.insert(CONF_CANARY_KEY.to_owned(), CONF_CANARY_VALUE.to_owned());
     }
-    if config.annotations.as_ref() != Some(&wanted) {
+    let stop_timeout = spec::stop_timeout_secs(plan);
+    let annotations_right = config.annotations.as_ref().is_some_and(|found| {
+        wanted.iter().all(|(k, v)| found.get(k) == Some(v))
+            && found.iter().all(|(k, v)| {
+                wanted.contains_key(k) || derived_annotation_right(k, v, stop_timeout)
+            })
+    });
+    if !annotations_right {
         differ(
             "the annotations",
-            shown(&wanted),
+            format!(
+                "{}, and of {} only what says the plan's stop signal and timeout",
+                shown(&wanted),
+                DERIVED_ANNOTATIONS.join(" and ")
+            ),
             found(&config.annotations),
         );
     }
 
-    let timezone_right = match config.timezone.as_deref() {
-        Some(zone) => zone.is_empty(),
-        None => omits_empty,
-    };
+    let timezone_right = config.timezone.as_deref().is_none_or(str::is_empty);
     if !timezone_right {
         differ("the time zone", "none".into(), found(&config.timezone));
     }
@@ -668,10 +707,13 @@ pub fn differences(
             shown(&config.labels),
         );
     }
-    if config.stop_signal != Some(json!(15)) {
-        differ("the stop signal", "15".into(), found(&config.stop_signal));
+    if config.stop_signal != Some(json!(STOP_SIGNAL)) {
+        differ(
+            "the stop signal",
+            STOP_SIGNAL.to_string(),
+            found(&config.stop_signal),
+        );
     }
-    let stop_timeout = spec::stop_timeout_secs(plan);
     if config.stop_timeout != Some(stop_timeout) {
         differ(
             "the stop timeout",
@@ -729,10 +771,7 @@ pub fn differences(
                     differ(what, format!("`{wanted}`"), found(got));
                 }
             }
-            let init_right = match host.init {
-                Some(init) => !init,
-                None => omits_empty,
-            };
+            let init_right = host.init.is_none_or(|init| !init);
             if !init_right || container.path.as_deref() != Some(SHIM_PATH) {
                 differ(
                     "the first process",
@@ -856,10 +895,7 @@ pub fn differences(
                     found(&host.ulimits),
                 );
             }
-            let sysctls_right = match &host.sysctls {
-                Some(sysctls) => sysctls.is_empty(),
-                None => omits_empty,
-            };
+            let sysctls_right = host.sysctls.as_ref().is_none_or(BTreeMap::is_empty);
             if !sysctls_right {
                 differ("the sysctls", "none".into(), found(&host.sysctls));
             }

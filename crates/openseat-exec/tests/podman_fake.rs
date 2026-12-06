@@ -154,6 +154,8 @@ struct Knobs {
     /// What every interpreter's `--version` prints in a self-test (4.3-G);
     /// `None`: the self-test gives no answer (the shim does not run).
     selftest_says: Option<String>,
+    /// A self-test container never ends (C141(6)).
+    selftest_hangs: bool,
     /// The architecture the runtime's inspect of an image reports, in
     /// the runtime's words (`amd64`, `arm64`): the self-test's evidence
     /// (C138(3)). The self-test's own answer says the host's always.
@@ -207,9 +209,12 @@ struct Knobs {
     /// Image ids the store no longer holds: their inspect and their
     /// create answer 404, and they are not listed.
     removed_images: Vec<String>,
-    /// A create of a container of this image answers 404, as when the
-    /// image went between the Hub's inspect and the create.
+    /// A create of a container of this image answers 404: with
+    /// `create_404_removes` because the image went between the Hub's
+    /// inspect and the create, else for another thing the create names
+    /// (libpod answers 404 for a missing network or secret too).
     create_404: Option<String>,
+    create_404_removes: bool,
 }
 
 /// The host's architecture in the runtime's words.
@@ -239,6 +244,7 @@ impl Default for Knobs {
             space_removal_cut: None,
             appears_during_removal: None,
             selftest_says: Some("Python 3.12.3".into()),
+            selftest_hangs: false,
             image_arch: runtime_arch(),
             missing_refs: Vec::new(),
             one_id: false,
@@ -260,6 +266,7 @@ impl Default for Knobs {
             extra_images: Vec::new(),
             removed_images: Vec::new(),
             create_404: None,
+            create_404_removes: false,
         }
     }
 }
@@ -322,6 +329,9 @@ struct World {
     runs_removed: BTreeSet<String>,
     /// The tags the Hub added to images, by image id (4.3-I).
     tags: BTreeMap<String, BTreeSet<String>>,
+    /// Image ids removed by a create with `create_404_removes`: their
+    /// inspect answers 404 from then on.
+    removed_now: BTreeSet<String>,
 }
 
 impl World {
@@ -952,6 +962,7 @@ impl Fake {
                         if knobs_now.image_missing
                             || knobs_now.missing_refs.contains(&reference)
                             || knobs_now.removed_images.contains(&reference)
+                            || world.lock().unwrap().removed_now.contains(&reference)
                         {
                             (404, br#"{"message":"no such image"}"#.to_vec())
                         } else {
@@ -979,7 +990,12 @@ impl Fake {
                             })
                         })
                     {
-                        (404, br#"{"message":"no such image"}"#.to_vec())
+                        if knobs_now.create_404_removes
+                            && let Some(gone) = knobs_now.create_404.clone()
+                        {
+                            world.lock().unwrap().removed_now.insert(gone);
+                        }
+                        (404, br#"{"message":"no such thing"}"#.to_vec())
                     } else if path == "/containers/create" {
                         let body: Value = serde_json::from_slice(&body).unwrap();
                         let mut world = world.lock().unwrap();
@@ -1235,7 +1251,11 @@ impl Fake {
                                                     )
                                                     .unwrap();
                                                 }
-                                                c2.status = "exited".into();
+                                                c2.status = if knobs_now.selftest_hangs {
+                                                    "running".into()
+                                                } else {
+                                                    "exited".into()
+                                                };
                                                 c2.exit_code = if knobs_now.selftest_says.is_some()
                                                 {
                                                     0
@@ -1512,8 +1532,10 @@ impl Fake {
                                     .and_then(|id| world.alive.get(&id))
                                     .map(|c| {
                                         (
-                                            matches!(c.role(), "instance" | "run" | "build")
-                                                && c.status == "running",
+                                            matches!(
+                                                c.role(),
+                                                "instance" | "run" | "build" | "selftest"
+                                            ) && c.status == "running",
                                             c.exit_code,
                                         )
                                     })
@@ -6564,9 +6586,19 @@ async fn a_gone_image_versions_need_is_said_absent_and_image_missing() {
     backend.housekeeping().await.unwrap();
     assert!(place.records.images_absent(&place.settings.name).is_empty());
     assert!(place.fake.tags().contains_key(&gone));
-    // A create that answers 404 (the image went between the inspect and
-    // the create) is image_missing too, and said absent.
+    // C141(3): a create that answers 404 for something else than the
+    // image (the image's own inspect finds it) is the runtime's refusal,
+    // and the id is not said absent.
     place.fake.set(|k| k.create_404 = Some(gone.clone()));
+    let mut spec = place.spec(Network::Deny);
+    spec.image = Some(gone.clone());
+    let e = backend.start(spec).await.unwrap_err();
+    assert_ne!(e.code, ErrorCode::BackendImageMissing, "{e}");
+    assert!(place.records.images_absent(&place.settings.name).is_empty());
+    // A create that answers 404 because the image went between the
+    // inspect and the create: the inspect after it says so, and only then
+    // is it image_missing and said absent.
+    place.fake.set(|k| k.create_404_removes = true);
     let mut spec = place.spec(Network::Deny);
     spec.image = Some(gone.clone());
     let e = backend.start(spec).await.unwrap_err();
@@ -7335,4 +7367,233 @@ async fn while_a_move_is_noted_nothing_of_the_space_starts_or_is_removed() {
     backend.remove_space(space).await.unwrap();
     assert!(!move_note(&place, space).exists());
     assert!(backend.unreadable_notes().await.is_empty());
+}
+
+/// The ids of the keep tags this place's backend recorded as its own.
+fn keep_record_of(place: &Place) -> BTreeSet<String> {
+    openseat_exec::podman::images::read_keep_record(
+        &place
+            .settings
+            .layout
+            .data_dir()
+            .join(openseat_exec::podman::images::IMAGES_DIR),
+    )
+    .unwrap()
+    .ids
+}
+
+/// [4.3-I, C141(1)] An id is kept from the moment it is chosen: the plan
+/// of an environment tags its image before the build starts, and every
+/// start of an instance and of a run tags the id it runs on, with no
+/// housekeeping between; each id so tagged is in the record of this
+/// installation's keep tags. Mutation caught: the tag added only by the
+/// hourly pass (an image pruned between the choice and the pass).
+#[tokio::test]
+async fn an_id_is_kept_from_the_moment_it_is_chosen() {
+    if as_root() {
+        return;
+    }
+    let keep = |id: &str| format!("localhost/openseat/keep:{id}");
+    let id = fixture_image_id();
+    let kept = |place: &Place| place.fake.tags().get(&id).cloned().unwrap_or_default();
+
+    // An environment: tagged before its first build container.
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let space = SpaceId::new();
+    place.records.add_space(space);
+    let spec = planned(&place, &backend, space).await;
+    assert!(kept(&place).is_empty(), "planning alone tags nothing");
+    let since = place.fake.calls().len();
+    backend
+        .prepare(spec, openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap();
+    assert_eq!(kept(&place), BTreeSet::from([keep(&id)]));
+    assert_eq!(keep_record_of(&place), BTreeSet::from([id.clone()]));
+    let calls = place.fake.calls().split_off(since);
+    let tagged_at = calls.iter().position(|c| c.ends_with("/tag")).unwrap();
+    assert!(
+        !calls[..tagged_at]
+            .iter()
+            .any(|c| c.contains("/containers/create")),
+        "the tag comes before any build container: {:?}",
+        &calls[..tagged_at]
+    );
+
+    // An instance.
+    let place = Place::new();
+    let backend = established(&place).await;
+    backend.start(place.spec(Network::Deny)).await.unwrap();
+    assert_eq!(kept(&place), BTreeSet::from([keep(&id)]));
+    assert_eq!(keep_record_of(&place), BTreeSet::from([id.clone()]));
+
+    // A run.
+    let place = Place::new();
+    let backend = established(&place).await;
+    let since = place.fake.calls().len();
+    let produced = place.root.path().join("produced");
+    std::fs::create_dir_all(&produced).unwrap();
+    place.fake.set(|k| k.run_output = Some(produced.clone()));
+    backend
+        .start_run(run_spec(&place, &["/bin/true"]))
+        .await
+        .unwrap();
+    assert_eq!(kept(&place), BTreeSet::from([keep(&id)]));
+    assert_eq!(keep_record_of(&place), BTreeSet::from([id.clone()]));
+    assert!(
+        !place.fake.calls()[since..]
+            .iter()
+            .any(|c| c.starts_with("GET /images/json")),
+        "no housekeeping pass ran"
+    );
+}
+
+/// [4.3-I, C141(2)] The pass removes only the keep tags this
+/// installation recorded, and only those of ids nothing needs: a keep
+/// tag it did not record stays; records that cannot say what is needed
+/// remove nothing. Mutation caught: the pass untagging every keep tag of
+/// an id not needed.
+#[tokio::test]
+async fn only_the_keep_tags_this_hub_added_are_removed() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let ours = fixture_image_id();
+    let theirs = "d".repeat(64);
+    place.fake.set(|k| k.extra_images = vec![theirs.clone()]);
+    let keep = |id: &str| format!("localhost/openseat/keep:{id}");
+    let backend = established(&place).await;
+    // Another installation's keep tag, not in this one's record.
+    place
+        .fake
+        .world
+        .lock()
+        .unwrap()
+        .tags
+        .insert(theirs.clone(), BTreeSet::from([keep(&theirs)]));
+    // This one's: added at a start.
+    backend.start(place.spec(Network::Deny)).await.unwrap();
+    assert_eq!(keep_record_of(&place), BTreeSet::from([ours.clone()]));
+    // Records that cannot say: nothing removed.
+    backend.housekeeping().await.unwrap();
+    assert_eq!(place.fake.tags().len(), 2, "{:?}", place.fake.tags());
+    // Nothing needed any more: only this installation's tag goes.
+    place.records.set_images_needed(&[]);
+    backend.housekeeping().await.unwrap();
+    assert_eq!(
+        place.fake.tags(),
+        BTreeMap::from([(theirs.clone(), BTreeSet::from([keep(&theirs)]))])
+    );
+    assert!(keep_record_of(&place).is_empty());
+    // Again: the foreign tag still stays.
+    backend.housekeeping().await.unwrap();
+    assert!(place.fake.tags().contains_key(&theirs));
+    // `check` (observe) names it, in a note of the backend's images;
+    // this installation's own tags are not named.
+    let mut observing = place.settings.clone();
+    observing.observe = true;
+    let check = PodmanBackend::new(observing, place.host.clone(), place.records.clone());
+    check.establish().await.unwrap();
+    let notes: Vec<String> = check
+        .images()
+        .await
+        .unwrap()
+        .into_iter()
+        .flat_map(|i| i.notes)
+        .collect();
+    let named: Vec<&String> = notes.iter().filter(|n| n.contains("did not add")).collect();
+    assert_eq!(named.len(), 1, "{notes:?}");
+    assert!(named[0].contains(&keep(&theirs)), "{notes:?}");
+    assert!(!named[0].contains(&keep(&ours)), "{notes:?}");
+}
+
+/// [4.3-I, C141(3)] Missing is decided by asking about the image, on
+/// builds too: an environment whose image's inspect answers `404` is
+/// `backend.image_missing` and the id is said absent; a successful start
+/// on an id said absent clears the mark at once, without a pass.
+/// Mutation caught: the mark kept until the next hourly pass.
+#[tokio::test]
+async fn a_build_says_its_image_absent_and_a_start_clears_the_mark() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let space = SpaceId::new();
+    place.records.add_space(space);
+    let spec = planned(&place, &backend, space).await;
+    let id = spec.image.clone().unwrap();
+    place.fake.set(|k| k.removed_images = vec![id.clone()]);
+    let builds = started_of(&place).len();
+    let e = backend
+        .prepare(spec, openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendImageMissing, "{e}");
+    assert_eq!(
+        place.records.images_absent(&place.settings.name),
+        std::slice::from_ref(&id)
+    );
+    assert_eq!(started_of(&place).len(), builds, "no build started");
+    // Back, and an instance starts on it: the mark goes at once.
+    place.fake.set(|k| k.removed_images.clear());
+    let mut spec = place.spec(Network::Deny);
+    spec.image = Some(id.clone());
+    backend.start(spec).await.unwrap();
+    assert!(place.records.images_absent(&place.settings.name).is_empty());
+}
+
+/// [4.3-I, C141(6)] `detect-interpreters --image` bounds its wait and its
+/// answer and says which bound was met: within both it finds what ran;
+/// an answer beyond its bound and a container that does not end are each
+/// said by their bound, not as an image the shim does not run in, and no
+/// container is left. Mutation caught: an answer cut at the bound read
+/// as no answer.
+#[tokio::test]
+async fn detection_says_which_bound_it_met() {
+    use openseat_exec::podman::images::{Bounds, detect_bounds};
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let name = place.settings.images[0].name.clone();
+    let (_, found) = backend.detect_in_image(&name).await.unwrap();
+    assert!(!found.python.is_empty(), "{found:?}");
+    let e = backend
+        .detect_in_image_within(
+            &name,
+            Bounds {
+                wait: detect_bounds().wait,
+                answer_bytes: 512,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendImageUnusable, "{e}");
+    assert!(e.message.contains("bound of 512 bytes"), "{e}");
+    assert!(!e.message.contains("shim"), "{e}");
+    // A container that never ends: the wait of a second is met.
+    place.fake.set(|k| k.selftest_hangs = true);
+    let e = backend
+        .detect_in_image_within(
+            &name,
+            Bounds {
+                wait: Duration::from_secs(1),
+                answer_bytes: detect_bounds().answer_bytes,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendImageUnusable, "{e}");
+    assert!(e.message.contains("wait of 1 s"), "{e}");
+    let world = place.fake.world.lock().unwrap();
+    assert!(
+        !world.alive.values().any(|c| c.role() == "selftest"),
+        "no self-test container is left"
+    );
 }

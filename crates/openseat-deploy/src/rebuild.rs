@@ -68,6 +68,12 @@ pub(crate) struct Rebuilds {
     /// The deployment each space's turn made, kept until the space's end
     /// is stored: a failed write of the row does not lose it.
     begun: Mutex<HashMap<(RebuildId, SpaceId), DeploymentId>>,
+    /// The image of each rebuild by image this process started (C141(6)):
+    /// each space is looked at again before its turn. Not stored: a Hub
+    /// that restarts during a rebuild by image goes on without the second
+    /// look (the deployment of a space already on the current id builds
+    /// nothing new and only adds a version).
+    images: Mutex<HashMap<RebuildId, String>>,
 }
 
 #[derive(Default)]
@@ -274,6 +280,14 @@ impl<S: Store + 'static> Deployer<S> {
             allow_weaker: request.allow_weaker,
             include_owner_integrations: request.include_owner_integrations,
         };
+        if let Some(image) = &request.image {
+            self.inner
+                .rebuilds
+                .images
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id, image.clone());
+        }
         if !store.insert_rebuild(&row, &rows).await? {
             // Another rebuild began meanwhile.
             self.drive_rebuild();
@@ -371,19 +385,62 @@ impl<S: Store + 'static> Deployer<S> {
         }
         let mut on = Vec::new();
         for space in store.list_spaces().await? {
-            let Some(version_id) = space.active_version_id else {
-                continue;
-            };
-            let Some(version) = store.version(version_id).await? else {
-                continue;
-            };
-            if let (Some(backend), Some(id)) = (version.backend, version.image_id)
-                && older.contains(&(backend, id))
+            if let Some(at) = self.image_of_active(&space).await?
+                && older.contains(&at)
             {
                 on.push(space);
             }
         }
         on.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+        Ok(on)
+    }
+
+    /// The `(backend, image id)` the space's active version runs on.
+    async fn image_of_active(&self, space: &Space) -> Result<Option<(String, String)>> {
+        let Some(version_id) = space.active_version_id else {
+            return Ok(None);
+        };
+        let Some(version) = self.inner.store.version(version_id).await? else {
+            return Ok(None);
+        };
+        Ok(version.backend.zip(version.image_id))
+    }
+
+    /// Whether the space's active version still runs on an older id of
+    /// `image` (C141(6)): an id recorded under that name other than the
+    /// one the name resolves to now. The look starts no container.
+    async fn still_on_older_image(&self, space: &Space, image: &str) -> Result<bool> {
+        let Some((backend, id)) = self.image_of_active(space).await? else {
+            return Ok(false);
+        };
+        let Some(row) = self.inner.store.image(&backend, &id).await? else {
+            return Ok(false);
+        };
+        if row.name != image {
+            return Ok(false);
+        }
+        for (named, found) in self.inner.backends.images_listed().await {
+            if named != backend {
+                continue;
+            }
+            let current = found?
+                .into_iter()
+                .find(|f| f.name == image)
+                .and_then(|f| f.id);
+            return Ok(current.as_deref() != Some(id.as_str()));
+        }
+        Ok(true)
+    }
+
+    /// The backends of the spaces a rebuild by image would take now, for
+    /// the protections the API checks first (C141(6)).
+    pub async fn backends_of_image_rebuild(&self, image: &str) -> Result<BTreeSet<String>> {
+        let mut on = BTreeSet::new();
+        for space in self.spaces_on_older_image(image).await? {
+            if let Some((backend, _)) = self.image_of_active(&space).await? {
+                on.insert(backend);
+            }
+        }
         Ok(on)
     }
 
@@ -985,6 +1042,24 @@ impl<S: Store + 'static> Deployer<S> {
             {
                 next.state = RebuildSpaceState::Skipped;
                 next.reason = Some(reason);
+                return self.store_rebuild_space(next).await;
+            }
+            // A rebuild by image: the space is looked at again, and one
+            // already on the image's current id is skipped (C141(6)).
+            let image = inner
+                .rebuilds
+                .images
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&rebuild.id)
+                .cloned();
+            if let Some(image) = image
+                && !self.still_on_older_image(&space, &image).await?
+            {
+                next.state = RebuildSpaceState::Skipped;
+                next.reason = Some(format!(
+                    "it no longer runs on an older id of the image `{image}`"
+                ));
                 return self.store_rebuild_space(next).await;
             }
             // An earlier move of the space that is not ended yet holds it.

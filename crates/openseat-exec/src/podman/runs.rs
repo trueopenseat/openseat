@@ -1032,7 +1032,10 @@ impl PodmanBackend {
                 ApiError::Status { code: 404, .. } => self.image_gone(image),
                 e => self.api_error("cannot inspect the run's image", &e),
             })?;
+        self.image_here(&found_image.id);
         api::check_image(&found_image).map_err(|e| self.api_error("the run's image", &e))?;
+        // Kept from now on, whatever the hourly pass last saw (C141(1)).
+        self.keep_now(live, &found_image.id).await?;
         let (uid, host) = self.space_ids(live, spec.space_id).await?;
         // The kind's record of the start, before anything is made.
         let note = RunNote {
@@ -1208,7 +1211,8 @@ impl PodmanBackend {
             Err(e) => {
                 let left = matches!(e, ApiError::LeftOver { .. }).then(|| plan.name.clone());
                 return Err((
-                    self.create_error("the run's container was not made", &plan, &e),
+                    self.create_error(&live.client, "the run's container was not made", &plan, &e)
+                        .await,
                     left,
                 ));
             }

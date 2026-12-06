@@ -11,7 +11,10 @@
 # The sections are those of tests/research/podman-43f.sh; MOVE (piece
 # 4.3-K) also builds the helper and the Hub's test `e2e_move`, starts the
 # helper as a transient unit and moves a space with data between a
-# `systemd` and the `podman` backend of one Hub and back. Without Podman
+# `systemd` and the `podman` backend of one Hub and back. NEUTRAL (piece
+# 4.3-L) runs the neutral suite of the Hub with OPENSEAT_TEST_BACKEND=podman,
+# one test at a time, and CUJ runs CUJ-C3 through a running Hub (the Hub's
+# test `e2e_images`). Without Podman
 # the exec crate's `podman_conformance` test skips, saying so, and
 # `podman_fake` covers what a fake runtime can.
 set -eu

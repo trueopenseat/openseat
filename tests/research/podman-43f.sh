@@ -92,11 +92,14 @@
 #            image: the first under $CUJ_IMAGE, the second under its tag
 #            `next`. The test `living_with_images_on_the_real_podman` and
 #            this section take turns through gate files: the test finds
-#            the first id (CUJ-OLD-ID), keeps it with a keep tag and starts
-#            an instance on it; here the keep tag is seen on that id
-#            (CUJ-KEEP), the reference moves to the second id and `podman
-#            image prune` removes nothing a version needs (CUJ-PRUNE); the
-#            test's instance goes on answering (CUJ-CONTINUE), the image's
+#            the first id (CUJ-OLD-ID), starts an instance on it, which
+#            alone keeps the id with a keep tag, and stops it
+#            (CUJ-STARTED); here the keep tag is seen on that id
+#            (CUJ-KEEP), the reference moves to the second id, no
+#            container holds the old id, and `podman image prune` removes
+#            a dangling control image but nothing a version needs
+#            (CUJ-PRUNE: without the keep tag the old id is dangling and
+#            the check fails); the image's
 #            id is the second (CUJ-NEWID), a new instance of the old
 #            version starts on the old id (CUJ-OLD-START), and once only
 #            the new id is needed, as after `rebuild --image`, the keep tag
@@ -145,6 +148,38 @@
 #            Python 3 under /usr or /opt, `pasta` (package passt) and `ss`
 #            (iproute2), as scripts/host-tests.sh does. The test prints one
 #            `F43-CHECK` or `F43-FAILED|<check>|<detail>` line per check
+#   NEUTRAL  piece 4.3-L, C86: the neutral suite (C46) with
+#            OPENSEAT_TEST_BACKEND=podman, as the Hub's user, on a
+#            configuration of its own (the `podman` backend `pod` and the
+#            test image) in a data directory of its own. Each test of each
+#            file of piece 4.0-A runs alone, under a time limit, and prints
+#            one line NEUTRAL-<file>::<test>; one that fails does not stop
+#            the others. What a test leaves out is printed as an INFO line
+#            NEUTRAL-LEFT with the decision that excludes it: `LEFT OUT on
+#            podman (<row>)` from the test, or `SKIPPED (names a
+#            mechanism)` (C46). A failed test prints its panics, the end of
+#            its output (with the end of its Hub's log), and the runtime's
+#            containers and events of its time; the containers of the
+#            suite's installation are then removed
+#   CUJ      piece 4.3-L, C141(5): CUJ-C3 through a running Hub. Two images
+#            are built here FROM the test image; the Hub's test
+#            `e2e_images` deploys two spaces on the first, and this section
+#            does the operator's part through gate files: it sees the keep
+#            tag on the first id as soon as the image was chosen
+#            (CUJ-HUB-KEEP), moves the reference to the second id
+#            (CUJ-HUB-MOVE), prunes with no container on the first id and
+#            finds it kept (CUJ-HUB-PRUNE), sees a new instance of the old
+#            version on the first id with its keep tag
+#            (CUJ-HUB-OLD-CONTAINER), and after the rebuild and the end of
+#            the versions on the first id sees its keep tag gone
+#            (CUJ-HUB-UNKEPT) and prunes it away (CUJ-HUB-GONE). The test
+#            prints one `F43-CHECK` or `F43-FAILED|<check>|<detail>` line
+#            per check of the Hub's side (CUJ-HUB-START to CUJ-HUB-AFTER)
+#
+# NEUTRAL and CUJ each print the runtime's containers before they begin,
+# bound every step with `timeout`, start no unit, and remove the
+# containers of their own installations when they end; they need no
+# section but BUILD, SETUP and IMAGE, and run before MOVE.
 
 # The sections are called by name ("s_$s").
 # shellcheck disable=SC2317
@@ -174,6 +209,22 @@ IMAGE=localhost/openseat-test:1
 HUBBIN=$WORK/openseat-hub
 SUITEBIN=$WORK/podman_conformance
 FAILED=0
+# A Podman outside the tested line (4.9.x) on a test host: the exact
+# version, which every configuration this script writes then names as
+# `accept_version` of its `podman` entry, and which the tests it runs
+# pass on to the configurations they write. Unset, nothing changes.
+ACCEPT_VERSION=${OPENSEAT_TEST_PODMAN_ACCEPT_VERSION:-}
+if [ -n "$ACCEPT_VERSION" ] && ! [[ $ACCEPT_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "OPENSEAT_TEST_PODMAN_ACCEPT_VERSION=$ACCEPT_VERSION is not a version as Podman writes it, such as 5.4.2" >&2
+  exit 2
+fi
+export OPENSEAT_TEST_PODMAN_ACCEPT_VERSION=$ACCEPT_VERSION
+# The `[backends.podman]` table of a `podman` entry under the switch,
+# written right after the entry; nothing without it.
+podman_table() {
+  [ -n "$ACCEPT_VERSION" ] && printf '\n[backends.podman]\naccept_version = "%s"\n' "$ACCEPT_VERSION"
+  return 0
+}
 
 res() {
   echo "F43|$ARCH|$1|$2|$3"
@@ -191,7 +242,10 @@ asrt() {
     XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" "$@")
 }
 pm() { asrt podman "$@"; }
-ashub() { (cd / && sudo -u "$HUB" env -i PATH="$CLEAN_PATH" HOME=/ "$@"); }
+ashub() {
+  (cd / && sudo -u "$HUB" env -i PATH="$CLEAN_PATH" HOME=/ \
+    ${ACCEPT_VERSION:+OPENSEAT_TEST_PODMAN_ACCEPT_VERSION="$ACCEPT_VERSION"} "$@")
+}
 
 # The cargo of the user that ran sudo, run as that user with its own
 # directory first in PATH: sudo's secure_path does not hold it.
@@ -247,6 +301,7 @@ domain = "apps.test"
 name = "pod"
 kind = "podman"
 default = true
+$(podman_table)
 
 [[images]]
 name = "default"
@@ -871,9 +926,22 @@ s_LIVE() {
   if [ "$(pm image inspect -f '{{.Id}}' "$CUJ_IMAGE" 2>&1)" != "$new" ]; then
     res CUJ-MOVE FAIL "the reference did not move: $(tr '\n' ' ' < "$WORK/cuj-move.log")"
   fi
+  # C141(1): only the keep tag may hold the old id in the prune. No
+  # container is on it (the test stopped its instance before the gate),
+  # and its only name is the keep tag; without the tag it is dangling and
+  # the prune removes it. A third image, dangling on purpose, shows that
+  # this prune removes what nothing holds.
+  local holders control
+  holders=$(pm ps -a --filter "ancestor=$old" --format '{{.Names}}' 2>&1 | tr '\n' ' ')
+  printf 'FROM %s\nLABEL cuj43i="control"\n' "$IMAGE" > "$WORK/cuj/Containerfile.3"
+  control=$(pm build -q --pull=never -f "$WORK/cuj/Containerfile.3" "$WORK/cuj" 2> "$WORK/cuj-control.log" | tail -n 1)
   pm image prune -f > "$WORK/cuj-prune.log" 2>&1
-  if pm image exists "$old"; then
-    res CUJ-PRUNE PASS "the old id is still there after the prune; it removed: $(tr '\n' ' ' < "$WORK/cuj-prune.log" | cut -c1-200)"
+  if [ -n "${holders// /}" ]; then
+    res CUJ-PRUNE FAIL "containers still hold the old id, so the prune proves nothing about the keep tag: $holders"
+  elif [ -z "$control" ] || pm image exists "$control"; then
+    res CUJ-PRUNE FAIL "the prune did not remove a dangling image ('$control'), so it proves nothing: $(tr '\n' ' ' < "$WORK/cuj-prune.log" | cut -c1-200)"
+  elif pm image exists "$old"; then
+    res CUJ-PRUNE PASS "no container on the old id, and it is still there after the prune, which removed the dangling control image; the prune removed: $(tr '\n' ' ' < "$WORK/cuj-prune.log" | cut -c1-200)"
   else
     res CUJ-PRUNE FAIL "the prune removed the old id a version needs; its output: $(tr '\n' ' ' < "$WORK/cuj-prune.log" | cut -c1-300); the old id's tags before: see CUJ-KEEP"
   fi
@@ -894,7 +962,7 @@ s_LIVE() {
   gate_open gone
   wait "$pid"
   local check line failed
-  for check in CUJ-OLD-ID CUJ-CONTINUE CUJ-NEWID CUJ-OLD-START CUJ-REBUILD CUJ-GONE; do
+  for check in CUJ-OLD-ID CUJ-STARTED CUJ-NEWID CUJ-OLD-START CUJ-REBUILD CUJ-GONE; do
     line=$(grep -m1 -o "F43-CHECK|$check|.*" "$WORK/live.log" | cut -d'|' -f3-)
     failed=$(grep -m1 -o "F43-FAILED|$check|.*" "$WORK/live.log" | cut -d'|' -f3-)
     if [ -n "$line" ]; then
@@ -911,7 +979,7 @@ s_LIVE() {
     panic_lines LIVE live
     show live 80
   fi
-  pm rmi -f "$CUJ_IMAGE" "$CUJ_NEXT" "$old" "$new" > /dev/null 2>&1
+  pm rmi -f "$CUJ_IMAGE" "$CUJ_NEXT" "$old" "$new" ${control:+"$control"} > /dev/null 2>&1
 }
 
 # The configuration of MOVE: the helper's and the Hub's, with both
@@ -958,6 +1026,7 @@ default = true
 [[backends]]
 name = "pod"
 kind = "podman"
+$(podman_table)
 
 [[images]]
 name = "default"
@@ -1167,6 +1236,7 @@ s_MOVE() {
   (cd / && exec systemd-run --quiet --scope --unit="$MOVE_SCOPE" \
     sudo -u "$HUB" env -i PATH="$CLEAN_PATH" HOME="$WORK/move-home" OPENSEAT_HOST_CONFIG="$MOVE_CONFIG" \
     OPENSEAT_CLI_BINARY="$ROOT/target/debug/openseat" OPENSEAT_MOVE_GATES="$GATES" \
+    ${ACCEPT_VERSION:+OPENSEAT_TEST_PODMAN_ACCEPT_VERSION="$ACCEPT_VERSION"} \
     "$bin" --test-threads=1 --nocapture) > "$WORK/move.log" 2>&1 &
   local pid=$! began=$SECONDS timed_out=0
   while kill -0 "$pid" 2> /dev/null; do
@@ -1220,9 +1290,402 @@ s_MOVE() {
   clean_move "$passed"
 }
 
+# ---------------------------------------------------------------- 4.3-L
+
+# The files of the neutral suite (piece 4.0-A, C46), in the order
+# scripts/host-tests.sh runs them.
+NEUTRAL_FILES=(e2e_fastapi e2e_sessions e2e_per_user e2e_jobs e2e_hub_socket e2e_unstable_parts
+  e2e_variants e2e_scheduler e2e_rebuild)
+# The longest one test of the neutral suite may take, and the longest the
+# test of CUJ-C3 may take, in seconds. Bounds, not expectations.
+NEUTRAL_LIMIT=1500
+CUJ_LIMIT=3000
+# Bounds of the builds, in seconds.
+BUILD_LIMIT=3600
+
+# The runtime's containers, one INFO line each, under the check $1.
+containers_now() {
+  local line n=0
+  while IFS= read -r line; do
+    n=$((n + 1))
+    res "$1" INFO "$line"
+  done < <(timeout 60 asrt podman ps -a --format '{{.Names}} {{.Status}} {{.Image}} hub={{index .Labels "openseat.hub"}} role={{index .Labels "openseat.role"}}' 2>&1 | head -n 60)
+  [ "$n" -gt 0 ] || res "$1" INFO "no container"
+}
+
+# The installation label of the Hub whose data directory is $1, or nothing.
+installation_of() {
+  local id
+  id=$(tr -d '[:space:]' < "$1/podman-installation-id" 2>/dev/null)
+  [ -n "$id" ] && echo "hub-$id"
+}
+
+# Removes the containers of the installation of the data directory $1, and
+# says which, under the check $2.
+remove_installation_containers() {
+  local label names
+  label=$(installation_of "$1")
+  [ -n "$label" ] || return 0
+  names=$(timeout 60 asrt podman ps -a -q --filter "label=openseat.hub=$label" 2>/dev/null | tr '\n' ' ')
+  if [ -n "${names// /}" ]; then
+    res "$2" INFO "containers of $label removed: $(timeout 60 asrt podman ps -a --filter "label=openseat.hub=$label" --format '{{.Names}} {{.Status}}' 2>&1 | tr '\n' ' ')"
+    # shellcheck disable=SC2086
+    timeout 120 asrt podman rm -f -t 5 $names > /dev/null 2>&1
+  fi
+}
+
+# Podman's events of the runtime user since the time $2, one INFO line
+# each under the check $1 (at most 40).
+events_since() {
+  local line
+  timeout 60 asrt podman events --stream=false --since "$2" --until "$(date +%s)" \
+    --format '{{.Time}} {{.Type}} {{.Status}} {{.Name}}' 2>&1 | tail -n 40 \
+    | while IFS= read -r line; do res "$1" INFO "event: $line"; done
+}
+
+# What the Hub's tests of these sections need of the host, as MOVE needs
+# it: uv, a Python 3 under /usr or /opt, pasta, the runtime's socket and
+# the test image. Sets HOST_PYTHON, HOST_PYTHON_VERSION and HOST_UV;
+# prints why not, or nothing.
+host_for_tests() {
+  local why=""
+  HOST_PYTHON=$(command -v python3.13 || command -v python3.12 || command -v python3 || true)
+  [ -n "$HOST_PYTHON" ] && HOST_PYTHON=$(readlink -f "$HOST_PYTHON")
+  HOST_UV=$(command -v uv || true)
+  [ -x /usr/bin/pasta ] || why="/usr/bin/pasta is missing (package passt)"
+  [ -n "$HOST_UV" ] || why="${why:+$why; }uv is not on the PATH"
+  case "$HOST_PYTHON" in /usr/* | /opt/*/*/*) ;; *) why="${why:+$why; }no Python 3 under /usr or /opt (found '$HOST_PYTHON')" ;; esac
+  [ -S "$SOCKDIR/podman.sock" ] || why="${why:+$why; }the runtime user's socket $SOCKDIR/podman.sock is not there"
+  pm image exists "$IMAGE" || why="${why:+$why; }the test image $IMAGE is not there (the section IMAGE builds it)"
+  [ -n "$HOST_PYTHON" ] && [ -z "$why" ] \
+    && HOST_PYTHON_VERSION=$("$HOST_PYTHON" -c 'import platform; print(platform.python_version())')
+  echo "$why"
+}
+
+# The CLI and the Hub's test programs named, built once for NEUTRAL and
+# CUJ. Each executable's path is in $WORK/tests/<name>; the CLI at
+# $ROOT/target/debug/openseat. Returns 1 when something was not built.
+HUB_TESTS_BUILT=""
+build_hub_tests() {
+  [ -n "$HUB_TESTS_BUILT" ] && return "$HUB_TESTS_BUILT"
+  install -d -m 0755 "$WORK/tests"
+  local args=() name bin
+  for name in "${NEUTRAL_FILES[@]}" e2e_images; do args+=(--test "$name"); done
+  HUB_TESTS_BUILT=1
+  if as_builder timeout "$BUILD_LIMIT" cargo build -q --locked -p openseat-cli \
+    --manifest-path "$ROOT/Cargo.toml" > "$WORK/hub-tests-build.log" 2>&1 \
+    && as_builder timeout "$BUILD_LIMIT" cargo test -q --locked -p openseat-hub "${args[@]}" --no-run \
+      --message-format=json --manifest-path "$ROOT/Cargo.toml" > "$WORK/hub-tests.json" 2>> "$WORK/hub-tests-build.log"; then
+    HUB_TESTS_BUILT=0
+    for name in "${NEUTRAL_FILES[@]}" e2e_images; do
+      bin=$(grep -o "\"executable\":\"[^\"]*/$name-[^\"]*\"" "$WORK/hub-tests.json" | tail -n 1 | cut -d'"' -f4)
+      if [ -n "$bin" ] && [ -x "$bin" ]; then
+        echo "$bin" > "$WORK/tests/$name"
+      else
+        HUB_TESTS_BUILT=1
+      fi
+    done
+  fi
+  return "$HUB_TESTS_BUILT"
+}
+
+# A configuration for the Hub's tests on the `podman` backend `pod`: the
+# data directory $1, the keys directory, uv and the host's Python (which
+# `check` lists), the package index's hosts, and the images given as
+# further arguments, each `name=reference`. Written to $2, readable by the
+# Hub's group only.
+write_tests_config() {
+  local data=$1 config=$2 image name ref
+  shift 2
+  install -d -m 0700 -o "$HUB" -g "$HUB" "$data" "$KEYS"
+  install -d -m 0755 "$WORK/bin"
+  install -m 0755 "$HOST_UV" "$WORK/bin/uv"
+  cat > "$config" <<EOF
+[server]
+hub_host = "localhost"
+listen = "127.0.0.1:18100"
+data_dir = "$data"
+keys_dir = "$KEYS"
+allow_insecure_cookies = true
+
+[content]
+mode = "subdomain"
+domain = "apps.test"
+
+[repositories]
+allowed_hosts = ["pypi.org", "files.pythonhosted.org"]
+
+[tools]
+uv = "$WORK/bin/uv"
+
+[[interpreters.python]]
+version = "$HOST_PYTHON_VERSION"
+path = "$HOST_PYTHON"
+
+[[backends]]
+name = "pod"
+kind = "podman"
+default = true
+$(podman_table)
+EOF
+  for image in "$@"; do
+    name=${image%%=*}
+    ref=${image#*=}
+    cat >> "$config" <<EOF
+
+[[images]]
+name = "$name"
+reference = "$ref"
+python = [{ version = "3.13", path = "/usr/local/bin/python3.13" }]
+tools = { uv = "/opt/uv" }
+EOF
+  done
+  chown "root:$HUB" "$config"
+  chmod 0640 "$config"
+}
+
+NEUTRAL_DATA=$WORK/neutral-data
+NEUTRAL_CONFIG=$WORK/neutral.toml
+
+s_NEUTRAL() {
+  sec "NEUTRAL: the neutral suite on the podman backend (piece 4.3-L, C86)"
+  containers_now NEUTRAL-BEFORE
+  local why
+  why=$(host_for_tests)
+  if [ -n "$why" ]; then
+    res NEUTRAL FAIL "cannot run: $why"
+    return
+  fi
+  host_for_tests > /dev/null
+  if ! build_hub_tests; then
+    res NEUTRAL FAIL "the CLI or a test program was not built: $(tail -n 5 "$WORK/hub-tests-build.log" | tr '\n' ' ')"
+    return
+  fi
+  write_tests_config "$NEUTRAL_DATA" "$NEUTRAL_CONFIG" "default=$IMAGE"
+  install -d -m 0700 -o "$HUB" -g "$HUB" "$WORK/neutral-home"
+  # Where the tests put a directory of content types the Hub accepts
+  # (tests/common/types_dir.rs), as scripts/host-tests.sh makes it.
+  install -d -m 0755 -o "$HUB" -g "$HUB" /run/openseat-test-types
+  local file bin test log rc since n=0 failed=0 line
+  for file in "${NEUTRAL_FILES[@]}"; do
+    bin=$(cat "$WORK/tests/$file")
+    # Each test alone: a failure, a hang or a crash stops only that one.
+    local tests
+    tests=$(timeout 60 ashub "$bin" --list --format=terse 2> /dev/null | sed -n 's/: test$//p')
+    if [ -z "$tests" ]; then
+      res "NEUTRAL-$file" FAIL "the program lists no test"
+      continue
+    fi
+    # The names on a descriptor of their own: nothing a test starts reads
+    # them from its standard input.
+    while IFS= read -r test <&3; do
+      n=$((n + 1))
+      log=$WORK/neutral-$file-$n.log
+      since=$(date +%s)
+      ashub env HOME="$WORK/neutral-home" OPENSEAT_TEST_BACKEND=podman \
+        OPENSEAT_HOST_CONFIG="$NEUTRAL_CONFIG" OPENSEAT_CLI_BINARY="$ROOT/target/debug/openseat" \
+        timeout -k 30 "$NEUTRAL_LIMIT" "$bin" --exact "$test" --test-threads=1 --nocapture \
+        > "$log" 2>&1 < /dev/null
+      rc=$?
+      # What the test left out, with the decision that excludes it.
+      while IFS= read -r line; do
+        case $line in
+          *"LEFT OUT on podman"*) res NEUTRAL-LEFT INFO "$file::$test: ${line#*LEFT OUT on podman }" ;;
+          *"SKIPPED (names a mechanism)"*) res NEUTRAL-LEFT INFO "$file::$test: (C46, names a mechanism of another kind) ${line#*SKIPPED (names a mechanism): }" ;;
+          *SKIPPED*) res NEUTRAL-LEFT INFO "$file::$test: ${line#*SKIPPED}" ;;
+        esac
+      done < <(grep -E 'LEFT OUT on podman|SKIPPED' "$log" | sort -u)
+      if [ "$rc" = 0 ] && grep -q '1 passed' "$log"; then
+        res "NEUTRAL-$file::$test" PASS "$(grep 'test result' "$log" | tail -n 1)"
+      else
+        failed=$((failed + 1))
+        if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
+          res "NEUTRAL-$file::$test" FAIL "ended by its limit of $NEUTRAL_LIMIT s (status $rc)"
+        else
+          res "NEUTRAL-$file::$test" FAIL "status $rc: $(panics "$(basename "$log" .log)") $(grep 'test result' "$log" | tail -n 1)"
+        fi
+        panic_lines "NEUTRAL-$file::$test" "$(basename "$log" .log)"
+        show "$(basename "$log" .log)" 120
+        containers_now "NEUTRAL-$file::$test-CONTAINERS"
+        events_since "NEUTRAL-$file::$test-EVENTS" "$since"
+        # The next test does not meet what this one left.
+        remove_installation_containers "$NEUTRAL_DATA" "NEUTRAL-$file::$test-CLEAN"
+      fi
+    done 3<<< "$tests"
+  done
+  res NEUTRAL INFO "$n tests run, $failed failed"
+  remove_installation_containers "$NEUTRAL_DATA" NEUTRAL-CLEAN
+  rm -rf /run/openseat-test-types
+}
+
+# The images of CUJ: built here FROM the test image, never pulled.
+CUJ_REF=localhost/openseat-cuj-43l:1
+CUJ_NEXT_REF=localhost/openseat-cuj-43l:next
+CUJ_DATA=$WORK/cuj-data
+CUJ_CONFIG=$WORK/cuj.toml
+
+# Whether a container of the runtime user is on the image id $1; their
+# names and states, one line.
+on_image() { timeout 60 asrt podman ps -a --filter "ancestor=$1" --format '{{.Names}} {{.Status}}' 2>&1 | tr '\n' ' '; }
+
+s_CUJ() {
+  sec "CUJ: CUJ-C3 through a running Hub (piece 4.3-L, C141(5))"
+  containers_now CUJ-BEFORE
+  local why
+  why=$(host_for_tests)
+  if [ -n "$why" ]; then
+    res CUJ FAIL "cannot run: $why"
+    return
+  fi
+  host_for_tests > /dev/null
+  if ! build_hub_tests; then
+    res CUJ FAIL "the CLI or the test was not built: $(tail -n 5 "$WORK/hub-tests-build.log" | tr '\n' ' ')"
+    return
+  fi
+  # Two images with two ids: only a label differs.
+  install -d -m 0755 "$WORK/cuj43l"
+  local n
+  for n in 1 2; do
+    printf 'FROM %s\nLABEL cuj43l="%s"\n' "$IMAGE" "$n" > "$WORK/cuj43l/Containerfile.$n"
+  done
+  timeout 120 pm rmi -f "$CUJ_REF" "$CUJ_NEXT_REF" > /dev/null 2>&1
+  if ! timeout 600 pm build -q --pull=never -t "$CUJ_REF" -f "$WORK/cuj43l/Containerfile.1" "$WORK/cuj43l" > "$WORK/cuj43l-build.log" 2>&1 \
+    || ! timeout 600 pm build -q --pull=never -t "$CUJ_NEXT_REF" -f "$WORK/cuj43l/Containerfile.2" "$WORK/cuj43l" >> "$WORK/cuj43l-build.log" 2>&1; then
+    res CUJ FAIL "the two images were not built: $(tail -n 3 "$WORK/cuj43l-build.log" | tr '\n' ' ')"
+    return
+  fi
+  local old new control=""
+  old=$(pm image inspect -f '{{.Id}}' "$CUJ_REF")
+  new=$(pm image inspect -f '{{.Id}}' "$CUJ_NEXT_REF")
+  if [ -z "$old" ] || [ "$old" = "$new" ]; then
+    res CUJ FAIL "the two images do not have two ids: '$old' and '$new'"
+    return
+  fi
+  res CUJ-IMAGES INFO "$CUJ_REF is $old; $CUJ_NEXT_REF is $new"
+  write_tests_config "$CUJ_DATA" "$CUJ_CONFIG" "cuj=$CUJ_REF"
+  install -d -m 0700 -o "$HUB" -g "$HUB" "$WORK/cuj-home"
+  GATES=$WORK/cuj-gates
+  rm -rf "$GATES"
+  install -d -m 0700 -o "$HUB" -g "$HUB" "$GATES"
+  local bin since
+  bin=$(cat "$WORK/tests/e2e_images")
+  since=$(date +%s)
+  ashub env HOME="$WORK/cuj-home" OPENSEAT_HOST_CONFIG="$CUJ_CONFIG" OPENSEAT_CUJ_GATES="$GATES" \
+    OPENSEAT_CUJ_OLD_ID="$old" OPENSEAT_CUJ_NEW_ID="$new" \
+    OPENSEAT_CLI_BINARY="$ROOT/target/debug/openseat" \
+    timeout -k 30 "$CUJ_LIMIT" "$bin" --exact the_operator_patches_an_image_through_a_running_hub \
+    --test-threads=1 --nocapture > "$WORK/cuj.log" 2>&1 < /dev/null &
+  local pid=$!
+  # Steps 1 and 2: the keep tag since the image was chosen (C141(1)); the
+  # reference moves to the new id.
+  if ! gate_wait t-deployed "$pid"; then
+    res CUJ-HUB-KEEP FAIL "the test did not open the gate t-deployed: $(panics cuj)"
+  elif tags_of "$old" | grep -q "$KEEP_REPO:$old"; then
+    res CUJ-HUB-KEEP PASS "right after the deployments $old has the tags $(tags_of "$old")"
+  else
+    res CUJ-HUB-KEEP FAIL "$old has no keep tag after the deployments chose it: its tags are $(tags_of "$old")"
+  fi
+  timeout 60 pm tag "$new" "$CUJ_REF" > "$WORK/cuj43l-move.log" 2>&1
+  timeout 60 pm untag "$new" "$CUJ_NEXT_REF" >> "$WORK/cuj43l-move.log" 2>&1
+  if [ "$(pm image inspect -f '{{.Id}}' "$CUJ_REF" 2>&1)" = "$new" ]; then
+    res CUJ-HUB-MOVE PASS "$CUJ_REF now resolves to $new"
+  else
+    res CUJ-HUB-MOVE FAIL "the reference did not move: $(tr '\n' ' ' < "$WORK/cuj43l-move.log")"
+  fi
+  gate_open s-moved moved
+  # Step 5 at an earlier step: with no container on the old id, the prune
+  # removes nothing a version needs.
+  if ! gate_wait t-idle "$pid"; then
+    res CUJ-HUB-PRUNE FAIL "the test did not open the gate t-idle: $(panics cuj)"
+  elif [ "$(cat "$GATES/t-idle")" != idle ]; then
+    res CUJ-HUB-PRUNE FAIL "the spaces' instances did not all stop, so a prune would prove nothing: containers on $old: $(on_image "$old")"
+  elif [ -n "$(on_image "$old" | tr -d ' ')" ]; then
+    res CUJ-HUB-PRUNE FAIL "containers still hold $old, so a prune would prove nothing: $(on_image "$old")"
+  else
+    # A dangling control image: the prune must remove it, or it proves
+    # nothing (as LIVE's CUJ-PRUNE).
+    printf 'FROM %s\nLABEL cuj43l="control"\n' "$IMAGE" > "$WORK/cuj43l/Containerfile.3"
+    control=$(timeout 600 pm build -q --pull=never -f "$WORK/cuj43l/Containerfile.3" "$WORK/cuj43l" 2> "$WORK/cuj43l-control.log" | tail -n 1)
+    timeout 300 pm image prune -f > "$WORK/cuj43l-prune.log" 2>&1
+    if ! timeout 60 pm image exists "$old"; then
+      res CUJ-HUB-PRUNE FAIL "the prune removed $old, which versions need; its output: $(tr '\n' ' ' < "$WORK/cuj43l-prune.log" | cut -c1-300)"
+    elif [ -z "$control" ] || timeout 60 pm image exists "$control"; then
+      res CUJ-HUB-PRUNE FAIL "the prune did not remove a dangling control image ('$control'), so it proves nothing: $(tr '\n' ' ' < "$WORK/cuj43l-prune.log" | cut -c1-200) $(tail -n 2 "$WORK/cuj43l-control.log" | tr '\n' ' ')"
+    else
+      res CUJ-HUB-PRUNE PASS "no container on $old; the prune left it (tags: $(tags_of "$old")) and removed the dangling control image; it removed: $(tr '\n' ' ' < "$WORK/cuj43l-prune.log" | cut -c1-200)"
+    fi
+  fi
+  gate_open s-pruned pruned
+  # A new instance of the old version runs on the old id, which keeps its
+  # tag (added again at the start, C141(1)).
+  if ! gate_wait t-restarted "$pid"; then
+    res CUJ-HUB-OLD-CONTAINER FAIL "the test did not open the gate t-restarted: $(panics cuj)"
+  elif [ -z "$(on_image "$old" | tr -d ' ')" ]; then
+    res CUJ-HUB-OLD-CONTAINER FAIL "no container runs on $old after the test started an instance of the old version ($(cat "$GATES/t-restarted"))"
+  elif ! tags_of "$old" | grep -q "$KEEP_REPO:$old"; then
+    res CUJ-HUB-OLD-CONTAINER FAIL "$old has lost its keep tag: $(tags_of "$old")"
+  else
+    res CUJ-HUB-OLD-CONTAINER PASS "on $old: $(on_image "$old"); its tags: $(tags_of "$old")"
+  fi
+  gate_open s-seen seen
+  # Step 4 and 5: nothing needs the old id; its keep tag is gone, and the
+  # operator's prune removes it.
+  if ! gate_wait t-unneeded "$pid"; then
+    res CUJ-HUB-UNKEPT FAIL "the test did not open the gate t-unneeded: $(panics cuj)"
+  elif tags_of "$old" | grep -q "$KEEP_REPO:"; then
+    res CUJ-HUB-UNKEPT FAIL "$old keeps a keep tag once nothing needs it: $(tags_of "$old")"
+  elif ! tags_of "$new" | grep -q "$KEEP_REPO:$new"; then
+    res CUJ-HUB-UNKEPT FAIL "the new id has no keep tag: $(tags_of "$new")"
+  else
+    res CUJ-HUB-UNKEPT PASS "the old id's tags: '$(tags_of "$old")'; the new id's: $(tags_of "$new")"
+  fi
+  if [ -n "$(on_image "$old" | tr -d ' ')" ]; then
+    res CUJ-HUB-GONE FAIL "containers still hold $old: $(on_image "$old")"
+  else
+    timeout 300 pm image prune -f > "$WORK/cuj43l-prune2.log" 2>&1
+    if pm image exists "$old"; then
+      res CUJ-HUB-GONE FAIL "the prune left $old (tags: $(tags_of "$old")); its output: $(tr '\n' ' ' < "$WORK/cuj43l-prune2.log" | cut -c1-300)"
+    elif ! pm image exists "$new"; then
+      res CUJ-HUB-GONE FAIL "the prune removed the new id $new too"
+    else
+      res CUJ-HUB-GONE PASS "the prune removed $old and left $new"
+    fi
+  fi
+  gate_open s-done finished
+  wait "$pid"
+  local rc=$? check line failed
+  for check in CUJ-HUB-START CUJ-HUB-DEPLOY CUJ-HUB-NEEDED-OLD CUJ-HUB-CONTINUE CUJ-HUB-LIST-MOVED \
+    CUJ-HUB-IDLE CUJ-HUB-OLD-START CUJ-HUB-REBUILD CUJ-HUB-LIST-REBUILT CUJ-HUB-UNNEEDED CUJ-HUB-AFTER; do
+    line=$(grep -m1 -o "F43-CHECK|$check|.*" "$WORK/cuj.log" | cut -d'|' -f3-)
+    failed=$(grep -m1 -o "F43-FAILED|$check|.*" "$WORK/cuj.log" | cut -d'|' -f3-)
+    if [ -n "$line" ]; then
+      res "$check" PASS "$line"
+    elif [ -n "$failed" ]; then
+      res "$check" FAIL "$failed"
+    elif grep -q '^SKIPPED' "$WORK/cuj.log"; then
+      res "$check" FAIL "the test was skipped: $(grep -m1 '^SKIPPED' "$WORK/cuj.log")"
+    elif [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
+      res "$check" FAIL "not reached: the test was ended by its limit of $CUJ_LIMIT s"
+    else
+      res "$check" FAIL "not reached: $(panics cuj)"
+    fi
+  done
+  if [ "$rc" != 0 ]; then
+    panic_lines CUJ cuj
+    show cuj 160
+    containers_now CUJ-CONTAINERS
+    events_since CUJ-EVENTS "$since"
+  fi
+  remove_installation_containers "$CUJ_DATA" CUJ-CLEAN
+  timeout 120 pm rmi -f "$CUJ_REF" "$CUJ_NEXT_REF" "$old" "$new" ${control:+"$control"} > /dev/null 2>&1
+}
+
 sections=("$@")
 if [ ${#sections[@]} = 0 ]; then
-  sections=(IMAGE SUITE RECORD RESTART NET DELEGATE READ ENV RUNS LIVE MOVE)
+  sections=(IMAGE SUITE RECORD RESTART NET DELEGATE READ ENV RUNS LIVE NEUTRAL CUJ MOVE)
+fi
+if [ -n "$ACCEPT_VERSION" ]; then
+  res ACCEPT-VERSION INFO "Podman $ACCEPT_VERSION is accepted by OPENSEAT_TEST_PODMAN_ACCEPT_VERSION (accept_version in every configuration written here); it is not a tested version (4.9.x), so what this run shows holds for $ACCEPT_VERSION only"
 fi
 s_BUILD
 s_SETUP

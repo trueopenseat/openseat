@@ -8,10 +8,15 @@
 //! is the `process` backend, as above. `systemd` is the systemd backend
 //! of a host that `scripts/host-tests.sh` set up: the Hub then uses the
 //! helper's data directory, interpreters, tools and user range, from the
-//! configuration `OPENSEAT_HOST_CONFIG` names. Any other value fails the
-//! test. A part of a neutral test that names a mechanism of the `process`
-//! backend asks [`mechanism_only`] first, which says aloud that it is
-//! skipped elsewhere.
+//! configuration `OPENSEAT_HOST_CONFIG` names. `podman` is the `podman`
+//! backend of a host with the kind's set-up (piece 4.3-L): the Hub then
+//! takes its whole configuration from `OPENSEAT_HOST_CONFIG`, which
+//! `tests/research/podman-43f.sh` writes with the `podman` entry and the
+//! test image. Any other value fails the test. A part of a neutral test
+//! that names a mechanism of the `process` backend asks [`mechanism_only`]
+//! first, which says aloud that it is skipped elsewhere. A part that a
+//! decision of the plan keeps off the `podman` kind asks
+//! [`left_out_on_podman`], which names the decision.
 
 #![allow(dead_code)]
 
@@ -144,11 +149,23 @@ pub fn find_uv() -> PathBuf {
         .expect("uv is on the PATH")
 }
 
-/// The version of the Python a test's Hub lists: `PYTHON`'s, or on
-/// `systemd` the helper's first.
+/// The version of the Python a test's Hub lists: `PYTHON`'s, on
+/// `systemd` the helper's first, on `podman` the first of the first image.
 pub fn python_version() -> String {
-    if test_backend() == TestBackend::Systemd {
-        return host_config().interpreters.python[0].version.clone();
+    match test_backend() {
+        TestBackend::Systemd => return host_config().interpreters.python[0].version.clone(),
+        TestBackend::Podman => {
+            let host = host_config();
+            return host
+                .images
+                .first()
+                .and_then(|image| image.python.first())
+                .map(|python| python.version.clone())
+                .unwrap_or_else(|| {
+                    panic!("the configuration of OPENSEAT_HOST_CONFIG lists no image with a Python")
+                });
+        }
+        TestBackend::Process => {}
     }
     let output = Command::new(PYTHON)
         .args(["-c", "import platform; print(platform.python_version())"])
@@ -169,6 +186,9 @@ pub enum TestBackend {
     Process,
     /// The systemd backend, over the helper `scripts/host-tests.sh` runs.
     Systemd,
+    /// The `podman` backend of a host with the kind's set-up, with the
+    /// test image (piece 4.3-L; `tests/research/podman-43f.sh NEUTRAL`).
+    Podman,
 }
 
 impl TestBackend {
@@ -178,9 +198,10 @@ impl TestBackend {
         match value {
             None | Some("process") => Ok(TestBackend::Process),
             Some("systemd") => Ok(TestBackend::Systemd),
+            Some("podman") => Ok(TestBackend::Podman),
             Some(other) => Err(format!(
                 "{BACKEND_VARIABLE} is `{other}`: the end-to-end tests run on `process` (the \
-                 default) or `systemd`"
+                 default), `systemd` or `podman`"
             )),
         }
     }
@@ -200,11 +221,79 @@ pub fn test_backend() -> TestBackend {
 pub fn mechanism_only(what: &str) -> bool {
     match test_backend() {
         TestBackend::Process => false,
-        TestBackend::Systemd => {
+        TestBackend::Systemd | TestBackend::Podman => {
             eprintln!("SKIPPED (names a mechanism): {what}");
             true
         }
     }
+}
+
+/// Whether the part of a neutral test that follows is skipped because it
+/// reads what a backend keeps in the Hub's data directory: environments,
+/// bundles and runs' trees. The `process` and `systemd` kinds keep them
+/// there; the `podman` kind keeps them in trees of its own, which the
+/// Hub's user cannot read (`docs/podman.md`). On `podman` this says so, as
+/// [`mechanism_only`] does, and returns true.
+pub fn trees_in_hub_data_only(what: &str) -> bool {
+    match test_backend() {
+        TestBackend::Process | TestBackend::Systemd => false,
+        TestBackend::Podman => {
+            eprintln!("SKIPPED (names a mechanism): {what}");
+            true
+        }
+    }
+}
+
+/// The variable that names a Podman version outside the tested line
+/// (4.9.x) for a run on a test host that has another one. Set, every
+/// `podman` entry of a configuration a test writes names it as
+/// `accept_version`; unset, nothing changes.
+pub const ACCEPT_VERSION_VARIABLE: &str = "OPENSEAT_TEST_PODMAN_ACCEPT_VERSION";
+
+/// Names the version of [`ACCEPT_VERSION_VARIABLE`], when it is set, as
+/// `accept_version` of every `podman` entry of `config` (a configuration
+/// as a table).
+pub fn accept_podman_version(config: &mut toml::Table) {
+    let Ok(version) = std::env::var(ACCEPT_VERSION_VARIABLE) else {
+        return;
+    };
+    if version.is_empty() {
+        return;
+    }
+    let Some(backends) = config
+        .get_mut("backends")
+        .and_then(toml::Value::as_array_mut)
+    else {
+        return;
+    };
+    for entry in backends.iter_mut().filter_map(toml::Value::as_table_mut) {
+        if entry.get("kind").and_then(toml::Value::as_str) != Some("podman") {
+            continue;
+        }
+        let podman = entry
+            .entry("podman")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let Some(podman) = podman.as_table_mut() {
+            podman.insert(
+                "accept_version".into(),
+                toml::Value::String(version.clone()),
+            );
+        }
+    }
+}
+
+/// Whether the neutral test, or the part of it that follows, is left out
+/// on this run's backend by a decision of the plan: on `podman` it prints
+/// `LEFT OUT on podman (<row>): <what>` and returns true; elsewhere it
+/// returns false. `row` names the decision, such as `C108` for R. Nothing
+/// is left out because it fails: only what the decision excludes.
+pub fn left_out_on_podman(what: &str, row: &str) -> bool {
+    if test_backend() != TestBackend::Podman {
+        return false;
+    }
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "LEFT OUT on podman ({row}): {what}");
+    true
 }
 
 /// Whether a test of the safeguards of the `process` backend skips: on
@@ -398,6 +487,95 @@ fn neutral_host() -> HubConfig {
          data directory (user id {owner}); use `scripts/host-tests.sh neutral`"
     );
     host
+}
+
+/// The configuration `OPENSEAT_HOST_CONFIG` names, for a neutral test on
+/// the `podman` backend, after checking that this test runs as the Hub's
+/// user, the owner of the data directory it names.
+fn neutral_podman_host() -> (HubConfig, toml::Table) {
+    let path = std::env::var_os("OPENSEAT_HOST_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            panic!("on {BACKEND_VARIABLE}=podman, OPENSEAT_HOST_CONFIG names the configuration")
+        });
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+    let table: toml::Table = text
+        .parse()
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let host = host_config();
+    if !host
+        .backends
+        .iter()
+        .any(|b| b.kind == openseat_types::config::BackendKind::Podman)
+    {
+        panic!(
+            "{} has no backend of the kind `podman`; on {BACKEND_VARIABLE}=podman use \
+             `tests/research/podman-43f.sh NEUTRAL`",
+            path.display()
+        );
+    }
+    let owner = std::fs::metadata(&host.server.data_dir)
+        .unwrap_or_else(|e| panic!("the data directory {}: {e}", host.server.data_dir.display()))
+        .uid();
+    let me = rustix::process::geteuid().as_raw();
+    assert_eq!(
+        me, owner,
+        "on {BACKEND_VARIABLE}=podman a test runs as the Hub's user, the owner of the data \
+         directory (user id {owner}); use `tests/research/podman-43f.sh NEUTRAL`"
+    );
+    (host, table)
+}
+
+/// Empties the data directory of the neutral tests on `podman` as on a new
+/// installation (no database, no bundle, output or log), but for what the
+/// kind keeps of the host there, whose names begin with `podman-`: the
+/// installation's id, the records of images and environments, and the
+/// notes of runs, builds and moves. The environments' trees and the
+/// containers belong to the host's runtime and outlive a test, as they
+/// outlive a reinstalled Hub; the records that name them go with them, so
+/// that a later test finds them again instead of building over them.
+fn empty_podman_data(data: &Path) {
+    let Ok(entries) = std::fs::read_dir(data) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with("podman-") {
+            continue;
+        }
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = Command::new("chmod")
+                .arg("-R")
+                .arg("u+w")
+                .arg(&path)
+                .status();
+            let _ = std::fs::remove_dir_all(&path);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Empties the data directory and returns the configuration of a Hub on
+/// the `podman` backend with this `[content]` table: the configuration
+/// `OPENSEAT_HOST_CONFIG` names, listening on `port`. It requires what that
+/// configuration requires (by default every protection).
+pub fn fresh_podman_config(port: u16, content: &str) -> String {
+    let (host, mut table) = neutral_podman_host();
+    empty_podman_data(&host.server.data_dir);
+    if let Some(server) = table.get_mut("server").and_then(toml::Value::as_table_mut) {
+        server.insert(
+            "listen".into(),
+            toml::Value::String(format!("127.0.0.1:{port}")),
+        );
+    }
+    let content: toml::Table = content
+        .parse()
+        .unwrap_or_else(|e| panic!("the [content] table of the test: {e}\n{content}"));
+    table.insert("content".into(), toml::Value::Table(content));
+    accept_podman_version(&mut table);
+    toml::to_string(&table).unwrap()
 }
 
 /// Empties the helper's data directory and returns the configuration of
@@ -1007,6 +1185,10 @@ impl Hub {
                 fresh_systemd_config(port, content),
                 Some(host_config().server.data_dir),
             ),
+            TestBackend::Podman => (
+                fresh_podman_config(port, content),
+                Some(host_config().server.data_dir),
+            ),
         };
         let config = with_test_database(config, dir.path());
         std::fs::write(dir.path().join("hub.toml"), config).unwrap();
@@ -1117,6 +1299,19 @@ impl Hub {
         run_with_stdin(command, None)
     }
 
+    /// How long a start may take until the Hub answers: a minute, and on
+    /// `podman` three. A Hub on `podman` establishes its protections
+    /// before it listens, with a probe container for each attempt (about
+    /// thirty seconds on the hosted runners), and examines an image it has
+    /// not seen.
+    fn start_limit() -> Duration {
+        if test_backend() == TestBackend::Podman {
+            Duration::from_secs(180)
+        } else {
+            Duration::from_secs(60)
+        }
+    }
+
     /// Starts `openseat-hub serve` and waits until it answers.
     pub fn start(&mut self) {
         self.start_until(|hub| hub.api("GET", "/api/v1/meta", None, None).status == 200);
@@ -1128,7 +1323,8 @@ impl Hub {
     pub fn start_until(&mut self, ready: impl Fn(&Hub) -> bool) {
         assert!(self.child.is_none(), "the Hub runs already");
         self.child = Some(self.spawn().expect("the Hub starts"));
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let limit = Self::start_limit();
+        let deadline = Instant::now() + limit;
         loop {
             if TcpStream::connect(("127.0.0.1", self.port)).is_ok() && ready(self) {
                 return;
@@ -1138,7 +1334,8 @@ impl Hub {
             }
             assert!(
                 Instant::now() < deadline,
-                "the Hub did not answer within a minute:\n{}",
+                "the Hub did not answer within {} s:\n{}",
+                limit.as_secs(),
                 self.log()
             );
             std::thread::sleep(Duration::from_millis(100));
@@ -1192,7 +1389,7 @@ impl Hub {
             return false;
         };
         self.child = Some(child);
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + Self::start_limit();
         while Instant::now() < deadline {
             let meta = try_request(self.port, "GET", &self.hub_host(), "/api/v1/meta", None);
             if meta.is_some_and(|(status, _)| status == 200) {
@@ -1531,8 +1728,22 @@ impl Hub {
 
 impl Drop for Hub {
     fn drop(&mut self) {
-        // On the systemd backend the tests share the helper's data
-        // directory and its units outlive the Hub: this test's spaces go.
+        // On the systemd and podman backends the tests share one data
+        // directory, and units and containers outlive the Hub: this test's
+        // spaces go.
+        // A failed test on `podman` shows the end of its Hub's log: the
+        // hosted job's log is where a failure there is read, and the Hub's
+        // directory goes with the test.
+        if std::thread::panicking() && self.host_data.is_some() {
+            let log = self.log();
+            let lines: Vec<&str> = log.lines().collect();
+            if test_backend() == TestBackend::Podman {
+                eprintln!(
+                    "--- the end of the Hub's log ---\n{}",
+                    lines[lines.len().saturating_sub(80)..].join("\n")
+                );
+            }
+        }
         if self.host_data.is_some() {
             delete_spaces(self);
         }

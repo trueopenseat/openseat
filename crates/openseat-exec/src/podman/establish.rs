@@ -582,6 +582,8 @@ pub fn service_of(found: &ContainerInspect) -> Option<ServiceLimits> {
 /// One container: made, initialised, compared with its plan, started,
 /// waited for and deleted, counted in `probes` all the while. Returns the
 /// service's limits it was compared with, and the exit status Podman gave.
+/// Waited for [`PROBE_LIMIT`]; a wait that ends first is
+/// [`Undecided::Unavailable`], as before.
 pub async fn run_once(
     client: &Client,
     plan: &ContainerPlan,
@@ -590,6 +592,27 @@ pub async fn run_once(
     setup: bool,
     probes: &Mutex<ProbeBook>,
 ) -> Result<(ServiceLimits, i32, Option<api::ContainerState>), Undecided> {
+    match run_once_within(client, plan, info, service, setup, probes, PROBE_LIMIT).await? {
+        (service, Some(status), state) => Ok((service, status, state)),
+        (_, None, _) => Err(api_undecided(ApiError::Timeout {
+            call: api::Call::Wait,
+            after: PROBE_LIMIT,
+        })),
+    }
+}
+
+/// [`run_once`] with a wait of `limit`: the status is `None` when the
+/// wait ended before the container did (the container is deleted all the
+/// same), so that the caller can say which bound was met (C141(6)).
+pub async fn run_once_within(
+    client: &Client,
+    plan: &ContainerPlan,
+    info: &Info,
+    service: Option<ServiceLimits>,
+    setup: bool,
+    probes: &Mutex<ProbeBook>,
+    limit: Duration,
+) -> Result<(ServiceLimits, Option<i32>, Option<api::ContainerState>), Undecided> {
     let api = api_undecided;
     let id = made(client, plan, probes).await?;
     let outcome = async {
@@ -608,7 +631,11 @@ pub async fn run_once(
             return Err(refused_differences(&differences));
         }
         client.start(&id).await.map_err(api)?;
-        let status = client.wait(&id, PROBE_LIMIT).await.map_err(api)?;
+        let status = match client.wait(&id, limit).await {
+            Ok(status) => Some(status),
+            Err(ApiError::Timeout { .. }) => None,
+            Err(e) => return Err(api(e)),
+        };
         // Podman's state of the ended probe (its word on a kill for
         // memory among it, C137(6)); read before the delete.
         let state = client.inspect(&id).await.ok().map(|found| found.state);

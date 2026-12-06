@@ -954,7 +954,15 @@ impl Backends {
         self.node().decide(&id, &named.name);
         let image = spec.image.clone();
         let started = match named.backend.start(spec).await {
-            Ok(started) => started,
+            Ok(started) => {
+                // Found again: a mark of the id absent goes at once
+                // (C141(3)).
+                if let Some(image) = &image {
+                    self.records
+                        .note_images(&named.name, &[], std::slice::from_ref(image));
+                }
+                started
+            }
             Err(e) => {
                 self.node().forget(&id);
                 // An image its runtime does not hold (§5, piece 4.3-I): its
@@ -1590,6 +1598,21 @@ impl Backends {
             let found = named
                 .backend
                 .images()
+                .await
+                .map_err(|e| of_backend(named, e));
+            all.push((named.name.clone(), found));
+        }
+        all
+    }
+
+    /// As [`Self::images`], and starts nothing (C141(4)): an id not
+    /// examined yet is shown as such, for `admin images`.
+    pub async fn images_listed(&self) -> Vec<(String, Result<Vec<FoundImage>>)> {
+        let mut all = Vec::new();
+        for named in &self.named {
+            let found = named
+                .backend
+                .images_listed()
                 .await
                 .map_err(|e| of_backend(named, e));
             all.push((named.name.clone(), found));

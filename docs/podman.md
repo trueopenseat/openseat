@@ -59,7 +59,18 @@ in the research runs, written down as a script.
 *   Podman 4.9.x. Any other version is refused, unless the configuration
     names that exact version with `accept_version` in
     `[backends.podman]`. Debian 13 (Podman 5.4) is not supported yet: it could not be
-    tried. Hosts of the RHEL family are not promised.
+    tried. Hosts of the RHEL family are not promised. Every container
+    (probes, instances, runs, build steps and maintenance containers) is
+    compared with its plan the same way on every version (C143): a time
+    zone, sysctl list or init that `inspect` leaves out counts as empty,
+    since the plan asks for none, and one present with a value is refused.
+    Of the annotations Podman 5.7 adds at `init`,
+    `org.systemd.property.KillSignal` and
+    `org.systemd.property.TimeoutStopUSec` are accepted only when they say
+    the plan's stop signal (15) and stop timeout (`uint64` and the
+    microseconds); any other annotation is refused as before. A test host
+    with another Podman names it in `OPENSEAT_TEST_PODMAN_ACCEPT_VERSION`
+    for the real-host scripts and tests.
 *   **SELinux enforcing is refused.** It was not tried. The bind mounts of
     the kind's directories would need SELinux labels, and the design does
     not let Podman change labels. Permissive or disabled is accepted and
@@ -660,7 +671,11 @@ entry's `python` and `tools` lines for what ran, as comments what it did
 not find, and stores nothing. An R it found is said in a comment and not
 listed: the Hub does not run R on a `podman` backend in this release. An
 image the runtime does not hold is `backend.image_missing`; nothing is
-pulled.
+pulled. The container is waited for as long as every program it tries
+may take (the shim gives each 10 s), and its answer is read up to the
+size every program's whole output can take. A container that meets
+either bound is `backend.image_unusable`, and the message names the
+bound it met: the wait, or the size of the answer.
 
 ```text
 $ openseat-hub detect-interpreters --image python --config /etc/openseat/hub.toml
@@ -686,18 +701,37 @@ from the reference.
 *   **Keep tags.** So that `podman image prune` does not remove an id a
     version still needs, the backend gives each such id a tag of its own,
     `localhost/openseat/keep:<id>`. An image with a tag is not dangling,
-    so `podman image prune` leaves it. The backend adds the tags and
-    removes those of ids no longer needed in its housekeeping: at the
-    Hub's start and then every hour. An id is needed while a
-    stored version or an environment refers to it; the retention of
-    versions decides when that ends. The Hub never removes an image, only
-    its own tags. `podman image prune -a` and `podman rmi` remove an
-    image with a tag too: do not use them on ids a version needs.
+    so `podman image prune` leaves it. An id is kept from the moment it
+    is chosen: the tag is added when a deployment chooses the image for
+    an environment, before the build starts, and at every start of an
+    instance or a run on that id. So `podman image prune` is safe at
+    every step. The backend's housekeeping, at the Hub's start and then
+    every hour, only adds a tag that went missing and removes the tags
+    of ids no longer needed. An id is needed while a stored version or
+    an environment refers to it; the retention of versions decides when
+    that ends. The Hub never removes an image, only its own tags.
+    `podman image prune -a` and `podman rmi` remove an image with a tag
+    too: do not use them on ids a version needs.
+*   **Only its own tags.** The backend records each id it tagged in
+    `<data dir>/podman-images/keep-tags.json` (written whole, then
+    renamed into place), and removes only tags it recorded. A keep tag
+    it did not record (from another installation that shares the
+    runtime user, or from an earlier database of this one) is left as it
+    is, and `openseat-hub check` names it once, with how to remove it.
+    When the store cannot say which ids are needed (an error, or no id
+    at all while versions are stored), the housekeeping removes nothing.
 *   **`openseat admin images`.** For each configured image: the id its
     reference resolves to now (`current`) and its state, and each older
-    id of the same name that stored versions still need (`older`), each
-    with its platform and how many versions and spaces are on it. An
-    older id is listed until no version needs it.
+    id of the same name (`older`) while a stored version or an
+    environment refers to it. For each id: its platform, the spaces whose
+    active version runs on it (`SPACES`), and apart from them the count
+    of versions kept on it (`VERSIONS`) and of environments built on it
+    (`ENVIRONMENTS`). An id under a name no longer in `[[images]]` is
+    listed too, as `older, not configured`. The listing never starts a
+    container: an image the backend has not self-tested yet shows the
+    state `not examined`; its self-test runs at the next deployment to
+    that backend, at the next start of the Hub, or under `openseat-hub
+    check`.
 *   **Moving spaces to the new id.** `openseat admin rebuild --image
     <NAME>` rebuilds the spaces whose active version runs on an older id
     of the image: each is deployed again, as any rebuild, and the new
@@ -709,7 +743,13 @@ from the reference.
     `--all` or `--to-backend`.
 *   **A missing image.** When an id a version needs is no longer in the
     runtime user's storage (it was removed by hand), the backend says so
-    in its log at its next housekeeping, naming the ids. The spaces whose
+    in its log at its next housekeeping, naming the ids. A start, a run
+    or a build whose container cannot be made because the image is gone
+    finds it at once: after a create that answers "not found", the
+    backend asks about the image itself, and only the image's own "not
+    found" marks it absent. A later successful start on the id, or a
+    successful look at it, clears the mark at once, and a backend that
+    is opened again asks again. The spaces whose
     active version is on it show the state `platform_changed` with the
     detail `image_missing`, and an instance or a run on it is refused
     with `backend.image_missing` before anything is made. Load the image
@@ -731,10 +771,14 @@ with an administrator's token for the `openseat` commands:
 3.  `openseat admin rebuild --image python` deploys each space on the old
     id again, one after another. A space that fails keeps what it ran,
     on the old id.
-4.  `openseat admin images` now shows no space on the old id. Its
-    versions stay while the retention of versions keeps them; the old id
-    is listed with them, and keeps its keep tag, until the last one goes.
-    Then the backend removes the keep tag in its housekeeping.
+4.  `openseat admin images` now shows no space under `SPACES` for the
+    old id. Its versions stay while the retention of versions keeps them
+    (`VERSIONS`); the old id is listed with them, and keeps its keep tag,
+    until the last one goes. Then the backend removes the keep tag in its
+    housekeeping. A rebuild looks at each space again before its turn: a
+    space deployed onto the current id meanwhile is skipped, with the
+    reason. This second look lasts while the Hub runs: after a restart
+    of the Hub, a rebuild under way goes on with the spaces it chose.
 5.  The old image is then dangling, and `podman image prune` removes it.
     Running `podman image prune` at any step before removes nothing a
     version needs.
@@ -1274,13 +1318,32 @@ package as it was before the set-up (ZU1).
     `tests/research/podman-43f.sh` holds the real checks (`IMG-*` and
     `ENV-*` lines).
 
-*   Living with images (piece 4.3-I) on a real Podman: the keep tags
-    against a real `podman image prune`, an instance that goes on on the
-    old id after its reference moved, a new instance on the old id, and
-    an image removed by hand found absent. They were tried against the
-    fake Podman only. `tests/research/podman-43f.sh` holds the real
-    checks (section `LIVE`, `CUJ-*` lines). `detect-interpreters
-    --image` was not run on any image.
+*   Living with images (piece 4.3-I) on a real Podman. They were tried
+    against the fake Podman only. `tests/research/podman-43f.sh` holds
+    the real checks (section `LIVE`, `CUJ-*` lines). They cover the
+    backend alone, not a whole Hub: the keep tag added by the start of an
+    instance, with no housekeeping; a real `podman image prune` with no
+    container on the old id, so that only the keep tag holds it (the
+    check fails without the tag, and a dangling control image shows that
+    the prune removes what nothing holds); a new instance on the old id
+    after the reference moved; the old id's keep tag removed once only
+    the new id is needed; and an image removed by hand found absent.
+    They do not cover `openseat admin images`, `openseat admin rebuild
+    --image`, a deployment's build, or the store's list of needed ids:
+    the whole journey through a Hub is piece 4.3-L's.
+    `detect-interpreters --image` was not run on any image.
+
+*   CUJ-C3 through a running Hub (piece 4.3-L, C141(5)): `admin images`,
+    `admin rebuild --image`, the store's ids needed and the keep tags
+    against a real `podman image prune`, step by step as above. The
+    Hub's test `e2e_images` and the section `CUJ` of
+    `tests/research/podman-43f.sh` (`CUJ-HUB-*` lines) hold the checks;
+    they have not run yet.
+
+*   The neutral suite on this backend (piece 4.3-L): the end-to-end tests
+    of the Hub with `OPENSEAT_TEST_BACKEND=podman`, section `NEUTRAL`
+    (`NEUTRAL-*` lines); what it leaves out, and why, is in
+    [platforms.md](./platforms.md). It has not run yet.
 
 *   Moves (piece 4.3-K) on a real host: a space with data moved from
     `systemd` to `podman` and back, the refusals of each side, and the

@@ -16,7 +16,9 @@ use crate::model::{
     ScheduleRow, SealedTokens, Secret, SecretChange, Session, Source, Space, SpaceHub, SpaceMail,
     StrayUnit, Token, User, Version,
 };
-use crate::model::{Activated, GoneVariant, ImageRow, PurgedVariant, Remain, StoredUid};
+use crate::model::{
+    Activated, GoneVariant, ImageRow, ImageUseCount, PurgedVariant, Remain, StoredUid,
+};
 use crate::model::{
     AtStart, BackendRow, BackendsAtStart, KindClash, ProtectionCheck, RebuildRow, RebuildSpaceRow,
 };
@@ -573,7 +575,8 @@ forward! {
         fn record_image(image: &ImageRow) -> StoreResult<()>;
         fn images(backend: &str) -> StoreResult<Vec<ImageRow>>;
         fn image(backend: &str, image_id: &str) -> StoreResult<Option<ImageRow>>;
-        fn image_use(image_id: &str) -> StoreResult<(u64, u64)>;
+        fn image_use(image_id: &str) -> StoreResult<ImageUseCount>;
+        fn versions_stored() -> StoreResult<bool>;
         fn forget_images(backend: &str, on_host: &[String]) -> StoreResult<u64>;
         fn images_needed() -> StoreResult<Vec<String>>;
     }
