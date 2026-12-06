@@ -12,6 +12,13 @@ mod types_dir;
 
 include!("common/safeguards_hub.rs");
 
+/// Undoes the twentieth migration (stage 5, 5.1-C2): the installation's
+/// id goes; then [`UNDO_19`].
+const UNDO_20: [&str; 2] = [
+    "DROP TABLE installation",
+    "DELETE FROM schema_migrations WHERE number = 20",
+];
+
 /// Undoes the nineteenth migration (C126, C131), the index before its table;
 /// then [`UNDO_18`].
 const UNDO_19: [&str; 5] = [
@@ -58,7 +65,12 @@ async fn at_migration_16(database: &Path) {
         .connect()
         .await
         .unwrap();
-    for sql in UNDO_19.into_iter().chain(UNDO_18).chain(UNDO_17) {
+    for sql in UNDO_20
+        .into_iter()
+        .chain(UNDO_19)
+        .chain(UNDO_18)
+        .chain(UNDO_17)
+    {
         sqlx::query(sql)
             .execute(&mut connection)
             .await
@@ -70,6 +82,10 @@ async fn at_migration_16(database: &Path) {
         .unwrap();
     assert_eq!(highest, 16);
     connection.close().await.unwrap();
+    // The data directory keeps the installation id the Hub wrote: the
+    // database, taken back to before the twentieth migration, takes it
+    // again at the upgrade (C56(6)), as a restored backup of the previous
+    // release does.
 }
 
 /// What the host's probe finds: `fs_isolation` partial (a path the

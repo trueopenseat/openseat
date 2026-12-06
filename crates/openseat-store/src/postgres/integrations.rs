@@ -313,7 +313,7 @@ impl IntegrationRepo for PgStore {
                     connection_from,
                 )
                 .await?;
-            let stored = match existing {
+            let updated = match existing {
                 Some(stored) if stored.id != c.id => return Err(StoreError::Conflict.into()),
                 Some(_) => {
                     tx.optional(
@@ -341,6 +341,14 @@ impl IntegrationRepo for PgStore {
                     )
                     .await?
                 }
+                None => None,
+            };
+            // A connection read above and deleted since with its integration
+            // (which takes the integration's guard, not the user's) is
+            // inserted again: the integration's key then refuses it with
+            // `InUse`, as on SQLite (B2-5 of the review of 5.1-B2).
+            let stored = match updated {
+                Some(stored) => Some(stored),
                 None => {
                     tx.optional(
                         sql(

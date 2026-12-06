@@ -47,6 +47,12 @@ use tokio::sync::{Notify, watch};
 /// How often a write that lost a race for a row is tried again.
 const CAS_ATTEMPTS: usize = 8;
 
+/// Whether `row` holds the end `sent`: the same state, reason and end
+/// time, which this process chose (C41).
+fn is_the_end_sent(row: &Run, sent: &Run) -> bool {
+    row.state == sent.state && row.reason == sent.reason && row.finished_at == sent.finished_at
+}
+
 /// What this process keeps about runs. All of it can be made again from
 /// the database.
 pub(crate) struct Jobs {
@@ -55,7 +61,7 @@ pub(crate) struct Jobs {
     admit: tokio::sync::Mutex<()>,
     pub(crate) wake: Notify,
     /// One per run that is not over and that this process knows.
-    done: Mutex<HashMap<RunId, watch::Sender<bool>>>,
+    pub(crate) done: Mutex<HashMap<RunId, watch::Sender<bool>>>,
     /// The version of a run that belongs to a deployment. It is stored
     /// only when the deployment activates it.
     versions: Mutex<HashMap<RunId, Version>>,
@@ -1353,7 +1359,7 @@ impl<S: Store + 'static> Deployer<S> {
                         space: run.space_id,
                         backend,
                         tries: 1,
-                        error: e.message,
+                        error: e.for_operator(),
                         at: self.now(),
                     },
                 );
@@ -1401,7 +1407,7 @@ impl<S: Store + 'static> Deployer<S> {
                 Err(e) if e.code != ErrorCode::RequestNotFound => {
                     if let Some(entry) = uncancelled.get_mut(&id) {
                         entry.tries = entry.tries.saturating_add(1);
-                        entry.error = e.message;
+                        entry.error = e.for_operator();
                         entry.at = self.now();
                     }
                 }
@@ -1422,7 +1428,7 @@ impl<S: Store + 'static> Deployer<S> {
                 }
                 Err(e) => {
                     if let Some(entry) = locked(&self.inner.jobs.unknown).get_mut(&id) {
-                        entry.error = e.to_string();
+                        entry.error = Error::from(e).for_operator();
                         entry.at = self.now();
                     }
                     continue;
@@ -1440,7 +1446,7 @@ impl<S: Store + 'static> Deployer<S> {
                 }
                 Err(e) => {
                     if let Some(entry) = locked(&self.inner.jobs.unknown).get_mut(&id) {
-                        entry.error = e.message;
+                        entry.error = e.for_operator();
                         entry.at = self.now();
                     }
                 }
@@ -1488,6 +1494,10 @@ impl<S: Store + 'static> Deployer<S> {
     /// One pass of the scheduler: starts waiting runs while the limits
     /// allow, one space after the other.
     pub(crate) async fn schedule(&self) {
+        // No run starts while the Hub may not work (stage 5, C57(3)).
+        if !self.may_start() {
+            return;
+        }
         let inner = &self.inner;
         let _admitted = inner.jobs.admit.lock().await;
         let Ok(unfinished) = inner.store.list_unfinished_runs().await else {
@@ -2150,6 +2160,17 @@ impl<S: Store + 'static> Deployer<S> {
         loop {
             match inner.backends.finish_run(target, true).await {
                 Ok(finished) => return Kept::Finished(finished),
+                // The Hub may not work (its database's lease, C58(2)): the
+                // backend was not asked, the run's tree is kept, and the
+                // finish waits until the Hub may work again, or is left to
+                // the next holder of the lease. It is no fault of the
+                // backend's, and is not counted as a try.
+                Err(error) if error.code == ErrorCode::StorageDatabaseUnavailable => {
+                    tracing::debug!(
+                        run = %run.id,
+                        "the run's output is not taken over while this Hub may not work"
+                    );
+                }
                 Err(error) => {
                     tries = tries.saturating_add(1);
                     tracing::warn!(
@@ -2747,11 +2768,29 @@ impl<S: Store + 'static> Deployer<S> {
         retries: Option<u32>,
     ) -> Result<Option<EndedRun>> {
         let inner = &self.inner;
-        for _ in 0..CAS_ATTEMPTS {
-            let Some(row) = inner.store.run(id).await? else {
-                return Ok(None);
+        // The end this process sent whose answer was lost (C41): if the
+        // row shows it, the run is over by this process's own write.
+        let mut sent: Option<(Run, EndWrites)> = None;
+        let mut conflicts = 0;
+        while conflicts < CAS_ATTEMPTS {
+            let row = match inner.store.run(id).await {
+                Ok(Some(row)) => row,
+                Ok(None) => return Ok(None),
+                // A row that cannot be read ends the loop with the run's
+                // failure to be recorded, not a loop for ever (C56(7)).
+                Err(e) if e.is_corrupt() => return Err(e.into()),
+                Err(StoreError::Unavailable(_)) => {
+                    tokio::time::sleep(crate::util::AFTER_UNAVAILABLE).await;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
             };
             if row.state.is_terminal() {
+                if let Some((sent, writes)) = &sent
+                    && is_the_end_sent(&row, sent)
+                {
+                    return Ok(Some(self.ended_by_own_write(row, writes).await));
+                }
                 return Ok(None);
             }
             let ending = if row.reason == Some(ErrorCode::RunCancelled)
@@ -2826,11 +2865,75 @@ impl<S: Store + 'static> Deployer<S> {
                     }
                     return Ok(Some(ended));
                 }
-                Err(StoreError::Conflict) => {}
+                Err(StoreError::Conflict) => conflicts += 1,
+                // The outcome is unknown: read the row again in a while,
+                // as long as this process runs (C41).
+                Err(StoreError::Unavailable(_)) => {
+                    sent = Some((last, writes));
+                    tokio::time::sleep(crate::util::AFTER_UNAVAILABLE).await;
+                }
                 Err(e) => return Err(e.into()),
             }
         }
         Err(StoreError::Conflict.into())
+    }
+
+    /// A run whose end this process wrote with `writes`, found ended
+    /// after the answer to the write was lost: reported, and its waiters
+    /// woken, as if the answer had come (C41, C56(7)). The retry the same
+    /// write stored is known to the runner and reported. Whether the
+    /// space's outbox was full when the end was written is not known any
+    /// more: when the end was to cause mail and none of the run's rows is
+    /// waiting, that is logged.
+    async fn ended_by_own_write(&self, stored: Run, writes: &EndWrites) -> EndedRun {
+        self.event(
+            &format!("run.{}", stored.state.as_str()),
+            stored.space_id,
+            None,
+            stored.reason,
+            json!({
+                "run": stored.id.to_string(),
+                "version": stored.version_number,
+                "attempt": stored.attempt,
+                "exit_code": stored.exit_code,
+                "message": stored.message,
+            }),
+        );
+        self.run_done(stored.id);
+        let mut retry = None;
+        if let Some(sent) = &writes.retry
+            && let Ok(Some(queued)) = self.inner.store.run(sent.id).await
+        {
+            let _ = self.track(queued.id);
+            self.event(
+                "run.queued",
+                queued.space_id,
+                None,
+                None,
+                json!({
+                    "run": queued.id.to_string(),
+                    "retry_of": stored.id.to_string(),
+                    "attempt": queued.attempt,
+                    "trigger": "retry",
+                }),
+            );
+            retry = Some(queued);
+        }
+        if writes.mail.is_some()
+            && let Ok(rows) = self.inner.store.mail_of_run(stored.id).await
+            && rows.is_empty()
+        {
+            tracing::warn!(
+                run = %stored.id,
+                "the answer to the run's end was lost: whether its mail was written or the \
+                 space's outbox was full is not known"
+            );
+        }
+        EndedRun {
+            run: stored,
+            retry,
+            unwritten: 0,
+        }
     }
 
     /// The run that tries `last` again: 30 seconds after its end, then

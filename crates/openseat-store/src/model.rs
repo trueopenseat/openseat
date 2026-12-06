@@ -145,6 +145,16 @@ pub struct ForeignBundle {
     pub expires_at: Millis,
 }
 
+/// What a database says of its installation before anything is migrated
+/// (C48, C56).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallationPeek {
+    /// Whether it has any table: false for a new database.
+    pub tables: bool,
+    /// The installation's id, once the migration that makes it has run.
+    pub id: Option<String>,
+}
+
 /// The right to do one named thing, held by one holder until it expires.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lease {

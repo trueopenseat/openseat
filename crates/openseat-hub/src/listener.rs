@@ -123,6 +123,9 @@ pub struct Health {
     answered: AtomicU64,
     max_stale: Duration,
     pinger: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+    /// Also needed for `/ready`: on PostgreSQL, that the `hub` lease is
+    /// held and not being lost (C44).
+    gate: std::sync::Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
 }
 
 impl Health {
@@ -139,6 +142,7 @@ impl Health {
             answered: AtomicU64::new(0),
             max_stale,
             pinger: std::sync::Mutex::new(None),
+            gate: std::sync::Mutex::new(None),
         });
         // Outside a runtime (a test that builds the server by itself)
         // nothing pings, and `/ready` turns false after `max_stale`.
@@ -177,10 +181,20 @@ impl Health {
         self.answered.store(millis, Ordering::SeqCst);
     }
 
-    /// Whether the last successful ping is at most `access.max_stale` old.
+    /// Makes `/ready` also need `gate` to say yes.
+    pub fn with_gate(self: Arc<Self>, gate: Arc<dyn Fn() -> bool + Send + Sync>) -> Arc<Self> {
+        if let Ok(mut held) = self.gate.lock() {
+            *held = Some(gate);
+        }
+        self
+    }
+
+    /// Whether the last successful ping is at most `access.max_stale` old,
+    /// and the gate, if any, says yes.
     pub fn is_ready(&self) -> bool {
         let last = self.started + Duration::from_millis(self.answered.load(Ordering::SeqCst));
-        last.elapsed() <= self.max_stale
+        let gate = self.gate.lock().ok().and_then(|gate| gate.clone());
+        last.elapsed() <= self.max_stale && gate.is_none_or(|gate| gate())
     }
 
     /// The answer to a request for a health address; `None` for any other
@@ -236,7 +250,10 @@ impl Drop for Health {
 
 /// The health of `app`: its store pinged in the background.
 pub fn health_of(app: &App) -> Arc<Health> {
-    let store = app.store.clone();
+    // The connections kept for background work, so that requests that take
+    // every other connection do not make the Hub look unready (C42).
+    let store = app.store.background();
+    let holding = Arc::clone(&app.holding);
     Health::start(
         move || {
             let store = store.clone();
@@ -244,6 +261,7 @@ pub fn health_of(app: &App) -> Arc<Health> {
         },
         Duration::from_millis(app.config.access.max_stale.as_millis()),
     )
+    .with_gate(Arc::new(move || !holding.is_lost()))
 }
 
 /// Chooses the certificate by the server name the client asks for: the

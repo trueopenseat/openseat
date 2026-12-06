@@ -12,6 +12,292 @@ use openseat_types::helper_protocol::{ProbeCheck, ProbeOutcome};
 use std::fmt::Write;
 use std::path::Path;
 
+/// Where `check` reads what the database holds: the SQLite file, read
+/// only, also while a Hub runs on it; or PostgreSQL through a store that
+/// neither migrates nor takes the `hub` lease, so that a running Hub is
+/// not disturbed (C33).
+enum DbRead {
+    Sqlite(std::path::PathBuf),
+    Postgres(Result<openseat_store::HubStore, String>),
+}
+
+impl DbRead {
+    /// Opens the reader and writes the `database:` lines.
+    async fn open(out: &mut String, config: &HubConfig, problems: &mut u32) -> DbRead {
+        match config.database.kind {
+            openseat_types::config::DatabaseKind::Sqlite => {
+                let path = config::layout(config).database();
+                let _ = writeln!(out, "database: sqlite, {}", path.display());
+                // A Hub with this configuration refuses to start (C48).
+                if let Err(why) = crate::database::refuse_moved(config::layout(config).data_dir()) {
+                    let _ = writeln!(out, "  MOVED: {why}");
+                    *problems += 1;
+                }
+                DbRead::Sqlite(path)
+            }
+            openseat_types::config::DatabaseKind::Postgres => {
+                let store = postgres_lines(out, config, problems).await;
+                DbRead::Postgres(store)
+            }
+        }
+    }
+
+    /// What the messages call it.
+    fn name(&self) -> String {
+        match self {
+            DbRead::Sqlite(path) => format!("the database {}", path.display()),
+            DbRead::Postgres(_) => "the PostgreSQL database".to_owned(),
+        }
+    }
+
+    fn store(&self) -> Result<&openseat_store::HubStore, String> {
+        match self {
+            DbRead::Postgres(Ok(store)) => Ok(store),
+            DbRead::Postgres(Err(why)) => Err(why.clone()),
+            DbRead::Sqlite(_) => Err("not a PostgreSQL database".to_owned()),
+        }
+    }
+
+    async fn provider_facts(
+        &self,
+    ) -> Result<
+        (
+            Vec<openseat_store::model::ProviderRecord>,
+            Vec<openseat_store::model::Group>,
+        ),
+        String,
+    > {
+        use openseat_store::repo::{GroupRepo, ProviderRepo};
+        if let DbRead::Sqlite(path) = self {
+            return openseat_store::sqlite::SqliteStore::read_provider_facts(path)
+                .await
+                .map_err(|e| e.to_string());
+        }
+        let store = self.store()?;
+        let records = store
+            .list_provider_records()
+            .await
+            .map_err(|e| e.to_string())?;
+        let groups = store.list_groups().await.map_err(|e| e.to_string())?;
+        Ok((records, groups))
+    }
+
+    async fn unverified_addresses(&self) -> Result<u64, String> {
+        use openseat_store::repo::UserRepo;
+        if let DbRead::Sqlite(path) = self {
+            return openseat_store::sqlite::SqliteStore::count_unverified_addresses(path)
+                .await
+                .map_err(|e| e.to_string());
+        }
+        let users = self
+            .store()?
+            .list_users()
+            .await
+            .map_err(|e| e.to_string())?;
+        let count = users
+            .iter()
+            .filter(|user| user.email.is_some() && !user.email_verified && !user.disabled)
+            .count();
+        Ok(u64::try_from(count).unwrap_or(u64::MAX))
+    }
+
+    async fn safeguard_facts(&self) -> Result<openseat_store::sqlite::SafeguardFacts, String> {
+        if let DbRead::Sqlite(path) = self {
+            return openseat_store::sqlite::SqliteStore::read_safeguard_facts(path)
+                .await
+                .map_err(|e| e.to_string());
+        }
+        self.store()?
+            .safeguard_facts()
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn close(self) {
+        if let DbRead::Postgres(Ok(store)) = self {
+            store.close().await;
+        }
+    }
+}
+
+/// The `database:` lines of a Hub on PostgreSQL (C33, P3): the server, TLS,
+/// the role's rights, the schema, the timeouts, the `hub` lease and the
+/// settings a failover depends on. Never the password, a file's content or
+/// the connection's options.
+#[cfg(feature = "postgres")]
+async fn postgres_lines(
+    out: &mut String,
+    config: &HubConfig,
+    problems: &mut u32,
+) -> Result<openseat_store::HubStore, String> {
+    use openseat_store::postgres::{Migrations, PgStore};
+    let settings = match crate::environment::pg_settings(&config.database, hub_uid(config)) {
+        Ok(settings) => settings,
+        Err(why) => {
+            *problems += 1;
+            let _ = writeln!(
+                out,
+                "database: PROBLEM
+  {why}"
+            );
+            return Err(why);
+        }
+    };
+    let _ = writeln!(out, "database: {}", settings.describe());
+    let store = match PgStore::open_with(&settings, crate::state::now_ms(), Migrations::None).await
+    {
+        Ok(store) => store,
+        Err(e) => {
+            *problems += 1;
+            let why = crate::database::store_refusal(&e);
+            let _ = writeln!(out, "  PROBLEM: {why}");
+            return Err(why);
+        }
+    };
+    let report = match store.server_report().await {
+        Ok(report) => report,
+        Err(e) => {
+            *problems += 1;
+            let why = crate::database::store_refusal(&e);
+            let _ = writeln!(out, "  PROBLEM: the server cannot be read: {why}");
+            return Ok(openseat_store::HubStore::from(store));
+        }
+    };
+    let _ = writeln!(
+        out,
+        "  server: PostgreSQL {}; TLS: {}",
+        report.version,
+        report.tls.as_deref().unwrap_or("not used (a Unix socket)")
+    );
+    let _ = writeln!(
+        out,
+        "  role: {}; {} the schema; search path gives {:?}",
+        if report.superuser {
+            "a SUPERUSER"
+        } else {
+            "not a superuser"
+        },
+        if report.owns_schema {
+            "owns"
+        } else {
+            "does NOT own"
+        },
+        report.schemas
+    );
+    match store.schema_version_in_database().await {
+        Ok(Some(version)) => {
+            let _ = writeln!(
+                out,
+                "  schema version: {version} (this release: {})",
+                PgStore::SCHEMA_VERSION
+            );
+        }
+        Ok(None) => {
+            let _ = writeln!(
+                out,
+                "  schema version: none yet; the first start makes the tables"
+            );
+        }
+        Err(e) => {
+            let _ = writeln!(out, "  schema version: cannot be read ({e})");
+        }
+    }
+    let _ = writeln!(
+        out,
+        "  timeouts: statement {}, lock {}, idle in a transaction {}",
+        report.statement_timeout, report.lock_timeout, report.idle_in_transaction_timeout
+    );
+    let _ = writeln!(
+        out,
+        "  hub lease: {}",
+        match &report.lease {
+            Some((holder, age, true)) => format!(
+                "held by `{holder}`, renewed {} s ago",
+                (age.max(&0) + 999) / 1000
+            ),
+            Some((holder, _, false)) => format!("free (last held by `{holder}`)"),
+            None => "free".to_owned(),
+        }
+    );
+    let _ = writeln!(
+        out,
+        "  synchronous_commit: {}; synchronous_standby_names: {}",
+        report
+            .synchronous_commit
+            .as_deref()
+            .unwrap_or("cannot be read"),
+        match report.synchronous_standby_names.as_deref() {
+            None => "cannot be read",
+            Some("") => "none (a standby that is promoted may lack the last commits)",
+            Some(names) => names,
+        }
+    );
+    let set: Vec<&str> = crate::environment::PG_VARIABLES
+        .iter()
+        .copied()
+        .filter(|name| std::env::var_os(name).is_some())
+        .collect();
+    if !set.is_empty() {
+        *problems += 1;
+        let _ = writeln!(
+            out,
+            "  PROBLEM: set in this environment, and refused by the Hub: {}",
+            set.join(", ")
+        );
+    }
+    if report.superuser {
+        *problems += 1;
+        let _ = writeln!(
+            out,
+            "  PROBLEM: the role is a superuser; the Hub refuses to start as one"
+        );
+    }
+    for (holds, what) in [
+        (report.create_db, "can create databases"),
+        (report.create_role, "can create roles"),
+        (report.owns_database, "owns the database"),
+    ] {
+        if holds {
+            let _ = writeln!(
+                out,
+                "  warning: the role {what}; the Hub needs only to own its schema"
+            );
+        }
+    }
+    if !report.others_may_create.is_empty() {
+        let _ = writeln!(
+            out,
+            "  warning: other roles may create objects in the schema ({}): a function or \
+             operator they add could be used by the Hub's statements. REVOKE CREATE ON SCHEMA \
+             from them",
+            report.others_may_create.join(", ")
+        );
+    }
+    if report.replication_role != "origin" {
+        let _ = writeln!(
+            out,
+            "  warning: session_replication_role is `{}` for the role: foreign keys and the \
+             trigger do not apply. Reset it: ALTER ROLE ... RESET session_replication_role",
+            report.replication_role
+        );
+    }
+    Ok(openseat_store::HubStore::from(store))
+}
+
+#[cfg(not(feature = "postgres"))]
+async fn postgres_lines(
+    out: &mut String,
+    _config: &HubConfig,
+    problems: &mut u32,
+) -> Result<openseat_store::HubStore, String> {
+    *problems += 1;
+    let why = "database.kind is \"postgres\", and this build of the Hub was made without \
+               PostgreSQL"
+        .to_owned();
+    let _ = writeln!(out, "database: PROBLEM\n  {why}");
+    Err(why)
+}
+
 /// What provides a protection, for the operator who must add it.
 fn provided_by(protection: Protection) -> &'static str {
     match protection {
@@ -189,9 +475,8 @@ pub fn r_repository_problem(config: &HubConfig) -> Option<String> {
 /// secret, what the database recorded about it, and whether it answers.
 /// A provider that does not answer is reported and is not a problem of
 /// the configuration: the Hub starts and serves without it.
-async fn check_sign_in(out: &mut String, config: &HubConfig, problems: &mut u32) {
+async fn check_sign_in(out: &mut String, config: &HubConfig, db: &DbRead, problems: &mut u32) {
     use openseat_auth::accounts::conflict_with_database;
-    use openseat_store::sqlite::SqliteStore;
     use openseat_types::config::{LocalSignIn, ProviderKind};
 
     let _ = writeln!(out, "sign-in:");
@@ -208,15 +493,13 @@ async fn check_sign_in(out: &mut String, config: &HubConfig, problems: &mut u32)
         let _ = writeln!(out, "  providers: none");
         return;
     }
-    let database = config::layout(config).database();
-    let facts = SqliteStore::read_provider_facts(&database).await;
+    let facts = db.provider_facts().await;
     if let Err(e) = &facts {
         *problems += 1;
         let _ = writeln!(
             out,
-            "  PROBLEM: the database {} cannot be read ({e}), so the providers cannot be \
-             compared with it",
-            database.display()
+            "  PROBLEM: {} cannot be read ({e}), so the providers cannot be compared with it",
+            db.name()
         );
     }
     let (records, groups) = facts.unwrap_or_default();
@@ -300,7 +583,7 @@ async fn check_sign_in(out: &mut String, config: &HubConfig, problems: &mut u32)
 
 /// What the Hub would do with mail. The server is not contacted: `openseat
 /// admin mail test` does that.
-async fn check_mail(out: &mut String, config: &HubConfig, problems: &mut u32) {
+async fn check_mail(out: &mut String, config: &HubConfig, db: &DbRead, problems: &mut u32) {
     let _ = writeln!(out, "mail:");
     let email = &config.email;
     let Some(sender) = config::mail_sender(config) else {
@@ -334,8 +617,7 @@ async fn check_mail(out: &mut String, config: &HubConfig, problems: &mut u32) {
         "  at most {} mails per space and {} in all per hour",
         config.limits.mail_per_space_per_hour, config.limits.mail_per_hour
     );
-    let database = config::layout(config).database();
-    match openseat_store::sqlite::SqliteStore::count_unverified_addresses(&database).await {
+    match db.unverified_addresses().await {
         Ok(0) => {}
         Ok(count) if !email.verified_addresses_only => {
             let _ = writeln!(
@@ -355,9 +637,9 @@ async fn check_mail(out: &mut String, config: &HubConfig, problems: &mut u32) {
         Err(e) => {
             let _ = writeln!(
                 out,
-                "  the accounts whose address is not verified cannot be counted: the database \
-                 {} cannot be read ({e})",
-                database.display()
+                "  the accounts whose address is not verified cannot be counted: {} cannot be \
+                 read ({e})",
+                db.name()
             );
         }
     }
@@ -436,9 +718,8 @@ pub(crate) async fn records_for_check(
             _ if postgres => {
                 let _ = writeln!(
                     out,
-                    "  stored ids were not checked: the Hub keeps its records in the PostgreSQL \
-                     database `{}` (schema `{}`), which `check` does not open; a start checks \
-                     them there",
+                    "  stored ids were not checked: `check` does not read the stored ids in the \
+                     PostgreSQL database `{}` (schema `{}`); a start checks them there",
                     config.database.name, config.database.schema
                 );
             }
@@ -659,7 +940,10 @@ async fn report_and_identity(
         .collect();
     // C83: a kind may take what the running Hub recorded, unless
     // `--again` asks for every probe.
-    let records = if again {
+    // Only the database the configuration names (C132(4)): on PostgreSQL
+    // nothing is taken here, and every kind probes.
+    let sqlite = config.database.kind == openseat_types::config::DatabaseKind::Sqlite;
+    let records = if again || !sqlite {
         Vec::new()
     } else {
         openseat_store::sqlite::SqliteStore::read_safeguard_facts(
@@ -895,9 +1179,12 @@ async fn report_and_identity(
         }
     }
 
+    let db = DbRead::open(&mut out, config, &mut problems).await;
+
     let identity_missing = check_safeguards(
         &mut out,
         config,
+        &db,
         &established
             .iter()
             .map(|(entry, caps, _)| (entry.name.as_str(), caps))
@@ -909,9 +1196,11 @@ async fn report_and_identity(
 
     check_content_types(&mut out, config, &Checker::of_this_program(), &mut problems).await;
 
-    check_sign_in(&mut out, config, &mut problems).await;
+    check_sign_in(&mut out, config, &db, &mut problems).await;
 
-    check_mail(&mut out, config, &mut problems).await;
+    check_mail(&mut out, config, &db, &mut problems).await;
+
+    db.close().await;
 
     let ok = problems == 0;
     let _ = writeln!(
@@ -990,20 +1279,19 @@ fn images_of(
 async fn check_safeguards(
     out: &mut String,
     config: &HubConfig,
+    db: &DbRead,
     established: &[(&str, &Capabilities)],
     declared_unprotected: &[String],
     problems: &mut u32,
 ) -> Vec<String> {
-    use openseat_store::sqlite::SqliteStore;
     let mut identity_missing = Vec::new();
     let _ = writeln!(out, "safeguards:");
-    let database = config::layout(config).database();
-    let facts = SqliteStore::read_safeguard_facts(&database).await;
+    let facts = db.safeguard_facts().await;
     if let Err(e) = &facts {
         let _ = writeln!(
             out,
-            "  the database {} cannot be read ({e}): what it holds is not checked",
-            database.display()
+            "  {} cannot be read ({e}): what it holds is not checked",
+            db.name()
         );
     }
     let unreadable = facts.as_ref().err().map(ToString::to_string);
@@ -1801,6 +2089,10 @@ mod tests {
         assert!(ok, "{out}");
         assert!(out.contains("stored ids were not checked"), "{out}");
         assert!(out.contains("`hubrecords`"), "{out}");
+        // It says what is true: `check` opens that database for other
+        // lines, and does not read the ids in it (C58(6)).
+        assert!(out.contains("does not read the stored ids"), "{out}");
+        assert!(!out.contains("does not open"), "{out}");
         assert_eq!(files(), closed);
     }
 

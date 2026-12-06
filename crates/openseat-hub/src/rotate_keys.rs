@@ -3,28 +3,23 @@
 //! secrets and connections' tokens. Run while the Hub is stopped.
 
 use crate::config;
-use crate::state::now_ms;
 use openseat_secrets::{Keys, secret_binding};
+use openseat_store::HubStore;
 use openseat_store::repo::IntegrationRepo;
-use openseat_store::sqlite::SqliteStore;
 use openseat_types::config::HubConfig;
 
 /// Rotates the keys. Returns what to print.
 pub async fn run(config: &HubConfig) -> Result<String, String> {
-    let layout = config::layout(config);
-    // The database belongs to one process: a running Hub holds it, and
-    // this fails.
-    let store = SqliteStore::open(&layout.database(), now_ms())
-        .await
-        .map_err(|e| {
-            format!("the database cannot be opened: {e}\nRun `rotate-keys` while the Hub service is stopped.")
-        })?;
-    let result = rotate(config, &store).await;
-    store.close().await;
+    // The database belongs to one process: a running Hub holds it (the
+    // SQLite file's lock, or the `hub` lease on PostgreSQL), and this
+    // fails before any key is added or any value resealed.
+    let opened = crate::database::open_for_command(config, "openseat-hub rotate-keys").await?;
+    let result = rotate(config, &opened.store).await;
+    opened.finish().await;
     result
 }
 
-async fn rotate(config: &HubConfig, store: &SqliteStore) -> Result<String, String> {
+async fn rotate(config: &HubConfig, store: &HubStore) -> Result<String, String> {
     let dir = &config.server.keys_dir;
     let added = Keys::add_secret_key(dir).map_err(|e| format!("a key cannot be added: {e}"))?;
     let keys = Keys::load_or_create(dir).map_err(|e| format!("the keys cannot be read: {e}"))?;

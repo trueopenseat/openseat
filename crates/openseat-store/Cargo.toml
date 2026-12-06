@@ -11,25 +11,35 @@ publish.workspace = true
 [dependencies]
 openseat-types.workspace = true
 log = { version = "0.4", optional = true }
+# The clock of the `hub` lease's local deadline (C56).
+rustix = { workspace = true, features = ["time"] }
 serde.workspace = true
 serde_json.workspace = true
-sha2 = { workspace = true, optional = true }
+# The digests of `db copy` and the advisory keys (stage 5).
+sha2.workspace = true
+# Streams the rows of `db copy` (stage 5, piece 5.1-D1).
+futures-util.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
+# The text of `Unavailable` goes to the log only (P5).
+tracing.workspace = true
 uuid.workspace = true
 
 [features]
 default = ["postgres"]
 # Postgres (stage 5, C21): on by default, so that one binary serves both
 # databases.
-postgres = ["sqlx/postgres", "sqlx/tls-rustls-ring-native-roots", "dep:log", "dep:sha2"]
+postgres = ["sqlx/postgres", "sqlx/tls-rustls-ring-native-roots", "dep:log"]
 # For tests only: pauses a transaction of a named method at a point, takes
 # a guard out, and records the statements sent (stage 5, C37).
 race-hooks = ["postgres"]
+# For the tests of other crates: a role and a schema of their own on the
+# server `OPENSEAT_TEST_POSTGRES` names (stage 5, piece 5.1-C2).
+testing = ["postgres"]
 
 [dev-dependencies]
 # The store's own tests pause transactions and record statements.
-openseat-store = { path = ".", features = ["race-hooks"] }
+openseat-store = { path = ".", features = ["race-hooks", "testing"] }
 tempfile.workspace = true
 sha2.workspace = true
 sqlx.workspace = true

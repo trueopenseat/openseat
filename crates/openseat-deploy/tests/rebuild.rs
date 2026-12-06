@@ -1013,6 +1013,9 @@ async fn the_next_hub_gives_their_end_to_spaces_of_rebuilds_that_are_over() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_store_that_fails_for_a_while_does_not_leave_a_rebuild_without_a_driver() {
     let hub = Hub::new().await;
+    if hub.sqlite_only("a_store_that_fails_for_a_while_does_not_leave_a_rebuild_without_a_driver") {
+        return;
+    }
     let admin = admin(&hub).await;
     let a = deployed(&hub, "a").await;
     deployed(&hub, "b").await;
@@ -1256,6 +1259,9 @@ async fn ended_moving_when(hub: &Hub, id: RebuildId, idle: usize) -> Rebuild {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn separate_short_failures_of_the_store_do_not_end_a_long_rebuild() {
     let hub = Hub::new().await;
+    if hub.sqlite_only("separate_short_failures_of_the_store_do_not_end_a_long_rebuild") {
+        return;
+    }
     let admin = admin(&hub).await;
     let names = ["a", "b", "c", "d", "e", "f"];
     for name in names {
@@ -1313,6 +1319,9 @@ async fn separate_short_failures_of_the_store_do_not_end_a_long_rebuild() {
 async fn a_deployment_whose_writes_failed_is_recorded_with_its_outcome() {
     for restarted in [false, true] {
         let hub = Hub::new().await;
+        if hub.sqlite_only("a_deployment_whose_writes_failed_is_recorded_with_its_outcome") {
+            return;
+        }
         let admin = admin(&hub).await;
         let a = deployed(&hub, "a").await;
         // Every write that names a deployment fails until a second has

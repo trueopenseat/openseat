@@ -11,7 +11,6 @@ use openseat_store::model::{
     Approved, Deployment, DeploymentSource, DeploymentState, Integration, MailKind, Source, Space,
 };
 use openseat_store::repo::{DeploymentRepo, GroupRepo, IntegrationRepo, MailRepo};
-use openseat_store::sqlite::SqliteStore;
 use openseat_types::api::deployments::DeploymentTrigger;
 use openseat_types::api::integrations::{IntegrationKind, Template};
 use openseat_types::api::sources::FollowStop;
@@ -51,7 +50,7 @@ struct FakeGit {
     commits: Mutex<BTreeMap<String, Commit>>,
     heads_asked: Mutex<usize>,
     fetched: Mutex<Vec<String>>,
-    deployer: Mutex<Option<Deployer<SqliteStore>>>,
+    deployer: Mutex<Option<Deployer<common::TestStore>>>,
     now: Mutex<i64>,
     /// While set, fetches wait.
     held: AtomicBool,

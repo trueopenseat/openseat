@@ -381,21 +381,41 @@ async fn a_deletion_answers_within_ten_seconds_and_tells_an_owner_no_paths() {
         .await;
     hub.fake.busy_times("remove_space", space.id, 100_000);
 
-    let began = hub.now();
+    let removals = |hub: &Hub| {
+        hub.fake
+            .calls()
+            .iter()
+            .filter(|c| matches!(c, openseat_exec::fake::Call::RemoveSpace { space: s } if *s == space.id))
+            .count()
+    };
     let deleting = {
         let deployer = hub.deployer.clone();
         let (id, user) = (space.id, hub.user);
         tokio::spawn(async move { deployer.delete_space(id, Some(user)).await })
     };
-    for _ in 0..4000 {
+    // The clock moves only while the removal, the step measured, is under
+    // way: from the first `remove_space` until its ten seconds and one
+    // step more have passed. The store's work before and after it takes
+    // real time, which must not count as the clock's (C58(5)).
+    let mut began = None;
+    for _ in 0..40_000 {
         if deleting.is_finished() {
             break;
         }
-        hub.clock.advance(Duration::from_millis(500));
+        if began.is_none() && removals(&hub) > 0 {
+            began = Some(hub.now());
+        }
+        if let Some(began) = began
+            && hub.now() - began <= 10_500
+        {
+            hub.clock.advance(Duration::from_millis(500));
+        }
         hub.breathe().await;
     }
     let deleted = deleting.await.unwrap().unwrap();
-    assert!(hub.now() - began < 20_000, "{} ms", hub.now() - began);
+    let began = began.expect("the space's data was removed");
+    assert!(hub.now() - began <= 11_000, "{} ms", hub.now() - began);
+    assert!(removals(&hub) > 1, "the removal was tried again");
     assert_eq!(deleted.waiting, 1, "{deleted:?}");
     let message = deleted.message.unwrap();
     assert!(message.contains("openseat admin status"), "{message}");

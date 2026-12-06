@@ -19,6 +19,7 @@ pub mod tx;
 mod accounts;
 mod addresses;
 mod backends;
+pub mod copy;
 mod deploys;
 mod environments;
 mod events;
@@ -26,6 +27,7 @@ mod foreign;
 mod host_accounts;
 mod hub_socket;
 mod images;
+mod installation;
 mod integrations;
 pub mod kinds;
 mod leases;
@@ -34,6 +36,7 @@ mod migrate;
 mod providers;
 mod rebuilds;
 mod remains;
+mod report;
 mod runs;
 mod saml;
 mod schedules;
@@ -42,7 +45,9 @@ mod sessions;
 mod spaces;
 mod variants;
 
+pub use copy::PgImport;
 pub use leases::HubLease;
+pub use report::ServerReport;
 #[cfg(feature = "race-hooks")]
 pub use tx::{Fault, Pause, Point, Statement};
 
@@ -158,6 +163,11 @@ pub struct PgSettings {
     pub statement_timeout: Duration,
     /// Sent at connection: how long a guard waits.
     pub lock_timeout: Duration,
+    /// Names this process (C56): every connection carries it in
+    /// `application_name`, and the `hub` lease beside its holder. The
+    /// process's own, [`crate::process_identity`], unless a test gives each
+    /// of its stores one of their own.
+    pub identity: String,
 }
 
 impl PgSettings {
@@ -178,6 +188,7 @@ impl PgSettings {
             connect_timeout: Duration::from_secs(5),
             statement_timeout: Duration::from_secs(30),
             lock_timeout: Duration::from_secs(5),
+            identity: crate::process_identity().to_owned(),
         }
     }
 
@@ -211,11 +222,18 @@ struct Inner {
     /// The limit on one call: the statement timeout and 5 s (C42).
     client_timeout: Duration,
     connect_timeout: Duration,
-    /// What advisory keys are computed from: the schema's name until the
-    /// installation id exists (5.1-C2).
-    installation: String,
+    /// What advisory keys are computed from (C36): the installation's id,
+    /// read once migration 20 has made it; the schema's name before.
+    installation: std::sync::OnceLock<String>,
     /// The schema, which every connection's `search_path` gives alone.
     schema: Arc<str>,
+    /// This process's identity (C56).
+    identity: Arc<str>,
+    /// What keeps writes from being sent without the `hub` lease (C56).
+    fence: leases::Fence,
+    /// Set by a test that shows the server-side fence alone (C57(7)): a
+    /// take then leaves the sessions of the holder before as they are.
+    keeps_sessions: std::sync::atomic::AtomicBool,
     #[cfg(feature = "race-hooks")]
     hooks: tx::Hooks,
 }
@@ -241,6 +259,13 @@ fn refuse_environment() -> StoreResult<()> {
     }
 }
 
+/// The `application_name` of every connection of the process `identity`
+/// names (C56): a Hub that takes the `hub` lease from another ends the
+/// other's sessions by it.
+pub(crate) fn application_name(identity: &str) -> String {
+    format!("openseat-hub {identity}")
+}
+
 /// The connection options: every field set from `settings`, none from the
 /// environment or `~/.pgpass`; statements never logged.
 fn options(settings: &PgSettings) -> StoreResult<PgConnectOptions> {
@@ -257,7 +282,7 @@ fn options(settings: &PgSettings) -> StoreResult<PgConnectOptions> {
         .port(settings.port)
         .username(&settings.user)
         .database(&settings.name)
-        .application_name("openseat-hub")
+        .application_name(&application_name(&settings.identity))
         .ssl_mode(match settings.tls {
             TlsMode::VerifyFull => PgSslMode::VerifyFull,
             TlsMode::VerifyCa => PgSslMode::VerifyCa,
@@ -267,6 +292,11 @@ fn options(settings: &PgSettings) -> StoreResult<PgConnectOptions> {
             ("statement_timeout", millis(settings.statement_timeout)),
             ("lock_timeout", millis(settings.lock_timeout)),
             ("idle_in_transaction_session_timeout", "60000".to_owned()),
+            // Every session is read-only by default (C58(4)): only the
+            // store's fenced transaction (`Tx`), the migrations, the
+            // lease's own transactions and the copy begin `READ WRITE`,
+            // so the server itself refuses a write sent outside them.
+            ("default_transaction_read_only", "on".to_owned()),
             // A space inside an option is escaped for the server.
             (
                 "default_transaction_isolation",
@@ -429,6 +459,40 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// Which migrations [`PgStore::open_with`] applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Migrations {
+    /// Every pending one.
+    All,
+    /// Every one when the schema has no table, and none otherwise: what a
+    /// Hub does before it takes the `hub` lease (C44).
+    IfEmpty,
+    /// None: for `check`, which reads only.
+    None,
+}
+
+/// The migrations, under the client's limit on all of them (C42).
+async fn migrate_within_limit(
+    conn: &mut PgConnection,
+    schema: &str,
+    now: Millis,
+    fence: Option<&leases::Fence>,
+    adopt: Option<&str>,
+    only_new: bool,
+) -> StoreResult<()> {
+    tokio::time::timeout(
+        migrate::MIGRATION_LIMIT,
+        migrate::migrate(conn, schema, now, fence, adopt, only_new),
+    )
+    .await
+    .map_err(|_| {
+        StoreError::Unavailable(format!(
+            "the migration did not end within {} minutes",
+            migrate::MIGRATION_LIMIT.as_secs() / 60
+        ))
+    })?
+}
+
 impl PgStore {
     /// The number of the newest migration this release knows; the same as
     /// SQLite's.
@@ -442,6 +506,18 @@ impl PgStore {
     /// when the server cannot be reached or was migrated by a newer
     /// release.
     pub async fn open(settings: &PgSettings, now: Millis) -> StoreResult<PgStore> {
+        Self::open_with(settings, now, Migrations::All).await
+    }
+
+    /// As [`PgStore::open`], applying the migrations `migrations` says:
+    /// a Hub opens with [`Migrations::IfEmpty`], takes the `hub` lease,
+    /// and then calls [`PgStore::migrate`] (C44), so that a newer release
+    /// started beside a running Hub never migrates under it.
+    pub async fn open_with(
+        settings: &PgSettings,
+        now: Millis,
+        migrations: Migrations,
+    ) -> StoreResult<PgStore> {
         let options = options(settings)?;
         let schema: Arc<str> = Arc::from(settings.schema.as_str());
         let mut conn = tokio::time::timeout(
@@ -468,21 +544,22 @@ impl PgStore {
                         client_timeout.as_secs()
                     ))
                 })??;
-            tokio::time::timeout(
-                migrate::MIGRATION_LIMIT,
-                migrate::migrate(&mut conn, &schema, now),
-            )
-            .await
-            .map_err(|_| {
-                StoreError::Unavailable(format!(
-                    "the migration did not end within {} minutes",
-                    migrate::MIGRATION_LIMIT.as_secs() / 60
-                ))
-            })?
+            let migrate_now = match migrations {
+                Migrations::All => true,
+                Migrations::IfEmpty => migrate::is_empty(&mut conn, &schema).await?,
+                Migrations::None => false,
+            };
+            if migrate_now {
+                let only_new = migrations == Migrations::IfEmpty;
+                migrate_within_limit(&mut conn, &schema, now, None, None, only_new).await?;
+            } else {
+                migrate::refuse_newer(&mut conn).await?;
+            }
+            migrate::installation_id(&mut conn).await
         }
         .await;
         let _ = conn.close().await;
-        checked?;
+        let installation = checked?;
         let pool = |size: u32| {
             let schema = Arc::clone(&schema);
             PgPoolOptions::new()
@@ -505,20 +582,77 @@ impl PgStore {
                 .connect_lazy_with(options.clone())
         };
         let (requests, background) = split_pool(settings.pool_size);
-        Ok(PgStore {
+        let store = PgStore {
             inner: Arc::new(Inner {
                 requests: pool(requests),
                 background: pool(background),
                 options,
                 client_timeout,
                 connect_timeout: settings.connect_timeout,
-                installation: settings.schema.clone(),
+                installation: std::sync::OnceLock::new(),
                 schema: Arc::clone(&schema),
+                identity: Arc::from(settings.identity.as_str()),
+                fence: leases::Fence::default(),
+                keeps_sessions: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "race-hooks")]
                 hooks: tx::Hooks::default(),
             }),
             lane: Lane::Requests,
-        })
+        };
+        if let Some(id) = installation {
+            let _ = store.inner.installation.set(id);
+        }
+        Ok(store)
+    }
+
+    /// Applies the pending migrations, each in one transaction under the
+    /// migration lock, on a connection of its own. A Hub calls it once it
+    /// holds the `hub` lease (C44), and no commit is sent once the lease's
+    /// local deadline has passed (C56). `adopt` is the installation's id
+    /// the data directory holds, which a schema that had tables before the
+    /// migration that makes the id takes (C56).
+    pub async fn migrate(&self, now: Millis, adopt: Option<&str>) -> StoreResult<()> {
+        let mut conn = self.lease_connection().await?;
+        let done = async {
+            migrate_within_limit(
+                &mut conn,
+                &self.inner.schema,
+                now,
+                Some(&self.inner.fence),
+                adopt,
+                false,
+            )
+            .await?;
+            migrate::installation_id(&mut conn).await
+        }
+        .await;
+        let _ = conn.close().await;
+        if let Some(id) = done? {
+            let _ = self.inner.installation.set(id);
+        }
+        Ok(())
+    }
+
+    /// The number of the newest migration the schema has; `None` for a
+    /// schema with none.
+    pub async fn schema_version_in_database(&self) -> StoreResult<Option<i64>> {
+        let mut conn = self.connection().await?;
+        tokio::time::timeout(self.client_timeout(), migrate::applied(&mut conn))
+            .await
+            .map_err(|_| {
+                StoreError::Unavailable(format!(
+                    "the database did not answer within {} s",
+                    self.client_timeout().as_secs()
+                ))
+            })?
+    }
+
+    /// What advisory keys are computed from (C36).
+    pub(crate) fn installation_key(&self) -> &str {
+        self.inner
+            .installation
+            .get()
+            .map_or(&*self.inner.schema, String::as_str)
     }
 
     /// The same store on the pool kept for background work and readiness
@@ -554,6 +688,25 @@ impl PgStore {
         self.inner.client_timeout
     }
 
+    /// Whether a take ends the sessions of the holder before (C56): always,
+    /// but in a test that shows the server-side fence alone.
+    pub(crate) fn ends_sessions(&self) -> bool {
+        !self
+            .inner
+            .keeps_sessions
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// For tests: a take by this store leaves the sessions of the holder
+    /// before as they are, so that a test sees what the server-side fence
+    /// does alone (C57(7)).
+    #[cfg(feature = "race-hooks")]
+    pub fn keep_sessions_of_the_holder_before(&self) {
+        self.inner
+            .keeps_sessions
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// A connection of the store's pool, within the pool's wait.
     pub(crate) async fn connection(
         &self,
@@ -564,17 +717,24 @@ impl PgStore {
     /// Runs a read on a connection of the pool, under the client-side
     /// timeout; a connection that does not answer in time is dropped.
     async fn rows(&self, query: Query<'_>) -> StoreResult<Vec<PgRow>> {
-        let mut conn = self.connection().await?;
-        let answered =
-            tokio::time::timeout(self.client_timeout(), query.fetch_all(&mut *conn)).await;
+        // One limit over the wait for a connection and the read (C58(5)).
+        let started = tokio::time::Instant::now();
+        let late = || {
+            StoreError::Unavailable(format!(
+                "the database did not answer within {} s",
+                self.client_timeout().as_secs()
+            ))
+        };
+        let mut conn = tokio::time::timeout(self.client_timeout(), self.connection())
+            .await
+            .map_err(|_| late())??;
+        let left = self.client_timeout().saturating_sub(started.elapsed());
+        let answered = tokio::time::timeout(left, query.fetch_all(&mut *conn)).await;
         match answered {
             Ok(rows) => rows.map_err(map_error),
             Err(_) => {
                 drop(conn.detach());
-                Err(StoreError::Unavailable(format!(
-                    "the database did not answer within {} s",
-                    self.client_timeout().as_secs()
-                )))
+                Err(late())
             }
         }
     }
@@ -684,6 +844,8 @@ pub const UNIQUE_KEYS: &[(&str, UniqueMeans)] = &[
     ("identities_pkey", UniqueMeans::NameTaken),
     ("images_pkey", UniqueMeans::NameTaken),
     ("identities_provider_subject_key", UniqueMeans::NameTaken),
+    // One row, made by its migration; nothing inserts another.
+    ("installation_pkey", UniqueMeans::NameTaken),
     ("integrations_pkey", UniqueMeans::NameTaken),
     ("integrations_name_key", UniqueMeans::NameTaken),
     ("leases_pkey", UniqueMeans::NameTaken),
@@ -814,7 +976,8 @@ pub(crate) fn classify(e: &sqlx::Error) -> Failure {
                     "the server has no connection left (SQLSTATE 53300)".to_owned(),
                 )),
                 "28P01" | "28000" => Failure::Store(StoreError::Unavailable(format!(
-                    "the server refused the role's sign-in (SQLSTATE {code})"
+                    "{} (SQLSTATE {code})",
+                    crate::repo::SIGN_IN_REFUSED
                 ))),
                 _ => Failure::Store(StoreError::Unavailable(format!(
                     "the database refused a statement (SQLSTATE {code}){named}"
@@ -829,7 +992,8 @@ pub(crate) fn classify(e: &sqlx::Error) -> Failure {
         },
         sqlx::Error::Io(io) => Failure::Connection(format!("the connection failed: {io}")),
         sqlx::Error::Tls(why) => Failure::Store(StoreError::Unavailable(format!(
-            "TLS with the database failed: {why}"
+            "{}: {why}",
+            crate::repo::TLS_FAILED
         ))),
         sqlx::Error::Protocol(_) => {
             Failure::Connection("the connection broke the protocol".to_owned())
@@ -878,7 +1042,7 @@ pub(crate) fn map_error(e: sqlx::Error) -> StoreError {
 /// A stored value that does not have the form its column must have. The
 /// value is not named (P5).
 pub(crate) fn corrupt(column: &str) -> StoreError {
-    StoreError::Unavailable(format!("the database holds an invalid value in `{column}`"))
+    StoreError::Unavailable(format!("{} `{column}`", crate::repo::CORRUPT))
 }
 
 pub(crate) fn get<'r, T, I>(row: &'r PgRow, column: I) -> StoreResult<T>
@@ -1042,5 +1206,35 @@ mod tests {
             StoreError::ExternalNameTaken
         );
         assert_eq!(unique_error(None), StoreError::NameTaken);
+    }
+
+    /// The futures a Hub may spawn are `Send`: opening the store with each
+    /// kind of migration, migrating it, taking the `hub` lease and reading the
+    /// server's report. A compile check: it fails to build otherwise.
+    #[allow(dead_code)]
+    fn open_is_send(store: PgStore) {
+        fn spawnable<F: std::future::Future + Send + 'static>(_: F) {}
+        for migrations in [Migrations::All, Migrations::IfEmpty, Migrations::None] {
+            let settings = PgSettings::new("localhost");
+            spawnable(async move {
+                PgStore::open_with(&settings, 0, migrations)
+                    .await
+                    .map(|_| ())
+            });
+        }
+        let settings = PgSettings::new("localhost");
+        spawnable(async move { PgStore::open(&settings, 0).await.map(|_| ()) });
+        let migrated = store.clone();
+        spawnable(async move { migrated.migrate(0, None).await });
+        let held = store.clone();
+        spawnable(async move {
+            let timing = crate::LeaseTiming {
+                ttl: Duration::from_secs(1),
+                writes_for: Duration::from_secs(1),
+                answer_within: Duration::from_secs(1),
+            };
+            held.hold_hub("h", timing).await.map(|_| ())
+        });
+        spawnable(async move { store.server_report().await.map(|_| ()) });
     }
 }

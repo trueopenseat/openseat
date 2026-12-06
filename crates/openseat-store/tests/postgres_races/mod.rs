@@ -605,3 +605,77 @@ async fn the_key_of_container_uids_gives_two_spaces_two_ids() {
     })
     .await;
 }
+
+/// C58(6), J2: a deletion of a space that writes the row of its data
+/// itself takes the space's id first, as a deletion of a row of its data
+/// does. A deletion of the space's last earlier row of data, made while
+/// the space's deletion is under way, waits for it and then releases the
+/// id; without the lock, the space's deletion saw that row, wrote none,
+/// and the id stays being released with no row of the space's data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_space_s_id_waits_for_the_deletion_of_its_data_row() {
+    use openseat_store::model::{Remain, RemainKind};
+    use openseat_store::repo::RemainsRepo;
+    use openseat_types::event::Event;
+    both_ways(|store, guarded| async move {
+        let (_, space) = owner_and_space(&store).await;
+        assert!(
+            store
+                .allocate_container_uid(space.id, 10_000, 10_009)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let earlier = Remain::new(
+            space.id,
+            space.name.as_str(),
+            Some("c"),
+            RemainKind::Data,
+            None,
+            NOW,
+        );
+        assert!(store.insert_remain(&earlier).await.unwrap());
+        if !guarded {
+            store.without_guard("delete_space_leaving");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        let (id, revision) = (space.id, space.revision);
+        let event = Event::new("space.deleted", NOW).space(space.id);
+        // Held once the row of the space's data was looked for, before the
+        // id is marked as being released: after the read of the revision,
+        // the two reads of logs, the rows of files and of environments,
+        // the lock of the id (guarded only) and the insert of the data row.
+        let after_insert = if guarded { 7 } else { 6 };
+        let (deleted, removed, waited) = race(
+            &store,
+            "delete_space_leaving",
+            Point::AfterStatement(after_insert),
+            async move { a.delete_space_leaving(id, revision, &[], &event).await },
+            async move { b.delete_remain(&earlier).await },
+        )
+        .await;
+        assert!(deleted.unwrap());
+        assert!(removed.unwrap());
+        assert_eq!(waited, guarded);
+        let data_rows = store
+            .remains_of(id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.kind == RemainKind::Data)
+            .count();
+        // Not found once the space is gone and its id released.
+        let held = match store.container_uid(id).await {
+            Err(StoreError::NotFound) => None,
+            other => other.unwrap(),
+        };
+        if guarded {
+            // Released with the last row of its data, which went after the
+            // space: nothing is held, and nothing is left to remove.
+            assert_eq!((held, data_rows), (None, 0));
+        } else {
+            assert_eq!((held.is_some(), data_rows), (true, 0));
+        }
+    })
+    .await;
+}

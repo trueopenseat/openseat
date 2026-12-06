@@ -958,3 +958,34 @@ openseat-hub backup --config /etc/openseat/hub.toml /var/backups/openseat/2026-1
 Write a consistent copy of the database and a copy of the keys into `<DIR>`,
 which must be empty or absent. It works while the Hub runs. Every file it
 writes has mode 0600. See [upgrade.md](./upgrade.md).
+
+On PostgreSQL it writes the keys, `layout_version` and `database.toml`
+(the `[database]` table, without a secret), and prints the `pg_dump`
+command that copies the database, without a password. That command
+writes the dump with mode 0600 and leaves out the rows of `leases`;
+restoring is in
+[postgres.md](./postgres.md#backup-and-restore). With a configuration
+whose data directory holds `database_moved` it refuses with
+`storage.database_moved`, as `rotate-keys` does.
+
+### `openseat-hub db copy`
+
+```bash
+openseat-hub db copy --config /etc/openseat/hub.toml --to /etc/openseat/hub-postgres.toml
+```
+
+Run while the Hub is stopped. Copies the installation's SQLite database
+(that of `--config`) into the PostgreSQL database of `--to`, a
+configuration with `[database] kind = "postgres"`, in one transaction that
+commits only when every table's count and digest are equal on both
+sides. It writes `<data_dir>/database_moved`, which bars the old
+configuration, as `pending` before the commit and `final` after it, and
+holds the SQLite file and the target's lease until then. When the answer
+to the commit is lost, it says that the copy may have committed, or not,
+and the marker stays pending; run the same command again, which reads
+the target and settles it. It refuses with `storage.database_in_use` while a Hub uses
+either database, and refuses a target with rows or at another schema
+version, and a value PostgreSQL does not store, naming its table, column
+and row. Nothing secret is on the command line. See
+[postgres.md](./postgres.md#moving-from-sqlite) and
+[upgrade.md](./upgrade.md#moving-to-postgresql).

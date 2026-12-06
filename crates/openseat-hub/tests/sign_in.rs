@@ -76,8 +76,12 @@ fn hub_toml(dir: &Path, port: u16, auth: &str) -> String {
          [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
          [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
          [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\n[safeguards]\nallow_unprotected = true\n\
-         {NAMES_NOT_RESOLVED}{auth}",
-        dir.display()
+         {NAMES_NOT_RESOLVED}{auth}{1}",
+        dir.display(),
+        // On Postgres when `OPENSEAT_TEST_POSTGRES` names a server (5.1-C2):
+        // the same role and schema on each call, so that a configuration
+        // written again keeps the Hub's database.
+        openseat_store::testing_postgres::database_table_for(dir)
     )
 }
 

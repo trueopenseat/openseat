@@ -7,7 +7,7 @@ use axum::extract::State;
 use axum::response::Response;
 use openseat_exec::env::Platform;
 use openseat_exec::{Capabilities, Established};
-use openseat_store::sqlite::SqliteStore;
+use openseat_store::HubStore;
 use openseat_types::api::admin::{
     AdminStatus, BackendStatus, DatabaseStatus, HeldEnvironment, HostBudget, NodeStatus,
     ProtectionStatus, VersionsStatus,
@@ -131,9 +131,9 @@ pub async fn status_of(app: &App) -> AdminStatus {
             ready,
         },
         database: DatabaseStatus {
-            kind: "sqlite".to_owned(),
-            available: app.store.ping().await,
-            schema_version: u32::try_from(SqliteStore::schema_version()).unwrap_or(0),
+            kind: app.store.kind().as_str().to_owned(),
+            available: app.store.background().ping().await,
+            schema_version: u32::try_from(HubStore::schema_version()).unwrap_or(0),
         },
         versions: VersionsStatus {
             hub: meta.server_version,

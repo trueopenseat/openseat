@@ -1748,6 +1748,12 @@ pub async fn bundles_and_deployments<S: Store>(store: &S) {
     let mut other = one.clone();
     other.node_id = "node-2".to_owned();
     assert_eq!(store.lock_space(&other).await, Err(StoreError::Conflict));
+    // The same id on another space is not a repeat either, and not a
+    // refused key (B2-4 of the review of 5.1-B2).
+    let mut moved = one.clone();
+    moved.space_id = elsewhere.space_id;
+    moved.bundle_id = Some(elsewhere.id);
+    assert_eq!(store.lock_space(&moved).await, Err(StoreError::Conflict));
     // Another space has a lock of its own.
     let on_api = deployment(&elsewhere, &ada);
     store.lock_space(&on_api).await.unwrap();

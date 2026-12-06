@@ -2923,15 +2923,18 @@ dependencies = [
 name = "openseat-store"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "log",
  "openseat-store",
  "openseat-types",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "sqlx",
  "tempfile",
  "tokio",
+ "tracing",
  "uuid",
 ]
 

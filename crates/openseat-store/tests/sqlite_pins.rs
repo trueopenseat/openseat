@@ -108,6 +108,11 @@ const PINS: &[(&str, usize, &str)] = &[
         "6eeeacfc7834ffcfbf75383ea7fddf97ba551e086500dcfc47c1f629b6864529",
     ),
     (
+        "migrations/sqlite/0020_installation.sql",
+        0,
+        "5f5e10194f71aaa631bf91ce1115649848bc8f703344864101a6b3098146ba42",
+    ),
+    (
         "src/sqlite/accounts.rs",
         57,
         "bd3f8099d03527a1f35a503b1636f84f8fca00a0548008f373a28e6ae3fcaa9e",
@@ -121,6 +126,11 @@ const PINS: &[(&str, usize, &str)] = &[
         "src/sqlite/backends.rs",
         33,
         "cef5a056cdbdf166f67b88c176ebe20f298396614afda5d400c9c81e7407ae99",
+    ),
+    (
+        "src/sqlite/copy.rs",
+        4,
+        "bf3d9a3c62d9a0a50057a55a3dc277a3ebeba9a06f308e4e1039f8fc6656c3f3",
     ),
     (
         "src/sqlite/deploys.rs",
@@ -156,6 +166,11 @@ const PINS: &[(&str, usize, &str)] = &[
         "src/sqlite/images.rs",
         7,
         "0420f7d8299826032616df5ea34c2b7917ebfcab633d005e3041687742b06f34",
+    ),
+    (
+        "src/sqlite/installation.rs",
+        4,
+        "edb17f3663b88676d1a752f24348f0de2ee36a95559e3c565d4ee785603b4574",
     ),
     (
         "src/sqlite/integrations.rs",

@@ -2256,10 +2256,12 @@ async fn a_run_of_a_stopped_backend_whose_cancel_failed_is_cancelled_again() {
     let hub = Hub::on(host, config());
     hub.deployer.recover().await.unwrap();
     // The store refuses to record the cancel.
-    hub.on_the_database(
-        "CREATE TRIGGER refuse_cancel BEFORE UPDATE ON runs \
-         WHEN NEW.reason = 'run.cancelled' \
-         BEGIN SELECT RAISE(ABORT, 'the test refuses the cancel'); END",
+    hub.refuse_writes(
+        ("refuse_cancel", "the test refuses the cancel"),
+        "UPDATE",
+        "runs",
+        Some("NEW.reason = 'run.cancelled'"),
+        Some("NEW.reason = 'run.cancelled'"),
     )
     .await;
     let report = hub.deployer.resume_runs().await.unwrap();
@@ -2290,14 +2292,18 @@ async fn a_run_of_a_stopped_backend_whose_cancel_failed_is_cancelled_again() {
     }
     let said = hub.deployer.uncancelled_runs();
     assert!(said[0].contains("tried 3 time(s)"), "{said:?}");
-    assert!(said[0].contains("the test refuses the cancel"), "{said:?}");
+    assert!(said[0].contains(hub.refusal_said()), "{said:?}");
+    assert!(
+        !said[0].contains("the test refuses the cancel"),
+        "the database's text is for the log only: {said:?}"
+    );
     assert_eq!(
         hub.deployer.run(going.id).await.unwrap().state,
         RunState::Running
     );
 
     // Once the store records it, the run is cancelled and no longer named.
-    hub.on_the_database("DROP TRIGGER refuse_cancel").await;
+    hub.allow_writes("refuse_cancel", "runs").await;
     let run = ended(&hub, going.id).await;
     assert_eq!(run.state, RunState::Cancelled, "{run:?}");
     assert!(hub.deployer.uncancelled_runs().is_empty());
@@ -3329,4 +3335,104 @@ async fn a_fault_of_finishing_a_run_is_tried_again_and_its_output_is_kept() {
         "{log}"
     );
     assert!(log.contains("kept in the fake's tree"), "{log}");
+}
+
+/// [5.1-D1, joined with 4.3-H; C58(2), C139(1)] A run whose output is kept
+/// and that ends while the Hub may not work (its database's lease not
+/// renewed) is not finished: its backend is not asked, its output is not
+/// taken and its tree is not removed, and no try is counted against it.
+/// Once the Hub may work again the output is taken over and published.
+/// Mutation caught: `finish_run` not asked of the work gate (the backend
+/// is asked to finish while the Hub may not work).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_ends_while_the_hub_may_not_work_is_finished_once_it_may() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "");
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one")]));
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    std::fs::create_dir_all(hub.layout.run_logs()).unwrap();
+    let may = Arc::new(AtomicBool::new(true));
+    let asked = Arc::clone(&may);
+    hub.deployer
+        .gate_starts(Arc::new(move || asked.load(Ordering::SeqCst)));
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    let going = until_running(&hub, going.id).await;
+    assert!(hub.fake.set_run_output(
+        going.id,
+        FakeOutput::Files(vec![("index.html".into(), "two".into())])
+    ));
+    may.store(false, Ordering::SeqCst);
+    assert!(hub.fake.end_run(going.id, RunEnd::Success, Some(0)));
+    // Past the bound of the finish's pauses, and more than five of them.
+    for _ in 0..400 {
+        tick(&hub).await;
+    }
+    let calls = hub.fake.calls();
+    assert!(
+        !calls.iter().any(|c| matches!(
+            c,
+            Call::FinishRun { run, .. } | Call::RemoveRun { run } if *run == going.id
+        )),
+        "{calls:?}"
+    );
+    let run = hub.deployer.run(going.id).await.unwrap();
+    assert_eq!(run.state, RunState::Running, "{run:?}");
+    let log = std::fs::read_to_string(openseat_exec::runs::run_log(&hub.layout, going.id))
+        .unwrap_or_default();
+    assert!(!log.contains("could not be taken over"), "{log}");
+
+    may.store(true, Ordering::SeqCst);
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Succeeded, "{:?}", run.message);
+    assert_eq!(page(&hub, space.id, "index.html"), "two");
+}
+
+/// C59(5): what `admin status` says of a run whose record cannot be read
+/// is the store's composed cause, never the text of the database's error.
+/// Mutation caught: the store's error written into the entry whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_status_says_only_the_store_s_own_words_of_a_run_it_cannot_read() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    let host = hub.host.clone();
+    hub.deployer.release_runs();
+    drop(hub);
+    host.backend
+        .say_state(common::DEFAULT, Some(BackendState::Unknown));
+    let hub = Hub::on(host, config());
+    hub.deployer.recover().await.unwrap();
+    let report = hub.deployer.resume_runs().await.unwrap();
+    assert_eq!(report.unknown, vec![going.id]);
+    // Every read of the run's record answers that the database is away.
+    hub.host.store.arm("run", 10_000);
+    hub.deployer.start_runner();
+    for _ in 0..400 {
+        if hub
+            .deployer
+            .uncancelled_runs()
+            .iter()
+            .any(|said| said.contains("could not be read"))
+        {
+            break;
+        }
+        tick(&hub).await;
+    }
+    let said = hub.deployer.uncancelled_runs().join("\n");
+    assert!(
+        said.contains(openseat_types::error::DATABASE_UNAVAILABLE_MESSAGE),
+        "{said}"
+    );
+    // The store's composed cause is the opening phrase of the error, cut
+    // where a name or a colon begins; what follows is not said.
+    assert!(!said.contains("`run`"), "{said}");
+    assert!(!said.contains("the answer was lost"), "{said}");
 }

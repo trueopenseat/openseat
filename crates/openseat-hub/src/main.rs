@@ -2,8 +2,8 @@
 
 use clap::{Parser, Subcommand};
 use openseat_hub::{
-    backend_records, backup, check, config, containers, environment, interpreters, rotate_keys,
-    startup,
+    backend_records, backup, check, config, containers, db_copy, environment, interpreters,
+    rotate_keys, startup,
 };
 use openseat_types::api::Timestamp;
 use openseat_types::paths::DEFAULT_CONFIG_FILE;
@@ -74,6 +74,11 @@ enum Command {
         #[command(subcommand)]
         command: BackendCommand,
     },
+    /// Move the database. Run while the Hub is stopped.
+    Db {
+        #[command(subcommand)]
+        command: DbCommand,
+    },
     /// Print the scripts that set a host up for the `podman` backend. The
     /// Hub never runs them: root reads and runs them.
     Containers {
@@ -108,6 +113,23 @@ enum BackendCommand {
         config: ConfigArg,
         /// The backend's name in `[[backends]]`.
         name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum DbCommand {
+    /// Copy the installation's SQLite database into the PostgreSQL
+    /// database of another configuration, and bar the SQLite database
+    /// from then on (`database_moved` in its data directory).
+    Copy {
+        /// The configuration of the installation as it is: its database is
+        /// the SQLite file in its data directory.
+        #[command(flatten)]
+        config: ConfigArg,
+        /// The configuration with `[database] kind = "postgres"` that the
+        /// Hub uses from now on.
+        #[arg(long, value_name = "FILE")]
+        to: PathBuf,
     },
 }
 
@@ -152,8 +174,7 @@ enum ContainersCommand {
 
 /// Reads the configuration of a command that opens the database, and
 /// makes the checks of [`environment::before_opening`] first: on
-/// PostgreSQL, no `PG*` variable and usable files, then the refusal of
-/// this release.
+/// PostgreSQL, no `PG*` variable and usable files.
 fn load_to_open(config: &ConfigArg) -> Result<openseat_types::config::HubConfig, String> {
     let config = config::load(&config.config)?;
     environment::before_opening(&config)?;
@@ -162,12 +183,14 @@ fn load_to_open(config: &ConfigArg) -> Result<openseat_types::config::HubConfig,
 
 async fn init_admin(config: ConfigArg, username: &str, email: Option<&str>) -> Result<(), String> {
     let config = load_to_open(&config)?;
-    // The database belongs to one process. A running Hub holds it.
-    let app = startup::build(config, None).await.map_err(|e| {
+    // The database belongs to one process. A running Hub holds it, and
+    // this refuses at once (C44).
+    let app = startup::build_for_command(config).await.map_err(|e| {
         format!("{e}\nRun `init-admin` while the Hub service is stopped, then start it.")
     })?;
     let made = app.auth.init_admin(username, email).await;
     app.events.flush().await;
+    app.holding.release().await;
     app.store.close().await;
     let made = made.map_err(|e| e.message)?;
     eprintln!(
@@ -228,6 +251,13 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
         } => {
             let config = load_to_open(&config)?;
             print!("{}", backend_records::assign_offline(&config, &name).await?);
+        }
+        Command::Db {
+            command: DbCommand::Copy { config, to },
+        } => {
+            let from = load_to_open(&config)?;
+            let to = load_to_open(&ConfigArg { config: to })?;
+            print!("{}", db_copy::run(&from, &to).await?);
         }
         Command::Containers {
             command:
@@ -302,6 +332,10 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(problem) => {
             eprintln!("openseat-hub: {problem}");
+            // A Hub that left because another holds its database leaves
+            // at once (C56): what still runs in the background is not
+            // waited for long.
+            runtime.shutdown_timeout(std::time::Duration::from_secs(2));
             ExitCode::FAILURE
         }
     }

@@ -96,10 +96,12 @@ async fn fixture_in(content: &str) -> Fixture {
          data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
          [content]\n{2}\n\
          [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
-         [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\n[safeguards]\nallow_unprotected = true\n{1}",
+         [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\n[safeguards]\nallow_unprotected = true\n{1}{3}",
         dir.path().display(),
         si.hub_config(),
         content,
+        // On Postgres when `OPENSEAT_TEST_POSTGRES` names a server (5.1-C2).
+        openseat_store::testing_postgres::database_table_for(dir.path()),
     ))
     .unwrap();
     let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
@@ -173,7 +175,7 @@ async fn fixture_in(content: &str) -> Fixture {
 /// the state.
 fn started(
     f: &Fixture,
-    integrations: &Integrations<openseat_store::sqlite::SqliteStore>,
+    integrations: &Integrations<openseat_store::HubStore>,
     session: &str,
 ) -> (openseat_integrations::Flow, String, String) {
     let (url, flow) = integrations.start(&f.o2, session, now()).unwrap();
@@ -191,7 +193,7 @@ fn started(
 /// the stored connection.
 async fn connect(
     f: &Fixture,
-    integrations: &Integrations<openseat_store::sqlite::SqliteStore>,
+    integrations: &Integrations<openseat_store::HubStore>,
     user: UserId,
     session: &str,
 ) -> model::Connection {

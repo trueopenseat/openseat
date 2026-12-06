@@ -1,0 +1,1013 @@
+//! The Hub's database: SQLite in the data directory, or PostgreSQL as
+//! `[database]` says (stage 5, pieces 5.1-C2 and its review, C44, C56).
+//!
+//! On PostgreSQL a Hub opens in the order of C44: it connects and checks
+//! the server; migrates the schema only when it has no table yet, after
+//! it compared the data directory's installation id with the new schema;
+//! takes the `hub` lease, waiting up to [`START_WAIT`] for another Hub's
+//! (or a `db copy`'s) to run out; then reads what the database says of
+//! its installation and compares it with the data directory's, before
+//! anything is migrated; and only then applies further migrations, so
+//! that a newer release started beside a running Hub never migrates under
+//! it.
+//!
+//! The lease is renewed from the moment it is taken, every
+//! [`RENEW_EVERY`] for [`LEASE_TTL`], also while the Hub migrates and
+//! while a command works (C56). The store sends no write once
+//! [`STOP_WORK_AFTER`] has passed since the last renewal that succeeded
+//! was sent: the Hub then starts no work and answers writes `503`, and its
+//! apps and jobs keep running. It keeps asking, and carries on once the
+//! lease is renewed, also after it ran out. Only a Hub that finds another
+//! holder leaves, at once, with `storage.database_in_use`. On SQLite the
+//! lock on the file does the same, and nothing is renewed.
+//!
+//! Every Hub also checks its data directory: while `database_moved` exists
+//! a Hub configured for SQLite refuses to start (C48), and the file
+//! `installation_id` must hold the database's installation id. It is
+//! written at the first start where it is absent; a database upgraded to
+//! the migration that makes the id takes the data directory's (C56).
+
+use openseat_store::model::InstallationPeek;
+use openseat_store::repo::StoreError;
+use openseat_store::sqlite::SqliteStore;
+use openseat_store::{DatabaseKind, HubHold, HubStore, LeaseTiming, lease_clock};
+use openseat_types::ErrorCode;
+use openseat_types::config::{self, HubConfig};
+use openseat_types::paths::Layout;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// How long the `hub` lease lasts without a renewal (C44).
+pub const LEASE_TTL: Duration = Duration::from_secs(30);
+/// How often the lease is renewed.
+pub const RENEW_EVERY: Duration = Duration::from_secs(10);
+/// After how long since the last renewal that succeeded was sent the
+/// store sends no write, and the Hub starts no work (C56).
+pub const STOP_WORK_AFTER: Duration = Duration::from_secs(20);
+/// The longest one renewal waits for its answer; one cut off drops its
+/// connection (C56).
+pub const RENEW_LIMIT: Duration = Duration::from_secs(5);
+/// How often a renewal that failed is tried again.
+const RETRY_EVERY: Duration = Duration::from_secs(1);
+/// How long a starting Hub waits for another's lease to run out.
+pub const START_WAIT: Duration = Duration::from_secs(35);
+
+/// The marker `db copy` leaves in the data directory of an installation
+/// that moved to PostgreSQL (C48).
+pub const MOVED_MARKER: &str = "database_moved";
+/// The file in the data directory that holds the installation's id.
+pub const INSTALLATION_FILE: &str = "installation_id";
+
+/// How the Hub holds the `hub` lease (C44, C56).
+pub fn lease_timing() -> LeaseTiming {
+    LeaseTiming {
+        ttl: LEASE_TTL,
+        writes_for: STOP_WORK_AFTER,
+        answer_within: RENEW_LIMIT,
+    }
+}
+
+/// A database opened for one process, with the hold that makes it this
+/// process's, renewed in the background from the moment it was taken.
+pub struct Opened {
+    pub store: HubStore,
+    pub holding: Arc<Holding>,
+}
+
+impl Opened {
+    /// Gives the hold up and closes the store: the end of a command.
+    pub async fn finish(self) {
+        self.holding.release().await;
+        self.store.close().await;
+    }
+}
+
+/// Opens the database for a command that writes beside the Hub
+/// (`rotate-keys`, `backend open`, `backend assign`): it refuses at once
+/// while a Hub holds the database (`storage.database_in_use`), and holds
+/// it itself until [`Opened::finish`] (C44).
+pub async fn open_for_command(config: &HubConfig, command: &str) -> Result<Opened, String> {
+    let layout = crate::config::layout(config);
+    open(config, &layout, &holder(command), Duration::ZERO)
+        .await
+        .map_err(|e| {
+            format!(
+                "{e}
+`{command}`: run it while the Hub service is stopped."
+            )
+        })
+}
+
+/// A refusal with its code, as every start refusal is written.
+fn with_code(message: impl std::fmt::Display, code: ErrorCode) -> String {
+    format!("{message} ({})", code.as_str())
+}
+
+/// The message of a store that cannot be opened, with the code that fits
+/// it. The text of the store's error names no secret (P5).
+pub fn store_refusal(e: &StoreError) -> String {
+    use openseat_store::repo::composed_cause;
+    // The whole text, which can hold the driver's, the server's or
+    // SQLite's own words, goes to the log; what is printed is the store's
+    // composed cause (C58(3), C59(5)).
+    tracing::warn!("{e}");
+    match e {
+        StoreError::Unsupported(why) => with_code(
+            format!("the database cannot be used: {}", composed_cause(why)),
+            ErrorCode::StorageDatabaseUnsupported,
+        ),
+        StoreError::HeldElsewhere(why) => with_code(
+            format!("the database is in use: {}", composed_cause(why)),
+            ErrorCode::StorageDatabaseInUse,
+        ),
+        StoreError::Unavailable(why) => with_code(
+            format!("the database is unavailable: {}", composed_cause(why)),
+            ErrorCode::StorageDatabaseUnavailable,
+        ),
+        other => with_code(other, ErrorCode::StorageDatabaseUnavailable),
+    }
+}
+
+/// The holder written into the `hub` lease: what it is, its process and
+/// its host, so that `check` can say who holds the database.
+pub fn holder(what: &str) -> String {
+    let host = rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned();
+    format!("{what} pid {} on {host}", std::process::id())
+}
+
+/// Opens the database `config` names, as one process may: on SQLite with
+/// the lock on its file, on PostgreSQL in the order of C44 with the `hub`
+/// lease, waiting up to `wait` for another holder's to run out. The data
+/// directory is checked before anything is migrated (C48, C56). `holder`
+/// names this process in the lease.
+pub async fn open(
+    config: &HubConfig,
+    layout: &Layout,
+    holder: &str,
+    wait: Duration,
+) -> Result<Opened, String> {
+    let now = crate::state::now_ms();
+    let data_dir = layout.data_dir();
+    let opened = match config.database.kind {
+        config::DatabaseKind::Sqlite => {
+            refuse_moved(data_dir)?;
+            let kept = read_kept(data_dir)?;
+            let path = layout.database();
+            let peek = SqliteStore::peek_installation(&path)
+                .await
+                .map_err(|e| store_refusal(&e))?;
+            let adopt = compare_installation(kept.as_deref(), &peek, data_dir)?;
+            let store = SqliteStore::open_adopting(&path, now, adopt.as_deref())
+                .await
+                .map_err(|e| {
+                    format!("{e}. If a Hub is running on this data directory, stop it first.")
+                })?;
+            // Again under the lock: a `db copy` that held it until its
+            // marker was written is over now (C59(1)).
+            if let Err(why) = refuse_moved(data_dir) {
+                store.close().await;
+                return Err(why);
+            }
+            Opened {
+                store: HubStore::from(store),
+                holding: Holding::start(DatabaseKind::Sqlite, HubHold::File),
+            }
+        }
+        config::DatabaseKind::Postgres => open_postgres(config, layout, holder, wait, now).await?,
+    };
+    if let Err(why) = keep_installation(&opened.store, data_dir).await {
+        opened.finish().await;
+        return Err(why);
+    }
+    Ok(opened)
+}
+
+#[cfg(feature = "postgres")]
+async fn open_postgres(
+    config: &HubConfig,
+    layout: &Layout,
+    holder: &str,
+    wait: Duration,
+    now: i64,
+) -> Result<Opened, String> {
+    use openseat_store::postgres::{Migrations, PgStore};
+    let settings =
+        crate::environment::pg_settings(&config.database, rustix::process::geteuid().as_raw())?;
+    tracing::info!("database: {}", settings.describe());
+    let store = PgStore::open_with(&settings, now, Migrations::None)
+        .await
+        .map_err(|e| store_refusal(&e))?;
+    // The data directory and the database, before anything is migrated.
+    // A schema with tables is compared under the lease: during a `db
+    // copy` into it the installation's id is the one its migrations made,
+    // until the copy commits, and a Hub started meanwhile waits for the
+    // copy's lease rather than being refused (C30, C48).
+    let data_dir = layout.data_dir();
+    let checked = async {
+        let kept = read_kept(data_dir)?;
+        if kept.is_none() && layout.database().exists() {
+            return Err(with_code(
+                format!(
+                    "the data directory {} holds a SQLite database and no {INSTALLATION_FILE}: \
+                     it is the data directory of an installation on SQLite. Move that \
+                     installation with `db copy`, or give this database a new data directory",
+                    data_dir.display()
+                ),
+                ErrorCode::StorageInstallationMismatch,
+            ));
+        }
+        let peek = store
+            .peek_installation()
+            .await
+            .map_err(|e| store_refusal(&e))?;
+        if peek.tables {
+            // Read before the lease is taken, so that a data directory of
+            // another installation displaces no holder (C59(4)). During a
+            // `db copy` into the schema its id is the one its migrations
+            // made until the copy commits: a Hub then waits for the copy's
+            // lease, and compares again under its own (C30).
+            if let Err(why) = compare_installation(kept.as_deref(), &peek, data_dir) {
+                let copying = store
+                    .hub_holder()
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|holder| holder.starts_with(crate::db_copy::HOLDER));
+                if !copying {
+                    return Err(why);
+                }
+            }
+        } else {
+            // A new schema is migrated before the lease, which lives in it.
+            compare_installation(kept.as_deref(), &peek, data_dir)?;
+            store
+                .migrate(now, None)
+                .await
+                .map_err(|e| store_refusal(&e))?;
+        }
+        Ok(kept)
+    }
+    .await;
+    let kept = match checked {
+        Ok(kept) => kept,
+        Err(why) => {
+            store.close().await;
+            return Err(why);
+        }
+    };
+    let hub_store = HubStore::from(store.clone());
+    let hold = match take(&hub_store, holder, wait).await {
+        Ok(hold) => hold,
+        Err(why) => {
+            store.close().await;
+            return Err(why);
+        }
+    };
+    // Renewed from now on, also while the schema is migrated (C56).
+    let holding = Holding::start(DatabaseKind::Postgres, hold);
+    // Under the lease: the installation is compared before anything is
+    // migrated, and no other Hub uses the schema while it changes.
+    let migrated = async {
+        let peek = store
+            .peek_installation()
+            .await
+            .map_err(|e| store_refusal(&e))?;
+        // A copy into this schema that stopped between its commit and its
+        // final marker is settled here, under the lease (C59(1)).
+        if let Ok(Moved::Pending(to)) = moved(data_dir)
+            && to.names(&settings)
+        {
+            settle_pending(data_dir, &to, peek.id.as_deref())?;
+        }
+        let adopt = compare_installation(kept.as_deref(), &peek, data_dir)?;
+        store
+            .migrate(now, adopt.as_deref())
+            .await
+            .map_err(|e| store_refusal(&e))
+    }
+    .await;
+    if let Err(why) = migrated {
+        holding.release().await;
+        store.close().await;
+        return Err(why);
+    }
+    Ok(Opened {
+        store: hub_store,
+        holding,
+    })
+}
+
+#[cfg(not(feature = "postgres"))]
+async fn open_postgres(
+    _config: &HubConfig,
+    _layout: &Layout,
+    _holder: &str,
+    _wait: Duration,
+    _now: i64,
+) -> Result<Opened, String> {
+    Err(with_code(
+        "database.kind is \"postgres\", and this build of the Hub was made without \
+         PostgreSQL (the feature `postgres`)",
+        ErrorCode::StorageDatabaseUnsupported,
+    ))
+}
+
+/// How long every taker of the lease asks again while the take cannot
+/// be answered: longer than the 2 s after which the server ends a stalled
+/// writer (C58(1), C59(8)).
+pub const STALLED_WAIT: Duration = Duration::from_secs(5);
+
+/// Takes the `hub` lease, trying again each second for up to `wait` while
+/// another holder has it, and for up to `wait` or [`STALLED_WAIT`],
+/// whichever is longer, while the take cannot be answered: the lease gate
+/// held by a stalled writer, which the server ends within 2 s, or the
+/// database away for a moment (C58(1), C59(8)). A refusal that asking
+/// again does not change (the role's sign-in, TLS) is said at once. A
+/// command and `db copy` pass no `wait`.
+#[cfg(feature = "postgres")]
+pub(crate) async fn take(
+    store: &HubStore,
+    holder: &str,
+    wait: Duration,
+) -> Result<HubHold, String> {
+    let started = std::time::Instant::now();
+    let mut said = false;
+    loop {
+        let e = match store.hold_hub(holder, lease_timing()).await {
+            Ok(hold) => return Ok(hold),
+            Err(e) => e,
+        };
+        let again = match &e {
+            StoreError::HeldElsewhere(_) => started.elapsed() < wait,
+            StoreError::Unavailable(_) if !e.is_lasting() => {
+                started.elapsed() < wait.max(STALLED_WAIT)
+            }
+            _ => false,
+        };
+        match e {
+            StoreError::HeldElsewhere(why) | StoreError::Unavailable(why) if again => {
+                if !said {
+                    tracing::warn!("{why}; waiting up to {} s for it", wait.as_secs());
+                    said = true;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            e @ StoreError::HeldElsewhere(_) => {
+                return Err(format!(
+                    "{}. Stop the other Hub, or wait until its lease has run out",
+                    store_refusal(&e)
+                ));
+            }
+            e => return Err(store_refusal(&e)),
+        }
+    }
+}
+
+/// Where a `database_moved` marker says the installation went: the
+/// installation's id and the target `db copy` named (C48, C59(1)).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MovedTo {
+    pub installation: String,
+    pub host: String,
+    pub port: u16,
+    pub database: String,
+    pub schema: String,
+}
+
+impl MovedTo {
+    /// Whether `settings` name the database this marker names.
+    #[cfg(feature = "postgres")]
+    pub fn names(&self, settings: &openseat_store::postgres::PgSettings) -> bool {
+        self.host == settings.host
+            && self.port == settings.port
+            && self.database == settings.name
+            && self.schema == settings.schema
+    }
+
+    /// The marker's text, in `state` ("pending" or "final").
+    pub fn marker(&self, state: &str, schema_version: i64) -> String {
+        let quoted = |value: &str| toml::Value::String(value.to_owned()).to_string();
+        format!(
+            "# Written by `openseat-hub db copy`: this installation moved, or is moving, to \
+             PostgreSQL.\n\
+             # \"pending\": written before the copy committed; \"final\": after it committed.\n\
+             state = {}\nmoved_at = {}\nschema_version = {schema_version}\ninstallation = {}\n\
+             host = {}\nport = {}\ndatabase = {}\nschema = {}\n",
+            quoted(state),
+            quoted(
+                &openseat_types::api::Timestamp::from_millis(crate::state::now_ms()).to_string()
+            ),
+            quoted(&self.installation),
+            quoted(&self.host),
+            self.port,
+            quoted(&self.database),
+            quoted(&self.schema),
+        )
+    }
+}
+
+/// What the data directory's `database_moved` says (C48, C59(1)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Moved {
+    /// There is none.
+    No,
+    /// Written by `db copy` before its commit: the copy may have
+    /// committed. Settled by reading the target.
+    Pending(MovedTo),
+    /// The copy committed: the installation is on PostgreSQL.
+    Final(MovedTo),
+}
+
+/// Reads the marker strictly (C59(7)): one that cannot be looked at or
+/// read, anything but a plain file in its place (a dangling link, a
+/// directory), and a text this release does not understand are refused
+/// with the reason, as a marker is.
+pub fn moved(data_dir: &Path) -> Result<Moved, String> {
+    let marker = data_dir.join(MOVED_MARKER);
+    match std::fs::symlink_metadata(&marker) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Moved::No),
+        Err(e) => return Err(format!("{} cannot be looked at: {e}", marker.display())),
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(format!(
+                "{} is not a plain file (a link or a directory is in its place)",
+                marker.display()
+            ));
+        }
+        Ok(_) => {}
+    }
+    let text = std::fs::read_to_string(&marker)
+        .map_err(|e| format!("{} cannot be read: {e}", marker.display()))?;
+    let table: toml::Table = text
+        .parse()
+        .map_err(|_| format!("{} is not a marker this release reads", marker.display()))?;
+    let text_of = |key: &str| {
+        table
+            .get(key)
+            .and_then(toml::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let to = MovedTo {
+        installation: text_of("installation"),
+        host: text_of("host"),
+        port: table
+            .get("port")
+            .and_then(toml::Value::as_integer)
+            .and_then(|port| u16::try_from(port).ok())
+            .unwrap_or(0),
+        database: text_of("database"),
+        schema: text_of("schema"),
+    };
+    match table.get("state").map(|state| state.as_str()) {
+        // A marker without a state is final, as the first markers were.
+        None | Some(Some("final")) => Ok(Moved::Final(to)),
+        Some(Some("pending")) if !to.installation.is_empty() => Ok(Moved::Pending(to)),
+        _ => Err(format!(
+            "{} is not a marker this release reads",
+            marker.display()
+        )),
+    }
+}
+
+/// Refuses a data directory that `db copy` moved to PostgreSQL (C48), or
+/// may have moved (C59(1)), or whose marker cannot be read (C59(7)).
+pub fn refuse_moved(data_dir: &Path) -> Result<(), String> {
+    let marker = data_dir.join(MOVED_MARKER);
+    let refusal = |why: String| with_code(why, ErrorCode::StorageDatabaseMoved);
+    match moved(data_dir) {
+        Ok(Moved::No) => Ok(()),
+        Ok(Moved::Final(_)) => Err(refusal(format!(
+            "{} exists: this installation was moved to PostgreSQL, and the SQLite database in \
+             {} is no longer its database. Use the configuration with [database] kind = \
+             \"postgres\"",
+            marker.display(),
+            data_dir.display()
+        ))),
+        Ok(Moved::Pending(to)) => Err(refusal(format!(
+            "{} says that a `db copy` to the schema {} of the database {} on {} was under way \
+             and may have committed: this installation may have moved to PostgreSQL. Run the \
+             same `db copy` again, which reads the target and settles it, or start the Hub \
+             with the PostgreSQL configuration",
+            marker.display(),
+            to.schema,
+            to.database,
+            to.host
+        ))),
+        Err(why) => Err(refusal(format!(
+            "{why}. It is read as a marker that this installation moved to PostgreSQL. Look at \
+             it; remove it only when no `db copy` moved this installation"
+        ))),
+    }
+}
+
+/// Settles a pending marker by what the target holds, read under its
+/// lease (C59(1)): when it holds the installation's rows the marker is
+/// made final; otherwise the copy did not commit, and the marker goes.
+/// What the marker says now.
+pub fn settle_pending(
+    data_dir: &Path,
+    to: &MovedTo,
+    target_installation: Option<&str>,
+) -> Result<Moved, String> {
+    let marker = data_dir.join(MOVED_MARKER);
+    if target_installation == Some(to.installation.as_str()) {
+        let version = SqliteStore::schema_version();
+        write_private(&marker, &to.marker("final", version))?;
+        tracing::warn!(
+            "{} was pending, and the target holds this installation: the earlier copy \
+             committed, and the marker is final",
+            marker.display()
+        );
+        Ok(Moved::Final(to.clone()))
+    } else {
+        match std::fs::remove_file(&marker) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{} cannot be removed: {e}", marker.display())),
+        }
+        sync_dir(data_dir);
+        tracing::warn!(
+            "{} was pending, and the target does not hold this installation: the earlier \
+             copy did not commit, and the marker is removed",
+            marker.display()
+        );
+        Ok(Moved::No)
+    }
+}
+
+/// Makes a change to the directory's entries durable.
+pub(crate) fn sync_dir(dir: &Path) {
+    if let Ok(dir) = std::fs::File::open(dir) {
+        let _ = dir.sync_all();
+    }
+}
+
+/// The installation's id the data directory holds, if any. An empty file
+/// is refused: a crash while it was written could have left one, before
+/// it was written by a rename.
+fn read_kept(data_dir: &Path) -> Result<Option<String>, String> {
+    let file = data_dir.join(INSTALLATION_FILE);
+    match std::fs::read_to_string(&file) {
+        Ok(text) if text.trim().is_empty() => Err(with_code(
+            format!(
+                "{} is empty. Remove it: the Hub writes the database's installation id into it \
+                 at its next start",
+                file.display()
+            ),
+            ErrorCode::StorageInstallationMismatch,
+        )),
+        Ok(text) => Ok(Some(text.trim().to_owned())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{} cannot be read: {e}", file.display())),
+    }
+}
+
+fn mismatch(data_dir: &Path, kept: &str, id: &str) -> String {
+    with_code(
+        format!(
+            "the data directory {} belongs to the installation {kept}, and the database to the \
+             installation {id}: the data directory and the database are of two installations. \
+             Use the data directory of this database",
+            data_dir.display()
+        ),
+        ErrorCode::StorageInstallationMismatch,
+    )
+}
+
+/// Compares the data directory's installation id with what the database
+/// says before anything is migrated (C48, C56). Refuses two ids that
+/// differ, and a data directory with an id beside a new database. Answers
+/// the id a database that had tables and has no id yet takes: one of the
+/// previous release, or a backup of it restored.
+fn compare_installation(
+    kept: Option<&str>,
+    peek: &InstallationPeek,
+    data_dir: &Path,
+) -> Result<Option<String>, String> {
+    match (kept, peek.id.as_deref()) {
+        (Some(kept), Some(id)) if kept != id => Err(mismatch(data_dir, kept, id)),
+        (Some(kept), None) if !peek.tables => Err(with_code(
+            format!(
+                "the data directory {} belongs to the installation {kept}, and the database is \
+                 new: the data directory and the database are of two installations. Use the \
+                 database of this data directory, or a new data directory",
+                data_dir.display()
+            ),
+            ErrorCode::StorageInstallationMismatch,
+        )),
+        (Some(kept), None) => Ok(Some(kept.to_owned())),
+        _ => Ok(None),
+    }
+}
+
+/// Checks the database's installation id against the data directory's
+/// once more, and writes it when the data directory has none (C48).
+async fn keep_installation(store: &HubStore, data_dir: &Path) -> Result<(), String> {
+    let id = store
+        .installation_id()
+        .await
+        .map_err(|e| store_refusal(&e))?;
+    match read_kept(data_dir)? {
+        Some(kept) if kept == id => Ok(()),
+        Some(kept) => Err(mismatch(data_dir, &kept, &id)),
+        None => write_private(&data_dir.join(INSTALLATION_FILE), &format!("{id}\n")),
+    }
+}
+
+/// Writes `text` into `file` for its owner alone, whole or not at all: a
+/// file beside it, synced, then renamed over it (C56).
+pub(crate) fn write_private(file: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let failed = |e: std::io::Error| format!("{} cannot be written: {e}", file.display());
+    let mut beside = file.as_os_str().to_owned();
+    beside.push(".new");
+    let beside = std::path::PathBuf::from(beside);
+    match std::fs::remove_file(&beside) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(failed(e)),
+    }
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&beside)
+        .map_err(failed)?;
+    out.write_all(text.as_bytes()).map_err(failed)?;
+    out.sync_all().map_err(failed)?;
+    drop(out);
+    std::fs::rename(&beside, file).map_err(failed)?;
+    if let Some(dir) = file.parent()
+        && let Ok(dir) = std::fs::File::open(dir)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+fn ms(at: Duration) -> u64 {
+    u64::try_from(at.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The database's hold of one process, renewed in the background from the
+/// moment it was taken: on PostgreSQL the `hub` lease, on SQLite the lock
+/// on the file, which needs nothing (C56).
+pub struct Holding {
+    kind: DatabaseKind,
+    hold: tokio::sync::Mutex<Option<HubHold>>,
+    /// When the last renewal that succeeded was sent, in ms on
+    /// [`lease_clock`].
+    renewed_at: AtomicU64,
+    /// Set once another holder has the lease: the Hub leaves.
+    lost: tokio::sync::watch::Sender<bool>,
+    /// Whether the last renewal failed: said once, not every second.
+    failing: std::sync::atomic::AtomicBool,
+    /// The renewer.
+    tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+}
+
+impl Holding {
+    /// Holds `hold`, and renews it in the background if it is a lease.
+    /// Must be called inside a tokio runtime.
+    pub fn start(kind: DatabaseKind, hold: HubHold) -> Arc<Holding> {
+        let is_lease = hold.is_lease();
+        let renewed_at = hold.renewed_at().unwrap_or_else(lease_clock);
+        let holding = Arc::new(Holding {
+            kind,
+            hold: tokio::sync::Mutex::new(Some(hold)),
+            renewed_at: AtomicU64::new(ms(renewed_at)),
+            lost: tokio::sync::watch::channel(false).0,
+            failing: std::sync::atomic::AtomicBool::new(false),
+            tasks: Mutex::new(Vec::new()),
+        });
+        if is_lease {
+            let weak = Arc::downgrade(&holding);
+            let renewer = tokio::spawn(async move {
+                let mut failed = false;
+                loop {
+                    let wait = {
+                        let Some(holding) = weak.upgrade() else {
+                            return;
+                        };
+                        if failed {
+                            RETRY_EVERY
+                        } else {
+                            RENEW_EVERY.saturating_sub(holding.age())
+                        }
+                    };
+                    tokio::time::sleep(wait).await;
+                    let Some(holding) = weak.upgrade() else {
+                        return;
+                    };
+                    failed = !holding.renew().await;
+                    if holding.is_lost() {
+                        return;
+                    }
+                }
+            });
+            *holding.lock() = vec![renewer.abort_handle()];
+        }
+        holding
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<tokio::task::AbortHandle>> {
+        self.tasks.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Which database is held.
+    pub fn kind(&self) -> DatabaseKind {
+        self.kind
+    }
+
+    /// How long since the last renewal that succeeded was sent; zero on
+    /// SQLite.
+    pub fn age(&self) -> Duration {
+        if self.kind == DatabaseKind::Sqlite {
+            return Duration::ZERO;
+        }
+        let renewed = Duration::from_millis(self.renewed_at.load(Ordering::SeqCst));
+        lease_clock().saturating_sub(renewed)
+    }
+
+    /// Whether the Hub may start work and write: it holds the database,
+    /// renewed within [`STOP_WORK_AFTER`]. The store itself refuses
+    /// writes past then (C56).
+    pub fn can_work(&self) -> bool {
+        !self.is_lost() && self.age() <= STOP_WORK_AFTER
+    }
+
+    /// Whether another holder has the lease.
+    pub fn is_lost(&self) -> bool {
+        *self.lost.borrow()
+    }
+
+    /// Ends with `true` once another holder has the lease.
+    pub fn lost(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.lost.subscribe()
+    }
+
+    /// One renewal. Whether it succeeded.
+    async fn renew(&self) -> bool {
+        let mut guard = self.hold.lock().await;
+        let Some(hold) = guard.as_mut() else {
+            return true;
+        };
+        let was_late = self.age() > STOP_WORK_AFTER;
+        match hold.renew().await {
+            Ok(()) => {
+                self.failing.store(false, Ordering::SeqCst);
+                if let Some(at) = hold.renewed_at() {
+                    self.renewed_at.store(ms(at), Ordering::SeqCst);
+                }
+                if was_late {
+                    tracing::info!(
+                        "the database's lease is renewed again: this Hub starts work and writes \
+                         again"
+                    );
+                }
+                true
+            }
+            Err(StoreError::HeldElsewhere(why)) => {
+                tracing::error!(
+                    "{}: this Hub leaves, and leaves its runs and instances as they are",
+                    with_code(why, ErrorCode::StorageDatabaseInUse)
+                );
+                self.lost.send_replace(true);
+                false
+            }
+            Err(e) => {
+                let age = self.age();
+                let first = !self.failing.swap(true, Ordering::SeqCst);
+                if !was_late && age > STOP_WORK_AFTER {
+                    tracing::error!(
+                        "the database's lease was last renewed {} s ago: this Hub starts no \
+                         work and answers writes 503 until it is renewed; its apps and jobs \
+                         keep running ({e})",
+                        age.as_secs()
+                    );
+                } else if first {
+                    tracing::warn!(
+                        "the database's lease was not renewed: {e}; tried again each second"
+                    );
+                }
+                false
+            }
+        }
+    }
+
+    /// Gives the hold up, on a clean stop: the next Hub starts at once.
+    pub async fn release(&self) {
+        for task in self.lock().drain(..) {
+            task.abort();
+        }
+        if let Some(hold) = self.hold.lock().await.take()
+            && let Err(e) = hold.release().await
+        {
+            tracing::warn!("the database's lease was not given up: {e}");
+        }
+    }
+}
+
+impl Drop for Holding {
+    fn drop(&mut self) {
+        for task in self.lock().drain(..) {
+            task.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn config(dir: &Path) -> HubConfig {
+        HubConfig::parse(&format!(
+            "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8080\"\n\
+             data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
+             [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+             [[interpreters.python]]\nversion = \"3.1\"\npath = \"/nonexistent/python3\"\n\
+             [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n",
+            dir.display()
+        ))
+        .unwrap()
+    }
+
+    async fn opened(config: &HubConfig) -> Result<Opened, String> {
+        let layout = crate::config::layout(config);
+        crate::startup::ensure_layout(&layout).unwrap();
+        open(config, &layout, &holder("test"), Duration::ZERO).await
+    }
+
+    fn kept(config: &HubConfig) -> PathBuf {
+        crate::config::layout(config)
+            .data_dir()
+            .join(INSTALLATION_FILE)
+    }
+
+    use std::path::PathBuf;
+
+    #[test]
+    fn two_ids_differ_and_a_new_database_beside_an_id_are_refused() {
+        let dir = Path::new("/data");
+        let peek = |tables, id: Option<&str>| InstallationPeek {
+            tables,
+            id: id.map(str::to_owned),
+        };
+        assert!(compare_installation(Some("a"), &peek(true, Some("b")), dir).is_err());
+        assert!(compare_installation(Some("a"), &peek(false, None), dir).is_err());
+        assert_eq!(
+            compare_installation(Some("a"), &peek(true, None), dir),
+            Ok(Some("a".to_owned()))
+        );
+        assert_eq!(
+            compare_installation(Some("a"), &peek(true, Some("a")), dir),
+            Ok(None)
+        );
+        assert_eq!(compare_installation(None, &peek(true, None), dir), Ok(None));
+        assert_eq!(
+            compare_installation(None, &peek(false, None), dir),
+            Ok(None)
+        );
+    }
+
+    /// L-3: written whole by a rename, for its owner alone; an empty file
+    /// is refused with what to do.
+    #[test]
+    fn the_id_file_is_written_whole_for_its_owner_and_an_empty_one_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(INSTALLATION_FILE);
+        write_private(&file, "abc\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "abc\n");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(!dir.path().join("installation_id.new").exists());
+        assert_eq!(read_kept(dir.path()), Ok(Some("abc".to_owned())));
+        std::fs::write(&file, "\n").unwrap();
+        let refused = read_kept(dir.path()).unwrap_err();
+        assert!(refused.contains("is empty"), "{refused}");
+        assert!(
+            refused.contains("storage.installation_mismatch"),
+            "{refused}"
+        );
+    }
+
+    /// M-2, C56(6): a database of the release before the installation id
+    /// (an upgrade, or a backup of it restored) takes the id its data
+    /// directory holds; another id is refused before anything is migrated.
+    #[tokio::test]
+    async fn a_restored_database_of_the_previous_release_takes_the_data_directory_s_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let first = opened(&config).await.unwrap();
+        let id = first.store.installation_id().await.unwrap();
+        first.finish().await;
+        assert_eq!(
+            std::fs::read_to_string(kept(&config)).unwrap(),
+            format!("{id}\n")
+        );
+        // The database as the previous release left it.
+        let database = crate::config::layout(&config).database();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&database))
+            .await
+            .unwrap();
+        for undo in [
+            "DROP TABLE installation",
+            "DELETE FROM schema_migrations WHERE number = 20",
+        ] {
+            sqlx::query(undo).execute(&pool).await.unwrap();
+        }
+        pool.close().await;
+        let again = opened(&config).await.unwrap();
+        assert_eq!(again.store.installation_id().await.unwrap(), id);
+        again.finish().await;
+        // Another installation's id is refused, and nothing is migrated.
+        std::fs::write(kept(&config), "another\n").unwrap();
+        let refused = opened(&config).await.err().unwrap();
+        assert!(
+            refused.contains("storage.installation_mismatch"),
+            "{refused}"
+        );
+        // A data directory with an id beside a new database is refused,
+        // and no database is made.
+        std::fs::write(kept(&config), format!("{id}\n")).unwrap();
+        std::fs::remove_file(&database).unwrap();
+        let refused = opened(&config).await.err().unwrap();
+        assert!(refused.contains("the database is new"), "{refused}");
+        assert!(!database.exists(), "a database was made before the check");
+    }
+
+    /// M-6, stage 5 C57(7): a command that writes, and works longer than
+    /// the 20 s the store writes for after a renewal, keeps writing: its
+    /// lease is renewed from the take while it works.
+    #[cfg(feature = "postgres")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_writing_command_that_outlasts_twenty_seconds_keeps_writing() {
+        use openseat_store::repo::LeaseRepo;
+        let Some(server) = openseat_store::testing_postgres::server_or_skip(
+            "a_writing_command_that_outlasts_twenty_seconds_keeps_writing",
+        ) else {
+            return;
+        };
+        let db = server.fresh().await;
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!(
+            "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8080\"\n\
+             data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
+             [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+             [[interpreters.python]]\nversion = \"3.1\"\npath = \"/nonexistent/python3\"\n\
+             [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n{1}",
+            dir.path().display(),
+            db.database_table(&dir.path().join("pg-password")),
+        );
+        let config = HubConfig::parse(&text).unwrap();
+        crate::startup::ensure_layout_for(&crate::config::layout(&config), false).unwrap();
+        let opened = open_for_command(&config, "a-test-command").await.unwrap();
+        let started = std::time::Instant::now();
+        // Past the 20 s a renewal lets the store write for: the lease was
+        // renewed meanwhile, which the age shows at some moment after
+        // them (C58(5): no assertion at one fixed instant).
+        tokio::time::sleep(STOP_WORK_AFTER + Duration::from_secs(1)).await;
+        let mut renewed = false;
+        while started.elapsed() < STOP_WORK_AFTER + Duration::from_secs(15) {
+            if opened.holding.age() < STOP_WORK_AFTER {
+                renewed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            renewed,
+            "the lease was not renewed after {:?}",
+            started.elapsed()
+        );
+        // A write after them succeeds; it is tried again for up to 10 s,
+        // as a command's own write would be after a renewal that failed.
+        let mut last = None;
+        while started.elapsed() < STOP_WORK_AFTER + Duration::from_secs(25) {
+            match opened
+                .store
+                .acquire_lease("probe", "test", 60_000, crate::state::now_ms())
+                .await
+            {
+                Ok(_) => {
+                    last = None;
+                    break;
+                }
+                Err(e) => last = Some(e),
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert!(last.is_none(), "no write after 20 s: {last:?}");
+        assert!(started.elapsed() > STOP_WORK_AFTER);
+        opened.finish().await;
+    }
+}

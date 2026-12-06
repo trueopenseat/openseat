@@ -298,17 +298,25 @@ impl SqliteStore {
     /// The tables, columns, indexes and uniqueness rules of the database,
     /// read from its catalogue. SQLite's own tables are left out.
     pub async fn schema(&self) -> StoreResult<Schema> {
+        describe(&self.readers).await
+    }
+}
+
+/// The description of the database `pool` reads, as
+/// [`SqliteStore::schema`] gives it.
+pub(crate) async fn describe(pool: &SqlitePool) -> StoreResult<Schema> {
+    {
         let names: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM sqlite_schema
              WHERE type = 'table' AND substr(name, 1, 7) <> 'sqlite_'
              ORDER BY name",
         )
-        .fetch_all(&self.readers)
+        .fetch_all(pool)
         .await
         .map_err(map_error)?;
         let mut schema = Schema::default();
         for name in names {
-            let described = table(&self.readers, &name).await?;
+            let described = table(pool, &name).await?;
             schema.tables.insert(name, described);
         }
         // A reference that names no columns refers to the parent's key.

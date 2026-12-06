@@ -17,7 +17,6 @@ use openseat_store::repo::{
     BackendRepo, DeploymentRepo, EventRepo, IntegrationRepo, MailRepo, RebuildRepo, RemainsRepo,
     RunRepo, SpaceRepo, UserRepo,
 };
-use openseat_store::sqlite::SqliteStore;
 use openseat_types::api::rebuilds::{Rebuild, RebuildRequest, RebuildSpaceState, RebuildState};
 use openseat_types::api::runs::RunState;
 use openseat_types::error::{Error, ErrorCode};
@@ -747,10 +746,12 @@ async fn a_move_whose_activation_was_stored_is_finished_and_never_undone() {
     )
     .await;
     hub.fake.write_space_file(space.id, "state.json", "{}");
-    hub.on_the_database(
-        "CREATE TRIGGER refuse_moves BEFORE UPDATE OF backend ON spaces \
-         WHEN NEW.backend IS NOT OLD.backend \
-         BEGIN SELECT RAISE(ABORT, 'the test refuses it'); END",
+    hub.refuse_writes(
+        ("refuse_moves", "the test refuses it"),
+        "UPDATE OF backend",
+        "spaces",
+        Some("NEW.backend IS NOT OLD.backend"),
+        Some("NEW.backend IS DISTINCT FROM OLD.backend"),
     )
     .await;
     let rebuild = hub
@@ -778,7 +779,7 @@ async fn a_move_whose_activation_was_stored_is_finished_and_never_undone() {
     assert_eq!(hub.fake.space_files(space.id), None);
     assert!(!hub.fake.handed_over(space.id));
 
-    hub.on_the_database("DROP TRIGGER refuse_moves").await;
+    hub.allow_writes("refuse_moves", "spaces").await;
     hub.until("the space's record to name `b`", || async {
         hub.clock.advance(Duration::from_secs(61));
         hub.reload(space.id).await.backend.as_deref() == Some("b")
@@ -2735,10 +2736,12 @@ async fn a_finished_move_never_leaves_its_deployment_failed() {
     hub.fake.write_space_file(space.id, "notes.txt", "kept");
     // The step after the activation's write fails: the environment's use
     // is refused once the space is recorded on the target.
-    hub.on_the_database(
-        "CREATE TRIGGER refuse_touch BEFORE UPDATE OF last_used_at ON environments \
-         WHEN EXISTS (SELECT 1 FROM spaces WHERE backend = 'b') \
-         BEGIN SELECT RAISE(ABORT, 'the test refuses it'); END",
+    hub.refuse_writes(
+        ("refuse_touch", "the test refuses it"),
+        "UPDATE OF last_used_at",
+        "environments",
+        Some("EXISTS (SELECT 1 FROM spaces WHERE backend = 'b')"),
+        Some("EXISTS (SELECT 1 FROM spaces WHERE backend = 'b')"),
     )
     .await;
     let rebuild = hub
@@ -2747,7 +2750,7 @@ async fn a_finished_move_never_leaves_its_deployment_failed() {
         .await
         .unwrap();
     let done = ended(&hub, rebuild.id).await;
-    hub.on_the_database("DROP TRIGGER refuse_touch").await;
+    hub.allow_writes("refuse_touch", "environments").await;
     let row = &done.spaces[0];
     assert_eq!(row.state, RebuildSpaceState::Succeeded, "{row:?}");
     let deployment = hub.deployment(row.deployment_id.unwrap()).await;
@@ -2790,6 +2793,10 @@ enum Stop {
     /// The source's hand-over was cut off part-way: the tree is in the
     /// neutral place, its top not given yet (C119).
     HandOverCut,
+    /// The Hub may not work from a moment during the hand-over (C58(2)):
+    /// the hand-over, handed to the backend already, ends, and no step
+    /// begins after it; then the Hub stops.
+    MayNotWorkInHandOver,
 }
 
 /// What the next Hub finds at its start (C119).
@@ -2886,7 +2893,9 @@ fn stopped_at_with(stop: Stop, restart: Restart) -> bool {
             Stop::Stopping | Stop::Draining => {
                 (hub.fake.clone(), "space_data_empty", Some(DRAINING))
             }
-            Stop::HandedOver => (hub.fake.clone(), "hand_over_space", Some(HANDED_OVER)),
+            Stop::HandedOver | Stop::MayNotWorkInHandOver => {
+                (hub.fake.clone(), "hand_over_space", Some(HANDED_OVER))
+            }
             Stop::HandOverCut => {
                 hub.fake.cut_hand_over(space.id);
                 (hub.fake.clone(), "hand_over_space_cut", Some(HANDED_OVER))
@@ -2906,6 +2915,15 @@ fn stopped_at_with(stop: Stop, restart: Restart) -> bool {
         if matches!(stop, Stop::UndoTookBack) {
             b.fake.push_behaviour(Behaviour::ExitsAtStart { code: 1 });
         }
+        // What the Hub asks before work and before each step on a backend
+        // (C57(3), C58(2)): its lease renewed in time.
+        let may_work = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        if matches!(stop, Stop::MayNotWorkInHandOver) {
+            let gate = Arc::clone(&may_work);
+            hub.deployer.gate_starts(Arc::new(move || {
+                gate.load(std::sync::atomic::Ordering::SeqCst)
+            }));
+        }
         let rebuild = hub
             .deployer
             .start_rebuild(admin, to_b(&["sales"]))
@@ -2918,6 +2936,36 @@ fn stopped_at_with(stop: Stop, restart: Restart) -> bool {
         })
         .await;
         match stop {
+            Stop::MayNotWorkInHandOver => {
+                // The lease is not renewed from now on, while the source
+                // hands the space's data over.
+                may_work.store(false, std::sync::atomic::Ordering::SeqCst);
+                hub.fake
+                    .pause_move_operation("hand_over_space", space.id, false);
+                hub.until("the hand-over under way to end", || async {
+                    hub.fake.handed_over(space.id)
+                })
+                .await;
+                for _ in 0..200 {
+                    hub.breathe().await;
+                }
+                hub.clock.advance(Duration::from_secs(60));
+                for _ in 0..200 {
+                    hub.breathe().await;
+                }
+                // No step after it: neither the target's take nor any
+                // step of an undo on the source.
+                assert_eq!(
+                    data_calls(&hub.fake, space.id),
+                    ["empty", "hand_over"],
+                    "a step began on the source while the Hub could not work"
+                );
+                assert!(
+                    data_calls(&b.fake, space.id).is_empty(),
+                    "a step began on the target while the Hub could not work"
+                );
+                assert!(hub.fake.handed_over(space.id));
+            }
             Stop::Stopping => {
                 hub.on_the_database(&format!(
                     "UPDATE rebuild_spaces SET phase = '{STOPPING}' WHERE rebuild_id = '{}'",
@@ -2964,6 +3012,7 @@ fn stopped_at_with(stop: Stop, restart: Restart) -> bool {
             dir,
             layout,
             store,
+            at,
             fake,
             backend,
             clock,
@@ -2976,7 +3025,7 @@ fn stopped_at_with(stop: Stop, restart: Restart) -> bool {
         drop(store);
         let mut opened = None;
         for _ in 0..500 {
-            match SqliteStore::open(&layout.database(), clock.wall_ms()).await {
+            match at.open(clock.wall_ms()).await {
                 Ok(store) => {
                     opened = Some(store);
                     break;
@@ -2987,7 +3036,10 @@ fn stopped_at_with(stop: Stop, restart: Restart) -> bool {
         let host = Host {
             dir,
             layout,
-            store: Arc::new(opened.expect("the stopped Hub lets go of its database")),
+            store: Arc::new(openseat_store::testing_faults::Faulty::new(
+                opened.expect("the stopped Hub lets go of its database"),
+            )),
+            at,
             fake,
             backend,
             clock,
@@ -3180,6 +3232,15 @@ fn a_start_does_not_wait_for_the_operations_of_a_move() {
     assert!(!stopped_at_with(Stop::HandedOver, Restart::OperationWaits));
 }
 
+/// C58(2): a Hub that may not work from a moment during a move's
+/// hand-over lets the hand-over end and begins no step after it; the next
+/// Hub's start finds the move where it stopped and undoes it: the data is
+/// whole, on the source only.
+#[test]
+fn a_move_begins_no_step_while_the_hub_may_not_work_and_the_next_start_recovers_it() {
+    assert!(!stopped_at(Stop::MayNotWorkInHandOver));
+}
+
 /// C114(4): a Hub stopped after an empty source's move made its directory
 /// on the target. The undo leaves no directory there.
 #[test]
@@ -3311,10 +3372,13 @@ async fn a_move_whose_end_cannot_be_stored_stays_held_and_finishes_later() {
         on.sort();
         assert_eq!(on, ["a", "b"]);
 
-        hub.on_the_database(&format!(
-            "CREATE TRIGGER refused BEFORE {refused} ON remains \
-             BEGIN SELECT RAISE(ABORT, 'the store refuses'); END"
-        ))
+        hub.refuse_writes(
+            ("refused", "the store refuses"),
+            refused,
+            "remains",
+            None,
+            None,
+        )
         .await;
         b.fake.pause_move_operation("take_space", space.id, false);
         for _ in 0..200 {
@@ -3324,7 +3388,7 @@ async fn a_move_whose_end_cannot_be_stored_stays_held_and_finishes_later() {
         assert_eq!(hub.deployer.held_moves().len(), 1, "{refused}");
         assert!(hub.events.last("space.moved").is_none(), "{refused}");
 
-        hub.on_the_database("DROP TRIGGER refused").await;
+        hub.allow_writes("refused", "remains").await;
         hub.until("the move to finish", || async {
             hub.clock.advance(Duration::from_secs(5));
             hub.events.last("space.moved").is_some()

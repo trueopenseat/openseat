@@ -4,13 +4,14 @@
 
 use crate::Deployer;
 use crate::util::{internal, remove_tree};
-use openseat_store::model::{Activated, Millis, PurgedVariant, Run, Space, Version};
+use openseat_store::model::{Activated, Millis, Output, PurgedVariant, Run, Space, Version};
 use openseat_store::repo::{Store, StoreResult};
-use openseat_types::api::runs::RunTrigger;
+use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::error::{ErrorCode, Result};
-use openseat_types::id::{OutputId, SpaceId, UserId};
+use openseat_types::id::{OutputId, RunId, SpaceId, UserId};
 use openseat_types::params::ParamDecls;
 use serde_json::json;
+use std::collections::{BTreeMap, HashSet};
 
 /// Why what was kept of a variant was deleted, as `variants.purged` says.
 #[derive(Clone, Copy)]
@@ -75,7 +76,7 @@ impl<S: Store + 'static> Deployer<S> {
     /// with the variant's complete values and no requester (C18). A
     /// variant whose values do not fit the version, which a deployment
     /// refuses before, gets none.
-    fn refresh_runs(&self, space: &Space, version: &Version) -> Vec<Run> {
+    pub(crate) fn refresh_runs(&self, space: &Space, version: &Version) -> Vec<Run> {
         let Some(job) = version.plan.job() else {
             return Vec::new();
         };
@@ -110,10 +111,100 @@ impl<S: Store + 'static> Deployer<S> {
         version: &Version,
     ) -> StoreResult<Activated> {
         let refresh = self.refresh_runs(space, version);
+        self.activate_job_with(space, output, &refresh).await
+    }
+
+    /// As [`Self::activate_job`], with the refresh runs `refresh` made by
+    /// [`Self::refresh_runs`]: the caller keeps them, to find them again
+    /// when the answer is lost (C56(7)).
+    pub(crate) async fn activate_job_with(
+        &self,
+        space: &Space,
+        output: Option<OutputId>,
+        refresh: &[Run],
+    ) -> StoreResult<Activated> {
         self.inner
             .store
-            .activate_job_version_with(space, output, &refresh)
+            .activate_job_version_with(space, output, refresh)
             .await
+    }
+
+    /// What an activation of the job-kind `space` to `version` did, when
+    /// its answer was lost and it was found by reading again (C56(7)),
+    /// rebuilt from what is stored, so that [`Self::after_activation`]
+    /// runs as after an answer: the refresh runs `sent` that are stored,
+    /// the refresh runs of other versions this process waits for that are
+    /// cancelled now, and the outputs of `outputs_before` that are gone, by
+    /// variant: one that is in the settings came back with other values,
+    /// one that is not was beyond those a space keeps.
+    pub(crate) async fn activation_found(
+        &self,
+        space: Space,
+        version: openseat_types::id::VersionId,
+        sent: &[Run],
+        outputs_before: Option<Vec<Output>>,
+    ) -> Activated {
+        let store = &self.inner.store;
+        let mut refresh = Vec::new();
+        for run in sent {
+            if let Ok(Some(stored)) = store.run(run.id).await {
+                refresh.push(stored);
+            }
+        }
+        let tracked: Vec<RunId> = crate::locked(&self.inner.jobs.done)
+            .keys()
+            .copied()
+            .collect();
+        let mut cancelled = Vec::new();
+        for id in tracked {
+            if let Ok(Some(run)) = store.run(id).await
+                && run.space_id == space.id
+                && run.trigger == RunTrigger::Refresh
+                && run.state == RunState::Cancelled
+                && run.version_id != version
+            {
+                cancelled.push(id);
+            }
+        }
+        let mut purged = Vec::new();
+        let mut too_many = Vec::new();
+        if let Some(before) = outputs_before
+            && let Ok(now) = store.list_outputs(space.id).await
+        {
+            let kept: HashSet<OutputId> = now.iter().map(|output| output.id).collect();
+            let mut gone: BTreeMap<String, Vec<OutputId>> = BTreeMap::new();
+            for output in before {
+                if !output.variant.is_empty() && !kept.contains(&output.id) {
+                    gone.entry(output.variant).or_default().push(output.id);
+                }
+            }
+            for (variant, outputs) in gone {
+                let back = space
+                    .settings
+                    .variants
+                    .keys()
+                    .any(|name| name.as_str() == variant);
+                let left = PurgedVariant {
+                    space_id: space.id,
+                    variant,
+                    outputs,
+                };
+                if back {
+                    purged.push(left);
+                } else {
+                    too_many.push(left);
+                }
+            }
+        }
+        Activated {
+            space,
+            refresh,
+            cancelled,
+            gone: Vec::new(),
+            returned: Vec::new(),
+            purged,
+            too_many,
+        }
     }
 
     /// What follows an activation's update: the refresh runs are known to

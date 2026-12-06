@@ -99,6 +99,13 @@ pub(crate) async fn remains_of_cascade(
     if leaving.data_given {
         return Ok(());
     }
+    // The space's id first, as the deletion of a row of its data takes it
+    // (C58(6)): a deletion of the space's last earlier row of data under
+    // way is waited for, and this insert then sees that it is gone, so
+    // that the id is never left being released with no row of its data.
+    if !tx.unguarded() {
+        tx.execute(sql(LOCK_UID_OF_REMAINS).bind(id)).await?;
+    }
     tx.execute(
         sql(
             "INSERT INTO remains (space_id, space_name, backend, kind, item, since, tries,

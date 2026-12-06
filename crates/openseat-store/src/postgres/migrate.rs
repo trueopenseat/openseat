@@ -4,12 +4,13 @@
 //! from the schema's name, so that of two Hubs started at once one
 //! migrates and the other waits and then finds nothing to do.
 
+use super::installation::INSTALLATION_ID;
 use super::tx::{ADVISORY_LOCK, advisory_key};
 use super::{map_error, script, sql};
 use crate::model::Millis;
 use crate::repo::{StoreError, StoreResult};
-use sqlx::Connection;
 use sqlx::postgres::PgConnection;
+use sqlx::{Connection, Executor};
 
 /// The migrations, in order: the baseline holds every SQLite migration up
 /// to its number.
@@ -25,6 +26,10 @@ pub(crate) const MIGRATIONS: &[(i64, &str)] = &[
     (
         19,
         include_str!("../../migrations/postgres/0019_remains.sql"),
+    ),
+    (
+        20,
+        include_str!("../../migrations/postgres/0020_installation.sql"),
     ),
 ];
 
@@ -64,12 +69,35 @@ const LOCK_HOLDER: &str = "SELECT pid FROM pg_locks
       AND objid::bigint = ($1::bigint & 4294967295) AND objsubid = 1
     LIMIT 1";
 
+/// The migration that makes the installation's id (C45).
+pub(crate) const INSTALLATION_MIGRATION: i64 = 20;
+
+/// Gives the installation the id its data directory holds, in the
+/// transaction of [`INSTALLATION_MIGRATION`] (C56).
+const ADOPT_INSTALLATION: &str = "UPDATE installation SET id = $1";
+
 /// Applies the pending migrations, each in its own transaction under the
-/// migration lock.
-pub(crate) async fn migrate(conn: &mut PgConnection, schema: &str, now: Millis) -> StoreResult<()> {
+/// migration lock. `fence` is asked before each commit (C56). `adopt` is
+/// the id the data directory holds: when the migration that makes the
+/// installation's id runs on a schema that had migrations before, the
+/// schema takes it instead of a new one (C56). With `only_new`, what a Hub
+/// does before it holds the lease, nothing is applied to a schema that has
+/// migrations by the time the migration lock is taken (C58(4)).
+pub(crate) async fn migrate(
+    conn: &mut PgConnection,
+    schema: &str,
+    now: Millis,
+    fence: Option<&super::leases::Fence>,
+    adopt: Option<&str>,
+    only_new: bool,
+) -> StoreResult<()> {
     let key = advisory_key(schema, "migrations", "");
+    let mut first = true;
     loop {
-        let mut tx = conn.begin().await.map_err(map_error)?;
+        let mut tx = conn
+            .begin_with(super::tx::BEGIN_WRITING)
+            .await
+            .map_err(map_error)?;
         sql(LOCK_WAIT).execute(&mut *tx).await.map_err(map_error)?;
         sql(SCRIPT_TIME)
             .execute(&mut *tx)
@@ -103,19 +131,119 @@ pub(crate) async fn migrate(conn: &mut PgConnection, schema: &str, now: Millis) 
             .fetch_all(&mut *tx)
             .await
             .map_err(map_error)?;
+        // A schema found empty is looked at again under the migration
+        // lock (C58(4)): one that has migrations by now, made by a Hub
+        // started at the same time, is migrated further only by the Hub
+        // that holds the `hub` lease, never before the lease.
+        if only_new && first && !recorded.is_empty() {
+            tx.rollback().await.map_err(map_error)?;
+            return Ok(());
+        }
+        first = false;
         let Some((number, text)) = next(&recorded)? else {
             tx.rollback().await.map_err(map_error)?;
             return Ok(());
         };
-        script(text).execute(&mut *tx).await.map_err(map_error)?;
+        // Through `Executor` on the connection's own type: `RawSql::execute`,
+        // generic over its executor, makes the future not `Send`.
+        (&mut *tx).execute(script(text)).await.map_err(map_error)?;
+        if number == INSTALLATION_MIGRATION
+            && !recorded.is_empty()
+            && let Some(id) = adopt
+        {
+            sql(ADOPT_INSTALLATION)
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_error)?;
+        }
         sql(RECORD)
             .bind(number)
             .bind(now)
             .execute(&mut *tx)
             .await
             .map_err(map_error)?;
+        if let Some(fence) = fence {
+            fence.check()?;
+            // The server's own check, as every writing transaction ends
+            // (C57(1)); none while no lease is held: a new schema is
+            // migrated before the lease, which lives in it, can exist.
+            if super::leases::read_lease_for_commit(fence, &mut tx)
+                .await
+                .map_err(map_error)?
+                == Some(false)
+            {
+                tx.rollback().await.map_err(map_error)?;
+                return Err(super::leases::not_held_on_the_server());
+            }
+        }
         tx.commit().await.map_err(map_error)?;
     }
+}
+
+/// Whether the schema has no table yet: a new installation, which is
+/// migrated before the `hub` lease can exist (C44).
+pub(crate) async fn is_empty(conn: &mut PgConnection, schema: &str) -> StoreResult<bool> {
+    let tables: i64 = sqlx::query_scalar(TABLES_IN_SCHEMA)
+        .bind(schema)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_error)?;
+    Ok(tables == 0)
+}
+
+const TABLES_IN_SCHEMA: &str = "SELECT count(*) FROM pg_tables WHERE schemaname = $1";
+
+/// Whether the schema has the record of migrations.
+const HAS_RECORD: &str = "SELECT to_regclass('schema_migrations') IS NOT NULL";
+
+const NEWEST: &str = "SELECT max(number) FROM schema_migrations";
+
+/// The newest migration the schema has; `None` for a schema without the
+/// record or with nothing in it.
+pub(crate) async fn applied(conn: &mut PgConnection) -> StoreResult<Option<i64>> {
+    let has: bool = sqlx::query_scalar(HAS_RECORD)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_error)?;
+    if !has {
+        return Ok(None);
+    }
+    sqlx::query_scalar(NEWEST)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_error)
+}
+
+/// Refuses a schema that a newer release migrated.
+pub(crate) async fn refuse_newer(conn: &mut PgConnection) -> StoreResult<()> {
+    if let Some(applied) = applied(conn).await?
+        && applied > SCHEMA_VERSION
+    {
+        return Err(StoreError::Unavailable(format!(
+            "the database is at schema {applied}, and this release knows schema \
+             {SCHEMA_VERSION}: it was written by a newer release"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether the table of the installation's id exists.
+const HAS_INSTALLATION: &str = "SELECT to_regclass('installation') IS NOT NULL";
+
+/// The installation's id, once migration 20 has made it.
+pub(crate) async fn installation_id(conn: &mut PgConnection) -> StoreResult<Option<String>> {
+    let has: bool = sqlx::query_scalar(HAS_INSTALLATION)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_error)?;
+    if !has {
+        return Ok(None);
+    }
+    sqlx::query_scalar(INSTALLATION_ID)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_error)
 }
 
 /// The next migration to apply to a schema that has `recorded`; `None`
@@ -158,6 +286,14 @@ mod tests {
     fn migrations_are_in_order_from_the_baseline() {
         assert!(MIGRATIONS.windows(2).all(|pair| pair[0].0 < pair[1].0));
         assert_eq!(next(&[]).unwrap().map(|(n, _)| n), Some(BASELINE));
+        // Each migration after the baseline follows the one before it
+        // (5.1-C2 added the twentieth), and none follows the last.
+        let mut applied = vec![BASELINE];
+        while let Some((n, _)) = next(&applied).unwrap() {
+            assert_eq!(n, applied.last().unwrap() + 1);
+            applied.push(n);
+        }
+        assert_eq!(applied.last(), Some(&SCHEMA_VERSION));
         // A schema at the baseline takes each later migration, in order.
         let all: Vec<i64> = MIGRATIONS.iter().map(|(n, _)| *n).collect();
         for (at, n) in all.iter().enumerate().skip(1) {

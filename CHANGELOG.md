@@ -6740,6 +6740,354 @@ The `podman` kind after its first review (C134).
     waits for the run's first words before it drops the first Hub, and
     the tests' wait for a run's end allows 60 seconds.
 
+### Stage 5, piece 5.1-C2: the Hub on either database
+
+- The Hub runs on PostgreSQL. With `database.kind = "postgres"` every
+  record is kept there, through `HubStore`, which is the SQLite store or
+  the Postgres store and implements every repository of `Store`. A
+  method missing from either store is a compile error. Every part of the
+  Hub that named the SQLite store now takes `HubStore`; what still reads
+  the SQLite file itself is SQLite-only on purpose: `backup`, and
+  `check`'s reads of a SQLite file.
+- A Hub on PostgreSQL opens in the order of C44: it connects and checks
+  the server, migrates a schema only while it has no table, takes the
+  `hub` lease (waiting up to 35 seconds for another Hub's to run out),
+  and only then migrates a schema that has tables. The lease is timed by
+  the database's clock and renewed every 10 seconds for 30. A Hub that
+  could not renew it for 20 seconds starts no new work and answers 503
+  on `/.openseat-hub/ready`; a Hub that serves exits before its lease
+  runs out. A clean stop gives the lease up.
+- `init-admin`, `rotate-keys`, `backend open` and `backend assign` take
+  the lease as well, and refuse with `storage.database_in_use` while a
+  Hub runs.
+- `/ready` pings the database through the background pool. A write
+  whose answer is lost (`storage.database_unavailable` after the server
+  may have committed) is read again where the Hub must know (C41): a
+  run's end every 5 seconds while the process runs; a run's output, a
+  deployment's lock and its activation up to 12 times, 5 seconds apart.
+- Migration 20, on both databases: the table `installation`, which holds
+  the installation's id. The data directory keeps a copy in
+  `installation_id`, written at the first start that finds none. A data
+  directory and a database of two installations refuse the start with
+  the new code `storage.installation_mismatch`. While `database_moved`
+  is in the data directory, a Hub configured for SQLite refuses to start.
+- `openseat-hub check` on PostgreSQL writes its `database:` lines: the
+  server and its version, TLS, the role and its rights, the schema and
+  its version, the timeouts, the `hub` lease and who holds it. It never
+  writes the password. It warns when the schema grants rights to other
+  roles, and when `session_replication_role` is not `origin` for the
+  role. It reads through a store that neither migrates nor takes the
+  lease, so it can run beside a Hub. The facts of the safeguards are
+  read through `HubStore` on either database.
+- `database.pool_size` is at least 3: one connection for requests, one
+  for background work, and one for the lease.
+- `SSL_CERT_FILE` and `SSL_CERT_DIR` are the one part of the environment
+  that reaches the database connection: the documentation says so, and
+  they are not refused.
+- Documentation: `postgres.md` describes the pool, what an unknown
+  outcome means, and two Hubs on one database. `install.md` has a
+  section on keeping the records in PostgreSQL. `troubleshooting.md` has
+  `storage.installation_mismatch`, and `storage.database_unavailable`,
+  `storage.database_in_use`, `storage.database_moved` and
+  `storage.database_unsupported` say what they mean on PostgreSQL.
+- Tests: with `OPENSEAT_TEST_POSTGRES` set, the Hub, deploy and auth
+  tests run on PostgreSQL, each Hub with a role and a schema of its own
+  in the database `openseat_test_hub`. Without it they run on SQLite and
+  say so. `e2e_postgres` starts real Hubs for the lease, a second Hub, a
+  killed Hub, a database stopped for a while, a black-holed connection,
+  `PG*` variables and `check`'s lines. `unknown_outcome` makes the store
+  commit a write and then answer `Unavailable`. CI runs the Postgres
+  part of the Hub's tests on PostgreSQL 19 for every pull request, and
+  on 15 as well on pushes to `main`.
+- Fixed after the review of piece 5.1-B2:
+  - `purge_gone_variants` on Postgres returns the variants it purged even
+    when a later space fails, so their files are still removed. It fails
+    only when it purged nothing.
+  - A run's end on Postgres keeps the end and its mail when its retry
+    cannot be stored, whatever the error, as on SQLite. Before, an error
+    other than a refused key failed the end, and C41 would have retried
+    it for ever.
+  - `lock_space` on Postgres inserts with `ON CONFLICT (id) DO NOTHING`
+    and reads the row back, as on SQLite.
+  - `put_connection` racing the deletion of its integration answers
+    `InUse`, as on SQLite, not `NotFound`.
+  - The race tests count only a wait on a lock that the held first
+    transaction owns, of the kind its guard takes. Another wait lets the
+    first go on, but does not count as the guard's.
+  - A test on PostgreSQL that finds no server says so, and fails when
+    `OPENSEAT_REQUIRE_POSTGRES=1`.
+
+### Stage 5, piece 5.1-C2: changed after its review
+
+The `hub` lease follows C56, which amends C41 and C44.
+
+- Each process makes a random identity at its start. The lease's holder
+  and the `application_name` of every connection carry it, so two Hubs
+  with the same pid and host name never renew each other's lease.
+- The store fences itself. It counts 20 s from the moment a renewal was
+  sent, on a clock that does not step and goes on while the host
+  sleeps. After that it begins no transaction and sends no `COMMIT`; it
+  answers `storage.database_unavailable` instead. Migrations are fenced
+  as well. A renewal that gets no answer within 5 s drops its
+  connection. The lease is renewed from the moment it is taken,
+  including during migrations and the installation check. Commands that
+  write (`init-admin`, `rotate-keys`, `backend ...`) renew it too.
+- A Hub that cannot renew keeps its apps and jobs running. It starts no
+  work and answers writes with `503`. `/live` and `/ready` stay `200`
+  until `access.max_stale`. The Hub keeps trying, and renews even after
+  the lease ran out, as long as its fencing number is still the one
+  stored. When it finds another holder, it stops at once with
+  `storage.database_in_use` and changes neither runs nor instances. A
+  lease lost while the Hub is starting stops the start.
+- A Hub that takes the lease ends the old holder's sessions. That needs
+  the role to be a member of the old holder's role (the same role is
+  enough) or to hold `pg_signal_backend`. A session it may not end is
+  left alone and logged as a warning. This is help, not a guarantee
+  (see the next section). `postgres.md` describes this.
+- The installation's id:
+  - An upgrade, or a database restored from a backup of the previous
+    release, takes the data directory's id in migration 20's
+    transaction.
+  - A new, empty database beside a data directory that holds an id is
+    refused before anything is migrated.
+  - `installation_id` is written to a new file readable only by its
+    owner, synced, and then renamed into place. An empty file is
+    refused.
+  - The check runs before any migration.
+  - A data directory with `hub.db` and no id is refused for PostgreSQL.
+- Deployments:
+  - A deployment lock whose answer was lost is read again. Ones left
+    unfinished by this node, that no task drives, are ended by
+    housekeeping.
+  - An activation whose answer was lost is recognised by the space's
+    active version alone. What it did (refresh runs, cancelled runs,
+    purged outputs) is rebuilt from what is stored.
+  - Reading a publication again is bounded; a run's end is read again
+    for as long as the database is away. A superseded output counts as
+    published.
+  - A row that cannot be read ends the loop with an error rather than
+    being taken for a database that is away. Mail that may have been
+    written before a lost answer is logged as a warning, not sent
+    again.
+- The SQLite process lock is released at `close`, not when the last
+  clone of the store is dropped, so a Hub stopped in the same process
+  can be opened again at once.
+- The store's own texts for `storage.database_unsupported` and
+  `storage.database_in_use` go to the log. The answer carries a fixed
+  message.
+- Tests:
+  - `e2e_postgres` has a Hub cut off with a job running that writes
+    nothing after 20 s, keeps its job, and leaves once another Hub took
+    the lease.
+  - It also has 60-second losses of the server under load (stopped, and
+    black-holed): a run ends `succeeded` once the server is back, and no
+    row is written twice.
+  - The race tests name the lock's type and query, and fail on a guard
+    they do not know.
+  - `OPENSEAT_SKIP_POSTGRES=1` lets a job without a server pass the
+    sentinel test. CI's `check` job sets it.
+
+### Stage 5, piece 5.1-C2: changed after the review of its fixes
+
+The `hub` lease follows C57, which amends C56(3) and (4).
+
+- Every writing transaction on PostgreSQL, the migrations' included,
+  ends with a read of the lease row. The row is locked for sharing, and
+  the read checks the holder, the fencing number, and an expiry later
+  than the server's clock plus a margin. The margin is the lease's time
+  to live less the 20 s the Hub writes for. The commit follows with
+  nothing in between. When the row does not come back, the transaction
+  is rolled back and answers `storage.database_unavailable`.
+- A take or a renewal waits for the transactions that hold the row,
+  each in its last step. Before that read, a transaction takes the
+  lease's advisory lock, shared; a take, a renewal and a release take it
+  alone. The lock's queue is fair, so a write that comes after a waiting
+  renewal waits behind it, and a stream of writes cannot hold a renewal
+  off. A row lock alone lets new readers past a waiting update. A take
+  that has the row stops every later
+  commit of the holder before. So a lost fail-over, a stepped clock on
+  the server or a paused machine cost refused writes, never two Hubs
+  that both commit. The local deadline stays as the first check.
+  Ending the old holder's sessions stays as help. SQLite needs none of
+  this: its file lock keeps a second process out.
+- A take sent again after its answer was lost finds its own valid
+  lease. It keeps that lease with its fencing number, and neither waits
+  for itself nor names itself as another holder.
+- From 20 s without a renewal, no waiting run starts, no schedule fires
+  and the dispatcher starts no instance, a deployment's candidate
+  included. What runs keeps running and is served. A request that needs
+  an instance waits, or answers `storage.database_unavailable`.
+- A deployment that nothing drives is ended by what is active, at the
+  start and by the housekeeping. One whose version is active is
+  recorded as succeeded, with a note in its log that its end was
+  written late. Only one that activated nothing is failed as
+  interrupted.
+- A deployment's last write is tried again while the database is away,
+  as long as the other readers of C41 wait.
+- Before each new attempt at an activation, the space is read. An
+  earlier attempt that landed is found there and not sent again, so no
+  job's refresh runs are made twice.
+- `database.host`, `name` and `user` are refused when they hold a
+  scheme (`://`), an `@`, an `=` or white space.
+- A session of the holder before that was not ended is logged with its
+  process id, state and role. The log says whether the role may not end
+  it or it did not end within 5 s.
+- `postgres.md` and `troubleshooting.md` say what the server-side check
+  guarantees. They also say that a run's end is read again for as long
+  as the database is away.
+- Tests:
+  - A holder whose local deadline is far away commits nothing once
+    another took the lease. The test moves the server's expiry, and the
+    ending of sessions is switched off.
+  - A take waits for a transaction that has read the lease row.
+  - A write that comes after a waiting renewal waits behind it.
+  - A take sent again keeps the process's own lease.
+  - A renewal during a migration lets the migration commit.
+  - A writing command that works longer than 20 s keeps writing.
+  - The housekeeping ends undriven deployments, with both outcomes.
+  - An activation that landed is found before another is tried.
+  - A moving script's activation is recognised without its backend.
+  - No run and no instance starts while the Hub may not work.
+  - The end-to-end time bounds leave room for a two-core runner.
+
+### Stage 5, piece 5.1-C2: joined with the main line of stage 4
+
+- The installation's migration is now the twentieth,
+  `0020_installation.sql`, on both databases, after `0018_podman.sql`
+  and `0019_remains.sql`. `upgrade.md` describes it.
+- Every write method the main line added runs in a transaction of the
+  Postgres store, which the `hub` lease fences: `allocate_container_uid`,
+  `move_queued_runs`, `record_image`, `forget_images`,
+  `delete_space_leaving`, `insert_remain`, `note_remain_try`,
+  `delete_remain` and `update_rebuild_space_remains`. A new test reads
+  the store's source. It fails when a repository method runs a
+  transaction and is missing from `kinds.rs`, or sends a write outside a
+  transaction.
+- A Hub that finds another holding its database lets go of its runs
+  before it leaves, as at a stop (C136(2)). It stops and removes none.
+- A Hub that may not work builds no held environment again.
+- `check` takes the protections a running Hub recorded only from a
+  SQLite database the configuration names. On PostgreSQL every kind
+  probes again.
+- A run of a stopped backend whose cancel the store refused is named in
+  `admin status` with the store's cause again: an error keeps the cause
+  its message leaves out (P5) for the operator's own surfaces, and never
+  sends it to a caller.
+- Deploy's tests that make the database refuse a write do so on
+  PostgreSQL too, through a trigger in its own syntax.
+
+### Stage 5, piece 5.1-C2: changed after the review of the join
+
+The lease follows C58 (1) to (6).
+
+- A writer that stalls after it read the lease row holds it for at most
+  2 s: the read sets `idle_in_transaction_session_timeout` for its
+  transaction. A take or a renewal that the server cut off waiting is
+  tried again within its own wait.
+- Before each step that changes something on a backend, the set of
+  backends asks whether the Hub may work. While it may not, no step
+  begins: a start, a build, a resolution, the preparation of a space's
+  data, each step of a move, a removal, a heal or a backend's
+  housekeeping. The caller stops where it is, and the next holder of
+  the lease recovers. A step already handed over ends; its result is
+  refused by the store's fence. No mail is sent while writes are
+  refused, and the housekeeping does not run.
+- A database's own words stay out of what a caller and the operator
+  read: an error carries the store's own sentence and the database's
+  code (`SQLSTATE …` or `SQLite code …`). A value SQLite cannot read is
+  named by its column, without the value.
+- Every session of the PostgreSQL pool is read-only. The store's
+  writing transactions, the migrations, the lease and the import of a
+  copy begin with `BEGIN READ WRITE`. A write outside them is refused by
+  the server. An empty schema is looked at again under the migration
+  lock before it is migrated.
+- The lease's tests wait 30 s for locks, and their leases run out no
+  sooner than the margin plus 5 s. No test asserts a fixed instant. The
+  hosted `postgres` job runs the Hub's `database::tests` and runs the
+  lease's tests a second time.
+- A space's container id waits for the deletion of its data row
+  (`LOCK_UID_OF_REMAINS`), so a deleted space's id is never handed out
+  again while its data is being removed.
+- `check` says that it does not read the stored ids on PostgreSQL; a
+  start checks them there.
+- Tests:
+  - A write outside the store's transactions is refused by the server.
+  - A schema migrated after the empty look is not migrated again.
+  - A writer stalled after its lease read stops no renewal and no take.
+  - A move begins no step while the Hub may not work; the next start
+    recovers it.
+  - While the Hub may not work, no step begins on any backend.
+  - A request refused while starts are gated has the one fixed text.
+  - The operator reads only the store's own words.
+  - A deleted space's id waits for the deletion of its data row.
+
+### Stage 5, piece 5.1-D1: moving to PostgreSQL, and backup on PostgreSQL
+
+- `openseat-hub db copy --config <file> --to <file>` copies an
+  installation's SQLite database into the PostgreSQL database of another
+  configuration, while the Hub is stopped (C30, C48, C50). It takes the
+  lock a Hub takes on the SQLite file and reads it read-only in one
+  transaction. It makes a PostgreSQL schema that has no table, and takes
+  the schema's `hub` lease with the holder `db-copy` and renews it.
+  Every table but `leases` and `schema_migrations` is copied by column
+  name, in one transaction. Each table is read back from both sides, and
+  the copy commits only when every count and SHA-256 digest is equal and
+  the lease still holds. The SQLite main file and write-ahead log are
+  hashed before and after, and must not change. On success it writes
+  `<data_dir>/database_moved`.
+- It refuses, before anything is written:
+  - a Hub on the SQLite file, or a Hub holding the target's lease
+    (`storage.database_in_use`);
+  - a source or target at another schema version;
+  - a target with rows;
+  - tables or columns other than those this release copies;
+  - a text with U+0000, a text longer than 1024 bytes in an indexed
+    column, or a flag that is neither 0 nor 1. These name the table, the
+    column and the row's id.
+- The store's copy interface, `openseat_store::copy`:
+  - `TABLES`, the 50 copied tables (52 less `leases` and `schema_migrations`) with their columns, kinds and keys;
+  - `differences`, which compares a schema with the list;
+  - `copy`, which streams rows and compares digests;
+  - `SqliteStore::export` and `PgStore::begin_import`, whose `commit`
+    ends with the read of the lease row that ends every write (C57).
+  `tests/write_fence.rs` names the copy as the one writer outside the
+  repositories and checks its order.
+- A Hub on PostgreSQL compares the data directory's installation id with
+  a schema that has tables only once it holds the lease. So a Hub started
+  on the target during a copy waits for the copy, rather than being
+  refused for the id the target's own migrations made. A new schema is
+  still compared before it is migrated.
+- With `database_moved`, `check` with the old configuration reports
+  `MOVED`, and `db copy` with it refuses, as `serve`, `backup` and
+  `rotate-keys` do.
+- `backup` on PostgreSQL writes the keys, `layout_version` and
+  `database.toml`, the `[database]` table without a secret. It prints
+  the `pg_dump` command for the schema, without a password. `postgres.md`
+  says how to restore with `pg_restore` and a list without the schema's
+  own entry (E-14).
+- `tests/e2e/upgrade.sh` moves the upgraded installation into a
+  PostgreSQL server on the machine with `db copy`, and checks:
+  - the old configuration is refused;
+  - every space answers through the Hub on PostgreSQL.
+  The way back restores the backup on SQLite.
+- Docs: `upgrade.md` (moving to PostgreSQL, step by step), `cli.md`
+  (`db copy`, `backup` on PostgreSQL), `postgres.md` (the copy, backup
+  and restore), `troubleshooting.md`.
+- Tests:
+  - `crates/openseat-store/tests/copy.rs`:
+    - the list is the schema of either database's migrations, and fails
+      on a table or column it does not know;
+    - every conformance database is copied with equal digests, or
+      refused for C39;
+    - an export needs the Hub's lock and changes no file;
+    - the copy commits only under the lease.
+  - `crates/openseat-hub/tests/db_copy.rs`:
+    - a copied installation serves on PostgreSQL with its secret, and
+      its old database is barred;
+    - every refusal leaves the target's tables as they were;
+    - a Hub started during a copy waits for it;
+    - a backup on PostgreSQL restores into a Hub that serves as before.
+
 ### Stage 4, piece 4.3-H: changed after its review (C139)
 
 - **A good output is never lost to a crash (C139(1)).** Finishing a run
@@ -7073,3 +7421,116 @@ The `podman` kind after its first review (C134).
   output of `detect-interpreters --image`.
 - No migration, error code, route or table was added: 139 error codes,
   91 routes, 51 tables, 19 migrations.
+### Stage 5, piece 5.1-D1: joined with the main line of stage 4 (4.3-H)
+
+The main line's pieces 4.3-G and 4.3-H, with their fix rounds, are
+joined into piece 5.1-D1.
+
+- `CHANGELOG.md` and `check.rs` had conflicts. Both sides are kept:
+  `check` lists the backends' notes that cannot be read, and then the
+  database's lines.
+- The main line adds no table, no column, no store method, no error
+  code and no route. The counts stay: 140 error codes, 91 routes, 52
+  tables, 20 migrations.
+- **The finish of a run is behind the work gate** (C58(2)). On the
+  `podman` kind a finish takes the run's output out of its tree, writes
+  the kind's note of the finish and removes the run's trees. On the
+  `process` kind it removes the work tree. A Hub that may not work now
+  does none of this. The run's tree stays as it is, and the Hub that
+  may work (this one once its lease is renewed, or the next holder)
+  finishes the run.
+- The runner tries a finish that keeps an output again. A finish
+  refused because the Hub may not work is not counted as a try, and
+  nothing is said in the run's log for it.
+- The other new backend steps of the main line were already behind the
+  gate: the start of a run (with its tree watches), the removal of a
+  run, and the sweep of the builds' directories (part of the backend's
+  housekeeping).
+- Tests:
+  `a_run_that_ends_while_the_hub_may_not_work_is_finished_once_it_may`
+  (deploy, `jobs`). `while_the_hub_may_not_work_no_step_begins_on_any_backend`
+  (exec, `set`) now also says that the finish of a run does not begin;
+  before the join it said that a finish ran.
+
+### Stage 5, piece 5.1-C2: changed after the review of 5.1-D1 (C59)
+
+The review of 5.1-D1 also read the third lease round. C59 decides each
+point; these are the ones of the lease and the work gate.
+
+- **A Hub that may not work heals nothing** (C59(3)). The heal of a held
+  key when a deployment asks to hold it is now behind the work gate,
+  like every other heal. A heal skipped at a start is said as skipped:
+  `Backends::heal_environments` answers each backend's refusal, never an
+  empty list of failures, and the start's recovery stops there, for the
+  next holder of the lease. (The finish of a run went behind the gate in
+  the join with 4.3-H.)
+- **Only the store's own words** (C59(5)). `admin status` says of a run
+  whose record could not be read the store's composed cause, not the text
+  of the database's error. What a command prints of a database error
+  (`init-admin`, `rotate-keys`, `backend open`, `backend assign`,
+  `db copy`, and a start that is refused) is the composed cause too; the
+  whole text goes to the Hub's log.
+- **Every taker of the lease waits for a stalled writer** (C59(8)). A
+  command, and `db copy`, ask again for up to 5 seconds when the take
+  cannot be answered, as a starting Hub does for up to 35 seconds. A
+  refusal of the role's sign-in or of TLS is said at once, by the Hub
+  too: `StoreError::is_lasting` tells them apart.
+- `tests/write_fence.rs` says what it cannot see: a statement that only
+  locks rows, and a statement built at run time.
+- Tests: `a_held_key_is_not_healed_while_the_hub_may_not_work` (exec,
+  `set`), `while_the_hub_may_not_work_no_step_begins_on_any_backend`
+  (now also the heal at start),
+  `admin_status_says_only_the_store_s_own_words_of_a_run_it_cannot_read`
+  (deploy, `jobs`),
+  `a_refusal_of_the_credentials_is_lasting_and_a_lost_connection_is_not`
+  (store).
+
+### Stage 5, piece 5.1-D1: changed after its review (C59)
+
+- **Never two databases that both start** (C59(1)). `db copy` writes
+  `database_moved` with `state = "pending"` before it commits, and makes
+  it `final` after. It holds the lock on the SQLite file and the target's
+  lease until the marker is final; the SQLite files are hashed before the
+  commit, with the lock still held (`SqliteExport::unchanged`). A Hub on
+  SQLite looks at the marker again once it holds the lock. A pending
+  marker refuses the old configuration as a final one does. It is
+  settled by reading the target under its lease: by `db copy` run again
+  (final when the target holds the installation, and nothing is copied
+  again; otherwise the marker goes and the copy is made), or by a Hub
+  started with the PostgreSQL configuration and the same data directory.
+  The marker now names the installation's id and the target's port.
+- **An unknown commit is said as unknown** (C59(2)). A `COMMIT` whose
+  answer was lost is `CopyError::Unknown`: the message says that the copy
+  may have committed, or not, and to run the command again; the marker
+  stays pending. A commit the server refused removes the pending marker,
+  and says that nothing was committed.
+- **The data directory is compared before a holder is displaced**
+  (C59(4)). On a schema with tables a starting Hub compares the
+  installation's id by a read before it takes the lease, and refuses a
+  data directory of another installation without ending the holder's
+  sessions. Only while the lease's holder is a `db copy`
+  (`PgStore::hub_holder`) does it wait, and compare again under the
+  lease.
+- **A backup holds nothing readable by others and no lease** (C59(6)).
+  The printed `pg_dump` command runs under `umask 077` and leaves out the
+  rows of `leases` (`--exclude-table-data`).
+- **The marker is read strictly** (C59(7)): one that cannot be read, or
+  a dangling link or a directory in its place, refuses with
+  `storage.database_moved` and the reason.
+- **The copy's transaction has no idle limit** (C59(8)) while the source
+  of a large table is read; the commit sets the 2 s of a stalled writer
+  again before it reads the lease.
+- Tests (C59(9)), in the Hub's library, on PostgreSQL:
+  `a_copy_stopped_after_its_commit_leaves_the_old_database_refused`,
+  `a_hub_on_the_target_settles_a_pending_marker`,
+  `a_commit_whose_answer_is_lost_is_settled_by_running_the_copy_again`,
+  `a_lease_lost_during_the_import_commits_nothing_and_leaves_no_marker`,
+  `a_hub_started_during_the_command_s_copy_waits_and_starts_on_the_copy`,
+  `a_hub_of_another_installation_displaces_no_holder`; and
+  `a_marker_that_cannot_be_read_refuses`. In the store:
+  `a_commit_without_an_answer_is_unknown`. `tests/db_copy.rs`: the
+  backup's dump has mode 0600 under a mask of 022, holds no row of
+  `leases`, and the restored Hub waits for no holder; the always-true
+  check of 5 seconds is gone from the test of a Hub started during a
+  copy.
+- Docs: `postgres.md`, `upgrade.md`, `cli.md`, `troubleshooting.md`.

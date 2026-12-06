@@ -4,14 +4,17 @@ Stage 5 lets the Hub keep its records in PostgreSQL instead of SQLite.
 This page says what the server must be, how to prepare it, and what the
 Hub requires of the connection.
 
-**State in this release.** The Hub reads and checks the `[database]`
-table ([configuration.md](./configuration.md#database)) and the files it
-names, and refuses `PG*` variables. It does not run on PostgreSQL yet:
-with `database.kind = "postgres"` it refuses to start, after those checks,
-with `storage.database_unsupported`. It never uses SQLite in its place. A
-later part of stage 5 lets it run on PostgreSQL, and adds the way to move
-an installation from SQLite. Until then, leave `[database]` out, and the
-Hub uses SQLite in `server.data_dir` as before.
+**State in this release.** The Hub runs on PostgreSQL: with
+`database.kind = "postgres"` it keeps every record there, takes the `hub`
+lease (below), and never uses SQLite in its place. An installation on
+SQLite moves with `openseat-hub db copy` ([below](#moving-from-sqlite)),
+and `backup` on PostgreSQL writes the keys and prints the `pg_dump`
+command ([below](#backup-and-restore)). The copy back to SQLite comes in a
+later part of stage 5. A data directory that holds an installation id is
+refused beside a database of another installation or a new one, and a
+data directory with a SQLite database and no installation id is refused
+on PostgreSQL (see [troubleshooting.md](./troubleshooting.md#storageinstallation_mismatch)).
+Without `[database]`, the Hub uses SQLite in `server.data_dir` as before.
 
 ## What the server must be
 
@@ -96,6 +99,260 @@ tcp_keepalives_interval = 10
 tcp_keepalives_count = 6
 ```
 
+### Connections and the pool
+
+`database.pool_size` (16 by default, at least 3) is split: three quarters
+for requests, a fifth (at least one) for background work and the
+readiness ping, and one connection of its own for the `hub` lease. Every
+call ends at `database.statement_timeout` and 5 seconds at the latest; a
+write whose answer is lost then (the server committed, the answer did not
+arrive) is read again: a run's end every 5 seconds for as long as the
+Hub runs, also while the database is away; a run's output, a
+deployment's lock, its activation and its end for up to a minute.
+Other writes give `503` `storage.database_unavailable`, and whether they
+took effect is not known. Only a create under a name the caller chose (a
+user, a group, a space) is refused as a duplicate when it is sent again
+after it took effect; a create whose identifier the Hub makes (a token, a
+deployment, a run request, a session) is not recognised, and sent again
+makes a second one.
+
+## Two Hubs on one database
+
+One Hub at a time uses a database. A Hub takes the `hub` lease when it
+starts, timed by the database's own clock so that the hosts' clocks do
+not matter, and renews it every 10 seconds for 30, from the moment it is
+taken. The lease names the Hub's process by a random identity made at its
+start, beside its pid and host, so that two processes with the same pid
+and host name are never taken for one another; every connection of the
+Hub carries the identity in its `application_name`.
+
+*   **A second Hub** started while the first runs waits up to 35 seconds
+    for the lease and then refuses to start with
+    `storage.database_in_use`, naming the holder (`hub pid … on …`).
+*   **A Hub stopped cleanly** gives the lease up: the next one starts at
+    once.
+*   **A Hub killed** (`SIGKILL`, a crash, a host that went away) keeps the
+    lease until it runs out: a Hub started again within 30 seconds waits
+    for that.
+*   **Every write checks the lease on the server.** Each transaction
+    that changes data, the migrations' included, ends by reading the
+    lease row, locked for sharing, and asks that it still names this Hub
+    and its fencing number and runs out later than the server's own clock
+    plus a margin. Only then is the commit sent; otherwise the
+    transaction is rolled back and answers `503`
+    `storage.database_unavailable`. A Hub that takes the lease changes
+    that row, so it waits for such a transaction to end, and every later
+    one of the Hub before finds another holder. A renewal waits only for
+    the transactions already at that read: one that comes later waits
+    behind the renewal, so a busy Hub still renews in time. A lost fail-over, a
+    stepped clock on the server or a paused machine therefore cost
+    refused writes, never two Hubs that both commit.
+*   **A writer that stalls after that read** holds the lease row for at
+    most 2 seconds: the read sets `idle_in_transaction_session_timeout`
+    for its transaction, and the server ends a session that sends
+    nothing for that long. A take or a renewal waiting behind it is
+    then answered and, when it was cut off, tried again within its own
+    wait.
+*   **Every session of the Hub's pool is read-only**
+    (`default_transaction_read_only = on`). The store's own writing
+    transactions, the migrations and the lease's begin with
+    `BEGIN READ WRITE`; a write sent any other way is refused by the
+    server with SQLSTATE `25006`. The check above is in the store's
+    code; this one is the server's, and catches a write that bypasses
+    the store.
+*   **A Hub cut off from its database** that has not renewed the lease
+    for 20 seconds sends no write any more: it starts no run, fires no
+    schedule, starts no instance and builds no held environment again,
+    and answers writes with `503`
+    `storage.database_unavailable`. Its apps keep
+    serving, sessions hold until `access.max_stale`, running jobs keep
+    running and their ends are recorded when the database is back;
+    `/.openseat-hub/live` and `/.openseat-hub/ready` stay `200` until
+    `access.max_stale` has passed. It keeps asking, and once the database
+    answers and the lease still carries its fencing number, it renews
+    the lease, also after it ran out, and carries on.
+*   **No step on a backend begins while the Hub may not work.** Before
+    each step that changes something on a backend (a start, a build, a
+    resolution, the preparation of a space's data, each step of a move,
+    the finish of a run, a removal, a heal, a backend's housekeeping)
+    the Hub asks whether it may work. When it may not, the step does not
+    begin and what was under way stops where it is, for the next holder
+    of the lease to recover. A run that ended is not finished: its
+    output is not taken and its trees stay, until this Hub may work again
+    or the next holder finishes it. A heal that was skipped is said as
+    skipped, and the start's recovery stops there. A step already handed to a backend ends, and ends before
+    the Hub stops; what the Hub would write of it is refused. No mail is
+    sent while writes are refused. Stops, reads and probes still run.
+*   **A Hub that finds another holder** leaves at once with
+    `storage.database_in_use`, and leaves its runs and instances as they
+    are: it lets go of its runs first, as at a stop, and stops or removes
+    none of them. A second Hub takes the lease only once it has run out by the
+    database's clock, and then ends the sessions of the Hub that held it
+    before. This is help, not the guarantee, which is the check above: it
+    needs the Hub's role to be a member of the role of those sessions,
+    which the same role is, or to have `pg_signal_backend`. Each session
+    not ended is named in the log with its process id and state, and
+    whether the role may not end it or it did not end within 5 seconds.
+    A job
+    of a Hub that was cut off can then run a second time on another host
+    until stage 5.2 bounds it.
+*   **Commands that write** take the lease too, renew it while they
+    work, and refuse with `storage.database_in_use` while a Hub runs:
+    `init-admin`, `rotate-keys`, `backend open` and `backend assign`, and
+    `db copy` on its target. Stop the Hub first. Like a starting Hub, a
+    command asks again for up to 5 seconds when the take cannot be
+    answered (a writer that stalled, a connection lost); a refusal of the
+    role's sign-in or of TLS is said at once.
+*   **What a command prints** of a database error is the store's own
+    words: the kind of failure and the database's code (`SQLSTATE 28P01`,
+    `SQLite code 5`), never the server's, the driver's or SQLite's text.
+    The whole text goes to the Hub's log. `admin status` says the same of
+    a run whose record could not be read.
+*   **Migrations.** A new, empty schema is migrated when the first Hub
+    starts. A schema that has tables is migrated only by the Hub that
+    holds the lease: a newer release started beside a running Hub waits,
+    and never changes the schema under it. An empty schema is looked at
+    again under the migration lock: when another Hub migrated it in the
+    meantime, nothing is applied before the lease is held.
+
+## Moving from SQLite
+
+With the Hub stopped:
+
+```bash
+sudo systemctl stop openseat-hub
+sudo -u openseat openseat-hub db copy --config /etc/openseat/hub.toml \
+    --to /etc/openseat/hub-postgres.toml
+```
+
+`--config` is the configuration of the installation as it is, on SQLite;
+`--to` is the same configuration with a `[database]` table of
+`kind = "postgres"`. The password stays in the file `password_file`
+names; nothing secret is on the command line. [upgrade.md](./upgrade.md#moving-to-postgresql)
+gives the whole move step by step. The copy:
+
+1.  takes the lock a Hub takes on the SQLite file, and refuses with
+    `storage.database_in_use` while a Hub has it open; it reads the file
+    read-only, in one transaction, and hashes the main file and the
+    write-ahead log;
+2.  makes the PostgreSQL schema when it has no table, and takes its `hub`
+    lease with the holder `db-copy`, without waiting: it refuses with
+    `storage.database_in_use` while a Hub holds it, and a Hub started on
+    the schema during the copy waits for it. It renews the lease as a Hub
+    does, and gives it up at the end. When the lease cannot be taken
+    because a writer stalled, it asks again for up to 5 seconds;
+3.  refuses a source or a target at another schema version than the
+    release's, a target with rows (the two counters at their first value,
+    the schema's own installation id and its lease aside), and tables or
+    columns other than those the release copies;
+4.  copies every table but `leases` and `schema_migrations`, by column
+    name, in one PostgreSQL transaction with no statement timeout and its
+    references checked at the end. Ids, revisions, times and sealed
+    secrets are kept as they are, so the same keys must be used. A text
+    with U+0000, a text longer than 1024 bytes in an indexed column, and
+    a flag that is not 0 or 1 are refused, naming the table, the column
+    and the row's id; nothing is written;
+5.  reads every table back from both sides, in the order of its key, and
+    compares the number of rows and a SHA-256 over the values. The
+    transaction has no idle limit while the source's side of a large
+    table is read;
+6.  hashes the SQLite files again: they must not have changed;
+7.  writes `<data_dir>/database_moved` (mode 0600) with `state =
+    "pending"`, the time, the schema version, the installation's id and
+    the target's host, port, database and schema. Then it commits, only
+    when every count and digest is equal, and only while it holds the
+    lease. Then it makes the marker `state = "final"`;
+8.  only then gives up the lock on the SQLite file and the target's
+    lease.
+
+So from before the commit on, a Hub with the old configuration refuses
+to start, and `backup` and `rotate-keys` with it refuse, with
+`storage.database_moved`; `check` reports it. A Hub on SQLite looks at
+the marker again once it holds the lock on the file. A marker that
+cannot be read, or anything but a plain file in its place (a dangling
+link, a directory), is refused in the same way, with the reason.
+
+The installation's id moves with the data: a Hub on PostgreSQL with the
+same data directory finds the id it knows. A copy that fails before its
+commit commits nothing, removes the pending marker, says why, and can be
+run again; it has written nothing to the SQLite file.
+
+**A pending marker** is left when the command stopped between the
+marker and the end (a kill, a lost power supply, a full disk), and when
+the answer to the commit was lost. In the second case the command says
+that the copy may have committed, or not; it never says that nothing was
+committed. A pending marker is settled by reading the target, under its
+lease:
+
+*   run the same `db copy` again. When the target holds this
+    installation, the marker is made final and nothing is copied again.
+    Otherwise the marker is removed and the copy is made;
+*   or start the Hub with the PostgreSQL configuration and the same data
+    directory: it settles the marker the same way before it migrates.
+
+Until it is settled, a Hub with the old configuration refuses to start.
+
+**A Hub started with a data directory of another installation** is
+refused by a read made before it takes the lease, so it does not end the
+sessions of the Hub that holds it, also when that Hub's lease ran out.
+Only while the lease's holder is a `db copy` does a Hub whose
+installation's id differs wait for the lease, and compare the ids again
+once it holds it.
+
+Runs and deployments in progress when the Hub stopped are copied as they
+are, and the first start on PostgreSQL treats them as any start treats
+work a restart interrupted.
+
+## Backup and restore
+
+```bash
+sudo -u openseat openseat-hub backup --config /etc/openseat/hub.toml /var/backups/openseat/2026-12-01
+```
+
+On PostgreSQL `backup` writes, into an empty or absent directory, the
+key files (`keys/`), `layout_version`, and `database.toml`: the
+`[database]` table of the configuration, which holds no secret. Every
+file has mode 0600. The database itself is the server's to copy: the
+command prints the `pg_dump` command that writes `backup.dump` beside
+them, with the server, port, role, database and schema of the
+configuration and no password. Run it as the operator; `pg_dump` asks for
+the role's password, or reads it from the operator's own password file.
+Its version must be the server's or newer. The dump is consistent while
+the Hub runs.
+
+The printed command runs `pg_dump` under `umask 077`, so `backup.dump`
+has mode 0600 too, whatever the shell's mask: it holds every user's data
+and the sealed secrets. Keep it as private as the keys beside it. The
+command leaves out the rows of `leases`: a dump made while the Hub runs
+would otherwise hold that Hub's lease, and a restored Hub would wait for
+a holder that is gone.
+
+To restore, with the Hub stopped:
+
+1.  Make the schema again, empty and owned by the Hub's role, as when the
+    server was [prepared](#preparing-the-server):
+
+    ```sql
+    DROP SCHEMA openseat CASCADE;
+    CREATE SCHEMA openseat AUTHORIZATION openseat_hub;
+    ```
+
+2.  Restore everything but the schema itself, which now exists, as the
+    Hub's role:
+
+    ```bash
+    pg_restore -l backup.dump | grep -v ' SCHEMA - ' > list
+    pg_restore --no-owner --no-privileges --exit-on-error -L list \
+        --host=<host> --username=openseat_hub --dbname=<database> backup.dump
+    ```
+
+3.  Put the key files back into `keys_dir` and `layout_version` into the
+    data directory, as on SQLite ([upgrade.md](./upgrade.md#restore)), and
+    start the Hub.
+
+`tests/db_copy.rs` takes a backup of a Hub on PostgreSQL, restores it this
+way into a new schema, and starts a Hub that serves its space as before.
+
 ## Managed services
 
 A managed PostgreSQL service is expected to work when it offers version 15
@@ -110,10 +367,16 @@ connection pooler must not be used in transaction mode.
     the configuration, a URL, the environment, `~/.pgpass` or the command
     line. `password = "…"` in `[database]` is refused, naming the key and
     not the value.
+*   **No setting from the environment, with one exception.** The
+    system's trusted CAs are read as the TLS library finds them, which
+    honours `SSL_CERT_FILE` and `SSL_CERT_DIR`: a Hub whose environment
+    sets them trusts those CAs for the database as for everything else
+    it connects to. They are documented, not refused; `database.tls_ca_file`
+    adds a CA without changing them.
 *   **No `PG*` variable.** A Hub configured for PostgreSQL refuses to
     start, and every command that opens the database refuses to run
     (`serve`, `check`, `init-admin`, `backup`, `rotate-keys`,
-    `backend open`, `backend assign`), while any of `PGHOST`,
+    `backend open`, `backend assign`, `db copy`), while any of `PGHOST`,
     `PGHOSTADDR`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGPASSFILE`,
     `PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`,
     `PGAPPNAME` or `PGOPTIONS` is set, naming it and never its value. The

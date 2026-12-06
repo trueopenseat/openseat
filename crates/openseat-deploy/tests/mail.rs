@@ -522,6 +522,7 @@ fn clone_host(hub: &Hub) -> Host {
         dir: hub.host.dir.clone(),
         layout: hub.host.layout.clone(),
         store: hub.host.store.clone(),
+        at: hub.host.at.clone(),
         fake: hub.host.fake.clone(),
         backend: hub.host.backend.clone(),
         clock: hub.host.clock.clone(),

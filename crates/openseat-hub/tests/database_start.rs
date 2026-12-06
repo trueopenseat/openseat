@@ -47,8 +47,13 @@ fn configuration(dir: &Path, port: u16, database: &str) -> String {
     )
 }
 
+/// A `[database]` table for PostgreSQL on a local port where nothing
+/// listens: a start that passes the checks is refused when it connects.
 fn postgres(extra: &str) -> String {
-    format!("[database]\nkind = \"postgres\"\nhost = \"db.example.com\"\n{extra}")
+    format!(
+        "[database]\nkind = \"postgres\"\nhost = \"127.0.0.1\"\nport = {}\n{extra}",
+        free_port()
+    )
 }
 
 fn scratch() -> tempfile::TempDir {
@@ -112,11 +117,13 @@ fn each_pg_variable_set_alone_refuses_every_command_that_opens_the_database() {
     // Every command that opens the database, not only `serve`.
     let backup = dir.path().join("backup");
     let backup = backup.to_str().unwrap();
+    let to = config.to_str().unwrap();
     for args in [
         &["check"][..],
         &["init-admin"],
         &["backup", backup],
         &["rotate-keys"],
+        &["db", "copy", "--to", to],
     ] {
         let all = refused(hub(&config, args, &[("PGPASSWORD", SECRET)]));
         assert!(
@@ -127,10 +134,11 @@ fn each_pg_variable_set_alone_refuses_every_command_that_opens_the_database() {
     }
     // Nothing was made in the data directory: no SQLite in its place.
     assert!(!dir.path().join("data/hub.db").exists());
-    // With none set, the start is refused because this release cannot
-    // use PostgreSQL yet, after the checks; it never falls back to SQLite.
+    // With none set, the start passes the checks and is refused because
+    // nothing answers at the database's address (5.1-C2: before it, this
+    // release could not use PostgreSQL); it never falls back to SQLite.
     let all = refused(hub(&config, &["serve"], &[]));
-    assert!(all.contains("cannot use PostgreSQL yet"), "{all}");
+    assert!(all.contains("storage.database_unavailable"), "{all}");
     assert!(!dir.path().join("data/hub.db").exists());
 }
 
@@ -161,11 +169,11 @@ fn a_password_file_others_can_read_and_a_password_in_the_file_are_refused_by_the
             assert!(!all.contains(SECRET), "{all}");
         }
     }
-    // Only its owner may read it: the start goes on to the refusal of
-    // this release, past the file.
+    // Only its owner may read it: the start goes on past the file, to
+    // the connection, which nothing answers.
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
     let all = refused(hub(&config, &["serve"], &[]));
-    assert!(all.contains("cannot use PostgreSQL yet"), "{all}");
+    assert!(all.contains("storage.database_unavailable"), "{all}");
     assert!(!all.contains(SECRET), "{all}");
     // A password in the configuration itself.
     std::fs::write(

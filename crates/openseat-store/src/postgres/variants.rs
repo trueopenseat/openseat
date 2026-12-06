@@ -411,13 +411,28 @@ impl VariantRepo for PgStore {
             )
             .await?;
         let mut purged = Vec::new();
+        let mut failed = None;
         for space in spaces {
-            let mut of_space = with_retry!(self, "purge_gone_variants", |tx| {
+            let done = with_retry!(self, "purge_gone_variants", |tx| {
                 tx.guard_row(sql(LOCK_SPACE).bind(&space)).await?;
                 Ok(End::Commit(purge_space(tx, &space, now, before).await?))
-            })?;
-            purged.append(&mut of_space);
+            });
+            match done {
+                Ok(mut of_space) => purged.append(&mut of_space),
+                // Each space is committed by itself: what the spaces
+                // before it purged is gone from the database, and its
+                // files are the caller's to remove, so it is returned.
+                // The space that failed is tried at the next clean-up
+                // (B2-1 of the review of 5.1-B2).
+                Err(e) => {
+                    tracing::warn!("the gone variants of a space were not purged: {e}");
+                    failed.get_or_insert(e);
+                }
+            }
         }
-        Ok(purged)
+        match failed {
+            Some(e) if purged.is_empty() => Err(e),
+            _ => Ok(purged),
+        }
     }
 }

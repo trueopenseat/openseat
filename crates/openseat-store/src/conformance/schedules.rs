@@ -53,7 +53,7 @@ pub(crate) fn fired(of: &Version, at: i64) -> Run {
     run
 }
 
-pub(crate) async fn stored_version<S: Store>(store: &S, space: &Space) -> Version {
+pub async fn stored_version<S: Store>(store: &S, space: &Space) -> Version {
     let files = bundle(space, "sha256:aaaa");
     store.insert_bundle(&files).await.unwrap();
     store.insert_version(&version(&files)).await.unwrap()

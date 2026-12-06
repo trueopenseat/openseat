@@ -108,6 +108,13 @@ impl SpaceCore {
         if let Some(refused) = &self.refused {
             return self.refusal(refused.code, &refused.message);
         }
+        if !self.ctx.may_start() {
+            // The one fixed text of this code (P5, C47).
+            return self.refusal(
+                ErrorCode::StorageDatabaseUnavailable,
+                openseat_types::error::DATABASE_UNAVAILABLE_MESSAGE,
+            );
+        }
         if let Some(spec) = &self.current
             && self.ctx.held_back(self.space, spec.version_id)
         {
@@ -284,7 +291,8 @@ impl SpaceCore {
                 .any(|i| i.generation == self.generation && i.state == InstanceState::Starting);
             // A space a move holds starts again in a moment: its page
             // waits as for a start (C57).
-            let held = self.ctx.held_back(self.space, spec.version_id);
+            // So does one while the Hub may not work (stage 5, C57(3)).
+            let held = self.ctx.held_back(self.space, spec.version_id) || !self.ctx.may_start();
             if !(on_its_way || held || self.can_grow()) || (!counted && self.waiting() >= limit) {
                 self.page_demand.remove(&key);
                 return done(Acquired::AtCapacity(self.capacity_refusal()));

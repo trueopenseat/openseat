@@ -58,14 +58,15 @@ How the Hub decides its public address:
 Where the Hub keeps its records. Without this table the Hub uses one
 SQLite file in `server.data_dir`, as before stage 5, and nothing changes.
 
-**This release reads and checks the table, but cannot use PostgreSQL
-yet.** With `kind = "postgres"` every command that opens the database
-(`serve`, `check`, `init-admin`, `backup`, `rotate-keys`, `backend open`,
-`backend assign`) makes the checks below and then refuses to start, with
-`storage.database_unsupported`. It never falls back to SQLite. `check`
-stops there too: it does not report on the rest of the configuration
-while `kind = "postgres"`. A later part of stage 5 lets the Hub run on
-PostgreSQL; [postgres.md](./postgres.md) says how to prepare a server.
+With `kind = "postgres"` the Hub keeps its records in PostgreSQL. Every
+command that opens the database (`serve`, `check`, `init-admin`,
+`backup`, `rotate-keys`, `backend open`, `backend assign`) makes the
+checks below first; it never falls back to SQLite. One Hub at a time uses
+a database: [postgres.md](./postgres.md#two-hubs-on-one-database) says
+what a second Hub, and a command that writes while a Hub runs, do. Moving
+an installation from SQLite, and `backup` on PostgreSQL, come in a later
+part of stage 5; [postgres.md](./postgres.md) says how to prepare a
+server.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
@@ -80,13 +81,20 @@ PostgreSQL; [postgres.md](./postgres.md) says how to prepare a server.
 | `tls_ca_file` | path | unset | CA certificates in PEM to trust for the server. They are trusted in addition to the system's CAs, not in their place. The system's CAs are read from the files that `SSL_CERT_FILE` and `SSL_CERT_DIR` in the Hub's environment name when either is set, as OpenSSL does, and from the system's store otherwise. |
 | `tls_client_cert` | path | unset | A client certificate in PEM, X.509 version 3. Give it with `tls_client_key`, or neither. |
 | `tls_client_key` | path | unset | The key of `tls_client_cert`. The file is checked as the password file is. |
-| `pool_size` | number | `16` | Connections in all, from 2 to 1000, the Hub's lease of the database included: one for the lease, and of the rest a fifth for background work and readiness and the others for requests (12, 3 and 1 of 16). The Hub uses at least 3, also when this says 2. |
+| `pool_size` | number | `16` | Connections in all, from 3 to 1000, the Hub's lease of the database included: one for the lease, and of the rest a fifth (at least one) for background work and readiness and the others for requests (12, 3 and 1 of 16). |
 | `connect_timeout` | duration | `"5s"` | How long to wait to connect, and for a free connection. From `"1s"` to `"1h"`, as are the two below. |
 | `statement_timeout` | duration | `"30s"` | Sent to the server at connection. The Hub's own limit on one call is this and 5 seconds. |
 | `lock_timeout` | duration | `"5s"` | Sent to the server at connection: how long a write waits for a lock. |
 
 There is no `password` key: a password written in the table is refused,
-naming the key and not the value. There is no key for a connection
+naming the key and not the value. Nor is a URL or a list of connection
+options: `host`, `name` and `user` are refused when they hold a scheme
+(`://`), an `@`, an `=` or white space, since such a value may carry a
+password, and `check` and the log print them only once they passed. No
+setting of the table is read from
+the environment, with one exception: `SSL_CERT_FILE` and `SSL_CERT_DIR`,
+which choose the system's trusted CAs (see `tls_ca_file`), are honoured
+and not refused. There is no key for a connection
 pooler: poolers in transaction mode are not supported.
 
 **The password file** holds the password and nothing else. One line end

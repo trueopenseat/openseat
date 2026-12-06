@@ -383,7 +383,7 @@ async fn cut_off_builds_are_put_right_before_a_removal_and_at_start() {
     assert_eq!(
         healed
             .iter()
-            .map(|(name, failed)| (name.as_str(), failed.len()))
+            .map(|(name, failed)| (name.as_str(), failed.as_ref().unwrap().len()))
             .collect::<Vec<_>>(),
         [("a", 0), ("b", 0)]
     );
@@ -2313,7 +2313,7 @@ async fn a_key_that_could_not_be_put_right_at_start_is_held_and_healed_at_use() 
     let key = "ef".repeat(32);
     two.a.fail_heals_of(&key, Some(heal_failure()));
     let failed = set.heal_environments().await;
-    assert_eq!(failed[0].1.len(), 1);
+    assert_eq!(failed[0].1.as_ref().unwrap().len(), 1);
     assert_eq!(set.held_environments().len(), 1);
     held(set.start(instance_from(space, version, &key)).await, &key);
 
@@ -2580,4 +2580,122 @@ async fn a_deployment_ended_during_the_first_heal_leaves_the_key_held() {
     build.abort();
     assert!(build.await.unwrap_err().is_cancelled());
     cut_off_and_held(&set, &two, &key).await;
+}
+
+/// Stage 5, C58(2): while the Hub may not work, no step that changes
+/// something on a backend begins; stops, reads and lists still work, and
+/// once the Hub may work again everything begins as before.
+#[tokio::test]
+async fn while_the_hub_may_not_work_no_step_begins_on_any_backend() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let two = Two::new();
+    let set = two.set();
+    let may = Arc::new(AtomicBool::new(true));
+    let asked = may.clone();
+    set.gate_work(Arc::new(move || asked.load(Ordering::SeqCst)));
+    let (space, version) = two.space_on("b");
+    let instance = set.start(instance_spec(space, version)).await.unwrap();
+    let hanging = run_spec(space, version);
+    two.records.set_run(hanging.run_id, version);
+    two.b.push_run_behaviour(RunBehaviour::Hangs);
+    set.start_run(hanging.clone()).await.unwrap();
+    two.b.write_space_file(space, "data", "kept");
+    two.clear();
+
+    may.store(false, Ordering::SeqCst);
+    let unavailable = |result: Result<(), Error>| {
+        let e = result.unwrap_err();
+        assert_eq!(e.code, ErrorCode::StorageDatabaseUnavailable, "{e:?}");
+        assert_eq!(
+            e.message,
+            openseat_types::error::DATABASE_UNAVAILABLE_MESSAGE
+        );
+    };
+    unavailable(set.start(instance_spec(space, version)).await.map(drop));
+    unavailable(set.start_run(run_spec(space, version)).await.map(drop));
+    unavailable(
+        set.prepare(env_spec(space), LogSink::discard())
+            .await
+            .map(drop),
+    );
+    unavailable(set.prepare_space(space).await.map(drop));
+    unavailable(set.space_data_empty(space).await.map(drop));
+    unavailable(set.space_data_empty_on("b", space).await.map(drop));
+    unavailable(set.hand_over_space("b", space).await);
+    unavailable(set.take_space("b", space).await.map(drop));
+    unavailable(set.remove_space(space).await);
+    unavailable(set.remove_hub_socket_dir(&instance.instance_id).await);
+    for (_, result) in set.housekeeping_all().await {
+        unavailable(result);
+    }
+    // A heal skipped is said as skipped, never as nothing to put right
+    // (C59(3)).
+    for (_, result) in set.heal_environments().await {
+        unavailable(result.map(drop));
+    }
+    // Stops, reads and lists begin nothing and still work.
+    set.status(&instance).await.unwrap();
+    assert_eq!(all_listed(&set).await.len(), 1);
+    let r = run_ref(&hanging);
+    set.stop_run(&r, grace()).await.unwrap();
+    // The finish of a run takes its output and removes its trees: it is a
+    // step, and is left for the next holder (merged with 4.3-H, C139(1)).
+    unavailable(set.finish_run(&r, true).await.map(drop));
+    unavailable(set.finish_run(&r, false).await.map(drop));
+    unavailable(set.remove_run(&r).await);
+    set.stop(&instance, grace()).await.unwrap();
+    let begun = |calls: Vec<Call>| {
+        calls
+            .into_iter()
+            .filter(|call| {
+                !matches!(
+                    call,
+                    Call::Status { .. } | Call::List | Call::Stop { .. } | Call::StopRun { .. }
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(begun(two.a.calls()).is_empty(), "{:?}", two.a.calls());
+    assert!(begun(two.b.calls()).is_empty(), "{:?}", two.b.calls());
+
+    // The Hub may work again: the same steps begin.
+    may.store(true, Ordering::SeqCst);
+    set.finish_run(&r, false).await.unwrap();
+    set.remove_run(&r).await.unwrap();
+    assert!(!set.space_data_empty(space).await.unwrap());
+    set.start(instance_spec(space, version)).await.unwrap();
+}
+
+/// C59(3): a held key is not healed while the Hub may not work, also when
+/// its pause has passed and a deployment asks to hold it: the heal is a
+/// step on the backend. Once the Hub may work, the same ask heals it.
+/// Mutation caught: `check_held` heals without asking the work gate.
+#[tokio::test]
+async fn a_held_key_is_not_healed_while_the_hub_may_not_work() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let two = Two::new();
+    let set = two
+        .set()
+        .with_held_pauses(Duration::from_millis(50), Duration::from_millis(50));
+    let may = Arc::new(AtomicBool::new(true));
+    let asked = Arc::clone(&may);
+    set.gate_work(Arc::new(move || asked.load(Ordering::SeqCst)));
+    let key = "ab".repeat(32);
+    two.a.fail_heals_of(&key, Some(heal_failure()));
+    let failed = set.heal_environments().await;
+    assert_eq!(failed[0].1.as_ref().unwrap().len(), 1);
+    two.a.fail_heals_of(&key, None);
+    let healed_before = two.a.healed().len();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    may.store(false, Ordering::SeqCst);
+    let e = set.hold_environment("a", &key).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::StorageDatabaseUnavailable, "{e:?}");
+    assert_eq!(two.a.healed().len(), healed_before, "{:?}", two.a.healed());
+    assert!(set.heal_held().await.is_empty());
+    assert_eq!(set.held_environments().len(), 1);
+
+    may.store(true, Ordering::SeqCst);
+    drop(set.hold_environment("a", &key).await.unwrap());
+    assert!(set.held_environments().is_empty());
 }

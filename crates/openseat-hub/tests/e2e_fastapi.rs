@@ -693,29 +693,40 @@ fn a_fastapi_space_lives_through_deploys_failures_changes_and_a_hub_restart() {
     );
 
     // --- backup: a database another store can open, and the keys ---
-    let backup_dir = hub.dir.path().join("backup");
-    let backup = hub.operator(&["backup", backup_dir.to_str().unwrap()]).ok();
-    assert!(backup.stdout.contains("To restore"), "{}", backup.stdout);
-    assert!(backup_dir.join("keys").read_dir().unwrap().count() >= 2);
-    let copy = backup_dir.join("hub.db");
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let names: Vec<String> = runtime.block_on(async {
-        use openseat_store::repo::UserRepo;
-        let store = openseat_store::sqlite::SqliteStore::open(&copy, 0)
-            .await
-            .expect("the backup opens");
-        let users = store.list_users().await.unwrap();
-        store.close().await;
-        users.into_iter().map(|u| u.name).collect()
-    });
-    for name in ["admin", "alice", "bob"] {
-        assert!(names.iter().any(|n| n == name), "{names:?}");
+    // On Postgres `backup` refuses until 5.1-D1 gives it (C48).
+    if common::on_postgres() {
+        let refused = hub.operator(&["backup", hub.dir.path().join("backup").to_str().unwrap()]);
+        assert_ne!(refused.code, 0);
+        assert!(
+            refused.all().contains("storage.database_unsupported"),
+            "{}",
+            refused.all()
+        );
+    } else {
+        let backup_dir = hub.dir.path().join("backup");
+        let backup = hub.operator(&["backup", backup_dir.to_str().unwrap()]).ok();
+        assert!(backup.stdout.contains("To restore"), "{}", backup.stdout);
+        assert!(backup_dir.join("keys").read_dir().unwrap().count() >= 2);
+        let copy = backup_dir.join("hub.db");
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let names: Vec<String> = runtime.block_on(async {
+            use openseat_store::repo::UserRepo;
+            let store = openseat_store::sqlite::SqliteStore::open(&copy, 0)
+                .await
+                .expect("the backup opens");
+            let users = store.list_users().await.unwrap();
+            store.close().await;
+            users.into_iter().map(|u| u.name).collect()
+        });
+        for name in ["admin", "alice", "bob"] {
+            assert!(names.iter().any(|n| n == name), "{names:?}");
+        }
+        // A second backup does not overwrite the first.
+        assert_ne!(
+            hub.operator(&["backup", backup_dir.to_str().unwrap()]).code,
+            0
+        );
     }
-    // A second backup does not overwrite the first.
-    assert_ne!(
-        hub.operator(&["backup", backup_dir.to_str().unwrap()]).code,
-        0
-    );
 
     // --- logout revokes the token on the server ---
     hub.cli("bob", None, &["logout"], None).ok();
@@ -748,7 +759,9 @@ fn a_fastapi_space_lives_through_deploys_failures_changes_and_a_hub_restart() {
 /// `openseat access visibility public`. The space stays private.
 #[test]
 fn on_process_the_client_is_refused_a_public_space() {
-    if common::mechanism_only("the testing backend refuses a public space") {
+    if common::mechanism_only("the testing backend refuses a public space")
+        || common::safeguards_need_sqlite("the testing backend refuses a public space")
+    {
         return;
     }
     let mut hub = Hub::new().with_safeguards();

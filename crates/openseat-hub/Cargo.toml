@@ -9,11 +9,14 @@ authors.workspace = true
 publish.workspace = true
 
 [features]
-default = ["connect"]
+default = ["connect", "postgres"]
 # The Posit Connect extension (stage 3b): its routes, and the converter of
 # its bundles. Without it the Hub builds and runs as before, and refuses
 # `[extensions.connect] enabled = true` at start.
 connect = ["dep:openseat-ext-connect"]
+# PostgreSQL as the Hub's database (stage 5, C21). Without it a Hub
+# refuses `[database] kind = "postgres"` at start and uses SQLite alone.
+postgres = ["openseat-store/postgres"]
 
 [dependencies]
 openseat-types.workspace = true
@@ -39,7 +42,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["system"] }
 sha2.workspace = true
 tokio = { workspace = true, features = ["net", "signal", "fs", "io-util", "process"] }
 tokio-rustls.workspace = true
@@ -72,6 +75,8 @@ rustls.workspace = true
 # For a database taken back to an older migration, as an upgrade finds it
 # (`tests/upgrade_backends.rs`, `tests/upgrade_safeguards.rs`).
 sqlx.workspace = true
+# A Hub on Postgres when `OPENSEAT_TEST_POSTGRES` names a server (5.1-C2).
+openseat-store = { workspace = true, features = ["testing"] }
 tar.workspace = true
 tempfile.workspace = true
 tokio-tungstenite.workspace = true

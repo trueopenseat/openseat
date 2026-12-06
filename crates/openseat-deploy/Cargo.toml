@@ -30,6 +30,8 @@ tracing.workspace = true
 
 [dev-dependencies]
 openseat-exec = { workspace = true, features = ["test-kind"] }
+# Test stores on Postgres when `OPENSEAT_TEST_POSTGRES` names a server.
+openseat-store = { workspace = true, features = ["testing"] }
 # For a trigger that stands for another writer of the database.
 sqlx.workspace = true
 tempfile.workspace = true

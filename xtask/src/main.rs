@@ -137,6 +137,9 @@ const SOLE_DEPENDENCIES: &[(&str, Allowed)] = &[(
 const TEST_ONLY_FEATURES: &[(&str, &str)] = &[
     ("openseat-auth", "testing"),
     ("openseat-store", "race-hooks"),
+    // Test stores on the server `OPENSEAT_TEST_POSTGRES` names, and the
+    // store that loses answers (5.1-C2).
+    ("openseat-store", "testing"),
     // The `test` kind of backend: a release build does not know it.
     ("openseat-exec", "test-kind"),
     ("openseat-types", "test-kind"),

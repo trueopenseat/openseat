@@ -42,10 +42,10 @@
 
 use crate::state::{App, config_protections};
 use openseat_exec::Capabilities;
+use openseat_store::HubStore;
 use openseat_store::model::ProtectionCheck;
 use openseat_store::model::Space;
 use openseat_store::repo::BackendRepo;
-use openseat_store::sqlite::SqliteStore;
 use openseat_telemetry::Metrics;
 use openseat_types::config::{HubConfig, Protection};
 use openseat_types::event::{Event, EventSink};
@@ -221,7 +221,7 @@ pub struct Stored {
 
 impl Stored {
     /// Counts what the store holds.
-    pub async fn of(store: &SqliteStore) -> Result<Self, String> {
+    pub async fn of(store: &HubStore) -> Result<Self, String> {
         use openseat_store::repo::IntegrationRepo;
         let why = |e: openseat_store::repo::StoreError| {
             format!("what the database holds cannot be read: {e}")
@@ -618,7 +618,7 @@ pub struct Exposure {
 
 impl Exposure {
     /// Reads it from the store.
-    pub async fn of(store: &SqliteStore) -> Result<Self, String> {
+    pub async fn of(store: &HubStore) -> Result<Self, String> {
         use openseat_store::repo::{IntegrationRepo, SpaceRepo};
         let why = |e: openseat_store::repo::StoreError| {
             format!("what the database holds cannot be read: {e}")
@@ -710,7 +710,7 @@ impl Exposure {
 /// when a probe finds one that was not. A probe that did not answer is
 /// not recorded and changes nothing the safeguards read ([`Decided`]).
 pub struct Observer {
-    store: SqliteStore,
+    store: HubStore,
     events: Arc<dyn EventSink>,
     metrics: Option<Metrics>,
     /// The kind of each backend, as the configuration writes it.
@@ -726,7 +726,7 @@ pub struct Observer {
 
 impl Observer {
     pub fn new(
-        store: SqliteStore,
+        store: HubStore,
         events: Arc<dyn EventSink>,
         metrics: Option<Metrics>,
         kinds: HashMap<String, String>,

@@ -165,6 +165,9 @@ pub(crate) struct Inner<S> {
     /// One per space: held by whatever is changing what the space runs.
     gates: Mutex<HashMap<SpaceId, Arc<tokio::sync::Mutex<()>>>>,
     pub running: Mutex<HashMap<DeploymentId, Running>>,
+    /// Deployments this process is taking a space's lock for, until they
+    /// run: the housekeeping leaves them alone (C56(7)).
+    pub locking: Mutex<std::collections::HashSet<DeploymentId>>,
     pub changes: Mutex<BTreeMap<ChangeId, KnownChange>>,
     pub(crate) jobs: runner::Jobs,
     /// Set once the task that looks at schedules was started.
@@ -191,6 +194,9 @@ pub(crate) struct Inner<S> {
     pub(crate) follow_working: watch::Sender<usize>,
     /// The converters of foreign bundles, one per format (stage 3b).
     pub(crate) converters: Mutex<Vec<Arc<dyn openseat_types::foreign::ForeignConverter>>>,
+    /// Asked before a waiting run is started and before the schedules are
+    /// looked at (stage 5, C57(3)).
+    pub(crate) start_gate: std::sync::OnceLock<openseat_dispatch::StartGate>,
     /// Held while held archives are stored, claimed, expired, dropped or
     /// swept, while a deployment takes its space's lock, and while the
     /// clean-up deletes a space without a type (stage 3b). Never taken
@@ -266,6 +272,26 @@ pub(crate) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+impl<S> Deployer<S> {
+    /// Sets what is asked before work starts: while it answers no, no
+    /// waiting run is started, no schedule fires, no mail is sent, the
+    /// dispatcher starts no instance and no step on a backend begins; what
+    /// runs keeps running (stage 5, C57(3), C58(2)). Set once.
+    pub fn gate_starts(&self, gate: openseat_dispatch::StartGate) {
+        self.inner.dispatcher.gate_starts(Arc::clone(&gate));
+        // Every step on a backend asks it too, whoever begins it: a
+        // deployment, a move, a rebuild, a heal, a removal of remains and
+        // each backend's housekeeping (C58(2)).
+        self.inner.backends.gate_work(Arc::clone(&gate));
+        let _ = self.inner.start_gate.set(gate);
+    }
+
+    /// Whether work may start now (stage 5, C57(3)).
+    pub(crate) fn may_start(&self) -> bool {
+        self.inner.start_gate.get().is_none_or(|gate| gate())
+    }
+}
+
 impl<S: Store + 'static> Deployer<S> {
     pub fn new(parts: Parts<S>) -> Self {
         let bundles = Bundles::new(
@@ -291,6 +317,7 @@ impl<S: Store + 'static> Deployer<S> {
                 counters: Counters::default(),
                 gates: Mutex::new(HashMap::new()),
                 running: Mutex::new(HashMap::new()),
+                locking: Mutex::new(std::collections::HashSet::new()),
                 changes: Mutex::new(BTreeMap::new()),
                 jobs: runner::Jobs::new(),
                 scheduler_started: std::sync::atomic::AtomicBool::new(false),
@@ -304,6 +331,7 @@ impl<S: Store + 'static> Deployer<S> {
                 follow_look: tokio::sync::Mutex::new(()),
                 follow_working: watch::channel(0).0,
                 converters: Mutex::new(Vec::new()),
+                start_gate: std::sync::OnceLock::new(),
                 holding: tokio::sync::Mutex::new(()),
                 claimed: foreign::Counts::default(),
                 held_uploads: foreign::Counts::default(),

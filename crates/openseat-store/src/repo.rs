@@ -82,6 +82,36 @@ pub enum StoreError {
     UidOutsideRange(String),
 }
 
+/// How the text of `Unavailable` begins for a stored value that does not
+/// have the form its column must have.
+pub(crate) const CORRUPT: &str = "the database holds an invalid value in";
+/// How the text of `Unavailable` begins when the server refused the role.
+pub(crate) const SIGN_IN_REFUSED: &str = "the server refused the role's sign-in";
+/// How the text of `Unavailable` begins when TLS with the server failed.
+pub(crate) const TLS_FAILED: &str = "TLS with the database failed";
+
+impl StoreError {
+    /// Whether this is a stored value that cannot be read: reading it again
+    /// gives the same answer, unlike a database that is away (C56(7)).
+    pub fn is_corrupt(&self) -> bool {
+        matches!(self, StoreError::Unavailable(why) if why.starts_with(CORRUPT))
+    }
+
+    /// Whether asking again gives the same answer: a stored value that
+    /// cannot be read, the server's refusal of the role's sign-in, or a
+    /// TLS failure (C59(8)). A connection lost or a lock not granted in
+    /// time is not lasting: the stalled writer of C58(1) is ended within
+    /// 2 s.
+    pub fn is_lasting(&self) -> bool {
+        match self {
+            StoreError::Unavailable(why) => {
+                self.is_corrupt() || why.starts_with(SIGN_IN_REFUSED) || why.starts_with(TLS_FAILED)
+            }
+            _ => true,
+        }
+    }
+}
+
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -107,8 +137,100 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
+/// The message of every answer with `storage.database_unavailable`, on
+/// both databases (P5): the cause, which can name a host or a table, goes
+/// to the log only.
+pub const UNAVAILABLE_MESSAGE: &str = openseat_types::error::DATABASE_UNAVAILABLE_MESSAGE;
+
+/// What a caller is told of a database the store refuses to use; the
+/// reason goes to the log.
+pub const UNUSABLE_MESSAGE: &str = "The Hub cannot use its database as it is set up now; the \
+     administrator finds the cause in the Hub's log.";
+
+/// What a caller is told of a database another Hub holds.
+pub const IN_USE_MESSAGE: &str = "Another Hub holds this Hub's database; the administrator finds \
+     the holder in the Hub's log.";
+
+/// Words that end a phrase badly once what followed them is cut off.
+const DANGLING: &[&str] = &[
+    "at", "by", "for", "from", "in", "is", "of", "on", "than", "the", "to", "within", "and",
+];
+
+/// The cause an administrator may read (C58(3)): only what the store
+/// composed itself, the kind of failure and the code the database gave
+/// (`SQLSTATE 55P03`, `SQLite code 5`), never the server's or the driver's
+/// text and never a value. `why` is the text of a [`StoreError`]; the kind
+/// is its opening phrase, cut where the first name, number, quotation or
+/// colon begins, since what follows can be the server's text (a TLS or an
+/// I/O error), a path, a holder or a stored value. The whole text goes to
+/// the log only (P5, C47).
+pub fn composed_cause(why: &str) -> String {
+    let end = why
+        .find(|c: char| !(c.is_ascii_alphabetic() || c == ' ' || c == '\'' || c == '-'))
+        .unwrap_or(why.len());
+    let mut words: Vec<&str> = why[..end].split_whitespace().collect();
+    while words.last().is_some_and(|w| DANGLING.contains(w)) {
+        words.pop();
+    }
+    let mut cause = if words.len() >= 2 {
+        words.join(" ")
+    } else {
+        "a failure the store does not name".to_owned()
+    };
+    // The code, from the store's own words only: before any colon.
+    let own = &why[..why.find(':').unwrap_or(why.len())];
+    if let Some(code) = database_code(own) {
+        cause.push_str(&format!(" ({code})"));
+    }
+    cause
+}
+
+/// The first `SQLSTATE XXXXX` or `SQLite code N` in `text`.
+fn database_code(text: &str) -> Option<String> {
+    for (label, len, valid) in [
+        (
+            "SQLSTATE ",
+            5,
+            (|c: char| c.is_ascii_digit() || c.is_ascii_uppercase()) as fn(char) -> bool,
+        ),
+        ("SQLite code ", 10, |c: char| c.is_ascii_digit()),
+    ] {
+        if let Some(at) = text.find(label) {
+            let code: String = text[at + label.len()..]
+                .chars()
+                .take_while(|c| valid(*c))
+                .take(len)
+                .collect();
+            if !code.is_empty() {
+                return Some(format!("{label}{code}"));
+            }
+        }
+    }
+    None
+}
+
 impl From<StoreError> for Error {
     fn from(e: StoreError) -> Error {
+        match &e {
+            StoreError::Unavailable(why) => {
+                tracing::warn!("the database is unavailable: {why}");
+                return Error::new(ErrorCode::StorageDatabaseUnavailable, UNAVAILABLE_MESSAGE)
+                    .with_cause(composed_cause(why));
+            }
+            // The store's own refusal names schemas, the search path or a
+            // holder: for the log, not for a caller (C56(8)).
+            StoreError::Unsupported(why) => {
+                tracing::warn!("the database cannot be used: {why}");
+                return Error::new(ErrorCode::StorageDatabaseUnsupported, UNUSABLE_MESSAGE)
+                    .with_cause(composed_cause(why));
+            }
+            StoreError::HeldElsewhere(why) => {
+                tracing::warn!("the database is in use: {why}");
+                return Error::new(ErrorCode::StorageDatabaseInUse, IN_USE_MESSAGE)
+                    .with_cause(composed_cause(why));
+            }
+            _ => {}
+        }
         let code = match e {
             StoreError::Conflict | StoreError::InUse => ErrorCode::ConflictRevision,
             StoreError::NameTaken => ErrorCode::ConflictNameTaken,
@@ -1665,7 +1787,10 @@ pub trait VariantRepo: Send + Sync {
     /// record. A variant with output or mail settings, not in the
     /// settings and with no record, which a Hub before the seven days
     /// left, is recorded as gone at `now`. Returns what was deleted; the
-    /// files of the outputs are the caller's to remove.
+    /// files of the outputs are the caller's to remove. A store that
+    /// purges one space at a time returns what it purged even when a
+    /// later space fails, and gives the error only when nothing was
+    /// purged; the space that failed is purged at a later call.
     fn purge_gone_variants(
         &self,
         now: Millis,
@@ -2097,5 +2222,88 @@ mod tests {
             e.message,
             "the value cannot be stored: a text holds the character U+0000"
         );
+    }
+
+    #[test]
+    fn a_value_that_cannot_be_read_is_told_from_a_database_that_is_away() {
+        assert!(StoreError::Unavailable(format!("{CORRUPT} `state`")).is_corrupt());
+        assert!(!StoreError::Unavailable("connection refused".to_owned()).is_corrupt());
+        assert!(!StoreError::Conflict.is_corrupt());
+    }
+
+    /// C59(8): the refusal of the credentials and a TLS failure are not
+    /// asked again; a connection ended or a lock not granted in time is.
+    #[test]
+    fn a_refusal_of_the_credentials_is_lasting_and_a_lost_connection_is_not() {
+        let unavailable = |why: &str| StoreError::Unavailable(why.to_owned());
+        assert!(unavailable(&format!("{SIGN_IN_REFUSED} (SQLSTATE 28P01)")).is_lasting());
+        assert!(unavailable(&format!("{TLS_FAILED}: bad certificate")).is_lasting());
+        assert!(unavailable(&format!("{CORRUPT} `state`")).is_lasting());
+        assert!(!unavailable("the connection was ended (SQLSTATE 57P01)").is_lasting());
+        assert!(
+            !unavailable("a lock was not granted within the lock timeout (SQLSTATE 55P03)")
+                .is_lasting()
+        );
+    }
+
+    #[test]
+    fn a_store_s_refusal_text_does_not_reach_a_caller() {
+        let e = Error::from(StoreError::Unsupported(
+            "the role's search_path is `secret_schema, public`".to_owned(),
+        ));
+        assert_eq!(e.code, ErrorCode::StorageDatabaseUnsupported);
+        assert_eq!(e.message, UNUSABLE_MESSAGE);
+        let e = Error::from(StoreError::HeldElsewhere("hub pid 1 on host-a".to_owned()));
+        assert_eq!(e.code, ErrorCode::StorageDatabaseInUse);
+        assert_eq!(e.message, IN_USE_MESSAGE);
+    }
+
+    #[test]
+    fn the_operator_reads_only_the_store_s_own_words() {
+        let cause = |why: &str| {
+            let e = Error::from(StoreError::Unavailable(why.to_owned()));
+            assert_eq!(e.message, UNAVAILABLE_MESSAGE);
+            e.for_operator()
+        };
+        // The kind of failure and the SQLSTATE; the names after it go.
+        let said = cause("the database refused a statement (SQLSTATE P0001) (key runs_pkey)");
+        assert!(
+            said.ends_with("(the database refused a statement (SQLSTATE P0001))"),
+            "{said}"
+        );
+        assert!(!said.contains("runs_pkey"), "{said}");
+        // The driver's and the server's text stay in the log.
+        let said = cause("TLS with the database failed: certificate for db.example has expired");
+        assert!(said.ends_with("(TLS with the database failed)"), "{said}");
+        let said = cause("the connection failed: Connection refused (os error 111)");
+        assert!(said.ends_with("(the connection failed)"), "{said}");
+        // SQLite's code, without SQLite's text or the trigger's message.
+        let said = cause("SQLite refused a statement (SQLite code 1811): the test refuses it");
+        assert!(
+            said.ends_with("(SQLite refused a statement (SQLite code 1811))"),
+            "{said}"
+        );
+        assert!(!said.contains("the test refuses"), "{said}");
+        // No stored value, no path, no holder.
+        let said = cause(&format!("{CORRUPT} `settings`: `{{\"secret\": 1}}`"));
+        assert!(
+            said.ends_with("(the database holds an invalid value)"),
+            "{said}"
+        );
+        let said = cause("there is no database at /srv/hub/hub.db");
+        assert!(said.ends_with("(there is no database)"), "{said}");
+        let e = Error::from(StoreError::HeldElsewhere(
+            "the `hub` lease is held by `hub pid 1 on host-a` for 20 s more".to_owned(),
+        ));
+        assert!(!e.for_operator().contains("host-a"), "{}", e.for_operator());
+        // A text with no phrase of its own is not passed on either.
+        let said = cause("x: y");
+        assert!(
+            said.ends_with("(a failure the store does not name)"),
+            "{said}"
+        );
+        // The code is read from the store's words, not from what follows.
+        let said = cause("the connection failed: SQLSTATE 12345 in a message");
+        assert!(said.ends_with("(the connection failed)"), "{said}");
     }
 }

@@ -194,6 +194,7 @@ codes! {
     StorageDatabaseInUse => "storage.database_in_use", None, Operator;
     StorageDatabaseMoved => "storage.database_moved", None, Operator;
     StorageDatabaseUnsupported => "storage.database_unsupported", None, Operator;
+    StorageInstallationMismatch => "storage.installation_mismatch", None, Operator;
     // Stage 4, backends.
     BackendUnknown => "backend.unknown", Some(400), Bundle;
     BackendClosed => "backend.closed", Some(409), Caller;
@@ -259,6 +260,11 @@ pub struct Error {
     pub internal: Option<serde_json::Value>,
 }
 
+/// The message of every answer with `storage.database_unavailable`, on
+/// both databases (P5, C47): the cause goes to the log only.
+pub const DATABASE_UNAVAILABLE_MESSAGE: &str = "The Hub cannot reach its database at the \
+    moment. Try again shortly; if this lasts, the administrator finds the cause in the Hub's log.";
+
 impl Error {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
@@ -274,6 +280,34 @@ impl Error {
     pub fn with_detail(mut self, detail: impl Serialize) -> Self {
         self.detail = serde_json::to_value(detail).ok();
         self
+    }
+
+    /// Keeps the cause the message leaves out, such as what the database
+    /// answered (P5), for the operator's own surfaces: never serialised.
+    #[must_use]
+    pub fn with_cause(mut self, cause: impl Into<String>) -> Self {
+        let cause = serde_json::Value::String(cause.into());
+        match &mut self.internal {
+            Some(serde_json::Value::Object(map)) => {
+                map.insert("cause".to_owned(), cause);
+            }
+            _ => self.internal = Some(serde_json::json!({ "cause": cause })),
+        }
+        self
+    }
+
+    /// The cause [`Error::with_cause`] kept.
+    pub fn cause(&self) -> Option<&str> {
+        self.internal.as_ref()?.get("cause")?.as_str()
+    }
+
+    /// The message with its cause, for what only the operator reads (the
+    /// log, `admin status`); a caller is answered the message alone.
+    pub fn for_operator(&self) -> String {
+        match self.cause() {
+            Some(cause) => format!("{} ({cause})", self.message),
+            None => self.message.clone(),
+        }
     }
 }
 
@@ -293,6 +327,21 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    fn a_cause_is_kept_for_the_operator_and_never_serialised() {
+        let error = Error::new(ErrorCode::StorageDatabaseUnavailable, "away")
+            .with_cause("the server refused: table `runs`");
+        assert_eq!(error.cause(), Some("the server refused: table `runs`"));
+        assert_eq!(
+            error.for_operator(),
+            "away (the server refused: table `runs`)"
+        );
+        let text = serde_json::to_string(&error).unwrap();
+        assert!(!text.contains("runs"), "{text}");
+        let plain = Error::new(ErrorCode::StorageDatabaseUnavailable, "away");
+        assert_eq!(plain.for_operator(), "away");
+    }
+
+    #[test]
     fn codes_are_unique_and_well_formed() {
         let mut seen = HashSet::new();
         for code in ErrorCode::ALL {
@@ -307,7 +356,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 139);
+        assert_eq!(seen.len(), 140);
     }
 
     #[test]
@@ -347,6 +396,7 @@ mod tests {
             StorageDatabaseInUse,
             StorageDatabaseMoved,
             StorageDatabaseUnsupported,
+            StorageInstallationMismatch,
         ] {
             assert_eq!(code.http_status(), None);
             assert_eq!(code.fault(), Fault::Operator);

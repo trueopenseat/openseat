@@ -19,6 +19,14 @@ pub(crate) fn io_error(what: &str, err: &io::Error) -> Error {
     }
 }
 
+/// How long a caller waits before it reads again what a write whose
+/// answer was lost (`Unavailable`) may have committed (C41).
+pub(crate) const AFTER_UNAVAILABLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How many times a caller reads again after `Unavailable` before it
+/// gives the error back: a minute, for callers that are not a run's end.
+pub(crate) const REREADS: usize = 12;
+
 /// A fault of the Hub itself that stopped a deployment or a change.
 pub(crate) fn internal(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::DeployInterrupted, message)

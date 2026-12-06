@@ -1,0 +1,589 @@
+//! The store a Hub uses: SQLite or Postgres, chosen by the configuration
+//! (stage 5, piece 5.1-C2).
+//!
+//! [`HubStore`] forwards every method of every repository to the store it
+//! holds. The methods are listed once, in [`forward!`]'s call below: a
+//! method added to a trait and not listed there does not compile.
+
+use crate::hold::LeaseTiming;
+use crate::model::{
+    AccessRule, Address, AddressAdded, Approved, Attachment, AttemptPolicy, AuthCode, Bundle,
+    Change, ChangeState, Connection, ContentSession, Deployment, DeploymentSource, DeploymentState,
+    DeviceCode, DeviceCodeId, DevicePoll, DeviceStart, DeviceStartLimit, EndWrites, EndedRun,
+    Environment, EnvironmentState, Firing, ForeignBundle, Grant, Group, Identity, IdentityId,
+    Integration, Lease, LoginAttempt, LoginReservation, LoginReservations, MailCount, Millis,
+    OutboxRow, Output, Principal, ProviderRecord, Run, SamlCaps, SamlFinish, SamlRequest,
+    ScheduleRow, SealedTokens, Secret, SecretChange, Session, Source, Space, SpaceHub, SpaceMail,
+    StrayUnit, Token, User, Version,
+};
+use crate::model::{Activated, GoneVariant, ImageRow, PurgedVariant, Remain, StoredUid};
+use crate::model::{
+    AtStart, BackendRow, BackendsAtStart, KindClash, ProtectionCheck, RebuildRow, RebuildSpaceRow,
+};
+#[cfg(feature = "postgres")]
+use crate::postgres::{HubLease, PgStore};
+use crate::repo::*;
+use crate::sqlite::{SafeguardFacts, SqliteStore};
+use openseat_types::ErrorCode;
+use openseat_types::api::backends::BackendState;
+use openseat_types::api::integrations::ConnectionState;
+use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
+use openseat_types::api::runs::RunState;
+use openseat_types::event::Event;
+use openseat_types::id::{
+    AddressId, BundleId, ChangeId, ConnectionId, DeploymentId, EnvironmentId, EventId,
+    ForeignBundleId, GrantId, GroupId, IntegrationId, MailId, OutputId, RebuildId, RunId,
+    SessionId, SpaceId, TokenId, UserId, VersionId,
+};
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::net::IpAddr;
+
+/// The database of a Hub.
+#[derive(Clone)]
+pub enum HubStore {
+    Sqlite(SqliteStore),
+    #[cfg(feature = "postgres")]
+    Postgres(PgStore),
+}
+
+/// Which database a [`HubStore`] uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DatabaseKind {
+    Sqlite,
+    Postgres,
+}
+
+impl DatabaseKind {
+    /// `sqlite` or `postgres`, as admin status and `check` say it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DatabaseKind::Sqlite => "sqlite",
+            DatabaseKind::Postgres => "postgres",
+        }
+    }
+}
+
+/// What makes a database one Hub's at a time: on SQLite the lock on the
+/// file, which the store holds while it is open; on Postgres the `hub`
+/// lease (C44), which the holder renews.
+pub enum HubHold {
+    /// SQLite: nothing to renew.
+    File,
+    #[cfg(feature = "postgres")]
+    Lease(HubLease),
+}
+
+impl HubHold {
+    /// Renews the hold. Always succeeds on SQLite.
+    pub async fn renew(&mut self) -> StoreResult<()> {
+        match self {
+            HubHold::File => Ok(()),
+            #[cfg(feature = "postgres")]
+            HubHold::Lease(lease) => lease.renew().await.map(|_| ()),
+        }
+    }
+
+    /// Gives the hold up, on a clean stop.
+    pub async fn release(self) -> StoreResult<()> {
+        match self {
+            HubHold::File => Ok(()),
+            #[cfg(feature = "postgres")]
+            HubHold::Lease(lease) => lease.release().await,
+        }
+    }
+
+    /// Whether it must be renewed: a lease, not a file's lock.
+    pub fn is_lease(&self) -> bool {
+        !matches!(self, HubHold::File)
+    }
+
+    /// When the last take or renewal that succeeded was sent, on
+    /// [`crate::lease_clock`]; `None` for a file's lock.
+    pub fn renewed_at(&self) -> Option<std::time::Duration> {
+        match self {
+            HubHold::File => None,
+            #[cfg(feature = "postgres")]
+            HubHold::Lease(lease) => Some(lease.renewed_at()),
+        }
+    }
+}
+
+impl From<SqliteStore> for HubStore {
+    fn from(store: SqliteStore) -> HubStore {
+        HubStore::Sqlite(store)
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl From<PgStore> for HubStore {
+    fn from(store: PgStore) -> HubStore {
+        HubStore::Postgres(store)
+    }
+}
+
+impl HubStore {
+    /// Which database this is.
+    pub fn kind(&self) -> DatabaseKind {
+        match self {
+            HubStore::Sqlite(_) => DatabaseKind::Sqlite,
+            #[cfg(feature = "postgres")]
+            HubStore::Postgres(_) => DatabaseKind::Postgres,
+        }
+    }
+
+    /// The number of the newest migration this release knows; the same on
+    /// both databases (C45).
+    pub fn schema_version() -> i64 {
+        SqliteStore::schema_version()
+    }
+
+    /// The same store, with its calls on the connections kept for
+    /// background work and readiness (C42). On SQLite the same store.
+    pub fn background(&self) -> HubStore {
+        match self {
+            HubStore::Sqlite(store) => HubStore::Sqlite(store.clone()),
+            #[cfg(feature = "postgres")]
+            HubStore::Postgres(store) => HubStore::Postgres(store.background()),
+        }
+    }
+
+    /// Whether the database answers a query now.
+    pub async fn ping(&self) -> bool {
+        match self {
+            HubStore::Sqlite(store) => store.ping().await,
+            #[cfg(feature = "postgres")]
+            HubStore::Postgres(store) => store.ping().await,
+        }
+    }
+
+    /// Closes the connections.
+    pub async fn close(&self) {
+        match self {
+            HubStore::Sqlite(store) => store.close().await,
+            #[cfg(feature = "postgres")]
+            HubStore::Postgres(store) => store.close().await,
+        }
+    }
+
+    /// The installation's id (C45, C48): made by the migration that
+    /// brought it, and copied with the data when an installation moves.
+    pub async fn installation_id(&self) -> StoreResult<String> {
+        match self {
+            HubStore::Sqlite(store) => store.installation_id().await,
+            #[cfg(feature = "postgres")]
+            HubStore::Postgres(store) => store.installation_id().await,
+        }
+    }
+
+    /// The events of a space after `after`, oldest first, from `since` on:
+    /// for reading a log forward and for following it.
+    pub async fn list_events_after(
+        &self,
+        space: SpaceId,
+        after: Option<EventId>,
+        since: Option<Millis>,
+        limit: u32,
+    ) -> StoreResult<Vec<Event>> {
+        match self {
+            HubStore::Sqlite(store) => store.list_events_after(space, after, since, limit).await,
+            #[cfg(feature = "postgres")]
+            HubStore::Postgres(store) => store.list_events_after(space, after, since, limit).await,
+        }
+    }
+
+    /// Makes the database this process's alone: on SQLite the store holds
+    /// the lock on the file already; on Postgres the `hub` lease is taken
+    /// for `holder` as `timing` says, by the database's clock, or
+    /// [`StoreError::HeldElsewhere`] (C44, C56).
+    pub async fn hold_hub(&self, holder: &str, timing: LeaseTiming) -> StoreResult<HubHold> {
+        match self {
+            HubStore::Sqlite(_) => {
+                let _ = (holder, timing);
+                Ok(HubHold::File)
+            }
+            #[cfg(feature = "postgres")]
+            HubStore::Postgres(store) => store.hold_hub(holder, timing).await.map(HubHold::Lease),
+        }
+    }
+
+    /// What the safeguards of stage 4 count (C50): integrations, users'
+    /// connections, secrets, the spaces that hold secrets with their
+    /// backend, and what each backend last established. Read through the
+    /// repositories, so the same on both databases.
+    pub async fn safeguard_facts(&self) -> StoreResult<SafeguardFacts> {
+        let secrets = self.list_all_secrets().await?;
+        let mut secret_spaces: Vec<(String, Option<String>)> = self
+            .list_spaces()
+            .await?
+            .into_iter()
+            .filter(|space| secrets.iter().any(|secret| secret.space_id == space.id))
+            .map(|space| (space.name.as_str().to_owned(), space.backend.clone()))
+            .collect();
+        secret_spaces.sort();
+        let mut checks = Vec::new();
+        for backend in self.backends().await? {
+            if let Some(check) = self.protections(&backend.name).await? {
+                checks.push(check);
+            }
+        }
+        checks.sort_by(|a, b| a.backend.cmp(&b.backend));
+        let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        Ok(SafeguardFacts {
+            integrations: count(self.list_integrations().await?.len()),
+            connections: count(self.list_connections().await?.len()),
+            secrets: count(secrets.len()),
+            secret_spaces,
+            checks,
+        })
+    }
+}
+
+/// One forwarding method per trait method: the store held answers.
+macro_rules! forward {
+    ($( $repo:ident {
+        $( fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $out:ty; )*
+    } )*) => {
+        $( impl $repo for HubStore {
+            $( fn $name(&self $(, $arg: $ty)*) -> impl Future<Output = $out> + Send {
+                async move {
+                    match self {
+                        HubStore::Sqlite(store) => <SqliteStore as $repo>::$name(store $(, $arg)*).await,
+                        #[cfg(feature = "postgres")]
+                        HubStore::Postgres(store) => <PgStore as $repo>::$name(store $(, $arg)*).await,
+                    }
+                }
+            } )*
+        } )*
+        $( #[cfg(feature = "testing")]
+        impl $repo for crate::testing_faults::Faulty {
+            $( fn $name(&self $(, $arg: $ty)*) -> impl Future<Output = $out> + Send {
+                async move {
+                    let answer = <HubStore as $repo>::$name(&self.inner $(, $arg)*).await;
+                    self.after(stringify!($name), answer)
+                }
+            } )*
+        } )*
+    };
+}
+
+forward! {
+    UserRepo {
+        fn insert_user(user: &User) -> StoreResult<()>;
+        fn user(id: UserId) -> StoreResult<Option<User>>;
+        fn user_by_name(name: &str) -> StoreResult<Option<User>>;
+        fn user_number(id: UserId) -> StoreResult<Option<i64>>;
+        fn list_users() -> StoreResult<Vec<User>>;
+        fn list_users_numbered() -> StoreResult<Vec<(User, Option<i64>)>>;
+        fn update_user(user: &User) -> StoreResult<User>;
+        fn delete_user(id: UserId, revision: i64) -> StoreResult<()>;
+    }
+    GroupRepo {
+        fn insert_group(group: &Group) -> StoreResult<()>;
+        fn group(id: GroupId) -> StoreResult<Option<Group>>;
+        fn group_by_name(name: &str) -> StoreResult<Option<Group>>;
+        fn list_groups() -> StoreResult<Vec<Group>>;
+        fn update_group(group: &Group) -> StoreResult<Group>;
+        fn delete_group(id: GroupId, revision: i64) -> StoreResult<()>;
+        fn add_group_member(group: GroupId, user: UserId, now: Millis) -> StoreResult<()>;
+        fn remove_group_member(group: GroupId, user: UserId) -> StoreResult<()>;
+        fn set_group_members(group: GroupId, users: &[UserId], now: Millis) -> StoreResult<()>;
+        fn list_group_members(group: GroupId) -> StoreResult<Vec<User>>;
+        fn list_groups_of_user(user: UserId) -> StoreResult<Vec<Group>>;
+        fn set_groups_of_user_from(user: UserId, source: &str, groups: &[GroupId], now: Millis) -> StoreResult<()>;
+        fn insert_identity(identity: &Identity) -> StoreResult<()>;
+        fn identity_by_subject(provider: &str, subject: &str) -> StoreResult<Option<Identity>>;
+        fn list_identities(user: UserId) -> StoreResult<Vec<Identity>>;
+        fn delete_identity(id: IdentityId) -> StoreResult<()>;
+    }
+    ProviderRepo {
+        fn provider_record(provider_id: &str) -> StoreResult<Option<ProviderRecord>>;
+        fn record_provider(provider_id: &str, issuer: &str, now: Millis) -> StoreResult<ProviderRecord>;
+        fn list_provider_records() -> StoreResult<Vec<ProviderRecord>>;
+        fn insert_device_code(code: &DeviceCode) -> StoreResult<()>;
+        fn device_code(id: DeviceCodeId) -> StoreResult<Option<DeviceCode>>;
+        fn device_code_by_user_code(user_code_hash: &str) -> StoreResult<Option<DeviceCode>>;
+        fn start_device_code(code: &DeviceCode, now: Millis, limit: DeviceStartLimit) -> StoreResult<DeviceStart>;
+        fn decide_device_code(id: DeviceCodeId, user: UserId, approved_scopes: Option<&[String]>, signed_in_at: Option<Millis>, now: Millis) -> StoreResult<Option<DeviceCode>>;
+        fn poll_device_code(device_code_hash: &str, now: Millis, min_interval: Millis) -> StoreResult<DevicePoll>;
+        fn delete_expired_device_codes(now: Millis) -> StoreResult<u64>;
+    }
+    TokenRepo {
+        fn insert_token(token: &Token) -> StoreResult<()>;
+        fn token(id: TokenId) -> StoreResult<Option<Token>>;
+        fn token_by_hash(hash: &str) -> StoreResult<Option<Token>>;
+        fn list_tokens(user: Option<UserId>) -> StoreResult<Vec<Token>>;
+        fn touch_token(id: TokenId, now: Millis) -> StoreResult<()>;
+        fn delete_token(id: TokenId) -> StoreResult<()>;
+        fn delete_tokens_of_user(user: UserId) -> StoreResult<u64>;
+        fn connect_key_known(hash: &str) -> StoreResult<bool>;
+        fn delete_expired_tokens(now: Millis) -> StoreResult<u64>;
+        fn login_attempt(user_name: &str, client_addr: IpAddr) -> StoreResult<Option<LoginAttempt>>;
+        fn put_login_attempt(attempt: &LoginAttempt) -> StoreResult<LoginAttempt>;
+        fn reserve_login_attempt(user_name: &str, client_addr: IpAddr, now: Millis, policy: AttemptPolicy) -> StoreResult<LoginReservation>;
+        fn delete_login_attempt(user_name: &str, client_addr: IpAddr) -> StoreResult<()>;
+        fn delete_passed_login_attempts(now: Millis) -> StoreResult<u64>;
+    }
+    SessionRepo {
+        fn insert_session(session: &Session) -> StoreResult<()>;
+        fn session(id: SessionId) -> StoreResult<Option<Session>>;
+        fn session_by_hash(value_hash: &str) -> StoreResult<Option<Session>>;
+        fn touch_session(id: SessionId, last_seen_at: Millis, expires_at: Millis) -> StoreResult<()>;
+        fn delete_session(id: SessionId) -> StoreResult<()>;
+        fn delete_sessions_of_user(user: UserId, keep: Option<SessionId>) -> StoreResult<u64>;
+        fn delete_expired_sessions(now: Millis) -> StoreResult<u64>;
+        fn insert_content_session(session: &ContentSession) -> StoreResult<()>;
+        fn content_session_by_hash(value_hash: &str) -> StoreResult<Option<ContentSession>>;
+        fn content_session(id: crate::model::ContentSessionId) -> StoreResult<Option<ContentSession>>;
+        fn delete_content_sessions_of_space(space: SpaceId) -> StoreResult<u64>;
+        fn delete_expired_content_sessions(now: Millis) -> StoreResult<u64>;
+        fn insert_auth_code(code: &AuthCode) -> StoreResult<()>;
+        fn auth_code_by_hash(code_hash: &str) -> StoreResult<Option<AuthCode>>;
+        fn use_auth_code(code_hash: &str, now: Millis) -> StoreResult<Option<AuthCode>>;
+        fn delete_expired_auth_codes(now: Millis) -> StoreResult<u64>;
+    }
+    ForeignBundleRepo {
+        fn put_foreign_bundle(bundle: &ForeignBundle, keep: &[ForeignBundleId], max: usize) -> StoreResult<Vec<ForeignBundle>>;
+        fn foreign_bundle(id: ForeignBundleId) -> StoreResult<Option<ForeignBundle>>;
+        fn held_foreign_bundles(space: SpaceId) -> StoreResult<Vec<ForeignBundle>>;
+        fn list_foreign_bundles() -> StoreResult<Vec<ForeignBundle>>;
+        fn delete_foreign_bundle(id: ForeignBundleId) -> StoreResult<bool>;
+    }
+    SpaceRepo {
+        fn insert_space(space: &Space) -> StoreResult<()>;
+        fn space(id: SpaceId) -> StoreResult<Option<Space>>;
+        fn space_by_name(name: &str) -> StoreResult<Option<Space>>;
+        fn list_spaces() -> StoreResult<Vec<Space>>;
+        fn update_space(space: &Space) -> StoreResult<Space>;
+        fn delete_space(id: SpaceId, revision: i64) -> StoreResult<()>;
+        fn delete_space_cascade(id: SpaceId, revision: i64) -> StoreResult<()>;
+        fn container_uid(space: SpaceId) -> StoreResult<Option<u32>>;
+        fn allocate_container_uid(space: SpaceId, first: u32, last: u32) -> StoreResult<Option<u32>>;
+        fn container_uids() -> StoreResult<Vec<StoredUid>>;
+    }
+    AddressRepo {
+        fn addresses_of_space(space: SpaceId) -> StoreResult<Vec<Address>>;
+        fn address(id: AddressId) -> StoreResult<Option<Address>>;
+        fn address_by_value(value: &str) -> StoreResult<Option<Address>>;
+        fn insert_address(alias: &Address, limit: u32) -> StoreResult<AddressAdded>;
+        fn delete_address(space: SpaceId, value: &str, now: Millis) -> StoreResult<Option<Address>>;
+        fn set_primary_address(space: SpaceId, value: &str, now: Millis) -> StoreResult<Option<Address>>;
+    }
+    AccessRepo {
+        fn list_access_rules(space: SpaceId) -> StoreResult<Vec<AccessRule>>;
+        fn list_access_rules_of_user(user: UserId) -> StoreResult<Vec<AccessRule>>;
+        fn put_access_rule(rule: &AccessRule) -> StoreResult<()>;
+        fn delete_access_rule(space: SpaceId, principal: Principal) -> StoreResult<()>;
+        fn replace_access_rules(space: SpaceId, rules: &[AccessRule]) -> StoreResult<()>;
+        fn secret(space: SpaceId, name: &str) -> StoreResult<Option<Secret>>;
+        fn list_secrets(space: SpaceId) -> StoreResult<Vec<Secret>>;
+        fn change_secret(space: SpaceId, change: &SecretChange, now: Millis) -> StoreResult<i64>;
+        fn change_secrets(space: SpaceId, changes: &[SecretChange], now: Millis) -> StoreResult<i64>;
+    }
+    DeploymentRepo {
+        fn insert_bundle(bundle: &Bundle) -> StoreResult<()>;
+        fn bundle(id: BundleId) -> StoreResult<Option<Bundle>>;
+        fn bundle_by_hash(space: SpaceId, content_hash: &str) -> StoreResult<Option<Bundle>>;
+        fn list_bundles(space: SpaceId) -> StoreResult<Vec<Bundle>>;
+        fn delete_bundle(id: BundleId) -> StoreResult<()>;
+        fn lock_space(deployment: &Deployment) -> StoreResult<()>;
+        fn deployment(id: DeploymentId) -> StoreResult<Option<Deployment>>;
+        fn list_deployments(space: SpaceId, before: Option<DeploymentId>, limit: u32) -> StoreResult<Vec<Deployment>>;
+        fn list_unfinished_deployments() -> StoreResult<Vec<Deployment>>;
+        fn update_deployment(deployment: &Deployment, expected: DeploymentState) -> StoreResult<Deployment>;
+        fn insert_change(change: &Change) -> StoreResult<()>;
+        fn change(id: ChangeId) -> StoreResult<Option<Change>>;
+        fn list_changes(space: SpaceId, before: Option<ChangeId>, limit: u32) -> StoreResult<Vec<Change>>;
+        fn list_unfinished_changes() -> StoreResult<Vec<Change>>;
+        fn update_change(change: &Change, expected: ChangeState) -> StoreResult<Change>;
+        fn insert_version(version: &Version) -> StoreResult<Version>;
+        fn version(id: VersionId) -> StoreResult<Option<Version>>;
+        fn version_by_number(space: SpaceId, number: i64) -> StoreResult<Option<Version>>;
+        fn list_versions(space: SpaceId) -> StoreResult<Vec<Version>>;
+        fn delete_version(id: VersionId, now: Millis) -> StoreResult<()>;
+    }
+    EnvironmentRepo {
+        fn insert_environment(environment: &Environment) -> StoreResult<()>;
+        fn environment(id: EnvironmentId) -> StoreResult<Option<Environment>>;
+        fn environment_by_key(key: &str) -> StoreResult<Option<Environment>>;
+        fn list_environments_in_state(state: EnvironmentState) -> StoreResult<Vec<Environment>>;
+        fn list_environments_unused_since(cutoff: Millis) -> StoreResult<Vec<Environment>>;
+        fn set_environment_state(id: EnvironmentId, revision: i64, state: EnvironmentState, size: Option<i64>, now: Millis) -> StoreResult<Environment>;
+        fn touch_environment(id: EnvironmentId, now: Millis) -> StoreResult<()>;
+        fn delete_environment(id: EnvironmentId, revision: i64) -> StoreResult<()>;
+    }
+    LeaseRepo {
+        fn acquire_lease(name: &str, holder: &str, ttl: Millis, now: Millis) -> StoreResult<Option<Lease>>;
+        fn release_lease(name: &str, holder: &str, now: Millis) -> StoreResult<()>;
+    }
+    EventRepo {
+        fn insert_events(events: &[Event]) -> StoreResult<()>;
+        fn list_events(space: Option<SpaceId>, before: Option<EventId>, limit: u32) -> StoreResult<Vec<Event>>;
+        fn delete_events_before(cutoff: Millis) -> StoreResult<u64>;
+    }
+    RunRepo {
+        fn insert_run(run: &Run) -> StoreResult<()>;
+        fn run(id: RunId) -> StoreResult<Option<Run>>;
+        fn list_runs(space: SpaceId, before: Option<RunId>, limit: u32) -> StoreResult<Vec<Run>>;
+        fn list_unfinished_runs() -> StoreResult<Vec<Run>>;
+        fn list_unfinished_runs_of(space: SpaceId) -> StoreResult<Vec<Run>>;
+        fn update_run(run: &Run, expected: RunState) -> StoreResult<Run>;
+        fn prune_runs(space: SpaceId, keep: u32, now: Millis) -> StoreResult<Vec<RunId>>;
+        fn set_deployment_run(deployment: DeploymentId, run: RunId) -> StoreResult<()>;
+        fn insert_output(output: &Output) -> StoreResult<()>;
+        fn output(id: OutputId) -> StoreResult<Option<Output>>;
+        fn list_outputs(space: SpaceId) -> StoreResult<Vec<Output>>;
+        fn current_output(space: SpaceId, variant: &str) -> StoreResult<Option<Output>>;
+        fn publish_output(output: OutputId, now: Millis) -> StoreResult<bool>;
+        fn activate_job_version(space: &Space, output: Option<OutputId>) -> StoreResult<Space>;
+        fn activate_job_version_with(space: &Space, output: Option<OutputId>, refresh: &[Run]) -> StoreResult<Activated>;
+        fn delete_output(id: OutputId) -> StoreResult<()>;
+        fn put_stray_unit(unit: &StrayUnit, now: Millis) -> StoreResult<()>;
+        fn stray_units(space: SpaceId, now: Millis) -> StoreResult<Vec<StrayUnit>>;
+        fn delete_stray_unit(run: RunId) -> StoreResult<()>;
+    }
+    IntegrationRepo {
+        fn insert_integration(integration: &Integration) -> StoreResult<()>;
+        fn integration(id: IntegrationId) -> StoreResult<Option<Integration>>;
+        fn integration_by_name(name: &str) -> StoreResult<Option<Integration>>;
+        fn list_integrations() -> StoreResult<Vec<Integration>>;
+        fn update_integration(integration: &Integration, scopes_changed: bool, now: Millis) -> StoreResult<Integration>;
+        fn delete_integration(id: IntegrationId) -> StoreResult<Vec<Connection>>;
+        fn count_connections(integration: IntegrationId) -> StoreResult<u64>;
+        fn connection(user: UserId, integration: IntegrationId) -> StoreResult<Option<Connection>>;
+        fn connection_by_id(id: ConnectionId) -> StoreResult<Option<Connection>>;
+        fn list_connections_of_user(user: UserId) -> StoreResult<Vec<Connection>>;
+        fn list_connections() -> StoreResult<Vec<Connection>>;
+        fn put_connection(connection: &Connection) -> StoreResult<Connection>;
+        fn replace_connection_tokens(id: ConnectionId, generation: i64, tokens: &SealedTokens, now: Millis) -> StoreResult<bool>;
+        fn set_connection_state(id: ConnectionId, generation: i64, state: ConnectionState, now: Millis) -> StoreResult<bool>;
+        fn delete_connection(user: UserId, integration: IntegrationId) -> StoreResult<Option<Connection>>;
+        fn source(space: SpaceId) -> StoreResult<Option<Source>>;
+        fn put_source(source: &Source) -> StoreResult<Source>;
+        fn followed_sources() -> StoreResult<Vec<Source>>;
+        fn try_followed_commit(space: SpaceId, revision: i64, commit: &str, now: Millis) -> StoreResult<Option<Source>>;
+        fn undo_followed_try(space: SpaceId, tried: &crate::model::Source, before: &crate::model::Source, now: Millis) -> StoreResult<bool>;
+        fn note_tried_commit(space: SpaceId, commit: &str, now: Millis) -> StoreResult<()>;
+        fn give_up_tried_commit(space: SpaceId, commit: &str, now: Millis) -> StoreResult<bool>;
+        fn stop_following(space: SpaceId, revision: Option<i64>, reason: openseat_types::api::sources::FollowStop, now: Millis) -> StoreResult<Option<Source>>;
+        fn record_sign_in(user: UserId, at: Millis) -> StoreResult<()>;
+        fn last_sign_in(user: UserId) -> StoreResult<Option<Millis>>;
+        fn delete_source(space: SpaceId) -> StoreResult<bool>;
+        fn set_deployment_source(deployment: DeploymentId, source: &DeploymentSource) -> StoreResult<()>;
+        fn deployment_source(deployment: DeploymentId) -> StoreResult<Option<DeploymentSource>>;
+        fn version_trigger(version: VersionId) -> StoreResult<openseat_types::api::deployments::DeploymentTrigger>;
+        fn version_source(version: VersionId) -> StoreResult<Option<DeploymentSource>>;
+        fn attachments(space: SpaceId) -> StoreResult<Vec<Attachment>>;
+        fn attachment(space: SpaceId, integration: IntegrationId) -> StoreResult<Option<Attachment>>;
+        fn put_attachment(attachment: &Attachment) -> StoreResult<()>;
+        fn delete_attachment(space: SpaceId, integration: IntegrationId) -> StoreResult<bool>;
+        fn owner_changed(space: SpaceId) -> StoreResult<()>;
+        fn grant(user: UserId, space: SpaceId, integration: IntegrationId) -> StoreResult<Option<Grant>>;
+        fn grant_by_id(id: GrantId) -> StoreResult<Option<Grant>>;
+        fn grants_of_user(user: UserId) -> StoreResult<Vec<Grant>>;
+        fn put_grant(grant: &Grant) -> StoreResult<()>;
+        fn delete_grant(id: GrantId) -> StoreResult<Option<Grant>>;
+        fn touch_grant(id: GrantId, now: Millis) -> StoreResult<()>;
+        fn space_hub(space: SpaceId) -> StoreResult<SpaceHub>;
+        fn set_self_access(space: SpaceId, on: bool, now: Millis) -> StoreResult<()>;
+        fn update_title_settings_and_self_access(space: &Space, self_access: Option<bool>) -> StoreResult<Space>;
+        fn set_approved(space: SpaceId, approved: &Approved, now: Millis) -> StoreResult<()>;
+        fn list_all_secrets() -> StoreResult<Vec<Secret>>;
+        fn reseal_secret(space: SpaceId, name: &str, old_key_id: &str, key_id: &str, ciphertext: &[u8]) -> StoreResult<bool>;
+        fn reseal_integration_secret(id: IntegrationId, old_key_id: &str, key_id: &str, ciphertext: &[u8]) -> StoreResult<bool>;
+        fn reseal_connection(id: ConnectionId, generation: i64, tokens: &SealedTokens) -> StoreResult<bool>;
+    }
+    ScheduleRepo {
+        fn schedule(space: SpaceId) -> StoreResult<Option<ScheduleRow>>;
+        fn variant_schedule(space: SpaceId, variant: &str) -> StoreResult<Option<ScheduleRow>>;
+        fn space_schedules(space: SpaceId) -> StoreResult<Vec<ScheduleRow>>;
+        fn list_schedules() -> StoreResult<Vec<ScheduleRow>>;
+        fn due_schedules(now: Millis, mark_above: Millis) -> StoreResult<Vec<ScheduleRow>>;
+        fn set_schedule_next(space: SpaceId, variant: &str, revision: i64, next_at: Millis) -> StoreResult<bool>;
+        fn forget_schedule_nexts() -> StoreResult<()>;
+        fn set_schedule_paused(space: SpaceId, variant: &str, paused: bool, now: Millis) -> StoreResult<Option<ScheduleRow>>;
+        fn fire_schedule(space: SpaceId, firing: &Firing, run: Option<&Run>, now: Millis) -> StoreResult<bool>;
+        fn reset_schedule_mark(space: SpaceId, variant: &str, expected: Millis, now: Millis) -> StoreResult<bool>;
+    }
+    MailRepo {
+        fn mail_settings(space: SpaceId) -> StoreResult<Option<SpaceMail>>;
+        fn variant_mail_settings(space: SpaceId, variant: &str) -> StoreResult<Option<SpaceMail>>;
+        fn put_mail_settings(settings: &SpaceMail, expected: i64) -> StoreResult<Option<SpaceMail>>;
+        fn end_run(run: &Run, expected: RunState, writes: &EndWrites) -> StoreResult<EndedRun>;
+        fn enqueue_follow_mail(space: SpaceId, owner: UserId, commit: &str, reason: ErrorCode, deployment: Option<DeploymentId>, now: Millis) -> StoreResult<()>;
+        fn due_mail(now: Millis, limit: u32) -> StoreResult<Vec<OutboxRow>>;
+        fn mail_of_run(run: RunId) -> StoreResult<Vec<OutboxRow>>;
+        fn mark_mail_done(run: RunId, done: &[String], given_up: i64) -> StoreResult<()>;
+        fn delete_mail(ids: &[MailId]) -> StoreResult<()>;
+        fn postpone_mail(ids: &[MailId], attempts: i64, next_attempt_at: Millis, done: &[String], given_up: i64) -> StoreResult<()>;
+        fn mail_count(space: Option<SpaceId>, hour: Millis) -> StoreResult<MailCount>;
+        fn add_mail_count(space: Option<SpaceId>, hour: Millis, add: MailCount) -> StoreResult<MailCount>;
+        fn delete_mail_counts_before(hour: Millis) -> StoreResult<u64>;
+        fn set_mail_off(user: UserId, off: bool, now: Millis) -> StoreResult<User>;
+    }
+    SamlRepo {
+        fn insert_saml_request(request: &SamlRequest, caps: SamlCaps) -> StoreResult<u64>;
+        fn saml_request(key: &str) -> StoreResult<Option<SamlRequest>>;
+        fn count_saml_refusal(key: &str, max: u32) -> StoreResult<bool>;
+        fn claim_saml_request(key: &str, provider_id: &str, now: Millis) -> StoreResult<bool>;
+        fn finish_saml_sign_in(provider_id: &str, assertion_id: &str, replay_until: Millis, session: Option<&Session>, now: Millis) -> StoreResult<SamlFinish>;
+        fn delete_expired_saml_rows(now: Millis) -> StoreResult<u64>;
+    }
+    HostAccountRepo {
+        fn reserve_login_attempts(keys: &[(String, IpAddr, AttemptPolicy)], now: Millis) -> StoreResult<LoginReservations>;
+        fn identities_conflicting(provider: &str, prefix: &str, suffix: &str) -> StoreResult<Vec<Identity>>;
+    }
+    VariantRepo {
+        fn gone_variants(space: SpaceId) -> StoreResult<Vec<GoneVariant>>;
+        fn purge_gone_variants(now: Millis) -> StoreResult<Vec<PurgedVariant>>;
+    }
+    BackendRepo {
+        fn sync_backends(configured: &[(String, String)], now: Millis) -> StoreResult<Vec<KindClash>>;
+        fn record_backends_at_start(start: BackendsAtStart<'_>) -> StoreResult<AtStart>;
+        fn assign_before_first_start(name: &str, by: Option<&str>, now: Millis) -> StoreResult<Option<u64>>;
+        fn backends() -> StoreResult<Vec<BackendRow>>;
+        fn backend_state(name: &str) -> StoreResult<Option<BackendState>>;
+        fn set_backend_state(name: &str, state: BackendState, by: Option<UserId>, now: Millis) -> StoreResult<BackendRow>;
+        fn unassigned() -> StoreResult<u64>;
+        fn assign_unassigned(name: &str, now: Millis) -> StoreResult<u64>;
+        fn space_backend(space: SpaceId) -> StoreResult<Option<String>>;
+        fn version_backend(version: VersionId) -> StoreResult<Option<String>>;
+        fn run_backend(run: RunId) -> StoreResult<Option<String>>;
+        fn environment_backend(key: &str) -> StoreResult<Option<String>>;
+        fn record_space_backend(space: SpaceId, name: &str) -> StoreResult<String>;
+        fn set_space_backend(space: SpaceId, from: &str, to: &str) -> StoreResult<()>;
+        fn update_space_moved(space: &Space, from: &str, to: &str) -> StoreResult<Space>;
+        fn move_queued_runs(space: SpaceId, to: &str, version: VersionId, number: i64, now: Millis) -> StoreResult<u64>;
+        fn spaces_on(name: &str) -> StoreResult<Vec<SpaceId>>;
+        fn space_counts() -> StoreResult<BTreeMap<String, u64>>;
+        fn record_protections(check: &ProtectionCheck) -> StoreResult<()>;
+        fn protections(name: &str) -> StoreResult<Option<ProtectionCheck>>;
+    }
+    RebuildRepo {
+        fn insert_rebuild(rebuild: &RebuildRow, spaces: &[RebuildSpaceRow]) -> StoreResult<bool>;
+        fn rebuild(id: RebuildId) -> StoreResult<Option<(RebuildRow, Vec<RebuildSpaceRow>)>>;
+        fn running_rebuild() -> StoreResult<Option<(RebuildRow, Vec<RebuildSpaceRow>)>>;
+        fn update_rebuild_space(row: &RebuildSpaceRow, now: Millis) -> StoreResult<()>;
+        fn finish_rebuild(id: RebuildId, state: RebuildState, now: Millis) -> StoreResult<RebuildRow>;
+        fn end_rebuild(id: RebuildId, state: RebuildState, waiting: RebuildSpaceState, reason: &str, now: Millis) -> StoreResult<(RebuildRow, Vec<RebuildSpaceRow>)>;
+        fn unsettled_rebuilds() -> StoreResult<Vec<(RebuildRow, Vec<RebuildSpaceRow>)>>;
+        fn next_rebuild(rebuild: &RebuildRow) -> StoreResult<Option<RebuildRow>>;
+    }
+    ImageRepo {
+        fn record_image(image: &ImageRow) -> StoreResult<()>;
+        fn images(backend: &str) -> StoreResult<Vec<ImageRow>>;
+        fn image(backend: &str, image_id: &str) -> StoreResult<Option<ImageRow>>;
+        fn image_use(image_id: &str) -> StoreResult<(u64, u64)>;
+        fn forget_images(backend: &str, on_host: &[String]) -> StoreResult<u64>;
+        fn images_needed() -> StoreResult<Vec<String>>;
+    }
+    RemainsRepo {
+        fn delete_space_leaving(id: SpaceId, revision: i64, remains: &[Remain], event: &Event) -> StoreResult<bool>;
+        fn insert_remain(remain: &Remain) -> StoreResult<bool>;
+        fn list_remains(limit: u32) -> StoreResult<Vec<Remain>>;
+        fn remains_of(space: SpaceId) -> StoreResult<Vec<Remain>>;
+        fn note_remain_try(remain: &Remain, at: Millis, error: &str) -> StoreResult<()>;
+        fn delete_remain(remain: &Remain) -> StoreResult<bool>;
+        fn update_rebuild_space_remains(row: &RebuildSpaceRow, now: Millis, written: &[Remain], ended: &[Remain]) -> StoreResult<()>;
+    }
+}

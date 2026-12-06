@@ -17,9 +17,11 @@ use openseat_exec::set::{Backends, KindBackend, Named, Records};
 use openseat_exec::{Capabilities, Capacity};
 use openseat_proxy::{ProxyConfig, ProxyService};
 use openseat_secrets::Keys;
+use openseat_store::HubStore;
 use openseat_store::repo::{BackendRepo, SpaceRepo};
-use openseat_store::sqlite::{EventWriter, SqliteStore};
+use openseat_store::sqlite::EventWriter;
 use openseat_telemetry::{LineAttributes, LogTail, LogTailConfig, Metrics, StartAt};
+use openseat_types::ErrorCode;
 use openseat_types::config::{BackendConfig, HubConfig, Protection};
 use openseat_types::event::EventSink;
 use openseat_types::helper_protocol::HELPER_SOCKET;
@@ -61,6 +63,12 @@ fn private_dir(path: &Path) -> Result<(), String> {
 /// Creates the data directory where it is absent, and checks that what is
 /// there was written for this release's layout.
 pub fn ensure_layout(layout: &Layout) -> Result<(), String> {
+    ensure_layout_for(layout, true)
+}
+
+/// As [`ensure_layout`]; the empty SQLite file is made only when
+/// `sqlite`: a Hub on PostgreSQL has none (5.1-C2).
+pub fn ensure_layout_for(layout: &Layout, sqlite: bool) -> Result<(), String> {
     private_dir(layout.data_dir())?;
     let file = layout.layout_version_file();
     match std::fs::read_to_string(&file) {
@@ -84,7 +92,9 @@ pub fn ensure_layout(layout: &Layout) -> Result<(), String> {
             // that it is the Hub's alone whatever umask the operator's
             // shell has: SQLite would create it readable by others, and
             // gives its side files the mode of the database.
-            private_file(&layout.database(), b"")?;
+            if sqlite {
+                private_file(&layout.database(), b"")?;
+            }
             private_file(&file, format!("{LAYOUT_VERSION}\n").as_bytes())
         }
         Err(e) => Err(format!("cannot read {}: {e}", file.display())),
@@ -594,7 +604,7 @@ async fn establish_at_start(backends: &Backends, observer: &Arc<crate::safeguard
 /// and tools configured for it when it is first seen. A backend that
 /// cannot answer now is said in the log; a deployment to it records them
 /// again before it chooses one.
-async fn record_images(backends: &Backends, store: &SqliteStore) {
+async fn record_images(backends: &Backends, store: &HubStore) {
     use openseat_store::repo::ImageRepo;
     for (name, found) in backends.images().await {
         let found = match found {
@@ -767,7 +777,32 @@ pub async fn build_with_clocks(
     checker: crate::eval_child::Checker,
     clock: Arc<dyn Clock>,
 ) -> Result<Arc<App>, String> {
-    build_app(config, metrics, auth_clock, checker, clock, Vec::new()).await
+    build_app(
+        config,
+        metrics,
+        auth_clock,
+        checker,
+        clock,
+        Vec::new(),
+        crate::database::START_WAIT,
+    )
+    .await
+}
+
+/// As [`build`], for a command that writes beside the Hub, such as
+/// `init-admin`: it refuses at once while another process holds the
+/// database (`storage.database_in_use`), and does not wait for it (C44).
+pub async fn build_for_command(config: HubConfig) -> Result<Arc<App>, String> {
+    build_app(
+        config,
+        None,
+        Arc::new(openseat_auth::SystemClock),
+        crate::eval_child::Checker::of_this_program(),
+        Arc::new(SystemClock::new()),
+        Vec::new(),
+        Duration::ZERO,
+    )
+    .await
 }
 
 /// As [`build_with_clocks`], with the backends a test gives for the
@@ -781,7 +816,16 @@ pub async fn build_with_backends(
     clock: Arc<dyn Clock>,
     given: Vec<(String, Arc<dyn KindBackend>)>,
 ) -> Result<Arc<App>, String> {
-    build_app(config, metrics, auth_clock, checker, clock, given).await
+    build_app(
+        config,
+        metrics,
+        auth_clock,
+        checker,
+        clock,
+        given,
+        crate::database::START_WAIT,
+    )
+    .await
 }
 
 /// What every `build*` comes to: the refusals of a start come first, so
@@ -793,6 +837,7 @@ async fn build_app(
     checker: crate::eval_child::Checker,
     clock: Arc<dyn Clock>,
     given: Vec<(String, Arc<dyn KindBackend>)>,
+    lease_wait: Duration,
 ) -> Result<Arc<App>, String> {
     refuse_testing_backend(&config, privileges(), present)?;
     crate::environment::before_opening(&config)?;
@@ -800,10 +845,23 @@ async fn build_app(
         return Err(problem);
     }
     let layout = config::layout(&config);
-    ensure_layout(&layout)?;
-    let store = SqliteStore::open(&layout.database(), now_ms())
-        .await
-        .map_err(|e| format!("{e}. If a Hub is running on this data directory, stop it first."))?;
+    ensure_layout_for(
+        &layout,
+        config.database.kind == openseat_types::config::DatabaseKind::Sqlite,
+    )?;
+    // In the order of C44 on PostgreSQL: checked, migrated when new, held,
+    // then migrated further.
+    let opened = crate::database::open(
+        &config,
+        &layout,
+        &crate::database::holder("hub"),
+        lease_wait,
+    )
+    .await?;
+    // Renewed since it was taken (C56); a lease lost from here on stops
+    // the start.
+    let holding = opened.holding;
+    let store = opened.store;
     let keys = Keys::load_or_create(&config.server.keys_dir).map_err(|e| {
         format!(
             "the keys in {} cannot be used: {e}",
@@ -937,6 +995,10 @@ async fn build_app(
         config: deploy_config.clone(),
     });
     register_converters(&config, &deployer);
+    // From 20 s without a renewal of the lease, no run, firing or instance
+    // starts; what runs keeps running and is served (stage 5, C57(3)).
+    let gate = Arc::clone(&holding);
+    deployer.gate_starts(Arc::new(move || gate.can_work()));
     // A listed certificate that cannot be used is reported, and the Hub
     // starts: the domains only it covered are not served.
     let certificates = Arc::new(crate::certs::Certificates::read(&config));
@@ -1026,6 +1088,7 @@ async fn build_app(
         detects: Arc::default(),
         checker,
         safeguards: observer.decided(),
+        holding,
         config_file_warning: std::sync::OnceLock::new(),
     });
     app.hub_sockets.attach(&app);
@@ -1347,12 +1410,32 @@ async fn sweep_runs(app: &App) {
 /// right, each once its pause has passed, without an end (C129(1)). The
 /// set of backends logs each key put right and each failure.
 pub async fn heal_held(app: &App) {
+    // A heal builds: a Hub that may not work starts no build (C57(3)).
+    if !app.holding.can_work() {
+        return;
+    }
     let _healed = app.backends.heal_held().await;
 }
 
 pub async fn housekeeping(app: &App) {
+    // The clean-up removes remains and runs each backend's own clean-up:
+    // steps on backends, which a Hub that may not work does not begin
+    // (C58(2)); each step asks again in the backends' set.
+    if !app.holding.can_work() {
+        return;
+    }
     let report = app.deployer.run_once(now_ms()).await;
     tracing::info!(?report, "clean-up done");
+    // A space's lock whose commit landed after this Hub gave it up
+    // (C56(7)).
+    match app.deployer.release_undriven_locks().await {
+        Ok(0) => {}
+        Ok(released) => tracing::warn!(released, "deployments that nothing drove were ended"),
+        Err(e) => tracing::warn!(
+            "deployments that nothing drives were not looked for: {}",
+            e.message
+        ),
+    }
     sweep_runs(app).await;
     if let Err(e) = app.auth.sweep().await {
         tracing::warn!("removing expired sessions failed: {}", e.message);
@@ -1553,6 +1636,14 @@ fn announce_missing(app: &App, name: &str) {
     }
 }
 
+/// The end of a Hub that found another holding its database (C56).
+fn left() -> String {
+    format!(
+        "the Hub left: another Hub holds the database's lease now ({})",
+        ErrorCode::StorageDatabaseInUse.as_str()
+    )
+}
+
 /// Runs the server until it is asked to stop.
 pub async fn serve(config_path: &Path) -> Result<(), String> {
     let config = config::load(config_path)?;
@@ -1566,7 +1657,18 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
     let tls = listener::tls_config(&app.config, &app.certificates)?;
     note_config_file(&app, config_path);
     announce(&app);
-    recover(&app).await?;
+    // A lease that another Hub takes while this one recovers stops the
+    // start (C56).
+    let mut lost = app.holding.lost();
+    tokio::select! {
+        recovered = recover(&app) => recovered?,
+        _ = lost.wait_for(|lost| *lost) => {
+            // The runs taken up so far are let go of, not stopped: the
+            // Hub that holds the database now takes them up (C136(2)).
+            app.deployer.release_runs();
+            return Err(left());
+        }
+    }
 
     let address = app.config.server.listen;
     let tcp = tokio::net::TcpListener::bind(address).await.map_err(|e| {
@@ -1617,7 +1719,23 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
         shutdown::REQUEST_LIMIT,
     ));
 
-    let signal = shutdown::requested().await;
+    let signal = tokio::select! {
+        signal = shutdown::requested() => signal,
+        _ = lost.wait_for(|lost| *lost) => {
+            // C56: another Hub holds the database now. This one leaves at
+            // once and touches neither runs nor instances: a successor on
+            // this host has adopted them. Its runs are let go of first, as
+            // at a stop (C136(2)): from now on it stops and removes none.
+            app.deployer.release_runs();
+            let _ = stop.send(true);
+            cleaner.abort();
+            access_watch.abort();
+            if let Some((_, task)) = log_export {
+                task.abort();
+            }
+            return Err(left());
+        }
+    };
     tracing::info!("{signal} received: finishing open requests; instances keep running");
     // The runs are let go of first, before anything else stops and long
     // before the store closes: from now on this Hub stops, records and
@@ -1641,6 +1759,8 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
     app.events.flush().await;
     let limit = shutdown::TELEMETRY_LIMIT;
     let _ = tokio::task::spawn_blocking(move || telemetry.shutdown(limit)).await;
+    // A clean stop gives the lease up: the next Hub starts at once.
+    app.holding.release().await;
     app.store.close().await;
     Ok(())
 }
@@ -1670,7 +1790,7 @@ impl openseat_types::ports::MailSender for Unusable {
 /// foreign bundle of another format is `foreign.format_unknown`. The Hub
 /// has the built-in `static` type, so Connect's finished HTML is converted
 /// to it.
-fn register_converters(config: &HubConfig, deployer: &Deployer<SqliteStore>) {
+fn register_converters(config: &HubConfig, deployer: &Deployer<HubStore>) {
     #[cfg(feature = "connect")]
     if config.extensions.connect.enabled {
         deployer.add_converter(Arc::new(

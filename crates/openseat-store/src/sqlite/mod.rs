@@ -4,6 +4,7 @@
 mod accounts;
 mod addresses;
 mod backends;
+pub mod copy;
 mod deploys;
 mod environments;
 mod events;
@@ -11,6 +12,7 @@ mod foreign;
 mod host_accounts;
 mod hub_socket;
 mod images;
+mod installation;
 mod integrations;
 mod leases;
 mod mail;
@@ -122,6 +124,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (18, include_str!("../../migrations/sqlite/0018_podman.sql")),
     (19, include_str!("../../migrations/sqlite/0019_remains.sql")),
+    (
+        20,
+        include_str!("../../migrations/sqlite/0020_installation.sql"),
+    ),
 ];
 
 /// A store over one SQLite file.
@@ -131,8 +137,11 @@ pub struct SqliteStore {
     /// write wait its turn here and not fail as busy in the database.
     writer: SqlitePool,
     readers: SqlitePool,
-    /// Held for as long as any clone of the store lives.
-    _process_lock: Arc<File>,
+    /// The lock that keeps a second process off the database, held from
+    /// the open until [`SqliteStore::close`], whatever clones of the store
+    /// live on: a task that still holds a clone must not keep the next
+    /// open out.
+    process_lock: Arc<std::sync::Mutex<Option<File>>>,
 }
 
 impl SqliteStore {
@@ -142,6 +151,18 @@ impl SqliteStore {
     /// Fails with [`StoreError::Unavailable`] if another process has the
     /// database open, or if the database was written by a newer release.
     pub async fn open(path: &Path, now: Millis) -> StoreResult<SqliteStore> {
+        Self::open_adopting(path, now, None).await
+    }
+
+    /// As [`SqliteStore::open`]. `adopt` is the installation's id the data
+    /// directory holds: when the migration that makes the id runs on a
+    /// database that had migrations before, the database takes it instead
+    /// of a new one (C56).
+    pub async fn open_adopting(
+        path: &Path,
+        now: Millis,
+        adopt: Option<&str>,
+    ) -> StoreResult<SqliteStore> {
         let process_lock = lock_for_this_process(path)?;
         let options = SqliteConnectOptions::new()
             .filename(path)
@@ -154,7 +175,10 @@ impl SqliteStore {
             .connect_with(options.clone().create_if_missing(true))
             .await
             .map_err(map_error)?;
-        migrate(&writer, now).await?;
+        if let Err(e) = migrate(&writer, now, adopt).await {
+            writer.close().await;
+            return Err(e);
+        }
         let readers = SqlitePoolOptions::new()
             .max_connections(8)
             .connect_with(options.read_only(true))
@@ -163,7 +187,7 @@ impl SqliteStore {
         Ok(SqliteStore {
             writer,
             readers,
-            _process_lock: Arc::new(process_lock),
+            process_lock: Arc::new(std::sync::Mutex::new(Some(process_lock))),
         })
     }
 
@@ -239,10 +263,20 @@ impl SqliteStore {
         sqlx::query("SELECT 1").execute(&self.readers).await.is_ok()
     }
 
-    /// Closes the connections. Outstanding clones stop working.
+    /// Closes the connections and gives the lock on the database up, so
+    /// that it can be opened again at once. Outstanding clones stop
+    /// working.
     pub async fn close(&self) {
         self.writer.close().await;
         self.readers.close().await;
+        let file = self
+            .process_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(file) = file {
+            let _ = file.unlock();
+        }
     }
 }
 
@@ -276,7 +310,10 @@ fn lock_for_this_process(path: &Path) -> StoreResult<File> {
     }
 }
 
-async fn migrate(writer: &SqlitePool, now: Millis) -> StoreResult<()> {
+/// The migration that makes the installation's id (C45).
+const INSTALLATION_MIGRATION: i64 = 20;
+
+async fn migrate(writer: &SqlitePool, now: Millis, adopt: Option<&str>) -> StoreResult<()> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
             number INTEGER PRIMARY KEY NOT NULL,
@@ -317,7 +354,10 @@ async fn migrate(writer: &SqlitePool, now: Millis) -> StoreResult<()> {
         .map_err(map_error)?;
     let mut done = Ok(());
     for (number, sql) in pending {
-        done = apply(&mut conn, *number, sql, now).await;
+        // A database that had migrations takes the data directory's id
+        // (C56).
+        let adopt = adopt.filter(|_| *number == INSTALLATION_MIGRATION && applied > 0);
+        done = apply(&mut conn, *number, sql, now, adopt).await;
         if done.is_err() {
             break;
         }
@@ -381,6 +421,7 @@ async fn apply(
     number: i64,
     sql: &str,
     now: Millis,
+    adopt: Option<&str>,
 ) -> StoreResult<()> {
     use sqlx::Connection;
     let mut tx = conn.begin().await.map_err(map_error)?;
@@ -388,6 +429,9 @@ async fn apply(
         .execute(&mut *tx)
         .await
         .map_err(map_error)?;
+    if let Some(id) = adopt {
+        installation::adopt(&mut tx, id).await?;
+    }
     let broken = sqlx::query("PRAGMA foreign_key_check")
         .fetch_all(&mut *tx)
         .await
@@ -424,14 +468,21 @@ fn map_error(e: sqlx::Error) -> StoreError {
             return StoreError::NoSpace;
         }
     }
-    StoreError::Unavailable(e.to_string())
+    // The store's own words and SQLite's code first: an administrator
+    // reads only those (C58(3)); SQLite's text goes to the log.
+    match &e {
+        sqlx::Error::Database(db) => StoreError::Unavailable(format!(
+            "SQLite refused a statement (SQLite code {}): {e}",
+            db.code().unwrap_or_default()
+        )),
+        _ => StoreError::Unavailable(format!("SQLite could not be used: {e}")),
+    }
 }
 
-/// A stored value that does not have the form its column must have.
-fn corrupt(column: &str, value: &str) -> StoreError {
-    StoreError::Unavailable(format!(
-        "the database holds an invalid value in `{column}`: `{value}`"
-    ))
+/// A stored value that does not have the form its column must have. The
+/// value is data and is not put in the text (C58(3)), as on PostgreSQL.
+fn corrupt(column: &str, _value: &str) -> StoreError {
+    StoreError::Unavailable(format!("{} `{column}`", crate::repo::CORRUPT))
 }
 
 /// Reads a text column and parses it.
