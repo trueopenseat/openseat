@@ -1,6 +1,6 @@
 //! Moving an installation from SQLite to PostgreSQL with `openseat-hub db
-//! copy` (stage 5, piece 5.1-D1; C30, C48, C50), and `backup` on
-//! PostgreSQL (C32, C52).
+//! copy` (stage 5, piece 5.1-D1; C30, C48, C50), `backup` on PostgreSQL
+//! (C32, C52), and the copy back to SQLite (piece 5.1-D2, C51).
 //!
 //! These tests need a server: `OPENSEAT_TEST_POSTGRES` names its file, as
 //! for `e2e_postgres.rs`. Without one each test writes one line naming the
@@ -546,6 +546,27 @@ fn a_hub_started_on_the_target_during_a_copy_waits_for_it() {
     rt.block_on(openseat_store::copy::copy(&mut export, &mut import))
         .unwrap();
     rt.block_on(import.commit()).unwrap();
+    // The marker `db copy` makes final after its commit, before it gives
+    // the lease up: since 5.1-D2 a Hub on PostgreSQL refuses a data
+    // directory that holds a SQLite database and no marker naming its
+    // database (C51).
+    let settings = db.settings();
+    let moved = openseat_hub::database::MovedTo {
+        installation: export.installation_id().to_owned(),
+        host: settings.host.clone(),
+        port: settings.port,
+        database: settings.name.clone(),
+        schema: settings.schema.clone(),
+        way: openseat_hub::database::Way::ToPostgres,
+    };
+    std::fs::write(
+        hub.data_dir().join("database_moved"),
+        moved.marker(
+            "final",
+            openseat_store::sqlite::SqliteStore::schema_version(),
+        ),
+    )
+    .unwrap();
     assert!(rt.block_on(export.finish()).unwrap());
     rt.block_on(lease.release()).unwrap();
     rt.block_on(target.close());
@@ -662,5 +683,124 @@ fn a_backup_on_postgres_restores_into_a_hub_that_serves_as_before() {
     assert!(!hub.log().contains("waiting up to"), "{}", hub.log());
     serves_the_page(&hub);
     assert_eq!(deployments(&hub, "site"), 1);
+    hub.stop();
+}
+
+/// [5.1-D2] A copy to PostgreSQL, a Hub's use there (a new version of the
+/// site, a run of the job), then `db copy` back to a new SQLite file: every
+/// table has as many rows on both sides and the command compared their
+/// digests; the marker is gone; the Hub on SQLite serves every space as
+/// the Hub on PostgreSQL left it; and the PostgreSQL configuration is
+/// refused from then on (C51).
+#[test]
+fn an_installation_copied_back_to_sqlite_serves_what_was_written_on_postgres() {
+    let Some(server) =
+        server("an_installation_copied_back_to_sqlite_serves_what_was_written_on_postgres")
+    else {
+        return;
+    };
+    let db = fresh(server);
+    let mut hub = sqlite_hub();
+    started(&mut hub);
+    let site_dir = site(&hub);
+    let job = job(&hub);
+    serves_the_page(&hub);
+    hub.stop();
+    let to = target_config(&hub, &db);
+    let copied = db_copy(&hub, &to);
+    assert_eq!(copied.code, 0, "{}", copied.all());
+    let sqlite_config = switch_to(&hub, &to);
+
+    // A day of use on PostgreSQL.
+    hub.start();
+    serves_the_page(&hub);
+    const LATER: &str = "<p>a page written on PostgreSQL</p>";
+    std::fs::write(site_dir.join("index.html"), LATER).unwrap();
+    deploy(&hub, &site_dir);
+    let ran = hub
+        .cli("admin", Some(&job), &["run", "--follow"], None)
+        .ok();
+    assert!(ran.stdout.contains(SECRET), "{}", ran.all());
+    hub.stop();
+    let on_postgres = pg_counts(&db).unwrap();
+
+    // Back, into a new SQLite file: the old one is in the way until it is
+    // moved aside.
+    let back = |hub: &Hub| {
+        hub_command(&[
+            "db",
+            "copy",
+            "--config",
+            hub.config_path().to_str().unwrap(),
+            "--to",
+            sqlite_config.to_str().unwrap(),
+        ])
+    };
+    let refused = back(&hub);
+    assert_ne!(refused.code, 0, "{}", refused.all());
+    assert!(refused.all().contains("aside"), "{}", refused.all());
+    for name in ["hub.db", "hub.db-wal", "hub.db-shm"] {
+        let path = hub.data_dir().join(name);
+        if path.exists() {
+            std::fs::rename(&path, hub.dir.path().join(format!("{name}.before"))).unwrap();
+        }
+    }
+    let copied = back(&hub);
+    assert_eq!(copied.code, 0, "{}", copied.all());
+    assert!(
+        copied.stdout.contains("count and digest are equal"),
+        "{}",
+        copied.all()
+    );
+    assert!(!copied.all().contains(&db.password().to_owned()));
+    assert!(!hub.data_dir().join("database_moved").exists());
+    assert_eq!(sqlite_counts(&hub), on_postgres);
+    assert!(
+        on_postgres
+            .iter()
+            .any(|(table, n)| *table == "runs" && *n >= 1)
+    );
+
+    // The PostgreSQL configuration is refused: a Hub, `backup`,
+    // `rotate-keys`; `check` reports it.
+    let pg_config = hub.dir.path().join("hub-pg-after.toml");
+    std::fs::rename(hub.config_path(), &pg_config).unwrap();
+    std::fs::copy(&sqlite_config, hub.config_path()).unwrap();
+    let pg = pg_config.to_str().unwrap();
+    let backup_dir = hub.dir.path().join("pg-backup");
+    for args in [
+        vec!["serve", "--config", pg],
+        vec!["backup", "--config", pg, backup_dir.to_str().unwrap()],
+        vec!["rotate-keys", "--config", pg],
+    ] {
+        let mut command = Command::new("timeout");
+        command.arg("30").arg(hub_binary()).args(&args);
+        let refused = run(command, None);
+        assert_ne!(refused.code, 0, "{args:?}: {}", refused.all());
+        assert!(
+            refused.all().contains("storage.database_moved"),
+            "{args:?}: {}",
+            refused.all()
+        );
+    }
+    let check = hub_command(&["check", "--config", pg]);
+    assert!(check.stdout.contains("MOVED"), "{}", check.all());
+
+    // The Hub on SQLite serves what the Hub on PostgreSQL left.
+    hub.start();
+    let bearer = format!("Bearer {}", hub.token("admin"));
+    hub.wait_for(
+        "the page written on PostgreSQL",
+        Duration::from_secs(60),
+        || {
+            let reply = hub.space("site", "GET", "/", &[("Authorization", &bearer)]);
+            (reply.status == 200 && reply.text().contains(LATER)).then_some(())
+        },
+    );
+    assert_eq!(deployments(&hub, "site"), 2);
+    let ran = hub
+        .cli("admin", Some(&job), &["run", "--follow"], None)
+        .ok();
+    assert!(ran.stdout.contains(SECRET), "{}", ran.all());
     hub.stop();
 }

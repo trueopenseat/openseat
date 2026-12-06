@@ -229,9 +229,12 @@ async fn open_postgres(
             // Read before the lease is taken, so that a data directory of
             // another installation displaces no holder (C59(4)). During a
             // `db copy` into the schema its id is the one its migrations
-            // made until the copy commits: a Hub then waits for the copy's
-            // lease, and compares again under its own (C30).
-            if let Err(why) = compare_installation(kept.as_deref(), &peek, data_dir) {
+            // made until the copy commits, and the data directory has no
+            // marker naming it yet: a Hub then waits for the copy's lease,
+            // and looks again under its own (C30, C51).
+            let compared = compare_installation(kept.as_deref(), &peek, data_dir)
+                .and_then(|_| refuse_on_postgres(data_dir, &config.database, true));
+            if let Err(why) = compared {
                 let copying = store
                     .hub_holder()
                     .await
@@ -245,6 +248,7 @@ async fn open_postgres(
         } else {
             // A new schema is migrated before the lease, which lives in it.
             compare_installation(kept.as_deref(), &peek, data_dir)?;
+            refuse_on_postgres(data_dir, &config.database, true)?;
             store
                 .migrate(now, None)
                 .await
@@ -278,12 +282,26 @@ async fn open_postgres(
             .await
             .map_err(|e| store_refusal(&e))?;
         // A copy into this schema that stopped between its commit and its
-        // final marker is settled here, under the lease (C59(1)).
+        // final marker is settled here, under the lease (C59(1)); so is a
+        // copy back from it to SQLite that stopped before it removed its
+        // marker (C51): the copy held this lease until then.
         if let Ok(Moved::Pending(to)) = moved(data_dir)
             && to.names(&settings)
         {
-            settle_pending(data_dir, &to, peek.id.as_deref())?;
+            match to.way {
+                Way::ToPostgres => {
+                    settle_pending(data_dir, &to, peek.id.as_deref())?;
+                }
+                Way::ToSqlite => {
+                    let sqlite = layout.database();
+                    let back = SqliteStore::peek_installation(&sqlite)
+                        .await
+                        .map_err(|e| store_refusal(&e))?;
+                    settle_back(data_dir, &to, back.id.as_deref(), sqlite.exists())?;
+                }
+            }
         }
+        refuse_on_postgres(data_dir, &config.database, false)?;
         let adopt = compare_installation(kept.as_deref(), &peek, data_dir)?;
         store
             .migrate(now, adopt.as_deref())
@@ -368,8 +386,21 @@ pub(crate) async fn take(
     }
 }
 
+/// Which way a `db copy` named in a `database_moved` marker went.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Way {
+    /// From SQLite to the PostgreSQL database the marker names (5.1-D1).
+    #[default]
+    ToPostgres,
+    /// From the PostgreSQL database the marker names back to the SQLite
+    /// database of the data directory (5.1-D2, C51). Only ever pending:
+    /// the copy back removes the marker once its database is in place.
+    ToSqlite,
+}
+
 /// Where a `database_moved` marker says the installation went: the
-/// installation's id and the target `db copy` named (C48, C59(1)).
+/// installation's id and the PostgreSQL database `db copy` named, its
+/// target, or for a copy back its source (C48, C51, C59(1)).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MovedTo {
     pub installation: String,
@@ -377,6 +408,7 @@ pub struct MovedTo {
     pub port: u16,
     pub database: String,
     pub schema: String,
+    pub way: Way,
 }
 
 impl MovedTo {
@@ -389,16 +421,36 @@ impl MovedTo {
             && self.schema == settings.schema
     }
 
+    /// Whether the `[database]` table `database` names the database this
+    /// marker names.
+    pub fn names_table(&self, database: &config::DatabaseConfig) -> bool {
+        self.host == database.host.clone().unwrap_or_default()
+            && self.port == database.port
+            && self.database == database.name
+            && self.schema == database.schema
+    }
+
     /// The marker's text, in `state` ("pending" or "final").
     pub fn marker(&self, state: &str, schema_version: i64) -> String {
         let quoted = |value: &str| toml::Value::String(value.to_owned()).to_string();
+        let (said, to) = match self.way {
+            Way::ToPostgres => (
+                "this installation moved, or is moving, to the PostgreSQL database below",
+                "postgres",
+            ),
+            Way::ToSqlite => (
+                "this installation is moving back from the PostgreSQL database below to the \
+                 SQLite database of this directory",
+                "sqlite",
+            ),
+        };
         format!(
-            "# Written by `openseat-hub db copy`: this installation moved, or is moving, to \
-             PostgreSQL.\n\
+            "# Written by `openseat-hub db copy`: {said}.\n\
              # \"pending\": written before the copy committed; \"final\": after it committed.\n\
-             state = {}\nmoved_at = {}\nschema_version = {schema_version}\ninstallation = {}\n\
-             host = {}\nport = {}\ndatabase = {}\nschema = {}\n",
+             state = {}\nto = {}\nmoved_at = {}\nschema_version = {schema_version}\n\
+             installation = {}\nhost = {}\nport = {}\ndatabase = {}\nschema = {}\n",
             quoted(state),
+            quoted(to),
             quoted(
                 &openseat_types::api::Timestamp::from_millis(crate::state::now_ms()).to_string()
             ),
@@ -462,15 +514,22 @@ pub fn moved(data_dir: &Path) -> Result<Moved, String> {
             .unwrap_or(0),
         database: text_of("database"),
         schema: text_of("schema"),
+        way: Way::ToPostgres,
     };
-    match table.get("state").map(|state| state.as_str()) {
+    let unread = || format!("{} is not a marker this release reads", marker.display());
+    // A marker without `to` names a copy to PostgreSQL, as the first
+    // markers did.
+    let way = match table.get("to").map(|to| to.as_str()) {
+        None | Some(Some("postgres")) => Way::ToPostgres,
+        Some(Some("sqlite")) => Way::ToSqlite,
+        _ => return Err(unread()),
+    };
+    let to = MovedTo { way, ..to };
+    match (table.get("state").map(|state| state.as_str()), way) {
         // A marker without a state is final, as the first markers were.
-        None | Some(Some("final")) => Ok(Moved::Final(to)),
-        Some(Some("pending")) if !to.installation.is_empty() => Ok(Moved::Pending(to)),
-        _ => Err(format!(
-            "{} is not a marker this release reads",
-            marker.display()
-        )),
+        (None | Some(Some("final")), Way::ToPostgres) => Ok(Moved::Final(to)),
+        (Some(Some("pending")), _) if !to.installation.is_empty() => Ok(Moved::Pending(to)),
+        _ => Err(unread()),
     }
 }
 
@@ -487,6 +546,16 @@ pub fn refuse_moved(data_dir: &Path) -> Result<(), String> {
              \"postgres\"",
             marker.display(),
             data_dir.display()
+        ))),
+        Ok(Moved::Pending(to)) if to.way == Way::ToSqlite => Err(refusal(format!(
+            "{} says that a `db copy` back from the schema {} of the database {} on {} to this \
+             SQLite database was under way and may have committed. Run the same `db copy` \
+             again, which settles it, or start the Hub with the PostgreSQL configuration, which \
+             settles it too",
+            marker.display(),
+            to.schema,
+            to.database,
+            to.host
         ))),
         Ok(Moved::Pending(to)) => Err(refusal(format!(
             "{} says that a `db copy` to the schema {} of the database {} on {} was under way \
@@ -537,6 +606,132 @@ pub fn settle_pending(
             marker.display()
         );
         Ok(Moved::No)
+    }
+}
+
+/// Settles a pending marker of a copy back by what the data directory's
+/// SQLite database holds (C51, C59(1)), read while the source's lease and
+/// the file's lock are not held by the copy: when it holds the
+/// installation, the copy back committed and the marker goes; when there
+/// is no database, it did not, and the marker says again that the
+/// installation is on the PostgreSQL database it names. What the marker
+/// says now.
+pub fn settle_back(
+    data_dir: &Path,
+    to: &MovedTo,
+    sqlite_installation: Option<&str>,
+    sqlite_exists: bool,
+) -> Result<Moved, String> {
+    let marker = data_dir.join(MOVED_MARKER);
+    if sqlite_installation == Some(to.installation.as_str()) {
+        match std::fs::remove_file(&marker) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{} cannot be removed: {e}", marker.display())),
+        }
+        sync_dir(data_dir);
+        tracing::warn!(
+            "{} was pending, and the SQLite database holds this installation: the earlier copy \
+             back committed, and the marker is removed",
+            marker.display()
+        );
+        Ok(Moved::No)
+    } else if !sqlite_exists {
+        let on_postgres = MovedTo {
+            way: Way::ToPostgres,
+            ..to.clone()
+        };
+        write_private(
+            &marker,
+            &on_postgres.marker("final", SqliteStore::schema_version()),
+        )?;
+        tracing::warn!(
+            "{} was pending, and there is no SQLite database: the earlier copy back did not \
+             commit, and the marker says again that the installation is on PostgreSQL",
+            marker.display()
+        );
+        Ok(Moved::Final(on_postgres))
+    } else {
+        Err(with_code(
+            format!(
+                "{} says that a `db copy` back to SQLite was under way, and the SQLite database \
+                 in {} is not of this installation. Look at both; move the SQLite database \
+                 aside, and run the copy back again",
+                marker.display(),
+                data_dir.display()
+            ),
+            ErrorCode::StorageDatabaseMoved,
+        ))
+    }
+}
+
+/// Refuses to use a PostgreSQL database for this data directory when the
+/// directory says the installation's database is another one (C51,
+/// C59(1)): the SQLite database of the data directory without a marker
+/// that names this database as where the installation moved; a marker
+/// that names another PostgreSQL database; a marker that cannot be read
+/// (C59(7)). A pending marker that names this database passes when
+/// `pending_passes`: a Hub settles it under its lease.
+pub fn refuse_on_postgres(
+    data_dir: &Path,
+    database: &config::DatabaseConfig,
+    pending_passes: bool,
+) -> Result<(), String> {
+    let marker = data_dir.join(MOVED_MARKER);
+    let sqlite = data_dir.join("hub.db");
+    let refusal = |why: String| Err(with_code(why, ErrorCode::StorageDatabaseMoved));
+    let elsewhere = |to: &MovedTo| {
+        format!(
+            "{} says that this installation moved to the schema {} of the database {} on {}, \
+             not to the schema {} of the database {} on {}. Use the configuration of that \
+             database",
+            marker.display(),
+            to.schema,
+            to.database,
+            to.host,
+            database.schema,
+            database.name,
+            database.host.as_deref().unwrap_or_default()
+        )
+    };
+    match moved(data_dir) {
+        Err(why) => refusal(format!(
+            "{why}. It is read as a marker that this installation's database is another one. \
+             Look at it; remove it only when no `db copy` moved this installation"
+        )),
+        Ok(Moved::Pending(to)) if to.names_table(database) => {
+            if pending_passes {
+                Ok(())
+            } else if to.way == Way::ToSqlite {
+                refusal(format!(
+                    "{} says that a `db copy` back from this database to SQLite was under way \
+                     and may have committed. Run the same `db copy` again, or start the Hub with \
+                     this configuration: either settles it",
+                    marker.display()
+                ))
+            } else {
+                refusal(format!(
+                    "{} says that a `db copy` into this database was under way and may have \
+                     committed. Run the same `db copy` again, or start the Hub with this \
+                     configuration: either settles it",
+                    marker.display()
+                ))
+            }
+        }
+        Ok(Moved::Pending(to) | Moved::Final(to)) if !to.names_table(database) => {
+            refusal(elsewhere(&to))
+        }
+        Ok(Moved::Final(_)) => Ok(()),
+        Ok(Moved::Pending(_)) => Ok(()),
+        Ok(Moved::No) if std::fs::symlink_metadata(&sqlite).is_ok() => refusal(format!(
+            "the data directory {} holds the SQLite database {} and no {MOVED_MARKER} that \
+             names this PostgreSQL database: the installation is on SQLite, or was copied back \
+             to it. Use the configuration with [database] kind = \"sqlite\", or move the \
+             installation to this database with `db copy`",
+            data_dir.display(),
+            sqlite.display()
+        )),
+        Ok(Moved::No) => Ok(()),
     }
 }
 

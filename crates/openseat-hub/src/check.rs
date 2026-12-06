@@ -144,6 +144,15 @@ async fn postgres_lines(
         }
     };
     let _ = writeln!(out, "database: {}", settings.describe());
+    // A Hub with this configuration refuses to start (C48, C51).
+    if let Err(why) = crate::database::refuse_on_postgres(
+        config::layout(config).data_dir(),
+        &config.database,
+        true,
+    ) {
+        let _ = writeln!(out, "  MOVED: {why}");
+        *problems += 1;
+    }
     let store = match PgStore::open_with(&settings, crate::state::now_ms(), Migrations::None).await
     {
         Ok(store) => store,

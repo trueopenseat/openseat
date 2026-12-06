@@ -27,10 +27,29 @@
 //!     commit on. A commit whose answer was lost leaves the marker pending
 //!     and says so (C59(2)); running the command again settles it.
 //!
-//! The copy back (C51) is piece 5.1-D2's.
+//! The copy back (piece 5.1-D2, C51): `--config` names PostgreSQL and
+//! `--to` SQLite, with the same data directory. It copies the same list,
+//! with the same digest, into a new SQLite file:
+//!
+//! 1.  The place of the SQLite database is taken with the lock a Hub
+//!     holds on it, and the source's `hub` lease with the holder
+//!     `db-copy`: no Hub starts on either meanwhile. A marker left pending
+//!     by an earlier copy is settled first.
+//! 2.  The source's installation must be the data directory's, and its
+//!     schema at this release's version; nothing may be at the SQLite
+//!     database's place (the old file and its side files moved aside).
+//! 3.  The source is read in one `REPEATABLE READ` transaction; the new
+//!     database is made beside its place by this release's migrations and
+//!     filled in one transaction, read back, compared and committed there.
+//! 4.  `database_moved` is written `pending` (the way back), the new
+//!     database is renamed into its place, and the marker is removed. The
+//!     lease and the lock are given up only then (C59(1)). From then on a
+//!     Hub with the PostgreSQL configuration refuses: the data directory
+//!     holds the installation's SQLite database and no marker names the
+//!     PostgreSQL one ([`database::refuse_on_postgres`]).
 
 #[cfg(feature = "postgres")]
-use crate::database::{self, Holding, Moved, MovedTo};
+use crate::database::{self, Holding, Moved, MovedTo, Way};
 use openseat_types::ErrorCode;
 use openseat_types::config::{DatabaseKind, HubConfig};
 
@@ -45,33 +64,33 @@ fn with_code(message: impl std::fmt::Display, code: ErrorCode) -> String {
 /// Copies the database `from` names into the one `to` names. Returns what
 /// to print.
 pub async fn run(from: &HubConfig, to: &HubConfig) -> Result<String, String> {
-    match (from.database.kind, to.database.kind) {
-        (DatabaseKind::Sqlite, DatabaseKind::Postgres) => {}
-        (DatabaseKind::Postgres, DatabaseKind::Sqlite) => {
-            return Err(with_code(
-                "`db copy` copies from SQLite to PostgreSQL in this release: the copy back \
-                 to SQLite is not built yet",
-                ErrorCode::StorageDatabaseUnsupported,
-            ));
-        }
+    let back = match (from.database.kind, to.database.kind) {
+        (DatabaseKind::Sqlite, DatabaseKind::Postgres) => false,
+        (DatabaseKind::Postgres, DatabaseKind::Sqlite) => true,
         _ => {
             return Err(with_code(
-                "`db copy` copies from the SQLite database of `--config` to the PostgreSQL \
-                 database of `--to`: give a configuration with [database] kind = \"sqlite\" (or \
-                 none) to `--config`, and one with kind = \"postgres\" to `--to`",
+                "`db copy` copies between SQLite and PostgreSQL: give `--config` the \
+                 configuration of the database the installation is on now, and `--to` one with \
+                 the other [database] kind (\"sqlite\", or no [database] table, and \
+                 \"postgres\")",
                 ErrorCode::StorageDatabaseUnsupported,
             ));
         }
-    }
+    };
     #[cfg(feature = "postgres")]
     {
-        to_postgres(from, to, &Seams::default()).await
+        if back {
+            to_sqlite(from, to, &Seams::default()).await
+        } else {
+            to_postgres(from, to, &Seams::default()).await
+        }
     }
     #[cfg(not(feature = "postgres"))]
     {
+        let _ = back;
         Err(with_code(
-            "the configuration of `--to` names PostgreSQL, and this build of the Hub was made \
-             without PostgreSQL (the feature `postgres`)",
+            "a configuration names PostgreSQL, and this build of the Hub was made without \
+             PostgreSQL (the feature `postgres`)",
             ErrorCode::StorageDatabaseUnsupported,
         ))
     }
@@ -90,7 +109,9 @@ struct Seams {
     commit_answer_lost: bool,
     #[cfg(test)]
     lost_and_rolled_back: bool,
-    /// The process stops right after the commit, before the final marker.
+    /// The process stops right after the commit, before the final marker;
+    /// in a copy back, right after the new database is in place, before
+    /// the marker is removed.
     #[cfg(test)]
     stop_after_commit: bool,
 }
@@ -117,7 +138,7 @@ async fn to_postgres(from: &HubConfig, to: &HubConfig, seams: &Seams) -> Result<
     let layout = crate::config::layout(from);
     let data_dir = layout.data_dir();
     let pending = |data_dir: &std::path::Path| match database::moved(data_dir) {
-        Ok(Moved::Pending(to)) => Ok(Some(to)),
+        Ok(Moved::Pending(to)) if to.way == Way::ToPostgres => Ok(Some(to)),
         Ok(Moved::No) => Ok(None),
         _ => database::refuse_moved(data_dir).map(|()| None),
     };
@@ -195,6 +216,7 @@ async fn to_postgres(from: &HubConfig, to: &HubConfig, seams: &Seams) -> Result<
         port: settings.port,
         database: settings.name.clone(),
         schema: settings.schema.clone(),
+        way: Way::ToPostgres,
     };
     let done = under_lease(
         &target,
@@ -214,16 +236,7 @@ async fn to_postgres(from: &HubConfig, to: &HubConfig, seams: &Seams) -> Result<
         tracing::warn!("the SQLite files differ from those read when the copy began");
     }
     let marker = data_dir.join(database::MOVED_MARKER);
-    let keys = if from.server.keys_dir == to.server.keys_dir {
-        String::new()
-    } else {
-        format!(
-            "\nThe secrets are sealed by the keys in {}: put the same keys in {} before the \
-             Hub starts with the new configuration.",
-            from.server.keys_dir.display(),
-            to.server.keys_dir.display()
-        )
-    };
+    let keys = keys_said(from, to);
     match done? {
         Done::Copied { rows, tables } => Ok(format!(
             "Copied {tables} tables, {rows} rows, from {} to {}; every table's count and digest \
@@ -429,6 +442,356 @@ async fn commit(
     #[cfg(not(test))]
     let _ = seams;
     import.commit().await
+}
+
+/// The keys' sentence of a copy's message: what to do when the two
+/// configurations name two keys directories.
+#[cfg(feature = "postgres")]
+fn keys_said(from: &HubConfig, to: &HubConfig) -> String {
+    if from.server.keys_dir == to.server.keys_dir {
+        String::new()
+    } else {
+        format!(
+            "\nThe secrets are sealed by the keys in {}: put the same keys in {} before the Hub \
+             starts with the new configuration.",
+            from.server.keys_dir.display(),
+            to.server.keys_dir.display()
+        )
+    }
+}
+
+/// The same directory, also when named in two ways.
+#[cfg(feature = "postgres")]
+fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let real = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    a == b || real(a) == real(b)
+}
+
+/// What a copy back did.
+#[cfg(feature = "postgres")]
+enum Back {
+    Copied {
+        rows: u64,
+        tables: usize,
+    },
+    /// A pending marker of an earlier copy back was settled as committed:
+    /// nothing was copied again.
+    Settled,
+}
+
+/// The copy back (C51): from the PostgreSQL database of `from` into a new
+/// SQLite file at the place `to` names, in the same data directory.
+#[cfg(feature = "postgres")]
+async fn to_sqlite(from: &HubConfig, to: &HubConfig, seams: &Seams) -> Result<String, String> {
+    use openseat_store::HubStore;
+    use openseat_store::copy::CopyError;
+    use openseat_store::postgres::{Migrations, PgStore};
+    use openseat_store::sqlite::SqliteStore;
+
+    let layout = crate::config::layout(to);
+    let data_dir = layout.data_dir();
+    let source_layout = crate::config::layout(from);
+    if !same_dir(source_layout.data_dir(), data_dir) {
+        return Err(format!(
+            "the copy was refused: the two configurations name two data directories ({} and \
+             {}). The SQLite database goes into the data directory the Hub on PostgreSQL used, \
+             which holds the bundles and outputs its database refers to: give both \
+             configurations the same server.data_dir",
+            source_layout.data_dir().display(),
+            data_dir.display()
+        ));
+    }
+    let settings =
+        crate::environment::pg_settings(&from.database, rustix::process::geteuid().as_raw())?;
+    // The marker, read strictly; one that names another PostgreSQL
+    // database refuses (C59(7)). A pending one naming this database is
+    // settled below, under the lock and the lease.
+    database::refuse_on_postgres(data_dir, &from.database, true)
+        .or_else(|why| said_for_copy_back(data_dir, &layout.database(), why))?;
+    let path = layout.database();
+    let refusal = |e: CopyError| match e {
+        CopyError::InUse(why) => with_code(why, ErrorCode::StorageDatabaseInUse),
+        CopyError::Refused(why) => format!("the copy was refused: {why}"),
+        CopyError::Store(e) => format!("{}; nothing was committed", database::store_refusal(&e)),
+        CopyError::Unknown(why) => with_code(why, ErrorCode::StorageDatabaseUnavailable),
+    };
+
+    // 1. The SQLite database's place, under the lock a Hub takes.
+    let target = SqliteStore::lock_target(&path).map_err(refusal)?;
+    // The source, under its lease, taken without waiting for a Hub.
+    let now = crate::state::now_ms();
+    let source = match PgStore::open_with(&settings, now, Migrations::None).await {
+        Ok(source) => source,
+        Err(e) => {
+            target.release();
+            return Err(database::store_refusal(&e));
+        }
+    };
+    let hub_store = HubStore::from(source.clone());
+    let hold = match database::take(
+        &hub_store,
+        &database::holder(HOLDER),
+        std::time::Duration::ZERO,
+    )
+    .await
+    {
+        Ok(hold) => hold,
+        Err(why) => {
+            source.close().await;
+            target.release();
+            return Err(format!(
+                "{why}. The copy back reads a database no Hub uses: stop the Hub on it"
+            ));
+        }
+    };
+    let holding = Holding::start(openseat_store::DatabaseKind::Postgres, hold);
+    let done = back_under_lease(
+        &source,
+        &target,
+        &holding,
+        data_dir,
+        &settings,
+        &from.database,
+        seams,
+    )
+    .await;
+    // Given up once the marker is gone, or once nothing was put in place
+    // (C59(1)).
+    holding.release().await;
+    source.close().await;
+    target.release();
+    let keys = keys_said(from, to);
+    let marker = data_dir.join(database::MOVED_MARKER);
+    match done? {
+        Back::Copied { rows, tables } => Ok(format!(
+            "Copied {tables} tables, {rows} rows, from {} to the new SQLite database {}; every \
+             table's count and digest are equal on both sides.\n\
+             {} is gone: a Hub with the PostgreSQL configuration now refuses to start, since the \
+             data directory holds the installation's SQLite database.{keys}\n\
+             Start the Hub with the new configuration.\n",
+            settings.describe(),
+            path.display(),
+            marker.display()
+        )),
+        Back::Settled => Ok(format!(
+            "An earlier copy back of this installation from {} committed: {} holds it. Nothing \
+             was copied again.\n\
+             Removed {}: a Hub with the PostgreSQL configuration refuses to start.{keys}\n\
+             Start the Hub with the new configuration.\n",
+            settings.describe(),
+            path.display(),
+            marker.display()
+        )),
+    }
+}
+
+/// A refusal of the PostgreSQL configuration, said for a copy back: when
+/// it is that the data directory holds a SQLite database and no marker,
+/// the copy back's own words (move the old database aside).
+#[cfg(feature = "postgres")]
+fn said_for_copy_back(
+    data_dir: &std::path::Path,
+    path: &std::path::Path,
+    why: String,
+) -> Result<(), String> {
+    match database::moved(data_dir) {
+        Ok(Moved::No) if path.exists() => Err(format!(
+            "the copy was refused: {} exists. A copy back makes a new SQLite database: move the \
+             old one aside (with its side files -wal and -shm), then copy",
+            path.display()
+        )),
+        _ => Err(why),
+    }
+}
+
+/// Steps 1 to 4 of the copy back, under the source's lease and the
+/// target's lock.
+#[cfg(feature = "postgres")]
+async fn back_under_lease(
+    source: &openseat_store::postgres::PgStore,
+    target: &openseat_store::sqlite::copy::SqliteTarget,
+    holding: &Holding,
+    data_dir: &std::path::Path,
+    settings: &openseat_store::postgres::PgSettings,
+    database_table: &openseat_types::config::DatabaseConfig,
+    seams: &Seams,
+) -> Result<Back, String> {
+    use openseat_store::copy::{self, CopyError};
+    use openseat_store::postgres::PgStore;
+    let marker = data_dir.join(database::MOVED_MARKER);
+    let before_commit = |e: CopyError| match e {
+        CopyError::InUse(why) => with_code(why, ErrorCode::StorageDatabaseInUse),
+        CopyError::Refused(why) => format!("the copy was refused: {why}"),
+        CopyError::Store(e) => {
+            format!("{}; nothing was committed", database::store_refusal(&e))
+        }
+        CopyError::Unknown(why) => with_code(why, ErrorCode::StorageDatabaseUnavailable),
+    };
+    let peek = source
+        .peek_installation()
+        .await
+        .map_err(|e| database::store_refusal(&e))?;
+    let Some(installation) = peek.id.clone() else {
+        return Err(
+            "the copy was refused: the PostgreSQL schema holds no installation; there is \
+             nothing to copy back"
+                .to_owned(),
+        );
+    };
+
+    // An earlier copy's pending marker, settled under the lock and the
+    // lease (C59(1)).
+    if let Ok(Moved::Pending(earlier)) = database::moved(data_dir)
+        && earlier.names(settings)
+    {
+        match earlier.way {
+            Way::ToPostgres => {
+                database::settle_pending(data_dir, &earlier, peek.id.as_deref())?;
+            }
+            Way::ToSqlite => {
+                let back = target.peek().await.map_err(&before_commit)?;
+                let exists = target.path().exists();
+                if database::settle_back(data_dir, &earlier, back.id.as_deref(), exists)?
+                    == Moved::No
+                {
+                    return Ok(Back::Settled);
+                }
+            }
+        }
+    }
+    // Settled, the marker must name this database, or there must be none.
+    database::refuse_on_postgres(data_dir, database_table, false)
+        .or_else(|why| said_for_copy_back(data_dir, target.path(), why))?;
+
+    // 2. The installation, the schema's version, a free place.
+    let kept = std::fs::read_to_string(data_dir.join(database::INSTALLATION_FILE))
+        .ok()
+        .map(|text| text.trim().to_owned());
+    if let Some(kept) = kept.filter(|kept| *kept != installation) {
+        return Err(with_code(
+            format!(
+                "the data directory {} belongs to the installation {kept}, and the PostgreSQL \
+                 database to the installation {installation}: copy back the database of this \
+                 data directory",
+                data_dir.display()
+            ),
+            ErrorCode::StorageInstallationMismatch,
+        ));
+    }
+    let version = source
+        .schema_version_in_database()
+        .await
+        .map_err(|e| database::store_refusal(&e))?;
+    if version != Some(PgStore::SCHEMA_VERSION) {
+        return Err(format!(
+            "the copy was refused: the PostgreSQL schema is at schema version {}, and this \
+             release's is {}. Start this release's Hub on it once, so that it is migrated, stop \
+             it, then copy back",
+            version.unwrap_or(0),
+            PgStore::SCHEMA_VERSION
+        ));
+    }
+    let in_the_way = target.in_the_way();
+    if !in_the_way.is_empty() {
+        let names: Vec<String> = in_the_way.iter().map(|p| p.display().to_string()).collect();
+        return Err(format!(
+            "the copy was refused: {} exists. A copy back makes a new SQLite database: move the \
+             old one aside, with its side files, then copy",
+            names.join(", ")
+        ));
+    }
+
+    // 3. Every table, read in one snapshot, written in one transaction.
+    let mut export = source.begin_export().await.map_err(&before_commit)?;
+    let now = crate::state::now_ms();
+    let mut import = match target.begin_import(now).await {
+        Ok(import) => import,
+        Err(e) => {
+            export.finish().await;
+            return Err(before_commit(e));
+        }
+    };
+    let copied = copy::copy(&mut export, &mut import).await;
+    export.finish().await;
+    let copied = match copied {
+        Ok(copied) => copied,
+        Err(e) => {
+            import.abandon().await;
+            return Err(before_commit(e));
+        }
+    };
+    #[cfg(test)]
+    if let Some(hook) = &seams.after_import {
+        hook().await;
+    }
+    if let Err(e) = import.commit().await {
+        import.abandon().await;
+        return Err(before_commit(e));
+    }
+    if !holding.can_work() {
+        import.abandon().await;
+        return Err(with_code(
+            "the copy's lease on the source was not renewed in time, so a Hub may have written \
+             to it; nothing was put in place. Copy back again",
+            ErrorCode::StorageDatabaseUnavailable,
+        ));
+    }
+
+    // 4. The marker pending, the database in place, the marker removed.
+    let back = MovedTo {
+        installation,
+        host: settings.host.clone(),
+        port: settings.port,
+        database: settings.name.clone(),
+        schema: settings.schema.clone(),
+        way: Way::ToSqlite,
+    };
+    let version = openseat_store::sqlite::SqliteStore::schema_version();
+    let before = std::fs::read(&marker).ok();
+    if let Err(why) = database::write_private(&marker, &back.marker("pending", version)) {
+        import.abandon().await;
+        return Err(format!(
+            "the marker could not be written before the new database is put in place: {why}; \
+             nothing was committed"
+        ));
+    }
+    if let Err(e) = target.publish(import).await {
+        // Nothing is in place: the marker goes back to what it said.
+        let restored = match &before {
+            Some(text) => database::write_private(&marker, &String::from_utf8_lossy(text)),
+            None => std::fs::remove_file(&marker).map_err(|e| e.to_string()),
+        };
+        database::sync_dir(data_dir);
+        let said = before_commit(e);
+        return Err(match restored {
+            Ok(()) => said,
+            Err(r) => format!(
+                "{said}. {} could not be put back ({r}): run the copy back again, which settles \
+                 it",
+                marker.display()
+            ),
+        });
+    }
+    #[cfg(test)]
+    if seams.stop_after_commit {
+        return Err("stopped after the new database was put in place (a test)".to_owned());
+    }
+    #[cfg(not(test))]
+    let _ = seams;
+    if let Err(e) = std::fs::remove_file(&marker) {
+        return Err(format!(
+            "the new SQLite database is in place, and {} could not be removed: {e}. It stays \
+             pending, and both configurations refuse to start. Run the same `db copy` again to \
+             settle it",
+            marker.display()
+        ));
+    }
+    database::sync_dir(data_dir);
+    let rows = copied.tables.iter().map(|(_, digest)| digest.rows).sum();
+    Ok(Back::Copied {
+        rows,
+        tables: copied.tables.len(),
+    })
 }
 
 #[cfg(all(test, feature = "postgres"))]
@@ -827,5 +1190,244 @@ pub(crate) mod tests {
         assert!(database::refuse_moved(dir.path()).is_err());
         std::fs::remove_file(&marker).unwrap();
         assert_eq!(database::refuse_moved(dir.path()), Ok(()));
+    }
+
+    impl Case {
+        /// Whether a Hub on PostgreSQL starts with the new configuration;
+        /// what it read as the installation's id.
+        async fn postgres_starts(&self) -> Result<String, String> {
+            let layout = crate::config::layout(&self.to);
+            let opened =
+                database::open(&self.to, &layout, &database::holder("test"), Duration::ZERO)
+                    .await?;
+            let id = opened.store.installation_id().await.unwrap();
+            opened.finish().await;
+            Ok(id)
+        }
+
+        /// A user written by a Hub on PostgreSQL: the day of use.
+        async fn use_postgres(&self, name: &str) {
+            let layout = crate::config::layout(&self.to);
+            let opened =
+                database::open(&self.to, &layout, &database::holder("test"), Duration::ZERO)
+                    .await
+                    .unwrap();
+            openseat_store::repo::UserRepo::insert_user(
+                &opened.store,
+                &openseat_store::conformance::user(name),
+            )
+            .await
+            .unwrap();
+            opened.finish().await;
+        }
+
+        /// Moves the old SQLite database aside, as the guide says.
+        fn move_sqlite_aside(&self) {
+            let path = crate::config::layout(&self.from).database();
+            let aside = self.dir.path().join("hub.db.before-postgres");
+            std::fs::rename(&path, aside).unwrap();
+            for side in ["-wal", "-shm"] {
+                let mut name = path.as_os_str().to_owned();
+                name.push(side);
+                let _ = std::fs::remove_file(std::path::PathBuf::from(name));
+            }
+        }
+
+        /// Whether the SQLite database holds the user named `name`.
+        async fn sqlite_has_user(&self, name: &str) -> bool {
+            let path = crate::config::layout(&self.from).database();
+            let store = openseat_store::sqlite::SqliteStore::open(&path, crate::state::now_ms())
+                .await
+                .unwrap();
+            let found = openseat_store::repo::UserRepo::user_by_name(&store, name)
+                .await
+                .unwrap()
+                .is_some();
+            store.close().await;
+            found
+        }
+    }
+
+    fn assert_refused_on_postgres(refused: Result<String, String>) {
+        let why = refused.unwrap_err();
+        assert!(why.contains("storage.database_moved"), "{why}");
+    }
+
+    /// [5.1-D2], C51: a copy to PostgreSQL, a Hub's use there, then the
+    /// copy back to a new SQLite file. The SQLite Hub starts on what was
+    /// written on PostgreSQL, under the same installation; the marker is
+    /// gone; the PostgreSQL configuration is refused from then on, by a
+    /// Hub, `backup` and `check`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_back_brings_what_was_written_on_postgres_to_a_new_sqlite_file() {
+        let Some(case) =
+            case("a_copy_back_brings_what_was_written_on_postgres_to_a_new_sqlite_file").await
+        else {
+            return;
+        };
+        run(&case.from, &case.to).await.unwrap();
+        case.use_postgres("written-on-postgres").await;
+        // The old SQLite database is in the way until it is moved aside.
+        let why = run(&case.to, &case.from).await.unwrap_err();
+        assert!(why.contains("move the old one aside"), "{why}");
+        case.move_sqlite_aside();
+        let copied = run(&case.to, &case.from).await.unwrap();
+        assert!(copied.contains("Copied"), "{copied}");
+        assert!(copied.contains("every table's count and digest are equal"));
+        assert_eq!(database::moved(&case.data_dir()), Ok(Moved::No));
+        case.sqlite_starts().await.unwrap();
+        assert!(case.sqlite_has_user("written-on-postgres").await);
+        assert_refused_on_postgres(case.postgres_starts().await);
+        let backup = crate::backup::run(&case.to, &case.dir.path().join("backup")).await;
+        assert!(backup.unwrap_err().contains("storage.database_moved"));
+        // A second copy back finds the new file in its way.
+        let again = run(&case.to, &case.from).await.unwrap_err();
+        assert!(again.contains("hub.db"), "{again}");
+        // And the installation can move to PostgreSQL again, into a new
+        // schema: its marker names that one.
+        let other = openseat_store::testing_postgres::server()
+            .unwrap()
+            .fresh()
+            .await;
+        let to_other = HubConfig::parse(&format!(
+            "{}{}",
+            base(case.dir.path()),
+            other.database_table(&case.dir.path().join("pg-password-2"))
+        ))
+        .unwrap();
+        run(&case.from, &to_other).await.unwrap();
+        assert!(matches!(
+            database::moved(&case.data_dir()),
+            Ok(Moved::Final(to)) if to.names_table(&to_other.database)
+        ));
+        assert_refused_on_postgres(case.postgres_starts().await);
+    }
+
+    /// C51: the copy back goes into the data directory the Hub on
+    /// PostgreSQL used, and reads only the installation of that directory.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_back_refuses_another_data_directory_and_another_installation() {
+        let Some(case) =
+            case("a_copy_back_refuses_another_data_directory_and_another_installation").await
+        else {
+            return;
+        };
+        run(&case.from, &case.to).await.unwrap();
+        case.move_sqlite_aside();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let other_dir = HubConfig::parse(&format!(
+            "{}[database]\nkind = \"sqlite\"\n",
+            base(elsewhere.path())
+        ))
+        .unwrap();
+        let why = run(&case.to, &other_dir).await.unwrap_err();
+        assert!(why.contains("two data directories"), "{why}");
+        database::write_private(
+            &case.data_dir().join(database::INSTALLATION_FILE),
+            "another-installation\n",
+        )
+        .unwrap();
+        let why = run(&case.to, &case.from).await.unwrap_err();
+        assert!(why.contains("storage.installation_mismatch"), "{why}");
+        assert!(!crate::config::layout(&case.from).database().exists());
+    }
+
+    /// C59(1) for the copy back: stopped after its new database is in
+    /// place and before its marker is removed, both configurations are
+    /// refused. Run again, the command settles it and copies nothing; a
+    /// Hub on PostgreSQL settles it too, and then refuses, since the
+    /// installation is on SQLite.
+    /// Mutation caught: the database put in place before the pending
+    /// marker (the stop leaves the old final marker, and a Hub on
+    /// PostgreSQL starts beside the new SQLite database).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_back_stopped_after_its_database_is_in_place_is_settled() {
+        for by_the_hub in [false, true] {
+            let Some(case) =
+                case("a_copy_back_stopped_after_its_database_is_in_place_is_settled").await
+            else {
+                return;
+            };
+            run(&case.from, &case.to).await.unwrap();
+            case.move_sqlite_aside();
+            let seams = Seams {
+                stop_after_commit: true,
+                ..Seams::default()
+            };
+            let stopped = to_sqlite(&case.to, &case.from, &seams).await.unwrap_err();
+            assert!(stopped.contains("stopped after"), "{stopped}");
+            assert!(matches!(
+                database::moved(&case.data_dir()),
+                Ok(Moved::Pending(to)) if to.way == Way::ToSqlite
+            ));
+            assert_moved_refusal(case.sqlite_starts().await, "back from");
+            if by_the_hub {
+                assert_refused_on_postgres(case.postgres_starts().await);
+            } else {
+                let settled = run(&case.to, &case.from).await.unwrap();
+                assert!(settled.contains("Nothing was copied again"), "{settled}");
+            }
+            assert_eq!(database::moved(&case.data_dir()), Ok(Moved::No));
+            case.sqlite_starts().await.unwrap();
+            assert_refused_on_postgres(case.postgres_starts().await);
+        }
+    }
+
+    /// C51, C59(1): a copy back that puts nothing in place leaves the
+    /// installation on PostgreSQL: a file that appeared at the place
+    /// while it ran stops it, and the marker says again what it said. A
+    /// pending marker of a copy back with no SQLite database is settled
+    /// the same way by a Hub on PostgreSQL, which then starts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_back_that_puts_nothing_in_place_leaves_the_installation_on_postgres() {
+        let Some(case) =
+            case("a_copy_back_that_puts_nothing_in_place_leaves_the_installation_on_postgres")
+                .await
+        else {
+            return;
+        };
+        run(&case.from, &case.to).await.unwrap();
+        case.move_sqlite_aside();
+        let before = std::fs::read_to_string(case.data_dir().join(database::MOVED_MARKER)).unwrap();
+        let place = crate::config::layout(&case.from).database();
+        let appears = place.clone();
+        let seams = Seams {
+            after_import: Some(Box::new(move || {
+                let appears = appears.clone();
+                Box::pin(async move {
+                    std::fs::write(&appears, b"not a database").unwrap();
+                })
+            })),
+            ..Seams::default()
+        };
+        let why = to_sqlite(&case.to, &case.from, &seams).await.unwrap_err();
+        assert!(why.contains("nothing was put in place"), "{why}");
+        assert_eq!(
+            std::fs::read_to_string(case.data_dir().join(database::MOVED_MARKER)).unwrap(),
+            before
+        );
+        assert_eq!(std::fs::read(&place).unwrap(), b"not a database");
+        std::fs::remove_file(&place).unwrap();
+        assert_eq!(case.postgres_starts().await.unwrap(), case.source_id);
+        assert_moved_refusal(case.sqlite_starts().await, "was moved to PostgreSQL");
+
+        // A pending marker of a copy back, and no SQLite database.
+        let Ok(Moved::Final(to)) = database::moved(&case.data_dir()) else {
+            panic!("the marker is not final");
+        };
+        let back = MovedTo {
+            way: Way::ToSqlite,
+            ..to
+        };
+        database::write_private(
+            &case.data_dir().join(database::MOVED_MARKER),
+            &back.marker("pending", 20),
+        )
+        .unwrap();
+        assert_eq!(case.postgres_starts().await.unwrap(), case.source_id);
+        assert!(matches!(
+            database::moved(&case.data_dir()),
+            Ok(Moved::Final(to)) if to.way == Way::ToPostgres
+        ));
     }
 }
