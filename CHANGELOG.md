@@ -6949,3 +6949,23 @@ The `hub` lease follows C57, which amends C56(3) and (4).
   - A moving script's activation is recognised without its backend.
   - No run and no instance starts while the Hub may not work.
   - The end-to-end time bounds leave room for a two-core runner.
+
+### Stage 5, piece 5.1-C2: joined with the main line of stage 4
+
+- The installation's migration is now the twentieth,
+  `0020_installation.sql`, on both databases, after `0018_podman.sql`
+  and `0019_remains.sql`. `upgrade.md` describes it.
+- Every write method the main line added runs in a transaction of the
+  Postgres store, which the `hub` lease fences: `allocate_container_uid`,
+  `move_queued_runs`, `record_image`, `forget_images`,
+  `delete_space_leaving`, `insert_remain`, `note_remain_try`,
+  `delete_remain` and `update_rebuild_space_remains`. A new test reads
+  the store's source. It fails when a repository method runs a
+  transaction and is missing from `kinds.rs`, or sends a write outside a
+  transaction.
+- A Hub that finds another holding its database lets go of its runs
+  before it leaves, as at a stop (C136(2)). It stops and removes none.
+- A Hub that may not work builds no held environment again.
+- `check` takes the protections a running Hub recorded only from a
+  SQLite database the configuration names. On PostgreSQL every kind
+  probes again.

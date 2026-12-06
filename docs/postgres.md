@@ -148,7 +148,8 @@ Hub carries the identity in its `application_name`.
     refused writes, never two Hubs that both commit.
 *   **A Hub cut off from its database** that has not renewed the lease
     for 20 seconds sends no write any more: it starts no run, fires no
-    schedule and starts no instance, and answers writes with `503`
+    schedule, starts no instance and builds no held environment again,
+    and answers writes with `503`
     `storage.database_unavailable`. Its apps keep
     serving, sessions hold until `access.max_stale`, running jobs keep
     running and their ends are recorded when the database is back;
@@ -158,7 +159,8 @@ Hub carries the identity in its `application_name`.
     the lease, also after it ran out, and carries on.
 *   **A Hub that finds another holder** leaves at once with
     `storage.database_in_use`, and leaves its runs and instances as they
-    are. A second Hub takes the lease only once it has run out by the
+    are: it lets go of its runs first, as at a stop, and stops or removes
+    none of them. A second Hub takes the lease only once it has run out by the
     database's clock, and then ends the sessions of the Hub that held it
     before. This is help, not the guarantee, which is the check above: it
     needs the Hub's role to be a member of the role of those sessions,

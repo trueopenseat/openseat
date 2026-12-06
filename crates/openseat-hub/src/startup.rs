@@ -1404,6 +1404,10 @@ async fn sweep_runs(app: &App) {
 /// right, each once its pause has passed, without an end (C129(1)). The
 /// set of backends logs each key put right and each failure.
 pub async fn heal_held(app: &App) {
+    // A heal builds: a Hub that may not work starts no build (C57(3)).
+    if !app.holding.can_work() {
+        return;
+    }
     let _healed = app.backends.heal_held().await;
 }
 
@@ -1646,7 +1650,12 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
     let mut lost = app.holding.lost();
     tokio::select! {
         recovered = recover(&app) => recovered?,
-        _ = lost.wait_for(|lost| *lost) => return Err(left()),
+        _ = lost.wait_for(|lost| *lost) => {
+            // The runs taken up so far are let go of, not stopped: the
+            // Hub that holds the database now takes them up (C136(2)).
+            app.deployer.release_runs();
+            return Err(left());
+        }
     }
 
     let address = app.config.server.listen;
@@ -1703,7 +1712,9 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
         _ = lost.wait_for(|lost| *lost) => {
             // C56: another Hub holds the database now. This one leaves at
             // once and touches neither runs nor instances: a successor on
-            // this host has adopted them.
+            // this host has adopted them. Its runs are let go of first, as
+            // at a stop (C136(2)): from now on it stops and removes none.
+            app.deployer.release_runs();
             let _ = stop.send(true);
             cleaner.abort();
             access_watch.abort();
