@@ -719,6 +719,45 @@ impl OpDir {
         }
     }
 
+    /// The refusal a refused `maint pack` wrote beside the archive
+    /// ([`archive::REFUSAL`]): read as an archive is, only a regular file
+    /// with one name, of the runtime user, of at most a few KiB; its
+    /// control characters shown escaped. `None` when there is none or it
+    /// is not such a file.
+    pub fn read_refusal(&self) -> Option<String> {
+        let fd = open_beneath(
+            self.dir.as_fd(),
+            archive::REFUSAL,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY,
+            Mode::empty(),
+        )
+        .ok()?;
+        let stat = rustix::fs::fstat(&fd).ok()?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+            || stat.st_nlink != 1
+            || stat.st_uid != self.runtime_uid
+        {
+            return None;
+        }
+        let mut text = Vec::new();
+        std::fs::File::from(fd)
+            .take(4 * archive::REFUSAL_MAX as u64)
+            .read_to_end(&mut text)
+            .ok()?;
+        let text: String = String::from_utf8_lossy(&text)
+            .chars()
+            .take(archive::REFUSAL_MAX)
+            .flat_map(|c| {
+                if c.is_control() {
+                    c.escape_default().collect::<Vec<_>>()
+                } else {
+                    vec![c]
+                }
+            })
+            .collect();
+        (!text.trim().is_empty()).then(|| text.trim().to_owned())
+    }
+
     /// Opens the archive maintenance wrote: no link, a regular file with
     /// one link, owned by the runtime user, of at most `bound` bytes.
     fn open_archive(&self, bound: u64) -> io::Result<std::fs::File> {

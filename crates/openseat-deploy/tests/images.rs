@@ -294,3 +294,42 @@ async fn a_language_without_a_version_needs_an_image_with_it() {
     assert!(body.message.contains("R interpreter"), "{}", body.message);
     assert!(hub.fake.prepared().is_empty());
 }
+
+/// [4.3-H] A run of a version on an image carries the image's id, and its
+/// tools are those the image's record lists, not the host's `[tools]`
+/// (C138(4)).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_on_an_image_runs_in_it_with_the_images_tools() {
+    use openseat_exec::fake::RunBehaviour;
+    let hub = Hub::new().await;
+    let mut found = image("docs", 'a', &["3.12"]);
+    found
+        .tools
+        .insert("quarto".into(), "/image/quarto/bin".into());
+    hub.fake.set_images(vec![found]);
+    hub.deployer.start_runner();
+    let space = hub
+        .deployer
+        .ensure_space(&"report".parse().unwrap(), "quarto", None, None, hub.user)
+        .await
+        .unwrap()
+        .0;
+    let project = "schema_version = 1\n\n[space]\nname = \"report\"\ntype = \"quarto\"\n";
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("report.html", "<p>one</p>")]));
+    let deployed = hub
+        .deploy(
+            space.id,
+            &[("openseat.toml", project), ("report.qmd", "# One\n")],
+        )
+        .await;
+    assert_eq!(deployed.state, DeploymentState::Succeeded);
+    assert_eq!(hub.active_version(space.id).await.image_id, Some(id('a')));
+    let spec = hub.fake.run_specs().pop().unwrap();
+    assert_eq!(spec.image, Some(id('a')));
+    assert_eq!(
+        spec.tool_paths,
+        [std::path::PathBuf::from("/image/quarto/bin")]
+    );
+    assert_eq!(spec.command[0], "/image/quarto/bin/quarto");
+}

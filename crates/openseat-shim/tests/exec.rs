@@ -841,6 +841,73 @@ fn relay_writes_its_log_to_a_socket_the_hub_listens_on() {
     assert!(!ran.exists());
 }
 
+/// A run's log socket goes away while the run writes (the Hub stopped,
+/// C136(2)): the workload writes on and ends as it would, what came
+/// while nothing listened is counted, and a socket bound again at the same
+/// path gets the rest, after a line that says what was lost.
+#[test]
+fn a_log_socket_that_goes_away_does_not_end_the_workload() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("l");
+    let listener = std::os::unix::net::UnixListener::bind(&log).unwrap();
+    let scratch = dir.path().join("scratch");
+    std::fs::create_dir(&scratch).unwrap();
+    envfile::write(dir_fd(&scratch).as_fd(), "env", &BTreeMap::new(), 0o600).unwrap();
+    let child = Command::new(&*SHIM)
+        .args(["exec", "--env"])
+        .arg(scratch.join("env"))
+        .arg("--log")
+        .arg(&log)
+        .args([
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo one; sleep 1; echo two; sleep 2; echo three",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The first Hub reads the first line and goes away.
+    let (mut conn, _) = listener.accept().unwrap();
+    let mut first = [0u8; 4];
+    conn.read_exact(&mut first).unwrap();
+    assert_eq!(&first, b"one\n");
+    drop(conn);
+    drop(listener);
+    std::fs::remove_file(&log).unwrap();
+    // The next Hub listens at the same path once `two` was written.
+    std::thread::sleep(Duration::from_millis(1800));
+    let listener = std::os::unix::net::UnixListener::bind(&log).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let waited = Instant::now();
+    let mut conn = loop {
+        match listener.accept() {
+            Ok((conn, _)) => break conn,
+            Err(_) if waited.elapsed() < Duration::from_secs(15) => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let output = child.wait_with_output().unwrap();
+                panic!("the shim did not connect again: {e}; {output:?}");
+            }
+        }
+    };
+    conn.set_nonblocking(false).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let mut text = String::new();
+    conn.read_to_string(&mut text).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?} {text}");
+    assert!(
+        text.contains("4 bytes of the log were lost while nothing listened"),
+        "{text}"
+    );
+    assert!(text.contains("three"), "{text}");
+    assert!(!text.contains("two"), "{text}");
+}
+
 // ------------------------------------------------------------------- maint
 
 fn maint(args: &[&Path]) -> Output {

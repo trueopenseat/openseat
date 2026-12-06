@@ -34,10 +34,15 @@
 //!     `data/envs/<key>` by build containers, inside the image the key
 //!     names.
 //!
-//! Runs answer `Unsupported` until 4.3-H.
+//! *   **Runs** ([`runs`], piece 4.3-H, C90, C136): one container each,
+//!     shaped as an instance, with the run's working copy and output in
+//!     `data/runs/<run>`, its log through a socket the Hub listens on, and
+//!     its end decided from Podman's state and the Hub's notes.
 
 #[path = "build.rs"]
 pub mod build;
+#[path = "runs.rs"]
+pub mod runs;
 
 use crate::backend::{
     Backend, Capabilities, Check, EnvironmentRef, EnvironmentSpec, Established, ExitReason,
@@ -148,6 +153,9 @@ pub struct Settings {
     pub slots: crate::env::BuildSlots,
     /// The limits of a build container (`builds.memory`, `builds.cpu`).
     pub build_limits: spec::Limits,
+    /// What a run's output may hold (`limits.output_size`,
+    /// `output_files`).
+    pub output_limits: crate::runs::OutputLimits,
 }
 
 /// The limits of a build container from `[builds]`.
@@ -321,6 +329,8 @@ pub struct PodmanBackend {
     /// The ids whose configuration now differs from their record, said
     /// once in this process (C138(4)).
     said: Mutex<BTreeSet<String>>,
+    /// The log servers of the runs this object serves (4.3-H).
+    run_logs: Mutex<HashMap<openseat_types::id::RunId, tokio::task::JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for PodmanBackend {
@@ -334,6 +344,11 @@ impl std::fmt::Debug for PodmanBackend {
 impl Drop for PodmanBackend {
     fn drop(&mut self) {
         if let Some(task) = lock(&self.watcher).take() {
+            task.abort();
+        }
+        // A Hub that goes away stops listening for its runs' logs; the
+        // next one listens again (C136(2)).
+        for (_, task) in lock(&self.run_logs).drain() {
             task.abort();
         }
     }
@@ -451,6 +466,7 @@ impl PodmanBackend {
             builds: Arc::new(build::Builds::default()),
             examine_again: std::sync::atomic::AtomicBool::new(false),
             said: Mutex::new(BTreeSet::new()),
+            run_logs: Mutex::new(HashMap::new()),
             settings,
         }
     }
@@ -1995,8 +2011,12 @@ impl PodmanBackend {
             Ok(Some(uid)) => uid,
             // No id: nothing of the space was ever made here; still, no
             // container may name it.
-            Ok(None) => return self.nothing_names(live, space, None).await,
+            Ok(None) => {
+                self.remove_runs_of_space(live, space).await?;
+                return self.nothing_names(live, space, None).await;
+            }
             Err(e) if e.code == ErrorCode::RequestNotFound => {
+                self.remove_runs_of_space(live, space).await?;
                 return self.nothing_names(live, space, None).await;
             }
             Err(e) => return Err(e),
@@ -2059,6 +2079,8 @@ impl PodmanBackend {
                     self.owner_io_error("cannot remove a runtime directory of the space", &e)
                 })?;
         }
+        // Its runs' notes and the Hub's scratch of each (C138(9)).
+        self.remove_runs_of_space(live, space).await?;
         self.nothing_names(live, space, Some((uid, host))).await
     }
 
@@ -2103,6 +2125,17 @@ impl PodmanBackend {
                      run as its id ({}); one of another installation of the Hub is never \
                      touched, and `openseat admin status` names it",
                     left.join(", ")
+                ),
+            ));
+        }
+        // Runs of the space the Hub still has a note of (C138(9)).
+        let runs = self.runs_of_space(space).await?;
+        if !runs.is_empty() {
+            return Err(Error::new(
+                ErrorCode::BackendRuntimeRefused,
+                format!(
+                    "the space is not removed: {} of its runs are still noted on this backend",
+                    runs.len()
                 ),
             ));
         }
@@ -2749,38 +2782,28 @@ impl Backend for PodmanBackend {
         self.remove_space_inner(&live, space).await
     }
 
-    async fn start_run(&self, _spec: RunSpec) -> Result<RunRef> {
-        Err(crate::error::unsupported_here(
-            "runs on a `podman` backend come in piece 4.3-H",
-        ))
+    async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
+        self.start_run_kind(spec).await
     }
 
-    async fn run_status(&self, _run: &RunRef) -> Result<RunStatus> {
-        Err(crate::error::unsupported_here(
-            "runs on a `podman` backend come in piece 4.3-H",
-        ))
+    async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {
+        self.run_status_kind(run).await
     }
 
-    async fn run_was_started(&self, _run: &RunRef) -> Option<bool> {
-        None
+    async fn run_was_started(&self, run: &RunRef) -> Option<bool> {
+        self.run_was_started_kind(run).await
     }
 
-    async fn stop_run(&self, _run: &RunRef, _grace: Duration) -> Result<()> {
-        Err(crate::error::unsupported_here(
-            "runs on a `podman` backend come in piece 4.3-H",
-        ))
+    async fn stop_run(&self, run: &RunRef, grace: Duration) -> Result<()> {
+        self.stop_run_kind(run, grace).await
     }
 
-    async fn finish_run(&self, _run: &RunRef, _keep_output: bool) -> Result<RunFinished> {
-        Err(crate::error::unsupported_here(
-            "runs on a `podman` backend come in piece 4.3-H",
-        ))
+    async fn finish_run(&self, run: &RunRef, keep_output: bool) -> Result<RunFinished> {
+        self.finish_run_kind(run, keep_output).await
     }
 
-    async fn remove_run(&self, _run: &RunRef) -> Result<()> {
-        Err(crate::error::unsupported_here(
-            "runs on a `podman` backend come in piece 4.3-H",
-        ))
+    async fn remove_run(&self, run: &RunRef) -> Result<()> {
+        self.remove_run_kind(run).await
     }
 
     async fn hub_socket_dir(

@@ -1,0 +1,1640 @@
+//! Runs (jobs) on the `podman` kind (piece 4.3-H, C90, C128, C136).
+//!
+//! A run is one container of the role `run`, named after the run's
+//! instance id like an instance's (`openseat-<instance id>`), labelled
+//! with the Hub's label, its space, its instance id, its version and its
+//! run id ([`RUN_LABEL`]). It runs as the space's container-side id, in
+//! the image the version records, with the instance's shape: the same
+//! limits, network rules, capabilities, `/tmp` and runtime directory
+//! (C91's entries); so the instances' probes cover it (C138(7)), and no
+//! protection of its own is declared.
+//!
+//! 1.  **The Hub's note** of the run (`<data dir>/podman-runs/<run>/`,
+//!     never mounted in a container) is written before anything is made:
+//!     the run's space, instance id and time limit. It is the kind's
+//!     record of the start ([`Backend::run_was_started`]), and it names the
+//!     run for the space's removal and its second look (C138(9)). It is
+//!     removed last, by `remove_run`.
+//! 2.  **The working copy** is made by the Hub in its own scratch
+//!     (`runs::prepare_scratch`: the copy of the bundle and the values of
+//!     the parameters), crossed into `data/runs/<run>/work`, given to the
+//!     space's id, and removed from the Hub's scratch again. A run without
+//!     a copy has its own read-only copy of the bundle, as an instance has.
+//!     The output directory `data/runs/<run>/output` is the space's, empty.
+//!     The copy costs the bundle's size twice for a moment, and one crossing
+//!     (K-15 in `docs/podman.md`).
+//! 3.  **The log** goes through a socket the Hub listens on, `l` in the
+//!     run's Hub socket directory `<RUN_ROOT>/h/<id>` (mounted read-only):
+//!     the Hub appends what comes to the run's log file, cut at
+//!     [`RUN_LOG_CAP`] with a line saying so (C138(1)); no file of the
+//!     Hub's is writable in the container. The shim copies the workload's
+//!     output to the socket and connects again when the Hub went away, so
+//!     that a run outlives the Hub (C136(2)); a new Hub listens again at
+//!     its first look at the run.
+//! 4.  **The time limit** is the shim's `--deadline` (`TERM`, then `KILL`
+//!     after the shim's grace). A Hub that finds the run going long past
+//!     it (the limit, the grace and [`LIMIT_MARGIN`]) ends it itself and
+//!     notes that it did.
+//! 5.  **The end** is decided from Podman's state of the run's own
+//!     container (its exit status, its word on a kill for memory, its
+//!     times), the kills for memory the Hub read in its scope, the Hub's
+//!     notes of a stop or of its own end at the limit, and the shim's exit
+//!     record only as a claim of the space where Podman's status agrees
+//!     ([`run_end`]). It is written into the note before it is answered,
+//!     and the same answer is given from then on.
+//! 6.  **The output** of a run that succeeded and is to be kept is crossed
+//!     out by maintenance (its archive's rules refuse what an output may
+//!     not hold, and name the entry) into the Hub's output directory, and
+//!     checked there by the Hub's rules (`runs::check_output`).
+//! 7.  **Removal** (`remove_run`): the container, the runtime and socket
+//!     directories, the run's trees and copy, the Hub's scratch, then the
+//!     note. The log stays.
+
+use super::{
+    INSTANCE_LABEL, Live, PodmanBackend, SPACE_LABEL, STOP_TIMEOUT, VERSION_LABEL, container_name,
+    env_key, image_env, lock, tmp_bytes, translate,
+};
+use crate::backend::{Backend, RunRef, io_error};
+use crate::podman::api::{self, ApiError, ContainerInspect};
+use crate::podman::maint::{self, MaintError, MaintOp, RUNTIME_ID, Tree};
+use crate::podman::spec::{self, ContainerPlan, DATA_ROOT, HUB_LABEL, Mount, Net, RUN_ROOT, Role};
+use crate::podman::transfer::TransferError;
+use crate::podman::{drift, netrules, rundir, trees};
+use crate::runs;
+use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::id::{InstanceId, RunId, SpaceId};
+use openseat_types::settings::Network;
+use openseat_types::spec::{OutputTree, RunEnd, RunFinished, RunSpec, RunStatus};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::os::fd::AsFd;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The label of a run's container that holds its run id.
+pub const RUN_LABEL: &str = "openseat.run";
+/// The Hub's directory of its notes of runs on this kind, in its data
+/// directory: never mounted in a container.
+pub const RUNS_DIR: &str = "podman-runs";
+/// The name of the log's socket in the run's Hub socket directory.
+pub const RUN_LOG_SOCKET: &str = "l";
+/// The most of a run's log the Hub keeps (C138(1)): above the runner's
+/// `runs.log_limit` (64 MiB), so that the runner sees the log go over its
+/// limit and stops the run before the cut.
+pub const RUN_LOG_CAP: u64 = 65 << 20;
+/// How long past its time limit and the shim's grace a run may still be
+/// going before the Hub ends it itself.
+pub const LIMIT_MARGIN: Duration = Duration::from_secs(30);
+/// How long a crossing of a run's working copy or output may take.
+pub const CROSSING_LIMIT: Duration = Duration::from_secs(600);
+/// How long `finish_run` waits for a run that still runs to end.
+const FINISH_WAIT: Duration = Duration::from_secs(20);
+/// The most connections to a run's log socket served at once.
+const LOG_CONNECTIONS: usize = 4;
+/// The directories and links an output may hold beside its files, for the
+/// crossing's count of entries; the files themselves are counted by the
+/// Hub's check (`limits.output_files`).
+const OUTPUT_OTHER_ENTRIES: u64 = 4096;
+
+/// The note's files.
+const NOTE: &str = "run.json";
+const STOP: &str = "stop";
+const LIMIT: &str = "limit";
+const END: &str = "end.json";
+const FINISHED: &str = "finished.json";
+
+/// The Hub's note of a run it started on this kind.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunNote {
+    pub run: RunId,
+    pub instance: InstanceId,
+    pub space: SpaceId,
+    /// The run's time limit, in milliseconds.
+    pub timeout_ms: u64,
+    /// The run has its own read-only copy of the bundle (no working copy).
+    pub bundle_copy: bool,
+}
+
+fn note_dir(data_dir: &Path, run: RunId) -> PathBuf {
+    data_dir.join(RUNS_DIR).join(run.to_string())
+}
+
+/// Reads one file of a run's note: `None` when it is not there.
+fn read_file(data_dir: &Path, run: RunId, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(note_dir(data_dir, run).join(name)) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn read_json<T: for<'de> Deserialize<'de>>(
+    data_dir: &Path,
+    run: RunId,
+    name: &str,
+) -> std::io::Result<Option<T>> {
+    match read_file(data_dir, run, name)? {
+        None => Ok(None),
+        Some(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| std::io::Error::other(format!("the run's note `{name}`: {e}"))),
+    }
+}
+
+/// Writes one file of a run's note whole, making the note's directory.
+fn write_file(data_dir: &Path, run: RunId, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let top = data_dir.join(RUNS_DIR);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&top)?;
+    let dir = note_dir(data_dir, run);
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    super::build::write_whole(&dir.join(name), bytes)
+}
+
+/// The runs that have a note, by id.
+fn noted_runs(data_dir: &Path) -> std::io::Result<Vec<RunId>> {
+    let top = data_dir.join(RUNS_DIR);
+    if !top.exists() {
+        return Ok(Vec::new());
+    }
+    Ok(crate::hub_dir::list(&top)?
+        .into_iter()
+        .filter_map(|name| name.parse().ok())
+        .collect())
+}
+
+/// Nanoseconds since the epoch of a time as Podman writes it (RFC 3339,
+/// with a fraction of a second and `Z` or an offset). `None` for anything
+/// else, and for Podman's "never" (the year 1).
+pub fn epoch_nanos(text: &str) -> Option<i128> {
+    let b = text.as_bytes();
+    let num = |from: usize, len: usize| -> Option<i64> {
+        let part = text.get(from..from + len)?;
+        part.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| part.parse().ok())?
+    };
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    let (year, month, day) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    if b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let (hour, minute, second) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
+    if year < 1970 || !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 {
+        return None;
+    }
+    let mut at = 19;
+    let mut nanos: i128 = 0;
+    if b.get(at) == Some(&b'.') {
+        at += 1;
+        let start = at;
+        while b.get(at).is_some_and(u8::is_ascii_digit) {
+            at += 1;
+        }
+        let digits = &text[start..at];
+        if digits.is_empty() {
+            return None;
+        }
+        let mut padded: String = digits.chars().take(9).collect();
+        while padded.len() < 9 {
+            padded.push('0');
+        }
+        nanos = padded.parse().ok()?;
+    }
+    let offset_secs: i64 = match b.get(at) {
+        Some(b'Z' | b'z') => 0,
+        Some(sign @ (b'+' | b'-')) => {
+            if b.get(at + 3) != Some(&b':') {
+                return None;
+            }
+            let secs = num(at + 1, 2)? * 3600 + num(at + 4, 2)? * 60;
+            if *sign == b'+' { secs } else { -secs }
+        }
+        _ => return None,
+    };
+    // Days from the civil date (H. Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hour * 3600 + minute * 60 + second - offset_secs;
+    Some(i128::from(secs) * 1_000_000_000 + nanos)
+}
+
+fn now_nanos() -> i128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0)
+}
+
+/// How long the container ran by Podman's times, when both are known.
+fn ran_for(found: &ContainerInspect) -> Option<Duration> {
+    let started = epoch_nanos(found.state.started_at.as_deref()?)?;
+    let finished = epoch_nanos(found.state.finished_at.as_deref()?)?;
+    u64::try_from(finished - started)
+        .ok()
+        .map(Duration::from_nanos)
+}
+
+/// What the kind knows of a run's end beside Podman's state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EndNotes {
+    /// The Hub asked for the stop (`stop_run`).
+    pub stopped: bool,
+    /// The Hub ended the run itself, long past its time limit.
+    pub limit: bool,
+    /// The kills for memory the Hub read in the container's scope while
+    /// it ran.
+    pub seen_kills: u64,
+    /// The run's time limit, when the note has it.
+    pub timeout: Option<Duration>,
+}
+
+/// How a run's container that is no longer running ended (C136, C137(9)),
+/// from Podman's state (`found`), the Hub's notes and the exit record as a
+/// claim of the space, in this order:
+///
+/// 1.  killed for memory: Podman says so, the Hub read a kill in the
+///     scope, or the status is 137 and the record claims a kill;
+/// 2.  ended at its time limit: it ran at least its limit by Podman's
+///     times (or they are not known), and the record claims the deadline
+///     or the Hub ended it at the limit itself;
+/// 3.  stopped by the Hub: the Hub asked, and the status is 143 or 137 or
+///     the record names a signal that the status carries;
+/// 4.  success: status 0;
+/// 5.  stopped by a clean signal (`TERM`, `INT`, `HUP`, `PIPE`) that the
+///     status carries and the record names, whoever sent it;
+/// 6.  failed before the command started: 126 and the record says what
+///     failed;
+/// 7.  failed, with Podman's status.
+pub fn run_end(
+    found: &ContainerInspect,
+    claims: Option<openseat_shim::exit::ExitRecord>,
+    notes: EndNotes,
+) -> RunStatus {
+    let code = found.state.exit_code;
+    let ended = maint::describe_end(code, found.state.oom_killed, claims, true);
+    let claim = ended.claims;
+    let signalled = claim
+        .and_then(|c| c.signal)
+        .filter(|s| code == Some(128 + s));
+    if ended.oom_killed == Some(true)
+        || notes.seen_kills > 0
+        || (code == Some(137) && claim.is_some_and(|c| c.oom_kills > 0))
+    {
+        return RunStatus::Ended {
+            end: RunEnd::OomKilled,
+            exit_code: code,
+        };
+    }
+    let long_enough = match (notes.timeout, ran_for(found)) {
+        (Some(limit), Some(ran)) => ran >= limit,
+        _ => true,
+    };
+    if long_enough && (ended.deadline || notes.limit) {
+        return RunStatus::Ended {
+            end: RunEnd::TimedOut,
+            exit_code: code,
+        };
+    }
+    if notes.stopped && (matches!(code, Some(143 | 137)) || signalled.is_some()) {
+        return RunStatus::Ended {
+            end: RunEnd::Stopped,
+            exit_code: code,
+        };
+    }
+    if code == Some(0) {
+        return RunStatus::Ended {
+            end: RunEnd::Success,
+            exit_code: code,
+        };
+    }
+    // TERM, INT, HUP, PIPE: an end the service manager also calls clean.
+    if signalled.is_some_and(|s| matches!(s, 15 | 2 | 1 | 13)) {
+        return RunStatus::Ended {
+            end: RunEnd::Stopped,
+            exit_code: code,
+        };
+    }
+    if code == Some(126)
+        && let Some(failed) = claim.and_then(|c| c.failed)
+    {
+        let what = match failed {
+            openseat_shim::exit::Failure::Log => "its log could not be opened",
+            openseat_shim::exit::Failure::Env => "its environment file could not be read",
+            openseat_shim::exit::Failure::Relay => "its relay could not listen",
+            openseat_shim::exit::Failure::Start => "its command could not be started",
+        };
+        return RunStatus::SetupFailed {
+            message: format!("the run did not start: {what} (the run's log says more)"),
+        };
+    }
+    RunStatus::Ended {
+        end: RunEnd::Failed,
+        exit_code: code,
+    }
+}
+
+/// Whether a refusal of maintenance's archive is over a limit (too large)
+/// rather than of what an output may hold.
+fn over_a_limit(reason: &str) -> bool {
+    reason.contains(" bytes allowed") || reason.contains("one entry more than")
+}
+
+fn not_running(status: Option<&str>) -> bool {
+    matches!(
+        status,
+        Some("exited" | "stopped" | "created" | "configured" | "initialized")
+    )
+}
+
+/// The run's log server: what comes through its socket is appended to the
+/// run's log file, up to [`RUN_LOG_CAP`] bytes in the file, then a line
+/// saying the rest is cut; past it the rest is read and dropped, so that
+/// the writer is never held up. Dropping the task closes every connection.
+fn serve_log(
+    listener: std::os::unix::net::UnixListener,
+    mut file: std::fs::File,
+) -> std::io::Result<tokio::task::JoinHandle<()>> {
+    use tokio::io::AsyncReadExt;
+    listener.set_nonblocking(true)?;
+    let listener = tokio::net::UnixListener::from_std(listener)?;
+    let kept = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let state = Arc::new(std::sync::Mutex::new((kept, kept >= RUN_LOG_CAP)));
+    Ok(tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    };
+                    if connections.len() >= LOG_CONNECTIONS {
+                        continue;
+                    }
+                    let tx = tx.clone();
+                    connections.spawn(async move {
+                        let mut buf = vec![0u8; 64 * 1024];
+                        loop {
+                            match stream.read(&mut buf).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    if tx.send(buf[..n].to_vec()).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+                Some(bytes) = rx.recv() => {
+                    use std::io::Write;
+                    let mut s = lock(&state);
+                    if s.1 {
+                        continue;
+                    }
+                    let room = usize::try_from(RUN_LOG_CAP.saturating_sub(s.0)).unwrap_or(usize::MAX);
+                    let kept = &bytes[..bytes.len().min(room)];
+                    let _ = file.write_all(kept);
+                    s.0 += kept.len() as u64;
+                    if kept.len() < bytes.len() {
+                        s.1 = true;
+                        let _ = write!(
+                            file,
+                            "\nopenseat: the run's log is cut here, at {} MiB; the rest of it is not kept\n",
+                            RUN_LOG_CAP >> 20
+                        );
+                    }
+                }
+                Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            }
+        }
+    }))
+}
+
+impl PodmanBackend {
+    fn data_dir(&self) -> PathBuf {
+        self.settings.layout.data_dir().to_path_buf()
+    }
+
+    async fn note_of(&self, run: RunId) -> Result<Option<RunNote>> {
+        let data = self.data_dir();
+        maint::blocking(move || read_json::<RunNote>(&data, run, NOTE))
+            .await
+            .map_err(|e| self.maint_error("the run's note", e))?
+            .map_err(|e| io_error("cannot read the run's note", &e))
+    }
+
+    async fn note_file(&self, run: RunId, name: &'static str, bytes: Vec<u8>) -> Result<()> {
+        let data = self.data_dir();
+        maint::blocking(move || write_file(&data, run, name, &bytes))
+            .await
+            .map_err(|e| self.maint_error("the run's note", e))?
+            .map_err(|e| io_error("cannot write the run's note", &e))
+    }
+
+    async fn has_note_file(&self, run: RunId, name: &'static str) -> bool {
+        let data = self.data_dir();
+        maint::blocking(move || read_file(&data, run, name).ok().flatten().is_some())
+            .await
+            .unwrap_or(false)
+    }
+
+    /// The runs whose note names `space`.
+    pub(super) async fn runs_of_space(&self, space: SpaceId) -> Result<Vec<RunId>> {
+        let data = self.data_dir();
+        let found = maint::blocking(move || -> std::io::Result<Vec<RunId>> {
+            let mut out = Vec::new();
+            for run in noted_runs(&data)? {
+                // A note that cannot be read may be the space's.
+                match read_json::<RunNote>(&data, run, NOTE) {
+                    Ok(Some(note)) if note.space != space => {}
+                    _ => out.push(run),
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| self.maint_error("the notes of runs", e))?
+        .map_err(|e| io_error("cannot read the notes of runs", &e))?;
+        Ok(found)
+    }
+
+    /// The host id of the space's id, from the records.
+    async fn space_host(&self, live: &Live, space: SpaceId) -> Result<u32> {
+        let uid = self.records.container_uid(space).await?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::RunLost,
+                "the run's space has no container-side id on this backend",
+            )
+        })?;
+        crate::podman::ids::host_id(&live.info.host.id_mappings.uidmap, uid).ok_or_else(|| {
+            Error::new(
+                ErrorCode::BackendRuntimeRefused,
+                format!("the runtime's id mapping does not hold the space's id {uid}"),
+            )
+        })
+    }
+
+    /// Binds the run's log socket in its Hub socket directory, gives it to
+    /// the space's host id, and serves it ([`serve_log`]). A socket left by
+    /// an earlier Hub at that name is replaced.
+    async fn listen_for_log(&self, run: RunId, instance: &InstanceId, host: u32) -> Result<()> {
+        if lock(&self.run_logs).contains_key(&run) {
+            return Ok(());
+        }
+        let dir = self.host.trees.run_h.join(instance.as_str());
+        let log = runs::run_log(&self.settings.layout, run);
+        let bound = maint::blocking(
+            move || -> std::io::Result<(std::os::unix::net::UnixListener, std::fs::File)> {
+                let at = dir.join(RUN_LOG_SOCKET);
+                if let Ok(meta) = std::fs::symlink_metadata(&at) {
+                    use std::os::unix::fs::FileTypeExt;
+                    if !meta.file_type().is_socket() {
+                        return Err(std::io::Error::other(
+                            "something other than a socket is at the run's log socket's name",
+                        ));
+                    }
+                    std::fs::remove_file(&at)?;
+                }
+                let listener = std::os::unix::net::UnixListener::bind(&at)?;
+                rundir::open_socket_to(&dir, RUN_LOG_SOCKET, host)?;
+                if let Some(parent) = log.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log)?;
+                Ok((listener, file))
+            },
+        )
+        .await
+        .map_err(|e| self.maint_error("the run's log socket", e))?
+        .map_err(|e| self.owner_io_error("cannot listen for the run's log", &e))?;
+        let task = serve_log(bound.0, bound.1)
+            .map_err(|e| self.owner_io_error("cannot listen for the run's log", &e))?;
+        if let Some(old) = lock(&self.run_logs).insert(run, task) {
+            old.abort();
+        }
+        Ok(())
+    }
+
+    /// Stops serving the run's log, after what is connected had a moment
+    /// to come.
+    async fn stop_log(&self, run: RunId) {
+        let task = lock(&self.run_logs).remove(&run);
+        if let Some(task) = task {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            task.abort();
+        }
+    }
+
+    /// The pairs of [`translate`] for a run.
+    fn run_pairs(&self, spec: &RunSpec) -> Vec<(String, String)> {
+        let id = &spec.instance_id;
+        let trees = &self.host.trees;
+        let layout = &self.settings.layout;
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        let run = spec.run_id.to_string();
+        let mut pairs = vec![
+            (text(&layout.run_run_dir(id)), format!("{RUN_ROOT}/i/{id}")),
+            (
+                text(&layout.instance_run_dir(id)),
+                format!("{RUN_ROOT}/i/{id}"),
+            ),
+            (
+                text(&layout.hub_socket_dir(id)),
+                format!("{RUN_ROOT}/h/{id}"),
+            ),
+            (
+                text(&trees.run_i.join(id.as_str())),
+                format!("{RUN_ROOT}/i/{id}"),
+            ),
+            (
+                text(&trees.run_h.join(id.as_str())),
+                format!("{RUN_ROOT}/h/{id}"),
+            ),
+            (
+                text(&spec.space_data_path),
+                text(&Tree::Space(spec.space_id).path()),
+            ),
+            (
+                text(&spec.bundle_path),
+                format!("{DATA_ROOT}/data/bundles/{}/{id}", spec.space_id),
+            ),
+        ];
+        if let Some(work) = &spec.work_path {
+            pairs.push((text(work), text(&Tree::RunTree(run.clone(), false).path())));
+        }
+        if let Some(output) = &spec.output_path {
+            pairs.push((text(output), text(&Tree::RunTree(run, true).path())));
+        }
+        if let Some(env) = &spec.env_path
+            && let Some(key) = env_key(env)
+        {
+            pairs.push((text(env), format!("{DATA_ROOT}/data/envs/{key}")));
+        }
+        pairs.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
+        pairs
+    }
+
+    /// The container's plan for a run: an instance's shape (C138(7)),
+    /// with the run's trees instead of the instance's log, its log through
+    /// the socket in its Hub socket directory, and its time limit as the
+    /// shim's deadline.
+    pub(super) fn run_plan(
+        &self,
+        spec: &RunSpec,
+        hub_label: &str,
+        image: &str,
+        image_env: spec::ImageEnv,
+        uid: u32,
+    ) -> ContainerPlan {
+        let id = &spec.instance_id;
+        let pairs = self.run_pairs(spec);
+        let run_id = spec.run_id.to_string();
+        let run = format!("{RUN_ROOT}/i/{id}");
+        let sockets = format!("{RUN_ROOT}/h/{id}");
+        let same = |path: String, writable: bool| Mount {
+            source: path.clone().into(),
+            target: path.into(),
+            writable,
+        };
+        let text = |p: PathBuf| p.to_string_lossy().into_owned();
+        let mut mounts = vec![
+            same(run.clone(), true),
+            same(text(Tree::Space(spec.space_id).path()), true),
+            same(sockets.clone(), false),
+        ];
+        if spec.work_path.is_some() {
+            mounts.push(same(
+                text(Tree::RunTree(run_id.clone(), false).path()),
+                true,
+            ));
+        } else {
+            mounts.push(same(
+                format!("{DATA_ROOT}/data/bundles/{}/{id}", spec.space_id),
+                false,
+            ));
+        }
+        if spec.output_path.is_some() {
+            mounts.push(same(text(Tree::RunTree(run_id.clone(), true).path()), true));
+        }
+        if let Some(key) = spec.env_path.as_deref().and_then(env_key) {
+            mounts.push(same(format!("{DATA_ROOT}/data/envs/{key}"), false));
+        }
+        let labels = BTreeMap::from([
+            (HUB_LABEL.to_owned(), hub_label.to_owned()),
+            (SPACE_LABEL.to_owned(), spec.space_id.to_string()),
+            (INSTANCE_LABEL.to_owned(), id.to_string()),
+            (VERSION_LABEL.to_owned(), spec.version_id.to_string()),
+            (RUN_LABEL.to_owned(), run_id),
+        ]);
+        // Whole seconds, at least one: the shim's deadline.
+        let timeout = spec.timeout.as_std();
+        let deadline = timeout.as_secs() + u64::from(timeout.subsec_nanos() > 0);
+        let mut shim_args: Vec<String> = [
+            "exec".to_owned(),
+            "--env".to_owned(),
+            format!("{run}/{}", rundir::ENV_FILE),
+            "--log".to_owned(),
+            format!("{sockets}/{RUN_LOG_SOCKET}"),
+            "--exit".to_owned(),
+            format!("{run}/{}", rundir::EXIT_FILE),
+            "--deadline".to_owned(),
+            deadline.max(1).to_string(),
+            "--".to_owned(),
+        ]
+        .into();
+        shim_args.extend(spec.command.iter().map(|w| translate(&pairs, w)));
+        let limits = spec::Limits::from_spec(&spec.limits);
+        ContainerPlan {
+            role: Role::Run,
+            name: container_name(id),
+            image_id: image.to_owned(),
+            user: (uid, uid),
+            work_dir: PathBuf::from(translate(&pairs, &spec.workdir.to_string_lossy())),
+            image_env,
+            mounts,
+            tmp_bytes: tmp_bytes(limits.memory_bytes),
+            limits,
+            network: match spec.network {
+                Network::Allow => Net::Pasta,
+                Network::Deny => Net::None,
+            },
+            labels,
+            shim_args,
+            stop_timeout: STOP_TIMEOUT,
+            capabilities: Vec::new(),
+        }
+    }
+
+    pub(super) async fn start_run_kind(&self, spec: RunSpec) -> Result<RunRef> {
+        let live = self.live()?;
+        let run = RunRef {
+            run_id: spec.run_id,
+            instance_id: spec.instance_id.clone(),
+        };
+        if spec.command.is_empty() {
+            return Err(Error::new(ErrorCode::RunFailed, "the run command is empty"));
+        }
+        let Some(image) = spec.image.clone() else {
+            return Err(crate::error::unsupported_here(
+                "a run on a `podman` backend runs in an image, and its version names none",
+            ));
+        };
+        let name = container_name(&spec.instance_id);
+        {
+            let mut lifetimes = lock(&self.lifetimes);
+            if lifetimes.removing.contains_key(&spec.space_id) {
+                return Err(Error::new(
+                    ErrorCode::BackendRuntimeRefused,
+                    "the space is being removed: nothing of it starts",
+                ));
+            }
+            if lifetimes.starting.contains_key(&name)
+                || lifetimes.owners.contains_key(&spec.instance_id)
+            {
+                return Err(super::id_in_use(&spec.instance_id));
+            }
+            lifetimes.starting.insert(name.clone(), spec.space_id);
+        }
+        let started = self.start_run_inner(&live, &spec, &image).await;
+        lock(&self.lifetimes).starting.remove(&name);
+        started.map(|()| run)
+    }
+
+    async fn start_run_inner(&self, live: &Live, spec: &RunSpec, image: &str) -> Result<()> {
+        if lock(&self.state).sources.is_some_and(|s| s.none()) {
+            return Err(Error::new(
+                ErrorCode::BackendRuntimeRefused,
+                "the Hub cannot see the runtime user's containers through any source of \
+                 liveness, and starts nothing on this backend: `openseat-hub check` says which \
+                 setting of its unit hides them",
+            ));
+        }
+        self.may_start(live, spec.space_id).await?;
+        let name = container_name(&spec.instance_id);
+        match live.client.inspect(&name).await {
+            Err(ApiError::Status { code: 404, .. }) => {}
+            Ok(_) => return Err(super::id_in_use(&spec.instance_id)),
+            Err(e) => return Err(self.api_error("the run's id cannot be looked up", &e)),
+        }
+        let run_dir = self.host.trees.run_i.join(spec.instance_id.as_str());
+        if std::fs::symlink_metadata(&run_dir).is_ok() || self.note_of(spec.run_id).await?.is_some()
+        {
+            return Err(super::id_in_use(&spec.instance_id));
+        }
+        if spec.network == Network::Allow {
+            if let Some(why) = lock(&self.state).allow_refused.clone() {
+                return Err(Error::new(ErrorCode::BackendRuntimeRefused, why));
+            }
+            let addresses = (self.host.addresses)().map_err(|why| {
+                Error::new(
+                    ErrorCode::BackendRuntimeRefused,
+                    format!("the host's addresses cannot be read: {why}"),
+                )
+            })?;
+            netrules::check_before_allowed_start(&self.host.show, live.runtime.0, &addresses)
+                .await
+                .map_err(|why| {
+                    Error::new(
+                        ErrorCode::BackendRuntimeRefused,
+                        format!("a run with an allowed network is not started: {why}"),
+                    )
+                })?;
+        }
+        let found_image = live
+            .client
+            .image_inspect(image)
+            .await
+            .map_err(|e| match e {
+                ApiError::Status { code: 404, .. } => Error::new(
+                    ErrorCode::BackendImageMissing,
+                    format!("the image {image} is not in the runtime user's storage"),
+                ),
+                e => self.api_error("cannot inspect the run's image", &e),
+            })?;
+        api::check_image(&found_image).map_err(|e| self.api_error("the run's image", &e))?;
+        let (uid, host) = self.space_ids(live, spec.space_id).await?;
+        // The kind's record of the start, before anything is made.
+        let note = RunNote {
+            run: spec.run_id,
+            instance: spec.instance_id.clone(),
+            space: spec.space_id,
+            timeout_ms: u64::try_from(spec.timeout.as_std().as_millis()).unwrap_or(u64::MAX),
+            bundle_copy: spec.work_path.is_none(),
+        };
+        let bytes = serde_json::to_vec(&note).expect("a note is JSON");
+        self.note_file(spec.run_id, NOTE, bytes).await?;
+        let made = self.make_run(live, spec, uid, host, &found_image).await;
+        match made {
+            Ok(()) => {
+                lock(&self.lifetimes)
+                    .owners
+                    .insert(spec.instance_id.clone(), host);
+                Ok(())
+            }
+            Err((e, container)) => {
+                if let Err(left) = self
+                    .remove_run_parts(live, &note, container.as_deref())
+                    .await
+                {
+                    tracing::warn!(
+                        backend = %self.name(),
+                        run = %spec.run_id,
+                        "what a run that did not start made is not all removed: {}",
+                        left.message
+                    );
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Makes what the run needs and starts its container. On a failure,
+    /// the error and the container's id if one was made: the caller
+    /// removes everything.
+    async fn make_run(
+        &self,
+        live: &Live,
+        spec: &RunSpec,
+        uid: u32,
+        host: u32,
+        found_image: &api::ImageInspect,
+    ) -> std::result::Result<(), (Error, Option<String>)> {
+        let fail = |e: Error| (e, None);
+        let run = spec.run_id.to_string();
+        let layout = self.settings.layout.clone();
+        runs::prepare_scratch_blocking(&layout, spec)
+            .await
+            .map_err(|e| fail(self.owner_io_error("cannot make the run's directories", &e)))?;
+        trees::prepare_space(&live.maint, spec.space_id, uid)
+            .await
+            .map_err(|e| fail(self.maint_error("the space's data directory", e)))?;
+        trees::prepare_run(&live.maint, &run, uid)
+            .await
+            .map_err(|e| fail(self.maint_error("the run's directories", e)))?;
+        if spec.work_path.is_some() {
+            // The working copy (with the values of the parameters) crosses
+            // into the run's tree, the space's own; the Hub's copy goes.
+            let mut limits = self.settings.bundle_limits;
+            limits.max_entries = limits.max_entries.saturating_add(1);
+            limits.max_bytes = limits.max_bytes.saturating_add(1 << 20);
+            live.maint
+                .cross_in(
+                    &layout.run_work(spec.run_id),
+                    &Tree::RunTree(run.clone(), false),
+                    (uid, uid),
+                    limits,
+                    CROSSING_LIMIT,
+                )
+                .await
+                .map_err(|e| fail(self.maint_error("the run's working copy", e)))?;
+            let work = layout.run_work(spec.run_id);
+            maint::blocking(move || runs::remove_tree(&work))
+                .await
+                .map_err(|e| fail(self.maint_error("the Hub's copy of the run's work", e)))?
+                .map_err(|e| fail(self.owner_io_error("cannot remove the Hub's copy", &e)))?;
+        } else {
+            let id = spec.instance_id.to_string();
+            trees::prepare_bundles(&live.maint, spec.space_id)
+                .await
+                .map_err(|e| fail(self.maint_error("the space's bundles", e)))?;
+            live.maint
+                .run_ok(
+                    &MaintOp::Mkdir {
+                        name: id.clone(),
+                        uid: RUNTIME_ID,
+                        gid: RUNTIME_ID,
+                        mode: 0o755,
+                    },
+                    &Tree::Bundles(spec.space_id),
+                    None,
+                    trees::SHORT_LIMIT,
+                )
+                .await
+                .map_err(|e| fail(self.maint_error("the run's bundle", e)))?;
+            live.maint
+                .cross_in(
+                    &spec.bundle_path,
+                    &Tree::Bundle(spec.space_id, id),
+                    (RUNTIME_ID, RUNTIME_ID),
+                    self.settings.bundle_limits,
+                    super::BUNDLE_LIMIT,
+                )
+                .await
+                .map_err(|e| fail(self.maint_error("the run's bundle", e)))?;
+        }
+        // The runtime directory, the environment file and the Hub socket
+        // directory with the log's socket.
+        let pairs = self.run_pairs(spec);
+        let env: BTreeMap<String, String> = spec
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), translate(&pairs, v)))
+            .collect();
+        let (run_i, run_h, id, runtime_uid, hub_uid) = (
+            self.host.trees.run_i.clone(),
+            self.host.trees.run_h.clone(),
+            spec.instance_id.to_string(),
+            live.runtime.0,
+            self.host.hub.0,
+        );
+        maint::blocking(move || -> std::io::Result<()> {
+            let dir = rundir::make_run_dir(&run_i, &id, runtime_uid, host, hub_uid)?;
+            rundir::write_env(dir.as_fd(), &env, host)?;
+            rundir::make_socket_dir(&run_h, &id, runtime_uid, host)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| fail(self.maint_error("the run's runtime directory", e)))?
+        .map_err(|e| fail(self.owner_io_error("cannot make the run's runtime directory", &e)))?;
+        self.listen_for_log(spec.run_id, &spec.instance_id, host)
+            .await
+            .map_err(fail)?;
+        let plan = self.run_plan(
+            spec,
+            &live.hub_label,
+            &found_image.id,
+            image_env(&found_image.config.env),
+            uid,
+        );
+        self.not_removing(spec.space_id).map_err(fail)?;
+        let created = match live.client.create(&plan).await {
+            Ok(created) => created,
+            Err(e) => {
+                let left = matches!(e, ApiError::LeftOver { .. }).then(|| plan.name.clone());
+                return Err((self.api_error("the run's container was not made", &e), left));
+            }
+        };
+        let made = Some(created.id.clone());
+        let started = async {
+            live.client
+                .init(&created.id)
+                .await
+                .map_err(|e| self.api_error("the run's container was not initialised", &e))?;
+            let found = live
+                .client
+                .inspect(&created.id)
+                .await
+                .map_err(|e| self.api_error("the run's container cannot be inspected", &e))?;
+            let differences =
+                drift::differences(&found, &live.info, &plan, &live.service, live.setup);
+            if !differences.is_empty() {
+                let shown: Vec<String> = differences.iter().map(ToString::to_string).collect();
+                tracing::warn!(
+                    backend = %self.name(),
+                    run = %spec.run_id,
+                    "the runtime made the run's container other than asked: {}",
+                    shown.join("; ")
+                );
+                let mut what: Vec<&str> = differences.iter().map(|d| d.what).collect();
+                what.dedup();
+                return Err(Error::new(
+                    ErrorCode::BackendRuntimeRefused,
+                    format!(
+                        "the runtime made the run's container other than asked, and it was \
+                         deleted before it started: {} differ (the Hub's log has the values)",
+                        what.join(", ")
+                    ),
+                ));
+            }
+            self.not_removing(spec.space_id)?;
+            live.client
+                .start(&created.id)
+                .await
+                .map_err(|e| self.api_error("the run's container was not started", &e))?;
+            self.after_start(live, &plan.name, &created.id).await
+        }
+        .await;
+        started.map_err(|e| (e, made))
+    }
+
+    /// Removes what the kind made for a run, in an order that keeps the
+    /// note until the rest is gone: the container (`made`, or the run's
+    /// name), its log server, its runtime and socket directories, its
+    /// trees and copy, the Hub's scratch, then the note. The first failure
+    /// stops it and is answered; what is left stays named by the note.
+    async fn remove_run_parts(
+        &self,
+        live: &Live,
+        note: &RunNote,
+        made: Option<&str>,
+    ) -> Result<()> {
+        let name = container_name(&note.instance);
+        let target = made.map_or(name.clone(), str::to_owned);
+        match live.client.delete(&target).await {
+            Ok(()) | Err(ApiError::Status { code: 404, .. }) => {}
+            Err(e) => return Err(self.api_error("the run's container was not deleted", &e)),
+        }
+        if made.is_some() {
+            match live.client.delete(&name).await {
+                Ok(()) | Err(ApiError::Status { code: 404, .. }) => {}
+                Err(e) => return Err(self.api_error("the run's container was not deleted", &e)),
+            }
+        }
+        self.stop_log(note.run).await;
+        {
+            let mut lifetimes = lock(&self.lifetimes);
+            lifetimes.owners.remove(&note.instance);
+            lifetimes.cgroups.remove(&name);
+            lifetimes.oom.remove(&name);
+        }
+        let id = note.instance.to_string();
+        let run_i = self.host.trees.run_i.clone();
+        let _ = maint::blocking(move || rundir::remove_env(&run_i.join(&id))).await;
+        self.remove_run_dir(live, note.instance.as_str()).await;
+        if std::fs::symlink_metadata(self.host.trees.run_i.join(note.instance.as_str())).is_ok() {
+            return Err(Error::new(
+                ErrorCode::BackendRuntimeUnavailable,
+                "the run's runtime directory could not be removed; housekeeping tries again",
+            ));
+        }
+        Backend::remove_hub_socket_dir(self, &note.instance).await?;
+        trees::remove_run(&live.maint, &note.run.to_string(), CROSSING_LIMIT)
+            .await
+            .map_err(|e| self.maint_error("the run's directories", e))?;
+        if note.bundle_copy {
+            live.maint
+                .run_ok(
+                    &MaintOp::Remove {
+                        name: note.instance.to_string(),
+                    },
+                    &Tree::Bundles(note.space),
+                    None,
+                    trees::SHORT_LIMIT,
+                )
+                .await
+                .map_err(|e| self.maint_error("the run's bundle", e))?;
+        }
+        let (layout, run) = (self.settings.layout.clone(), note.run);
+        maint::blocking(move || runs::remove_scratch(&layout, run))
+            .await
+            .map_err(|e| self.maint_error("the run's scratch", e))?
+            .map_err(|e| io_error("cannot remove the run's directory", &e))?;
+        let dir = note_dir(&self.data_dir(), note.run);
+        maint::blocking(move || runs::remove_tree(&dir))
+            .await
+            .map_err(|e| self.maint_error("the run's note", e))?
+            .map_err(|e| io_error("cannot remove the run's note", &e))
+    }
+
+    pub(super) async fn run_status_kind(&self, run: &RunRef) -> Result<RunStatus> {
+        let data = self.data_dir();
+        let id = run.run_id;
+        let stored = maint::blocking(move || read_json::<RunStatus>(&data, id, END))
+            .await
+            .map_err(|e| self.maint_error("the run's note", e))?
+            .map_err(|e| io_error("cannot read the run's end", &e))?;
+        if let Some(stored) = stored {
+            return Ok(stored);
+        }
+        let note = self.note_of(run.run_id).await?;
+        let name = container_name(&run.instance_id);
+        if note.is_none() && self.live().is_err() {
+            // Nothing of the run was made here; the backend is not
+            // established, and knows no run under these ids.
+            return Ok(RunStatus::Lost);
+        }
+        let live = self.live()?;
+        let starting = lock(&self.lifetimes).starting.contains_key(&name);
+        let found = match live.client.inspect(&name).await {
+            Ok(found) => found,
+            Err(ApiError::Status { code: 404, .. }) if starting => {
+                return Err(crate::error::busy("run", "the run is being started"));
+            }
+            // Podman does not know its container, and no end was stored:
+            // gone (C97). A run never started here reads the same.
+            Err(ApiError::Status { code: 404, .. }) => return Ok(RunStatus::Lost),
+            Err(e) => return Err(self.api_error("the run's state is not known", &e)),
+        };
+        if found.config.labels.get(RUN_LABEL) != Some(&run.run_id.to_string()) {
+            return Err(Error::new(
+                ErrorCode::RunLost,
+                format!(
+                    "the container of the instance id of run `{run}` is not the run's: this \
+                     backend knows no run under these ids"
+                ),
+            ));
+        }
+        let status = found.state.status.as_deref();
+        if matches!(status, Some("created" | "configured" | "initialized")) {
+            if starting {
+                return Err(crate::error::busy("run", "the run is being started"));
+            }
+            let ended = RunStatus::SetupFailed {
+                message: "the run's container was made and never started".to_owned(),
+            };
+            return Ok(self.store_end(run, ended).await);
+        }
+        if !not_running(status) {
+            return self.going(&live, run, note.as_ref(), &found).await;
+        }
+        // Ended: its end, from Podman's state and the notes.
+        let owner = match &note {
+            Some(note) => self.space_host(&live, note.space).await.ok(),
+            None => None,
+        };
+        let claims = owner.and_then(|owner| {
+            let dir = self.host.trees.run_i.join(run.instance_id.as_str());
+            std::fs::File::open(&dir)
+                .ok()
+                .and_then(|d| maint::claims(d.as_fd(), rundir::EXIT_FILE, owner))
+        });
+        let notes = EndNotes {
+            stopped: self.has_note_file(run.run_id, STOP).await,
+            limit: self.has_note_file(run.run_id, LIMIT).await,
+            seen_kills: lock(&self.lifetimes).oom.get(&name).copied().unwrap_or(0),
+            timeout: note.as_ref().map(|n| Duration::from_millis(n.timeout_ms)),
+        };
+        let ended = run_end(&found, claims, notes);
+        if note.is_some() {
+            Ok(self.store_end(run, ended).await)
+        } else {
+            Ok(ended)
+        }
+    }
+
+    /// Writes the end into the note before it is answered; one that cannot
+    /// be written is still answered, and decided again at the next look.
+    async fn store_end(&self, run: &RunRef, ended: RunStatus) -> RunStatus {
+        let bytes = serde_json::to_vec(&ended).expect("a status is JSON");
+        if let Err(e) = self.note_file(run.run_id, END, bytes).await {
+            tracing::warn!(backend = %self.name(), run = %run.run_id, "{}", e.message);
+        }
+        ended
+    }
+
+    /// A run whose container is going: its scope noted, its log served
+    /// (again, after a restart of the Hub), and, long past its time limit,
+    /// ended by the Hub.
+    async fn going(
+        &self,
+        live: &Live,
+        run: &RunRef,
+        note: Option<&RunNote>,
+        found: &ContainerInspect,
+    ) -> Result<RunStatus> {
+        let name = container_name(&run.instance_id);
+        self.note_cgroup(live, &name, found);
+        let Some(note) = note else {
+            return Ok(RunStatus::Running);
+        };
+        if !lock(&self.run_logs).contains_key(&run.run_id) {
+            match self.space_host(live, note.space).await {
+                Ok(host) => {
+                    if let Err(e) = self
+                        .listen_for_log(run.run_id, &run.instance_id, host)
+                        .await
+                    {
+                        tracing::warn!(backend = %self.name(), run = %run.run_id, "{}", e.message);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(backend = %self.name(), run = %run.run_id, "{}", e.message);
+                }
+            }
+        }
+        let limit = Duration::from_millis(note.timeout_ms)
+            .saturating_add(SHIM_GRACE)
+            .saturating_add(LIMIT_MARGIN);
+        let past = found
+            .state
+            .started_at
+            .as_deref()
+            .and_then(epoch_nanos)
+            .is_some_and(|started| now_nanos() - started > limit.as_nanos() as i128);
+        if past {
+            self.note_file(run.run_id, LIMIT, Vec::new()).await?;
+            match live.client.kill(&name, 9).await {
+                Ok(())
+                | Err(ApiError::Status {
+                    code: 404 | 409, ..
+                }) => {}
+                Err(e) => return Err(self.api_error("the run was not ended at its limit", &e)),
+            }
+        }
+        Ok(RunStatus::Running)
+    }
+
+    pub(super) async fn run_was_started_kind(&self, run: &RunRef) -> Option<bool> {
+        let data = self.data_dir();
+        let id = run.run_id;
+        maint::blocking(move || read_file(&data, id, NOTE).map(|f| f.is_some()).ok())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    pub(super) async fn stop_run_kind(&self, run: &RunRef, grace: Duration) -> Result<()> {
+        let asked = tokio::time::Instant::now();
+        let note = self.note_of(run.run_id).await?;
+        if note.is_none() && self.live().is_err() {
+            return Ok(());
+        }
+        let live = self.live()?;
+        let name = container_name(&run.instance_id);
+        let found = match live.client.inspect(&name).await {
+            Ok(found) => found,
+            Err(ApiError::Status { code: 404, .. }) => return Ok(()),
+            Err(e) => return Err(self.api_error("the run cannot be looked up", &e)),
+        };
+        if found.config.labels.get(RUN_LABEL) != Some(&run.run_id.to_string())
+            || not_running(found.state.status.as_deref())
+        {
+            return Ok(());
+        }
+        // Noted before the signal: the end is read as the stop's.
+        self.note_file(run.run_id, STOP, Vec::new()).await?;
+        self.end_within(&live, &name, grace, asked).await
+    }
+
+    pub(super) async fn finish_run_kind(&self, run: &RunRef, keep: bool) -> Result<RunFinished> {
+        let data = self.data_dir();
+        let id = run.run_id;
+        let stored = maint::blocking(move || read_json::<RunFinished>(&data, id, FINISHED))
+            .await
+            .map_err(|e| self.maint_error("the run's note", e))?
+            .map_err(|e| io_error("cannot read the run's finish", &e))?;
+        if let Some(stored) = stored {
+            return Ok(stored);
+        }
+        let deadline = tokio::time::Instant::now() + FINISH_WAIT;
+        let mut status = self.run_status_kind(run).await?;
+        while status == RunStatus::Running {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Error::new(
+                    ErrorCode::RunLost,
+                    format!("run `{run}` is still running; a run is finished after it ended"),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            status = self.run_status_kind(run).await?;
+        }
+        let note = self.note_of(run.run_id).await?;
+        let layout = self.settings.layout.clone();
+        let output_dir = layout.run_output(run.run_id);
+        let Some(note) = note else {
+            // Nothing of the run is the kind's.
+            let out = output_dir.clone();
+            let _ = maint::blocking(move || runs::remove_tree(&out)).await;
+            return Ok(RunFinished {
+                status,
+                output: OutputTree::None,
+            });
+        };
+        let live = self.live()?;
+        self.stop_log(run.run_id).await;
+        let succeeded = matches!(
+            status,
+            RunStatus::Ended {
+                end: RunEnd::Success,
+                ..
+            }
+        );
+        let out = output_dir.clone();
+        let there = maint::blocking(move || out.is_dir()).await.unwrap_or(false);
+        let output = if keep && succeeded && there {
+            self.take_output(&live, run.run_id, &output_dir).await?
+        } else {
+            let out = output_dir.clone();
+            maint::blocking(move || runs::remove_tree(&out))
+                .await
+                .map_err(|e| self.maint_error("the run's output", e))?
+                .map_err(|e| io_error("cannot remove the run's output", &e))?;
+            OutputTree::None
+        };
+        let work = layout.run_work(run.run_id);
+        let _ = maint::blocking(move || runs::remove_tree(&work)).await;
+        trees::remove_run(&live.maint, &note.run.to_string(), CROSSING_LIMIT)
+            .await
+            .map_err(|e| self.maint_error("the run's directories", e))?;
+        let finished = RunFinished { status, output };
+        let bytes = serde_json::to_vec(&finished).expect("a finish is JSON");
+        self.note_file(run.run_id, FINISHED, bytes).await?;
+        Ok(finished)
+    }
+
+    /// Crosses the run's output out into the Hub's output directory
+    /// `into`, made empty first, and checks it there by the Hub's rules.
+    async fn take_output(&self, live: &Live, run: RunId, into: &Path) -> Result<OutputTree> {
+        let limits = self.settings.output_limits;
+        let fresh = into.to_path_buf();
+        maint::blocking(move || -> std::io::Result<()> {
+            use std::os::unix::fs::DirBuilderExt;
+            runs::remove_tree(&fresh)?;
+            std::fs::DirBuilder::new().mode(0o700).create(&fresh)
+        })
+        .await
+        .map_err(|e| self.maint_error("the run's output", e))?
+        .map_err(|e| self.owner_io_error("cannot make the run's output directory", &e))?;
+        let crossing = openseat_shim::Limits {
+            max_bytes: limits.size,
+            max_entries: limits.files.saturating_add(OUTPUT_OTHER_ENTRIES),
+            max_depth: openseat_shim::DEPTH_CEILING,
+        };
+        let crossed = live
+            .maint
+            .cross_out(
+                &Tree::RunTree(run.to_string(), true),
+                into,
+                crossing,
+                CROSSING_LIMIT,
+            )
+            .await;
+        let gone = |out: PathBuf| async move {
+            let _ = maint::blocking(move || runs::remove_tree(&out)).await;
+        };
+        match crossed {
+            Ok(_) => {}
+            Err(MaintError::Transfer(TransferError::Refused(refusal))) => {
+                gone(into.to_path_buf()).await;
+                let reason = format!("the run's output was refused: {refusal}");
+                return Ok(if over_a_limit(&refusal.reason) {
+                    OutputTree::TooLarge { reason }
+                } else {
+                    OutputTree::Refused { reason }
+                });
+            }
+            Err(MaintError::Transfer(TransferError::Io(e)))
+                if e.kind() == std::io::ErrorKind::StorageFull =>
+            {
+                gone(into.to_path_buf()).await;
+                return Ok(OutputTree::NoSpace {
+                    reason: "the disk or the Hub's quota was full while the run's output was \
+                             copied for the Hub"
+                        .to_owned(),
+                });
+            }
+            Err(e) => {
+                gone(into.to_path_buf()).await;
+                return Err(self.maint_error("the run's output", e));
+            }
+        }
+        let checked = into.to_path_buf();
+        maint::blocking(move || runs::check_output(&checked, limits))
+            .await
+            .map_err(|e| self.maint_error("the run's output", e))
+    }
+
+    pub(super) async fn remove_run_kind(&self, run: &RunRef) -> Result<()> {
+        let note = self.note_of(run.run_id).await?;
+        let live = match (self.live(), &note) {
+            (Ok(live), _) => live,
+            // Nothing of the run was made here.
+            (Err(_), None) => return Ok(()),
+            (Err(e), Some(_)) => return Err(e),
+        };
+        let name = container_name(&run.instance_id);
+        let found = match live.client.inspect(&name).await {
+            Ok(found) => Some(found),
+            Err(ApiError::Status { code: 404, .. }) => None,
+            Err(e) => return Err(self.api_error("the run cannot be looked up", &e)),
+        };
+        let ours = found
+            .as_ref()
+            .is_some_and(|f| f.config.labels.get(RUN_LABEL) == Some(&run.run_id.to_string()));
+        if let Some(found) = &found
+            && ours
+            && !not_running(found.state.status.as_deref())
+        {
+            return Err(Error::new(
+                ErrorCode::RunLost,
+                format!("run `{run}` is still running; stop it first"),
+            ));
+        }
+        let note = match note {
+            Some(note) => note,
+            // No note: only a container of this run's, if one is there
+            // (the note is removed last, so this is what a removal that
+            // was cut off after it left).
+            None => {
+                if ours {
+                    match live.client.delete(&name).await {
+                        Ok(()) | Err(ApiError::Status { code: 404, .. }) => {}
+                        Err(e) => {
+                            return Err(self.api_error("the run's container was not deleted", &e));
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        };
+        if found.is_some() && !ours {
+            // Another container has the run's instance id: never touched.
+            return Err(Error::new(
+                ErrorCode::BackendRuntimeRefused,
+                format!(
+                    "the container named after run `{run}`'s instance id is not the run's: \
+                     nothing is removed"
+                ),
+            ));
+        }
+        self.remove_run_parts(&live, &note, None).await
+    }
+
+    /// The space's runs, at its removal (C138(9)): their containers,
+    /// runtime and socket directories and trees were removed with the
+    /// space's (by its label and ids); what is left of each is the Hub's:
+    /// its log server, its scratch, and its note, which goes last.
+    pub(super) async fn remove_runs_of_space(&self, _live: &Live, space: SpaceId) -> Result<()> {
+        for run in self.runs_of_space(space).await? {
+            let note = self.note_of(run).await?;
+            if note.as_ref().is_some_and(|n| n.space != space) {
+                continue;
+            }
+            self.stop_log(run).await;
+            if let Some(note) = &note {
+                let name = container_name(&note.instance);
+                let mut lifetimes = lock(&self.lifetimes);
+                lifetimes.owners.remove(&note.instance);
+                lifetimes.cgroups.remove(&name);
+                lifetimes.oom.remove(&name);
+            }
+            let (layout, data) = (self.settings.layout.clone(), self.data_dir());
+            maint::blocking(move || -> std::io::Result<()> {
+                runs::remove_scratch(&layout, run)?;
+                runs::remove_tree(&note_dir(&data, run))
+            })
+            .await
+            .map_err(|e| self.maint_error("the space's runs", e))?
+            .map_err(|e| io_error("cannot remove what is left of the space's runs", &e))?;
+        }
+        Ok(())
+    }
+}
+
+/// The shim's grace between `TERM` and `KILL` at its deadline (its
+/// `exec::GRACE`).
+const SHIM_GRACE: Duration = Duration::from_secs(5);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn podmans_times_are_read() {
+        assert_eq!(epoch_nanos("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            epoch_nanos("1970-01-02T00:00:01.5Z"),
+            Some((86_401) * 1_000_000_000 + 500_000_000)
+        );
+        assert_eq!(
+            epoch_nanos("2026-12-06T10:00:00.123456789+01:00"),
+            epoch_nanos("2026-12-06T09:00:00.123456789Z")
+        );
+        let a = epoch_nanos("2024-02-29T23:59:59Z").unwrap();
+        let b = epoch_nanos("2024-03-01T00:00:01Z").unwrap();
+        assert_eq!(b - a, 2_000_000_000);
+        for never in [
+            "0001-01-01T00:00:00Z",
+            "",
+            "2026-12-06",
+            "2026-12-06T10:00:00",
+            "x026-12-06T10:00:00Z",
+        ] {
+            assert_eq!(epoch_nanos(never), None, "{never}");
+        }
+    }
+
+    fn exited(code: i32, oom: bool, ran: (&str, &str)) -> ContainerInspect {
+        let mut found = ContainerInspect::default();
+        found.state.status = Some("exited".into());
+        found.state.exit_code = Some(code);
+        found.state.oom_killed = Some(oom);
+        found.state.started_at = Some(ran.0.into());
+        found.state.finished_at = Some(ran.1.into());
+        found
+    }
+
+    fn claim(
+        f: impl FnOnce(&mut openseat_shim::exit::ExitRecord),
+    ) -> Option<openseat_shim::exit::ExitRecord> {
+        let mut record = openseat_shim::exit::ExitRecord::default();
+        f(&mut record);
+        Some(record)
+    }
+
+    const SHORT: (&str, &str) = ("2026-12-06T10:00:00Z", "2026-12-06T10:00:01Z");
+    const LONG: (&str, &str) = ("2026-12-06T10:00:00Z", "2026-12-06T10:00:09Z");
+
+    fn ended(end: RunEnd, code: i32) -> RunStatus {
+        RunStatus::Ended {
+            end,
+            exit_code: Some(code),
+        }
+    }
+
+    /// [4.3-H] How a run's container ended, decided from Podman's state
+    /// first, the Hub's notes, and the record only where Podman agrees.
+    #[test]
+    fn a_runs_end_is_decided_from_podmans_state_and_the_hubs_notes() {
+        let limit = EndNotes {
+            timeout: Some(Duration::from_secs(5)),
+            ..EndNotes::default()
+        };
+        // Success and failure by Podman's status.
+        assert_eq!(
+            run_end(&exited(0, false, SHORT), None, limit),
+            ended(RunEnd::Success, 0)
+        );
+        assert_eq!(
+            run_end(&exited(3, false, SHORT), None, limit),
+            ended(RunEnd::Failed, 3)
+        );
+        // A record that claims success does not make a failure one.
+        let says_ok = claim(|r| r.status = Some(0));
+        assert_eq!(
+            run_end(&exited(3, false, SHORT), says_ok, limit),
+            ended(RunEnd::Failed, 3)
+        );
+        // Memory: Podman's word, or 137 with the record's kill, or a kill
+        // the Hub read; never the record's kill with another status.
+        assert_eq!(
+            run_end(&exited(137, true, SHORT), None, limit),
+            ended(RunEnd::OomKilled, 137)
+        );
+        let killed = claim(|r| r.oom_kills = 1);
+        assert_eq!(
+            run_end(&exited(137, false, SHORT), killed, limit),
+            ended(RunEnd::OomKilled, 137)
+        );
+        assert_eq!(
+            run_end(&exited(1, false, SHORT), killed, limit),
+            ended(RunEnd::Failed, 1)
+        );
+        let seen = EndNotes {
+            seen_kills: 1,
+            ..limit
+        };
+        assert_eq!(
+            run_end(&exited(1, false, SHORT), None, seen),
+            ended(RunEnd::OomKilled, 1)
+        );
+        // The time limit: claimed and long enough, or the Hub's own end.
+        let deadline = claim(|r| {
+            r.deadline = true;
+            r.signal = Some(15);
+        });
+        assert_eq!(
+            run_end(&exited(143, false, LONG), deadline, limit),
+            ended(RunEnd::TimedOut, 143)
+        );
+        assert_eq!(
+            run_end(&exited(0, false, LONG), deadline, limit),
+            ended(RunEnd::TimedOut, 0)
+        );
+        // A claim of the deadline before the limit by Podman's times: not.
+        assert_eq!(
+            run_end(&exited(143, false, SHORT), deadline, limit),
+            ended(RunEnd::Stopped, 143)
+        );
+        let hub_ended = EndNotes {
+            limit: true,
+            ..limit
+        };
+        assert_eq!(
+            run_end(&exited(137, false, LONG), None, hub_ended),
+            ended(RunEnd::TimedOut, 137)
+        );
+        // A stop the Hub asked for.
+        let stopped = EndNotes {
+            stopped: true,
+            ..limit
+        };
+        assert_eq!(
+            run_end(&exited(143, false, SHORT), None, stopped),
+            ended(RunEnd::Stopped, 143)
+        );
+        assert_eq!(
+            run_end(&exited(137, false, SHORT), None, stopped),
+            ended(RunEnd::Stopped, 137)
+        );
+        // A workload that exits 0 after a stop asked: a success, as the
+        // service manager reports one.
+        assert_eq!(
+            run_end(&exited(0, false, SHORT), None, stopped),
+            ended(RunEnd::Success, 0)
+        );
+        // A clean signal the status carries and the record names, whoever
+        // sent it; a status of 143 alone is a failure with that code.
+        let term = claim(|r| r.signal = Some(15));
+        assert_eq!(
+            run_end(&exited(143, false, SHORT), term, limit),
+            ended(RunEnd::Stopped, 143)
+        );
+        assert_eq!(
+            run_end(&exited(143, false, SHORT), None, limit),
+            ended(RunEnd::Failed, 143)
+        );
+        let kill = claim(|r| r.signal = Some(9));
+        assert_eq!(
+            run_end(&exited(137, false, SHORT), kill, limit),
+            ended(RunEnd::Failed, 137)
+        );
+        // Failed before the command started.
+        let failed = claim(|r| {
+            r.status = Some(126);
+            r.failed = Some(openseat_shim::exit::Failure::Start);
+        });
+        assert!(matches!(
+            run_end(&exited(126, false, SHORT), failed, limit),
+            RunStatus::SetupFailed { .. }
+        ));
+        assert_eq!(
+            run_end(&exited(126, false, SHORT), None, limit),
+            ended(RunEnd::Failed, 126)
+        );
+    }
+
+    #[test]
+    fn a_refusal_over_a_limit_is_told_apart() {
+        assert!(over_a_limit(
+            "makes the tree larger than the 10 bytes allowed"
+        ));
+        assert!(over_a_limit("is one entry more than the 3 allowed"));
+        assert!(!over_a_limit("is a named pipe"));
+        assert!(!over_a_limit("is deeper than the 128 levels allowed"));
+    }
+
+    #[test]
+    fn a_note_is_written_whole_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = RunId::new();
+        let note = RunNote {
+            run,
+            instance: InstanceId::new(),
+            space: SpaceId::new(),
+            timeout_ms: 2000,
+            bundle_copy: false,
+        };
+        assert_eq!(read_json::<RunNote>(dir.path(), run, NOTE).unwrap(), None);
+        write_file(dir.path(), run, NOTE, &serde_json::to_vec(&note).unwrap()).unwrap();
+        assert_eq!(
+            read_json::<RunNote>(dir.path(), run, NOTE).unwrap(),
+            Some(note)
+        );
+        assert_eq!(noted_runs(dir.path()).unwrap(), vec![run]);
+        std::fs::write(note_dir(dir.path(), run).join(NOTE), b"{").unwrap();
+        assert!(read_json::<RunNote>(dir.path(), run, NOTE).is_err());
+    }
+}

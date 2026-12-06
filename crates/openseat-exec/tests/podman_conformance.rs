@@ -9,8 +9,8 @@
 //! *   `OPENSEAT_PODMAN_PYTHON`: the Python 3 inside the first image
 //!     (default `/usr/local/bin/python3`).
 //!
-//! Until 4.3-G chooses an instance's image, the test names the first
-//! image in each spec ([`WithImage`]). The suite's spaces are new ids: as
+//! The test names the first image in each instance's and run's spec
+//! ([`WithImage`]), as the deployer does from the version's record. The suite's spaces are new ids: as
 //! the Hub's store holds a space before anything of it starts, the test's
 //! records are told of each space before its start.
 //!
@@ -86,7 +86,9 @@ impl Backend for WithImage {
     async fn remove_space(&self, space: SpaceId) -> Result<()> {
         self.inner.remove_space(space).await
     }
-    async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
+    async fn start_run(&self, mut spec: RunSpec) -> Result<RunRef> {
+        spec.image.get_or_insert_with(|| self.image.clone());
+        self.records.add_space(spec.space_id);
         self.inner.start_run(spec).await
     }
     async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {
@@ -193,6 +195,7 @@ impl Real {
             },
             slots: openseat_exec::env::BuildSlots::new(2),
             build_limits: openseat_exec::podman::kind::build_limits(&config.builds),
+            output_limits: openseat_exec::runs::OutputLimits::default(),
         };
         assert!(
             !settings.images.is_empty(),
@@ -681,4 +684,139 @@ async fn images_and_a_python_build_on_the_real_podman() {
             &format!("a build naming the absent image ended otherwise: {other:?}"),
         ),
     }
+}
+
+/// [4.3-H] Runs on a real Podman, each case of the suite's runs as a check
+/// of its own for `tests/research/podman-43f.sh` (`F43-CHECK` lines; a
+/// case that panics leaves its check unreached, and its panic, with the
+/// run's log, is in the job's log): a run that ends by itself with its
+/// output handed over (RUN-SUCCESS), one that fails (RUN-FAIL), one cut
+/// by its time limit (RUN-LIMIT), one stopped (RUN-CANCEL), one taken up
+/// by a new backend object as after a restart of the Hub (RUN-RESTART),
+/// outputs that hold what an output may not (RUN-OUTPUT-REFUSED), a log
+/// bounded by the Hub (RUN-LOG-BOUND), and nothing left after removal
+/// (RUN-REMOVED).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runs_on_the_real_podman() {
+    use openseat_exec::conformance::runs;
+    let Some(real) = Real::read() else {
+        return;
+    };
+    let backend = real.backend();
+    let caps = backend
+        .establish()
+        .await
+        .expect("the backend is established");
+    let harness = real.harness();
+    let case = |name: &str| println!("\nF43-RUN-CASE|{name}");
+    case("RUN-SUCCESS");
+    runs::succeeds_and_hands_over_its_output(&backend, &harness).await;
+    runs::finds_its_parameters_in_its_working_copy(&backend, &harness).await;
+    runs::drops_an_output_that_is_not_kept(&backend, &harness).await;
+    runs::knows_nothing_of_a_run_it_never_had(&backend).await;
+    check_line(
+        "RUN-SUCCESS",
+        "a run ended by itself with 0, its output crossed out and the Hub's, its parameters in its copy",
+    );
+    case("RUN-FAIL");
+    runs::reports_the_exit_code_of_a_failure(&backend, &harness).await;
+    check_line(
+        "RUN-FAIL",
+        "a run that exited with 3 failed with 3, no output handed over",
+    );
+    case("RUN-LIMIT");
+    runs::ends_a_run_at_its_time_limit(&backend, &harness).await;
+    check_line(
+        "RUN-LIMIT",
+        "a run past its limit of 2 s ended as timed out",
+    );
+    case("RUN-CANCEL");
+    runs::stops_a_run(&backend, &harness).await;
+    check_line(
+        "RUN-CANCEL",
+        "a stopped run reads as stopped, never as a success",
+    );
+    case("RUN-OUTPUT-REFUSED");
+    runs::refuses_an_output_with_a_link(&backend, &harness).await;
+    runs::refuses_a_hostile_output(&backend, &harness).await;
+    check_line(
+        "RUN-OUTPUT-REFUSED",
+        "a link out, a named pipe, a set-user-id file and a hard link: each refused by name",
+    );
+    case("RUN-RESTART");
+    let last = LastEstablished {
+        hub_version: openseat_types::VERSION.to_owned(),
+        kind_version: backend.kind_version(),
+        capabilities: caps.clone(),
+    };
+    let again = || {
+        let b = real.backend();
+        futures_lite_block_on(b.establish_needed(Some(last.clone())));
+        futures_lite_block_on(b.establish()).expect("a new backend object is established");
+        b
+    };
+    runs::outlives_the_backend_object(again, &harness).await;
+    check_line(
+        "RUN-RESTART",
+        "a run went on while its backend object was gone; a new one read its end and output",
+    );
+    case("RUN-LOG-BOUND");
+    let mut spec =
+        harness.run_spec("head -c 70000000 /dev/zero | tr '\\0' x; echo; echo after the cut");
+    spec.timeout = openseat_types::units::Duration::from_secs(300);
+    let run = backend.start_run(spec).await.expect("the run starts");
+    let status = runs::wait_ended(&backend, &run, Duration::from_secs(300)).await;
+    let log = openseat_exec::runs::run_log(&real.settings.layout, run.run_id);
+    let size = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+    let cap = openseat_exec::podman::kind::runs::RUN_LOG_CAP;
+    let tail = std::fs::read(&log)
+        .map(|b| String::from_utf8_lossy(&b[b.len().saturating_sub(300)..]).into_owned())
+        .unwrap_or_default();
+    if size <= cap || size > cap + 4096 || !tail.contains("cut here") {
+        check_failed(
+            "RUN-LOG-BOUND",
+            &format!("the log has {size} bytes (cap {cap}); its end: {tail:?}; status {status:?}"),
+        );
+    }
+    backend.finish_run(&run, false).await.expect("finished");
+    backend.remove_run(&run).await.expect("removed");
+    check_line(
+        "RUN-LOG-BOUND",
+        &format!("70 MB written, {size} bytes kept with the line that says so; {status:?}"),
+    );
+    case("RUN-REMOVED");
+    let spec = harness.run_spec("echo ok > \"$OUT/index.html\"");
+    let run = backend.start_run(spec).await.expect("the run starts");
+    runs::wait_ended(&backend, &run, Duration::from_secs(60)).await;
+    backend.finish_run(&run, true).await.expect("finished");
+    backend.remove_run(&run).await.expect("removed");
+    let left: Vec<String> = [
+        openseat_types::podman::Trees::default()
+            .run_i
+            .join(run.instance_id.as_str()),
+        openseat_types::podman::Trees::default()
+            .run_h
+            .join(run.instance_id.as_str()),
+        real.settings.layout.run_scratch(run.run_id),
+        real.settings
+            .layout
+            .data_dir()
+            .join(openseat_exec::podman::kind::runs::RUNS_DIR)
+            .join(run.run_id.to_string()),
+    ]
+    .iter()
+    .filter(|p| std::fs::symlink_metadata(p).is_ok())
+    .map(|p| p.display().to_string())
+    .collect();
+    let status = backend.run_status(&run).await;
+    if !left.is_empty() || !matches!(status, Ok(RunStatus::Lost)) {
+        check_failed(
+            "RUN-REMOVED",
+            &format!("left after removal: {left:?}; status now {status:?}"),
+        );
+    }
+    check_line(
+        "RUN-REMOVED",
+        "no container, runtime or socket directory, scratch or note of the run is left",
+    );
 }

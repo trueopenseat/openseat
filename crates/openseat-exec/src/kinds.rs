@@ -149,6 +149,10 @@ pub fn make(
                     builds,
                     slots: slots.clone(),
                     build_limits: crate::podman::kind::build_limits(&config.builds),
+                    output_limits: crate::runs::OutputLimits {
+                        size: config.limits.output_size.as_bytes(),
+                        files: u64::from(config.limits.output_files),
+                    },
                 },
                 records,
             ))

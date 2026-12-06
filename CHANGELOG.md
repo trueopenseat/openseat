@@ -6657,3 +6657,85 @@ The `podman` kind after its first review (C134).
   scratch tree's making and inside its removal). The tests of the bounded
   log, the unsure read and the architecture from the inspect fail when
   their fix is undone (checked by hand).
+
+### Stage 4, piece 4.3-H: runs on `podman` (C90, C136)
+
+- **Runs on the `podman` kind.** A run is one container,
+  `openseat-<instance id>`, with the instance's shape and the space's id,
+  in the image its version records. Its labels add the run id
+  (`openseat.run`). The instances' probes cover it; no protection of its
+  own is declared.
+  - The Hub writes a note of the run (`<data dir>/podman-runs/<run>/`)
+    before anything is made. It is the record of the start, names the
+    run for its space's removal, and holds the end once it is decided.
+  - The working copy is made in the Hub's scratch and crossed into the
+    kind's tree, owned by the space's id. A run without a copy gets a
+    read-only copy of the bundle.
+  - The log goes through a socket the Hub listens on, cut at 65 MiB with
+    a line saying so. No file of the Hub's is writable in the container.
+  - The end is decided from Podman's state of the container (exit
+    status, its word on a kill for memory, its times), the kills for
+    memory in the scope, and the Hub's notes of a stop or of its own kill
+    at the limit. The shim's exit record is only a claim that Podman's
+    status must agree with. A run going 30 seconds past its limit and
+    the shim's grace is killed by the Hub.
+  - A kept output is packed by maintenance, unpacked by the Hub as its
+    own and checked again by the Hub's rules. What an output may not
+    hold is refused, naming the entry; an output over its limits is
+    refused as too large.
+  - A space's removal takes its runs; its second look refuses while a
+    note still names the space.
+- **A run outlives the Hub (C136(2)).** With a socket as its log, `shim
+  exec` copies the workload's output to the socket from a thread. When
+  the socket goes away it counts the bytes lost, tries again at most
+  once a second, and on a new connection first writes
+  `openseat-shim: N bytes of the log were lost while nothing listened`.
+  The workload never stops because of the log. A new Hub listens again at
+  its first look at the run.
+- **A refusal of `shim maint pack` names its entry.** Maintenance has no
+  log, so `pack` writes its refusal into the file `refusal` of the
+  operation directory (at most 1,024 characters). The Hub reads it
+  (`OpDir::read_refusal`) and answers `TransferError::Refused`.
+- **A run on an image uses the image's tools.** `RunInputs` gains `image`
+  and `image_tools`; the runner fills them from the version's image and
+  its record, and `run_spec` plans the run's tools from them.
+- `docs/podman.md` has a new section "Runs": the steps, the log's loss
+  window across a Hub restart, and the cost of the copies (K-15).
+- Tests:
+  - New in `crates/openseat-exec/tests/podman_fake.rs`:
+    `a_run_is_made_as_planned_succeeds_and_hands_over_its_output`,
+    `a_failed_run_hands_over_nothing_and_an_unknown_one_is_lost`,
+    `a_stopped_run_reads_as_stopped`,
+    `a_run_long_past_its_limit_is_ended_by_the_hub`,
+    `a_run_outlives_the_hub_and_its_log_is_taken_up_again`,
+    `a_runs_log_is_cut_at_its_cap`,
+    `a_hostile_output_is_refused_and_names_its_entry`,
+    `a_spaces_removal_takes_its_runs`. The fake Podman runs a run's
+    container: it writes to the log socket, exits as told and packs the
+    output with the real archive code.
+  - New run case of the conformance suite, for every kind:
+    `refuses_a_hostile_output` (a pipe, a set-user-id file, a hard link,
+    a link to a file outside; each refused by name, the file outside
+    untouched).
+  - New in `crates/openseat-exec/tests/podman_conformance.rs`, for a real
+    Podman: `runs_on_the_real_podman`. The research script
+    `tests/research/podman-43f.sh` has a new section `RUNS` for it
+    (`RUN-*` lines).
+  - New in `crates/openseat-shim/tests/exec.rs`:
+    `a_log_socket_that_goes_away_does_not_end_the_workload`.
+  - New in `crates/openseat-deploy/tests/images.rs`:
+    `a_run_on_an_image_runs_in_it_with_the_images_tools`.
+  - New unit tests in `crates/openseat-exec`: Podman's times read, a
+    run's end decided, a refusal over a limit told apart, a note written
+    whole.
+  - Each of these fails when its code is undone (checked by hand).
+  - The fake Podman writes a build step's output and a run's log after
+    the start answered, as a real container does, and ends the container
+    after that; its `wait` covers build containers. A hosted run of
+    `a_builds_output_is_bounded_and_nothing_of_the_hubs_is_writable` had
+    failed because writing 17 MiB inside the start took longer than the
+    test's call limit of 2 seconds. No call of the fake now waits for
+    that output; the suite passes with a 3-second pause put before it
+    (checked by hand). `a_run_outlives_the_hub_and_its_log_is_taken_up_again`
+    waits for the run's first words before it drops the first Hub, and
+    the tests' wait for a run's end allows 60 seconds.

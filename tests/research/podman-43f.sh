@@ -73,6 +73,17 @@
 #            test `images_and_a_python_build_on_the_real_podman` prints
 #            one `F43-CHECK|<check>|<detail>` line per check that passed;
 #            a check it did not reach is a FAIL with its panic
+#   RUNS     piece 4.3-H: runs (jobs) in containers. A run that ends by
+#            itself with its output handed over (RUN-SUCCESS), one that
+#            fails (RUN-FAIL), one cut by its time limit (RUN-LIMIT), one
+#            stopped (RUN-CANCEL), one taken up by a new backend object as
+#            after a restart of the Hub (RUN-RESTART), outputs that hold
+#            what an output may not (RUN-OUTPUT-REFUSED), a log bounded by
+#            the Hub (RUN-LOG-BOUND), nothing left after removal
+#            (RUN-REMOVED). The test `runs_on_the_real_podman` prints one
+#            `F43-CHECK` line per check that passed, and an
+#            `F43-RUN-CASE` line before each; a check it did not reach is a
+#            FAIL with its panic
 
 # The sections are called by name ("s_$s").
 # shellcheck disable=SC2317
@@ -687,9 +698,39 @@ s_ENV() {
   fi
 }
 
+s_RUNS() {
+  sec "RUNS: runs in containers (piece 4.3-H)"
+  write_config
+  if [ ! -x "$SUITEBIN" ]; then
+    res RUNS FAIL "the test was not built"
+    return
+  fi
+  local check line failed
+  suite runs runs_on_the_real_podman --nocapture || true
+  if grep -q '^skipped' "$WORK/runs.log"; then
+    res RUNS FAIL "the test was skipped: $(grep -m1 '^skipped' "$WORK/runs.log")"
+    return
+  fi
+  for check in RUN-SUCCESS RUN-FAIL RUN-LIMIT RUN-CANCEL RUN-OUTPUT-REFUSED RUN-RESTART RUN-LOG-BOUND RUN-REMOVED; do
+    line=$(grep -m1 -o "F43-CHECK|$check|.*" "$WORK/runs.log" | cut -d'|' -f3-)
+    failed=$(grep -m1 -o "F43-FAILED|$check|.*" "$WORK/runs.log" | cut -d'|' -f3-)
+    if [ -n "$line" ]; then
+      res "$check" PASS "$line"
+    elif [ -n "$failed" ]; then
+      res "$check" FAIL "$failed"
+    else
+      res "$check" FAIL "not reached: $(panics runs)"
+    fi
+  done
+  if grep -q 'test result: FAILED' "$WORK/runs.log"; then
+    panic_lines RUNS runs
+    show runs 80
+  fi
+}
+
 sections=("$@")
 if [ ${#sections[@]} = 0 ]; then
-  sections=(IMAGE SUITE RECORD RESTART NET DELEGATE READ ENV)
+  sections=(IMAGE SUITE RECORD RESTART NET DELEGATE READ ENV RUNS)
 fi
 s_BUILD
 s_SETUP

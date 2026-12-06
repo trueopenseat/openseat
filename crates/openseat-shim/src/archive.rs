@@ -33,6 +33,15 @@
 
 pub use crate::{Limits, Refusal, Summary};
 
+/// The file a refused `maint pack` writes beside the archive's name, in
+/// the operation directory: the refusal, one line of at most
+/// [`REFUSAL_MAX`] characters, for the Hub (a maintenance container has no
+/// log).
+pub const REFUSAL: &str = "refusal";
+
+/// The most characters of a refusal written to [`REFUSAL`].
+pub const REFUSAL_MAX: usize = 1024;
+
 use crate::names;
 use crate::walk::{self, Kind};
 use rustix::fs::{FileType, Gid, Mode, OFlags, Timespec, Timestamps, Uid};

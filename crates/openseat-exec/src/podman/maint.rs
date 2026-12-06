@@ -1413,6 +1413,25 @@ impl Maint {
                 .await?;
                 return finish(back, unpacked.map_err(MaintError::from)).await;
             }
+            // A refusal of the tree by the archive's rules, as maintenance
+            // wrote it beside the archive: the entry is named.
+            Err(MaintError::Failed {
+                op,
+                tree,
+                status: 1,
+            }) => match op_dir.read_refusal() {
+                Some(reason) => Err(MaintError::Transfer(TransferError::Refused(
+                    openseat_shim::Refusal {
+                        entry: String::new(),
+                        reason,
+                    },
+                ))),
+                None => Err(MaintError::Failed {
+                    op,
+                    tree,
+                    status: 1,
+                }),
+            },
             Err(e) => Err(e),
         };
         finish(op_dir, done).await
