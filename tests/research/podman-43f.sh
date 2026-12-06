@@ -235,16 +235,20 @@ res() {
 show() { tail -n "${2:-40}" "$WORK/$1.log" 2>/dev/null | sed 's/^/  | /'; }
 sec() { echo; echo "================ $* ================"; }
 ruid() { id -u "$RT"; }
+# asrt, pm and ashub are functions, which `timeout` cannot run: a call
+# is bounded by CALL_LIMIT=<seconds> before it (none when unset).
 asrt() {
   local u
   u=$(ruid)
   (cd / && sudo -u "$RT" env -i PATH="$CLEAN_PATH" HOME="/var/lib/$RT" USER="$RT" LOGNAME="$RT" \
-    XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" "$@")
+    XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" \
+    timeout -k 10 "${CALL_LIMIT:-0}" "$@")
 }
 pm() { asrt podman "$@"; }
 ashub() {
   (cd / && sudo -u "$HUB" env -i PATH="$CLEAN_PATH" HOME=/ \
-    ${ACCEPT_VERSION:+OPENSEAT_TEST_PODMAN_ACCEPT_VERSION="$ACCEPT_VERSION"} "$@")
+    ${ACCEPT_VERSION:+OPENSEAT_TEST_PODMAN_ACCEPT_VERSION="$ACCEPT_VERSION"} \
+    timeout -k 10 "${CALL_LIMIT:-0}" "$@")
 }
 
 # The cargo of the user that ran sudo, run as that user with its own
@@ -1309,7 +1313,7 @@ containers_now() {
   while IFS= read -r line; do
     n=$((n + 1))
     res "$1" INFO "$line"
-  done < <(timeout 60 asrt podman ps -a --format '{{.Names}} {{.Status}} {{.Image}} hub={{index .Labels "openseat.hub"}} role={{index .Labels "openseat.role"}}' 2>&1 | head -n 60)
+  done < <(CALL_LIMIT=60 asrt podman ps -a --format '{{.Names}} {{.Status}} {{.Image}} hub={{index .Labels "openseat.hub"}} role={{index .Labels "openseat.role"}}' 2>&1 | head -n 60)
   [ "$n" -gt 0 ] || res "$1" INFO "no container"
 }
 
@@ -1326,11 +1330,11 @@ remove_installation_containers() {
   local label names
   label=$(installation_of "$1")
   [ -n "$label" ] || return 0
-  names=$(timeout 60 asrt podman ps -a -q --filter "label=openseat.hub=$label" 2>/dev/null | tr '\n' ' ')
+  names=$(CALL_LIMIT=60 asrt podman ps -a -q --filter "label=openseat.hub=$label" 2>/dev/null | tr '\n' ' ')
   if [ -n "${names// /}" ]; then
-    res "$2" INFO "containers of $label removed: $(timeout 60 asrt podman ps -a --filter "label=openseat.hub=$label" --format '{{.Names}} {{.Status}}' 2>&1 | tr '\n' ' ')"
+    res "$2" INFO "containers of $label removed: $(CALL_LIMIT=60 asrt podman ps -a --filter "label=openseat.hub=$label" --format '{{.Names}} {{.Status}}' 2>&1 | tr '\n' ' ')"
     # shellcheck disable=SC2086
-    timeout 120 asrt podman rm -f -t 5 $names > /dev/null 2>&1
+    CALL_LIMIT=120 asrt podman rm -f -t 5 $names > /dev/null 2>&1
   fi
 }
 
@@ -1338,7 +1342,7 @@ remove_installation_containers() {
 # each under the check $1 (at most 40).
 events_since() {
   local line
-  timeout 60 asrt podman events --stream=false --since "$2" --until "$(date +%s)" \
+  CALL_LIMIT=60 asrt podman events --stream=false --since "$2" --until "$(date +%s)" \
     --format '{{.Time}} {{.Type}} {{.Status}} {{.Name}}' 2>&1 | tail -n 40 \
     | while IFS= read -r line; do res "$1" INFO "event: $line"; done
 }
@@ -1471,7 +1475,7 @@ s_NEUTRAL() {
     bin=$(cat "$WORK/tests/$file")
     # Each test alone: a failure, a hang or a crash stops only that one.
     local tests
-    tests=$(timeout 60 ashub "$bin" --list --format=terse 2> /dev/null | sed -n 's/: test$//p')
+    tests=$(CALL_LIMIT=60 ashub "$bin" --list --format=terse 2> /dev/null | sed -n 's/: test$//p')
     if [ -z "$tests" ]; then
       res "NEUTRAL-$file" FAIL "the program lists no test"
       continue
@@ -1526,7 +1530,7 @@ CUJ_CONFIG=$WORK/cuj.toml
 
 # Whether a container of the runtime user is on the image id $1; their
 # names and states, one line.
-on_image() { timeout 60 asrt podman ps -a --filter "ancestor=$1" --format '{{.Names}} {{.Status}}' 2>&1 | tr '\n' ' '; }
+on_image() { CALL_LIMIT=60 asrt podman ps -a --filter "ancestor=$1" --format '{{.Names}} {{.Status}}' 2>&1 | tr '\n' ' '; }
 
 s_CUJ() {
   sec "CUJ: CUJ-C3 through a running Hub (piece 4.3-L, C141(5))"
@@ -1548,9 +1552,9 @@ s_CUJ() {
   for n in 1 2; do
     printf 'FROM %s\nLABEL cuj43l="%s"\n' "$IMAGE" "$n" > "$WORK/cuj43l/Containerfile.$n"
   done
-  timeout 120 pm rmi -f "$CUJ_REF" "$CUJ_NEXT_REF" > /dev/null 2>&1
-  if ! timeout 600 pm build -q --pull=never -t "$CUJ_REF" -f "$WORK/cuj43l/Containerfile.1" "$WORK/cuj43l" > "$WORK/cuj43l-build.log" 2>&1 \
-    || ! timeout 600 pm build -q --pull=never -t "$CUJ_NEXT_REF" -f "$WORK/cuj43l/Containerfile.2" "$WORK/cuj43l" >> "$WORK/cuj43l-build.log" 2>&1; then
+  CALL_LIMIT=120 pm rmi -f "$CUJ_REF" "$CUJ_NEXT_REF" > /dev/null 2>&1
+  if ! CALL_LIMIT=600 pm build -q --pull=never -t "$CUJ_REF" -f "$WORK/cuj43l/Containerfile.1" "$WORK/cuj43l" > "$WORK/cuj43l-build.log" 2>&1 \
+    || ! CALL_LIMIT=600 pm build -q --pull=never -t "$CUJ_NEXT_REF" -f "$WORK/cuj43l/Containerfile.2" "$WORK/cuj43l" >> "$WORK/cuj43l-build.log" 2>&1; then
     res CUJ FAIL "the two images were not built: $(tail -n 3 "$WORK/cuj43l-build.log" | tr '\n' ' ')"
     return
   fi
@@ -1585,8 +1589,8 @@ s_CUJ() {
   else
     res CUJ-HUB-KEEP FAIL "$old has no keep tag after the deployments chose it: its tags are $(tags_of "$old")"
   fi
-  timeout 60 pm tag "$new" "$CUJ_REF" > "$WORK/cuj43l-move.log" 2>&1
-  timeout 60 pm untag "$new" "$CUJ_NEXT_REF" >> "$WORK/cuj43l-move.log" 2>&1
+  CALL_LIMIT=60 pm tag "$new" "$CUJ_REF" > "$WORK/cuj43l-move.log" 2>&1
+  CALL_LIMIT=60 pm untag "$new" "$CUJ_NEXT_REF" >> "$WORK/cuj43l-move.log" 2>&1
   if [ "$(pm image inspect -f '{{.Id}}' "$CUJ_REF" 2>&1)" = "$new" ]; then
     res CUJ-HUB-MOVE PASS "$CUJ_REF now resolves to $new"
   else
@@ -1605,11 +1609,11 @@ s_CUJ() {
     # A dangling control image: the prune must remove it, or it proves
     # nothing (as LIVE's CUJ-PRUNE).
     printf 'FROM %s\nLABEL cuj43l="control"\n' "$IMAGE" > "$WORK/cuj43l/Containerfile.3"
-    control=$(timeout 600 pm build -q --pull=never -f "$WORK/cuj43l/Containerfile.3" "$WORK/cuj43l" 2> "$WORK/cuj43l-control.log" | tail -n 1)
-    timeout 300 pm image prune -f > "$WORK/cuj43l-prune.log" 2>&1
-    if ! timeout 60 pm image exists "$old"; then
+    control=$(CALL_LIMIT=600 pm build -q --pull=never -f "$WORK/cuj43l/Containerfile.3" "$WORK/cuj43l" 2> "$WORK/cuj43l-control.log" | tail -n 1)
+    CALL_LIMIT=300 pm image prune -f > "$WORK/cuj43l-prune.log" 2>&1
+    if ! CALL_LIMIT=60 pm image exists "$old"; then
       res CUJ-HUB-PRUNE FAIL "the prune removed $old, which versions need; its output: $(tr '\n' ' ' < "$WORK/cuj43l-prune.log" | cut -c1-300)"
-    elif [ -z "$control" ] || timeout 60 pm image exists "$control"; then
+    elif [ -z "$control" ] || CALL_LIMIT=60 pm image exists "$control"; then
       res CUJ-HUB-PRUNE FAIL "the prune did not remove a dangling control image ('$control'), so it proves nothing: $(tr '\n' ' ' < "$WORK/cuj43l-prune.log" | cut -c1-200) $(tail -n 2 "$WORK/cuj43l-control.log" | tr '\n' ' ')"
     else
       res CUJ-HUB-PRUNE PASS "no container on $old; the prune left it (tags: $(tags_of "$old")) and removed the dangling control image; it removed: $(tr '\n' ' ' < "$WORK/cuj43l-prune.log" | cut -c1-200)"
@@ -1642,7 +1646,7 @@ s_CUJ() {
   if [ -n "$(on_image "$old" | tr -d ' ')" ]; then
     res CUJ-HUB-GONE FAIL "containers still hold $old: $(on_image "$old")"
   else
-    timeout 300 pm image prune -f > "$WORK/cuj43l-prune2.log" 2>&1
+    CALL_LIMIT=300 pm image prune -f > "$WORK/cuj43l-prune2.log" 2>&1
     if pm image exists "$old"; then
       res CUJ-HUB-GONE FAIL "the prune left $old (tags: $(tags_of "$old")); its output: $(tr '\n' ' ' < "$WORK/cuj43l-prune2.log" | cut -c1-300)"
     elif ! pm image exists "$new"; then
@@ -1677,7 +1681,7 @@ s_CUJ() {
     events_since CUJ-EVENTS "$since"
   fi
   remove_installation_containers "$CUJ_DATA" CUJ-CLEAN
-  timeout 120 pm rmi -f "$CUJ_REF" "$CUJ_NEXT_REF" "$old" "$new" ${control:+"$control"} > /dev/null 2>&1
+  CALL_LIMIT=120 pm rmi -f "$CUJ_REF" "$CUJ_NEXT_REF" "$old" "$new" ${control:+"$control"} > /dev/null 2>&1
 }
 
 sections=("$@")
