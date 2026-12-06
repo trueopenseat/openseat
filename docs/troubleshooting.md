@@ -919,12 +919,20 @@ backend's record is gone after a restart of the host too, so there the
 message cannot tell the two apart. A run with `retries` set is tried
 again; otherwise start it again with `openseat run <space>`.
 
-The message "the run was stopped from outside the Hub" means that the
-run's unit was ended by a stop request that nobody in the Hub asked for,
-such as `systemctl stop openseat-r-…` on the host. systemd counts the
+The message "the run was stopped by a signal, and the Hub did not stop
+it" means that the run's unit was ended by a terminating signal that
+nobody in the Hub asked for: a stop request such as
+`systemctl stop openseat-r-…` on the host, or a signal that the program or
+another process in its own unit sent to its main process. systemd records
+both the same way, so the message does not say which. systemd counts the
 stop's signal as a clean end; the Hub does not read it as the program's
 failure. A stop the Hub asked for keeps its own end: a cancel is
 `run.cancelled`.
+
+The message "the backend said that the run ended with `…`, an end this
+Hub does not know" means that the helper answered with an end of another
+release. Install the helper and the Hub of one release together, and run
+it again.
 
 On the `systemd` backend a run whose unit failed before it wrote its result
 is not `lost`. First, an end that systemd made for the run's time limit

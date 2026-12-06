@@ -15,7 +15,7 @@ use openseat_types::api::spaces::SpaceState;
 use openseat_types::error::{Error, ErrorCode};
 use openseat_types::id::{RunId, SpaceId};
 use openseat_types::ports::{OutputLocator, StaticContent};
-use openseat_types::spec::RunEnd;
+use openseat_types::spec::{RunEnd, RunStatus};
 use std::time::Duration;
 
 fn with_runs(runs: RunLimits) -> DeployConfig {
@@ -2805,6 +2805,109 @@ async fn a_store_error_right_after_a_start_neither_stops_nor_removes_the_run() {
     );
 }
 
+/// A run taken up at the Hub's start whose version, or whose space,
+/// cannot be read from the store is kept: it is neither stopped nor
+/// removed nor ended, and is read again at each poll. Once the store
+/// answers, the run is followed to its own end (C137(8)).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_taken_up_whose_space_or_version_cannot_be_read_is_kept_and_read_again() {
+    // A text that is not JSON, in front of what the column holds: the
+    // row cannot be read until the character is taken off again.
+    for (table, column) in [("versions", "plan"), ("spaces", "settings")] {
+        let hub = Hub::new().await;
+        let space = script(&hub, "nightly", "").await;
+        hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+        let going = request(&hub, space.id).await;
+        until_running(&hub, going.id).await;
+        hub.deployer.release_runs();
+
+        let host = hub.host.clone();
+        drop(hub);
+        let hub = Hub::on(host, config());
+        hub.deployer.recover().await.unwrap();
+        // The run's version (or space) cannot be read from now on.
+        hub.on_the_database(&format!("UPDATE {table} SET {column} = '!' || {column}"))
+            .await;
+        let report = hub.deployer.resume_runs().await.unwrap();
+        assert_eq!(report.watched, vec![going.id], "{table}");
+        hub.deployer.start_runner();
+        for _ in 0..10 {
+            tick(&hub).await;
+        }
+        assert_eq!(stopped_or_removed(&hub, going.id), Vec::new(), "{table}");
+        assert!(hub.fake.running_runs().contains(&going.id), "{table}");
+        let row = hub.deployer.run(going.id).await.unwrap();
+        assert_eq!(row.state, RunState::Running, "{table}: {row:?}");
+
+        hub.on_the_database(&format!(
+            "UPDATE {table} SET {column} = substr({column}, 2)"
+        ))
+        .await;
+        assert!(hub.fake.end_run(going.id, RunEnd::Failed, Some(3)));
+        let run = ended(&hub, going.id).await;
+        assert_eq!(run.state, RunState::Failed, "{table}: {run:?}");
+        assert_eq!(
+            run.message.as_deref(),
+            Some("the run exited with code 3"),
+            "{table}: {run:?}"
+        );
+    }
+}
+
+/// A waiting run whose version cannot be read from the store is not
+/// failed for it: the store said nothing about the run. It waits, and
+/// starts once the store answers (C137(8)).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_run_whose_version_cannot_be_read_waits_and_is_not_failed() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "[job]\nconcurrency = \"queue\"\n").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let first = request(&hub, space.id).await;
+    until_running(&hub, first.id).await;
+    let second = request(&hub, space.id).await;
+    hub.on_the_database("ALTER TABLE versions RENAME TO versions_away")
+        .await;
+    hub.fake.end_run(first.id, RunEnd::Failed, Some(1));
+    ended(&hub, first.id).await;
+    for _ in 0..10 {
+        tick(&hub).await;
+    }
+    let waiting = hub.deployer.run(second.id).await.unwrap();
+    assert_eq!(waiting.state, RunState::Queued, "{waiting:?}");
+    hub.on_the_database("ALTER TABLE versions_away RENAME TO versions")
+        .await;
+    // The next pass of the scheduler reads it again.
+    tick(&hub).await;
+    tick(&hub).await;
+    until_running(&hub, second.id).await;
+}
+
+/// A backend of another release may answer an end this Hub does not
+/// know. The answer is read, and the run is recorded lost with the word
+/// as it came (C137(9)).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_end_this_hub_does_not_know_is_recorded_lost_with_its_word() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    assert!(hub.fake.end_run_as(
+        going.id,
+        RunStatus::EndedUnknown {
+            end: "frozen".to_owned(),
+            exit_code: Some(4),
+        },
+    ));
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Lost, "{run:?}");
+    assert_eq!(run.reason, Some(ErrorCode::RunLost));
+    assert_eq!(run.exit_code, Some(4));
+    let message = run.message.unwrap_or_default();
+    assert!(message.contains("`frozen`"), "{message}");
+    assert!(message.contains("does not know"), "{message}");
+}
+
 /// The failure on a hosted runner: a Hub asked to stop right after it
 /// asked for a run's start. It lets go of its runs first, and its store
 /// closes; the start's answer arrives after that. Nothing stops or removes
@@ -2895,10 +2998,10 @@ async fn a_hub_that_let_go_of_its_runs_stops_nothing_for_a_start_that_failed() {
     assert!(stray.is_empty(), "{stray:?}");
 }
 
-/// A unit ended by a stop request that no one in the Hub asked for is not
-/// the program's failure "ended by a signal": the run is lost, stopped
-/// from outside (C136(3)). A stop the Hub asked for, a cancel, keeps its
-/// own end.
+/// A unit ended by a stop that no one in the Hub asked for is not the
+/// program's failure "ended by a signal": the run is lost, "stopped by a
+/// signal", and the message does not say who sent it (C136(3), C137(9)).
+/// A stop the Hub asked for, a cancel, keeps its own end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_stopped_from_outside_is_lost_and_not_failed_by_a_signal() {
     let hub = Hub::new().await;
@@ -2911,11 +3014,10 @@ async fn a_run_stopped_from_outside_is_lost_and_not_failed_by_a_signal() {
     assert_eq!(run.state, RunState::Lost, "{run:?}");
     assert_eq!(run.reason, Some(ErrorCode::RunLost));
     let message = run.message.unwrap_or_default();
-    assert!(
-        message.contains("stopped from outside the Hub"),
-        "{message}"
-    );
-    assert!(!message.contains("signal"), "{message}");
+    assert!(message.contains("stopped by a signal"), "{message}");
+    assert!(message.contains("the Hub did not stop it"), "{message}");
+    assert!(!message.contains("ended by a signal"), "{message}");
+    assert!(!message.contains("outside"), "{message}");
 
     // A cancel stops the unit too, and the run is cancelled.
     let next = request(&hub, space.id).await;

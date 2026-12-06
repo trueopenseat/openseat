@@ -72,7 +72,7 @@ A run is one execution. It has an id, a state, and a log.
 | `failed` | The program exited with another code, was ended by a signal that no stop explains, or its output was refused. `reason` says which. |
 | `timed_out` | It ran longer than `run_timeout` and was ended. |
 | `cancelled` | Someone cancelled it. |
-| `lost` | The Hub found neither a result nor a running program, its unit was stopped from outside the Hub, or the Hub gave the run up because the helper could not say how it was doing. |
+| `lost` | The Hub found neither a result nor a running program, its unit was stopped by a signal the Hub did not send, or the Hub gave the run up because the helper could not say how it was doing. |
 
 A run that did not succeed has a `reason`, one of the `run.*` codes of
 [troubleshooting.md](./troubleshooting.md#runs).
@@ -321,13 +321,29 @@ ends it. Once the backend has answered that a run started, the Hub never
 stops it because it could not read something from its database, such as
 the backend's state: the run goes on, and the Hub looks again.
 
+The same holds for a run that a Hub takes up at its start, for a run
+that waits, and for the instances and builds of a backend. A run taken up
+whose space or version cannot be read from the database is kept: it is
+not stopped or ended, and the Hub reads it again at each look until the
+database answers. A run that waits stays waiting. Only an answer of the
+database ends a run: its space is gone, or its version is no longer kept.
+An instance that started, and a build that ended, are not stopped or
+thrown away because the backend's state cannot be read afterwards.
+
+A helper of another release may answer a run's end with a word this Hub
+does not know. The Hub reads the answer, records the run as `lost`, and
+its message names the word. Install the helper and the Hub of one release
+together.
+
 A run's unit that is ended by a stop request, by `systemctl stop` or by
 anything else that asks systemd to stop it, ends cleanly for systemd, with
 the signal of the stop. That is not the program's failure. The Hub reads it
 as stopped. When the Hub asked for the stop, the run ends as the Hub asked:
 `cancelled` for a cancel, `failed` for a log over its limit. When nobody in
 the Hub asked, the run ends as `lost`, and its message says that it was
-stopped from outside the Hub. A program that catches SIGTERM and exits
+stopped by a signal. The message does not say who sent the signal: a stop
+request on the host and a program in the unit that sends SIGTERM, SIGINT,
+SIGHUP or SIGPIPE to its own main process look the same to systemd. A program that catches SIGTERM and exits
 with a status of its own looks to systemd like its own exit, and is read
 as one.
 

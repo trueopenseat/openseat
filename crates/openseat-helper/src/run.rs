@@ -443,6 +443,12 @@ fn from_record(record: &UnitRecord) -> FromRecord {
                 Ok(_) => format!("that it failed with exit status {status} {not_limit}"),
             },
         ),
+        // A stop: systemd counts the end by the signal of a stop as a
+        // clean one, and so does the result file (C137(9)).
+        (None, Some(signal)) if record.result == "success" => end(
+            ended(RunEnd::Stopped, None),
+            format!("that it was stopped, ended by signal {signal}, which systemd counts as clean"),
+        ),
         (None, Some(signal)) => end(
             ended(RunEnd::Failed, None),
             match times {
@@ -1574,7 +1580,7 @@ mod tests {
 
     #[test]
     fn the_result_file_and_systemds_record_give_one_answer() {
-        let cases: [OneEnd; 16] = [
+        let cases: [OneEnd; 19] = [
             // The limit ended it: before or at systemd's timer, whatever
             // the program did with the signal.
             ("timeout", "killed", "TERM", None, Some(15), AT),
@@ -1596,6 +1602,11 @@ mod tests {
             ("exit-code", "exited", "244", Some(244), None, BEFORE),
             ("signal", "killed", "KILL", None, Some(9), BEFORE),
             ("core-dump", "dumped", "SEGV", None, Some(11), BEFORE),
+            // A stop, before the limit or after it: systemd's word is
+            // `success`, with the signal that ended the unit (C137(9)).
+            ("success", "killed", "TERM", None, Some(15), BEFORE),
+            ("success", "killed", "INT", None, Some(2), BEFORE),
+            ("success", "killed", "TERM", None, Some(15), AT + 1),
         ];
         for (word, code, status, exit, signal, main_exit) in cases {
             let file = parse_result(&result_text(word, code, status));
