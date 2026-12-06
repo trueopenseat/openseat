@@ -2923,6 +2923,7 @@ dependencies = [
 name = "openseat-store"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "log",
  "openseat-store",
  "openseat-types",

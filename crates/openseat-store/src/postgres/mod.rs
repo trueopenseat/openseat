@@ -19,6 +19,7 @@ pub mod tx;
 mod accounts;
 mod addresses;
 mod backends;
+pub mod copy;
 mod deploys;
 mod environments;
 mod events;
@@ -44,6 +45,7 @@ mod sessions;
 mod spaces;
 mod variants;
 
+pub use copy::PgImport;
 pub use leases::HubLease;
 pub use report::ServerReport;
 #[cfg(feature = "race-hooks")]

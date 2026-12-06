@@ -10,7 +10,13 @@
 //! - every other method of a repository sends no `INSERT`, `UPDATE` or
 //!   `DELETE` and calls no `execute`: it only reads;
 //! - the store's read helpers, which run outside a transaction, are never
-//!   given a writing statement.
+//!   given a writing statement;
+//! - the one writer outside the repositories, the copy of `db copy`
+//!   (`copy.rs`, piece 5.1-D1), is an exception this file names: it runs
+//!   one transaction of its own, which begins only while the store holds
+//!   the lease and before its local deadline, and whose `COMMIT` follows
+//!   the read of the lease row. Its writing statements are sent nowhere
+//!   else.
 
 #![cfg(feature = "postgres")]
 
@@ -237,4 +243,75 @@ fn the_scan_finds_a_write_outside_a_transaction() {
         inline("self.rows(sql(\"DELETE FROM runs\")).await"),
         ["DELETE FROM runs"]
     );
+}
+
+/// The body of `fn name` in `text`, up to the next function.
+fn function<'a>(text: &'a str, name: &str) -> &'a str {
+    let start = text
+        .find(&format!("fn {name}("))
+        .unwrap_or_else(|| panic!("`{name}` was not found"));
+    let rest = &text[start..];
+    let end = rest[1..]
+        .find("\n    pub async fn ")
+        .map_or(rest.len(), |at| at + 1);
+    let end = rest[1..]
+        .find("\n    async fn ")
+        .map_or(end, |at| end.min(at + 1));
+    &rest[..end]
+}
+
+/// Where `what` first appears in `body`.
+fn at(body: &str, what: &str) -> usize {
+    body.find(what)
+        .unwrap_or_else(|| panic!("`{what}` is not in the copy's code"))
+}
+
+#[test]
+fn the_copy_writes_through_its_own_fenced_transaction_only() {
+    let files = sources();
+    let copy = &files["copy.rs"];
+    let statements = statements(&files);
+    // The copy's own statements that write: sent from copy.rs only.
+    let own: BTreeMap<&String, &String> = statements
+        .iter()
+        .filter(|(name, text)| writes(text) && names(copy, name))
+        .collect();
+    assert!(own.len() >= 3, "the copy's writes were not found: {own:?}");
+    for (file, text) in &files {
+        if file == "copy.rs" {
+            continue;
+        }
+        for name in own.keys() {
+            assert!(!names(text, name), "{file} sends the copy's `{name}`");
+        }
+        // The rows are inserted by a statement built from the list of
+        // tables, which only the copy builds.
+        assert!(
+            !text.contains("insert_unnest"),
+            "{file} builds the copy's insert"
+        );
+    }
+    // It begins only under the lease, before the local deadline, and
+    // empties nothing before it has looked that the target is empty.
+    let begin = function(copy, "begin_import");
+    let first_write = own
+        .keys()
+        .map(|name| at(begin, name))
+        .min()
+        .expect("the copy empties the counters");
+    assert!(at(begin, "server_check()") < at(begin, "lease_connection()"));
+    assert!(at(begin, "self.fence()?") < at(begin, "lease_connection()"));
+    assert!(at(begin, "BEGIN") < first_write);
+    assert!(at(begin, "refuse_rows()") < first_write);
+    // Its `COMMIT` follows the local deadline's check and the read of the
+    // lease row, and is sent only when the row names this holder.
+    let commit = function(copy, "commit");
+    let sent = at(commit, "sql(COMMIT)");
+    assert!(at(commit, "store.fence()") < sent);
+    assert!(at(commit, "read_lease_for_commit(") < sent);
+    assert!(at(commit, "Ok(Some(true)) => {}") < sent);
+    // Rows go in only through the import, inside that transaction.
+    let import = function(copy, "import");
+    assert!(import.contains("insert_unnest"));
+    assert!(!import.contains("BEGIN") && !import.contains("COMMIT"));
 }

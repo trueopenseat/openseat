@@ -7,6 +7,7 @@
 
 pub mod any;
 pub mod conformance;
+pub mod copy;
 pub mod events;
 pub mod hold;
 pub mod ident;

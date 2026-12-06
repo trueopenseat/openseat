@@ -4,6 +4,7 @@
 mod accounts;
 mod addresses;
 mod backends;
+pub mod copy;
 mod deploys;
 mod environments;
 mod events;

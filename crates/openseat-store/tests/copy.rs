@@ -1,0 +1,331 @@
+//! The copy between databases (stage 5, piece 5.1-D1): the compiled-in
+//! list of tables against the schema the migrations make, and copies to
+//! Postgres of every database the conformance suite writes on SQLite.
+//!
+//! The Postgres tests use the server `OPENSEAT_TEST_POSTGRES` names; they
+//! say they are skipped without one, and fail where
+//! `OPENSEAT_REQUIRE_POSTGRES=1`.
+
+use openseat_store::copy::{self, CopyError, NOT_COPIED, TABLES};
+use openseat_store::sqlite::SqliteStore;
+use std::path::Path;
+
+const NOW: i64 = 1_800_000_000_000;
+
+/// The list is the schema of SQLite: a migration that adds a table or a
+/// column, or changes a column's kind or an index, fails here until the
+/// list knows it. Nothing is listed by hand here: the schema is read from
+/// the catalogue of a database the migrations made.
+#[tokio::test]
+async fn the_list_is_the_schema_the_sqlite_migrations_make() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&dir.path().join("hub.db"), NOW)
+        .await
+        .unwrap();
+    let schema = store.schema().await.unwrap();
+    store.close().await;
+    assert_eq!(copy::differences(&schema), Vec::<String>::new());
+    for name in NOT_COPIED {
+        assert!(schema.tables.contains_key(name), "{name}");
+    }
+    assert_eq!(schema.tables.len(), TABLES.len() + NOT_COPIED.len());
+}
+
+/// The comparison finds a table, a column, a kind and an index that the
+/// list does not know.
+#[tokio::test]
+async fn a_table_or_column_the_list_does_not_know_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.db");
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    store.close().await;
+    drop(store);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path))
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE later (id TEXT PRIMARY KEY NOT NULL) STRICT")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE users ADD COLUMN later TEXT")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE INDEX users_email ON users (email)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    let found = copy::differences(&store.schema().await.unwrap()).join("\n");
+    store.close().await;
+    assert!(
+        found.contains("table `later`: the copy of this release does not know it"),
+        "{found}"
+    );
+    assert!(found.contains("table `users`: columns"), "{found}");
+    // The column that was refused is not looked at further; an index on a
+    // known column is.
+    let store = {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path))
+            .await
+            .unwrap();
+        sqlx::query("ALTER TABLE users DROP COLUMN later")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        SqliteStore::open(&path, NOW).await.unwrap()
+    };
+    let found = copy::differences(&store.schema().await.unwrap()).join("\n");
+    store.close().await;
+    assert!(found.contains("table `users`: indexed columns"), "{found}");
+    // And a copy refuses such a source before it reads a row.
+    match SqliteStore::export(&path).await {
+        Err(CopyError::Refused(why)) => {
+            assert!(why.contains("not those this release copies"), "{why}")
+        }
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+}
+
+/// A source a Hub holds is refused, and the source's files are the same
+/// after an export as before it.
+#[tokio::test]
+async fn an_export_needs_the_hub_s_lock_and_changes_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.db");
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    match SqliteStore::export(&path).await {
+        Err(CopyError::InUse(why)) => assert!(why.contains("a Hub has the database"), "{why}"),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+    let before = openseat_store::sqlite::copy::file_hashes(&path).unwrap();
+    // While the Hub has it open the write-ahead log is there.
+    assert!(before.wal.is_some());
+    store.close().await;
+    drop(store);
+    let before = openseat_store::sqlite::copy::file_hashes(&path).unwrap();
+    let mut export = SqliteStore::export(&path).await.unwrap();
+    assert_eq!(export.schema_version(), SqliteStore::schema_version());
+    assert_eq!(export.hashes_before(), &before);
+    // A second copy at once is refused: the first holds the lock.
+    assert!(matches!(
+        SqliteStore::export(&path).await,
+        Err(CopyError::InUse(_))
+    ));
+    for table in TABLES {
+        copy::Source::digest(&mut export, table).await.unwrap();
+    }
+    assert!(export.finish().await.unwrap(), "the files changed");
+    assert_eq!(
+        openseat_store::sqlite::copy::file_hashes(&path).unwrap(),
+        before
+    );
+    // A Hub opens it again.
+    SqliteStore::open(&path, NOW).await.unwrap().close().await;
+}
+
+#[cfg(feature = "postgres")]
+mod on_postgres {
+    use super::*;
+    use openseat_store::LeaseTiming;
+    use openseat_store::postgres::PgStore;
+    use openseat_store::testing_postgres::{self, TestDatabase};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const TIMING: LeaseTiming = LeaseTiming {
+        ttl: Duration::from_secs(30),
+        writes_for: Duration::from_secs(20),
+        answer_within: Duration::from_secs(5),
+    };
+
+    async fn server(test: &str) -> Option<&'static testing_postgres::TestServer> {
+        let server = testing_postgres::server_or_skip(test);
+        if server.is_none() {
+            assert!(
+                !testing_postgres::required(),
+                "OPENSEAT_REQUIRE_POSTGRES=1 and no server"
+            );
+        }
+        server
+    }
+
+    /// Copies the SQLite database at `source` into `target`, as `db copy`
+    /// does, holding the target's `hub` lease.
+    async fn copy_into(source: &Path, target: &PgStore) -> Result<copy::Copied, CopyError> {
+        let mut export = SqliteStore::export(source).await?;
+        let copied = async {
+            let lease = target.hold_hub("db-copy test", TIMING).await?;
+            let copied = async {
+                let mut import = target.begin_import().await?;
+                match copy::copy(&mut export, &mut import).await {
+                    Ok(copied) => {
+                        import.commit().await?;
+                        Ok(copied)
+                    }
+                    Err(e) => {
+                        import.rollback().await;
+                        Err(e)
+                    }
+                }
+            }
+            .await;
+            lease.release().await?;
+            copied
+        }
+        .await;
+        assert!(export.finish().await.unwrap(), "the source's files changed");
+        copied
+    }
+
+    async fn fresh(server: &'static testing_postgres::TestServer) -> (TestDatabase, PgStore) {
+        let made = server.fresh().await;
+        let store = PgStore::open(&made.settings(), NOW).await.unwrap();
+        (made, store)
+    }
+
+    #[tokio::test]
+    async fn the_list_is_the_schema_the_postgres_migrations_make() {
+        let Some(server) = server("the_list_is_the_schema_the_postgres_migrations_make").await
+        else {
+            return;
+        };
+        let (_made, store) = fresh(server).await;
+        let schema = store.schema().await.unwrap();
+        store.close().await;
+        assert_eq!(copy::differences(&schema), Vec::<String>::new());
+        assert_eq!(schema.tables.len(), TABLES.len() + NOT_COPIED.len());
+    }
+
+    /// E-6 with the store's own code: every database the conformance suite
+    /// leaves on SQLite is copied with equal counts and digests, or, for
+    /// the values of C39 that SQLite keeps, refused naming the table, the
+    /// column and the row, with nothing committed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_database_of_the_conformance_suite_is_copied_or_refused_for_c39() {
+        let Some(server) =
+            server("every_database_of_the_conformance_suite_is_copied_or_refused_for_c39").await
+        else {
+            return;
+        };
+        let dir = Arc::new(tempfile::tempdir().unwrap());
+        let counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let expect = openseat_store::conformance::Expectations {
+            nul_in_text: openseat_store::conformance::Outcome::Kept,
+            long_indexed_text: openseat_store::conformance::Outcome::Kept,
+        };
+        openseat_store::conformance::run(
+            || {
+                let dir = Arc::clone(&dir);
+                let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                async move {
+                    SqliteStore::open(&dir.path().join(format!("{n}.db")), NOW)
+                        .await
+                        .unwrap()
+                }
+            },
+            expect,
+        )
+        .await;
+        // Let the stores of the last cases go.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let databases = counter.load(std::sync::atomic::Ordering::Relaxed);
+        let (mut copied, mut refused, mut rows) = (0, Vec::new(), 0);
+        for n in 0..databases {
+            let source = dir.path().join(format!("{n}.db"));
+            let (_made, target) = fresh(server).await;
+            let id = SqliteStore::export(&source)
+                .await
+                .unwrap()
+                .installation_id()
+                .to_owned();
+            match copy_into(&source, &target).await {
+                Ok(done) => {
+                    copied += 1;
+                    rows += done.tables.iter().map(|(_, d)| d.rows).sum::<u64>();
+                    assert_eq!(target.installation_id().await.unwrap(), id);
+                }
+                Err(CopyError::Refused(why)) => {
+                    assert!(
+                        why.contains("U+0000") || why.contains("longer than 1024 bytes"),
+                        "database {n}: {why}"
+                    );
+                    assert!(why.contains("table `") && why.contains("column `"), "{why}");
+                    // Nothing was committed: the counters are at their
+                    // first value and no user is there.
+                    let peek = target.peek_installation().await.unwrap();
+                    assert_ne!(peek.id.as_deref(), Some(id.as_str()));
+                    refused.push(why);
+                }
+                Err(other) => panic!("database {n}: {other}"),
+            }
+            target.close().await;
+        }
+        assert!(
+            refused.iter().any(|w| w.contains("U+0000"))
+                && refused.iter().any(|w| w.contains("longer than 1024 bytes")),
+            "{refused:#?}"
+        );
+        assert!(copied + refused.len() == databases as usize);
+        assert!(copied > 60, "{copied} of {databases} copied");
+        assert!(rows > 500, "{rows} rows");
+    }
+
+    /// The copy keeps the rule of every write on Postgres (C56, C57): it
+    /// begins only under the target's `hub` lease, and commits nothing once
+    /// the server gives the lease to another holder.
+    #[tokio::test]
+    async fn the_copy_commits_only_under_the_target_s_lease() {
+        let Some(server) = server("the_copy_commits_only_under_the_target_s_lease").await else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("hub.db");
+        let store = SqliteStore::open(&source, NOW).await.unwrap();
+        openseat_store::repo::UserRepo::insert_user(
+            &store,
+            &openseat_store::conformance::user("someone"),
+        )
+        .await
+        .unwrap();
+        store.close().await;
+        drop(store);
+        let (made, target) = fresh(server).await;
+        // Without the lease nothing begins.
+        match target.begin_import().await {
+            Err(CopyError::Refused(why)) => assert!(why.contains("lease"), "{why}"),
+            other => panic!("{:?}", other.map(|_| ())),
+        }
+        let mut export = SqliteStore::export(&source).await.unwrap();
+        let lease = target.hold_hub("db-copy test", TIMING).await.unwrap();
+        let mut import = target.begin_import().await.unwrap();
+        copy::copy(&mut export, &mut import).await.unwrap();
+        // Another holder takes the lease on the server, as a take after
+        // the lease ran out does.
+        let mut admin = made.admin().await;
+        sqlx::query(
+            "UPDATE leases SET holder = 'another', fencing = fencing + 1 WHERE name = 'hub'",
+        )
+        .execute(&mut admin)
+        .await
+        .unwrap();
+        match import.commit().await {
+            Err(CopyError::Store(e)) => assert!(e.to_string().contains("lease"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+        drop(lease);
+        assert!(export.finish().await.unwrap());
+        let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
+            .fetch_one(&mut admin)
+            .await
+            .unwrap();
+        assert_eq!(users, 0, "a copy committed without the lease");
+        target.close().await;
+    }
+}
