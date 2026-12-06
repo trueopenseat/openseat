@@ -720,13 +720,22 @@ async fn runs_on_the_real_podman() {
     );
     case("RUN-FAIL");
     runs::reports_the_exit_code_of_a_failure(&backend, &harness).await;
-    check_line("RUN-FAIL", "a run that exited with 3 failed with 3, no output handed over");
+    check_line(
+        "RUN-FAIL",
+        "a run that exited with 3 failed with 3, no output handed over",
+    );
     case("RUN-LIMIT");
     runs::ends_a_run_at_its_time_limit(&backend, &harness).await;
-    check_line("RUN-LIMIT", "a run past its limit of 2 s ended as timed out");
+    check_line(
+        "RUN-LIMIT",
+        "a run past its limit of 2 s ended as timed out",
+    );
     case("RUN-CANCEL");
     runs::stops_a_run(&backend, &harness).await;
-    check_line("RUN-CANCEL", "a stopped run reads as stopped, never as a success");
+    check_line(
+        "RUN-CANCEL",
+        "a stopped run reads as stopped, never as a success",
+    );
     case("RUN-OUTPUT-REFUSED");
     runs::refuses_an_output_with_a_link(&backend, &harness).await;
     runs::refuses_a_hostile_output(&backend, &harness).await;

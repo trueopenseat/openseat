@@ -509,9 +509,12 @@ fn pack(tree: &Path, archive_path: &Path, rest: &[OsString]) -> Result<(), Strin
         // Beside the archive, for the Hub: maintenance has no log.
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        if let Ok(fd) =
-            rustix::fs::openat(&parent, archive::REFUSAL, flags, Mode::from_bits_truncate(0o644))
-        {
+        if let Ok(fd) = rustix::fs::openat(
+            &parent,
+            archive::REFUSAL,
+            flags,
+            Mode::from_bits_truncate(0o644),
+        ) {
             let _ = rustix::fs::fchmod(&fd, Mode::from_bits_truncate(0o644));
             let line: String = why.chars().take(archive::REFUSAL_MAX).collect();
             let _ = std::io::Write::write_all(&mut std::fs::File::from(fd), line.as_bytes());

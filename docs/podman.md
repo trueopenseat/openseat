@@ -14,8 +14,8 @@ defaults below without one. Since piece 4.3-F the backend itself exists:
 it checks the host, establishes its protections and runs instances (see
 "The backend at work" below). Since piece 4.3-G a deployment chooses one
 of its images and builds Python environments in it (see "Images" and
-"Environments" below). Runs answer "not supported" until piece 4.3-H.
-R environments are refused on this backend for now.
+"Environments" below). Since piece 4.3-H it runs runs (jobs) too (see
+"Runs" below). R environments are refused on this backend for now.
 
 An installation without a `podman` backend does not need any of this.
 The package is the same with or without it: the set-up is a separate,
@@ -549,7 +549,10 @@ containers by its label (this Hub's only), the runtime and socket
 directories that give its host id an entry, and its files in the kind's
 trees by their owner. While it runs, a start of that space is refused
 ("being removed"); the mark ends with the removal. A foreign container
-of the space fails the removal, and the space is kept.
+of the space fails the removal, and the space is kept. The space's runs
+go with it: their log servers stop, and the Hub's notes and scratch of
+them are removed; while a note still names the space, the removal's
+second look refuses.
 
 ## Images
 
@@ -721,6 +724,86 @@ lockfile. A hold for replacing an environment is refused: nothing is
 moved aside on this kind, and the kind never answers that an
 environment's platform changed (the image's id is in the key).
 
+## Runs
+
+A run (a job) is one container, `openseat-<instance id>`, like an
+instance's. It carries the Hub's label, its space, its instance id, its
+version and its run id (`openseat.run`). It runs as the space's own
+container-side id, in the image its version records, with that image's
+tools, and with the same shape as an instance: the same limits, network
+rules, no capabilities, the same `/tmp` and runtime directory. So the
+instances' probes cover runs too, and runs have no protection of their
+own.
+
+1.  **The note.** Before anything is made, the Hub writes a note of the
+    run in `<data dir>/podman-runs/<run>/`, which no container mounts:
+    the run's space, instance id and time limit. The note is the record
+    that the run was started, and it names the run for its space's
+    removal. It is removed last.
+2.  **The working copy.** The Hub makes the copy of the bundle and the
+    parameters' values in its own scratch, and maintenance copies it into
+    `<runtime root>/data/runs/<run>/work`, owned by the space's id. A run
+    without a working copy gets its own read-only copy of the bundle, as
+    an instance does. Its output directory, `data/runs/<run>/output`, is
+    the space's and starts empty.
+3.  **The log.** The Hub listens on a socket, `l` in the run's socket
+    directory (mounted read-only), and appends what comes to the run's
+    log file. No file of the Hub's is writable in the container. Past
+    65 MiB the log is cut, with a line saying so; this is above the
+    runner's limit of 64 MiB, so the runner sees the log go over its
+    limit and stops the run first.
+4.  **The time limit.** The shim ends the workload at the run's limit
+    (TERM, then KILL after 5 seconds). If the Hub still finds the run
+    going 30 seconds after that, it kills the run itself and notes that
+    it did.
+5.  **The end** is decided from Podman's state of the run's container:
+    its exit status, whether Podman saw a kill for memory, and its start
+    and end times. The Hub adds what it knows itself: kills for memory in
+    the run's scope, and its notes of a stop or of its own kill at the
+    limit. The shim's exit record is only a claim of the space; it counts
+    only where Podman's status agrees with it. A run that was killed
+    because of memory is `oom_killed`; one ended at its limit, after
+    running at least that long, is `timed_out`; one the Hub stopped is
+    `stopped`; status 0 is a success. The end is written into the note
+    before it is answered, and the same answer is given from then on. A
+    run Podman does not know is lost.
+6.  **The output** of a run that succeeded and is to be kept is packed by
+    maintenance into an archive, unpacked by the Hub into the run's
+    output directory, owned by the Hub, and checked again there by the
+    Hub's own rules. An output with a link leading out, a pipe, a
+    set-user-id file or a hard link is refused, naming the entry, and
+    nothing outside it is touched. An output over `limits.output_size` or
+    `limits.output_files` is refused as too large.
+7.  **Removal** deletes the container, stops the log server, and removes
+    the runtime and socket directories, the run's trees and copy, the
+    Hub's scratch, and then the note. The log stays, for the runner's own
+    retention.
+
+**A run outlives the Hub.** The run does not depend on the Hub's
+process. When the Hub stops, the shim keeps the workload running, and
+keeps reading its output. While nothing listens on the log socket, that
+output is lost; the shim counts the bytes and tries to connect again at
+most once a second, when the workload writes. The Hub that starts next
+listens again at its first look at the run. On its next connection the
+shim first writes a line: `openseat-shim: N bytes of the log were lost
+while nothing listened`. So the loss window is from the Hub's stop until
+the first write of the workload at least one second after the new Hub
+listens. If the workload ends while nothing listens, the shim tries once
+more before it exits. A run that is still going when the new Hub looks
+is judged as before (its limit included); one that ended meanwhile reads
+its end from Podman.
+
+**The cost of the copies (K-15).** The working copy exists twice for a
+moment: in the Hub's scratch and in the kind's tree, and the Hub's
+scratch copy is removed once it has crossed. A kept output exists up to
+three times for a while: in the kind's tree, as an archive in an
+operation directory, and in the Hub's output directory. The archive is
+removed as soon as it is unpacked, and the run's tree when the run is
+removed. Each copy takes time as well as disk. The output's limits
+(`limits.output_size` and `limits.output_files`) bound the copy, and
+each crossing may take at most 10 minutes. Leave room on the disk for
+about twice the largest output you allow.
+
 ## When Podman refuses to work after a restart
 
 A restart of the runtime user's manager (`systemctl restart
@@ -812,6 +895,13 @@ package as it was before the set-up (ZU1).
     it. They were tried against the fake Podman only.
     `tests/research/podman-43f.sh` holds the real checks (`IMG-*` and
     `ENV-*` lines).
+
+*   Runs (piece 4.3-H) on a real Podman: a run's end as Podman reports
+    it (its exit status, its times and its word on a kill for memory),
+    the log socket across a Hub restart, a log over its cap, and the
+    output's crossing. They were tried against the fake Podman only.
+    `tests/research/podman-43f.sh` holds the real checks (section `RUNS`,
+    `RUN-*` lines).
 
 *   The backend of piece 4.3-F on any host with Podman: everything in
     "The backend at work" was tried only against a fake Podman, the

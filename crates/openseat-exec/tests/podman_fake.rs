@@ -563,7 +563,10 @@ fn fake_pack(args: &[String], knobs: &Knobs, logs: &Path) -> i64 {
         }
     }
     let empty = tempfile::tempdir().unwrap();
-    let tree = knobs.run_output.clone().unwrap_or(empty.path().to_path_buf());
+    let tree = knobs
+        .run_output
+        .clone()
+        .unwrap_or(empty.path().to_path_buf());
     let dir = std::fs::File::open(&tree).unwrap();
     let mut out = std::fs::File::create(&archive).unwrap();
     match openseat_shim::archive::pack(std::os::fd::AsFd::as_fd(&dir), &mut out, limits) {
@@ -780,10 +783,10 @@ impl Fake {
                         || path.ends_with("/stop")
                         || path.ends_with("/kill")
                     {
-                        let (status, out, log_to, delay, ran) = {
+                        let (status, out, log_to, delay, ran, build_end) = {
                             let mut world = world.lock().unwrap();
                             match world.find(&id_of(&path)) {
-                                None => (not_found.0, not_found.1, None, 0, None),
+                                None => (not_found.0, not_found.1, None, 0, None, None),
                                 Some(id) => {
                                     let c = world.alive.get(&id).unwrap().clone();
                                     let mut started = None;
@@ -793,6 +796,7 @@ impl Fake {
                                     let mut log_to: Option<PathBuf> = None;
                                     let mut run_log: Option<PathBuf> = None;
                                     let mut run_id: Option<String> = None;
+                                    let mut build_end: Option<(String, i64)> = None;
                                     let mut delay = 0;
                                     let c2 = world.alive.get_mut(&id).unwrap();
                                     if path.ends_with("/init") {
@@ -809,7 +813,8 @@ impl Fake {
                                             && c.role() == "instance";
                                         if !ignored && !not_running {
                                             c2.status = "exited".into();
-                                            c2.finished_at = Some(rfc3339(std::time::SystemTime::now()));
+                                            c2.finished_at =
+                                                Some(rfc3339(std::time::SystemTime::now()));
                                             c2.exit_code = if term { 143 } else { 137 };
                                             scope(&id, Some(false), knobs_now.scopes_hidden);
                                         }
@@ -893,7 +898,9 @@ impl Fake {
                                                     .and_then(|l| {
                                                         l.strip_prefix(&format!("{RUN_ROOT}/h/"))
                                                     })
-                                                    .map(|rest| run_b.parent().unwrap().join("h").join(rest));
+                                                    .map(|rest| {
+                                                        run_b.parent().unwrap().join("h").join(rest)
+                                                    });
                                                 c2.status = "running".into();
                                                 c2.started_at = Some(rfc3339(
                                                     std::time::SystemTime::now()
@@ -973,14 +980,24 @@ impl Fake {
                                                     .rsplit('-')
                                                     .next()
                                                     .and_then(|n| n.parse::<usize>().ok());
-                                                c2.status = "exited".into();
-                                                c2.exit_code = if step.is_some()
+                                                let code = if step.is_some()
                                                     && step == knobs_now.build_fails_at
                                                 {
                                                     1
                                                 } else {
                                                     0
                                                 };
+                                                // Its output is written after
+                                                // the start answered, as a real
+                                                // container's is, and it ends
+                                                // after that.
+                                                if log_to.is_some() {
+                                                    c2.status = "running".into();
+                                                    build_end = Some((id.clone(), code));
+                                                } else {
+                                                    c2.status = "exited".into();
+                                                }
+                                                c2.exit_code = code;
                                                 built = Some(c.name.clone());
                                             }
                                             _ => {
@@ -1032,7 +1049,9 @@ impl Fake {
                                                 0
                                             }
                                             ("pack", Some(tree))
-                                                if tree.starts_with(&format!("{DATA_ROOT}/data/runs/")) =>
+                                                if tree.starts_with(&format!(
+                                                    "{DATA_ROOT}/data/runs/"
+                                                )) =>
                                             {
                                                 fake_pack(&args, &knobs_now, &logs)
                                             }
@@ -1076,9 +1095,17 @@ impl Fake {
                                             log_to,
                                             delay,
                                             None,
+                                            None,
                                         )
                                     } else {
-                                        (204, Vec::new(), log_to, delay, run_log.map(|l| (l, run_id)))
+                                        (
+                                            204,
+                                            Vec::new(),
+                                            log_to,
+                                            delay,
+                                            run_log.map(|l| (l, run_id)),
+                                            build_end,
+                                        )
                                     }
                                 }
                             }
@@ -1086,39 +1113,58 @@ impl Fake {
                         if delay > 0 {
                             tokio::time::sleep(Duration::from_millis(delay)).await;
                         }
-                        // The build step's output, written to the
-                        // socket the Hub listens on before it ends.
-                        if let Some(log) = log_to
-                            && let Ok(mut out) = tokio::net::UnixStream::connect(&log).await
-                        {
-                            let line: &[u8] = b"0123456789abcdef0123456789abcdef\n";
-                            let chunk = line.repeat(2048);
-                            let mut left = knobs_now.build_writes;
-                            while left > 0 {
-                                let n = left.min(chunk.len());
-                                if out.write_all(&chunk[chunk.len() - n..]).await.is_err() {
-                                    break;
-                                }
-                                left -= n;
-                            }
-                            let _ = out.shutdown().await;
-                        }
-                        // A run's log, then its end as the knob says.
-                        if let Some((log, run_id)) = ran {
-                            if let Ok(mut out) = tokio::net::UnixStream::connect(&log).await {
-                                let _ = out.write_all(&knobs_now.run_writes).await;
-                                let _ = out.shutdown().await;
-                            }
-                            if let (Some(code), Some(id)) = (knobs_now.run_exits, run_id) {
-                                let mut world = world.lock().unwrap();
-                                if let Some(c) = world.alive.get_mut(&id)
-                                    && c.status == "running"
+                        // The build step's output and a run's log are
+                        // written after the start answered, as a real
+                        // container writes them, so that no call waits
+                        // for them (a loaded machine wrote 17 MiB past the
+                        // call limit). The container ends after that.
+                        if log_to.is_some() || ran.is_some() {
+                            let (world, knobs_now) = (world.clone(), knobs_now.clone());
+                            tokio::spawn(async move {
+                                if let Some(log) = log_to
+                                    && let Ok(mut out) = tokio::net::UnixStream::connect(&log).await
                                 {
-                                    c.status = "exited".into();
-                                    c.exit_code = code;
-                                    c.finished_at = Some(rfc3339(std::time::SystemTime::now()));
+                                    let line: &[u8] = b"0123456789abcdef0123456789abcdef\n";
+                                    let chunk = line.repeat(2048);
+                                    let mut left = knobs_now.build_writes;
+                                    while left > 0 {
+                                        let n = left.min(chunk.len());
+                                        if out.write_all(&chunk[chunk.len() - n..]).await.is_err() {
+                                            break;
+                                        }
+                                        left -= n;
+                                    }
+                                    let _ = out.shutdown().await;
                                 }
-                            }
+                                if let Some((id, code)) = build_end {
+                                    let mut world = world.lock().unwrap();
+                                    if let Some(c) = world.alive.get_mut(&id)
+                                        && c.status == "running"
+                                    {
+                                        c.status = "exited".into();
+                                        c.exit_code = code;
+                                    }
+                                }
+                                // A run's log, then its end as the knob says.
+                                if let Some((log, run_id)) = ran {
+                                    if let Ok(mut out) = tokio::net::UnixStream::connect(&log).await
+                                    {
+                                        let _ = out.write_all(&knobs_now.run_writes).await;
+                                        let _ = out.shutdown().await;
+                                    }
+                                    if let (Some(code), Some(id)) = (knobs_now.run_exits, run_id) {
+                                        let mut world = world.lock().unwrap();
+                                        if let Some(c) = world.alive.get_mut(&id)
+                                            && c.status == "running"
+                                        {
+                                            c.status = "exited".into();
+                                            c.exit_code = code;
+                                            c.finished_at =
+                                                Some(rfc3339(std::time::SystemTime::now()));
+                                        }
+                                    }
+                                }
+                            });
                         }
                         (status, out)
                     } else if path.ends_with("/wait") {
@@ -1132,7 +1178,7 @@ impl Fake {
                                     .and_then(|id| world.alive.get(&id))
                                     .map(|c| {
                                         (
-                                            matches!(c.role(), "instance" | "run")
+                                            matches!(c.role(), "instance" | "run" | "build")
                                                 && c.status == "running",
                                             c.exit_code,
                                         )
@@ -4758,7 +4804,8 @@ async fn ended_status(
     backend: &PodmanBackend,
     run: &openseat_exec::backend::RunRef,
 ) -> openseat_types::spec::RunStatus {
-    for _ in 0..200 {
+    // Up to 60 s: the fake writes a run's log after its start answered.
+    for _ in 0..3000 {
         let status = backend.run_status(run).await.unwrap();
         if status != openseat_types::spec::RunStatus::Running {
             return status;
@@ -4854,10 +4901,15 @@ async fn a_run_is_made_as_planned_succeeds_and_hands_over_its_output() {
         (output.clone(), true),
         (format!("{DATA_ROOT}/data/spaces/{space}"), true),
     ] {
-        assert!(mounts.contains(&(path.clone(), writable)), "{path} in {mounts:?}");
+        assert!(
+            mounts.contains(&(path.clone(), writable)),
+            "{path} in {mounts:?}"
+        );
     }
     assert!(
-        !mounts.iter().any(|(p, _)| p.starts_with(&format!("{DATA_ROOT}/logs"))),
+        !mounts
+            .iter()
+            .any(|(p, _)| p.starts_with(&format!("{DATA_ROOT}/logs"))),
         "no log file is mounted: {mounts:?}"
     );
     // The secret and the output's path, put right, in the environment file.
@@ -5017,7 +5069,10 @@ async fn a_stopped_run_reads_as_stopped() {
     backend.start_run(spec.clone()).await.unwrap();
     assert_eq!(backend.run_status(&run).await.unwrap(), RunStatus::Running);
     assert!(backend.remove_run(&run).await.is_err());
-    backend.stop_run(&run, Duration::from_secs(1)).await.unwrap();
+    backend
+        .stop_run(&run, Duration::from_secs(1))
+        .await
+        .unwrap();
     assert_eq!(
         backend.run_status(&run).await.unwrap(),
         RunStatus::Ended {
@@ -5079,14 +5134,26 @@ async fn a_run_long_past_its_limit_is_ended_by_the_hub() {
         }
     );
     // One within its limit is never ended by the Hub.
-    place.fake.set(|k| k.run_started_ago = Duration::from_secs(1));
+    place
+        .fake
+        .set(|k| k.run_started_ago = Duration::from_secs(1));
     let spec = run_spec(&place, &["/bin/sleep", "300"]);
     let run = run_ref(&spec);
-    let kills = place.fake.timed().iter().filter(|(_, c)| c.contains("/kill")).count();
+    let kills = place
+        .fake
+        .timed()
+        .iter()
+        .filter(|(_, c)| c.contains("/kill"))
+        .count();
     backend.start_run(spec).await.unwrap();
     assert_eq!(backend.run_status(&run).await.unwrap(), RunStatus::Running);
     assert_eq!(
-        place.fake.timed().iter().filter(|(_, c)| c.contains("/kill")).count(),
+        place
+            .fake
+            .timed()
+            .iter()
+            .filter(|(_, c)| c.contains("/kill"))
+            .count(),
         kills
     );
 }
@@ -5109,6 +5176,13 @@ async fn a_run_outlives_the_hub_and_its_log_is_taken_up_again() {
     first.start_run(spec.clone()).await.unwrap();
     assert_eq!(first.run_status(&run).await.unwrap(), RunStatus::Running);
     let socket = place.trees.run_h.join(spec.instance_id.as_str()).join("l");
+    // The fake writes the run's first words after the start answered.
+    for _ in 0..3000 {
+        if run_log_of(&place, &spec).contains("hello from the run") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     drop(first);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(std::os::unix::net::UnixStream::connect(&socket).is_err());
@@ -5119,7 +5193,10 @@ async fn a_run_outlives_the_hub_and_its_log_is_taken_up_again() {
     drop(stream);
     tokio::time::sleep(Duration::from_millis(200)).await;
     let log = run_log_of(&place, &spec);
-    assert!(log.contains("hello from the run") && log.contains("after the restart"), "{log}");
+    assert!(
+        log.contains("hello from the run") && log.contains("after the restart"),
+        "{log}"
+    );
     place.fake.end(&container_name(&spec.instance_id), 0);
     assert_eq!(
         second.run_status(&run).await.unwrap(),
@@ -5140,7 +5217,9 @@ async fn a_runs_log_is_cut_at_its_cap() {
     let place = Place::new();
     let backend = established(&place).await;
     let cap = kind::runs::RUN_LOG_CAP;
-    place.fake.set(|k| k.run_writes = vec![b'x'; usize::try_from(cap).unwrap() + (2 << 20)]);
+    place
+        .fake
+        .set(|k| k.run_writes = vec![b'x'; usize::try_from(cap).unwrap() + (2 << 20)]);
     let spec = run_spec(&place, &["/bin/true"]);
     let run = run_ref(&spec);
     backend.start_run(spec.clone()).await.unwrap();
@@ -5169,7 +5248,8 @@ async fn a_hostile_output_is_refused_and_names_its_entry() {
     let backend = established(&place).await;
     let victim = place.root.path().join("victim");
     std::fs::write(&victim, "keep me\n").unwrap();
-    let cases: Vec<(&str, Box<dyn Fn(&Path)>)> = vec![
+    type Make = Box<dyn Fn(&Path)>;
+    let cases: Vec<(&str, Make)> = vec![
         (
             "pipe",
             Box::new(|o: &Path| {
@@ -5221,7 +5301,10 @@ async fn a_hostile_output_is_refused_and_names_its_entry() {
             matches!(&finished.output, OutputTree::Refused { reason } if reason.contains(entry)),
             "{entry}: {finished:?}"
         );
-        assert!(!place.settings.layout.run_output(spec.run_id).exists(), "{entry}");
+        assert!(
+            !place.settings.layout.run_output(spec.run_id).exists(),
+            "{entry}"
+        );
         backend.remove_run(&run).await.unwrap();
     }
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me\n");
@@ -5235,7 +5318,10 @@ async fn a_hostile_output_is_refused_and_names_its_entry() {
     backend.start_run(spec.clone()).await.unwrap();
     ended_status(&backend, &run).await;
     let finished = backend.finish_run(&run, true).await.unwrap();
-    assert!(matches!(finished.output, OutputTree::TooLarge { .. }), "{finished:?}");
+    assert!(
+        matches!(finished.output, OutputTree::TooLarge { .. }),
+        "{finished:?}"
+    );
 }
 
 /// [4.3-H] A space's removal takes its runs with it (C138(9)): their
@@ -5256,10 +5342,18 @@ async fn a_spaces_removal_takes_its_runs() {
     backend.start_run(spec.clone()).await.unwrap();
     backend.start_run(other.clone()).await.unwrap();
     backend.remove_space(spec.space_id).await.unwrap();
-    assert!(place.fake.id_of(&container_name(&spec.instance_id)).is_none());
+    assert!(
+        place
+            .fake
+            .id_of(&container_name(&spec.instance_id))
+            .is_none()
+    );
     assert!(!note_of(&place, &spec).exists());
     assert!(!place.settings.layout.run_scratch(spec.run_id).exists());
     assert_eq!(backend.run_status(&run).await.unwrap(), RunStatus::Lost);
     assert!(note_of(&place, &other).exists());
-    assert_eq!(backend.run_status(&other_run).await.unwrap(), RunStatus::Running);
+    assert_eq!(
+        backend.run_status(&other_run).await.unwrap(),
+        RunStatus::Running
+    );
 }

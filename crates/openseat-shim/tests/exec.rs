@@ -894,7 +894,8 @@ fn a_log_socket_that_goes_away_does_not_end_the_workload() {
         }
     };
     conn.set_nonblocking(false).unwrap();
-    conn.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
     let mut text = String::new();
     conn.read_to_string(&mut text).unwrap();
     let output = child.wait_with_output().unwrap();

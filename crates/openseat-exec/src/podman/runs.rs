@@ -556,10 +556,22 @@ impl PodmanBackend {
         let run = spec.run_id.to_string();
         let mut pairs = vec![
             (text(&layout.run_run_dir(id)), format!("{RUN_ROOT}/i/{id}")),
-            (text(&layout.instance_run_dir(id)), format!("{RUN_ROOT}/i/{id}")),
-            (text(&layout.hub_socket_dir(id)), format!("{RUN_ROOT}/h/{id}")),
-            (text(&trees.run_i.join(id.as_str())), format!("{RUN_ROOT}/i/{id}")),
-            (text(&trees.run_h.join(id.as_str())), format!("{RUN_ROOT}/h/{id}")),
+            (
+                text(&layout.instance_run_dir(id)),
+                format!("{RUN_ROOT}/i/{id}"),
+            ),
+            (
+                text(&layout.hub_socket_dir(id)),
+                format!("{RUN_ROOT}/h/{id}"),
+            ),
+            (
+                text(&trees.run_i.join(id.as_str())),
+                format!("{RUN_ROOT}/i/{id}"),
+            ),
+            (
+                text(&trees.run_h.join(id.as_str())),
+                format!("{RUN_ROOT}/h/{id}"),
+            ),
             (
                 text(&spec.space_data_path),
                 text(&Tree::Space(spec.space_id).path()),
@@ -613,7 +625,10 @@ impl PodmanBackend {
             same(sockets.clone(), false),
         ];
         if spec.work_path.is_some() {
-            mounts.push(same(text(Tree::RunTree(run_id.clone(), false).path()), true));
+            mounts.push(same(
+                text(Tree::RunTree(run_id.clone(), false).path()),
+                true,
+            ));
         } else {
             mounts.push(same(
                 format!("{DATA_ROOT}/data/bundles/{}/{id}", spec.space_id),
@@ -779,7 +794,10 @@ impl PodmanBackend {
                 Ok(())
             }
             Err((e, container)) => {
-                if let Err(left) = self.remove_run_parts(live, &note, container.as_deref()).await {
+                if let Err(left) = self
+                    .remove_run_parts(live, &note, container.as_deref())
+                    .await
+                {
                     tracing::warn!(
                         backend = %self.name(),
                         run = %spec.run_id,
@@ -905,10 +923,7 @@ impl PodmanBackend {
             Ok(created) => created,
             Err(e) => {
                 let left = matches!(e, ApiError::LeftOver { .. }).then(|| plan.name.clone());
-                return Err((
-                    self.api_error("the run's container was not made", &e),
-                    left,
-                ));
+                return Err((self.api_error("the run's container was not made", &e), left));
             }
         };
         let made = Some(created.id.clone());
@@ -959,7 +974,12 @@ impl PodmanBackend {
     /// name), its log server, its runtime and socket directories, its
     /// trees and copy, the Hub's scratch, then the note. The first failure
     /// stops it and is answered; what is left stays named by the note.
-    async fn remove_run_parts(&self, live: &Live, note: &RunNote, made: Option<&str>) -> Result<()> {
+    async fn remove_run_parts(
+        &self,
+        live: &Live,
+        note: &RunNote,
+        made: Option<&str>,
+    ) -> Result<()> {
         let name = container_name(&note.instance);
         let target = made.map_or(name.clone(), str::to_owned);
         match live.client.delete(&target).await {
@@ -1122,7 +1142,10 @@ impl PodmanBackend {
         if !lock(&self.run_logs).contains_key(&run.run_id) {
             match self.space_host(live, note.space).await {
                 Ok(host) => {
-                    if let Err(e) = self.listen_for_log(run.run_id, &run.instance_id, host).await {
+                    if let Err(e) = self
+                        .listen_for_log(run.run_id, &run.instance_id, host)
+                        .await
+                    {
                         tracing::warn!(backend = %self.name(), run = %run.run_id, "{}", e.message);
                     }
                 }
@@ -1443,7 +1466,9 @@ mod tests {
         found
     }
 
-    fn claim(f: impl FnOnce(&mut openseat_shim::exit::ExitRecord)) -> Option<openseat_shim::exit::ExitRecord> {
+    fn claim(
+        f: impl FnOnce(&mut openseat_shim::exit::ExitRecord),
+    ) -> Option<openseat_shim::exit::ExitRecord> {
         let mut record = openseat_shim::exit::ExitRecord::default();
         f(&mut record);
         Some(record)
@@ -1468,44 +1493,104 @@ mod tests {
             ..EndNotes::default()
         };
         // Success and failure by Podman's status.
-        assert_eq!(run_end(&exited(0, false, SHORT), None, limit), ended(RunEnd::Success, 0));
-        assert_eq!(run_end(&exited(3, false, SHORT), None, limit), ended(RunEnd::Failed, 3));
+        assert_eq!(
+            run_end(&exited(0, false, SHORT), None, limit),
+            ended(RunEnd::Success, 0)
+        );
+        assert_eq!(
+            run_end(&exited(3, false, SHORT), None, limit),
+            ended(RunEnd::Failed, 3)
+        );
         // A record that claims success does not make a failure one.
         let says_ok = claim(|r| r.status = Some(0));
-        assert_eq!(run_end(&exited(3, false, SHORT), says_ok, limit), ended(RunEnd::Failed, 3));
+        assert_eq!(
+            run_end(&exited(3, false, SHORT), says_ok, limit),
+            ended(RunEnd::Failed, 3)
+        );
         // Memory: Podman's word, or 137 with the record's kill, or a kill
         // the Hub read; never the record's kill with another status.
-        assert_eq!(run_end(&exited(137, true, SHORT), None, limit), ended(RunEnd::OomKilled, 137));
+        assert_eq!(
+            run_end(&exited(137, true, SHORT), None, limit),
+            ended(RunEnd::OomKilled, 137)
+        );
         let killed = claim(|r| r.oom_kills = 1);
-        assert_eq!(run_end(&exited(137, false, SHORT), killed, limit), ended(RunEnd::OomKilled, 137));
-        assert_eq!(run_end(&exited(1, false, SHORT), killed, limit), ended(RunEnd::Failed, 1));
-        let seen = EndNotes { seen_kills: 1, ..limit };
-        assert_eq!(run_end(&exited(1, false, SHORT), None, seen), ended(RunEnd::OomKilled, 1));
+        assert_eq!(
+            run_end(&exited(137, false, SHORT), killed, limit),
+            ended(RunEnd::OomKilled, 137)
+        );
+        assert_eq!(
+            run_end(&exited(1, false, SHORT), killed, limit),
+            ended(RunEnd::Failed, 1)
+        );
+        let seen = EndNotes {
+            seen_kills: 1,
+            ..limit
+        };
+        assert_eq!(
+            run_end(&exited(1, false, SHORT), None, seen),
+            ended(RunEnd::OomKilled, 1)
+        );
         // The time limit: claimed and long enough, or the Hub's own end.
         let deadline = claim(|r| {
             r.deadline = true;
             r.signal = Some(15);
         });
-        assert_eq!(run_end(&exited(143, false, LONG), deadline, limit), ended(RunEnd::TimedOut, 143));
-        assert_eq!(run_end(&exited(0, false, LONG), deadline, limit), ended(RunEnd::TimedOut, 0));
+        assert_eq!(
+            run_end(&exited(143, false, LONG), deadline, limit),
+            ended(RunEnd::TimedOut, 143)
+        );
+        assert_eq!(
+            run_end(&exited(0, false, LONG), deadline, limit),
+            ended(RunEnd::TimedOut, 0)
+        );
         // A claim of the deadline before the limit by Podman's times: not.
-        assert_eq!(run_end(&exited(143, false, SHORT), deadline, limit), ended(RunEnd::Stopped, 143));
-        let hub_ended = EndNotes { limit: true, ..limit };
-        assert_eq!(run_end(&exited(137, false, LONG), None, hub_ended), ended(RunEnd::TimedOut, 137));
+        assert_eq!(
+            run_end(&exited(143, false, SHORT), deadline, limit),
+            ended(RunEnd::Stopped, 143)
+        );
+        let hub_ended = EndNotes {
+            limit: true,
+            ..limit
+        };
+        assert_eq!(
+            run_end(&exited(137, false, LONG), None, hub_ended),
+            ended(RunEnd::TimedOut, 137)
+        );
         // A stop the Hub asked for.
-        let stopped = EndNotes { stopped: true, ..limit };
-        assert_eq!(run_end(&exited(143, false, SHORT), None, stopped), ended(RunEnd::Stopped, 143));
-        assert_eq!(run_end(&exited(137, false, SHORT), None, stopped), ended(RunEnd::Stopped, 137));
+        let stopped = EndNotes {
+            stopped: true,
+            ..limit
+        };
+        assert_eq!(
+            run_end(&exited(143, false, SHORT), None, stopped),
+            ended(RunEnd::Stopped, 143)
+        );
+        assert_eq!(
+            run_end(&exited(137, false, SHORT), None, stopped),
+            ended(RunEnd::Stopped, 137)
+        );
         // A workload that exits 0 after a stop asked: a success, as the
         // service manager reports one.
-        assert_eq!(run_end(&exited(0, false, SHORT), None, stopped), ended(RunEnd::Success, 0));
+        assert_eq!(
+            run_end(&exited(0, false, SHORT), None, stopped),
+            ended(RunEnd::Success, 0)
+        );
         // A clean signal the status carries and the record names, whoever
         // sent it; a status of 143 alone is a failure with that code.
         let term = claim(|r| r.signal = Some(15));
-        assert_eq!(run_end(&exited(143, false, SHORT), term, limit), ended(RunEnd::Stopped, 143));
-        assert_eq!(run_end(&exited(143, false, SHORT), None, limit), ended(RunEnd::Failed, 143));
+        assert_eq!(
+            run_end(&exited(143, false, SHORT), term, limit),
+            ended(RunEnd::Stopped, 143)
+        );
+        assert_eq!(
+            run_end(&exited(143, false, SHORT), None, limit),
+            ended(RunEnd::Failed, 143)
+        );
         let kill = claim(|r| r.signal = Some(9));
-        assert_eq!(run_end(&exited(137, false, SHORT), kill, limit), ended(RunEnd::Failed, 137));
+        assert_eq!(
+            run_end(&exited(137, false, SHORT), kill, limit),
+            ended(RunEnd::Failed, 137)
+        );
         // Failed before the command started.
         let failed = claim(|r| {
             r.status = Some(126);
@@ -1515,12 +1600,17 @@ mod tests {
             run_end(&exited(126, false, SHORT), failed, limit),
             RunStatus::SetupFailed { .. }
         ));
-        assert_eq!(run_end(&exited(126, false, SHORT), None, limit), ended(RunEnd::Failed, 126));
+        assert_eq!(
+            run_end(&exited(126, false, SHORT), None, limit),
+            ended(RunEnd::Failed, 126)
+        );
     }
 
     #[test]
     fn a_refusal_over_a_limit_is_told_apart() {
-        assert!(over_a_limit("makes the tree larger than the 10 bytes allowed"));
+        assert!(over_a_limit(
+            "makes the tree larger than the 10 bytes allowed"
+        ));
         assert!(over_a_limit("is one entry more than the 3 allowed"));
         assert!(!over_a_limit("is a named pipe"));
         assert!(!over_a_limit("is deeper than the 128 levels allowed"));
@@ -1539,7 +1629,10 @@ mod tests {
         };
         assert_eq!(read_json::<RunNote>(dir.path(), run, NOTE).unwrap(), None);
         write_file(dir.path(), run, NOTE, &serde_json::to_vec(&note).unwrap()).unwrap();
-        assert_eq!(read_json::<RunNote>(dir.path(), run, NOTE).unwrap(), Some(note));
+        assert_eq!(
+            read_json::<RunNote>(dir.path(), run, NOTE).unwrap(),
+            Some(note)
+        );
         assert_eq!(noted_runs(dir.path()).unwrap(), vec![run]);
         std::fs::write(note_dir(dir.path(), run).join(NOTE), b"{").unwrap();
         assert!(read_json::<RunNote>(dir.path(), run, NOTE).is_err());

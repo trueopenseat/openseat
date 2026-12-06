@@ -252,7 +252,7 @@ fn forward(from: std::io::PipeReader, conn: std::os::unix::net::UnixStream, path
     let mut lost: u64 = 0;
     let mut tried = std::time::Instant::now();
     let mut buf = vec![0u8; 64 * 1024];
-    let mut again = |lost: &mut u64, tried: &mut std::time::Instant| {
+    let again = |lost: &mut u64, tried: &mut std::time::Instant| {
         *tried = std::time::Instant::now();
         let mut stream = std::os::unix::net::UnixStream::connect(&path).ok()?;
         let _ = stream.shutdown(std::net::Shutdown::Read);
@@ -274,7 +274,9 @@ fn forward(from: std::io::PipeReader, conn: std::os::unix::net::UnixStream, path
         if conn.is_none() && tried.elapsed() >= RECONNECT {
             conn = again(&mut lost, &mut tried);
         }
-        let written = conn.as_mut().is_some_and(|c| c.write_all(&buf[..n]).is_ok());
+        let written = conn
+            .as_mut()
+            .is_some_and(|c| c.write_all(&buf[..n]).is_ok());
         if !written {
             if conn.take().is_some() {
                 tried = std::time::Instant::now();
