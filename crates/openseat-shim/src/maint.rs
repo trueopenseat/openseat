@@ -7,6 +7,7 @@
 //! shim maint check-dir <path> <uid> <gid> <mode>
 //! shim maint owns <path> <uid> <gid> [<name> <uid> <gid>]...
 //! shim maint remove <parent> <name>
+//! shim maint remove-owned <tree> <uid>
 //! shim maint finish-build <tree>
 //! shim maint pack <tree> <archive> [<limits>]
 //! shim maint unpack <archive> <tree> <uid> <gid> [<limits>]
@@ -49,6 +50,12 @@
 //! looks at every entry of the tree and removes nothing unless each is
 //! that owner's ([`SOMETHING_ELSE`] otherwise; C127(2)). Like `remove` it
 //! removes names only, follows no link and refuses a mount point.
+//!
+//! `remove-owned` removes each entry of the tree (a run's directory under
+//! `data/runs`) that is a directory, not a link, holding a `work` or an
+//! `output` that is a directory of `<uid>`: the runs of a space whose
+//! records are gone, found by ownership (4.3-F). Every other entry is
+//! left; each one removed is named on standard error.
 
 use openseat_shim::{Limits, archive, walk};
 use rustix::fs::{FileType, Gid, Mode, OFlags, Uid};
@@ -190,6 +197,7 @@ pub fn run(args: &[OsString]) -> u8 {
                 Err(why) => fail(why),
             };
         }
+        (Some("remove-owned"), [tree, uid]) => remove_owned(Path::new(tree), uid),
         (Some("remove"), [parent, name]) => open_dir(Path::new(parent))
             .and_then(|dir| walk::remove(dir.as_fd(), name).map_err(|e| e.to_string())),
         (Some("finish-build"), [tree]) => finish_build(Path::new(tree)),
@@ -407,6 +415,58 @@ fn clear_owned(tree: &Path, uid: &OsString) -> Result<u8, String> {
     }
     walk::empty_dir(dir.as_fd()).map_err(|e| e.to_string())?;
     Ok(AS_ASKED)
+}
+
+/// `remove-owned <tree> <uid>`: each entry whose `work` or `output` is a
+/// directory of `uid` is removed, the others are left.
+fn remove_owned(tree: &Path, uid: &OsString) -> Result<(), String> {
+    let uid: u32 = number(uid, "the user")?;
+    let dir = open_dir(tree)?;
+    let listed = rustix::fs::openat(&dir, ".", walk_dir_flags(), Mode::empty())
+        .map_err(|e| format!("cannot list {}: {e}", tree.display()))?;
+    let mut entries = rustix::fs::Dir::read_from(&listed)
+        .map_err(|e| format!("cannot list {}: {e}", tree.display()))?;
+    let mut owned = Vec::new();
+    while let Some(entry) = entries.read() {
+        let entry = entry.map_err(|e| format!("cannot list {}: {e}", tree.display()))?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        let name = OsStr::from_bytes(name).to_owned();
+        let at = tree.join(&name);
+        let Some(stat) = look(&dir, &name, &at)? else {
+            continue;
+        };
+        if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+            continue;
+        }
+        let run = match rustix::fs::openat(&dir, &name, walk_dir_flags(), Mode::empty()) {
+            Ok(run) => run,
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => continue,
+            Err(e) => return Err(format!("cannot open {}: {e}", at.display())),
+        };
+        let mut its = false;
+        for child in ["work", "output"] {
+            if let Some(stat) = look(&run, OsStr::new(child), &at.join(child))?
+                && FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+                && stat.st_uid == uid
+            {
+                its = true;
+            }
+        }
+        if its {
+            owned.push(name);
+        }
+    }
+    for name in owned {
+        walk::remove(dir.as_fd(), &name).map_err(|e| e.to_string())?;
+        eprintln!(
+            "openseat-shim: removed {}, which held a tree of {uid}",
+            tree.join(&name).display()
+        );
+    }
+    Ok(())
 }
 
 fn walk_dir_flags() -> OFlags {

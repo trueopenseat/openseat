@@ -8,8 +8,8 @@
 //! shim maint empty <tree> | clear <tree> [<uid>] | mkdir <path> <uid> <gid> <mode> | check-dir <path> <uid> <gid> <mode>
 //!          | owns <path> <uid> <gid> [<name> <uid> <gid>]... | remove <parent> <name>
 //!          | finish-build <tree> | pack <tree> <archive> | unpack <archive> <tree> <uid> <gid>
-//! shim probe ids <dir> | open <path>... | write <path>... | alloc <MiB> | fork <n> | cpu
-//!          | connect <socket>... | net <addr:port>... | links
+//! shim probe [--out <file>] ids <dir> | open <path>... | write <path>... | alloc <MiB> | fork <n> | cpu
+//!          | connect <socket>... | net <addr:port>... | links | userns | limits
 //! shim selftest [--interpreter <path>...] [--tool <path>...]
 //! ```
 //!

@@ -424,6 +424,9 @@ struct Answer {
 pub struct Client {
     connect: Connector,
     timeout: Duration,
+    /// The most any one call may take, whatever its own limit: a caller's
+    /// whole limit, what is left of it ([`Client::capped`]).
+    cap: Option<Duration>,
 }
 
 impl fmt::Debug for Client {
@@ -438,16 +441,32 @@ impl Client {
     /// A client that connects with `connect` for every call, and gives
     /// each call `timeout` (`api_timeout`) unless its own limit differs.
     pub fn new(connect: Connector, timeout: Duration) -> Client {
-        Client { connect, timeout }
+        Client {
+            connect,
+            timeout,
+            cap: None,
+        }
+    }
+
+    /// This client with every call's limit at most `most` (A1 of the
+    /// review of 4.3-M: maintenance gives each call what is left of its
+    /// whole limit). `stop` and `wait` keep theirs, which their callers
+    /// give.
+    pub fn capped(&self, most: Duration) -> Client {
+        Client {
+            cap: Some(self.cap.map_or(most, |cap| cap.min(most))),
+            ..self.clone()
+        }
     }
 
     /// The time limit of `call`, but `stop` (its grace plus this) and
     /// `wait` (its caller's).
     pub fn time_limit(&self, call: Call) -> Duration {
-        match call {
+        let own = match call {
             Call::Create => CREATE_TIMEOUT,
             _ => self.timeout,
-        }
+        };
+        self.cap.map_or(own, |cap| own.min(cap))
     }
 
     async fn exchange(

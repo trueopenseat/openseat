@@ -794,12 +794,61 @@ fn agrees(outcome: &Outcome, response: &Value) {
 /// since C127(6) where the recording was made before (nothing else of it
 /// changes): the instance's working directory. Any other call's, and a
 /// create recorded with `HOME`, as recorded.
+///
+/// The instance's creates were recorded before the roots' masks of
+/// C116(1) were in every container's body (piece 4.3-F; they were in the
+/// maintenance container's only): a recorded create without them is
+/// taken with them added where the body puts them, after the shim's bind,
+/// as `spec::root_mask` writes them and as the maintenance create was
+/// recorded with them (C122(8)). They are to be recorded again with the
+/// instance's body (`record-podman-fixtures.sh`).
 fn as_sent_now(name: &str, recorded: &Value) -> Value {
     let mut body = recorded.clone();
     if name.starts_with("create") && body.is_object() && body["env"].get("HOME").is_none() {
         body["env"]["HOME"] = body["work_dir"].clone();
     }
+    if name.starts_with("create") {
+        with_masks(&mut body);
+    }
     body
+}
+
+/// A create body of a role that masks the roots, with the masks put in
+/// where the body has them, when it has none.
+fn with_masks(body: &mut Value) {
+    if body["labels"]["openseat.role"] == "maint" {
+        return;
+    }
+    let Some(mounts) = body["mounts"].as_array_mut() else {
+        return;
+    };
+    let masked = mounts
+        .iter()
+        .any(|m| m["type"] == "tmpfs" && m["destination"] != "/tmp");
+    if masked {
+        return;
+    }
+    let at = usize::from(!mounts.is_empty());
+    for (n, root) in spec::ROOTS.iter().enumerate() {
+        mounts.insert(at + n, spec::root_mask(root));
+    }
+}
+
+/// A recorded inspect of an instance, made before the masks were in its
+/// body (see [`as_sent_now`]), with each root in `HostConfig.Tmpfs` as
+/// Podman 4.9.3 reported the maintenance container's masks
+/// (`inspect-maint-initialized`, C122(8)).
+fn with_mask_answers(name: &str, answer: &mut Value) {
+    if name.contains("maint") || !answer["HostConfig"]["Tmpfs"].is_object() {
+        return;
+    }
+    let maint =
+        fixture("inspect-maint-initialized")["response"]["body"]["HostConfig"]["Tmpfs"].clone();
+    for root in spec::ROOTS {
+        if answer["HostConfig"]["Tmpfs"].get(root).is_none() {
+            answer["HostConfig"]["Tmpfs"][root] = maint[root].clone();
+        }
+    }
 }
 
 fn request_body(seen: &Seen) -> Value {
@@ -1989,7 +2038,8 @@ fn the_instance_fixture_differs_from_the_reference_only_where_it_must() {
         ),
         (
             "mounts",
-            "an instance's mounts of §3; `/tmp`'s size in bytes",
+            "an instance's mounts of §3, after the roots' masks (C116(1)); `/tmp`'s size in \
+             bytes",
         ),
     ]);
     // Fields of the reference that §3's table does not list.
@@ -3401,7 +3451,9 @@ fn recorded_info() -> Info {
 
 /// The answer of a recorded inspect, as JSON.
 fn recorded_body(name: &str) -> Value {
-    fixture(name)["response"]["body"].clone()
+    let mut answer = fixture(name)["response"]["body"].clone();
+    with_mask_answers(name, &mut answer);
+    answer
 }
 
 /// The plan each recorded instance was made from: the instance's body

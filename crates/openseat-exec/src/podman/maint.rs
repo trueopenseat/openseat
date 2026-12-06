@@ -311,6 +311,11 @@ pub enum MaintOp {
     /// container-side `uid`'s: otherwise [`status::SOMETHING_ELSE`] and
     /// nothing is removed (C127(2)).
     ClearOwned { uid: u32 },
+    /// Removes each entry of the tree (a run's directory, under
+    /// `data/runs`) whose `work` or `output` is a directory of the
+    /// container-side `uid`; leaves the others: the runs of a space whose
+    /// records are gone, found by ownership (4.3-F, B2).
+    RemoveOwned { uid: u32 },
     /// Checks an environment its build wrote and makes it the runtime
     /// user's and read-only; on a refusal removes it.
     FinishBuild,
@@ -334,6 +339,7 @@ impl MaintOp {
             MaintOp::Owns { .. } => "owns",
             MaintOp::IsEmpty => "empty",
             MaintOp::Clear | MaintOp::ClearOwned { .. } => "clear",
+            MaintOp::RemoveOwned { .. } => "remove-owned",
             MaintOp::FinishBuild => "finish-build",
             MaintOp::Pack { .. } => "pack",
             MaintOp::Unpack { .. } => "unpack",
@@ -360,6 +366,7 @@ impl MaintOp {
             MaintOp::Remove { .. }
                 | MaintOp::Clear
                 | MaintOp::ClearOwned { .. }
+                | MaintOp::RemoveOwned { .. }
                 | MaintOp::FinishBuild
                 | MaintOp::Pack { .. }
                 | MaintOp::Unpack { .. }
@@ -474,7 +481,9 @@ pub fn shim_args(
                 args.extend([child.clone(), uid.to_string(), gid.to_string()]);
             }
         }
-        MaintOp::ClearOwned { uid } => args.extend([tree_path, uid.to_string()]),
+        MaintOp::ClearOwned { uid } | MaintOp::RemoveOwned { uid } => {
+            args.extend([tree_path, uid.to_string()]);
+        }
         MaintOp::IsEmpty | MaintOp::Clear | MaintOp::FinishBuild => args.push(tree_path),
         MaintOp::Pack { limits } => {
             args.extend([tree_path, archive()?]);
@@ -985,8 +994,11 @@ impl Maint {
     }
 
     /// Runs `op` on `tree` in a maintenance container, with `op_dir`
-    /// mounted if the operation needs one, and waits for it at most
-    /// `limit`. The container is compared with its plan before it starts
+    /// mounted if the operation needs one, within `limit`: the create,
+    /// the init, the inspect, the start and the wait each get at most what
+    /// is left of it (besides their own limits), and the delete then gets
+    /// its own limit once (`api_timeout`), so the call ends at most that
+    /// long after `limit` (A1 of the review of 4.3-M). The container is compared with its plan before it starts
     /// (C120(1)) and deleted however it ends; what cannot be deleted is
     /// [`MaintError::LeftOver`] and counted. Returns how it ended: the
     /// exit status from Podman's `wait`, and nothing else (the shim's
@@ -1012,8 +1024,11 @@ impl Maint {
         let mut busy = vec![target.clone()];
         busy.extend(op_dir.map(OpDir::path));
         let mut running = self.admit(&plan.name, &target, op.walks(), busy.clone())?;
+        // Every call before the delete gets at most what is left of
+        // `limit` (A1); the delete keeps its own limit, once.
+        let end = tokio::time::Instant::now().checked_add(limit);
         running.fate = Fate::Creating;
-        let created = self.client.create(&plan).await;
+        let created = Self::within(&self.client, end).create(&plan).await;
         let created = match created {
             Ok(created) => created,
             // Sent, and no whole answer: it may be made, but not started.
@@ -1028,7 +1043,7 @@ impl Maint {
             }
         };
         running.fate = Fate::Made(created.id.clone());
-        let ended = self.made(&plan, &created.id, &busy, limit).await;
+        let ended = self.made(&plan, &created.id, &busy, limit, end).await;
         running.fate = Fate::Settled;
         ended
     }
@@ -1042,11 +1057,13 @@ impl Maint {
         id: &str,
         tree: &[PathBuf],
         limit: Duration,
+        end: Option<tokio::time::Instant>,
     ) -> Result<ExitRecord, MaintError> {
         let name = plan.name.clone();
         let id = id.to_owned();
+        let within = || Self::within(&self.client, end);
         // Compared once initialised: only then is it what will run (C123(1)).
-        if let Err(e) = self.client.init(&id).await {
+        if let Err(e) = within().init(&id).await {
             // As for a start: a refusal is an answer; anything else may
             // have gone further.
             let may_run = !matches!(e, ApiError::Status { .. });
@@ -1054,7 +1071,7 @@ impl Maint {
                 .delete(&id, &name, None, may_run, tree, MaintError::Api(e))
                 .await);
         }
-        match self.client.inspect(&id).await {
+        match within().inspect(&id).await {
             Ok(found) => {
                 let differences = drift::differences(
                     &found,
@@ -1077,14 +1094,17 @@ impl Maint {
                     .await);
             }
         }
-        if let Err(e) = self.client.start(&id).await {
+        if let Err(e) = within().start(&id).await {
             // A refusal is an answer; anything else may have started it.
             let may_run = !matches!(e, ApiError::Status { .. });
             return Err(self
                 .delete(&id, &name, None, may_run, tree, MaintError::Api(e))
                 .await);
         }
-        let status = match self.client.wait(&id, limit).await {
+        let left = end.map_or(limit, |end| {
+            end.saturating_duration_since(tokio::time::Instant::now())
+        });
+        let status = match self.client.wait(&id, left).await {
             Ok(status) => status,
             Err(ApiError::Timeout { .. }) => {
                 let timed_out = MaintError::TimedOut {
@@ -1114,6 +1134,15 @@ impl Maint {
                 tree,
                 format!("it ended with status {status}, but deleting it failed: {e}"),
             )),
+        }
+    }
+
+    /// The client with each call bounded by what is left until `end`
+    /// (none: no end).
+    fn within(client: &Client, end: Option<tokio::time::Instant>) -> Client {
+        match end {
+            Some(end) => client.capped(end.saturating_duration_since(tokio::time::Instant::now())),
+            None => client.clone(),
         }
     }
 

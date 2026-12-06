@@ -23,7 +23,8 @@ path = "src/main.rs"
 
 [dependencies]
 # `rand`: the exit record's temporary name is random (getrandom).
-rustix = { workspace = true, features = ["rand"] }
+# `thread`: `unshare` of the probe `userns` (4.3-F).
+rustix = { workspace = true, features = ["rand", "thread"] }
 # Signals blocked, waited for and passed on, `waitid`, and `close` of
 # inherited descriptors by number: safe functions here, `unsafe` in rustix.
 # `signal` brings `process` with it; both are named.
