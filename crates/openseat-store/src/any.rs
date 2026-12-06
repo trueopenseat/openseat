@@ -16,7 +16,9 @@ use crate::model::{
     ScheduleRow, SealedTokens, Secret, SecretChange, Session, Source, Space, SpaceHub, SpaceMail,
     StrayUnit, Token, User, Version,
 };
-use crate::model::{Activated, GoneVariant, ImageRow, PurgedVariant, Remain, StoredUid};
+use crate::model::{
+    Activated, GoneVariant, ImageRow, ImageUseCount, PurgedVariant, Remain, StoredUid,
+};
 use crate::model::{
     AtStart, BackendRow, BackendsAtStart, KindClash, ProtectionCheck, RebuildRow, RebuildSpaceRow,
 };
