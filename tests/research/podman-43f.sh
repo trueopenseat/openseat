@@ -340,7 +340,11 @@ established() {
 not_probed() { grep -m1 'NOT PROBED:' "$WORK/$1.log" | sed 's/^ *//'; }
 # A panic of the conformance test, with its message (the next line).
 panics() {
-  grep -A1 -E 'panicked at|^skipped' "$WORK/$1.log" | grep -v '^--$' | head -n 6 | tr '\n' ' '
+  local found
+  found=$(grep -A1 -E 'panicked at|^skipped' "$WORK/$1.log" 2> /dev/null | grep -v '^--$' | head -n 6 | tr '\n' ' ')
+  # No panic: the program may not have started at all; its last words.
+  [ -n "$found" ] || found="no panic; the log ends: $(tail -n 3 "$WORK/$1.log" 2> /dev/null | tr '\n' ' ' | cut -c1-300)"
+  echo "$found"
 }
 # Each panic of a test log in full, one INFO line per line of it: the
 # place, the message and an assertion's `left` and `right`, up to the
@@ -1320,8 +1324,11 @@ containers_now() {
 # The installation label of the Hub whose data directory is $1, or nothing.
 installation_of() {
   local id
-  id=$(tr -d '[:space:]' < "$1/podman-installation-id" 2>/dev/null)
+  # No Hub of the section got as far as the kind's establishment.
+  [ -r "$1/podman-installation-id" ] || return 0
+  id=$(tr -d '[:space:]' < "$1/podman-installation-id")
   [ -n "$id" ] && echo "hub-$id"
+  return 0
 }
 
 # Removes the containers of the installation of the data directory $1, and
@@ -1475,9 +1482,9 @@ s_NEUTRAL() {
     bin=$(cat "$WORK/tests/$file")
     # Each test alone: a failure, a hang or a crash stops only that one.
     local tests
-    tests=$(CALL_LIMIT=60 ashub "$bin" --list --format=terse 2> /dev/null | sed -n 's/: test$//p')
+    tests=$(CALL_LIMIT=60 ashub "$bin" --list --format=terse 2> "$WORK/neutral-list.err" | sed -n 's/: test$//p')
     if [ -z "$tests" ]; then
-      res "NEUTRAL-$file" FAIL "the program lists no test"
+      res "NEUTRAL-$file" FAIL "the program lists no test, as the Hub's user ($bin): $(head -c 300 "$WORK/neutral-list.err" | tr '\n' ' ')"
       continue
     fi
     # The names on a descriptor of their own: nothing a test starts reads
@@ -1684,6 +1691,45 @@ s_CUJ() {
   CALL_LIMIT=120 pm rmi -f "$CUJ_REF" "$CUJ_NEXT_REF" "$old" "$new" ${control:+"$control"} > /dev/null 2>&1
 }
 
+# The Hub's tests (NEUTRAL, CUJ, MOVE) run as the Hub's user and read the
+# checkout at the paths compiled into them (the fixtures, the Hub's
+# binary): that user needs to pass through the checkout's parents, which
+# a home of mode 0750 does not let it. It is given exactly that, one
+# access-list entry per parent it cannot pass, taken back at the end;
+# nothing else changes on a host where it already can (a hosted runner).
+TREE_GRANTED=()
+grant_tree() {
+  local dir=$ROOT
+  local parents=()
+  while [ "$dir" != / ]; do
+    dir=$(dirname "$dir")
+    parents=("$dir" "${parents[@]}")
+  done
+  for dir in "${parents[@]}" "$ROOT"; do
+    if ! sudo -u "$HUB" test -x "$dir" 2> /dev/null; then
+      if setfacl -m "u:$HUB:x" "$dir" 2> "$WORK/grant.err"; then
+        TREE_GRANTED+=("$dir")
+      else
+        res TREE FAIL "the Hub's user cannot pass $dir and no access entry could be added: $(tr '\n' ' ' < "$WORK/grant.err")"
+        return
+      fi
+    fi
+  done
+  if [ ${#TREE_GRANTED[@]} -gt 0 ]; then
+    res TREE INFO "the Hub's user may pass ${TREE_GRANTED[*]} for this run (an access entry each, taken back at the end)"
+  fi
+  if ! sudo -u "$HUB" test -r "$ROOT/Cargo.toml"; then
+    res TREE FAIL "the Hub's user cannot read the checkout ($ROOT/Cargo.toml) after the grant"
+  fi
+}
+ungrant_tree() {
+  local dir
+  for dir in "${TREE_GRANTED[@]}"; do
+    setfacl -x "u:$HUB" "$dir" 2> /dev/null
+  done
+  TREE_GRANTED=()
+}
+
 sections=("$@")
 if [ ${#sections[@]} = 0 ]; then
   sections=(IMAGE SUITE RECORD RESTART NET DELEGATE READ ENV RUNS LIVE NEUTRAL CUJ MOVE)
@@ -1693,9 +1739,16 @@ if [ -n "$ACCEPT_VERSION" ]; then
 fi
 s_BUILD
 s_SETUP
+case " ${sections[*]} " in
+  *" NEUTRAL "* | *" CUJ "* | *" MOVE "*)
+    trap ungrant_tree EXIT
+    grant_tree
+    ;;
+esac
 for s in "${sections[@]}"; do
   case $s in BUILD | SETUP) continue ;; esac
   "s_$s"
 done
+ungrant_tree
 rm -rf "$WORK"
 exit "$FAILED"
