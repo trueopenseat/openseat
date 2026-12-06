@@ -194,6 +194,16 @@ not_probed() { grep -m1 'NOT PROBED:' "$WORK/$1.log" | sed 's/^ *//'; }
 panics() {
   grep -A1 -E 'panicked at|^skipped' "$WORK/$1.log" | grep -v '^--$' | head -n 6 | tr '\n' ' '
 }
+# Each panic of a test log in full, one INFO line per line of it: the
+# place, the message and an assertion's `left` and `right`, up to the
+# blank line or the backtrace note that ends it.
+panic_lines() {
+  local check=$1 name=$2 line
+  awk '/panicked at/ { on = 1 } on && (/^$/ || /^note: /) { on = 0 } on' "$WORK/$name.log" \
+    | head -n 80 | while IFS= read -r line; do
+      echo "F43|$ARCH|$check-PANIC|INFO|$line"
+    done
+}
 
 s_BUILD() {
   sec "BUILD: the Hub, the conformance test and the shim from this checkout"
@@ -316,6 +326,7 @@ s_SUITE() {
     res SUITE PASS "$(grep 'test result' "$WORK/suite.log" | tail -n 1)"
   else
     res SUITE FAIL "$(panics suite) $(grep 'test result' "$WORK/suite.log" | tail -n 1)"
+    panic_lines SUITE suite
     show suite 60
   fi
 }
@@ -339,6 +350,7 @@ s_RECORD() {
     res RECORD PASS "the second establishment took the record and ran no probe"
   else
     res RECORD FAIL "$(panics record) $(grep 'test result' "$WORK/record.log" | tail -n 1)"
+    panic_lines RECORD record
     show record
   fi
   local since n

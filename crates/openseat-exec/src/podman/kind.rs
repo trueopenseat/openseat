@@ -449,6 +449,17 @@ impl PodmanBackend {
         }
     }
 
+    /// Where a path the Hub names in an instance's spec is for that
+    /// instance: the container's path for it ([`translate`] with the
+    /// instance's pairs), which is also the host's, as every mount is at
+    /// the same path inside as outside (§3 "Paths"). The bundle is the
+    /// instance's own copy, `data/bundles/<space>/<instance>` in the kind's
+    /// data root. The conformance suite asks this for the working
+    /// directory, the runtime directory and the socket.
+    pub fn path_in_instance(&self, spec: &InstanceSpec, path: &Path) -> PathBuf {
+        PathBuf::from(translate(&self.pairs(spec), &path.to_string_lossy()))
+    }
+
     /// The pairs of [`translate`] for one instance.
     fn pairs(&self, spec: &InstanceSpec) -> Vec<(String, String)> {
         let id = &spec.instance_id;
