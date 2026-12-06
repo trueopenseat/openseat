@@ -83,6 +83,59 @@ pub struct Refusal {
     /// The entry, as it is shown; empty for the tree or archive as a whole.
     pub entry: String,
     pub reason: String,
+    /// What refused it (C139(4)): the content, a limit, or a fault of the
+    /// side that reads or writes. Told by this field, never by the words
+    /// of `reason`, which hold the entry's name.
+    pub kind: RefusalKind,
+}
+
+/// What a [`Refusal`] is (C139(4)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefusalKind {
+    /// The tree or archive breaks a rule of its content.
+    Content,
+    /// It passes a limit of size or of the number of entries.
+    Limit,
+    /// Reading or writing failed for a reason that is not the content (an
+    /// error of the kernel or the disk): a fault of the side that read or
+    /// wrote, which may be tried again.
+    Io,
+    /// The disk or a quota was full while writing.
+    NoSpace,
+}
+
+impl RefusalKind {
+    /// The kind of a failed call of the system: no space, a fault of
+    /// reading or writing (`EIO` and the exhaustion of a resource), or the
+    /// content (any other answer, such as a permission an entry lacks).
+    pub fn of_errno(e: rustix::io::Errno) -> RefusalKind {
+        use rustix::io::Errno;
+        match e {
+            Errno::NOSPC | Errno::DQUOT => RefusalKind::NoSpace,
+            Errno::IO | Errno::NOMEM | Errno::MFILE | Errno::NFILE | Errno::NOBUFS => {
+                RefusalKind::Io
+            }
+            _ => RefusalKind::Content,
+        }
+    }
+
+    /// The kind of a failed read or write.
+    pub fn of_io(e: &std::io::Error) -> RefusalKind {
+        match e.raw_os_error() {
+            Some(code) => RefusalKind::of_errno(rustix::io::Errno::from_raw_os_error(code)),
+            None if e.kind() == std::io::ErrorKind::StorageFull => RefusalKind::NoSpace,
+            None => RefusalKind::Io,
+        }
+    }
+
+    /// The kind of a failed write of the side's own output: never the
+    /// content's.
+    pub fn of_write(e: &std::io::Error) -> RefusalKind {
+        match RefusalKind::of_io(e) {
+            RefusalKind::NoSpace => RefusalKind::NoSpace,
+            _ => RefusalKind::Io,
+        }
+    }
 }
 
 impl Refusal {
@@ -90,7 +143,15 @@ impl Refusal {
         Refusal {
             entry: entry.into(),
             reason: reason.into(),
+            kind: RefusalKind::Content,
         }
+    }
+
+    /// The same refusal, of `kind`.
+    #[must_use]
+    pub fn of(mut self, kind: RefusalKind) -> Refusal {
+        self.kind = kind;
+        self
     }
 }
 

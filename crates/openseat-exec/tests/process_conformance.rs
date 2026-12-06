@@ -347,8 +347,9 @@ async fn the_process_backend_passes_the_run_cases() {
     use openseat_exec::conformance::runs;
     let fixture = Fixture::new();
     let backend = fixture.backend();
-    runs::run_all(&backend, &fixture.harness).await;
-    runs::outlives_the_backend_object(|| fixture.backend(), &fixture.harness).await;
+    // The process kind has no sandbox: every hostile entry is made.
+    runs::run_all(&backend, &fixture.harness, &[]).await;
+    runs::outlives_the_backend_object(|| fixture.backend(), &fixture.harness, None).await;
     let left: Vec<_> = std::fs::read_dir(fixture.layout.data_dir().join("runs"))
         .unwrap()
         .collect();

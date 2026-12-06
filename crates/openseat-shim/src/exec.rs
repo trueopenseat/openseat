@@ -233,31 +233,63 @@ pub const FORWARD_END: Duration = Duration::from_secs(10);
 /// How often a log socket that went away is connected to again, at most.
 pub const RECONNECT: Duration = Duration::from_secs(1);
 
+/// How long one write to a log socket may wait (C139, DH5): a Hub that is
+/// stopped or frozen and reads nothing holds the workload's writes no
+/// longer than this; the connection is then dropped and what comes is
+/// counted as lost, as for a socket that went away.
+pub const LOG_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the copy waits for a connection made aside before it goes on
+/// without it (C139, DH5).
+pub const CONNECT_WAIT: Duration = Duration::from_millis(200);
+
 /// The thread that copies a log socket's pipe ([`forward`]); `done` says
 /// it has ended.
 struct Forwarding {
     done: std::sync::mpsc::Receiver<()>,
 }
 
+/// Connects to the log socket at `path` in a thread of its own, so that a
+/// listener that accepts nothing never holds the copy: the answer comes
+/// through the receiver, its writes bounded by [`LOG_WRITE_TIMEOUT`].
+fn connect_aside(path: &Path) -> std::sync::mpsc::Receiver<std::os::unix::net::UnixStream> {
+    let (tell, answer) = std::sync::mpsc::channel();
+    let path = path.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("log-connect".to_owned())
+        .spawn(move || {
+            if let Ok(stream) = std::os::unix::net::UnixStream::connect(&path) {
+                let _ = stream.shutdown(std::net::Shutdown::Read);
+                let _ = stream.set_write_timeout(Some(LOG_WRITE_TIMEOUT));
+                let _ = tell.send(stream);
+            }
+        });
+    answer
+}
+
 /// Copies what the workload writes into the pipe `from` to the log socket
-/// at `path`, through `conn` while it lasts. A write that fails drops the
-/// connection; what comes then is counted as lost, and `path` is
-/// connected to again at most once per [`RECONNECT`], when something is to
-/// be written and at the end. A new connection's first line says how
-/// many bytes were lost. Ends when every writer of the pipe has closed it.
+/// at `path`, through `conn` while it lasts. A write that fails, or waits
+/// longer than [`LOG_WRITE_TIMEOUT`], drops the connection; what comes
+/// then is counted as lost, and `path` is connected to again, aside and
+/// one attempt at a time, at most once per [`RECONNECT`], when something
+/// is to be written and at the end. A new connection's first line says
+/// how many bytes were lost. Ends when every writer of the pipe has
+/// closed it.
 fn forward(from: std::io::PipeReader, conn: std::os::unix::net::UnixStream, path: PathBuf) {
     use std::io::Read;
+    use std::sync::mpsc::TryRecvError;
+    let _ = conn.set_write_timeout(Some(LOG_WRITE_TIMEOUT));
     let mut from = from;
     let mut conn = Some(conn);
     let mut lost: u64 = 0;
     let mut tried = std::time::Instant::now();
+    let mut pending: Option<std::sync::mpsc::Receiver<std::os::unix::net::UnixStream>> = None;
     let mut buf = vec![0u8; 64 * 1024];
-    let again = |lost: &mut u64, tried: &mut std::time::Instant| {
-        *tried = std::time::Instant::now();
-        let mut stream = std::os::unix::net::UnixStream::connect(&path).ok()?;
-        let _ = stream.shutdown(std::net::Shutdown::Read);
+    // A connection made aside, given the count of what was lost.
+    let take = |stream: std::os::unix::net::UnixStream, lost: &mut u64| {
+        let mut stream = stream;
         let line = format!(
-            "openseat-shim: {lost} bytes of the log were lost while nothing listened\n",
+            "openseat-shim: {lost} bytes of the log were lost while nothing listened or read\n",
             lost = *lost
         );
         stream.write_all(line.as_bytes()).ok()?;
@@ -271,8 +303,25 @@ fn forward(from: std::io::PipeReader, conn: std::os::unix::net::UnixStream, path
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
-        if conn.is_none() && tried.elapsed() >= RECONNECT {
-            conn = again(&mut lost, &mut tried);
+        if conn.is_none() {
+            match pending.as_ref().map(std::sync::mpsc::Receiver::try_recv) {
+                Some(Ok(stream)) => {
+                    pending = None;
+                    conn = take(stream, &mut lost);
+                }
+                Some(Err(TryRecvError::Disconnected)) => pending = None,
+                Some(Err(TryRecvError::Empty)) => {}
+                None if tried.elapsed() >= RECONNECT => {
+                    tried = std::time::Instant::now();
+                    let answer = connect_aside(&path);
+                    match answer.recv_timeout(CONNECT_WAIT) {
+                        Ok(stream) => conn = take(stream, &mut lost),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => pending = Some(answer),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+                    }
+                }
+                None => {}
+            }
         }
         let written = conn
             .as_mut()
@@ -285,7 +334,10 @@ fn forward(from: std::io::PipeReader, conn: std::os::unix::net::UnixStream, path
         }
     }
     if conn.is_none() && lost > 0 {
-        let _ = again(&mut lost, &mut tried);
+        let answer = pending.unwrap_or_else(|| connect_aside(&path));
+        if let Ok(stream) = answer.recv_timeout(LOG_WRITE_TIMEOUT) {
+            let _ = take(stream, &mut lost);
+        }
     }
 }
 

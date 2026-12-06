@@ -25,8 +25,10 @@
 //!     (K-15 in `docs/podman.md`).
 //! 3.  **The log** goes through a socket the Hub listens on, `l` in the
 //!     run's Hub socket directory `<RUN_ROOT>/h/<id>` (mounted read-only):
-//!     the Hub appends what comes to the run's log file, cut at
-//!     [`RUN_LOG_CAP`] with a line saying so (C138(1)); no file of the
+//!     the Hub appends what comes to the run's log file, cut at the
+//!     runner's `runs.log_limit` and [`RUN_LOG_MARGIN`] with a line saying
+//!     so (C138(1), C139(3)); at the run's end what is still connected has
+//!     [`LOG_DRAIN`] to come, and a tail cut then is said by a line too; no file of the
 //!     Hub's is writable in the container. The shim copies the workload's
 //!     output to the socket and connects again when the Hub went away, so
 //!     that a run outlives the Hub (C136(2)); a new Hub listens again at
@@ -59,8 +61,9 @@ use crate::podman::api::{self, ApiError, ContainerInspect};
 use crate::podman::maint::{self, MaintError, MaintOp, RUNTIME_ID, Tree};
 use crate::podman::spec::{self, ContainerPlan, DATA_ROOT, HUB_LABEL, Mount, Net, RUN_ROOT, Role};
 use crate::podman::transfer::TransferError;
-use crate::podman::{drift, netrules, rundir, trees};
+use crate::podman::{drift, lifetime, netrules, rundir, trees};
 use crate::runs;
+use openseat_shim::RefusalKind;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{InstanceId, RunId, SpaceId};
 use openseat_types::settings::Network;
@@ -69,7 +72,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 /// The label of a run's container that holds its run id.
@@ -79,10 +81,27 @@ pub const RUN_LABEL: &str = "openseat.run";
 pub const RUNS_DIR: &str = "podman-runs";
 /// The name of the log's socket in the run's Hub socket directory.
 pub const RUN_LOG_SOCKET: &str = "l";
-/// The most of a run's log the Hub keeps (C138(1)): above the runner's
-/// `runs.log_limit` (64 MiB), so that the runner sees the log go over its
-/// limit and stops the run before the cut.
-pub const RUN_LOG_CAP: u64 = 65 << 20;
+/// How much more of a run's log than the runner's `runs.log_limit` the
+/// Hub keeps (C139(3)): the runner sees the log go over its limit and
+/// stops the run before the cut.
+pub const RUN_LOG_MARGIN: u64 = 1 << 20;
+/// How long the end of a run's log may take to come once the Hub stops
+/// serving it (C139(3)): what is still connected after it is cut, with a
+/// line saying so.
+pub const LOG_DRAIN: Duration = Duration::from_secs(5);
+
+/// The most of a run's log the Hub keeps: the runner's `runs.log_limit`
+/// and [`RUN_LOG_MARGIN`] (C139(3)).
+pub fn run_log_cap(log_limit: u64) -> u64 {
+    log_limit.saturating_add(RUN_LOG_MARGIN)
+}
+
+/// A run's log server ([`serve_log`]): its task, and how it is told to
+/// stop and finish what is connected.
+pub(super) struct LogServer {
+    pub(super) task: tokio::task::JoinHandle<()>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+}
 /// How long past its time limit and the shim's grace a run may still be
 /// going before the Hub ends it itself.
 pub const LIMIT_MARGIN: Duration = Duration::from_secs(30);
@@ -102,6 +121,10 @@ const NOTE: &str = "run.json";
 const STOP: &str = "stop";
 const LIMIT: &str = "limit";
 const END: &str = "end.json";
+/// The run's scope as Podman reported it, noted at its start (C139(5)).
+const SCOPE: &str = "scope";
+/// The kills for memory the Hub read in the run's scope (C139(6)).
+const OOM: &str = "oom";
 const FINISHED: &str = "finished.json";
 
 /// The Hub's note of a run it started on this kind.
@@ -160,6 +183,17 @@ fn write_file(data_dir: &Path, run: RunId, name: &str, bytes: &[u8]) -> std::io:
     super::build::write_whole(&dir.join(name), bytes)
 }
 
+/// The kills for memory noted for the run: 0 when none are noted.
+fn noted_kills(data_dir: &Path, run: RunId) -> std::io::Result<u64> {
+    match read_file(data_dir, run, OOM)? {
+        None => Ok(0),
+        Some(bytes) => std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|t| t.trim().parse().ok())
+            .ok_or_else(|| std::io::Error::other("the run's note `oom` is not a count")),
+    }
+}
+
 /// The runs that have a note, by id.
 fn noted_runs(data_dir: &Path) -> std::io::Result<Vec<RunId>> {
     let top = data_dir.join(RUNS_DIR);
@@ -170,6 +204,43 @@ fn noted_runs(data_dir: &Path) -> std::io::Result<Vec<RunId>> {
         .into_iter()
         .filter_map(|name| name.parse().ok())
         .collect())
+}
+
+/// Each file of a run's note that cannot be read, named with its path
+/// and what the operator may do (C139(5)): such a run is not decided, and
+/// the space's removal waits for it, so `admin status` and `check` say it.
+pub fn unreadable_notes(data_dir: &Path) -> Vec<String> {
+    let said = |path: &Path, e: &dyn std::fmt::Display| {
+        format!(
+            "the note {} of a run cannot be read ({e}); nothing is decided from it. Look at \
+             the file; once the run is over, remove its directory by hand",
+            path.display()
+        )
+    };
+    let runs = match noted_runs(data_dir) {
+        Ok(runs) => runs,
+        Err(e) => return vec![said(&data_dir.join(RUNS_DIR), &e)],
+    };
+    let mut out = Vec::new();
+    for run in runs {
+        let at = |name: &str| note_dir(data_dir, run).join(name);
+        let checks: [(&str, std::io::Result<()>); 5] = [
+            (NOTE, read_json::<RunNote>(data_dir, run, NOTE).map(drop)),
+            (END, read_json::<RunStatus>(data_dir, run, END).map(drop)),
+            (
+                FINISHED,
+                read_json::<RunFinished>(data_dir, run, FINISHED).map(drop),
+            ),
+            (OOM, noted_kills(data_dir, run).map(drop)),
+            (SCOPE, read_file(data_dir, run, SCOPE).map(drop)),
+        ];
+        for (name, read) in checks {
+            if let Err(e) = read {
+                out.push(said(&at(name), &e));
+            }
+        }
+    }
+    out
 }
 
 /// Nanoseconds since the epoch of a time as Podman writes it (RFC 3339,
@@ -265,23 +336,37 @@ pub struct EndNotes {
     pub timeout: Option<Duration>,
 }
 
-/// How a run's container that is no longer running ended (C136, C137(9)),
-/// from Podman's state (`found`), the Hub's notes and the exit record as a
-/// claim of the space, in this order:
+/// How much shorter than its limit Podman's own measure of a run may be
+/// when the shim's deadline ended it. Podman takes `StartedAt` when its
+/// start of the container returned, after the container's first process
+/// began, so its measure falls short of the shim's by the start's own
+/// latency; the shim's deadline is the limit rounded up to whole seconds
+/// from the shim's own start.
+pub const LIMIT_TOLERANCE: Duration = Duration::from_secs(1);
+
+/// How a run's container that is no longer running ended (C136, C137(9),
+/// C139(6)), from Podman's state (`found`), the Hub's notes, and the exit
+/// record only as a claim of the space, in this order:
 ///
-/// 1.  killed for memory: Podman says so, the Hub read a kill in the
-///     scope, or the status is 137 and the record claims a kill;
-/// 2.  ended at its time limit: it ran at least its limit by Podman's
-///     times (or they are not known), and the record claims the deadline
-///     or the Hub ended it at the limit itself;
+/// 1.  killed for memory: Podman says so, or the Hub read a kill in the
+///     run's scope (noted on disk when read); a claim of the record alone
+///     never makes one, and 137 without either is a failure with 137;
+/// 2.  ended at its time limit: the Hub ended it itself past its limit, or
+///     Podman's own times show that it ran its limit, or ran within
+///     [`LIMIT_TOLERANCE`] of it and ended by `TERM` or `KILL` (143, 137)
+///     or with the shim's claim of the deadline. Where Podman's times
+///     cannot be read, the limit is never believed and the status decides;
 /// 3.  stopped by the Hub: the Hub asked, and the status is 143 or 137 or
 ///     the record names a signal that the status carries;
-/// 4.  success: status 0;
+/// 4.  success: status 0, on every kind;
 /// 5.  stopped by a clean signal (`TERM`, `INT`, `HUP`, `PIPE`) that the
 ///     status carries and the record names, whoever sent it;
 /// 6.  failed before the command started: 126 and the record says what
 ///     failed;
 /// 7.  failed, with Podman's status.
+///
+/// The limit's end, a kill for memory and a stop carry no exit status, as
+/// the helper answers them for the `systemd` kind.
 pub fn run_end(
     found: &ContainerInspect,
     claims: Option<openseat_shim::exit::ExitRecord>,
@@ -293,30 +378,26 @@ pub fn run_end(
     let signalled = claim
         .and_then(|c| c.signal)
         .filter(|s| code == Some(128 + s));
-    if ended.oom_killed == Some(true)
-        || notes.seen_kills > 0
-        || (code == Some(137) && claim.is_some_and(|c| c.oom_kills > 0))
-    {
-        return RunStatus::Ended {
-            end: RunEnd::OomKilled,
-            exit_code: code,
-        };
-    }
-    let long_enough = match (notes.timeout, ran_for(found)) {
-        (Some(limit), Some(ran)) => ran >= limit,
-        _ => true,
+    let without = |end| RunStatus::Ended {
+        end,
+        exit_code: None,
     };
-    if long_enough && (ended.deadline || notes.limit) {
-        return RunStatus::Ended {
-            end: RunEnd::TimedOut,
-            exit_code: code,
-        };
+    if ended.oom_killed == Some(true) || notes.seen_kills > 0 {
+        return without(RunEnd::OomKilled);
+    }
+    let at_limit = match (notes.timeout, ran_for(found)) {
+        (Some(limit), Some(ran)) => {
+            ran >= limit
+                || (ran.saturating_add(LIMIT_TOLERANCE) >= limit
+                    && (matches!(code, Some(143 | 137)) || ended.deadline))
+        }
+        _ => false,
+    };
+    if notes.limit || at_limit {
+        return without(RunEnd::TimedOut);
     }
     if notes.stopped && (matches!(code, Some(143 | 137)) || signalled.is_some()) {
-        return RunStatus::Ended {
-            end: RunEnd::Stopped,
-            exit_code: code,
-        };
+        return without(RunEnd::Stopped);
     }
     if code == Some(0) {
         return RunStatus::Ended {
@@ -326,10 +407,7 @@ pub fn run_end(
     }
     // TERM, INT, HUP, PIPE: an end the service manager also calls clean.
     if signalled.is_some_and(|s| matches!(s, 15 | 2 | 1 | 13)) {
-        return RunStatus::Ended {
-            end: RunEnd::Stopped,
-            exit_code: code,
-        };
+        return without(RunEnd::Stopped);
     }
     if code == Some(126)
         && let Some(failed) = claim.and_then(|c| c.failed)
@@ -350,12 +428,8 @@ pub fn run_end(
     }
 }
 
-/// Whether a refusal of maintenance's archive is over a limit (too large)
-/// rather than of what an output may hold.
-fn over_a_limit(reason: &str) -> bool {
-    reason.contains(" bytes allowed") || reason.contains("one entry more than")
-}
-
+/// Whether Podman's status of a container is one that no longer runs
+/// (or never ran).
 fn not_running(status: Option<&str>) -> bool {
     matches!(
         status,
@@ -364,23 +438,47 @@ fn not_running(status: Option<&str>) -> bool {
 }
 
 /// The run's log server: what comes through its socket is appended to the
-/// run's log file, up to [`RUN_LOG_CAP`] bytes in the file, then a line
-/// saying the rest is cut; past it the rest is read and dropped, so that
-/// the writer is never held up. Dropping the task closes every connection.
+/// run's log file, up to `cap` bytes in the file, then a line saying the
+/// rest is cut; past it the rest is read and dropped, so that the writer
+/// is never held up. Told to stop, it takes no more connections and
+/// keeps what the connected ones still send for up to [`LOG_DRAIN`]; a
+/// tail it then drops is said by a line (C139(3)). Dropping the task
+/// closes every connection.
 fn serve_log(
     listener: std::os::unix::net::UnixListener,
     mut file: std::fs::File,
-) -> std::io::Result<tokio::task::JoinHandle<()>> {
+    cap: u64,
+) -> std::io::Result<LogServer> {
+    use std::io::Write;
     use tokio::io::AsyncReadExt;
     listener.set_nonblocking(true)?;
     let listener = tokio::net::UnixListener::from_std(listener)?;
     let kept = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let state = Arc::new(std::sync::Mutex::new((kept, kept >= RUN_LOG_CAP)));
-    Ok(tokio::spawn(async move {
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let (mut written, mut cut) = (kept, kept >= cap);
+        let mut keep = |file: &mut std::fs::File, bytes: &[u8]| {
+            if cut {
+                return;
+            }
+            let room = usize::try_from(cap.saturating_sub(written)).unwrap_or(usize::MAX);
+            let kept = &bytes[..bytes.len().min(room)];
+            let _ = file.write_all(kept);
+            written += kept.len() as u64;
+            if kept.len() < bytes.len() {
+                cut = true;
+                let _ = write!(
+                    file,
+                    "\nopenseat: the run's log is cut here, at {cap} bytes (the runs' log \
+                     limit and a margin); the rest of it is not kept\n"
+                );
+            }
+        };
         let mut connections = tokio::task::JoinSet::new();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
         loop {
             tokio::select! {
+                _ = &mut stop_rx => break,
                 accepted = listener.accept() => {
                     let Ok((mut stream, _)) = accepted else {
                         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -404,29 +502,42 @@ fn serve_log(
                         }
                     });
                 }
-                Some(bytes) = rx.recv() => {
-                    use std::io::Write;
-                    let mut s = lock(&state);
-                    if s.1 {
-                        continue;
-                    }
-                    let room = usize::try_from(RUN_LOG_CAP.saturating_sub(s.0)).unwrap_or(usize::MAX);
-                    let kept = &bytes[..bytes.len().min(room)];
-                    let _ = file.write_all(kept);
-                    s.0 += kept.len() as u64;
-                    if kept.len() < bytes.len() {
-                        s.1 = true;
-                        let _ = write!(
-                            file,
-                            "\nopenseat: the run's log is cut here, at {} MiB; the rest of it is not kept\n",
-                            RUN_LOG_CAP >> 20
-                        );
-                    }
-                }
+                Some(bytes) = rx.recv() => keep(&mut file, &bytes),
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
             }
         }
-    }))
+        // Stopped: no new connection; what is connected has its moment.
+        drop(listener);
+        drop(tx);
+        let deadline = tokio::time::Instant::now() + LOG_DRAIN;
+        let drained = loop {
+            tokio::select! {
+                got = rx.recv() => match got {
+                    Some(bytes) => keep(&mut file, &bytes),
+                    // Every connection ended and everything sent is kept.
+                    None => break true,
+                },
+                () = tokio::time::sleep_until(deadline) => break false,
+            }
+        };
+        if !drained {
+            connections.abort_all();
+            while let Ok(bytes) = rx.try_recv() {
+                keep(&mut file, &bytes);
+            }
+            let _ = write!(
+                file,
+                "\nopenseat: the end of the run's log may be missing: a writer was still \
+                 connected {} s after the Hub stopped reading the log\n",
+                LOG_DRAIN.as_secs()
+            );
+        }
+        let _ = file.flush();
+    });
+    Ok(LogServer {
+        task,
+        stop: Some(stop_tx),
+    })
 }
 
 impl PodmanBackend {
@@ -439,7 +550,7 @@ impl PodmanBackend {
         maint::blocking(move || read_json::<RunNote>(&data, run, NOTE))
             .await
             .map_err(|e| self.maint_error("the run's note", e))?
-            .map_err(|e| io_error("cannot read the run's note", &e))
+            .map_err(|e| self.note_unreadable(run, NOTE, &e))
     }
 
     async fn note_file(&self, run: RunId, name: &'static str, bytes: Vec<u8>) -> Result<()> {
@@ -455,6 +566,53 @@ impl PodmanBackend {
         maint::blocking(move || read_file(&data, run, name).ok().flatten().is_some())
             .await
             .unwrap_or(false)
+    }
+
+    /// Notes the run's scope and the kills for memory the Hub read in it,
+    /// on disk, so that a later Hub decides from them too (C139(5), (6)).
+    /// A failure to write is said and tried again at the next look.
+    async fn note_scope(
+        &self,
+        live: &Live,
+        run: RunId,
+        name: &str,
+        found: Option<&ContainerInspect>,
+    ) {
+        if let Some(found) = found {
+            self.note_cgroup(live, name, found);
+        }
+        let (path, kills) = {
+            let lifetimes = lock(&self.lifetimes);
+            (
+                lifetimes.cgroups.get(name).map(|(p, _)| p.clone()),
+                lifetimes.oom.get(name).copied().unwrap_or(0),
+            )
+        };
+        let data = self.data_dir();
+        let written = maint::blocking(move || -> std::io::Result<()> {
+            if let Some(path) = path
+                && read_file(&data, run, SCOPE)?.as_deref() != Some(path.as_bytes())
+            {
+                write_file(&data, run, SCOPE, path.as_bytes())?;
+            }
+            if kills > noted_kills(&data, run)? {
+                write_file(&data, run, OOM, kills.to_string().as_bytes())?;
+            }
+            Ok(())
+        })
+        .await;
+        let failed = match written {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(e) = failed {
+            tracing::warn!(
+                backend = %self.name(),
+                run = %run,
+                "the run's scope or its kills for memory could not be noted: {e}"
+            );
+        }
     }
 
     /// The runs whose note names `space`.
@@ -473,7 +631,15 @@ impl PodmanBackend {
         })
         .await
         .map_err(|e| self.maint_error("the notes of runs", e))?
-        .map_err(|e| io_error("cannot read the notes of runs", &e))?;
+        .map_err(|e| {
+            io_error(
+                &format!(
+                    "cannot list the notes of runs in {}; the space's removal waits until it can",
+                    self.data_dir().join(RUNS_DIR).display()
+                ),
+                &e,
+            )
+        })?;
         Ok(found)
     }
 
@@ -529,21 +695,27 @@ impl PodmanBackend {
         .await
         .map_err(|e| self.maint_error("the run's log socket", e))?
         .map_err(|e| self.owner_io_error("cannot listen for the run's log", &e))?;
-        let task = serve_log(bound.0, bound.1)
+        let server = serve_log(bound.0, bound.1, run_log_cap(self.settings.run_log_limit))
             .map_err(|e| self.owner_io_error("cannot listen for the run's log", &e))?;
-        if let Some(old) = lock(&self.run_logs).insert(run, task) {
-            old.abort();
+        if let Some(old) = lock(&self.run_logs).insert(run, server) {
+            old.task.abort();
         }
         Ok(())
     }
 
-    /// Stops serving the run's log, after what is connected had a moment
-    /// to come.
+    /// Stops serving the run's log: no new connection, and what is
+    /// connected has [`LOG_DRAIN`] to come; a tail cut then is said by a
+    /// line in the log (C139(3)).
     async fn stop_log(&self, run: RunId) {
-        let task = lock(&self.run_logs).remove(&run);
-        if let Some(task) = task {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            task.abort();
+        let server = lock(&self.run_logs).remove(&run);
+        if let Some(mut server) = server {
+            if let Some(stop) = server.stop.take() {
+                let _ = stop.send(());
+            }
+            let wait = LOG_DRAIN + Duration::from_secs(1);
+            if tokio::time::timeout(wait, &mut server.task).await.is_err() {
+                server.task.abort();
+            }
         }
     }
 
@@ -791,6 +963,8 @@ impl PodmanBackend {
                 lock(&self.lifetimes)
                     .owners
                     .insert(spec.instance_id.clone(), host);
+                // Its scope, as the start read it, for a later Hub.
+                self.note_scope(live, spec.run_id, &name, None).await;
                 Ok(())
             }
             Err((e, container)) => {
@@ -1044,7 +1218,7 @@ impl PodmanBackend {
         let stored = maint::blocking(move || read_json::<RunStatus>(&data, id, END))
             .await
             .map_err(|e| self.maint_error("the run's note", e))?
-            .map_err(|e| io_error("cannot read the run's end", &e))?;
+            .map_err(|e| self.note_unreadable(run.run_id, END, &e))?;
         if let Some(stored) = stored {
             return Ok(stored);
         }
@@ -1063,8 +1237,12 @@ impl PodmanBackend {
                 return Err(crate::error::busy("run", "the run is being started"));
             }
             // Podman does not know its container, and no end was stored:
-            // gone (C97). A run never started here reads the same.
-            Err(ApiError::Status { code: 404, .. }) => return Ok(RunStatus::Lost),
+            // gone only when the scope noted for it is empty or gone, or
+            // none was noted (it never ran); while that cannot be told,
+            // not decided (C97, C139(5)).
+            Err(ApiError::Status { code: 404, .. }) => {
+                return self.not_found(run, note.is_some()).await;
+            }
             Err(e) => return Err(self.api_error("the run's state is not known", &e)),
         };
         if found.config.labels.get(RUN_LABEL) != Some(&run.run_id.to_string()) {
@@ -1100,10 +1278,19 @@ impl PodmanBackend {
                 .ok()
                 .and_then(|d| maint::claims(d.as_fd(), rundir::EXIT_FILE, owner))
         });
+        // The scope may still be there to read its kills for memory.
+        self.note_cgroup(&live, &name, &found);
+        let seen = lock(&self.lifetimes).oom.get(&name).copied().unwrap_or(0);
+        let data = self.data_dir();
+        let id = run.run_id;
+        let noted = maint::blocking(move || noted_kills(&data, id))
+            .await
+            .map_err(|e| self.maint_error("the run's note", e))?
+            .map_err(|e| self.note_unreadable(run.run_id, OOM, &e))?;
         let notes = EndNotes {
             stopped: self.has_note_file(run.run_id, STOP).await,
             limit: self.has_note_file(run.run_id, LIMIT).await,
-            seen_kills: lock(&self.lifetimes).oom.get(&name).copied().unwrap_or(0),
+            seen_kills: seen.max(noted),
             timeout: note.as_ref().map(|n| Duration::from_millis(n.timeout_ms)),
         };
         let ended = run_end(&found, claims, notes);
@@ -1112,6 +1299,154 @@ impl PodmanBackend {
         } else {
             Ok(ended)
         }
+    }
+
+    /// What a run's end is decided from, as text for a report of a failed
+    /// check (C139(6)): Podman's raw state (status, `StartedAt`,
+    /// `FinishedAt`, `ExitCode`, `OOMKilled`), whether the shim's record
+    /// could be read as claims (and what it claims), and the Hub's notes.
+    /// It decides nothing and stores nothing.
+    pub async fn run_evidence(&self, run: &RunRef) -> String {
+        let mut said = Vec::new();
+        let name = container_name(&run.instance_id);
+        let note = self.note_of(run.run_id).await;
+        match self.live() {
+            Err(e) => said.push(format!("not established: {}", e.message)),
+            Ok(live) => match live.client.inspect(&name).await {
+                Ok(found) => {
+                    let st = &found.state;
+                    said.push(format!(
+                        "podman: status {:?}, StartedAt {:?}, FinishedAt {:?}, ExitCode {:?},                          OOMKilled {:?}, ran {:?}",
+                        st.status,
+                        st.started_at,
+                        st.finished_at,
+                        st.exit_code,
+                        st.oom_killed,
+                        ran_for(&found)
+                    ));
+                    let owner = match &note {
+                        Ok(Some(n)) => self.space_host(&live, n.space).await.ok(),
+                        _ => None,
+                    };
+                    let dir = self.host.trees.run_i.join(run.instance_id.as_str());
+                    let claims = match (owner, std::fs::File::open(&dir)) {
+                        (None, _) => "no owner known".to_owned(),
+                        (_, Err(e)) => format!("its directory cannot be opened: {e}"),
+                        (Some(owner), Ok(d)) => {
+                            match openseat_shim::exit::read_claims(
+                                d.as_fd(),
+                                rundir::EXIT_FILE,
+                                owner,
+                            ) {
+                                Ok(record) => format!("{record:?}"),
+                                Err(e) => format!("unreadable: {e}"),
+                            }
+                        }
+                    };
+                    said.push(format!("the shim's record as claims: {claims}"));
+                }
+                Err(e) => said.push(format!("podman: {e}")),
+            },
+        }
+        let data = self.data_dir();
+        let id = run.run_id;
+        let kills = maint::blocking(move || noted_kills(&data, id)).await;
+        said.push(format!(
+            "notes: run {:?}; stopped {}; limit {}; kills {:?}",
+            note.map(|n| n.map(|n| n.timeout_ms)),
+            self.has_note_file(run.run_id, STOP).await,
+            self.has_note_file(run.run_id, LIMIT).await,
+            kills.map(|k| k.ok())
+        ));
+        said.join("; ")
+    }
+
+    /// Whether the run's own directory (its working copy and output) is
+    /// still in the runtime's data tree, asked of maintenance: the Hub's
+    /// user cannot look there itself. For checks (C139(9)).
+    pub async fn run_tree_left(&self, run: RunId) -> Result<bool> {
+        let live = self.live()?;
+        let found = live
+            .maint
+            .run(
+                &MaintOp::Owns {
+                    name: run.to_string(),
+                    // Any owner: a directory of another is still there.
+                    uid: RUNTIME_ID,
+                    gid: RUNTIME_ID,
+                    children: Vec::new(),
+                },
+                &Tree::Category(spec::Category::Runs),
+                None,
+                trees::SHORT_LIMIT,
+            )
+            .await
+            .map_err(|e| self.maint_error("the run's directories", e))?;
+        match found.status {
+            Some(maint::status::NOTHING) => Ok(false),
+            Some(maint::status::AS_ASKED | maint::status::SOMETHING_ELSE) => Ok(true),
+            other => Err(Error::new(
+                ErrorCode::BackendRuntimeUnavailable,
+                format!("whether the run's directory is there cannot be told: status {other:?}"),
+            )),
+        }
+    }
+
+    /// A run whose container Podman does not know (C139(5)): lost when no
+    /// scope was noted for it (it never ran here) or the noted scope is
+    /// empty or gone; while its scope still holds processes, or cannot be
+    /// read, not decided.
+    async fn not_found(&self, run: &RunRef, noted: bool) -> Result<RunStatus> {
+        if !noted {
+            return Ok(RunStatus::Lost);
+        }
+        let data = self.data_dir();
+        let id = run.run_id;
+        let scope = maint::blocking(move || read_file(&data, id, SCOPE))
+            .await
+            .map_err(|e| self.maint_error("the run's note", e))?
+            .map_err(|e| self.note_unreadable(run.run_id, SCOPE, &e))?;
+        let Some(scope) = scope else {
+            return Ok(RunStatus::Lost);
+        };
+        let path = String::from_utf8_lossy(&scope).into_owned();
+        let root = self.host.cgroup_root.clone();
+        let state = maint::blocking(move || lifetime::scope_state(&root, &path, true))
+            .await
+            .unwrap_or(lifetime::Scope::Unknown);
+        match state {
+            lifetime::Scope::Empty => Ok(RunStatus::Lost),
+            lifetime::Scope::Populated => Err(Error::new(
+                ErrorCode::BackendRuntimeUnavailable,
+                format!(
+                    "the runtime does not know run `{run}`'s container, but its scope still \
+                     holds processes: nothing is decided until it is empty"
+                ),
+            )),
+            lifetime::Scope::Unknown => Err(Error::new(
+                ErrorCode::BackendRuntimeUnavailable,
+                format!(
+                    "the runtime does not know run `{run}`'s container, and whether its scope \
+                     still holds processes cannot be told: nothing is decided"
+                ),
+            )),
+        }
+    }
+
+    /// The error of a note of a run that cannot be read (C139(5)): it
+    /// names the file, and what the operator may do.
+    fn note_unreadable(&self, run: RunId, file: &str, e: &std::io::Error) -> Error {
+        let path = note_dir(&self.data_dir(), run).join(file);
+        Error::new(
+            ErrorCode::BackendRuntimeUnavailable,
+            format!(
+                "the note {} of run `{run}` cannot be read: {e}. Nothing is decided from it; \
+                 if the run is over, remove the run's note directory {} by hand (the space's \
+                 removal waits for it)",
+                path.display(),
+                path.parent().unwrap_or(&path).display()
+            ),
+        )
     }
 
     /// Writes the end into the note before it is answered; one that cannot
@@ -1135,10 +1470,11 @@ impl PodmanBackend {
         found: &ContainerInspect,
     ) -> Result<RunStatus> {
         let name = container_name(&run.instance_id);
-        self.note_cgroup(live, &name, found);
         let Some(note) = note else {
+            self.note_cgroup(live, &name, found);
             return Ok(RunStatus::Running);
         };
+        self.note_scope(live, run.run_id, &name, Some(found)).await;
         if !lock(&self.run_logs).contains_key(&run.run_id) {
             match self.space_host(live, note.space).await {
                 Ok(host) => {
@@ -1214,7 +1550,7 @@ impl PodmanBackend {
         let stored = maint::blocking(move || read_json::<RunFinished>(&data, id, FINISHED))
             .await
             .map_err(|e| self.maint_error("the run's note", e))?
-            .map_err(|e| io_error("cannot read the run's finish", &e))?;
+            .map_err(|e| self.note_unreadable(run.run_id, FINISHED, &e))?;
         if let Some(stored) = stored {
             return Ok(stored);
         }
@@ -1263,14 +1599,25 @@ impl PodmanBackend {
                 .map_err(|e| io_error("cannot remove the run's output", &e))?;
             OutputTree::None
         };
-        let work = layout.run_work(run.run_id);
-        let _ = maint::blocking(move || runs::remove_tree(&work)).await;
-        trees::remove_run(&live.maint, &note.run.to_string(), CROSSING_LIMIT)
-            .await
-            .map_err(|e| self.maint_error("the run's directories", e))?;
+        // The record that the output was taken, whole and synced, before
+        // the run's own tree goes (C139(1)): a Hub that stops before it
+        // takes the output again from the tree; one that stops after it
+        // answers this record, and `remove_run` removes the tree.
         let finished = RunFinished { status, output };
         let bytes = serde_json::to_vec(&finished).expect("a finish is JSON");
         self.note_file(run.run_id, FINISHED, bytes).await?;
+        let work = layout.run_work(run.run_id);
+        let _ = maint::blocking(move || runs::remove_tree(&work)).await;
+        if let Err(e) = trees::remove_run(&live.maint, &note.run.to_string(), CROSSING_LIMIT).await
+        {
+            let e = self.maint_error("the run's directories", e);
+            tracing::warn!(
+                backend = %self.name(),
+                run = %run.run_id,
+                "the run's tree is left for its removal: {}",
+                e.message
+            );
+        }
         Ok(finished)
     }
 
@@ -1304,16 +1651,47 @@ impl PodmanBackend {
         let gone = |out: PathBuf| async move {
             let _ = maint::blocking(move || runs::remove_tree(&out)).await;
         };
+        // A fault of the Hub's side leaves the output directory there and
+        // empty, so that finishing again takes the output again (C139(1),
+        // (4)): the run's own tree is still there.
+        let emptied = |out: PathBuf| async move {
+            let _ = maint::blocking(move || -> std::io::Result<()> {
+                use std::os::unix::fs::DirBuilderExt;
+                runs::remove_tree(&out)?;
+                std::fs::DirBuilder::new().mode(0o700).create(&out)
+            })
+            .await;
+        };
         match crossed {
             Ok(_) => {}
+            // The packer's or the unpacker's kind, a typed field, tells a
+            // refusal of the content from one at a limit, and both from a
+            // fault of reading or writing, which is the Hub's (C139(4)).
             Err(MaintError::Transfer(TransferError::Refused(refusal))) => {
-                gone(into.to_path_buf()).await;
-                let reason = format!("the run's output was refused: {refusal}");
-                return Ok(if over_a_limit(&refusal.reason) {
-                    OutputTree::TooLarge { reason }
+                if refusal.kind == RefusalKind::Io {
+                    emptied(into.to_path_buf()).await;
                 } else {
-                    OutputTree::Refused { reason }
-                });
+                    gone(into.to_path_buf()).await;
+                }
+                let reason = format!("the run's output was refused: {refusal}");
+                return match refusal.kind {
+                    RefusalKind::Limit => Ok(OutputTree::TooLarge { reason }),
+                    RefusalKind::Content => Ok(OutputTree::Refused { reason }),
+                    RefusalKind::NoSpace => Ok(OutputTree::NoSpace {
+                        reason: format!(
+                            "the disk or the Hub's quota was full while the run's output was \
+                             copied for the Hub: {refusal}"
+                        ),
+                    }),
+                    RefusalKind::Io => Err(Error::new(
+                        ErrorCode::BackendRuntimeUnavailable,
+                        format!(
+                            "the run's output could not be copied for the Hub ({refusal}); this \
+                             is the Hub's side, not the output's, and finishing the run again \
+                             tries again"
+                        ),
+                    )),
+                };
             }
             Err(MaintError::Transfer(TransferError::Io(e)))
                 if e.kind() == std::io::ErrorKind::StorageFull =>
@@ -1326,7 +1704,7 @@ impl PodmanBackend {
                 });
             }
             Err(e) => {
-                gone(into.to_path_buf()).await;
+                emptied(into.to_path_buf()).await;
                 return Err(self.maint_error("the run's output", e));
             }
         }
@@ -1336,6 +1714,10 @@ impl PodmanBackend {
             .map_err(|e| self.maint_error("the run's output", e))
     }
 
+    /// Removes a run's parts (C139(5)): the container looked at is the one
+    /// the run's own note names (the caller's instance id is used only
+    /// when there is no note), and it is acted on only when its labels
+    /// name the run and it is not running.
     pub(super) async fn remove_run_kind(&self, run: &RunRef) -> Result<()> {
         let note = self.note_of(run.run_id).await?;
         let live = match (self.live(), &note) {
@@ -1344,7 +1726,10 @@ impl PodmanBackend {
             (Err(_), None) => return Ok(()),
             (Err(e), Some(_)) => return Err(e),
         };
-        let name = container_name(&run.instance_id);
+        let instance = note
+            .as_ref()
+            .map_or_else(|| run.instance_id.clone(), |n| n.instance.clone());
+        let name = container_name(&instance);
         let found = match live.client.inspect(&name).await {
             Ok(found) => Some(found),
             Err(ApiError::Status { code: 404, .. }) => None,
@@ -1380,12 +1765,13 @@ impl PodmanBackend {
             }
         };
         if found.is_some() && !ours {
-            // Another container has the run's instance id: never touched.
+            // Another container has the instance id the note names: never
+            // touched.
             return Err(Error::new(
                 ErrorCode::BackendRuntimeRefused,
                 format!(
-                    "the container named after run `{run}`'s instance id is not the run's: \
-                     nothing is removed"
+                    "the container `{name}` named by run `{run}`'s note is not the run's (its \
+                     labels name no such run): nothing is removed"
                 ),
             ));
         }
@@ -1476,6 +1862,14 @@ mod tests {
 
     const SHORT: (&str, &str) = ("2026-12-06T10:00:00Z", "2026-12-06T10:00:01Z");
     const LONG: (&str, &str) = ("2026-12-06T10:00:00Z", "2026-12-06T10:00:09Z");
+    /// Just short of a limit of 5 s by Podman's measure (C139(6)).
+    const NEARLY: (&str, &str) = ("2026-12-06T10:00:00.300Z", "2026-12-06T10:00:05.100Z");
+    /// Podman 4.9's own spelling, with an offset and nanoseconds.
+    const PODMANS: (&str, &str) = (
+        "2026-12-06T10:00:00.123456789+00:00",
+        "2026-12-06T10:00:07.987654321+00:00",
+    );
+    const UNKNOWN: (&str, &str) = ("0001-01-01T00:00:00Z", "0001-01-01T00:00:00Z");
 
     fn ended(end: RunEnd, code: i32) -> RunStatus {
         RunStatus::Ended {
@@ -1484,8 +1878,16 @@ mod tests {
         }
     }
 
-    /// [4.3-H] How a run's container ended, decided from Podman's state
-    /// first, the Hub's notes, and the record only where Podman agrees.
+    fn without(end: RunEnd) -> RunStatus {
+        RunStatus::Ended {
+            end,
+            exit_code: None,
+        }
+    }
+
+    /// [4.3-H, C139(6)] How a run's container ended, decided from Podman's
+    /// state first, the Hub's notes, and the record only where Podman
+    /// agrees; one meaning on every kind.
     #[test]
     fn a_runs_end_is_decided_from_podmans_state_and_the_hubs_notes() {
         let limit = EndNotes {
@@ -1507,20 +1909,16 @@ mod tests {
             run_end(&exited(3, false, SHORT), says_ok, limit),
             ended(RunEnd::Failed, 3)
         );
-        // Memory: Podman's word, or 137 with the record's kill, or a kill
-        // the Hub read; never the record's kill with another status.
+        // Memory: Podman's word, or a kill the Hub read; never the
+        // record's claim of a kill, also with 137 (C139(6)).
         assert_eq!(
             run_end(&exited(137, true, SHORT), None, limit),
-            ended(RunEnd::OomKilled, 137)
+            without(RunEnd::OomKilled)
         );
         let killed = claim(|r| r.oom_kills = 1);
         assert_eq!(
             run_end(&exited(137, false, SHORT), killed, limit),
-            ended(RunEnd::OomKilled, 137)
-        );
-        assert_eq!(
-            run_end(&exited(1, false, SHORT), killed, limit),
-            ended(RunEnd::Failed, 1)
+            ended(RunEnd::Failed, 137)
         );
         let seen = EndNotes {
             seen_kills: 1,
@@ -1528,33 +1926,71 @@ mod tests {
         };
         assert_eq!(
             run_end(&exited(1, false, SHORT), None, seen),
-            ended(RunEnd::OomKilled, 1)
+            without(RunEnd::OomKilled)
         );
-        // The time limit: claimed and long enough, or the Hub's own end.
+        // The time limit by Podman's own times: the shim's deadline ended
+        // it with TERM (143) after it ran its limit, with or without a
+        // record the Hub can read (the hosted Podman's case).
+        for times in [LONG, PODMANS] {
+            assert_eq!(
+                run_end(&exited(143, false, times), None, limit),
+                without(RunEnd::TimedOut),
+                "{times:?}"
+            );
+        }
+        assert_eq!(
+            run_end(&exited(137, false, LONG), None, limit),
+            without(RunEnd::TimedOut)
+        );
+        // Any status once it ran its limit: the shim was ending it.
+        assert_eq!(
+            run_end(&exited(0, false, LONG), None, limit),
+            without(RunEnd::TimedOut)
+        );
+        // Within the tolerance: only with TERM or KILL, or the claim.
+        assert_eq!(
+            run_end(&exited(143, false, NEARLY), None, limit),
+            without(RunEnd::TimedOut)
+        );
+        assert_eq!(
+            run_end(&exited(0, false, NEARLY), None, limit),
+            ended(RunEnd::Success, 0)
+        );
         let deadline = claim(|r| {
             r.deadline = true;
             r.signal = Some(15);
         });
         assert_eq!(
-            run_end(&exited(143, false, LONG), deadline, limit),
-            ended(RunEnd::TimedOut, 143)
-        );
-        assert_eq!(
-            run_end(&exited(0, false, LONG), deadline, limit),
-            ended(RunEnd::TimedOut, 0)
+            run_end(&exited(1, false, NEARLY), deadline, limit),
+            without(RunEnd::TimedOut)
         );
         // A claim of the deadline before the limit by Podman's times: not.
         assert_eq!(
             run_end(&exited(143, false, SHORT), deadline, limit),
-            ended(RunEnd::Stopped, 143)
+            without(RunEnd::Stopped)
         );
+        // Times that cannot be read: the limit is never believed, and the
+        // status decides; 0 is a success (C139(6)).
+        assert_eq!(
+            run_end(&exited(143, false, UNKNOWN), deadline, limit),
+            without(RunEnd::Stopped)
+        );
+        assert_eq!(
+            run_end(&exited(0, false, UNKNOWN), deadline, limit),
+            ended(RunEnd::Success, 0)
+        );
+        assert_eq!(
+            run_end(&exited(143, false, UNKNOWN), None, limit),
+            ended(RunEnd::Failed, 143)
+        );
+        // The Hub's own end past the limit.
         let hub_ended = EndNotes {
             limit: true,
             ..limit
         };
         assert_eq!(
-            run_end(&exited(137, false, LONG), None, hub_ended),
-            ended(RunEnd::TimedOut, 137)
+            run_end(&exited(137, false, UNKNOWN), None, hub_ended),
+            without(RunEnd::TimedOut)
         );
         // A stop the Hub asked for.
         let stopped = EndNotes {
@@ -1563,11 +1999,11 @@ mod tests {
         };
         assert_eq!(
             run_end(&exited(143, false, SHORT), None, stopped),
-            ended(RunEnd::Stopped, 143)
+            without(RunEnd::Stopped)
         );
         assert_eq!(
             run_end(&exited(137, false, SHORT), None, stopped),
-            ended(RunEnd::Stopped, 137)
+            without(RunEnd::Stopped)
         );
         // A workload that exits 0 after a stop asked: a success, as the
         // service manager reports one.
@@ -1580,7 +2016,7 @@ mod tests {
         let term = claim(|r| r.signal = Some(15));
         assert_eq!(
             run_end(&exited(143, false, SHORT), term, limit),
-            ended(RunEnd::Stopped, 143)
+            without(RunEnd::Stopped)
         );
         assert_eq!(
             run_end(&exited(143, false, SHORT), None, limit),
@@ -1607,16 +2043,6 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_over_a_limit_is_told_apart() {
-        assert!(over_a_limit(
-            "makes the tree larger than the 10 bytes allowed"
-        ));
-        assert!(over_a_limit("is one entry more than the 3 allowed"));
-        assert!(!over_a_limit("is a named pipe"));
-        assert!(!over_a_limit("is deeper than the 128 levels allowed"));
-    }
-
-    #[test]
     fn a_note_is_written_whole_and_read_back() {
         let dir = tempfile::tempdir().unwrap();
         let run = RunId::new();
@@ -1636,5 +2062,35 @@ mod tests {
         assert_eq!(noted_runs(dir.path()).unwrap(), vec![run]);
         std::fs::write(note_dir(dir.path(), run).join(NOTE), b"{").unwrap();
         assert!(read_json::<RunNote>(dir.path(), run, NOTE).is_err());
+    }
+
+    /// C139(5): each note file that cannot be read is named with its path
+    /// and what to do, for `admin status` and `check`; readable ones are
+    /// not.
+    #[test]
+    fn each_unreadable_note_is_named_with_what_to_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let (good, bad) = (RunId::new(), RunId::new());
+        for run in [good, bad] {
+            let note = RunNote {
+                run,
+                instance: InstanceId::new(),
+                space: SpaceId::new(),
+                timeout_ms: 2000,
+                bundle_copy: false,
+            };
+            write_file(dir.path(), run, NOTE, &serde_json::to_vec(&note).unwrap()).unwrap();
+            write_file(dir.path(), run, OOM, b"0").unwrap();
+        }
+        assert_eq!(unreadable_notes(dir.path()), Vec::<String>::new());
+        write_file(dir.path(), bad, OOM, b"many").unwrap();
+        write_file(dir.path(), bad, END, b"{").unwrap();
+        let said = unreadable_notes(dir.path());
+        assert_eq!(said.len(), 2, "{said:?}");
+        for (file, line) in [(END, &said[0]), (OOM, &said[1])] {
+            let path = note_dir(dir.path(), bad).join(file);
+            assert!(line.contains(&path.display().to_string()), "{line}");
+            assert!(line.contains("remove its directory by hand"), "{line}");
+        }
     }
 }

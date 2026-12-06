@@ -58,6 +58,15 @@ impl fmt::Display for Protection {
     }
 }
 
+/// How the runs' column begins where it reuses the instances' attempts
+/// (C139(2)); what follows says why a run does not differ there.
+pub const REUSED_FOR_RUNS: &str = "the instances' attempts, reused by name";
+
+/// The reason of a runs' column read from a record made before runs had a
+/// column of their own (C139(2), (5)).
+pub const RUNS_NOT_RECORDED: &str =
+    "recorded before runs had a column of their own; established at the next probe";
+
 /// How a backend knows whether a protection is in effect.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -94,6 +103,25 @@ impl Established {
         }
     }
 
+    /// The runs' column taken from the instances' attempts, reused by name
+    /// (C139(2)): `Tested` becomes `Derived` from `why` (the attempts were
+    /// made shaped as an instance, and a run does not differ there);
+    /// anything else is kept as it is.
+    pub fn reused_for_runs(&self, why: &str) -> Self {
+        match self {
+            Established::Tested => Established::Derived {
+                from: format!("{REUSED_FOR_RUNS}: {why}"),
+            },
+            other => other.clone(),
+        }
+    }
+
+    /// The runs' column of a record made before runs had one (C139(2),
+    /// (5)).
+    pub fn runs_not_recorded() -> Self {
+        Established::pending(RUNS_NOT_RECORDED)
+    }
+
     /// Whether this was established as not, or not wholly, in effect.
     /// `Pending` is not: nothing was seen.
     pub fn is_missing_or_partial(&self) -> bool {
@@ -104,12 +132,70 @@ impl Established {
     }
 }
 
-/// The state of one protection, separately for instances and for builds.
+/// The state of one protection, separately for instances, for builds and
+/// for runs (C139(2)): each column gates its own work.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtectionReport {
     pub protection: Protection,
     pub instances: Established,
     pub builds: Established,
+    /// A record made before runs had a column of their own has none: it is
+    /// read as far as it goes, its runs' column `Pending` (C139(5)), and a
+    /// kind establishes it again.
+    #[serde(default = "Established::runs_not_recorded")]
+    pub runs: Established,
+}
+
+impl ProtectionReport {
+    /// The column of `work`.
+    pub fn of(&self, work: Work) -> &Established {
+        match work {
+            Work::Instances => &self.instances,
+            Work::Builds => &self.builds,
+            Work::Runs => &self.runs,
+        }
+    }
+
+    /// The column of `work`, to change.
+    pub fn of_mut(&mut self, work: Work) -> &mut Established {
+        match work {
+            Work::Instances => &mut self.instances,
+            Work::Builds => &mut self.builds,
+            Work::Runs => &mut self.runs,
+        }
+    }
+
+    /// Every column, in the order instances, builds, runs.
+    pub fn columns(&self) -> [&Established; 3] {
+        [&self.instances, &self.builds, &self.runs]
+    }
+}
+
+/// The work a column of the protections gates (C139(2)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Work {
+    Instances,
+    Builds,
+    Runs,
+}
+
+impl Work {
+    pub const ALL: [Work; 3] = [Work::Instances, Work::Builds, Work::Runs];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Work::Instances => "instances",
+            Work::Builds => "builds",
+            Work::Runs => "runs",
+        }
+    }
+}
+
+impl fmt::Display for Work {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// How an instance listens.
@@ -223,6 +309,7 @@ impl Capabilities {
                     protection,
                     instances: state.clone(),
                     builds: state.clone(),
+                    runs: state.clone(),
                 })
                 .collect(),
             listen_modes: vec![ListenMode::Unix],
@@ -250,13 +337,28 @@ impl Capabilities {
 
     /// Whether the protection is in effect for builds.
     pub fn has_for_builds(&self, protection: Protection) -> bool {
+        self.has_for(protection, Work::Builds)
+    }
+
+    /// Whether the protection is in effect for `work` (C139(2)).
+    pub fn has_for(&self, protection: Protection, work: Work) -> bool {
         self.report(protection)
-            .is_some_and(|r| r.builds.is_present())
+            .is_some_and(|r| r.of(work).is_present())
     }
 
     /// The required protections that are not in effect for instances.
     pub fn missing(&self, required: &[Protection]) -> Vec<Protection> {
-        required.iter().copied().filter(|p| !self.has(*p)).collect()
+        self.missing_for(required, Work::Instances)
+    }
+
+    /// The required protections that are not in effect for `work`
+    /// (C139(2)).
+    pub fn missing_for(&self, required: &[Protection], work: Work) -> Vec<Protection> {
+        required
+            .iter()
+            .copied()
+            .filter(|p| !self.has_for(*p, work))
+            .collect()
     }
 
     /// Whether content on the backend can read what the Hub's user reads,
@@ -270,7 +372,7 @@ impl Capabilities {
             .any(|p| self.report(p).is_none());
         left_out
             || self.protections.iter().any(|r| {
-                let states = [&r.instances, &r.builds];
+                let states = r.columns();
                 match r.protection {
                     Protection::DistinctIdentity => {
                         states.iter().any(|s| s.is_missing_or_partial())
@@ -1168,6 +1270,11 @@ pub trait Backend: Send + Sync + 'static {
     /// The configured images as the kind found them (stage 4.3). Empty
     /// for a kind without images.
     fn images(&self) -> impl Future<Output = Result<Vec<FoundImage>>> + Send;
+
+    /// The kind's own notes (of runs, of builds) that cannot be read, each
+    /// named with its path and what the operator may do (C139(5)), for
+    /// `admin status` and `check`. Empty for a kind that keeps none.
+    fn unreadable_notes(&self) -> impl Future<Output = Vec<String>> + Send;
 }
 
 /// A boxed future, as the object-safe interface returns.
@@ -1227,6 +1334,7 @@ pub trait DynBackend: Send + Sync + 'static {
     fn establish_needed(&self, last: Option<LastEstablished>) -> BoxFuture<'_, bool>;
     fn attempts(&self) -> Option<Vec<ProbeCheck>>;
     fn images(&self) -> BoxFuture<'_, Result<Vec<FoundImage>>>;
+    fn unreadable_notes(&self) -> BoxFuture<'_, Vec<String>>;
 }
 
 impl<T: Backend> DynBackend for T {
@@ -1337,6 +1445,9 @@ impl<T: Backend> DynBackend for T {
     }
     fn images(&self) -> BoxFuture<'_, Result<Vec<FoundImage>>> {
         Box::pin(Backend::images(self))
+    }
+    fn unreadable_notes(&self) -> BoxFuture<'_, Vec<String>> {
+        Box::pin(Backend::unreadable_notes(self))
     }
 }
 
@@ -1709,6 +1820,29 @@ mod tests {
             serde_json::to_value(FileWork::Workload).unwrap(),
             serde_json::json!("workload")
         );
+    }
+
+    /// C139(2), (5): a record from before runs had a column of their own
+    /// is read as far as it goes: its runs' column is pending, and a run
+    /// is refused by it while instances are not.
+    #[test]
+    fn a_record_without_the_runs_column_reads_it_as_pending() {
+        let mut stored =
+            serde_json::to_value(Capabilities::uniform("old", &Established::Tested)).unwrap();
+        for report in stored["protections"].as_array_mut().unwrap() {
+            report.as_object_mut().unwrap().remove("runs").unwrap();
+        }
+        let read: Capabilities = serde_json::from_value(stored).unwrap();
+        for report in &read.protections {
+            assert_eq!(report.instances, Established::Tested);
+            assert_eq!(report.runs, Established::runs_not_recorded());
+        }
+        assert!(
+            read.missing_for(&Protection::ALL, Work::Instances)
+                .is_empty()
+        );
+        assert_eq!(read.missing_for(&Protection::ALL, Work::Runs).len(), 6);
+        assert!(read.missing_for(&Protection::ALL, Work::Builds).is_empty());
     }
 
     #[test]

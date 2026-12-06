@@ -79,11 +79,13 @@
 #            stopped (RUN-CANCEL), one taken up by a new backend object as
 #            after a restart of the Hub (RUN-RESTART), outputs that hold
 #            what an output may not (RUN-OUTPUT-REFUSED), a log bounded by
-#            the Hub (RUN-LOG-BOUND), nothing left after removal
-#            (RUN-REMOVED). The test `runs_on_the_real_podman` prints one
-#            `F43-CHECK` line per check that passed, and an
-#            `F43-RUN-CASE` line before each; a check it did not reach is a
-#            FAIL with its panic
+#            the Hub (RUN-LOG-BOUND), a published output removed by
+#            retention (RUN-RETENTION), nothing left after removal
+#            (RUN-REMOVED). The test `runs_on_the_real_podman` prints an
+#            `F43-RUN-CASE` line before each check, then its `F43-CHECK`
+#            line or its `F43-FAILED|<check>|<detail>` line, and goes on
+#            to the next; it fails at the end. A check it did not reach
+#            is a FAIL with its panic
 
 # The sections are called by name ("s_$s").
 # shellcheck disable=SC2317
@@ -711,7 +713,7 @@ s_RUNS() {
     res RUNS FAIL "the test was skipped: $(grep -m1 '^skipped' "$WORK/runs.log")"
     return
   fi
-  for check in RUN-SUCCESS RUN-FAIL RUN-LIMIT RUN-CANCEL RUN-OUTPUT-REFUSED RUN-RESTART RUN-LOG-BOUND RUN-REMOVED; do
+  for check in RUN-SUCCESS RUN-FAIL RUN-LIMIT RUN-CANCEL RUN-OUTPUT-REFUSED RUN-RESTART RUN-LOG-BOUND RUN-RETENTION RUN-REMOVED; do
     line=$(grep -m1 -o "F43-CHECK|$check|.*" "$WORK/runs.log" | cut -d'|' -f3-)
     failed=$(grep -m1 -o "F43-FAILED|$check|.*" "$WORK/runs.log" | cut -d'|' -f3-)
     if [ -n "$line" ]; then

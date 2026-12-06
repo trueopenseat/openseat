@@ -226,12 +226,13 @@ pub fn config_protections(list: &[openseat_exec::Protection]) -> Vec<Protection>
         .collect()
 }
 
-/// Whether a backend has a protection, by the name the configuration uses.
+/// Whether a backend has a protection, by the name the configuration uses:
+/// for instances, builds and runs, each of which it gates (C139(2)).
 pub fn has_protection(caps: &Capabilities, protection: Protection) -> bool {
     caps.protections
         .iter()
         .find(|report| report.protection.as_str() == protection.as_str())
-        .is_some_and(|report| report.instances.is_present() && report.builds.is_present())
+        .is_some_and(|report| report.columns().iter().all(|c| c.is_present()))
 }
 
 /// How a protection is established, for an operator.

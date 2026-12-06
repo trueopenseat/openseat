@@ -6739,3 +6739,139 @@ The `podman` kind after its first review (C134).
     (checked by hand). `a_run_outlives_the_hub_and_its_log_is_taken_up_again`
     waits for the run's first words before it drops the first Hub, and
     the tests' wait for a run's end allows 60 seconds.
+
+### Stage 4, piece 4.3-H: changed after its review (C139)
+
+- **A good output is never lost to a crash (C139(1)).** Finishing a run
+  writes the record that its output was taken, whole and synced, before
+  the run's tree is removed. A Hub stopped at any step of finishing finds
+  the same published output, or the same refusal, at its next look.
+- **Each kind of work has its own column, and it gates that work
+  (C139(2)).** The protections have a third column, `runs`, beside
+  `instances` and `builds` (`ProtectionReport.runs`, the API's
+  `ProtectionInfo.runs`). A build is refused where the builds' column
+  lacks a required protection, and a run where the runs' column does
+  (`Backends::require_on_for`, `Capabilities::missing_for`, the new
+  `Work`). Until now only the instances' column was asked. The refusal
+  names the column. `admin status`, `admin backends`, `check`, the start's
+  messages and the safeguards show and read all three columns.
+  - On `podman`, the runs' column comes from two probes shaped as a run
+    (`run-write-outside`: the image's root, a read-only tree and the Hub
+    socket directory are not writable; `run-log-socket-of-another-space`:
+    another space's id does not reach a run's log socket), and from the
+    instances' attempts, reused by name and said so, where a run does
+    not differ. A record of an earlier release has no runs' column. It is
+    read as pending, and the Hub probes again.
+  - `resource_limits` is `partial` for runs on `podman`: nothing bounds a
+    run's working copy and output while it runs. **With the default
+    `isolation.require`, runs on `podman` are therefore refused.**
+    `docs/podman.md` says so and names the smallest mechanism that would
+    bound the trees (a project quota, or a filesystem of a bounded size),
+    which is not built. A build's scratch tree is not bounded either.
+  - On `systemd` and `process`, the runs' column is the instances',
+    reused by name.
+- **Typed refusals of an output (C139(4)).** Maintenance's `pack` says,
+  in a field of its own, whether the content or a limit refused the
+  output. Its refusal file starts with `content: ` or `limit: `. A fault
+  of the Hub's side (no space, an error of reading or writing) has its
+  own exit status (6, or 7 for no space) and no refusal file. The shim's
+  `Refusal` has a `kind` (`RefusalKind`). The kind no longer tells a
+  limit from a refusal by the words of a message, and a fault of
+  packing is an error of the Hub that may be tried again. The output
+  stays in the kind's tree for that next try.
+- **The log of a run (C139(3)).**
+  - The Hub's cap is the runner's log limit
+    (`openseat_types::spec::RUN_LOG_LIMIT`, given to the kind as
+    `run_log_limit`) plus a margin of 1 MiB.
+  - At removal, the log server takes no new connection and keeps what is
+    still being sent for 5 seconds. A tail cut then is said by a line.
+  - The shim drops a log connection whose write does not finish within 5
+    seconds (a frozen Hub) and counts what it lost. It never holds the
+    workload.
+- **Not seen is not gone, for runs (C139(5)).**
+  - A run whose container Podman does not know is lost only when its
+    noted scope is empty or gone.
+  - A removal acts on the container its note names, and only when its
+    labels name the run.
+  - A note of a run or of a build that cannot be read is named, with its
+    path, by `admin status` and `check` (the new `unreadable_notes` of
+    the backend interface).
+  - A note of a build written by an earlier release, without a space,
+    holds every space's removal until it is healed.
+- **One meaning of an end (C139(6)).**
+  - On `podman`, a run is `timed_out` from Podman's own times: it ran
+    its limit, or to within 1 second of it and ended by `TERM` or
+    `KILL`. The shim's exit record is not readable by the Hub on a real
+    host, so it is not needed.
+  - On every kind, status 0 is a success also where the times cannot be
+    read: the helper changed to match.
+  - `timed_out`, `oom_killed` and `stopped` carry no exit status on
+    `podman`, as on `systemd`.
+- **The runner and a missing image (C139(7)).** A run of a version whose
+  image has no record is refused with `backend.image_missing`, naming the
+  image id, before anything is made.
+- **Builds (C139(8)).**
+  - A build's log server keeps no handle of a connection that ended.
+  - The sweep of builds' leftovers and a build under way exclude each
+    other.
+  - Each writer of a file written whole has a temporary name of its own,
+    and the sweep never removes this process's own.
+- **The conformance case of a hostile output** (`refuses_a_hostile_output`)
+  no longer fails when a kind prevents an entry. The workload attempts
+  each entry (a named pipe, a set-user-id file, a hard link, a link
+  leading out) and records whether it was made.
+  - An entry that was made must be refused by name.
+  - An entry that was not made is accepted only where the caller lists
+    it as prevented by the kind's design. The good output is then
+    published without it, and the case says so by name.
+  - `systemd` lists the set-user-id file (`RestrictSUIDSGID=`).
+    `process` and `podman` list none.
+  - This mends the `host`, `aarch64` and `userland` jobs.
+- **The real Podman checks of runs (C139(9)).**
+  - Each check is caught by itself. It prints `F43-CHECK` or
+    `F43-FAILED|<check>|<detail>`, and the next check goes on. The test
+    fails at the end.
+  - RUN-LIMIT prints, when it fails, Podman's raw state, the claims read
+    and the notes (`PodmanBackend::run_evidence`).
+  - RUN-RESTART's run waits on a gate the test opens, in its Hub socket
+    directory, instead of racing a 2-second run.
+  - RUN-REMOVED looks at the container (404) and at the run's trees
+    (`PodmanBackend::run_tree_left`, asked of maintenance).
+  - A new check, RUN-RETENTION, removes a published read-only output by
+    the runner's retention path.
+  - The documented disk cost of a kept output is three copies at the
+    peak, and the run's tree goes when the run is finished.
+- Changed statements of tests:
+  - On `podman`, `timed_out` and `stopped` runs expect no exit status.
+  - `establishment_probes_each_protection` counts six write probes, not
+    five.
+  - The `check` report of one `systemd` backend
+    (`tests/fixtures/check-one-systemd-backend.txt`) has the runs'
+    column, one line saying why the runs reuse the instances' attempts,
+    and the runs' line of a missing required protection.
+  - The helper's end of a unit whose times cannot tell, with status 0, is
+    a success.
+  - `outlives_the_backend_object` takes an optional `Gate`.
+  - The unit test of the removed `over_a_limit` is gone with it; typed
+    kinds replace it.
+- New tests:
+  - In `podman_fake.rs`:
+    `a_good_output_is_never_lost_to_a_stop_while_finishing`,
+    `a_removal_acts_on_the_container_the_runs_note_names`,
+    `a_run_the_runtime_forgot_is_lost_only_once_its_scope_is_empty`,
+    `a_fault_of_packing_is_the_hubs_and_never_the_outputs_refusal`,
+    `the_tail_of_a_runs_log_is_kept_or_said_to_be_missing`,
+    `the_runs_have_probes_of_their_own`,
+    `the_sweep_of_builds_leftovers_waits_for_a_build_under_way`,
+    `a_build_note_without_a_space_holds_every_spaces_removal`; retention
+    in `a_run_is_made_as_planned_succeeds_and_hands_over_its_output`.
+  - In `tests/set.rs`: `each_column_gates_its_own_work`.
+  - In the shim: `a_frozen_hub_does_not_hold_the_workload`,
+    `a_refusal_says_whether_a_limit_or_the_content_refused`,
+    `a_failed_write_of_the_archive_is_not_the_trees_refusal`.
+  - In `openseat-deploy`: `a_run_whose_image_has_no_record_is_image_missing`.
+  - Unit tests of the build log server's handles, of the writers'
+    temporary files, and of a record without the runs' column.
+  - The fixes of H1, the gating of builds and of runs, H3, DH1, the
+    runs' probes, G2-3 and G2-5 were each checked by undoing them: the
+    test fails.

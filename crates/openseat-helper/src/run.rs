@@ -365,7 +365,7 @@ struct FromRecord {
 ///    `timeout`, and `run-ended` writes that word;
 /// 4. otherwise, or when the times cannot tell: a status of systemd's
 ///    set-up range (200 to 243) is a unit that was not set up, 0 a success
-///    (only when the times can be read), any other status a failure with
+///    (also when the times cannot tell, C139(6)), any other status a failure with
 ///    it, a signal a failure.
 ///
 /// Both are needed for the limit (C136(4)). The word alone is not enough:
@@ -420,12 +420,15 @@ fn from_record(record: &UnitRecord) -> FromRecord {
             format!("that it was not set up (exit status {status})"),
             setup_result(Some(status)),
         ),
+        // Status 0 is a success on every kind (C139(6)): where the times
+        // cannot tell, a word of the limit is not believed and the status
+        // alone decides.
         (Some(0), _) => match times {
             Err(why) => end(
-                ended(RunEnd::Failed, None),
+                ended(RunEnd::Success, Some(0)),
                 format!(
-                    "that it failed, with no status: its program exited 0, and whether its \
-                     time limit ended it cannot be told: {why}"
+                    "that it succeeded (exit status 0); whether its time limit ended it cannot \
+                     be told, so the status decides: {why}"
                 ),
             ),
             Ok(_) => end(
@@ -1526,10 +1529,11 @@ mod tests {
                 record("exit-code", Some(226), None, BEFORE),
                 setup_failed(Some(226)),
             ),
-            // Times that cannot tell.
+            // Times that cannot tell: the word of the limit is not
+            // believed, and the status decides (C139(6)).
             (
                 record("timeout", Some(0), None, 0),
-                ended(RunEnd::Failed, None),
+                ended(RunEnd::Success, Some(0)),
             ),
             (
                 record("exit-code", Some(1), None, 0),

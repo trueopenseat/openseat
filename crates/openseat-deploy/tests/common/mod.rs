@@ -343,6 +343,9 @@ impl Backend for Scripted {
     async fn images(&self) -> Result<Vec<openseat_exec::FoundImage>> {
         Backend::images(&self.fake).await
     }
+    async fn unreadable_notes(&self) -> Vec<String> {
+        Backend::unreadable_notes(&self.fake).await
+    }
 }
 
 /// Environments are planned and built by the real planner; the fake's

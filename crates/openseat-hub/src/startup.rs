@@ -423,8 +423,10 @@ fn probe_again(
                         return false;
                     };
                     caps.report(protection).is_some_and(|report| {
-                        matches!(report.instances, openseat_exec::Established::Pending { .. })
-                            || matches!(report.builds, openseat_exec::Established::Pending { .. })
+                        report
+                            .columns()
+                            .iter()
+                            .any(|c| matches!(c, openseat_exec::Established::Pending { .. }))
                     })
                 })
                 .map(|protection| protection.as_str().to_owned())
@@ -1480,9 +1482,7 @@ pub fn note_config_file(app: &App, path: &Path) -> Option<String> {
         .filter(|name| {
             app.protection_caps(name).is_some_and(|caps| {
                 caps.report(openseat_exec::Protection::DistinctIdentity)
-                    .is_some_and(|r| {
-                        r.instances.is_missing_or_partial() || r.builds.is_missing_or_partial()
-                    })
+                    .is_some_and(|r| r.columns().iter().any(|c| c.is_missing_or_partial()))
             })
         })
         .map(str::to_owned)
@@ -1531,10 +1531,12 @@ fn announce_missing(app: &App, name: &str) {
             .iter()
             .find(|r| r.protection.as_str() == missing.as_str())
             .map(|r| {
-                if r.instances.is_present() {
+                if !r.instances.is_present() {
+                    established_text(&r.instances)
+                } else if !r.builds.is_present() {
                     format!("for builds: {}", established_text(&r.builds))
                 } else {
-                    established_text(&r.instances)
+                    format!("for runs: {}", established_text(&r.runs))
                 }
             })
             .unwrap_or_default();

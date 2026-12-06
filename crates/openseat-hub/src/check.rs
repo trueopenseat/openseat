@@ -6,6 +6,7 @@ use crate::eval_child::Checker;
 use crate::state::{established_text, has_protection, warnings};
 use crate::{config, listener, startup};
 use openseat_exec::Capabilities;
+use openseat_exec::backend::{Established, REUSED_FOR_RUNS};
 use openseat_types::config::{BackendConfig, HubConfig, Interpreter, Protection};
 use openseat_types::helper_protocol::{ProbeCheck, ProbeOutcome};
 use std::fmt::Write;
@@ -648,6 +649,7 @@ async fn report_and_identity(
     // probe units; nothing is taken from a setting.
     let mut established: Vec<(&BackendConfig, Capabilities, Probed)> = Vec::new();
     let mut images: Vec<(String, Result<Vec<openseat_exec::FoundImage>, String>)> = Vec::new();
+    let mut unreadable: Vec<(String, Vec<String>)> = Vec::new();
     // What C50's start refusal looks at: the declarations before anything
     // is established.
     let declared_unprotected: Vec<String> = made
@@ -709,6 +711,9 @@ async fn report_and_identity(
                 backend.images().await.map_err(|e| e.to_string()),
             ));
         }
+        // C139(5): a note of the kind's own that cannot be read keeps its
+        // run or build undecided; it is said here, with what to do.
+        unreadable.push((entry.name.clone(), backend.unreadable_notes().await));
         established.push((entry, backend.capabilities(), probed));
     }
     let all: Vec<Capabilities> = established
@@ -883,6 +888,13 @@ async fn report_and_identity(
         images_of(&mut out, name, found, &mut problems);
     }
 
+    for (name, notes) in &unreadable {
+        for note in notes {
+            problems += 1;
+            let _ = writeln!(out, "  PROBLEM: backend `{name}`: {note}");
+        }
+    }
+
     let identity_missing = check_safeguards(
         &mut out,
         config,
@@ -1046,8 +1058,9 @@ async fn check_safeguards(
             .into_iter()
             .filter_map(|p| caps.report(p))
             .any(|r| {
-                matches!(r.instances, Established::Pending { .. })
-                    || matches!(r.builds, Established::Pending { .. })
+                r.columns()
+                    .iter()
+                    .any(|c| matches!(c, Established::Pending { .. }))
             });
         let state = if caps.unprotected() {
             if config.safeguards.allow_unprotected {
@@ -1084,9 +1097,10 @@ async fn check_safeguards(
                 lifted.join(", ")
             );
         }
-        if caps.report(Kept::DistinctIdentity).is_some_and(|r| {
-            r.instances.is_missing_or_partial() || r.builds.is_missing_or_partial()
-        }) {
+        if caps
+            .report(Kept::DistinctIdentity)
+            .is_some_and(|r| r.columns().iter().any(|c| c.is_missing_or_partial()))
+        {
             identity_missing.push((*name).to_owned());
         }
         if caps.unprotected() {
@@ -1103,11 +1117,9 @@ async fn check_safeguards(
                     let Some(now) = live.report(report.protection) else {
                         continue;
                     };
-                    for (builds, kept, seen) in [
-                        (false, &report.instances, &now.instances),
-                        (true, &report.builds, &now.builds),
-                    ] {
-                        let key = crate::safeguards::half(report.protection, builds);
+                    for work in openseat_exec::Work::ALL {
+                        let (kept, seen) = (report.of(work), now.of(work));
+                        let key = crate::safeguards::half(report.protection, work);
                         if kept.is_missing_or_partial()
                             && !seen.is_missing_or_partial()
                             && let Some(at) = decided_at.get(&key)
@@ -1220,14 +1232,24 @@ fn protections_of(
         }
         None => {}
     }
+    // Why the runs' column reuses the instances' attempts, said once.
+    let mut reused = None;
     for report in &caps.protections {
         let name = report.protection.as_str();
         let protection = Protection::ALL.into_iter().find(|p| p.as_str() == name);
         let is_required = protection.is_some_and(|p| required.contains(&p));
         let present = protection.is_some_and(|p| has_protection(caps, p));
+        let runs = match &report.runs {
+            same if *same == report.instances => "as for instances".to_owned(),
+            Established::Derived { from } if from.starts_with(REUSED_FOR_RUNS) => {
+                reused = Some(from.clone());
+                format!("present ({REUSED_FOR_RUNS})")
+            }
+            other => established_text(other),
+        };
         let _ = writeln!(
             out,
-            "  {name}: instances {}; builds {}{}",
+            "  {name}: instances {}; builds {}; runs {runs}{}",
             established_text(&report.instances),
             established_text(&report.builds),
             if is_required { "" } else { " (not required)" }
@@ -1238,13 +1260,26 @@ fn protections_of(
             let _ = writeln!(out, "      provided by {}", provided_by(protection));
             if is_required {
                 *problems += 1;
-                let _ = writeln!(
-                    out,
-                    "      REQUIRED by isolation.require: every deployment is refused with \
-                     `isolation.protection_missing` until it is present"
-                );
+                // Each column gates its own work (C139(2)).
+                if !(report.instances.is_present() && report.builds.is_present()) {
+                    let _ = writeln!(
+                        out,
+                        "      REQUIRED by isolation.require: every deployment is refused with \
+                         `isolation.protection_missing` until it is present"
+                    );
+                }
+                if !report.runs.is_present() {
+                    let _ = writeln!(
+                        out,
+                        "      REQUIRED by isolation.require: every run of a job is refused with \
+                         `isolation.protection_missing` until it is present for runs"
+                    );
+                }
             }
         }
+    }
+    if let Some(from) = reused {
+        let _ = writeln!(out, "  runs: {from}");
     }
 
     // Each attempt that did not end refused, by name: what an operator
@@ -2287,7 +2322,10 @@ mod tests {
     /// [4.1-B] C48: on an installation of one `systemd` backend, `check`
     /// says what it said before the set of backends, byte for byte. The
     /// expected text was written by the Hub of stage 4.1-A, for each
-    /// outcome of the probe's `memory` attempt.
+    /// outcome of the probe's `memory` attempt; since C139(2) it has the
+    /// runs' column on each protection's line, the line of why the runs
+    /// reuse the instances' attempts, and the runs' line of a required
+    /// protection missing, and nothing else changed.
     #[tokio::test]
     async fn the_report_of_one_systemd_backend_is_as_before_the_set_of_backends() {
         let mut got = String::new();

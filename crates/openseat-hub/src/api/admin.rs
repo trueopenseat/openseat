@@ -67,11 +67,12 @@ pub async fn status_of(app: &App) -> AdminStatus {
         .map(|name| {
             let kept = crate::state::exec_protections(&[name]).into_iter().next();
             let pending = kept.and_then(|p| caps.report(p)).is_some_and(|r| {
-                matches!(r.instances, Established::Pending { .. })
-                    || matches!(r.builds, Established::Pending { .. })
+                r.columns()
+                    .iter()
+                    .any(|c| matches!(c, Established::Pending { .. }))
             });
             let held_missing = kept.and_then(|p| held.as_ref()?.report(p)).and_then(|r| {
-                [&r.instances, &r.builds]
+                r.columns()
                     .into_iter()
                     .find(|s| s.is_missing_or_partial())
                     .map(crate::state::established_text)
@@ -83,8 +84,10 @@ pub async fn status_of(app: &App) -> AdminStatus {
                 pending,
                 decided_at: kept
                     .and_then(|p| {
-                        let at = |builds| app.safeguards.decided_at(&default, p, builds);
-                        at(false).max(at(true))
+                        openseat_exec::Work::ALL
+                            .into_iter()
+                            .filter_map(|work| app.safeguards.decided_at(&default, p, work))
+                            .max()
                     })
                     .map(openseat_types::api::Timestamp::from_millis),
                 held_missing,
@@ -149,6 +152,7 @@ pub async fn status_of(app: &App) -> AdminStatus {
         warnings: {
             let mut warnings = app.all_warnings().await;
             warnings.extend(held_warnings(app).await);
+            warnings.extend(app.backends.unreadable_notes().await);
             warnings
         },
         // What the store cannot say is left at nothing: the status is shown

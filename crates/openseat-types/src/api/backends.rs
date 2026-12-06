@@ -42,6 +42,13 @@ pub enum BackendState {
     Unknown,
 }
 
+impl ProtectionLevel {
+    /// What a client reads where a Hub sent nothing.
+    pub fn unknown() -> Self {
+        ProtectionLevel::Unknown
+    }
+}
+
 impl BackendState {
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -111,12 +118,16 @@ pub enum ProtectionLevel {
     Unknown,
 }
 
-/// One protection of a backend, for instances and for builds.
+/// One protection of a backend, for instances, for builds and for runs
+/// (C139(2)): each column gates its own work.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtectionInfo {
     pub name: Protection,
     pub instances: ProtectionLevel,
     pub builds: ProtectionLevel,
+    /// From a Hub that had no runs' column: `Unknown`.
+    #[serde(default = "ProtectionLevel::unknown")]
+    pub runs: ProtectionLevel,
     /// Whether the backend requires it.
     pub required: bool,
     /// When the probe that decided the state shown, or the last decided
@@ -207,6 +218,7 @@ mod tests {
                         builds: ProtectionLevel::Derived {
                             from: "own user".into(),
                         },
+                        runs: ProtectionLevel::Tested,
                         required: true,
                         decided_at: Some(ts("2026-12-05T09:00:00Z")),
                     },
@@ -217,6 +229,9 @@ mod tests {
                         },
                         builds: ProtectionLevel::Missing {
                             reason: "no pasta".into(),
+                        },
+                        runs: ProtectionLevel::Partial {
+                            limit: "unbounded".into(),
                         },
                         required: false,
                         decided_at: None,
@@ -232,11 +247,13 @@ mod tests {
                 "testing_only": false, "unprotected": false,
                 "protections": [
                     {"name": "fs_isolation", "instances": {"state": "tested"},
-                     "builds": {"state": "derived", "from": "own user"}, "required": true,
+                     "builds": {"state": "derived", "from": "own user"},
+                     "runs": {"state": "tested"}, "required": true,
                      "decided_at": "2026-12-05T09:00:00.000Z"},
                     {"name": "network_policy",
                      "instances": {"state": "pending", "reason": "not probed yet"},
-                     "builds": {"state": "missing", "reason": "no pasta"}, "required": false}
+                     "builds": {"state": "missing", "reason": "no pasta"},
+                     "runs": {"state": "partial", "limit": "unbounded"}, "required": false}
                 ],
                 "established_at": "2026-12-05T10:00:00.000Z",
                 "spaces": 3, "instances": 2, "publishers": []
@@ -263,6 +280,8 @@ mod tests {
         assert_eq!(info.protections.len(), 1);
         assert_eq!(info.protections[0].name, Protection::FsIsolation);
         assert_eq!(info.protections[0].instances, ProtectionLevel::Unknown);
+        // A Hub from before the runs' column (C139(2)) sends none.
+        assert_eq!(info.protections[0].runs, ProtectionLevel::Unknown);
         assert_eq!(BackendState::parse("unknown"), None);
         assert!(serde_json::from_value::<SetBackendState>(json!({"state": "draining"})).is_err());
     }

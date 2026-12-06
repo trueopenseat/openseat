@@ -309,6 +309,10 @@ impl DynBackend for SocketBackend {
     fn images(&self) -> BoxFuture<'_, Result<Vec<FoundImage>>> {
         self.inner.images()
     }
+
+    fn unreadable_notes(&self) -> BoxFuture<'_, Vec<String>> {
+        self.inner.unreadable_notes()
+    }
 }
 
 /// Environments are the wrapped backend's: nothing of a socket is in them.

@@ -374,13 +374,10 @@ struct Last {
 /// keyed by [`half`]: also the `decided_at` of a recorded check.
 pub type DecidedAt = std::collections::BTreeMap<String, i64>;
 
-/// The key of a protection's state for instances or for builds.
-pub fn half(protection: openseat_exec::Protection, builds: bool) -> String {
-    format!(
-        "{}.{}",
-        protection.as_str(),
-        if builds { "builds" } else { "instances" }
-    )
+/// The key of a protection's state for one work: instances, builds or
+/// runs (C139(2)).
+pub fn half(protection: openseat_exec::Protection, work: openseat_exec::Work) -> String {
+    format!("{}.{}", protection.as_str(), work.as_str())
 }
 
 /// The reason a protection is held missing when the last recorded check
@@ -428,10 +425,9 @@ impl Decided {
             let Some(before) = last.caps.report(report.protection) else {
                 continue;
             };
-            for (state, was) in [
-                (&mut report.instances, &before.instances),
-                (&mut report.builds, &before.builds),
-            ] {
+            for work in openseat_exec::Work::ALL {
+                let was = before.of(work);
+                let state = report.of_mut(work);
                 if weaker(state, was) {
                     *state = was.clone();
                 }
@@ -446,12 +442,12 @@ impl Decided {
         &self,
         name: &str,
         protection: openseat_exec::Protection,
-        builds: bool,
+        work: openseat_exec::Work,
     ) -> Option<i64> {
         let decided = self.by_backend.lock().unwrap_or_else(|e| e.into_inner());
         decided
             .get(name)
-            .and_then(|last| last.at.get(&half(protection, builds)).copied())
+            .and_then(|last| last.at.get(&half(protection, work)).copied())
     }
 
     /// The last decided state of `name` as it would be after a probe that
@@ -466,9 +462,9 @@ impl Decided {
         };
         let mut at = last.map(|last| last.at.clone()).unwrap_or_default();
         for report in &live.protections {
-            for (builds, state) in [(false, &report.instances), (true, &report.builds)] {
-                if !matches!(state, openseat_exec::Established::Pending { .. }) {
-                    at.insert(half(report.protection, builds), now);
+            for work in openseat_exec::Work::ALL {
+                if !matches!(report.of(work), openseat_exec::Established::Pending { .. }) {
+                    at.insert(half(report.protection, work), now);
                 }
             }
         }
@@ -504,13 +500,13 @@ impl Decided {
             let Some(old) = before.caps.report(report.protection) else {
                 continue;
             };
-            for (builds, state, was) in [
-                (false, &mut report.instances, &old.instances),
-                (true, &mut report.builds, &old.builds),
-            ] {
+            for work in openseat_exec::Work::ALL {
+                let was = old.of(work);
+                let protection = report.protection;
+                let state = report.of_mut(work);
                 if weaker(state, was) {
                     *state = was.clone();
-                    let key = half(report.protection, builds);
+                    let key = half(protection, work);
                     match before.at.get(&key) {
                         Some(at) => kept.at.insert(key, *at),
                         None => kept.at.remove(&key),
@@ -542,9 +538,9 @@ pub fn read_record(check: &ProtectionCheck) -> Result<(Capabilities, DecidedAt),
         at = serde_json::from_value(kept).map_err(|e| e.to_string())?;
     } else {
         for report in &caps.protections {
-            for (builds, state) in [(false, &report.instances), (true, &report.builds)] {
-                if !matches!(state, openseat_exec::Established::Pending { .. }) {
-                    at.insert(half(report.protection, builds), check.checked_at);
+            for work in openseat_exec::Work::ALL {
+                if !matches!(report.of(work), openseat_exec::Established::Pending { .. }) {
+                    at.insert(half(report.protection, work), check.checked_at);
                 }
             }
         }
@@ -581,6 +577,7 @@ pub fn untrusted(kind: &str) -> Capabilities {
             protection,
             instances: missing.clone(),
             builds: missing.clone(),
+            runs: missing.clone(),
         })
         .collect(),
         ..Capabilities::uniform(kind, &Established::pending(UNREADABLE_RECORD))
@@ -597,11 +594,10 @@ pub fn merged(live: &Capabilities, last: &Capabilities) -> Capabilities {
         let Some(before) = last.report(report.protection) else {
             continue;
         };
-        if !decided(&report.instances) && decided(&before.instances) {
-            report.instances = before.instances.clone();
-        }
-        if !decided(&report.builds) && decided(&before.builds) {
-            report.builds = before.builds.clone();
+        for work in openseat_exec::Work::ALL {
+            if !decided(report.of(work)) && decided(before.of(work)) {
+                *report.of_mut(work) = before.of(work).clone();
+            }
         }
     }
     caps
@@ -1053,12 +1049,19 @@ mod tests {
         decided.take("b", caps, at);
         let (caps, at) = decided.next("b", &pending, 200);
         assert_eq!(
-            at.get(&half(Protection::DistinctIdentity, false)),
+            at.get(&half(
+                Protection::DistinctIdentity,
+                openseat_exec::Work::Instances
+            )),
             Some(&100)
         );
         decided.take("b", caps.clone(), at.clone());
         assert_eq!(
-            decided.decided_at("b", Protection::DistinctIdentity, true),
+            decided.decided_at(
+                "b",
+                Protection::DistinctIdentity,
+                openseat_exec::Work::Builds
+            ),
             Some(100)
         );
         // As recorded at 200 and read at the next start.
@@ -1080,7 +1083,7 @@ mod tests {
         };
         let (_, read_at) = read_record(&older).unwrap();
         assert_eq!(
-            read_at.get(&half(Protection::FsIsolation, true)),
+            read_at.get(&half(Protection::FsIsolation, openseat_exec::Work::Builds)),
             Some(&200)
         );
     }
