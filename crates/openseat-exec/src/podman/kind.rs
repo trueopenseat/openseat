@@ -83,6 +83,28 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::UnixStream;
 
+/// How long a start waits for Podman to name the conmon pid and the cgroup
+/// of a container it reports running, before the sources of liveness are
+/// tested on what it shows (C134(1)), and how often it asks.
+const PROOFS_WAIT: Duration = Duration::from_secs(5);
+const PROOFS_STEP: Duration = Duration::from_millis(100);
+
+/// Whether Podman reports the container running, by its status and its
+/// flag both.
+fn runs_now(found: &ContainerInspect) -> bool {
+    found.state.running == Some(true) && found.state.status.as_deref() == Some("running")
+}
+
+/// Whether Podman names a conmon pid and a cgroup for the container.
+fn has_proofs(found: &ContainerInspect) -> bool {
+    found.state.conmon_pid.is_some_and(|pid| pid > 0)
+        && found
+            .state
+            .cgroup_path
+            .as_deref()
+            .is_some_and(|p| !p.is_empty())
+}
+
 /// The kind's name.
 pub const KIND: &str = "podman";
 
@@ -1856,8 +1878,18 @@ impl PodmanBackend {
     /// liveness was tested yet (the record was taken and nothing ran),
     /// the sources tested on it (C134(1)): with none the start fails and
     /// the backend starts nothing more.
+    ///
+    /// The sources are tested only on a container that Podman reports
+    /// running, and the verdict is kept only when Podman still reports it
+    /// running after the test. A container that ended before or during the
+    /// test (a run that exits at once) proves nothing either way: Podman
+    /// names no conmon pid and no cgroup for it, and its conmon may be gone
+    /// from `/proc`. The sources then stay untested, and the next start
+    /// tests them. A running container whose conmon pid or cgroup Podman
+    /// does not name yet is asked again, within [`PROOFS_WAIT`]; past it,
+    /// the sources are tested on what it shows, and refuse as before.
     async fn after_start(&self, live: &Live, name: &str, id: &str) -> Result<()> {
-        let found = match live.client.inspect(id).await {
+        let mut found = match live.client.inspect(id).await {
             Ok(found) => found,
             Err(e) => return Err(self.api_error("the started container cannot be inspected", &e)),
         };
@@ -1865,8 +1897,45 @@ impl PodmanBackend {
         if lock(&self.state).sources.is_some() {
             return Ok(());
         }
+        let deadline = tokio::time::Instant::now() + PROOFS_WAIT;
+        loop {
+            if !runs_now(&found) {
+                tracing::info!(
+                    backend = %self.name(),
+                    container = name,
+                    "the sources of liveness are not tested on a container that no longer \
+                     runs; the next start tests them"
+                );
+                return Ok(());
+            }
+            if has_proofs(&found) || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(PROOFS_STEP).await;
+            found = match live.client.inspect(id).await {
+                Ok(found) => found,
+                Err(e) => {
+                    return Err(self.api_error("the started container cannot be inspected", &e));
+                }
+            };
+        }
         let (sources, why) =
             self.sources_on(&found, live.runtime.0, live.manager_cgroup.as_deref());
+        // What the test read is a proof only of a container that still ran
+        // when it was read.
+        match live.client.inspect(id).await {
+            Ok(again) if runs_now(&again) => {}
+            Ok(_) => {
+                tracing::info!(
+                    backend = %self.name(),
+                    container = name,
+                    "the container ended while the sources of liveness were tested; the next \
+                     start tests them"
+                );
+                return Ok(());
+            }
+            Err(e) => return Err(self.api_error("the started container cannot be inspected", &e)),
+        }
         lock(&self.state).sources = Some(sources);
         if sources.none() {
             return Err(Refusal::Refused(lifetime::unseen_text(&sources, &why))

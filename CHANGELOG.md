@@ -7980,6 +7980,26 @@ point; these are the ones of the lease and the work gate.
   the counts that tell them apart); CUJ-HUB 17 checks passed; MOVE 15
   passed; the earlier sections passed in the run before.
 
+### Stage 4, piece 4.3-L: the sources of liveness are tried on a running container
+
+- Fixed: on a Hub that took its stored record with nothing running, the
+  `podman` kind tried its sources of liveness on the first container it
+  started, also when that container had already ended. A run that exits
+  at once has, in Podman's inspect, no conmon pid and no cgroup; the
+  kind found no source, failed the run's start (the run was recorded
+  `lost` and not tried again, though it had run) and refused every later
+  start of that backend until the Hub restarted. Seen on the hosted
+  aarch64 job (`e2e_jobs`, a run that exits with 1 started before a
+  run that sleeps). The sources are now tried only while Podman reports
+  the container running, and the verdict is kept only when it still
+  runs after the test; an ended container leaves them for the next
+  start. A running container whose conmon pid or cgroup Podman does not
+  name yet is asked again for up to 5 seconds; past that the sources are
+  tried on what it shows and refuse as before.
+- The fake runtime of the tests answers, for an ended run's container,
+  no conmon pid and no cgroup when asked to, and can name them late;
+  `the_sources_are_tested_only_on_a_container_that_runs` covers both.
+
 ### Stage 4, piece 4.3-L: the review's fixes (C145(3), C145(4))
 
 - What the neutral suite leaves out on `podman` is a fixed list in

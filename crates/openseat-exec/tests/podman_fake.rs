@@ -220,6 +220,13 @@ struct Knobs {
     create_404_role: Option<&'static str>,
     /// Every `tag` of an image answers 500 (C145(2)).
     tag_fails: bool,
+    /// A run's container has ended already when its start answers, and
+    /// its inspect, as Podman's of an ended container, names no conmon pid
+    /// and no cgroup.
+    run_ended_at_start: bool,
+    /// The first so many inspects of a running run's container name no
+    /// conmon pid and no cgroup yet, as of a runtime that fills them late.
+    proofs_late: usize,
 }
 
 /// The host's architecture in the runtime's words.
@@ -263,6 +270,8 @@ impl Default for Knobs {
             maint_delay_from: 1,
             list_fails_for: None,
             run_exits: Some(0),
+            run_ended_at_start: false,
+            proofs_late: 0,
             run_socket_reached: false,
             run_writes_outside: false,
             run_writes: b"hello from the run\n".to_vec(),
@@ -1079,6 +1088,21 @@ impl Fake {
                                     CONMON
                                 });
                                 found["State"]["CgroupPath"] = json!(scope_of(&c.id));
+                                if c.role() == "run" {
+                                    // Podman's inspect of an ended container names
+                                    // neither; a runtime that fills them late names
+                                    // neither at first.
+                                    let late = running && {
+                                        let mut k = knobs.lock().unwrap();
+                                        let late = k.proofs_late > 0;
+                                        k.proofs_late = k.proofs_late.saturating_sub(1);
+                                        late
+                                    };
+                                    if late || (!running && knobs_now.run_ended_at_start) {
+                                        found["State"]["ConmonPid"] = json!(0);
+                                        found["State"]["CgroupPath"] = json!("");
+                                    }
+                                }
                                 found["State"]["ExitCode"] = json!(c.exit_code);
                                 found["State"]["OOMKilled"] = json!(c.oom);
                                 if let Some(at) = &c.started_at {
@@ -1221,6 +1245,17 @@ impl Fake {
                                                 ));
                                                 scope(&id, Some(true), knobs_now.scopes_hidden);
                                                 run_id = Some(id.clone());
+                                                if knobs_now.run_ended_at_start {
+                                                    c2.status = "exited".into();
+                                                    c2.exit_code = knobs_now.run_exits.unwrap_or(0);
+                                                    c2.finished_at =
+                                                        Some(rfc3339(std::time::SystemTime::now()));
+                                                    scope(
+                                                        &id,
+                                                        Some(false),
+                                                        knobs_now.scopes_hidden,
+                                                    );
+                                                }
                                             }
                                             // The self-test writes its answer
                                             // to its `--out` (4.3-G).
@@ -3255,6 +3290,71 @@ async fn a_hub_that_sees_no_source_of_liveness_is_refused() {
             .unwrap_or_default()
             .contains("decided from: the container's cgroup"),
     );
+}
+
+/// [C134(1)] A Hub that took its record, with nothing running, tests its
+/// sources of liveness at the next start. A run that has ended when its
+/// start answers proves nothing: Podman names no conmon pid and no cgroup
+/// for an ended container. Before the fix the kind tested the sources on
+/// it, found none, failed the run's start (recorded lost) and refused
+/// every start after it; seen on the hosted aarch64 job with a run that
+/// exits at once. Now the sources stay untested, and the next start tests
+/// them on a container that runs, waiting within a bound for the conmon
+/// pid and the cgroup Podman fills late. Mutations caught: the sources
+/// tested on an ended container (the first run fails), and no wait for
+/// late proofs (the second run fails and the backend refuses).
+#[tokio::test]
+async fn the_sources_are_tested_only_on_a_container_that_runs() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let first = place.backend();
+    let caps = first.establish().await.unwrap();
+    let last = LastEstablished {
+        hub_version: openseat_types::VERSION.to_owned(),
+        kind_version: first.kind_version(),
+        capabilities: caps,
+    };
+    drop(first);
+    let second = place.backend();
+    assert!(!second.establish_needed(Some(last)).await);
+    let caps = second.establish().await.unwrap();
+    let note = caps.note.unwrap_or_default();
+    assert!(!note.contains("decided from"), "untested yet: {note}");
+
+    // A run that has ended when its start answers.
+    place.fake.set(|k| {
+        k.run_ended_at_start = true;
+        k.run_exits = Some(1);
+    });
+    let ended = run_spec(&place, &["/bin/sh", "-c", "exit 1"]);
+    second
+        .start_run(ended.clone())
+        .await
+        .expect("a run that ended at once proves nothing and is not refused");
+    let note = second.capabilities().note.unwrap_or_default();
+    assert!(!note.contains("decided from"), "still untested: {note}");
+
+    // A run that runs, whose proofs Podman names only at the third look.
+    place.fake.set(|k| {
+        k.run_ended_at_start = false;
+        k.run_exits = None;
+        k.proofs_late = 2;
+    });
+    let running = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    second
+        .start_run(running.clone())
+        .await
+        .expect("the proofs named late are waited for");
+    let note = second.capabilities().note.unwrap_or_default();
+    assert!(
+        note.contains("decided from: ") && note.contains("the container's cgroup"),
+        "tested on the running run: {note}"
+    );
+    // The backend goes on starting.
+    let more = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    second.start_run(more).await.unwrap();
 }
 
 /// [C134(2), C134(9)] The installation id is kept with the Hub's data,
