@@ -745,3 +745,48 @@ impl Target for SqliteImport {
         Ok(digester.finish())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    /// C61(7): the rename puts the file in place only where nothing is;
+    /// what is there stays as it was, and so does the file to move.
+    #[test]
+    fn the_rename_replaces_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("hub.db.copying");
+        let to = dir.path().join("hub.db");
+        std::fs::write(&from, b"new").unwrap();
+        std::fs::write(&to, b"there before").unwrap();
+        let e = rename_no_replace(&from, &to).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&to).unwrap(), b"there before");
+        assert_eq!(std::fs::read(&from).unwrap(), b"new");
+        std::fs::remove_file(&to).unwrap();
+        rename_no_replace(&from, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        assert!(!from.exists());
+    }
+
+    /// C61(5): the new database is private, and its directory's owner's,
+    /// whoever makes it. The hand-over to another owner needs root.
+    #[test]
+    fn the_new_file_is_private_and_the_directory_owner_s() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = rustix::process::geteuid().is_root();
+        if root {
+            std::os::unix::fs::chown(dir.path(), Some(65534), Some(65534)).unwrap();
+        }
+        let file = dir.path().join("hub.db.copying");
+        make_private_file(&file).unwrap();
+        let meta = std::fs::metadata(&file).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        let owner = std::fs::metadata(dir.path()).unwrap();
+        assert_eq!((meta.uid(), meta.gid()), (owner.uid(), owner.gid()));
+        if !root {
+            eprintln!("skipped in part: the hand-over to another owner needs root");
+        }
+    }
+}
