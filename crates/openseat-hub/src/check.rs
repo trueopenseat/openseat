@@ -144,15 +144,6 @@ async fn postgres_lines(
         }
     };
     let _ = writeln!(out, "database: {}", settings.describe());
-    // A Hub with this configuration refuses to start (C48, C51).
-    if let Err(why) = crate::database::refuse_on_postgres(
-        config::layout(config).data_dir(),
-        &config.database,
-        true,
-    ) {
-        let _ = writeln!(out, "  MOVED: {why}");
-        *problems += 1;
-    }
     let store = match PgStore::open_with(&settings, crate::state::now_ms(), Migrations::None).await
     {
         Ok(store) => store,
@@ -163,6 +154,19 @@ async fn postgres_lines(
             return Err(why);
         }
     };
+    // A Hub with this configuration refuses to start, or settles a
+    // pending marker first, as the line says (C48, C51, C61(2), C61(4)).
+    if let Err(why) = crate::database::refuse_postgres_database(
+        &store,
+        config::layout(config).data_dir(),
+        &config.database,
+        false,
+    )
+    .await
+    {
+        let _ = writeln!(out, "  MOVED: {why}");
+        *problems += 1;
+    }
     let report = match store.server_report().await {
         Ok(report) => report,
         Err(e) => {
