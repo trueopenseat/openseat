@@ -247,8 +247,15 @@ async fn open_postgres(
             .map_err(|e| store_refusal(&e))?;
         if peek.tables {
             // A database its installation left, before anything is written
-            // to it, the lease included (C61(2)).
-            refuse_left(store.left().await.map_err(|e| store_refusal(&e))?)?;
+            // to it, the lease included (C61(2)); unless this Hub settles
+            // the pending marker of the copy back that marked it, under the
+            // lease: it then refuses below, with the marker gone.
+            let settling_back = settles
+                && matches!(moved(data_dir), Ok(Moved::Pending(to))
+                    if to.way == Way::ToSqlite && to.names(&settings));
+            if !settling_back {
+                refuse_left(store.left().await.map_err(|e| store_refusal(&e))?)?;
+            }
             // Read before the lease is taken, so that a data directory of
             // another installation displaces no holder (C59(4)). During a
             // `db copy` into the schema its id is the one its migrations
@@ -988,6 +995,27 @@ async fn keep_installation(store: &HubStore, data_dir: &Path) -> Result<(), Stri
     }
 }
 
+/// Gives a file just made in a data directory to the directory's owner,
+/// where this process may: a marker that `db copy` writes as root stays
+/// readable by the Hub's own user (C61(5)). Best effort: a user who is not
+/// root keeps its own files, which it made in a directory it may write.
+fn give_to_directory_owner(made: &std::fs::File, file: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let Some(dir) = file.parent() else { return };
+    let (Ok(owner), Ok(mine)) = (std::fs::metadata(dir), made.metadata()) else {
+        return;
+    };
+    if (owner.uid(), owner.gid()) != (mine.uid(), mine.gid())
+        && let Err(e) = std::os::unix::fs::fchown(made, Some(owner.uid()), Some(owner.gid()))
+    {
+        tracing::debug!(
+            "{} is left to its maker; it cannot be given to the owner of {}: {e}",
+            file.display(),
+            dir.display()
+        );
+    }
+}
+
 /// Writes `text` into `file` for its owner alone, whole or not at all: a
 /// file beside it, synced, then renamed over it (C56).
 pub(crate) fn write_private(file: &Path, text: &str) -> Result<(), String> {
@@ -1008,6 +1036,7 @@ pub(crate) fn write_private(file: &Path, text: &str) -> Result<(), String> {
         .mode(0o600)
         .open(&beside)
         .map_err(failed)?;
+    give_to_directory_owner(&out, file);
     out.write_all(text.as_bytes()).map_err(failed)?;
     out.sync_all().map_err(failed)?;
     drop(out);
@@ -1253,6 +1282,28 @@ mod tests {
             compare_installation(None, &peek(false, None), dir),
             Ok(None)
         );
+    }
+
+    /// C61(5): a marker written by root in a data directory of another
+    /// user is that user's, so that the Hub can read it; a user who is not
+    /// root keeps its own (best effort). The test of the first needs root.
+    #[test]
+    fn a_marker_is_given_to_the_owner_of_the_data_directory() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = rustix::process::geteuid().is_root();
+        if root {
+            std::os::unix::fs::chown(dir.path(), Some(65534), Some(65534)).unwrap();
+        }
+        let marker = dir.path().join(MOVED_MARKER);
+        write_private(&marker, "state = \"final\"\n").unwrap();
+        let meta = std::fs::metadata(&marker).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        let owner = std::fs::metadata(dir.path()).unwrap();
+        assert_eq!((meta.uid(), meta.gid()), (owner.uid(), owner.gid()));
+        if !root {
+            eprintln!("skipped in part: the hand-over to another owner needs root");
+        }
     }
 
     /// L-3: written whole by a rename, for its owner alone; an empty file
