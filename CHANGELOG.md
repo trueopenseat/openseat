@@ -8089,3 +8089,13 @@ point; these are the ones of the lease and the work gate.
 - An undo that ended on a later try says so in the rebuild's reason, no
   longer that the Hub stopped. MOVE-FAIL-TAKE-SYSTEMD says when the test
   removed its directory in plain words.
+- A Hub that let go of its runs no longer stops a run that is cancelled
+  after that (C136(2)). The look at a going run asked whether the Hub had
+  let go before it read whether the run was cancelled, so a cancel made
+  between the two was carried out by this Hub. The look now asks again
+  after the read, right before each stop, and so does the stop that a
+  cancel starts in the background. Hosted CI showed it as a rare failure
+  of `a_cancel_after_the_hub_let_go_of_its_runs_is_carried_out_by_the_next_hub`.
+  The new test `a_look_that_reads_a_cancel_made_after_the_release_stops_nothing`
+  holds the look's read at the test store (`Faulty::hold`), so it reaches
+  that moment every time.
