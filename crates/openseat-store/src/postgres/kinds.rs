@@ -177,6 +177,7 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Kind::R,
         Guard::First(leases::RELEASE_LEASE),
     ),
+    ("mark_left", Kind::R, Guard::First(leases::MARK_LEFT)),
     // events.rs
     (
         "insert_events",

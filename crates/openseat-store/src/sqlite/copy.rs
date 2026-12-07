@@ -369,6 +369,76 @@ fn sync_dir(path: &Path) {
 /// Where a copy back makes the database before it is put in place.
 const BUILDING: &str = ".copying";
 
+fn unavailable(what: &Path, e: impl std::fmt::Display) -> CopyError {
+    CopyError::Store(StoreError::Unavailable(format!("{}: {e}", what.display())))
+}
+
+/// Makes `path` empty, mode 0600, owned by the owner of its directory
+/// (C61(5)). Refused when it cannot be given to that owner: the command
+/// runs as root, or as the owner.
+fn make_private_file(path: &Path) -> Result<(), CopyError> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| unavailable(path, e))?;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let owner = std::fs::metadata(dir).map_err(|e| unavailable(dir, e))?;
+    let made = file.metadata().map_err(|e| unavailable(path, e))?;
+    if (made.uid(), made.gid()) != (owner.uid(), owner.gid())
+        && let Err(e) = std::os::unix::fs::fchown(&file, Some(owner.uid()), Some(owner.gid()))
+    {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(CopyError::Refused(format!(
+            "the new database must belong to the owner of {} (user id {}), as the Hub's own \
+             files do, and cannot be given to it ({e}). Run the copy back as that user, or as \
+             root",
+            dir.display(),
+            owner.uid()
+        )));
+    }
+    Ok(())
+}
+
+/// Renames `from` to `to`, failing with `AlreadyExists` when something is
+/// at `to`. On a file system without such a rename: a hard link, which
+/// fails the same way, then the old name removed.
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use rustix::io::Errno;
+    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
+            std::fs::hard_link(from, to)?;
+            std::fs::remove_file(from)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The SHA-256 of a whole file, in hex: what names the database a copy
+/// back made, in its pending marker (C61(8)).
+pub fn file_sha256(path: &Path) -> std::io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 16];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
 /// The place of a new SQLite database that a copy back fills (stage 5,
 /// piece 5.1-D2; C51), held by the lock a Hub takes on it, so that no Hub
 /// opens it until the copy is over.
@@ -421,6 +491,11 @@ impl SqliteTarget {
         for suffix in SIDE_FILES {
             remove_if_there(&beside(&building, suffix))?;
         }
+        // Made here, private and the data directory owner's, before SQLite
+        // opens it: SQLite would make it with the mask and the user of
+        // whoever runs the command, and gives its side files the mode of
+        // the database (C61(5)).
+        make_private_file(&building)?;
         let options = SqliteConnectOptions::new()
             .filename(&building)
             .create_if_missing(true)
@@ -499,20 +574,32 @@ impl SqliteTarget {
                 "the copy was not committed, and is not put in place".to_owned(),
             ));
         }
+        let appeared = |what: &Path| {
+            CopyError::Refused(format!(
+                "{} appeared while the copy ran; nothing was put in place",
+                what.display()
+            ))
+        };
         let in_the_way = self.in_the_way();
         if !in_the_way.is_empty() {
             import.abandon().await;
-            return Err(CopyError::Refused(format!(
-                "{} appeared while the copy ran; nothing was put in place",
-                in_the_way[0].display()
-            )));
+            return Err(appeared(&in_the_way[0]));
         }
-        if let Err(e) = std::fs::rename(&import.building, &self.path) {
-            import.abandon().await;
-            return Err(CopyError::Store(StoreError::Unavailable(format!(
-                "the copy could not be put in place at {}: {e}",
-                self.path.display()
-            ))));
+        // A rename that fails when a file is at the path, not a look
+        // followed by a rename (C61(7)).
+        match rename_no_replace(&import.building, &self.path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                import.abandon().await;
+                return Err(appeared(&self.path));
+            }
+            Err(e) => {
+                import.abandon().await;
+                return Err(CopyError::Store(StoreError::Unavailable(format!(
+                    "the copy could not be put in place at {}: {e}",
+                    self.path.display()
+                ))));
+            }
         }
         sync_dir(&self.path);
         Ok(())
@@ -587,6 +674,11 @@ impl SqliteImport {
             })?;
         self.committed = true;
         Ok(())
+    }
+
+    /// The SHA-256 of the committed file, which the pending marker names.
+    pub fn sha256(&self) -> Result<String, CopyError> {
+        file_sha256(&self.building).map_err(|e| unavailable(&self.building, e))
     }
 
     /// Rolls back, closes, and removes the file being made.
