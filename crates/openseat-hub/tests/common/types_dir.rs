@@ -40,23 +40,24 @@ fn refused(base: &Path, uid: u32) -> Option<String> {
 ///
 /// For root: below `/run`, which belongs to root; the build directory
 /// may belong to the user who started the build, whom a Hub of root
-/// rightly does not trust. For the neutral suite on the systemd or the
-/// podman backend (`OPENSEAT_TEST_BACKEND=systemd` or `podman`): below the
-/// directory `scripts/host-tests.sh` or `tests/research/podman-43f.sh`
-/// makes for the Hub's user, since the build directory there is another
-/// user's. For another user: beside the test
+/// rightly does not trust. For the neutral suite on the systemd backend
+/// (`OPENSEAT_TEST_BACKEND=systemd`): below `/run/openseat-test-types`,
+/// which `scripts/host-tests.sh` makes for the Hub's user, since the build
+/// directory there is another user's; on the podman backend: below
+/// `/run/openseat-podman-test-types`, which `tests/research/podman-43f.sh`
+/// makes, a directory of its own so that the two scripts never remove
+/// each other's. For another user: beside the test
 /// program. If a directory above that belongs to a third user or is open
 /// to others, the test fails and says which.
 pub fn new() -> tempfile::TempDir {
     let uid = rustix::process::getuid().as_raw();
-    let systemd = matches!(
-        std::env::var("OPENSEAT_TEST_BACKEND").as_deref(),
-        Ok("systemd" | "podman")
-    );
+    let backend = std::env::var("OPENSEAT_TEST_BACKEND");
     let base = if uid == 0 {
         Path::new("/run").to_path_buf()
-    } else if systemd {
+    } else if backend.as_deref() == Ok("systemd") {
         Path::new("/run/openseat-test-types").to_path_buf()
+    } else if backend.as_deref() == Ok("podman") {
+        Path::new("/run/openseat-podman-test-types").to_path_buf()
     } else {
         std::env::current_exe()
             .expect("the test program has a path")

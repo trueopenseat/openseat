@@ -1370,6 +1370,9 @@ NEUTRAL_FILES=(e2e_fastapi e2e_sessions e2e_per_user e2e_jobs e2e_hub_socket e2e
 # The longest one test of the neutral suite may take, and the longest the
 # test of CUJ-C3 may take, in seconds. Bounds, not expectations.
 NEUTRAL_LIMIT=1500
+# The directory of content types of the neutral suite's tests
+# (tests/common/types_dir.rs).
+NEUTRAL_TYPES=/run/openseat-podman-test-types
 CUJ_LIMIT=3000
 # Bounds of the builds, in seconds.
 BUILD_LIMIT=3600
@@ -1597,8 +1600,14 @@ s_NEUTRAL() {
   write_tests_config "$NEUTRAL_DATA" "$NEUTRAL_CONFIG" "default=$NEUTRAL_IMAGE"
   install -d -m 0700 -o "$HUB" -g "$HUB" "$WORK/neutral-home"
   # Where the tests put a directory of content types the Hub accepts
-  # (tests/common/types_dir.rs), as scripts/host-tests.sh makes it.
-  install -d -m 0755 -o "$HUB" -g "$HUB" /run/openseat-test-types
+  # (tests/common/types_dir.rs): a name of its own, not the one of
+  # scripts/host-tests.sh, made only when absent and removed only when
+  # this run made it.
+  local types_made=0
+  if [ ! -e "$NEUTRAL_TYPES" ]; then
+    install -d -m 0755 -o "$HUB" -g "$HUB" "$NEUTRAL_TYPES"
+    types_made=1
+  fi
   local file bin test log rc since n=0 failed=0 left=0 line row what
   local seen=$WORK/neutral-left-seen.txt
   : > "$seen"
@@ -1683,7 +1692,9 @@ s_NEUTRAL() {
   fi
   res NEUTRAL INFO "$((n - left)) tests run ($failed failed), $left left out whole"
   remove_installation_containers "$NEUTRAL_DATA" NEUTRAL-CLEAN
-  rm -rf /run/openseat-test-types
+  if [ "$types_made" = 1 ]; then
+    rm -rf "$NEUTRAL_TYPES"
+  fi
 }
 
 # The images of CUJ: built here FROM the test image, never pulled.
