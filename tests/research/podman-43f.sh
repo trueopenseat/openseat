@@ -1741,27 +1741,15 @@ grant_tree() {
   done
   for dir in "${parents[@]}" "$ROOT"; do
     if ! sudo -u "$HUB" test -x "$dir" 2> /dev/null; then
-      if setfacl -m "u:$HUB:x" "$dir" 2> "$WORK/grant.err"; then
-        TREE_GRANTED+=("$dir")
-      else
-        res TREE FAIL "the Hub's user cannot pass $dir and no access entry could be added: $(tr '\n' ' ' < "$WORK/grant.err")"
-        return
-      fi
+      echo "the Hub's user ($HUB) cannot pass $dir"
+      return 0
     fi
   done
-  if [ ${#TREE_GRANTED[@]} -gt 0 ]; then
-    res TREE INFO "the Hub's user may pass ${TREE_GRANTED[*]} for this run (an access entry each, taken back at the end)"
-  fi
   if ! sudo -u "$HUB" test -r "$ROOT/Cargo.toml"; then
-    res TREE FAIL "the Hub's user cannot read the checkout ($ROOT/Cargo.toml) after the grant"
+    echo "the Hub's user ($HUB) cannot read $ROOT/Cargo.toml"
+    return 0
   fi
-}
-ungrant_tree() {
-  local dir
-  for dir in "${TREE_GRANTED[@]}"; do
-    setfacl -x "u:$HUB" "$dir" 2> /dev/null
-  done
-  TREE_GRANTED=()
+  return 1
 }
 
 sections=("$@")
@@ -1775,14 +1763,16 @@ s_BUILD
 s_SETUP
 case " ${sections[*]} " in
   *" NEUTRAL "* | *" CUJ "* | *" MOVE "*)
-    trap ungrant_tree EXIT
-    grant_tree
+    if why=$(tree_unreachable); then
+      res TREE FAIL "NEUTRAL, CUJ and MOVE run the Hub's tests as the Hub's user, who must reach the checkout $ROOT, and $why. This script changes no access of the machine: put the checkout where that user can reach it (every directory above it passable by others, as a directory root made outside any home with mode 0755), then run again"
+      rm -rf "$WORK"
+      exit 1
+    fi
     ;;
 esac
 for s in "${sections[@]}"; do
   case $s in BUILD | SETUP) continue ;; esac
   "s_$s"
 done
-ungrant_tree
 rm -rf "$WORK"
 exit "$FAILED"

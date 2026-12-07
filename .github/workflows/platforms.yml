@@ -45,6 +45,9 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Install Python 3.13
         run: sudo env UV_PYTHON_INSTALL_DIR=/opt/openseat-python "$HOME/.local/bin/uv" python install 3.13
+      # Every user may then list and read the runner's home: acceptable
+      # only because a hosted runner is discarded after the job. The test
+      # script itself changes no access (C145(4)).
       - name: Let other users into the checkout
         run: chmod o+rx "$HOME" "$HOME/work" "$HOME/work/openseat" "$GITHUB_WORKSPACE"
       - name: The podman kind's tests
