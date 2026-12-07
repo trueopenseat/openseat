@@ -1465,6 +1465,10 @@ write_tests_config() {
   local data=$1 config=$2 image name ref
   shift 2
   install -d -m 0700 -o "$HUB" -g "$HUB" "$data" "$KEYS"
+  # The mark of a data directory the tests may empty
+  # (TEST_DATA_MARKER, tests/common/mod.rs): root's, so the Hub's user
+  # cannot make it elsewhere.
+  install -m 0644 -o root -g root /dev/null "$data/.openseat-test-data"
   install -d -m 0755 "$WORK/bin"
   install -m 0755 "$HOST_UV" "$WORK/bin/uv"
   cat > "$config" <<EOF

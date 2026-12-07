@@ -489,9 +489,16 @@ fn neutral_host() -> HubConfig {
     host
 }
 
+/// The file that marks a data directory as one the tests on `podman` may
+/// empty: `tests/research/podman-43f.sh` writes it, as root, into each data
+/// directory it makes. A data directory without it is never emptied,
+/// whoever owns it: an installation's is not the tests' to wipe.
+pub const TEST_DATA_MARKER: &str = ".openseat-test-data";
+
 /// The configuration `OPENSEAT_HOST_CONFIG` names, for a neutral test on
 /// the `podman` backend, after checking that this test runs as the Hub's
-/// user, the owner of the data directory it names.
+/// user, the owner of the data directory it names, and that the directory
+/// holds the marker [`TEST_DATA_MARKER`], a regular file of root's.
 fn neutral_podman_host() -> (HubConfig, toml::Table) {
     let path = std::env::var_os("OPENSEAT_HOST_CONFIG")
         .map(PathBuf::from)
@@ -524,6 +531,17 @@ fn neutral_podman_host() -> (HubConfig, toml::Table) {
         "on {BACKEND_VARIABLE}=podman a test runs as the Hub's user, the owner of the data \
          directory (user id {owner}); use `tests/research/podman-43f.sh NEUTRAL`"
     );
+    let marker = host.server.data_dir.join(TEST_DATA_MARKER);
+    let marked = std::fs::symlink_metadata(&marker)
+        .is_ok_and(|meta| meta.file_type().is_file() && meta.uid() == 0);
+    assert!(
+        marked,
+        "on {BACKEND_VARIABLE}=podman the tests empty the data directory {}, and do so only when \
+         it holds {TEST_DATA_MARKER}, a regular file of root's that \
+         `tests/research/podman-43f.sh` writes into the data directories it makes; this one \
+         has none, so it may be an installation's and is left as it is",
+        host.server.data_dir.display()
+    );
     (host, table)
 }
 
@@ -535,12 +553,14 @@ fn neutral_podman_host() -> (HubConfig, toml::Table) {
 /// containers belong to the host's runtime and outlive a test, as they
 /// outlive a reinstalled Hub; the records that name them go with them, so
 /// that a later test finds them again instead of building over them.
+/// The marker [`TEST_DATA_MARKER`] stays.
 fn empty_podman_data(data: &Path) {
     let Ok(entries) = std::fs::read_dir(data) else {
         return;
     };
     for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().starts_with("podman-") {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("podman-") || name == TEST_DATA_MARKER {
             continue;
         }
         let path = entry.path();
