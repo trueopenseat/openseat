@@ -3228,6 +3228,46 @@ async fn a_cancel_after_the_hub_let_go_of_its_runs_is_carried_out_by_the_next_hu
     assert!(!hub.fake.running_runs().contains(&going.id));
 }
 
+/// The moment the test above reached only now and then (C136(2)): a look
+/// at a going run has found that the Hub has not let go of its runs, and
+/// has not yet read whether the run was cancelled. Right then the Hub
+/// lets go of its runs and the run is cancelled. The look reads the
+/// cancel and stops nothing; the next Hub carries it out. The look's read
+/// is held at the store, so the moment is reached every time. Mutation
+/// caught: the release looked at only before the read of the cancel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_look_that_reads_a_cancel_made_after_the_release_stops_nothing() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    // Nothing but the look reads a run while the test waits here, so the
+    // read held is the look's.
+    hub.store.hold("run", 1);
+    for _ in 0..400 {
+        if hub.store.held("run") == 1 {
+            break;
+        }
+        tick(&hub).await;
+    }
+    assert_eq!(hub.store.held("run"), 1, "no look read the run");
+    hub.deployer.release_runs();
+    let marked = hub.deployer.cancel_run(going.id, None).await.unwrap();
+    assert_eq!(marked.reason, Some(ErrorCode::RunCancelled));
+    let read = hub.store.calls("run");
+    hub.store.let_go("run");
+    hub.until("the look to read the cancel", || async {
+        hub.store.calls("run") > read
+    })
+    .await;
+    for _ in 0..10 {
+        tick(&hub).await;
+    }
+    assert_eq!(stopped_or_removed(&hub, going.id), Vec::new());
+    assert!(hub.fake.running_runs().contains(&going.id));
+}
+
 /// [R1] A Hub that stopped after it moved a run's output to its place and
 /// before it recorded the run's end: the next Hub finds the output where
 /// it was moved, publishes it once, and the run succeeds. The fake answers

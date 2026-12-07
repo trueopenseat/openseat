@@ -953,16 +953,22 @@ impl<S: Store + 'static> Deployer<S> {
                             if let Some(instance_id) = stored.instance_id.clone()
                                 && !inner.jobs.released()
                             {
-                                let backend = inner.backends.clone();
+                                let deployer = self.clone();
                                 let grace = inner.config.runs.stop_grace;
                                 let target = RunRef {
                                     run_id: id,
                                     instance_id,
                                 };
                                 // The caller is not kept waiting for the
-                                // processes to end.
+                                // processes to end. Asked again when the
+                                // task runs: the Hub may have let go of its
+                                // runs since.
                                 tokio::spawn(async move {
-                                    let _ = backend.stop_run(&target, grace).await;
+                                    let inner = &deployer.inner;
+                                    if inner.jobs.released() {
+                                        return;
+                                    }
+                                    let _ = inner.backends.stop_run(&target, grace).await;
                                 });
                             }
                             return Ok(stored);
@@ -2011,6 +2017,12 @@ impl<S: Store + 'static> Deployer<S> {
             // cancelled, so the unit is stopped once it exists, here at the
             // first look after the start and at each look after.
             if self.is_cancelled(run.id).await {
+                // Asked again after the read, right before the stop: the
+                // read can find a cancel recorded after the Hub let go of
+                // its runs, which the next Hub carries out (C136(2)).
+                if inner.jobs.released() {
+                    return;
+                }
                 let _ = inner
                     .backends
                     .stop_run(&target, inner.config.runs.stop_grace)
@@ -2018,6 +2030,11 @@ impl<S: Store + 'static> Deployer<S> {
             }
             if std::fs::metadata(&log).is_ok_and(|meta| meta.len() > limit) {
                 log_over = true;
+                // The Hub may have let go of its runs while the cancel
+                // was read or the unit stopped.
+                if inner.jobs.released() {
+                    return;
+                }
                 // Again at each look until the run is no longer going.
                 let _ = inner
                     .backends
