@@ -8000,6 +8000,14 @@ point; these are the ones of the lease and the work gate.
   no conmon pid and no cgroup when asked to, and can name them late;
   `the_sources_are_tested_only_on_a_container_that_runs` covers both.
 
+### Stage 4, piece 4.3-L: the `podman` job is required (C145(6))
+
+- The `podman` job of `platforms.yml` is required on both hosted
+  architectures: it no longer runs with `continue-on-error`. Its hosted
+  run passed with the neutral suite, the images journey through a Hub
+  (CUJ-C3) and the moves, and a run of the sections IMAGE, NEUTRAL, CUJ
+  and MOVE on a test host with Podman 5.7 passed with nothing failed.
+
 ### Stage 4, piece 4.3-L: a neutral form no move explains is named (C147(4))
 
 - `openseat admin status` and `openseat-hub check` name the neutral form
