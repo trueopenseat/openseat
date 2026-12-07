@@ -8125,3 +8125,10 @@ point; these are the ones of the lease and the work gate.
   reads wrote `next_at`, which a paused schedule keeps too, and the test
   failed in hosted CI on PostgreSQL; a look at the same moment on SQLite
   writes the same. The store and the scheduler are unchanged.
+- The test `a_run_the_backend_keeps_refusing_to_report_on_ends_as_lost`
+  sweeps the runs directory only after the task that carried the lost run
+  has asked for its removal. The end of a run is stored before its traces
+  are removed (C128(5)), and the sweep leaves a run alone while its task
+  is still there; a sweep that came in between skipped the run, and the
+  test failed in hosted CI on PostgreSQL. The runner and the sweep are
+  unchanged.
