@@ -218,6 +218,8 @@ struct Knobs {
     /// With `create_404`: only creates of containers of this role answer
     /// `404`.
     create_404_role: Option<&'static str>,
+    /// Every `tag` of an image answers 500 (C145(2)).
+    tag_fails: bool,
 }
 
 /// The host's architecture in the runtime's words.
@@ -271,6 +273,7 @@ impl Default for Knobs {
             create_404: None,
             create_404_removes: false,
             create_404_role: None,
+            tag_fails: false,
         }
     }
 }
@@ -948,7 +951,9 @@ impl Fake {
                             && !knobs_now.removed_images.contains(&id);
                         let mut world = world.lock().unwrap();
                         let tags = world.tags.entry(id).or_default();
-                        if !held || (untag && !tags.contains(&name)) {
+                        if !untag && knobs_now.tag_fails {
+                            (500, br#"{"message":"the storage is locked"}"#.to_vec())
+                        } else if !held || (untag && !tags.contains(&name)) {
                             (404, br#"{"message":"no such image or tag"}"#.to_vec())
                         } else {
                             if untag {
@@ -1601,6 +1606,13 @@ impl Fake {
     /// The calls with their query, and when each came.
     fn timed(&self) -> Vec<(std::time::Instant, String)> {
         self.world.lock().unwrap().timed.clone()
+    }
+
+    /// Removes a tag behind the Hub's back, as `podman untag` would.
+    fn untag_behind(&self, id: &str, name: &str) {
+        if let Some(tags) = self.world.lock().unwrap().tags.get_mut(id) {
+            tags.remove(name);
+        }
     }
 
     /// The tags the Hub added, by image id (4.3-I).
@@ -6877,7 +6889,8 @@ async fn a_hand_over_cut_off_before_its_removal_finishes_when_asked_again() {
     assert!(!move_note(&place, space).exists());
     assert_eq!(shape(&neutral(&place, space)), wanted);
 
-    // Both, with no note: refused, and nothing changes.
+    // Both, with no note: a state the note cannot explain (C145(1)),
+    // never `refused`, and nothing changes.
     let both = known_space(&place);
     backend.prepare_space(both).await.unwrap();
     std::fs::write(space_tree(&place, both).join("here.txt"), "here").unwrap();
@@ -6885,10 +6898,10 @@ async fn a_hand_over_cut_off_before_its_removal_finishes_when_asked_again() {
     std::fs::write(neutral(&place, both).join("there.txt"), "there").unwrap();
     let e = backend.hand_over_space(both).await.unwrap_err();
     assert!(
-        matches!(
+        !matches!(
             backend_error(&e),
             Some(openseat_exec::error::Error::Refused(_))
-        ),
+        ) && e.message.contains("no note of a move"),
         "{e}"
     );
     assert!(space_tree(&place, both).join("here.txt").exists());
@@ -6921,7 +6934,12 @@ async fn a_take_that_fails_leaves_the_neutral_form_whole_and_is_done_again() {
 
     // A take cut off with its note kept (a crash): the partial tree here,
     // the neutral form whole. A hand-over gives the neutral form back.
+    // The preparation is refused while the neutral form exists (C145(1)):
+    // made with the form set aside.
+    let aside = form.with_extension("aside");
+    std::fs::rename(&form, &aside).unwrap();
     backend.prepare_space(space).await.unwrap();
+    std::fs::rename(&aside, &form).unwrap();
     std::fs::write(space_tree(&place, space).join("half.txt"), "half").unwrap();
     std::fs::create_dir_all(move_note(&place, space).parent().unwrap()).unwrap();
     std::fs::write(move_note(&place, space), "take").unwrap();
@@ -6932,7 +6950,9 @@ async fn a_take_that_fails_leaves_the_neutral_form_whole_and_is_done_again() {
 
     // And the take, asked again with its note, starts again from the
     // neutral form.
+    std::fs::rename(&form, &aside).unwrap();
     backend.prepare_space(space).await.unwrap();
+    std::fs::rename(&aside, &form).unwrap();
     std::fs::write(space_tree(&place, space).join("half.txt"), "half").unwrap();
     std::fs::write(move_note(&place, space), "take").unwrap();
     backend.take_space(space).await.unwrap();
@@ -6948,7 +6968,8 @@ async fn a_take_that_fails_leaves_the_neutral_form_whole_and_is_done_again() {
 /// whose target is longer than an archive holds (refused by the take's
 /// own count, or by the Hub's packing, after which what it made goes). A
 /// neutral form that is not the Hub's user's directory was not handed
-/// over. A data directory here that is not empty refuses a take.
+/// over. A data directory here that is not empty beside a neutral form
+/// with no note is a state the note cannot explain (C145(1)).
 #[tokio::test]
 async fn what_a_move_cannot_carry_is_refused_by_name_and_nothing_changes() {
     if as_root() {
@@ -7049,13 +7070,19 @@ async fn what_a_move_cannot_carry_is_refused_by_name_and_nothing_changes() {
     let e = backend.take_space(linked).await.unwrap_err();
     assert!(refused(&e) && e.message.contains("not handed over"), "{e}");
 
-    // A data directory here that is not empty refuses a take.
+    // A data directory here that is not empty, beside the neutral form
+    // with no note: a state the note cannot explain (C145(1)), never
+    // `refused`, and nothing changes.
     let full = known_space(&place);
     backend.prepare_space(full).await.unwrap();
     std::fs::write(space_tree(&place, full).join("mine.txt"), "mine").unwrap();
     fill_for_a_move(&neutral(&place, full));
     let e = backend.take_space(full).await.unwrap_err();
-    assert!(refused(&e) && e.message.contains("not empty"), "{e}");
+    assert!(
+        !refused(&e) && e.message.contains("no note of a move"),
+        "{e}"
+    );
+    assert!(space_tree(&place, full).join("mine.txt").exists());
     assert!(neutral(&place, full).join("private.txt").exists());
 }
 
@@ -7536,6 +7563,128 @@ async fn a_state_the_note_cannot_explain_keeps_its_note() {
     }
 }
 
+/// [4.3-K] C145(1), A1: while the neutral form `moving/<space>` exists the
+/// space's data is not simply here, as the helper holds: a start, a run, a
+/// build and the preparation of the space are refused, naming the neutral
+/// form, with no note at all (the hand-over ended and removed its note);
+/// once it is gone they go on. Mutation caught: `not_moving` looking at the
+/// note only.
+#[tokio::test]
+async fn a_neutral_form_keeps_the_space_from_starting_running_and_building() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let space = known_space(&place);
+    backend.prepare_space(space).await.unwrap();
+    fill_for_a_move(&space_tree(&place, space));
+    backend.hand_over_space(space).await.unwrap();
+    assert!(neutral(&place, space).join("private.txt").exists());
+    assert_eq!(note_says(&place, space), None);
+    let spec = planned(&place, &backend, space).await;
+    let mut run = run_spec(&place, &["/bin/true"]);
+    run.space_id = space;
+    let refused = [
+        backend
+            .start(place.spec_in(space, Network::Deny))
+            .await
+            .map(|_| ())
+            .unwrap_err(),
+        backend.start_run(run).await.map(|_| ()).unwrap_err(),
+        backend
+            .prepare(spec, openseat_exec::backend::LogSink::discard())
+            .await
+            .map(|_| ())
+            .unwrap_err(),
+        backend.prepare_space(space).await.map(|_| ()).unwrap_err(),
+    ];
+    for e in &refused {
+        assert!(e.message.contains("neutral form"), "{e}");
+    }
+    std::fs::remove_dir_all(neutral(&place, space)).unwrap();
+    backend.prepare_space(space).await.unwrap();
+}
+
+/// [4.3-K] C145(1), A1: a neutral form beside a data directory that holds
+/// data here, with no note, is a state the note cannot explain, reached in
+/// the three ways the review names: a start that wrote here after the
+/// hand-over ended, a removal of the data here that was not durable, and
+/// a note an operator removed by hand. The hand-over and the take refuse
+/// it, naming the neutral form, never as "nothing changed"; the emptiness
+/// question is refused; both copies stay. So the frame never ends an undo
+/// with "the data never left" here. Mutation caught: the hand-over's
+/// `refused` "handed over already" (which ended the undo on stale data).
+#[tokio::test]
+async fn a_neutral_form_beside_data_with_no_note_is_kept_and_named() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    for way in [
+        "a start after the hand-over",
+        "a removal not durable",
+        "a note removed by hand",
+    ] {
+        let space = known_space(&place);
+        backend.prepare_space(space).await.unwrap();
+        let here = space_tree(&place, space);
+        fill_for_a_move(&here);
+        match way {
+            "a start after the hand-over" => {
+                backend.hand_over_space(space).await.unwrap();
+                // As a start would have made it before C145(1), which
+                // refuses it now: the neutral form set aside meanwhile.
+                let form = neutral(&place, space);
+                let aside = form.with_extension("aside");
+                std::fs::rename(&form, &aside).unwrap();
+                backend.prepare_space(space).await.unwrap();
+                std::fs::rename(&aside, &form).unwrap();
+                std::fs::write(here.join("written-after.txt"), "new").unwrap();
+            }
+            "a removal not durable" => fill_for_a_move(&neutral(&place, space)),
+            _ => {
+                fill_for_a_move(&neutral(&place, space));
+                noted(&place, space, "handed-over");
+                std::fs::remove_file(move_note(&place, space)).unwrap();
+            }
+        }
+        let files: Vec<_> = std::fs::read_dir(&here).unwrap().collect();
+        for _ in 0..2 {
+            let handed = backend.hand_over_space(space).await.expect_err(way);
+            let taken = backend.take_space(space).await.map(|_| ()).expect_err(way);
+            for e in [&handed, &taken] {
+                assert!(e.message.contains("no note of a move"), "{way}: {e}");
+                assert!(
+                    e.message
+                        .contains(&neutral(&place, space).display().to_string()),
+                    "{way}: {e}"
+                );
+                assert!(
+                    !matches!(
+                        backend_error(e),
+                        Some(
+                            openseat_exec::error::Error::Refused(_)
+                                | openseat_exec::error::Error::NotFound(_)
+                        )
+                    ),
+                    "{way}: never `refused` or `not found`: {e}"
+                );
+            }
+            let asked = backend.space_data_empty(space).await.unwrap_err();
+            assert!(asked.message.contains("neutral form"), "{way}: {asked}");
+            assert!(neutral(&place, space).join("private.txt").exists(), "{way}");
+            assert_eq!(
+                std::fs::read_dir(&here).unwrap().count(),
+                files.len(),
+                "{way}: the data here stays"
+            );
+        }
+    }
+}
+
 /// [4.3-K] KF5: an undo of a hand-over noted `hand-over` whose whole copy
 /// is in place already: both copies are whole, and the data here was
 /// never touched. The take removes the neutral form and keeps the data,
@@ -7579,12 +7728,15 @@ async fn a_moving_directory_open_to_others_is_refused() {
     let backend = established(&place).await;
     let space = known_space(&place);
     fill_for_a_move(&neutral(&place, space));
-    mode(&place.settings.layout.moving_dir(), 0o755);
-    let e = backend.take_space(space).await.unwrap_err();
-    assert!(e.message.contains("mode 0700"), "{e}");
     let other = known_space(&place);
     backend.prepare_space(other).await.unwrap();
     fill_for_a_move(&space_tree(&place, other));
+    mode(&place.settings.layout.moving_dir(), 0o755);
+    let e = backend.take_space(space).await.unwrap_err();
+    assert!(e.message.contains("mode 0700"), "{e}");
+    // A preparation looks at the neutral form too (C145(1)).
+    let e = backend.prepare_space(other).await.unwrap_err();
+    assert!(e.message.contains("mode 0700"), "{e}");
     let e = backend.hand_over_space(other).await.unwrap_err();
     assert!(e.message.contains("mode 0700"), "{e}");
     assert!(space_tree(&place, other).join("private.txt").exists());
@@ -7676,6 +7828,60 @@ async fn an_id_is_kept_from_the_moment_it_is_chosen() {
             .any(|c| c.starts_with("GET /images/json")),
         "no housekeeping pass ran"
     );
+}
+
+/// [4.3-I, C145(2)] The runtime is asked at every start: a keep tag it lost
+/// (removed behind the Hub's back) is added again by the next start, and a
+/// tag that cannot be added fails the start, the run and the build with a
+/// typed answer the caller may repeat, before any container is made.
+/// Mutation caught: a start that remembers the ids it tagged and asks
+/// nothing (the lost tag stays lost); a failed tag that lets the start on.
+#[tokio::test]
+async fn a_keep_tag_lost_or_refused_is_seen_at_the_next_start() {
+    if as_root() {
+        return;
+    }
+    let id = fixture_image_id();
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let keep = keep_of(place.settings.layout.data_dir(), &id);
+    let kept = |place: &Place| place.fake.tags().get(&id).cloned().unwrap_or_default();
+    backend.start(place.spec(Network::Deny)).await.unwrap();
+    assert_eq!(kept(&place), BTreeSet::from([keep.clone()]));
+
+    // Removed behind the Hub's back: the next start adds it again.
+    place.fake.untag_behind(&id, &keep);
+    assert!(kept(&place).is_empty());
+    backend.start(place.spec(Network::Deny)).await.unwrap();
+    assert_eq!(kept(&place), BTreeSet::from([keep.clone()]));
+
+    // A tag that cannot be added: nothing starts, runs or builds.
+    let space = SpaceId::new();
+    place.records.add_space(space);
+    let spec = planned(&place, &backend, space).await;
+    place.fake.untag_behind(&id, &keep);
+    place.fake.set(|k| k.tag_fails = true);
+    let since = place.fake.calls().len();
+    let started = backend.start(place.spec(Network::Deny)).await.unwrap_err();
+    let ran = backend
+        .start_run(run_spec(&place, &["/bin/true"]))
+        .await
+        .unwrap_err();
+    let built = backend
+        .prepare(spec, openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap_err();
+    for e in [&started, &ran, &built] {
+        assert_eq!(e.code, ErrorCode::BackendRuntimeUnavailable, "{e:?}");
+        assert!(e.message.contains("keep tag"), "{e:?}");
+    }
+    let calls = place.fake.calls().split_off(since);
+    assert!(
+        !calls.iter().any(|c| c.contains("/containers/create")),
+        "{calls:?}"
+    );
+    assert!(kept(&place).is_empty());
 }
 
 /// [4.3-I, C141(2), C144(2)] Two installations on one runtime user, with

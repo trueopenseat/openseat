@@ -307,6 +307,11 @@ struct Lifetimes {
     /// Spaces whose data is being counted before a move (C144(1)): the
     /// space still serves, so only the move's own operations wait for it.
     counting: BTreeSet<SpaceId>,
+    /// Runs, builds and preparations of each space under way (C145(1),
+    /// A3): taken under the lock a move's operation takes its hold with,
+    /// before the note and the neutral form are looked at, so that one of
+    /// the two always sees the other.
+    working: BTreeMap<SpaceId, usize>,
     /// For tests: the Hub's next removals of a move's neutral form stop
     /// after this many entries, as one cut off by a stop or its bound.
     cut_hub_removal: Option<u64>,
@@ -336,9 +341,6 @@ pub struct PodmanBackend {
     keeping: tokio::sync::Mutex<()>,
     /// Held while the images are examined (IF5).
     examining: tokio::sync::Mutex<()>,
-    /// The ids this process gave its keep tag since the pass last removed
-    /// one (IF3): a start on such an id asks nothing of the runtime.
-    kept: Mutex<BTreeSet<String>>,
     /// Whether the keep tags this installation did not add were named in
     /// the log (once).
     foreign_tags_said: std::sync::atomic::AtomicBool,
@@ -489,7 +491,6 @@ impl PodmanBackend {
             housekeeping: tokio::sync::Mutex::new(()),
             keeping: tokio::sync::Mutex::new(()),
             examining: tokio::sync::Mutex::new(()),
-            kept: Mutex::new(BTreeSet::new()),
             foreign_tags_said: std::sync::atomic::AtomicBool::new(false),
             empty_said: std::sync::atomic::AtomicBool::new(false),
             watcher: Mutex::new(None),
@@ -575,12 +576,13 @@ impl PodmanBackend {
     /// Adds this installation's keep tag of the image id `image` now
     /// (C141(1), C144(2)): when an environment is built on it, and at each
     /// start of an instance or a run on it, so that `podman image prune`
-    /// leaves it from the moment it is chosen. An id this process tagged
-    /// already, and the pass has not untagged since, asks nothing of the
-    /// runtime (IF3). An image that is gone is `backend.image_missing`. A
-    /// tag the runtime refused for another reason does not fail the start:
-    /// it is said in the log, and the next pass adds it. `check` adds
-    /// nothing.
+    /// leaves it from the moment it is chosen. The runtime is asked every
+    /// time: a tag it lost (an `untag` behind the Hub's back) is added
+    /// again (C145(2)). An image that is gone is `backend.image_missing`.
+    /// A tag that cannot be added fails the start, the run or the build
+    /// with `backend.runtime_unavailable`, which the caller may repeat: an
+    /// id that is not kept could be pruned under a version (C141(1)).
+    /// `check` adds nothing.
     async fn keep_now(&self, live: &Live, image: &str) -> Result<()> {
         use super::images as img;
         if self.settings.observe || !img::is_image_id(image) {
@@ -589,28 +591,25 @@ impl PodmanBackend {
         // Under the pass's lock: a tag added here is never removed by a
         // pass that read the ids needed before this id was stored (I13).
         let _keeping = self.keeping.lock().await;
-        if lock(&self.kept).contains(image) {
-            return Ok(());
-        }
         match live
             .client
             .tag(image, &img::keep_repo(&live.hub_label), image)
             .await
         {
-            Ok(()) => {
-                lock(&self.kept).insert(image.to_owned());
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(ApiError::Status { code: 404, .. }) => Err(self.image_gone(image)),
-            Err(e) => {
-                tracing::warn!(
-                    backend = %self.settings.name,
-                    "the keep tag of the image {image} was not added now: {}; the next \
-                     housekeeping adds it",
-                    self.api_error("the image's keep tag was not added", &e).message
-                );
-                Ok(())
-            }
+            Err(e) => Err(Error::new(
+                ErrorCode::BackendRuntimeUnavailable,
+                format!(
+                    "{}; nothing was started, so that the image is never used without its \
+                     keep tag. Asked again, the step may go on",
+                    self.api_error(
+                        &format!("the keep tag of the image {image} cannot be added now"),
+                        &e
+                    )
+                    .message
+                ),
+            )),
         }
     }
 
@@ -2581,7 +2580,6 @@ impl PodmanBackend {
             match live.client.tag(id, &repo, id).await {
                 Ok(()) => {
                     tagged_now.insert(id.clone());
-                    lock(&self.kept).insert(id.clone());
                 }
                 // Gone since the list: said absent, not an error.
                 Err(ApiError::Status { code: 404, .. }) => {
@@ -2612,8 +2610,6 @@ impl PodmanBackend {
                 Ok(()) | Err(ApiError::Status { code: 404, .. }) => {
                     if gone.repo == KEEP_REPO {
                         old_gone.insert(gone.tag.clone());
-                    } else {
-                        lock(&self.kept).remove(&gone.tag);
                     }
                 }
                 Err(e) => {
@@ -3088,15 +3084,12 @@ impl Backend for PodmanBackend {
     }
 
     async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {
-        self.not_moving(spec.space_id, "a build for the space")
-            .await?;
+        let _working = self.work_on(spec.space_id, "a build for the space").await?;
         self.prepare_env(spec, log).await
     }
 
     async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
         let live = self.live()?;
-        self.not_moving(spec.space_id, "a start of the space")
-            .await?;
         let name = container_name(&spec.instance_id);
         {
             let mut lifetimes = lock(&self.lifetimes);
@@ -3114,9 +3107,10 @@ impl Backend for PodmanBackend {
             {
                 return Err(id_in_use(&spec.instance_id));
             }
-            // An operation of a move that began after the check above is
-            // seen here, under the lock it takes its hold with; one that
-            // begins later sees this start (KF3).
+            // An operation of a move under way is seen here, under the
+            // lock it takes its hold with; one that begins later sees this
+            // start (KF3), and one that ended left its note or its neutral
+            // form, which the look below sees (C145(1)).
             if lifetimes.moving.contains(&spec.space_id) {
                 return Err(crate::error::busy(
                     "space",
@@ -3125,6 +3119,10 @@ impl Backend for PodmanBackend {
                 ));
             }
             lifetimes.starting.insert(name.clone(), spec.space_id);
+        }
+        if let Err(e) = self.not_moving(spec.space_id, "a start of the space").await {
+            lock(&self.lifetimes).starting.remove(&name);
+            return Err(e);
         }
         let started = self.start_inner(&live, &spec).await;
         lock(&self.lifetimes).starting.remove(&name);
@@ -3243,7 +3241,8 @@ impl Backend for PodmanBackend {
         let live = self.live()?;
         // A removal is whole (C137(3)).
         self.not_removing(space)?;
-        self.not_moving(space, "the preparation of the space's data")
+        let _working = self
+            .work_on(space, "the preparation of the space's data")
             .await?;
         let (uid, _) = self.space_ids(&live, space).await?;
         self.not_removing(space)?;

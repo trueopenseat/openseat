@@ -968,7 +968,11 @@ fn failed_take_systemd(
         let undoing = matches!(space["phase"].as_str(), Some("giving_back" | "given_back"));
         if removed.is_none() && (undoing || reason.contains("tried")) {
             std::fs::remove_dir(&home).map_err(|e| format!("{}: {e}", home.display()))?;
-            removed = Some(format!("{} (phase {})", one_line(reason), space["phase"]));
+            removed = Some(format!(
+                "phase {}, the rebuild saying \"{}\"",
+                space["phase"],
+                one_line(reason)
+            ));
         }
         Ok(())
     });
@@ -988,8 +992,9 @@ fn failed_take_systemd(
     match (saw_neutral && by_helper, back, tree, left) {
         (true, Ok(back), Ok(tree), Ok(left)) => Ok(format!(
             "`pod` handed the data over (phases {phases:?}), the helper refused to take it; the \
-             directory was removed at {}; the space is {back}; {tree}; {left}. The rebuild: {}",
-            removed.unwrap_or_else(|| "the end".to_owned()),
+             test removed the directory it had made at {}; the space is {back}; {tree}; {left}. \
+             The rebuild: {}",
+            removed.unwrap_or_else(|| "the end of the move".to_owned()),
             done["spaces"][0]
         )),
         (_, back, tree, left) => Err(format!(
