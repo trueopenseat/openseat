@@ -40,6 +40,10 @@
 //! move of a space exists, this kind refuses starts, runs, builds and the
 //! preparation of the space, and its removal while the space still
 //! exists, across a restart of the Hub ([`PodmanBackend::not_moving`]).
+//! So it does while the neutral form `moving/<space>` exists, as the
+//! helper does (C145(1)): the space's data is not simply here then. A
+//! neutral form found with a data directory that holds data here and no
+//! note is a state the note cannot explain: refused, kept, named.
 //!
 //! The archive's rules (`openseat_shim::archive`, with
 //! `openseat_shim::archive::Rules::MOVE`) are the rules of the crossing in
@@ -486,6 +490,14 @@ impl PodmanBackend {
                 "an instance of the space is being started on this backend",
             ));
         }
+        // A run, a build or a preparation that passed its look (A3): the
+        // move waits for it, and sees its container once it is made.
+        if lifetimes.working.get(&space).is_some_and(|n| *n > 0) {
+            return Err(crate::error::busy(
+                "space",
+                "a run, a build or a preparation of the space is under way on this backend",
+            ));
+        }
         if !lifetimes.moving.insert(space) {
             return Err(crate::error::busy(
                 "space",
@@ -549,7 +561,24 @@ impl PodmanBackend {
             ));
         }
         match self.move_note(space).await? {
-            None => Ok(()),
+            None => {
+                // The neutral form counts as the helper counts it: the
+                // space's data is not simply here while it exists
+                // (C145(1)).
+                let neutral = self.settings.layout.moving(space);
+                if self.hub_has(neutral.clone()).await? {
+                    return Err(Error::new(
+                        ErrorCode::BackendRuntimeRefused,
+                        format!(
+                            "{what} is refused: the space's data is in the neutral form {} of \
+                             a move; the move's next step settles it, or, with no move under \
+                             way, the operator decides which copy is the space's",
+                            neutral.display()
+                        ),
+                    ));
+                }
+                Ok(())
+            }
             Some(noted) => Err(Error::new(
                 ErrorCode::BackendRuntimeRefused,
                 format!(
@@ -560,6 +589,27 @@ impl PodmanBackend {
                 ),
             )),
         }
+    }
+
+    /// [`PodmanBackend::not_moving`] for a run, a build or a preparation
+    /// of the space, with its hold: taken first, under the lock a move's
+    /// operation takes its hold with, so that an operation that begins
+    /// later waits for it, and one that ended is seen by its note or its
+    /// neutral form (C145(1), A3).
+    pub(super) async fn work_on(&self, space: SpaceId, what: &str) -> Result<WorkHold<'_>> {
+        let hold = {
+            let mut lifetimes = lock(&self.lifetimes);
+            if lifetimes.moving.contains(&space) {
+                return Err(crate::error::busy(
+                    "space",
+                    format!("{what} waits: an operation of the space's move runs on this backend"),
+                ));
+            }
+            *lifetimes.working.entry(space).or_default() += 1;
+            WorkHold(self, space)
+        };
+        self.not_moving(space, what).await?;
+        Ok(hold)
     }
 
     /// The removal of a space while a note of its move is there (C142(7)):
@@ -813,6 +863,19 @@ impl PodmanBackend {
                 ),
             ));
         }
+        // As the helper: while the neutral form exists, the data is not
+        // simply here, so the frame never reads "the data never left"
+        // from this answer (C145(1)).
+        let neutral = self.settings.layout.moving(space);
+        if self.hub_has(neutral.clone()).await? {
+            return Err(crate::error::refused(
+                "the space's data",
+                format!(
+                    "a move of this space is not finished: its neutral form {} is there",
+                    neutral.display()
+                ),
+            ));
+        }
         let Some(uid) = self.known_uid(space).await? else {
             return Ok(true);
         };
@@ -887,6 +950,23 @@ impl PodmanBackend {
         )
     }
 
+    /// The error of a neutral form found beside data here with no note
+    /// (C145(1)): which copy is the space's is not decided; both are kept
+    /// and named, and the error is not one that says nothing changed, so
+    /// the frame keeps the space held and asks again.
+    fn neutral_unexplained(&self, space: SpaceId, call: &str) -> Error {
+        Error::new(
+            ErrorCode::BackendRuntimeRefused,
+            format!(
+                "{call}: the neutral form {} is there with no note of a move on this backend, \
+                 and the space's data directory here holds data; which copy is the space's is \
+                 not decided from it. Look at both; once the space's data is settled, remove \
+                 the other copy by hand",
+                self.settings.layout.moving(space).display()
+            ),
+        )
+    }
+
     /// `hand_over_space` (C78, C142): the space's data becomes the neutral
     /// form `moving/<space>`, the Hub's user's. Repeatable, by the note
     /// (C142(1)):
@@ -902,9 +982,10 @@ impl PodmanBackend {
     ///     whole; what is left of the neutral form goes, and the hand-over
     ///     is done from the data here.
     ///
-    /// Without a note: data here with a neutral form is refused, as is
-    /// nothing to hand over (`not_found`); a neutral form alone is the
-    /// hand-over done.
+    /// Without a note: data here with a neutral form is a state the note
+    /// cannot explain (C145(1)), kept and named; nothing to hand over is
+    /// `not_found`; a neutral form alone, or beside an empty directory,
+    /// is the hand-over done.
     pub(super) async fn hand_over_space_kind(&self, space: SpaceId) -> Result<()> {
         let live = self.live()?;
         let _hold = self.hold_move(space)?;
@@ -974,10 +1055,15 @@ impl PodmanBackend {
                     .await
             }
             None => match (there, has_neutral) {
-                (true, true) => Err(crate::error::refused(
-                    "`hand_over_space`",
-                    "the space has a data directory here and is handed over already",
-                )),
+                // A state the note cannot explain (C145(1)): the data here
+                // may be what a start wrote after the hand-over, or what a
+                // removal that was not durable left.
+                (true, true) if !self.data_empty(&live, space).await? => {
+                    Err(self.neutral_unexplained(space, "`hand_over_space`"))
+                }
+                // An empty directory (a preparation after the hand-over)
+                // beside the whole neutral form: the hand-over is done.
+                (true, true) => Ok(()),
                 (false, true) => Ok(()),
                 (true, false) => {
                     self.hand_over_fresh(&live, space, uid, &neutral, &partial)
@@ -1218,10 +1304,9 @@ impl PodmanBackend {
         let needed = estimate(summary.bytes, summary.entries);
         let (uid, _) = self.space_ids(live, space).await?;
         if self.data_there(live, space, uid).await? && !self.data_empty(live, space).await? {
-            return Err(crate::error::refused(
-                "`take_space`",
-                "the space's data directory here is not empty",
-            ));
+            // Reached only with no note (the noted states remove what is
+            // here first): a state the note cannot explain (C145(1)).
+            return Err(self.neutral_unexplained(space, "`take_space`"));
         }
         self.nothing_holds(live, space, uid).await?;
         // Room for the take, and for a give-back from here (C142(6)).
@@ -1370,6 +1455,22 @@ struct MoveHold<'a>(&'a PodmanBackend, SpaceId);
 impl Drop for MoveHold<'_> {
     fn drop(&mut self) {
         lock(&self.0.lifetimes).moving.remove(&self.1);
+    }
+}
+
+/// A run, a build or a preparation of a space under way, let go when
+/// dropped.
+pub(super) struct WorkHold<'a>(&'a PodmanBackend, SpaceId);
+
+impl Drop for WorkHold<'_> {
+    fn drop(&mut self) {
+        let mut lifetimes = lock(&self.0.lifetimes);
+        if let Some(n) = lifetimes.working.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                lifetimes.working.remove(&self.1);
+            }
+        }
     }
 }
 

@@ -706,7 +706,11 @@ from the reference.
     so `podman image prune` leaves it. An id is kept from the moment it
     is chosen: the tag is added when a deployment chooses the image for
     an environment, before the build starts, and at every start of an
-    instance or a run on that id. So `podman image prune` is safe at
+    instance or a run on that id; each time the runtime is asked, so a
+    tag removed behind the Hub's back is added again. A tag that cannot
+    be added fails the start, the run or the build with
+    `backend.runtime_unavailable`, which the caller may repeat; nothing
+    is used without its tag (C145(2)). So `podman image prune` is safe at
     every step. The backend's housekeeping, at the Hub's start and then
     every hour, only adds a tag that went missing and removes the tags
     of ids no longer needed. An id is needed while a stored version or
@@ -1181,10 +1185,17 @@ of the Hub, an operation reads its note and finishes:
 A state the note does not explain (a whole copy missing where the note
 says it must be) is an error that names the note and the paths, and
 nothing is removed: the note and any partial copy stay for the operator
-(C144(4)). Without a note, data here and a neutral form
-together are refused, as the helper refuses them. While a note is
-there, the space's emptiness and size are not answered: its move is not
-finished. A note that cannot be read is an error that names its path,
+(C144(4)). Without a note, data here and a neutral form together are
+such a state too (C145(1)): a start after the hand-over, a removal that
+was not durable or a note removed by hand can leave it. The hand-over
+and the take refuse it naming the neutral form, never as "nothing
+changed", and both copies stay: the frame keeps the space held and asks
+again until the operator has removed the copy that is not the space's.
+An empty directory beside the neutral form is the hand-over done. While
+a note or the neutral form is there, the space's emptiness is not
+answered, and while a note is there its size is not either: its move is
+not finished. So an undo ends with "the data never left" only where
+neither exists. A note that cannot be read is an error that names its path,
 never read as "nothing changed". Notes are read with a bound, and their
 directory must be the Hub's user's with no access for others (mode
 0700).
@@ -1199,12 +1210,18 @@ touched, and the move is refused while it is there. Ids and slots are
 let go only once containers are confirmed gone; a container not seen
 is not taken for gone.
 
-**The kind holds what the frame holds (C142(7)).** While a note of a
-space's move exists, the `podman` kind itself refuses a start, a run, a
-build, the preparation of the space's data and the removal of that space
-(`backend.runtime_refused`, naming the note; `busy` while an operation of
-the move runs), also after a restart of the Hub and before the Hub takes
-the move up again. The count before a move holds nothing of this
+**The kind holds what the frame holds (C142(7), C145(1)).** While a note
+of a space's move exists, the `podman` kind itself refuses a start, a
+run, a build, the preparation of the space's data and the removal of
+that space (`backend.runtime_refused`, naming the note; `busy` while an
+operation of the move runs), also after a restart of the Hub and before
+the Hub takes the move up again. While the neutral form
+`moving/<space>` exists it refuses the same but the removal, as the
+helper does, naming the neutral form: the space's data is not simply
+here then. A start, a run, a build or a preparation is registered
+before it looks, under the lock a move's operation takes its hold with,
+so the two always see each other: a move's operation waits for one that
+passed its look. The count before a move holds nothing of this
 (C144(1)): it runs while the space still serves, and its starts, runs
 and builds go on; only the move's own operations wait for the count. The
 hand-over counts the stopped space again before it copies. A note of a space that no longer exists is named by

@@ -8017,3 +8017,27 @@ point; these are the ones of the lease and the work gate.
   `cli.md`, `configuration.md` and `troubleshooting.md`
   (`storage.database_moved`, `storage.database_unsupported`) no longer say
   that the copy back comes later.
+
+### Stage 4, pieces 4.3-K and 4.3-I, after the review of their second fixes (C145)
+
+- The neutral form counts on `podman` as on `systemd` (C145(1)). While
+  `moving/<space>` exists, the `podman` kind refuses starts, runs, builds
+  and the preparation of the space, naming it, and does not answer
+  whether the space's data is empty. A neutral form beside data here with
+  no note (a start after the hand-over, a removal that was not durable, a
+  note removed by hand) is a state the note cannot explain: the hand-over
+  and the take refuse it naming the neutral form, both copies stay, and
+  the frame keeps the space held. Before, the undo could end with "the
+  data never left" in that state and run the space on stale data.
+- Runs, builds and preparations are registered under the lock a move's
+  operation takes its hold with, before they look at the note and the
+  neutral form, as starts are; a move's operation waits for one under way
+  (A3).
+- A keep tag that cannot be added fails the start, the run or the build
+  again (C145(2)), with `backend.runtime_unavailable`, which the caller
+  may repeat. The runtime is asked at every start, so a tag removed behind
+  the Hub's back is added again; the Hub no longer remembers which ids it
+  tagged.
+- An undo that ended on a later try says so in the rebuild's reason, no
+  longer that the Hub stopped. MOVE-FAIL-TAKE-SYSTEMD says when the test
+  removed its directory in plain words.

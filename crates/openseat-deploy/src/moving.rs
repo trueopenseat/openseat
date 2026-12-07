@@ -1291,7 +1291,10 @@ impl<S: Store + 'static> Deployer<S> {
     /// walking it) and hand-over both refuse the tree, and whose data
     /// directory is there and not empty, holds its data where it was: the
     /// refused hand-over changed nothing, and the entry it refuses (such
-    /// as a pipe) stays the space's. Without this the undo of a hand-over
+    /// as a pipe) stays the space's. Both kinds answer that question only
+    /// when no note and no neutral form of the space exists (C145(1)): a
+    /// neutral form means the data may have left, and the undo is asked
+    /// again. Without this the undo of a hand-over
     /// refused by the move's rules was tried again without end.
     async fn take_back(&self, from: &str, space: SpaceId, own: bool) -> Result<()> {
         use openseat_exec::error::Error as Kind;
@@ -1534,7 +1537,18 @@ impl<S: Store + 'static> Deployer<S> {
                 if deployer.was_deleted(space) {
                     break;
                 }
-                match deployer.settle_move(&mut row, &to, by).await {
+                // A move this process tried before: not one a stopped Hub
+                // left, so the undo says why it ended so late.
+                let reason = (!now).then(|| {
+                    format!(
+                        "the move to `{to}` could not be undone at once and was undone when tried \
+                         again ({tries} time(s)); the space is back on its source with its data"
+                    )
+                });
+                match deployer
+                    .settle_move_with(&mut row, &to, by, reason.as_deref())
+                    .await
+                {
                     Ok(Some(end)) => match deployer.end_move_row(&mut row, end).await {
                         Ok(()) => break,
                         Err(e) => {
