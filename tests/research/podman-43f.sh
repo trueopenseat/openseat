@@ -888,8 +888,54 @@ gate_open() {
   chown "$HUB" "$GATES/$1.tmp"
   mv "$GATES/$1.tmp" "$GATES/$1"
 }
-# The tags the runtime user's store has on the id $1, one line.
-tags_of() { pm image inspect -f '{{range .RepoTags}}{{.}} {{end}}' "$1" 2>&1 | tr '\n' ' '; }
+# The tags the runtime user's store has on the id $1, one line. When the
+# runtime does not answer, it says so and fails: no answer is never "no
+# keep tag".
+tags_of() {
+  local out
+  if ! out=$(pm image inspect -f '{{range .RepoTags}}{{.}} {{end}}' "$1" 2>&1); then
+    echo "(no answer of the runtime: $(printf '%s' "$out" | tr '\n' ' '))"
+    return 1
+  fi
+  printf '%s' "$out" | tr '\n' ' '
+}
+# Whether the id $1 has a tag that matches the pattern $2: 0 yes, 1 no,
+# 2 the runtime did not answer.
+has_tag() {
+  local tags
+  tags=$(tags_of "$1") || return 2
+  grep -qE "$2" <<< "$tags"
+}
+# The verdict of a check that the id $old has no keep tag left and the id
+# $new has its own, for the check $1, with the words $2 before the
+# observation. Judged only on answers: the old id must still be there (it
+# goes with the operator's prune, after this), and a runtime that does not
+# answer is a FAIL, never a PASS.
+judge_unkept() {
+  local check=$1 when=$2 st
+  if ! pm image exists "$old"; then
+    res "$check" FAIL "the old id $old is not there to be judged, or the runtime did not answer"
+    return
+  fi
+  has_tag "$old" "$KEEP_ANY:"
+  st=$?
+  if [ "$st" = 0 ]; then
+    res "$check" FAIL "$when the old id keeps a keep tag: $(tags_of "$old")"
+    return
+  elif [ "$st" != 1 ]; then
+    res "$check" FAIL "$when the runtime did not answer for the old id's tags: $(tags_of "$old")"
+    return
+  fi
+  has_tag "$new" "$KEEP_OWN:$new"
+  st=$?
+  if [ "$st" = 0 ]; then
+    res "$check" PASS "$when the old id's tags: '$(tags_of "$old")'; the new id's: $(tags_of "$new")"
+  elif [ "$st" = 1 ]; then
+    res "$check" FAIL "$when the new id has no keep tag: $(tags_of "$new")"
+  else
+    res "$check" FAIL "$when the runtime did not answer for the new id's tags: $(tags_of "$new")"
+  fi
+}
 
 s_LIVE() {
   sec "LIVE: CUJ-C3, living with an image whose reference moves (piece 4.3-I)"
@@ -970,12 +1016,8 @@ s_LIVE() {
   # Step 4: the keep tag moved; the old id goes.
   if ! gate_wait rebuilt "$pid"; then
     res CUJ-UNKEPT FAIL "the test did not open the gate rebuilt: $(panics live)"
-  elif tags_of "$old" | grep -qE "$KEEP_ANY:"; then
-    res CUJ-UNKEPT FAIL "the old id keeps a keep tag after the rebuild: $(tags_of "$old")"
-  elif ! tags_of "$new" | grep -qE "$KEEP_OWN:$new"; then
-    res CUJ-UNKEPT FAIL "the new id has no keep tag: $(tags_of "$new")"
   else
-    res CUJ-UNKEPT PASS "the old id's tags: '$(tags_of "$old")'; the new id's: $(tags_of "$new")"
+    judge_unkept CUJ-UNKEPT "after the rebuild"
   fi
   if ! pm rmi "$old" > "$WORK/cuj-rmi.log" 2>&1; then
     res CUJ-GONE-SETUP INFO "the old id was not removed: $(tr '\n' ' ' < "$WORK/cuj-rmi.log"); containers on it: $(pm ps -a --filter "ancestor=$old" --format '{{.Names}} {{.Status}}' 2>&1 | tr '\n' ' ')"
@@ -1668,21 +1710,21 @@ s_CUJ() {
   # operator's prune removes it.
   # The Hub's clean-up removes the keep tag on its own time once nothing
   # needs the id: up to five minutes.
+  # The wait ends only on the answer "no keep tag"; a runtime that does
+  # not answer is asked again.
   local waited=0
   if gate_wait t-unneeded "$pid"; then
-    while tags_of "$old" | grep -qE "$KEEP_ANY:" && [ "$waited" -lt 300 ]; do
+    while [ "$waited" -lt 300 ]; do
+      has_tag "$old" "$KEEP_ANY:"
+      [ $? = 1 ] && break
       sleep 5
       waited=$((waited + 5))
     done
   fi
   if [ ! -e "$GATES/t-unneeded" ]; then
     res CUJ-HUB-UNKEPT FAIL "the test did not open the gate t-unneeded: $(panics cuj)"
-  elif tags_of "$old" | grep -qE "$KEEP_ANY:"; then
-    res CUJ-HUB-UNKEPT FAIL "$old keeps a keep tag $waited s after nothing needs it: $(tags_of "$old")"
-  elif ! tags_of "$new" | grep -qE "$KEEP_OWN:$new"; then
-    res CUJ-HUB-UNKEPT FAIL "the new id has no keep tag: $(tags_of "$new")"
   else
-    res CUJ-HUB-UNKEPT PASS "after $waited s the old id's tags: '$(tags_of "$old")'; the new id's: $(tags_of "$new")"
+    judge_unkept CUJ-HUB-UNKEPT "$waited s after nothing needs it,"
   fi
   if [ -n "$(on_image "$old" | tr -d ' ')" ]; then
     res CUJ-HUB-GONE FAIL "containers still hold $old: $(on_image "$old")"
@@ -1727,12 +1769,13 @@ s_CUJ() {
 
 # The Hub's tests (NEUTRAL, CUJ, MOVE) run as the Hub's user and read the
 # checkout at the paths compiled into them (the fixtures, the Hub's
-# binary): that user needs to pass through the checkout's parents, which
-# a home of mode 0750 does not let it. It is given exactly that, one
-# access-list entry per parent it cannot pass, taken back at the end;
-# nothing else changes on a host where it already can (a hosted runner).
-TREE_GRANTED=()
-grant_tree() {
+# binary): that user must be able to pass through the checkout's parents
+# and read it. This script changes no access of the machine it runs on
+# (C145(4)): where that user cannot, it says which directory stops it and
+# stops. The checkout belongs where that user reaches it: on a hosted
+# runner, the job opens the runner's home, which is discarded with it; on
+# another host, a directory root made outside any home, mode 0755.
+tree_unreachable() {
   local dir=$ROOT
   local parents=()
   while [ "$dir" != / ]; do
