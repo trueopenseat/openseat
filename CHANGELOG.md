@@ -7963,10 +7963,7 @@ point; these are the ones of the lease and the work gate.
 ### Stage 4, piece 4.3-L: from the runs on a test host with Podman 5.7
 
 - `tests/research/podman-43f.sh`: the Hub's tests (NEUTRAL, CUJ, MOVE) run
-  as the Hub's user from the checkout; where a parent of the checkout
-  (a home of mode 0750) does not let that user pass, the script gives it
-  a traverse-only access entry for the run and takes it back at the end.
-  Calls of the runtime user's and the Hub's user's helpers are bounded by
+  as the Hub's user from the checkout. Calls of the runtime user's and the Hub's user's helpers are bounded by
   `CALL_LIMIT` (`timeout` cannot run a shell function). A failed listing
   of a test program says why.
 - The neutral suite runs in an image of its own,
@@ -7978,8 +7975,59 @@ point; these are the ones of the lease and the work gate.
   Hub's clean-up. `e2e_unstable_parts` sets its copied content types to
   0644 whatever the checkout's mode.
 - On the test host (Ubuntu 26.04, x86_64, Podman 5.7.0 accepted by the
-  switch): NEUTRAL 42 tests run, 0 failed; CUJ-HUB 17 checks passed;
-  MOVE 15 passed; the earlier sections passed in the run before.
+  switch): NEUTRAL 42 tests listed, 0 failed, of which 15 were left out
+  whole and wrongly counted as passed (see the review's fixes below for
+  the counts that tell them apart); CUJ-HUB 17 checks passed; MOVE 15
+  passed; the earlier sections passed in the run before.
+
+### Stage 4, piece 4.3-L: the review's fixes (C145(3), C145(4))
+
+- What the neutral suite leaves out on `podman` is a fixed list in
+  `tests/research/podman-43f.sh` (`neutral_left_out`): each line a test
+  prints for what it leaves out, with its decision row, and whether the
+  whole test is left out. The run compares the lines with the list and
+  fails on a difference either way (NEUTRAL-LIST); a test left out whole
+  is reported `LEFT-OUT`, never PASS, and NEUTRAL counts tests run and
+  tests left out apart.
+- The tests of published outputs, their retention, old versions'
+  outputs, a failing run, cancelling a deployment's run, hostile output
+  and output limits in `e2e_jobs` no longer need Quarto: their output is
+  written by a script of the bundle, with the test content type
+  `output-script` (`tests/fixtures/output-type`, project
+  `tests/fixtures/output-script`), so they run on `podman`. The Quarto
+  document test keeps what is Quarto's: the render, its resources, and
+  Quarto's own words when a render fails. Left out whole on `podman`
+  are only the tests all of which need Quarto, Pandoc or R (C145(3),
+  C108) and those whose runs wait for files of the test's directory
+  (C46).
+- The build step test of `e2e_unstable_parts` checks on `podman` that the
+  deployment is refused when it is planned, with `plan.tool_unavailable`
+  (C138(10)), instead of returning.
+- The part of `e2e_sessions` that reads the environments in the Hub's
+  data directory names its own row, C89 (the kind's trees are its own).
+- The script changes no access of the machine (C145(4)): the access
+  entries for the Hub's user are gone; where that user cannot reach the
+  checkout, the script names the closed directory and stops.
+- CUJ-UNKEPT and CUJ-HUB-UNKEPT judge only on the runtime's answers: the
+  old id must still be there, and a runtime that does not answer fails
+  the check instead of reading as "no keep tag".
+- The suite's directory of content types on `podman` is
+  `/run/openseat-podman-test-types`, its own, made only when absent and
+  removed only when the run made it.
+- A test on `podman` empties its data directory only when it holds
+  `.openseat-test-data`, a file of root's that the script writes into the
+  data directories it makes.
+- `e2e_variants` sets its content type's file to 0644: on the hosted
+  runners the umask left it open to the group, and the Hub skipped it
+  (all four tests failed with "no content type `page`").
+- The neutral image has g++, gcc and the C library's headers from
+  Debian's archive (not pinned): `libsass` has no wheel for glibc on
+  aarch64 and is built from source there.
+- On the test host (Ubuntu 26.04, x86_64, Podman 5.7.0 accepted by the
+  switch), before the merge of the main line's fix round 3 and before
+  the two points above: NEUTRAL 34 tests run, 0 failed, 9 left out whole,
+  the left-out lines equal to the fixed list (24 lines); CUJ-HUB 17
+  checks passed; IMAGE passed.
 
 ### Stage 5, piece 5.1-D2: the copy back to SQLite
 

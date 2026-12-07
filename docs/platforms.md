@@ -63,16 +63,31 @@ decision:
 | File | On `podman` |
 | --- | --- |
 | `e2e_fastapi` | Runs. The parts that name the testing backend are skipped by name (C46). |
-| `e2e_sessions` | Runs, but for the look into the environments' directories, which the kind keeps in its own trees (skipped by name). |
+| `e2e_sessions` | Runs, but for the look into the environments' directories, which the kind keeps in its own trees (C89). |
 | `e2e_per_user`, `e2e_hub_socket`, `e2e_variants`, `e2e_scheduler`, `e2e_rebuild` | Run. The parts that speak on a Hub socket as the space's user are skipped by name (C46). |
-| `e2e_unstable_parts` | Runs, but for the build step of a content type: the kind refuses a type's own build steps when the deployment is planned (C138(10)). |
-| `e2e_jobs` | Runs, but for R (C108: R environments are refused on this kind) and for Quarto and Pandoc (C138(4): a run's tools come from its image's record, and the neutral image has neither). The parts that wait for files of the test's directory are skipped by name (C46). |
+| `e2e_unstable_parts` | Runs. For the build step of a content type it checks that the kind refuses the deployment when it is planned, with `plan.tool_unavailable` (C138(10)). |
+| `e2e_jobs` | Runs. Left out whole: the R script (C108), the Quarto and R Markdown documents, all of which need Quarto or Pandoc, which the neutral image does not hold (C145(3)), and the tests whose runs wait for files of the test's directory (C46). The tests of published outputs, their limits and hostile output run: their output is written by a script of the bundle, with the test content type `output-script` (`tests/fixtures/output-type`). |
 
-A part left out prints `LEFT OUT on podman (<decision>): <what>`; the
-job prints each such line again. The neutral image
-(`tests/images/podman-neutral.Containerfile`) is Python 3.13 on glibc,
-so that the fixtures' packages come as wheels (on Alpine, the Shiny
-fixture's `libsass` has no wheel and needs a compiler); the other
+A test or part left out prints `LEFT OUT on podman (<decision>): <what>`
+or `SKIPPED (names a mechanism): <what>` (C46); the job prints each such
+line again and compares them with the fixed list in the script
+(`neutral_left_out`), which also says which tests are left out whole. A
+line that is not in the list, or a line of the list that the run did not
+print, fails the job; a test left out whole is reported `LEFT-OUT`, not
+passed, and the job counts tests run and tests left out apart (C145(3)).
+The tests empty only a data directory that holds `.openseat-test-data`, a
+file of root's that the script writes into the data directories it
+makes. The Hub's user must reach the checkout: the job opens the hosted
+runner's home, which is discarded with the runner; on another host the
+checkout belongs in a directory every user can pass, such as one root
+made outside any home. The script itself changes no access, and stops
+saying which directory is closed (C145(4)). The neutral image
+(`tests/images/podman-neutral.Containerfile`) is Python 3.13 on glibc
+with a C and C++ compiler and the C library's headers, so that a
+fixture's package without a wheel for the architecture is built from
+source (the Shiny fixture's `libsass` has no wheel on Alpine, nor on
+glibc for aarch64); the compiler comes from Debian's archive when the
+image is built and is not pinned. The other
 sections keep the Alpine test image, which also has bash for the
 scripts. The same job runs CUJ-C3 through a running Hub (the test
 `e2e_images`, section `CUJ`): the images are built in the job from the
