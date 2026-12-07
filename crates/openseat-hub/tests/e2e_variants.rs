@@ -107,6 +107,14 @@ impl Site {
         };
         let holder = types_dir::new();
         std::fs::write(holder.path().join("page.star"), PAGE_STAR).unwrap();
+        // A new file takes the mode of the process's umask, which on some
+        // hosts leaves it open to the group; the Hub skips a definition
+        // others can write.
+        std::fs::set_permissions(
+            holder.path().join("page.star"),
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o644),
+        )
+        .unwrap();
         let mut config = std::fs::read_to_string(hub.config_path()).unwrap();
         // A mail server that is never reached: no run here is mailed,
         // and mail settings can be set only on a Hub that has one.
