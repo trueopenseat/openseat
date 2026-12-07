@@ -8132,3 +8132,11 @@ point; these are the ones of the lease and the work gate.
   is still there; a sweep that came in between skipped the run, and the
   test failed in hosted CI on PostgreSQL. The runner and the sweep are
   unchanged.
+- The test `nothing_of_a_space_falls_through_to_another_backend` stops
+  backend `b` and clears what the backends were asked only after the run
+  it ran there has had its traces removed. That removal comes after the
+  run's end is stored (C128(5)) and is work of the backend while it was
+  open; when it landed after the clear it was counted as a call to the
+  stopped backend. A stopped backend still stops and removes what was
+  under way on it, as `docs/configuration.md` says; nothing in the Hub
+  changed.
