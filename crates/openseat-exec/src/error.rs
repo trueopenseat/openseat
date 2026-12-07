@@ -201,21 +201,50 @@ pub(crate) fn mark_protection(mut error: CodedError, backend: &str) -> CodedErro
     error
 }
 
-/// Whether `error` is a refusal of the set of backends made before any
-/// backend was asked to start something: the backend is stopped, missing,
-/// not the one recorded, not recorded at all, or lacks a protection it
-/// requires. Nothing was made, so nothing is left to stop or remove.
+/// The mark of a refusal a kind made before it made anything for the
+/// start, run or build (C147(1)): nothing was started, and asking again
+/// later may go on.
+const NOT_STARTED: &str = "not_started";
+
+/// Marks `error` as a kind's refusal made before anything was made (for
+/// the kinds, and for the fakes of tests).
+pub fn mark_not_started(mut error: CodedError) -> CodedError {
+    error.internal = serde_json::to_value(Detail {
+        backend_error: NOT_STARTED.to_owned(),
+        backend: None,
+        chosen: None,
+    })
+    .ok();
+    error
+}
+
+/// Whether `error` is a refusal made before anything was started: one of
+/// the set of backends, made before any backend was asked (the backend is
+/// stopped, missing, not the one recorded, not recorded at all, or lacks a
+/// protection it requires), or one a kind made before it made anything
+/// ([`refused_by_kind_before_start`]). Nothing was made, so nothing is
+/// left to stop or remove.
 pub fn refused_before_start(error: &CodedError) -> bool {
-    let Some(internal) = error.internal.clone() else {
-        return false;
-    };
-    let Ok(detail) = serde_json::from_value::<Detail>(internal) else {
-        return false;
-    };
     matches!(
-        detail.backend_error.as_str(),
-        "stopped" | "missing" | "unassigned" | "mismatch" | PROTECTION
+        backend_error(error).as_deref(),
+        Some("stopped" | "missing" | "unassigned" | "mismatch" | PROTECTION | NOT_STARTED)
     )
+}
+
+/// Whether `error` is a refusal a kind made before it made anything for
+/// the start (C147(1)): a passing state of the host, such as an image's
+/// keep tag that could not be added, or a space's data in the middle of a
+/// move. Unlike the set's refusals, it says nothing of the backend's
+/// configuration: a run so refused is tried again under its job's
+/// retries.
+pub fn refused_by_kind_before_start(error: &CodedError) -> bool {
+    backend_error(error).as_deref() == Some(NOT_STARTED)
+}
+
+/// The mark `error` carries, if any.
+fn backend_error(error: &CodedError) -> Option<String> {
+    let detail: Detail = serde_json::from_value(error.internal.clone()?).ok()?;
+    Some(detail.backend_error)
 }
 
 /// The mark of a run that started and was then stopped by the set of

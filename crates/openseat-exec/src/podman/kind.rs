@@ -627,7 +627,9 @@ impl PodmanBackend {
         {
             Ok(()) => Ok(()),
             Err(ApiError::Status { code: 404, .. }) => Err(self.image_gone(image)),
-            Err(e) => Err(Error::new(
+            // Before anything is made: marked so, a run is tried again
+            // and an instance's start is no crash (C147(1)).
+            Err(e) => Err(crate::error::mark_not_started(Error::new(
                 ErrorCode::BackendRuntimeUnavailable,
                 format!(
                     "{}; nothing was started, so that the image is never used without its \
@@ -638,7 +640,7 @@ impl PodmanBackend {
                     )
                     .message
                 ),
-            )),
+            ))),
         }
     }
 

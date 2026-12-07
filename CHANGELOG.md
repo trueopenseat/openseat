@@ -8000,6 +8000,24 @@ point; these are the ones of the lease and the work gate.
   no conmon pid and no cgroup when asked to, and can name them late;
   `the_sources_are_tested_only_on_a_container_that_runs` covers both.
 
+### Stage 4, piece 4.3-L: refusals before anything was made say so (C147(1), C147(3))
+
+- Fixed: a start, run or build the `podman` kind refused because an
+  image's keep tag could not be added, or because the space's data is in
+  the neutral form or under the note of a move, made no container, but
+  its error did not say so. The runner then counted a unit of unknown
+  state, recorded the run `lost` and never tried it again; the
+  dispatcher counted the instance as ending at its start (toward
+  `space.crash_loop`, and failing a deployment's candidate as the
+  content's fault). The errors now carry the mark of a refusal made
+  before anything was made (`openseat_exec::error::mark_not_started`),
+  read by `refused_before_start`: the runner records the refusal's code,
+  counts no unit, and tries the run again under the job's `retries`;
+  the dispatcher refuses the start without a crash.
+- The refusals of a move tell the owner the space and its state ("in the
+  middle of a move", what the note says); the path of the note or of the
+  neutral form goes to the Hub's log only.
+
 ### Stage 4, piece 4.3-L: a run started before its runtime was refused (C146(4))
 
 - A run whose container started before the `podman` kind refused its

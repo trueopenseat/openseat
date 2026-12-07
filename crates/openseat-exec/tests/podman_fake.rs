@@ -7823,9 +7823,11 @@ async fn a_state_the_note_cannot_explain_keeps_its_note() {
 
 /// [4.3-K] C145(1), A1: while the neutral form `moving/<space>` exists the
 /// space's data is not simply here, as the helper holds: a start, a run, a
-/// build and the preparation of the space are refused, naming the neutral
-/// form, with no note at all (the hand-over ended and removed its note);
-/// once it is gone they go on. Mutation caught: `not_moving` looking at the
+/// build and the preparation of the space are refused, saying the space's
+/// data is in the middle of a move, with no note at all (the hand-over
+/// ended and removed its note); once it is gone they go on. Each refusal
+/// is marked as made before anything was made, and names no path of the
+/// host (C147(1), C147(3)). Mutation caught: `not_moving` looking at the
 /// note only.
 #[tokio::test]
 async fn a_neutral_form_keeps_the_space_from_starting_running_and_building() {
@@ -7858,8 +7860,14 @@ async fn a_neutral_form_keeps_the_space_from_starting_running_and_building() {
             .unwrap_err(),
         backend.prepare_space(space).await.map(|_| ()).unwrap_err(),
     ];
+    // C147(1), C147(3): refused before anything was made, and said so;
+    // the owner is told the state, not the Hub's path.
+    let data = place.settings.layout.data_dir().display().to_string();
     for e in &refused {
-        assert!(e.message.contains("neutral form"), "{e}");
+        assert!(e.message.contains("in the middle of a move"), "{e}");
+        assert!(!e.message.contains(&data), "no path of the host: {e}");
+        assert!(openseat_exec::error::refused_before_start(e), "{e}");
+        assert!(openseat_exec::error::refused_by_kind_before_start(e), "{e}");
     }
     std::fs::remove_dir_all(neutral(&place, space)).unwrap();
     backend.prepare_space(space).await.unwrap();
@@ -8133,6 +8141,11 @@ async fn a_keep_tag_lost_or_refused_is_seen_at_the_next_start() {
     for e in [&started, &ran, &built] {
         assert_eq!(e.code, ErrorCode::BackendRuntimeUnavailable, "{e:?}");
         assert!(e.message.contains("keep tag"), "{e:?}");
+        // Nothing was made, and the callers read it so (C147(1)).
+        assert!(
+            openseat_exec::error::refused_by_kind_before_start(e),
+            "{e:?}"
+        );
     }
     let calls = place.fake.calls().split_off(since);
     assert!(

@@ -1227,12 +1227,19 @@ is not taken for gone.
 **The kind holds what the frame holds (C142(7), C145(1)).** While a note
 of a space's move exists, the `podman` kind itself refuses a start, a
 run, a build, the preparation of the space's data and the removal of
-that space (`backend.runtime_refused`, naming the note; `busy` while an
-operation of the move runs), also after a restart of the Hub and before
-the Hub takes the move up again. While the neutral form
+that space (`backend.runtime_refused`, saying what the note says; `busy`
+while an operation of the move runs), also after a restart of the Hub
+and before the Hub takes the move up again. While the neutral form
 `moving/<space>` exists it refuses the same but the removal, as the
-helper does, naming the neutral form: the space's data is not simply
-here then. A start, a run, a build or a preparation is registered
+helper does, saying that the space's data is in the middle of a move:
+the space's data is not simply here then. What the owner is told names
+the space and the state; the path of the note or of the neutral form
+is in the Hub's log (C147(3)). These refusals, and a keep tag that
+cannot be added (C141(1)), come before anything is made, and say so
+(C147(1)): the Hub tries such a run again under the job's `retries`,
+with no unit of unknown state, and a refused start of an instance does
+not count as the application ending at its start (no crash loop, and a
+deployment's candidate fails with the refusal's own code). A start, a run, a build or a preparation is registered
 before it looks, under the lock a move's operation takes its hold with,
 so the two always see each other: a move's operation waits for one that
 passed its look. The count before a move holds nothing of this

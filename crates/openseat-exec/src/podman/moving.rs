@@ -567,27 +567,43 @@ impl PodmanBackend {
                 // (C145(1)).
                 let neutral = self.settings.layout.moving(space);
                 if self.hub_has(neutral.clone()).await? {
-                    return Err(Error::new(
+                    // The path is the Hub's, for its log; the owner is told
+                    // the state (C147(3)).
+                    tracing::warn!(
+                        backend = %self.settings.name,
+                        space = %space,
+                        "{what} is refused: the space's data is in the neutral form {} of a \
+                         move",
+                        neutral.display()
+                    );
+                    return Err(crate::error::mark_not_started(Error::new(
                         ErrorCode::BackendRuntimeRefused,
                         format!(
-                            "{what} is refused: the space's data is in the neutral form {} of \
+                            "{what} is refused: the data of space `{space}` is in the middle of \
                              a move; the move's next step settles it, or, with no move under \
-                             way, the operator decides which copy is the space's",
-                            neutral.display()
+                             way, the operator decides which copy is the space's"
                         ),
-                    ));
+                    )));
                 }
                 Ok(())
             }
-            Some(noted) => Err(Error::new(
-                ErrorCode::BackendRuntimeRefused,
-                format!(
-                    "{what} is refused: a move of the space is not settled on this backend (its \
-                     note {} says `{}`); the move's next step settles it",
+            Some(noted) => {
+                tracing::warn!(
+                    backend = %self.settings.name,
+                    space = %space,
+                    "{what} is refused: the note {} of the space's move says `{}`",
                     note_path(&self.moves_data_dir(), space).display(),
                     noted.word()
-                ),
-            )),
+                );
+                Err(crate::error::mark_not_started(Error::new(
+                    ErrorCode::BackendRuntimeRefused,
+                    format!(
+                        "{what} is refused: a move of space `{space}` is not settled on this \
+                         backend (its note says `{}`); the move's next step settles it",
+                        noted.word()
+                    ),
+                )))
+            }
         }
     }
 
