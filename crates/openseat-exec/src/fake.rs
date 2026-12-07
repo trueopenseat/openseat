@@ -1549,8 +1549,8 @@ impl Backend for FakeBackend {
                     Error::new(
                         ErrorCode::BackendRuntimeRefused,
                         format!(
-                            "the backend refuses its runtime and starts nothing: {why} The run \
-                             had started, and was stopped."
+                            "the backend refuses its runtime and starts nothing: {why}; the run \
+                             had started, and was stopped"
                         ),
                     ),
                     "fake",

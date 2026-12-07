@@ -8000,6 +8000,18 @@ point; these are the ones of the lease and the work gate.
   no conmon pid and no cgroup when asked to, and can name them late;
   `the_sources_are_tested_only_on_a_container_that_runs` covers both.
 
+### Stage 4, piece 4.3-L: a verdict on the sources of liveness stands (C147(5))
+
+- Fixed: of two starts that tested the sources of liveness at once, the
+  later one stored its verdict over the first; a container whose proofs
+  Podman named late could so replace a verdict a running container had
+  just proven, and refuse every later start until the Hub restarted. The
+  verdict stored first now stands, and a start is refused only when the
+  verdict in effect finds no source. (That a look which fails during the
+  bounded wait no longer fails the start came with C146(4).)
+- A run stopped after its runtime was refused says so after the refusal's
+  own text, separated by a semicolon.
+
 ### Stage 4, piece 4.3-L: the keep tag is asked for only when missing (C147(2))
 
 - Fixed: every start, run and build on `podman` called the runtime's

@@ -236,6 +236,9 @@ struct Knobs {
     /// The inspects of running runs' containers counted for
     /// `run_inspect_fails_at`.
     running_run_inspects: usize,
+    /// The containers, by name, whose inspect never names a conmon pid or
+    /// a cgroup while they run (C147(5)).
+    no_proofs_for: Vec<String>,
 }
 
 /// The host's architecture in the runtime's words.
@@ -295,6 +298,7 @@ impl Default for Knobs {
             tag_delay: None,
             run_inspect_fails_at: 0,
             running_run_inspects: 0,
+            no_proofs_for: Vec::new(),
         }
     }
 }
@@ -1142,7 +1146,10 @@ impl Fake {
                                         k.proofs_late = k.proofs_late.saturating_sub(1);
                                         late
                                     };
-                                    if late || (!running && knobs_now.run_ended_at_start) {
+                                    if late
+                                        || (!running && knobs_now.run_ended_at_start)
+                                        || knobs_now.no_proofs_for.contains(&c.name)
+                                    {
                                         found["State"]["ConmonPid"] = json!(0);
                                         found["State"]["CgroupPath"] = json!("");
                                     }
@@ -3537,6 +3544,53 @@ async fn a_look_that_fails_while_the_sources_are_tested_refuses_nothing() {
         .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
         .await
         .unwrap();
+    let note = backend.capabilities().note.unwrap_or_default();
+    assert!(note.contains("decided from: "), "{note}");
+}
+
+/// [C147(5)] A verdict on the sources of liveness that one start stored is
+/// not replaced by a concurrent start's: a run whose proofs Podman never
+/// names, tested past the bounded wait, keeps the verdict a run started
+/// meanwhile stored, and neither it nor the backend is refused. Mutation
+/// caught: the later verdict stored over the first (the backend then
+/// refuses every start).
+#[tokio::test]
+async fn a_verdict_stored_first_is_not_replaced_by_a_concurrent_start() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = Arc::new(untested(&place).await);
+    place.fake.set(|k| k.run_exits = None);
+    let blind = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    let blind_name = container_name(&blind.instance_id);
+    place
+        .fake
+        .set(|k| k.no_proofs_for = vec![blind_name.clone()]);
+    let waiting = {
+        let backend = Arc::clone(&backend);
+        tokio::spawn(async move { backend.start_run(blind).await })
+    };
+    // While it waits for its proofs, a run that shows them stores its
+    // verdict.
+    let asked = std::time::Instant::now();
+    while place.fake.id_of(&blind_name).is_none() {
+        assert!(asked.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    backend
+        .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
+        .await
+        .unwrap();
+    assert!(!waiting.is_finished(), "the blind run still waits");
+    let note = backend.capabilities().note.unwrap_or_default();
+    assert!(note.contains("decided from: "), "{note}");
+    waiting
+        .await
+        .unwrap()
+        .expect("the verdict stored first stands");
+    assert!(backend.runtime_refusal().is_none());
     let note = backend.capabilities().note.unwrap_or_default();
     assert!(note.contains("decided from: "), "{note}");
 }

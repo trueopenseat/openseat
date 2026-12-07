@@ -1090,7 +1090,7 @@ impl PodmanBackend {
                     Ok(()) => {
                         let mut stopped = e;
                         stopped.message =
-                            format!("{} The run had started, and was stopped.", stopped.message);
+                            format!("{}; the run had started, and was stopped", stopped.message);
                         Err(stopped)
                     }
                     Err(stop) => {
@@ -1104,7 +1104,7 @@ impl PodmanBackend {
                         );
                         let mut unknown = crate::error::unmarked(e);
                         unknown.message = format!(
-                            "{} The run had started and could not be stopped yet: {}",
+                            "{}; the run had started and could not be stopped yet: {}",
                             unknown.message, stop.message
                         );
                         Err(unknown)

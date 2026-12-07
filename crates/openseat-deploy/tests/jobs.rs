@@ -1309,7 +1309,7 @@ async fn a_run_whose_runtime_was_refused_after_its_start_is_tried_again_once_est
     let space = script(&hub, "nightly", "[job]\nretries = 2\n").await;
     hub.fake
         .push_run_behaviour(RunBehaviour::StartedThenRefused(
-            "no source of liveness sees the containers.".to_owned(),
+            "no source of liveness sees the containers".to_owned(),
         ));
     hub.fake.set_run_behaviour(RunBehaviour::succeeds(&[]));
     let first = ended(&hub, request(&hub, space.id).await.id).await;
@@ -1379,7 +1379,7 @@ async fn a_run_whose_runtime_was_refused_after_its_start_has_only_the_jobs_retri
     let hub = Hub::new().await;
     let space = script(&hub, "nightly", "").await;
     hub.fake
-        .push_run_behaviour(RunBehaviour::StartedThenRefused("refused.".to_owned()));
+        .push_run_behaviour(RunBehaviour::StartedThenRefused("refused".to_owned()));
     let first = ended(&hub, request(&hub, space.id).await.id).await;
     assert_eq!(
         first.reason,

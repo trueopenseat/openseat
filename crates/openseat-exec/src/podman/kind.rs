@@ -1977,11 +1977,23 @@ impl PodmanBackend {
             }
             Err(e) => return undecided(&e),
         }
-        lock(&self.state).sources = Some(sources);
-        if sources.none() {
+        // A verdict a concurrent start stored first stands: it is not
+        // replaced by this one (C147(5)).
+        let kept = {
+            let mut state = lock(&self.state);
+            *state.sources.get_or_insert(sources)
+        };
+        if kept != sources {
+            tracing::info!(
+                backend = %self.name(),
+                container = name,
+                "the sources of liveness were tested by another start meanwhile; its verdict \
+                 stands"
+            );
+        }
+        if kept.none() {
             return Ok(Some(
-                Refusal::Refused(lifetime::unseen_text(&sources, &why))
-                    .to_error(&self.settings.name),
+                Refusal::Refused(lifetime::unseen_text(&kept, &why)).to_error(&self.settings.name),
             ));
         }
         Ok(None)
