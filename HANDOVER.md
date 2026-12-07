@@ -48,23 +48,6 @@ Points 1 to 9 are in the code. Not done:
     for a file in the test's directory; a gate the run can see on `podman`
     would let them run.
 
-## A test that failed twice and passed when repeated
-
-`backends::nothing_of_a_space_falls_through_to_another_backend`: a stopped
-backend was sent `RemoveRun`. Not reproduced. Places to look:
-
-*   `BackendSet::remove_run` and `may_begin` do not look at whether the
-    backend is stopped;
-*   `Deployer::sweep_runs` calls `remove_left_run`, which asks every backend
-    for a run recorded on none, a stopped one included (the likelier fault in
-    the product);
-*   the runner's own removal at the end of a run may land after the test has
-    cleared what the backends recorded (a fault in the test).
-
-First find which run the removal names: the first run, or the one refused on
-the stopped backend. Then decide whether a removal on a stopped backend is
-allowed at all before changing either side.
-
 ## Reviews not yet made
 
 *   The second and third fix rounds of piece 4.3-H.

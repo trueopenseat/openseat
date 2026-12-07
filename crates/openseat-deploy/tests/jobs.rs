@@ -980,6 +980,17 @@ async fn a_run_the_backend_keeps_refusing_to_report_on_ends_as_lost() {
         message.contains("was not started for this run"),
         "{message}"
     );
+    // The end is stored before the run's traces are removed (C128(5)), and
+    // the sweep leaves a run alone while the task that carries it is still
+    // there. That task asks for the removal, which the backend refuses,
+    // last; the sweep below must come after it.
+    hub.until("the lost run's removal to be asked", || async {
+        hub.fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::RemoveRun { run } if *run == going.id))
+    })
+    .await;
     // The space runs again.
     hub.fake.fail_run_status(None);
     hub.fake.set_run_behaviour(RunBehaviour::succeeds(&[]));
