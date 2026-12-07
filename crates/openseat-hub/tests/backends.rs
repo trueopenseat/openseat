@@ -655,6 +655,17 @@ fn nothing_of_a_space_falls_through_to_another_backend() {
         &fakes.b,
         |c| matches!(c, Call::StartRun { run: r } if *r == run.id)
     ));
+    // The run's end is stored before its traces are removed (C128(5)):
+    // the removal on `b` comes after the row says it ended. It is work of
+    // the open backend, and the last the run's task does; the backend is
+    // stopped and its calls cleared only after it, or it would count as a
+    // call that reached a stopped backend.
+    hub.until("the run's traces to be removed", |_| {
+        has(
+            &fakes.b,
+            |c| matches!(c, Call::RemoveRun { run: r } if *r == run.id),
+        )
+    });
     assert!(
         fakes.a.calls().is_empty(),
         "nothing reached the default: {:?}",
