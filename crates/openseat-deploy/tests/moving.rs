@@ -11,6 +11,7 @@ use openseat_deploy::approval::{self, Part};
 use openseat_deploy::moving::{DEPLOYING, DRAINING, GIVEN_BACK, HANDED_OVER, STOPPING, TAKEN};
 use openseat_dispatch::{Clock, InstanceState, Request};
 use openseat_exec::fake::{Behaviour, Call, FakeBackend};
+use openseat_exec::set::Records;
 use openseat_exec::{Capabilities, Established, Protection};
 use openseat_store::model::{DeploymentState, Space, SpaceMail, User};
 use openseat_store::repo::{
@@ -333,6 +334,10 @@ async fn while_a_move_holds_a_space_nothing_of_it_starts_and_a_deployment_waits(
     })
     .await;
     assert_eq!(phase_of(&hub, rebuild.id).await.as_deref(), Some(TAKEN));
+    // The records say the move is under way (C147(4)): a kind does not
+    // name its neutral form as one nothing explains.
+    let records = openseat_deploy::StoreRecords::new(hub.store.clone());
+    assert_eq!(records.move_under_way(space.id).await.unwrap(), Some(true));
     let (starts_a, starts_b) = (starts(&hub.fake), starts(&b.fake));
     let d = hub.dispatcher.clone();
     let id = space.id;
@@ -357,6 +362,7 @@ async fn while_a_move_holds_a_space_nothing_of_it_starts_and_a_deployment_waits(
     b.fake.pause_move_operation("take_space", space.id, false);
     let done = ended(&hub, rebuild.id).await;
     assert_eq!(done.spaces[0].state, RebuildSpaceState::Succeeded);
+    assert_eq!(records.move_under_way(space.id).await.unwrap(), Some(false));
     assert!(asked.await.unwrap().refused().is_none());
     let deployment = deploying.await.unwrap().unwrap();
     let next = hub.finish(deployment.id).await;

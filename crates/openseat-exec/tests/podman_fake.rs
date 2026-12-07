@@ -7949,7 +7949,37 @@ async fn a_neutral_form_keeps_the_space_from_starting_running_and_building() {
         assert!(openseat_exec::error::refused_before_start(e), "{e}");
         assert!(openseat_exec::error::refused_by_kind_before_start(e), "{e}");
     }
+    // C147(4): `check` and `admin status` name the neutral form that no
+    // move explains, on a space of this backend; a move under way, or a
+    // space on another backend, explains it.
+    let named = |notes: Vec<String>| {
+        notes
+            .iter()
+            .any(|n| n.contains("neutral form") && n.contains(&space.to_string()))
+    };
+    assert!(
+        !named(backend.unreadable_notes().await),
+        "a space on no backend here"
+    );
+    place.records.set_space(space, &place.settings.name);
+    let notes = backend.unreadable_notes().await;
+    assert!(named(notes.clone()), "{notes:?}");
+    assert!(
+        notes.iter().any(|n| n.contains("cannot say")),
+        "records that do not know of moves say so: {notes:?}"
+    );
+    place.records.set_move_under_way(space, true);
+    assert!(!named(backend.unreadable_notes().await));
+    place.records.set_move_under_way(space, false);
+    let notes = backend.unreadable_notes().await;
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("no move of the space is under way")),
+        "{notes:?}"
+    );
     std::fs::remove_dir_all(neutral(&place, space)).unwrap();
+    assert!(!named(backend.unreadable_notes().await));
     backend.prepare_space(space).await.unwrap();
 }
 

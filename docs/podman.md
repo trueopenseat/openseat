@@ -1249,7 +1249,13 @@ passed its look. The count before a move holds nothing of this
 (C144(1)): it runs while the space still serves, and its starts, runs
 and builds go on; only the move's own operations wait for the count. The
 hand-over counts the stopped space again before it copies. A note of a space that no longer exists is named by
-`openseat-hub check` and removed by that space's removal. The removal's
+`openseat-hub check` and removed by that space's removal. A neutral
+form of a space on this backend with no note here and no move of the
+space under way (a removal that was not durable, a note removed by hand)
+is named by `openseat admin status` and `openseat-hub check` with its
+path (C147(4)): its space starts nothing until the operator decides
+which copy is the space's. `check` reads no moves from the database and
+names it with that condition. The removal's
 maintenance container mounts the kind's whole `data/spaces` directory,
 not only the space's tree: a tree cannot be removed through a mount of
 itself (it is the mount point), and its parent must be writable to

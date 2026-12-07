@@ -1312,6 +1312,9 @@ impl Records for SaidRecords {
     fn container_uids(&self) -> openseat_exec::BoxFuture<'_, Result<Vec<StoredUid>>> {
         self.store.container_uids()
     }
+    fn move_under_way(&self, space: SpaceId) -> openseat_exec::BoxFuture<'_, Result<Option<bool>>> {
+        self.store.move_under_way(space)
+    }
     fn images_needed(&self) -> openseat_exec::BoxFuture<'_, Result<Vec<String>>> {
         self.store.images_needed()
     }

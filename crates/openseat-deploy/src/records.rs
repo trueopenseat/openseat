@@ -6,7 +6,9 @@
 
 use openseat_exec::BoxFuture;
 use openseat_exec::set::{AbsentImages, BackendState, Records, StoredUid};
-use openseat_store::repo::{BackendRepo, DeploymentRepo, ImageRepo, RunRepo, SpaceRepo};
+use openseat_store::repo::{
+    BackendRepo, DeploymentRepo, ImageRepo, RebuildRepo, RunRepo, SpaceRepo,
+};
 use openseat_types::error::Result;
 use openseat_types::id::{RunId, SpaceId, VersionId};
 use std::sync::Arc;
@@ -28,9 +30,26 @@ impl<S> StoreRecords<S> {
     }
 }
 
-impl<S: BackendRepo + DeploymentRepo + ImageRepo + RunRepo + SpaceRepo + 'static> Records
-    for StoreRecords<S>
+impl<S: BackendRepo + DeploymentRepo + ImageRepo + RebuildRepo + RunRepo + SpaceRepo + 'static>
+    Records for StoreRecords<S>
 {
+    /// A move is a rebuild with a target: a space of the running rebuild,
+    /// or of one a stopped Hub left unsettled, that is `deploying` with a
+    /// phase of its move (C147(4)).
+    fn move_under_way(&self, space: SpaceId) -> BoxFuture<'_, Result<Option<bool>>> {
+        Box::pin(async move {
+            let mut rebuilds = self.store.unsettled_rebuilds().await?;
+            rebuilds.extend(self.store.running_rebuild().await?);
+            Ok(Some(rebuilds.iter().any(|(_, rows)| {
+                rows.iter().any(|r| {
+                    r.space_id == space
+                        && r.phase.is_some()
+                        && r.state == openseat_types::api::rebuilds::RebuildSpaceState::Deploying
+                })
+            })))
+        })
+    }
+
     fn space(&self, space: SpaceId) -> BoxFuture<'_, Result<Option<String>>> {
         Box::pin(async move { Ok(self.store.space_backend(space).await?) })
     }

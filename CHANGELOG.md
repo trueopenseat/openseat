@@ -8000,6 +8000,17 @@ point; these are the ones of the lease and the work gate.
   no conmon pid and no cgroup when asked to, and can name them late;
   `the_sources_are_tested_only_on_a_container_that_runs` covers both.
 
+### Stage 4, piece 4.3-L: a neutral form no move explains is named (C147(4))
+
+- `openseat admin status` and `openseat-hub check` name the neutral form
+  `moving/<space>` of a space on a `podman` backend that has no note of
+  a move there and no move under way in the store: every start of that
+  space is refused while it is there, and before, only the start errors
+  pointed at it. The records of the set of backends say whether a move
+  of a space is under way (`Records::move_under_way`: a space of the
+  running or an unsettled rebuild that is `deploying` with a phase);
+  `check`, which reads no moves, names it with that condition.
+
 ### Stage 4, piece 4.3-L: a verdict on the sources of liveness stands (C147(5))
 
 - Fixed: of two starts that tested the sources of liveness at once, the

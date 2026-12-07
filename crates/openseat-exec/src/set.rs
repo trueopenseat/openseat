@@ -136,6 +136,13 @@ pub trait Records: Send + Sync + 'static {
         })
     }
 
+    /// Whether a move of the space is under way, as the store records it
+    /// (a phase of a move not settled, C147(4)): `None` for records that
+    /// cannot say.
+    fn move_under_way(&self, _space: SpaceId) -> BoxFuture<'_, Result<Option<bool>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// What the backend `backend` found of image ids in its runtime's
     /// storage (§5, piece 4.3-I): `absent` are ids versions need that the
     /// runtime does not hold, `present` ids it holds. An id in neither
@@ -1891,6 +1898,9 @@ struct MemoryInner {
     container_uids: HashMap<SpaceId, (u32, bool)>,
     /// The image ids needed, once a test said them; `None`: not known.
     images_needed: Option<Vec<String>>,
+    /// The spaces whose move is under way, once a test said them; `None`:
+    /// not known.
+    moving: Option<std::collections::HashSet<SpaceId>>,
 }
 
 impl MemoryRecords {
@@ -1907,6 +1917,18 @@ impl MemoryRecords {
         let mut inner = self.lock();
         inner.existing.insert(space);
         inner.spaces.insert(space, name.to_owned());
+    }
+
+    /// Says whether a move of `space` is under way; the records then know
+    /// of every space (C147(4)).
+    pub fn set_move_under_way(&self, space: SpaceId, under_way: bool) {
+        let mut inner = self.lock();
+        let moving = inner.moving.get_or_insert_with(Default::default);
+        if under_way {
+            moving.insert(space);
+        } else {
+            moving.remove(&space);
+        }
     }
 
     /// Records that a space exists, with no backend yet.
@@ -2028,6 +2050,15 @@ impl Records for MemoryRecords {
             .collect();
         held.sort_by_key(|stored| stored.uid);
         Box::pin(async move { Ok(held) })
+    }
+
+    fn move_under_way(&self, space: SpaceId) -> BoxFuture<'_, Result<Option<bool>>> {
+        let known = self
+            .lock()
+            .moving
+            .as_ref()
+            .map(|moving| moving.contains(&space));
+        Box::pin(async move { Ok(known) })
     }
 
     fn images_needed(&self) -> BoxFuture<'_, Result<Vec<String>>> {
