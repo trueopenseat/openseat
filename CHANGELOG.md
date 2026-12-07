@@ -8000,6 +8000,18 @@ point; these are the ones of the lease and the work gate.
   no conmon pid and no cgroup when asked to, and can name them late;
   `the_sources_are_tested_only_on_a_container_that_runs` covers both.
 
+### Stage 4, piece 4.3-L: the keep tag is asked for only when missing (C147(2))
+
+- Fixed: every start, run and build on `podman` called the runtime's
+  `tag` while it held one lock of the whole backend, so one slow tag
+  call (Podman's image store busy) held up every start in line. The look
+  at the image every start makes now decides: the tag is added only when
+  the image's tags do not name the installation's. The pass of the keep
+  tags holds its lock for writing; starts hold it for reading, with one
+  lock per image across the tag call.
+- The fake runtime of the tests names the tags added in an image's
+  inspect, and can make the tag call of one image slow.
+
 ### Stage 4, piece 4.3-L: refusals before anything was made say so (C147(1), C147(3))
 
 - Fixed: a start, run or build the `podman` kind refused because an

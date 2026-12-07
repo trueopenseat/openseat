@@ -220,6 +220,9 @@ struct Knobs {
     create_404_role: Option<&'static str>,
     /// Every `tag` of an image answers 500 (C145(2)).
     tag_fails: bool,
+    /// A `tag` of this image id answers only after so many milliseconds
+    /// (C147(2)).
+    tag_delay: Option<(String, u64)>,
     /// A run's container has ended already when its start answers, and
     /// its inspect, as Podman's of an ended container, names no conmon pid
     /// and no cgroup.
@@ -289,6 +292,7 @@ impl Default for Knobs {
             create_404_removes: false,
             create_404_role: None,
             tag_fails: false,
+            tag_delay: None,
             run_inspect_fails_at: 0,
             running_run_inspects: 0,
         }
@@ -919,6 +923,13 @@ impl Fake {
                             .to_owned()
                     };
                     let not_found = (404, br#"{"message":"no such container"}"#.to_vec());
+                    if let Some((slow, ms)) = &knobs_now.tag_delay
+                        && path.ends_with("/tag")
+                        && percent_decode(path.trim_start_matches("/images/")).strip_suffix("/tag")
+                            == Some(slow.as_str())
+                    {
+                        tokio::time::sleep(Duration::from_millis(*ms)).await;
+                    }
                     let (status, out) = if path == "/_ping" {
                         (200, b"OK".to_vec())
                     } else if path == "/info" {
@@ -1005,6 +1016,21 @@ impl Fake {
                                 let mut h = std::collections::hash_map::DefaultHasher::new();
                                 reference.hash(&mut h);
                                 image["Id"] = json!(format!("{:064x}", h.finish()));
+                            }
+                            // Its tags as Podman names them: the fixture's
+                            // own, then those added since.
+                            let id = image["Id"].as_str().unwrap().to_owned();
+                            let added: Vec<String> = world
+                                .lock()
+                                .unwrap()
+                                .tags
+                                .get(&id)
+                                .map(|t| t.iter().cloned().collect())
+                                .unwrap_or_default();
+                            if let Some(tags) = image["RepoTags"].as_array_mut() {
+                                tags.extend(added.into_iter().map(Value::from));
+                            } else {
+                                image["RepoTags"] = json!(added);
                             }
                             (200, serde_json::to_vec(&image).unwrap())
                         }
@@ -8153,6 +8179,82 @@ async fn a_keep_tag_lost_or_refused_is_seen_at_the_next_start() {
         "{calls:?}"
     );
     assert!(kept(&place).is_empty());
+}
+
+/// [C147(2)] The look at the image every start makes decides: a start
+/// whose image names the installation's keep tag asks for no tag, and the
+/// tag call of one image holds up no start of another image. Mutations
+/// caught: a tag call at every start; one lock of the whole backend
+/// across the tag call (the other image's start then waits for it).
+#[tokio::test]
+async fn the_keep_tag_is_asked_for_only_when_missing_and_one_image_waits_for_no_other() {
+    if as_root() {
+        return;
+    }
+    let id = fixture_image_id();
+    let other = "e".repeat(64);
+    let place = Place::new();
+    place.fake.set(|k| {
+        k.extra_images = vec![other.clone()];
+        k.run_exits = None;
+    });
+    let backend = Arc::new(established(&place).await);
+    let tags_asked = |place: &Place| {
+        place
+            .fake
+            .calls()
+            .iter()
+            .filter(|c| c.ends_with("/tag"))
+            .count()
+    };
+    // The first start of the fixture's image adds its tag; the next one
+    // finds it named and asks for nothing.
+    backend
+        .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
+        .await
+        .unwrap();
+    assert_eq!(tags_asked(&place), 1);
+    backend
+        .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        tags_asked(&place),
+        1,
+        "the tag is named: not asked for again"
+    );
+
+    // The fixture's tag lost, and its tag call slow: a start of the other
+    // image does not wait for it (the call answers within the runtime's
+    // time limit of 2 seconds).
+    let keep = keep_of(place.settings.layout.data_dir(), &id);
+    place.fake.untag_behind(&id, &keep);
+    place.fake.set(|k| k.tag_delay = Some((id.clone(), 1800)));
+    let slow = {
+        let (backend, spec) = (
+            Arc::clone(&backend),
+            run_spec(&place, &["/bin/sh", "-c", "sleep 600"]),
+        );
+        tokio::spawn(async move { backend.start_run(spec).await })
+    };
+    let asked = std::time::Instant::now();
+    while tags_asked(&place) < 2 {
+        assert!(asked.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut quick = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    quick.image = Some(other.clone());
+    let began = std::time::Instant::now();
+    backend.start_run(quick).await.unwrap();
+    assert!(
+        began.elapsed() < Duration::from_millis(1000),
+        "the other image's start waited {:?}",
+        began.elapsed()
+    );
+    assert!(!slow.is_finished(), "the slow tag call still runs");
+    slow.await.unwrap().unwrap();
+    assert!(place.fake.tags()[&id].contains(&keep));
+    assert!(place.fake.tags()[&other].contains(&keep_of(place.settings.layout.data_dir(), &other)));
 }
 
 /// [4.3-I, C141(2), C144(2)] Two installations on one runtime user, with

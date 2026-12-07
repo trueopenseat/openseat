@@ -720,11 +720,14 @@ from the reference.
     so `podman image prune` leaves it. An id is kept from the moment it
     is chosen: the tag is added when a deployment chooses the image for
     an environment, before the build starts, and at every start of an
-    instance or a run on that id; each time the runtime is asked, so a
-    tag removed behind the Hub's back is added again. A tag that cannot
-    be added fails the start, the run or the build with
-    `backend.runtime_unavailable`, which the caller may repeat; nothing
-    is used without its tag (C145(2)). So `podman image prune` is safe at
+    instance or a run on that id. Each time, the look at the image that
+    the start makes anyway decides: when its tags do not name the
+    installation's tag, as after a tag removed behind the Hub's back,
+    the tag is added (C145(2), C147(2)). At most one tag call for an
+    image runs at a time, and a start of another image does not wait for
+    it. A tag that cannot be added fails the start, the run or the build
+    with `backend.runtime_unavailable` before anything is made, which the
+    Hub repeats (C147(1)); nothing is used without its tag. So `podman image prune` is safe at
     every step. The backend's housekeeping, at the Hub's start and then
     every hour, only adds a tag that went missing and removes the tags
     of ids no longer needed. An id is needed while a stored version or

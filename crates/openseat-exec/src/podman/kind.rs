@@ -364,10 +364,14 @@ pub struct PodmanBackend {
     lifetimes: Mutex<Lifetimes>,
     establishing: tokio::sync::Mutex<()>,
     housekeeping: tokio::sync::Mutex<()>,
-    /// Held by the pass of the keep tags and by each keep tag added when
-    /// an id is chosen (C141(1)), so that the pass never removes a tag
-    /// added after it read the ids needed.
-    keeping: tokio::sync::Mutex<()>,
+    /// Held for writing by the pass of the keep tags, and for reading by
+    /// each keep tag added when an id is chosen (C141(1)), so that the pass
+    /// never removes a tag added after it read the ids needed; starts do
+    /// not wait for each other on it (C147(2)).
+    keeping: tokio::sync::RwLock<()>,
+    /// One lock for each image id whose keep tag a start adds: at most one
+    /// tag call for an image runs at a time (C147(2)).
+    tagging: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Held while the images are examined (IF5).
     examining: tokio::sync::Mutex<()>,
     /// Whether the keep tags this installation did not add were named in
@@ -518,7 +522,8 @@ impl PodmanBackend {
             lifetimes: Mutex::new(Lifetimes::default()),
             establishing: tokio::sync::Mutex::new(()),
             housekeeping: tokio::sync::Mutex::new(()),
-            keeping: tokio::sync::Mutex::new(()),
+            keeping: tokio::sync::RwLock::new(()),
+            tagging: Mutex::new(BTreeMap::new()),
             examining: tokio::sync::Mutex::new(()),
             foreign_tags_said: std::sync::atomic::AtomicBool::new(false),
             empty_said: std::sync::atomic::AtomicBool::new(false),
@@ -602,24 +607,40 @@ impl PodmanBackend {
         }
     }
 
-    /// Adds this installation's keep tag of the image id `image` now
-    /// (C141(1), C144(2)): when an environment is built on it, and at each
-    /// start of an instance or a run on it, so that `podman image prune`
-    /// leaves it from the moment it is chosen. The runtime is asked every
-    /// time: a tag it lost (an `untag` behind the Hub's back) is added
-    /// again (C145(2)). An image that is gone is `backend.image_missing`.
-    /// A tag that cannot be added fails the start, the run or the build
-    /// with `backend.runtime_unavailable`, which the caller may repeat: an
-    /// id that is not kept could be pruned under a version (C141(1)).
-    /// `check` adds nothing.
-    async fn keep_now(&self, live: &Live, image: &str) -> Result<()> {
+    /// Adds this installation's keep tag of the image `found` now when it
+    /// is missing (C141(1), C144(2), C147(2)): when an environment is
+    /// built on it, and at each start of an instance or a run on it, so
+    /// that `podman image prune` leaves it from the moment it is chosen.
+    /// The look at the image that every start makes decides: its tags
+    /// name the installation's tag, or the tag is added, also one the
+    /// runtime lost (an `untag` behind the Hub's back, C145(2)). An image
+    /// that is gone is `backend.image_missing`. A tag that cannot be added
+    /// fails the start, the run or the build with
+    /// `backend.runtime_unavailable` before anything was made, which the
+    /// caller may repeat: an id that is not kept could be pruned under a
+    /// version (C141(1)). No lock of the whole backend is held across the
+    /// call: one per image, and the pass's for reading. `check` adds
+    /// nothing.
+    async fn keep_now(&self, live: &Live, found: &api::ImageInspect) -> Result<()> {
         use super::images as img;
+        let image = found.id.as_str();
         if self.settings.observe || !img::is_image_id(image) {
             return Ok(());
         }
-        // Under the pass's lock: a tag added here is never removed by a
-        // pass that read the ids needed before this id was stored (I13).
-        let _keeping = self.keeping.lock().await;
+        let wanted = img::keep_tag(&live.hub_label, image);
+        if found.repo_tags.contains(&wanted) {
+            return Ok(());
+        }
+        // Under the pass's lock, for reading: a tag added here is never
+        // removed by a pass that read the ids needed before this id was
+        // stored (I13). Starts share it.
+        let _keeping = self.keeping.read().await;
+        let one = Arc::clone(
+            lock(&self.tagging)
+                .entry(image.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        );
+        let _tagging = one.lock().await;
         match live
             .client
             .tag(image, &img::keep_repo(&live.hub_label), image)
@@ -1655,7 +1676,7 @@ impl PodmanBackend {
         self.image_here(&found_image.id);
         api::check_image(&found_image).map_err(|e| self.api_error("the instance's image", &e))?;
         // Kept from now on, whatever the hourly pass last saw (C141(1)).
-        self.keep_now(live, &found_image.id).await?;
+        self.keep_now(live, &found_image).await?;
         let (uid, host) = self.space_ids(live, spec.space_id).await?;
         trees::prepare_space(&live.maint, spec.space_id, uid)
             .await
@@ -2581,7 +2602,7 @@ impl PodmanBackend {
                 ));
             }
         };
-        let _keeping = self.keeping.lock().await;
+        let _keeping = self.keeping.write().await;
         let mut first = None;
         let needed = match self.records.images_needed().await {
             Ok(needed) => Some(needed),

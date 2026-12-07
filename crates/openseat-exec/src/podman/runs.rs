@@ -1033,7 +1033,7 @@ impl PodmanBackend {
         self.image_here(&found_image.id);
         api::check_image(&found_image).map_err(|e| self.api_error("the run's image", &e))?;
         // Kept from now on, whatever the hourly pass last saw (C141(1)).
-        self.keep_now(live, &found_image.id).await?;
+        self.keep_now(live, &found_image).await?;
         let (uid, host) = self.space_ids(live, spec.space_id).await?;
         // The kind's record of the start, before anything is made.
         let note = RunNote {

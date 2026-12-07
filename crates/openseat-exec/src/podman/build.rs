@@ -1073,7 +1073,7 @@ impl PodmanBackend {
         self.image_here(&found.id);
         // The id is kept from the moment it is chosen, before the build
         // starts (C141(1)).
-        self.keep_now(&live, &found.id).await?;
+        self.keep_now(&live, &found).await?;
         let path = self.settings.layout.environment(&key);
         if self.env_record(&key)?.is_some() {
             let finished = self
