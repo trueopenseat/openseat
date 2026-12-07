@@ -280,7 +280,10 @@ pub fn accept_podman_version(config: &mut toml::Table) {
 /// on this run's backend by a decision of the plan: on `podman` it prints
 /// `LEFT OUT on podman (<row>): <what>` and returns true; elsewhere it
 /// returns false. `row` names the decision, such as `C108` for R. Nothing
-/// is left out because it fails: only what the decision excludes.
+/// is left out because it fails: only what the decision excludes. Every
+/// such line, and every line of [`mechanism_only`], is in the fixed list
+/// of `tests/research/podman-43f.sh`, which says whether the whole test
+/// or a part is left out and fails a run whose lines differ (C145(3)).
 pub fn left_out_on_podman(what: &str, row: &str) -> bool {
     if test_backend() != TestBackend::Podman {
         return false;

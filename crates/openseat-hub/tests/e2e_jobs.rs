@@ -14,6 +14,11 @@
 //! *   `OPENSEAT_TEST_PANDOC`: the path of the `pandoc` program, version
 //!     3.9. Without it the R Markdown test is SKIPPED and says so.
 //!
+//! The tests of published outputs, of their limits and of hostile output
+//! need no tool: their output is written by a script of the bundle, with
+//! the test content type `output-script` (`tests/fixtures/output-type`),
+//! so that they run on every kind (C145(3)).
+//!
 //! The R fixtures follow the R tests: a machine without R fails them
 //! unless `OPENSEAT_SKIP_R_TESTS=1`, and R packages come from
 //! `OPENSEAT_TEST_R_REPOSITORY` or Posit Public Package Manager.
@@ -30,6 +35,9 @@
 //! that name the `process` backend say that they are skipped.
 
 mod common;
+
+#[path = "common/types_dir.rs"]
+mod types_dir;
 
 use common::{ADMIN_PASSWORD, Hub, Ran, cli_command, hub_binary};
 use serde_json::Value;
@@ -106,16 +114,13 @@ fn quarto_or_skip(what: &str) -> Option<Tool> {
 
 /// Whether a test of a document tool is left out because the backend is
 /// `podman`: there a run takes its tools from the record of its image's id
-/// (C138(4)), not from the host, and the test image holds no Quarto and no
-/// Pandoc; a test that needs one of them runs where the job has it, as on
-/// the other kinds (C46).
+/// (C138(4)), and the test image holds no Quarto and no Pandoc. Only a
+/// test all of which needs the tool is left out (C145(3)); what such a
+/// test would show of outputs is shown with `output-script`.
 fn left_out_without_tools(what: &str, tool: &str) -> bool {
     common::left_out_on_podman(
-        &format!(
-            "{what}: {tool} comes from the image's record on this kind, and the test image \
-             holds no {tool}"
-        ),
-        "C138(4)",
+        &format!("{what}: all of it needs {tool}, which the test image does not hold"),
+        "C145(3)",
     )
 }
 
@@ -1020,6 +1025,59 @@ fn hub_with_quarto(quarto: &Tool, extra: &str) -> Hub {
     started(hub)
 }
 
+/// A Hub, started, whose directory of content types holds the test type
+/// `output-script`: a job whose run writes its output with a script of
+/// the bundle, with no tool and no environment. The tests of published
+/// outputs, of their limits and of hostile output use it, so that they
+/// run on every kind (C145(3)). `extra` is added to the configuration.
+struct OutputHub {
+    hub: Hub,
+    _types: tempfile::TempDir,
+}
+
+impl std::ops::Deref for OutputHub {
+    type Target = Hub;
+    fn deref(&self) -> &Hub {
+        &self.hub
+    }
+}
+
+fn output_hub(extra: &str) -> OutputHub {
+    let hub = Hub::new();
+    let types = types_dir::new();
+    let file = types.path().join("output-script.star");
+    std::fs::copy(
+        repo_fixture("output-type").join("output-script.star"),
+        &file,
+    )
+    .unwrap();
+    // A copy keeps the source's mode, which a checkout made with another
+    // umask leaves open to the group; the Hub skips such a definition.
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    append_config(
+        &hub,
+        &format!(
+            "\n[content_types]\ndir = \"{}\"\n{extra}",
+            types.path().display()
+        ),
+    );
+    OutputHub {
+        hub: started(hub),
+        _types: types,
+    }
+}
+
+/// A copy of the `output-script` fixture, a project of that type.
+fn output_project(hub: &Hub, space: &str) -> PathBuf {
+    let dir = project(hub, "output-script", space);
+    std::fs::write(
+        dir.join("openseat.toml"),
+        format!("schema_version = 1\n\n[space]\nname = \"{space}\"\ntype = \"output-script\"\n"),
+    )
+    .unwrap();
+    dir
+}
+
 /// The page a document space serves on `/`, which must be there.
 fn page(hub: &Hub, space: &str) -> String {
     let reply = get(hub, space, "/", &[]);
@@ -1052,13 +1110,9 @@ fn deploy_and_open(hub: &Hub, dir: &Path, space: &str, marker: &str) {
 /// would make a deployment fail that it may not start.
 #[test]
 fn a_token_with_only_the_run_scope_does_not_cancel_the_run_of_a_deployment() {
-    let Some(quarto) = quarto_or_skip("the test of cancelling a deployment's run") else {
-        return;
-    };
-    let hub = hub_with_quarto(&quarto, "");
+    let hub = output_hub("");
     let space = "cancel-by-token";
-    let dir = project(&hub, "quarto-markdown", space);
-    init(&hub, &dir, "quarto");
+    let dir = output_project(&hub, space);
     deploy(&hub, &dir);
     let admin_token = hub.token("admin");
     let made = hub.api(
@@ -1109,7 +1163,7 @@ fn a_token_with_only_the_run_scope_does_not_cancel_the_run_of_a_deployment() {
 }
 
 #[test]
-fn a_quarto_document_is_rendered_by_its_deployment_and_served_with_the_static_rules() {
+fn a_quarto_document_is_rendered_by_its_deployment_and_served() {
     let Some(quarto) = quarto_or_skip("the Quarto document test") else {
         return;
     };
@@ -1118,6 +1172,41 @@ fn a_quarto_document_is_rendered_by_its_deployment_and_served_with_the_static_ru
     let dir = project(&hub, "quarto-markdown", space);
     init(&hub, &dir, "quarto");
     deploy_and_open(&hub, &dir, space, "OPENSEAT_FIXTURE quarto-markdown");
+    // What Quarto rendered, and the resources it copied, are the output.
+    let named = get(&hub, space, "/report.html", &[]);
+    assert_eq!(named.status, 200);
+    assert!(named.text().contains("OPENSEAT_FIXTURE quarto-markdown"));
+    let notes = get(&hub, space, "/notes.txt", &[]);
+    assert_eq!(notes.status, 200);
+    assert!(notes.text().contains("OPENSEAT_FIXTURE notes"));
+    let index = get(&hub, space, "/extra/", &[]);
+    assert_eq!(index.status, 200, "{}", index.text());
+    assert!(index.text().contains("extra index"), "{}", index.text());
+
+    // A render that fails: Quarto's own words are in the log the
+    // publisher is shown, and the output stays.
+    std::fs::copy(
+        repo_fixture("failing-render").join("report.qmd"),
+        dir.join("report.qmd"),
+    )
+    .unwrap();
+    let failed = admin(&hub, Some(&dir), &["deploy"]);
+    assert_eq!(failed.code, 1, "{}", failed.all());
+    assert!(failed.stderr.contains("run.failed"), "{}", failed.all());
+    assert!(
+        failed.all().contains("missing-part.qmd"),
+        "{}",
+        failed.all()
+    );
+    assert!(page(&hub, space).contains("OPENSEAT_FIXTURE quarto-markdown"));
+}
+
+#[test]
+fn an_output_is_served_with_the_static_rules() {
+    let hub = output_hub("");
+    let space = "served-output";
+    let dir = output_project(&hub, space);
+    deploy_and_open(&hub, &dir, space, "OPENSEAT_FIXTURE output-script");
     let bob = format!("Bearer {}", hub.token("bob"));
 
     // --- the headers of a served file ---
@@ -1162,7 +1251,7 @@ fn a_quarto_document_is_rendered_by_its_deployment_and_served_with_the_static_ru
     );
     let named = get(&hub, space, "/report.html", &[]);
     assert_eq!(named.status, 200);
-    assert!(named.text().contains("OPENSEAT_FIXTURE quarto-markdown"));
+    assert!(named.text().contains("OPENSEAT_FIXTURE output-script"));
     let index = get(&hub, space, "/extra/", &[]);
     assert_eq!(index.status, 200, "{}", index.text());
     assert!(index.text().contains("extra index"), "{}", index.text());
@@ -1214,41 +1303,24 @@ fn a_quarto_document_is_rendered_by_its_deployment_and_served_with_the_static_ru
     assert!(status.stdout.contains("output"), "{}", status.stdout);
 }
 
-/// The project of the next three tests: the Quarto fixture with a line
-/// that names its version, and a script Quarto runs after the render,
-/// which waits while the file `hold` exists.
+/// The project of the next two tests: the `output-script` fixture with a
+/// page that names its version, whose run waits while the file `hold`
+/// exists.
 fn versioned(hub: &Hub, space: &str) -> (PathBuf, PathBuf) {
-    let dir = project(hub, "quarto-markdown", space);
-    init(hub, &dir, "quarto");
+    let dir = output_project(hub, space);
     let hold = hub.dir.path().join(format!("hold-{space}"));
-    std::fs::write(
-        dir.join("_quarto.yml"),
-        "project:\n  type: default\n  resources:\n    - notes.txt\n  post-render:\n    - bash hook.sh\n",
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("hook.sh"),
-        format!("while [ -e {} ]; do sleep 0.1; done\n", hold.display()),
-    )
-    .unwrap();
+    std::fs::write(dir.join("hold.txt"), hold.display().to_string()).unwrap();
     write_version(&dir, "VERSION-ONE");
     (dir, hold)
 }
 
 fn write_version(dir: &Path, word: &str) {
-    std::fs::write(
-        dir.join("report.qmd"),
-        format!("---\ntitle: \"A versioned document\"\nformat: html\n---\n\nThis is {word}.\n"),
-    )
-    .unwrap();
+    std::fs::write(dir.join("word.txt"), word).unwrap();
 }
 
 #[test]
 fn a_run_publishes_new_output_and_the_two_newest_outputs_are_always_kept() {
-    let Some(quarto) = quarto_or_skip("the test of published outputs") else {
-        return;
-    };
-    let hub = hub_with_quarto(&quarto, "");
+    let hub = output_hub("");
     let space = "published";
     let (dir, _) = versioned(&hub, space);
     set(&dir, "retention", "outputs_kept", 1);
@@ -1327,13 +1399,10 @@ fn a_run_publishes_new_output_and_the_two_newest_outputs_are_always_kept() {
 
 #[test]
 fn a_late_run_of_an_old_version_does_not_replace_the_output_and_rollback_serves_kept_output() {
-    let Some(quarto) = quarto_or_skip("the test of old versions' outputs") else {
-        return;
-    };
     if common::mechanism_only("a run waits for a file of the test's directory") {
         return;
     }
-    let hub = hub_with_quarto(&quarto, "");
+    let hub = output_hub("");
     let space = "old-and-new";
     let (dir, hold) = versioned(&hub, space);
     set(&dir, "job", "concurrency", "allow");
@@ -1345,10 +1414,10 @@ fn a_late_run_of_an_old_version_does_not_replace_the_output_and_rollback_serves_
     let late = request_run(&hub, space);
     wait_state(&hub, &id_of(&late), "running");
 
-    // Version 2 is deployed and rendered meanwhile. Its script waits for
+    // Version 2 is deployed and rendered meanwhile. Its run waits for
     // nothing.
     write_version(&dir, "VERSION-TWO");
-    std::fs::write(dir.join("hook.sh"), "true\n").unwrap();
+    std::fs::remove_file(dir.join("hold.txt")).unwrap();
     deploy(&hub, &dir);
     assert!(page(&hub, space).contains("VERSION-TWO"));
     assert_eq!(run_of(&hub, &id_of(&late))["state"], "running");
@@ -1447,34 +1516,26 @@ fn an_r_markdown_document_is_restored_rendered_and_served() {
 
 #[test]
 fn a_failing_render_over_a_space_with_output_fails_the_deployment_and_changes_nothing() {
-    let Some(quarto) = quarto_or_skip("the test of a failing render") else {
-        return;
-    };
-    let hub = hub_with_quarto(&quarto, "");
+    let hub = output_hub("");
     let space = "render-fails";
-    let dir = project(&hub, "quarto-markdown", space);
-    init(&hub, &dir, "quarto");
+    let dir = output_project(&hub, space);
     deploy(&hub, &dir);
-    let marker = "OPENSEAT_FIXTURE quarto-markdown";
+    let marker = "OPENSEAT_FIXTURE output-script";
     assert!(page(&hub, space).contains(marker));
     let etag = get(&hub, space, "/", &[])
         .header("etag")
         .unwrap()
         .to_owned();
 
-    std::fs::copy(
-        repo_fixture("failing-render").join("report.qmd"),
-        dir.join("report.qmd"),
-    )
-    .unwrap();
+    std::fs::write(dir.join("fail.txt"), "it needs missing-part.txt\n").unwrap();
     let failed = admin(&hub, Some(&dir), &["deploy"]);
     assert_eq!(failed.code, 1, "{}", failed.all());
     assert!(failed.stderr.contains("phase: start"), "{}", failed.all());
     assert!(failed.stderr.contains("run.failed"), "{}", failed.all());
     assert!(failed.stderr.contains("fault: bundle"), "{}", failed.all());
-    // Quarto's own words are in the log the publisher is shown.
+    // The run's own words are in the log the publisher is shown.
     assert!(
-        failed.all().contains("missing-part.qmd"),
+        failed.all().contains("missing-part.txt"),
         "{}",
         failed.all()
     );
@@ -1559,29 +1620,30 @@ fn plant(hub: &Hub, dir: &Path, space: &str, what: &str, more: &[(&str, &str)]) 
     all[0].clone()
 }
 
-/// The first deployment of the hostile fixture, with nothing planted.
+/// The first deployment of a space whose run plants what `HOSTILE` asks
+/// for (the hostile fixture's `plant.sh`), with nothing planted.
 fn hostile_space(hub: &Hub, space: &str) -> PathBuf {
-    let dir = project(hub, "hostile-output", space);
-    init(hub, &dir, "quarto");
+    let dir = output_project(hub, space);
+    std::fs::copy(
+        repo_fixture("hostile-output").join("plant.sh"),
+        dir.join("plant.sh"),
+    )
+    .unwrap();
     let mut env = toml::Table::new();
     env.insert("HOSTILE".to_owned(), "nothing".into());
     set(&dir, "launch", "env", env);
     deploy(hub, &dir);
-    assert!(page(hub, space).contains("OPENSEAT_FIXTURE hostile-output"));
+    assert!(page(hub, space).contains("OPENSEAT_FIXTURE output-script"));
     dir
 }
 
 #[test]
 fn hostile_output_is_refused_and_nothing_outside_the_tree_changes() {
-    let Some(quarto) = quarto_or_skip("the test of hostile output") else {
-        return;
-    };
-    let hub = hub_with_quarto(&quarto, "");
+    let hub = output_hub("");
 
     // Another space with output, which a link might aim at.
     let victim = "victim-space";
-    let victim_dir = project(&hub, "quarto-markdown", victim);
-    init(&hub, &victim_dir, "quarto");
+    let victim_dir = output_project(&hub, victim);
     deploy(&hub, &victim_dir);
     let mut found = Vec::new();
     files_named(&hub.data_dir(), "notes.txt", &mut found);
@@ -1679,7 +1741,7 @@ fn hostile_output_is_refused_and_nothing_outside_the_tree_changes() {
         writable_before.modified().unwrap()
     );
     assert_eq!(std::fs::read(&victim_file).unwrap(), victim_before);
-    assert!(page(&hub, victim).contains("OPENSEAT_FIXTURE quarto-markdown"));
+    assert!(page(&hub, victim).contains("OPENSEAT_FIXTURE output-script"));
     assert_eq!(std::fs::read(&outside).unwrap(), b"outside the tree\n");
     let outside_after = std::fs::metadata(&outside).unwrap();
     assert_eq!(outside_after.mode(), outside_before.mode());
@@ -1728,16 +1790,12 @@ fn output_limits() -> (u64, u32) {
 
 #[test]
 fn output_beyond_the_size_or_the_file_limit_is_refused() {
-    let Some(quarto) = quarto_or_skip("the test of output limits") else {
-        return;
-    };
     // The Hub's configuration says the limits the helper has, as on an
     // installation, where the two read one file.
     let (size, files) = output_limits();
-    let hub = hub_with_quarto(
-        &quarto,
-        &format!("\n[limits]\noutput_size = \"{size}B\"\noutput_files = {files}\n"),
-    );
+    let hub = output_hub(&format!(
+        "\n[limits]\noutput_size = \"{size}B\"\noutput_files = {files}\n"
+    ));
     let space = "too-much-output";
     let dir = hostile_space(&hub, space);
 
@@ -1755,7 +1813,7 @@ fn output_beyond_the_size_or_the_file_limit_is_refused() {
     assert_eq!(many["reason"], "run.output_too_large", "{many}");
 
     assert_eq!(outputs(&hub, space).len(), 1);
-    assert!(page(&hub, space).contains("OPENSEAT_FIXTURE hostile-output"));
+    assert!(page(&hub, space).contains("OPENSEAT_FIXTURE output-script"));
     for name in ["large.bin", "file-1.txt"] {
         let mut left = Vec::new();
         files_named(&hub.data_dir(), name, &mut left);

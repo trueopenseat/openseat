@@ -4,7 +4,9 @@
 #
 #   F43|<arch>|<check>|<verdict>|<what was observed>
 #
-# with verdict PASS or FAIL, or INFO for a measurement. A failed check
+# with verdict PASS or FAIL, or INFO for a measurement, or LEFT-OUT for
+# a test of the neutral suite that the fixed list leaves out whole on
+# this kind (never counted as passed). A failed check
 # never stops the others; the script's status is 1 when one failed. A
 # check passes only on what it observed: a command that failed for
 # another reason (it did not run, the configuration was refused, a file
@@ -166,7 +168,12 @@
 #            the others. What a test leaves out is printed as an INFO line
 #            NEUTRAL-LEFT with the decision that excludes it: `LEFT OUT on
 #            podman (<row>)` from the test, or `SKIPPED (names a
-#            mechanism)` (C46). A failed test prints its panics, the end of
+#            mechanism)` (C46). These lines are compared with the fixed
+#            list `neutral_left_out` (C145(3)), which also says which tests
+#            are left out whole: a difference either way is a FAIL
+#            (NEUTRAL-LIST), a test left out whole is LEFT-OUT and not PASS,
+#            and NEUTRAL counts tests run and tests left out apart. A
+#            failed test prints its panics, the end of
 #            its output (with the end of its Hub's log), and the runtime's
 #            containers and events of its time; the containers of the
 #            suite's installation are then removed
@@ -1519,6 +1526,50 @@ NEUTRAL_DATA=$WORK/neutral-data
 NEUTRAL_CONFIG=$WORK/neutral.toml
 NEUTRAL_IMAGE=localhost/openseat-neutral:1
 
+# What the neutral suite leaves out on this kind, with the decision row
+# of each (C145(3)): one line per line a test prints, as
+#
+#   <whole|part>|<file>::<test>|<row>|<what the test says>
+#
+# `whole`: the test returns at once and is counted as left out, not run;
+# `part`: the test runs and leaves out what the line names. A test is
+# left out whole only when all of it needs what the image lacks (R,
+# Quarto, Pandoc: C108, C145(3)) or names another kind's mechanism (C46).
+# The row `-` is a line that is the test's own subject.
+neutral_left_out() {
+  cat <<'LIST'
+part|e2e_fastapi::a_fastapi_space_lives_through_deploys_failures_changes_and_a_hub_restart|C46|`admin status` names the testing backend
+part|e2e_fastapi::a_fastapi_space_lives_through_deploys_failures_changes_and_a_hub_restart|C46|a deployment names the testing backend
+part|e2e_fastapi::a_fastapi_space_lives_through_deploys_failures_changes_and_a_hub_restart|C46|check names the testing backend and what it lacks
+part|e2e_fastapi::a_fastapi_space_lives_through_deploys_failures_changes_and_a_hub_restart|C46|the Hub's log names the testing backend
+part|e2e_fastapi::a_fastapi_space_lives_through_deploys_failures_changes_and_a_hub_restart|C46|the instance is a process that names the test's directory
+part|e2e_fastapi::a_fastapi_space_lives_through_deploys_failures_changes_and_a_hub_restart|C46|the testing backend lifts its refusal of a public space
+whole|e2e_fastapi::on_process_the_client_is_refused_a_public_space|C46|the testing backend refuses a public space
+part|e2e_sessions::shiny_and_streamlit_serve_sessions_and_a_session_survives_a_hub_restart|C89|the environments are read in the Hub's data directory
+whole|e2e_jobs::the_r_fixture_is_detected_deployed_and_its_run_is_followed_to_exit_0|C108|the R script test: R environments are refused on this kind until an R image was tried
+part|e2e_jobs::a_run_longer_than_its_time_limit_is_ended_also_when_the_hub_is_stopped_during_it|C46|the run is a process that names the test's directory
+whole|e2e_jobs::skip_refuses_a_second_request_and_queue_runs_it_later_with_the_version_it_asked_for|C46|a run waits for a file of the test's directory
+whole|e2e_jobs::with_one_run_at_a_time_two_spaces_with_waiting_runs_take_turns|C46|a run waits for and writes files of the test's directory
+whole|e2e_jobs::a_quarto_document_is_rendered_by_its_deployment_and_served|C145(3)|the Quarto document test: all of it needs Quarto, which the test image does not hold
+whole|e2e_jobs::a_late_run_of_an_old_version_does_not_replace_the_output_and_rollback_serves_kept_output|C46|a run waits for a file of the test's directory
+whole|e2e_jobs::a_quarto_document_with_python_is_restored_rendered_and_served|C145(3)|the Quarto test with Python: all of it needs Quarto, which the test image does not hold
+whole|e2e_jobs::a_quarto_document_with_r_is_restored_rendered_and_served|C145(3)|the Quarto test with R: all of it needs Quarto, which the test image does not hold
+whole|e2e_jobs::an_r_markdown_document_is_restored_rendered_and_served|C145(3)|the R Markdown test: all of it needs Pandoc, which the test image does not hold
+part|e2e_jobs::hostile_output_is_refused_and_nothing_outside_the_tree_changes|C46|a run plants `setuid` with what only the testing backend allows
+part|e2e_jobs::hostile_output_is_refused_and_nothing_outside_the_tree_changes|C46|a run plants `hardlink` with what only the testing backend allows
+part|e2e_jobs::without_the_variables_the_document_tests_say_that_they_were_skipped|-|this check did not run: OPENSEAT_TEST_NO_SUCH_TOOL is not set. Set it to the path of the `quarto` program.
+part|e2e_hub_socket::g4_g5_a_viewers_token_and_when_it_stops|C46|the test speaks on a Hub socket as the space's user
+part|e2e_hub_socket::g6_g7_service_and_owner_tokens_and_the_spaces_own_state|C46|the test speaks on a Hub socket as the space's user
+part|e2e_hub_socket::a_run_of_an_unapproved_version_keeps_the_owners_token_from_every_run|C46|the test speaks on a Hub socket as the space's user
+part|e2e_hub_socket::an_instance_started_for_a_user_presents_its_viewers_identity_token|C46|the test speaks on a Hub socket as the space's user
+LIST
+}
+
+# Whether the fixed list leaves the test `<file>::<test>` out whole.
+left_out_whole() {
+  neutral_left_out | grep -qF "whole|$1|"
+}
+
 s_NEUTRAL() {
   sec "NEUTRAL: the neutral suite on the podman backend (piece 4.3-L, C86)"
   containers_now NEUTRAL-BEFORE
@@ -1548,7 +1599,9 @@ s_NEUTRAL() {
   # Where the tests put a directory of content types the Hub accepts
   # (tests/common/types_dir.rs), as scripts/host-tests.sh makes it.
   install -d -m 0755 -o "$HUB" -g "$HUB" /run/openseat-test-types
-  local file bin test log rc since n=0 failed=0 line
+  local file bin test log rc since n=0 failed=0 left=0 line row what
+  local seen=$WORK/neutral-left-seen.txt
+  : > "$seen"
   for file in "${NEUTRAL_FILES[@]}"; do
     bin=$(cat "$WORK/tests/$file")
     # Each test alone: a failure, a hang or a crash stops only that one.
@@ -1569,15 +1622,32 @@ s_NEUTRAL() {
         timeout -k 30 "$NEUTRAL_LIMIT" "$bin" --exact "$test" --test-threads=1 --nocapture \
         > "$log" 2>&1 < /dev/null
       rc=$?
-      # What the test left out, with the decision that excludes it.
+      # What the test left out, with the decision that excludes it, as
+      # the fixed list writes it.
       while IFS= read -r line; do
         case $line in
-          *"LEFT OUT on podman"*) res NEUTRAL-LEFT INFO "$file::$test: ${line#*LEFT OUT on podman }" ;;
-          *"SKIPPED (names a mechanism)"*) res NEUTRAL-LEFT INFO "$file::$test: (C46, names a mechanism of another kind) ${line#*SKIPPED (names a mechanism): }" ;;
-          *SKIPPED*) res NEUTRAL-LEFT INFO "$file::$test: ${line#*SKIPPED}" ;;
+          *"LEFT OUT on podman ("*)
+            row=${line#*LEFT OUT on podman (}
+            what=${row#*): }
+            row=${row%%): *} ;;
+          *"SKIPPED (names a mechanism): "*)
+            row=C46
+            what=${line#*SKIPPED (names a mechanism): } ;;
+          *"SKIPPED: "*)
+            row=-
+            what=${line#*SKIPPED: } ;;
+          *)
+            row='?'
+            what=$line ;;
         esac
+        res NEUTRAL-LEFT INFO "$file::$test ($row): $what"
+        echo "$file::$test|$row|$what" >> "$seen"
       done < <(grep -E 'LEFT OUT on podman|SKIPPED' "$log" | sort -u)
-      if [ "$rc" = 0 ] && grep -q '1 passed' "$log"; then
+      if [ "$rc" = 0 ] && grep -q '1 passed' "$log" && left_out_whole "$file::$test"; then
+        # Not passed: its body did not run here (C145(3)).
+        left=$((left + 1))
+        res "NEUTRAL-$file::$test" LEFT-OUT "$(neutral_left_out | grep -F "whole|$file::$test|" | cut -d'|' -f3- | head -n 1)"
+      elif [ "$rc" = 0 ] && grep -q '1 passed' "$log"; then
         res "NEUTRAL-$file::$test" PASS "$(grep 'test result' "$log" | tail -n 1)"
       else
         failed=$((failed + 1))
@@ -1595,7 +1665,23 @@ s_NEUTRAL() {
       fi
     done 3<<< "$tests"
   done
-  res NEUTRAL INFO "$n tests run, $failed failed"
+  # What was left out is what the list says, no more and no less.
+  local expected=$WORK/neutral-left-expected.txt
+  neutral_left_out | cut -d'|' -f2- | sort -u > "$expected"
+  sort -u -o "$seen" "$seen"
+  local differs=0
+  while IFS= read -r line; do
+    differs=1
+    res NEUTRAL-LIST FAIL "left out, and not in the fixed list: $line"
+  done < <(comm -13 "$expected" "$seen")
+  while IFS= read -r line; do
+    differs=1
+    res NEUTRAL-LIST FAIL "in the fixed list, and not left out by this run: $line"
+  done < <(comm -23 "$expected" "$seen")
+  if [ "$differs" = 0 ]; then
+    res NEUTRAL-LIST PASS "what was left out is the fixed list: $(wc -l < "$expected") lines"
+  fi
+  res NEUTRAL INFO "$((n - left)) tests run ($failed failed), $left left out whole"
   remove_installation_containers "$NEUTRAL_DATA" NEUTRAL-CLEAN
   rm -rf /run/openseat-test-types
 }

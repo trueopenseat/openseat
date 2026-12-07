@@ -299,15 +299,21 @@ fn a_type_that_names_a_base_path_header_gets_the_prefix_there_under_a_path_and_a
 #[test]
 fn a_build_step_of_the_type_runs_after_the_restore_reads_the_bundle_and_a_failing_one_fails_the_deployment()
  {
-    if common::left_out_on_podman(
-        "the build step of a content type: a `podman` backend refuses a type's own build \
-         steps when the deployment is planned (`plan.tool_unavailable`)",
-        "C138(10)",
-    ) {
-        return;
-    }
     let site = Site::start(Hub::new());
     let dir = site.project("built", "flask-built");
+    if common::test_backend() == common::TestBackend::Podman {
+        // A `podman` backend refuses a type's own build steps when the
+        // deployment is planned, with the plan's own code (C138(10)), and
+        // nothing of the space serves.
+        let refused = site.deploy(&dir);
+        assert_ne!(refused.code, 0, "{}", refused.all());
+        let said = refused.all();
+        assert!(said.contains("plan.tool_unavailable"), "{said}");
+        assert!(said.contains("does not run them"), "{said}");
+        assert!(!said.contains("request.invalid"), "{said}");
+        assert!(!said.contains("build step: seed"), "{said}");
+        return;
+    }
     let deployed = site.deploy(&dir).ok();
     let said = deployed.all();
     assert!(
