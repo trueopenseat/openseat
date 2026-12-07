@@ -109,11 +109,24 @@ struct Seams {
     commit_answer_lost: bool,
     #[cfg(test)]
     lost_and_rolled_back: bool,
-    /// The process stops right after the commit, before the final marker;
-    /// in a copy back, right after the new database is in place, before
-    /// the marker is removed.
+    /// The process stops right after the commit, before the final marker.
     #[cfg(test)]
     stop_after_commit: bool,
+    /// The copy back: run once its pending marker is written, before it
+    /// looks at its lease again.
+    #[cfg(test)]
+    after_marker: Option<tests::Hook>,
+    /// The copy back: run after it looked at its lease the last time
+    /// before the rename, and before the rename.
+    #[cfg(test)]
+    before_rename: Option<tests::Hook>,
+    /// The copy back stops there as a killed process does: the lease and
+    /// the lock are not given up; they are kept in `crashed` until the
+    /// test drops them, as the end of the process would.
+    #[cfg(test)]
+    crash_at: Option<tests::CrashAt>,
+    #[cfg(test)]
+    crashed: std::sync::Mutex<Option<tests::Crashed>>,
 }
 
 /// What a copy did.
@@ -217,6 +230,7 @@ async fn to_postgres(from: &HubConfig, to: &HubConfig, seams: &Seams) -> Result<
         database: settings.name.clone(),
         schema: settings.schema.clone(),
         way: Way::ToPostgres,
+        file_sha256: String::new(),
     };
     let done = under_lease(
         &target,
@@ -503,11 +517,8 @@ async fn to_sqlite(from: &HubConfig, to: &HubConfig, seams: &Seams) -> Result<St
     }
     let settings =
         crate::environment::pg_settings(&from.database, rustix::process::geteuid().as_raw())?;
-    // The marker, read strictly; one that names another PostgreSQL
-    // database refuses (C59(7)). A pending one naming this database is
-    // settled below, under the lock and the lease.
-    database::refuse_on_postgres(data_dir, &from.database, true)
-        .or_else(|why| said_for_copy_back(data_dir, &layout.database(), why))?;
+    // The marker is read under the lock and the lease, against the
+    // installation the database holds.
     let path = layout.database();
     let refusal = |e: CopyError| match e {
         CopyError::InUse(why) => with_code(why, ErrorCode::StorageDatabaseInUse),
@@ -555,6 +566,15 @@ async fn to_sqlite(from: &HubConfig, to: &HubConfig, seams: &Seams) -> Result<St
         seams,
     )
     .await;
+    #[cfg(test)]
+    if matches!(&done, Err(why) if why == tests::CRASHED) {
+        holding.stop_renewing();
+        *seams.crashed.lock().unwrap() = Some(tests::Crashed {
+            _lock: target,
+            _holding: holding,
+        });
+        return Err(tests::CRASHED.to_owned());
+    }
     // Given up once the marker is gone, or once nothing was put in place
     // (C59(1)).
     holding.release().await;
@@ -566,8 +586,9 @@ async fn to_sqlite(from: &HubConfig, to: &HubConfig, seams: &Seams) -> Result<St
         Back::Copied { rows, tables } => Ok(format!(
             "Copied {tables} tables, {rows} rows, from {} to the new SQLite database {}; every \
              table's count and digest are equal on both sides.\n\
-             {} is gone: a Hub with the PostgreSQL configuration now refuses to start, since the \
-             data directory holds the installation's SQLite database.{keys}\n\
+             The PostgreSQL database is marked as left, and {} is gone: a Hub, `backup` and \
+             `rotate-keys` with the PostgreSQL configuration refuse it from now on, from any \
+             data directory.{keys}\n\
              Start the Hub with the new configuration.\n",
             settings.describe(),
             path.display(),
@@ -576,7 +597,8 @@ async fn to_sqlite(from: &HubConfig, to: &HubConfig, seams: &Seams) -> Result<St
         Back::Settled => Ok(format!(
             "An earlier copy back of this installation from {} committed: {} holds it. Nothing \
              was copied again.\n\
-             Removed {}: a Hub with the PostgreSQL configuration refuses to start.{keys}\n\
+             The PostgreSQL database is marked as left, and {} is removed: a Hub with the \
+             PostgreSQL configuration refuses to start.{keys}\n\
              Start the Hub with the new configuration.\n",
             settings.describe(),
             path.display(),
@@ -640,7 +662,7 @@ async fn back_under_lease(
     };
 
     // An earlier copy's pending marker, settled under the lock and the
-    // lease (C59(1)).
+    // lease (C59(1), C61(1)).
     if let Ok(Moved::Pending(earlier)) = database::moved(data_dir)
         && earlier.names(settings)
     {
@@ -649,25 +671,26 @@ async fn back_under_lease(
                 database::settle_pending(data_dir, &earlier, peek.id.as_deref())?;
             }
             Way::ToSqlite => {
-                let back = target.peek().await.map_err(&before_commit)?;
-                let exists = target.path().exists();
-                if database::settle_back(data_dir, &earlier, back.id.as_deref(), exists)?
-                    == Moved::No
-                {
+                if database::settle_back(data_dir, &earlier, target, source).await? == Moved::No {
                     return Ok(Back::Settled);
                 }
             }
         }
     }
-    // Settled, the marker must name this database, or there must be none.
-    database::refuse_on_postgres(data_dir, database_table, false)
+    // Settled, the database must not have been left, and the marker must
+    // be right for it, or there must be none (C61(2), C61(3)).
+    database::refuse_left(
+        source
+            .left()
+            .await
+            .map_err(|e| database::store_refusal(&e))?,
+    )?;
+    database::refuse_on_postgres(data_dir, database_table, Some(&installation), false)
         .or_else(|why| said_for_copy_back(data_dir, target.path(), why))?;
 
-    // 2. The installation, the schema's version, a free place.
-    let kept = std::fs::read_to_string(data_dir.join(database::INSTALLATION_FILE))
-        .ok()
-        .map(|text| text.trim().to_owned());
-    if let Some(kept) = kept.filter(|kept| *kept != installation) {
+    // 2. The installation, read strictly (C61(6)), the schema's version, a
+    // free place.
+    if let Some(kept) = database::read_kept(data_dir)?.filter(|kept| *kept != installation) {
         return Err(with_code(
             format!(
                 "the data directory {} belongs to the installation {kept}, and the PostgreSQL \
@@ -728,16 +751,28 @@ async fn back_under_lease(
         import.abandon().await;
         return Err(before_commit(e));
     }
-    if !holding.can_work() {
-        import.abandon().await;
-        return Err(with_code(
+    let lease_lost = || {
+        with_code(
             "the copy's lease on the source was not renewed in time, so a Hub may have written \
              to it; nothing was put in place. Copy back again",
             ErrorCode::StorageDatabaseUnavailable,
-        ));
+        )
+    };
+    if !holding.can_work() {
+        import.abandon().await;
+        return Err(lease_lost());
     }
+    let file_sha256 = match import.sha256() {
+        Ok(sha) => sha,
+        Err(e) => {
+            import.abandon().await;
+            return Err(before_commit(e));
+        }
+    };
 
-    // 4. The marker pending, the database in place, the marker removed.
+    // 4. The marker pending, the database in place, the mark in the
+    // source, the marker removed; the lease looked at before the rename
+    // and before the removal (C61(1), C61(2)).
     let back = MovedTo {
         installation,
         host: settings.host.clone(),
@@ -745,6 +780,7 @@ async fn back_under_lease(
         database: settings.name.clone(),
         schema: settings.schema.clone(),
         way: Way::ToSqlite,
+        file_sha256,
     };
     let version = openseat_store::sqlite::SqliteStore::schema_version();
     let before = std::fs::read(&marker).ok();
@@ -754,6 +790,37 @@ async fn back_under_lease(
             "the marker could not be written before the new database is put in place: {why}; \
              nothing was committed"
         ));
+    }
+    let stays_pending = |what: &str| {
+        with_code(
+            format!(
+                "{what}. {} stays pending: both configurations refuse to start until it is \
+                 settled. Run the same `db copy` again, or start the Hub with the PostgreSQL \
+                 configuration: either settles it",
+                marker.display()
+            ),
+            ErrorCode::StorageDatabaseUnavailable,
+        )
+    };
+    #[cfg(test)]
+    if let Some(hook) = &seams.after_marker {
+        hook().await;
+    }
+    #[cfg(test)]
+    if seams.crash_at == Some(tests::CrashAt::MarkerWritten) {
+        // What a killed process leaves: the file being made, too.
+        drop(import);
+        return Err(tests::CRASHED.to_owned());
+    }
+    if !holding.can_work() {
+        import.abandon().await;
+        return Err(stays_pending(
+            "the copy's lease on the source was not renewed in time; nothing was put in place",
+        ));
+    }
+    #[cfg(test)]
+    if let Some(hook) = &seams.before_rename {
+        hook().await;
     }
     if let Err(e) = target.publish(import).await {
         // Nothing is in place: the marker goes back to what it said.
@@ -773,18 +840,42 @@ async fn back_under_lease(
         });
     }
     #[cfg(test)]
-    if seams.stop_after_commit {
-        return Err("stopped after the new database was put in place (a test)".to_owned());
+    if seams.crash_at == Some(tests::CrashAt::FileInPlace) {
+        return Err(tests::CRASHED.to_owned());
+    }
+    if !holding.can_work() {
+        return Err(stays_pending(
+            "the new SQLite database is in place, and the copy's lease on the source was not \
+             renewed in time",
+        ));
+    }
+    if let Err(e) = source
+        .mark_left(&database::left_said(&back.installation, data_dir))
+        .await
+    {
+        return Err(stays_pending(&format!(
+            "the new SQLite database is in place, and the PostgreSQL database could not be \
+             marked as left: {}",
+            database::store_refusal(&e)
+        )));
+    }
+    #[cfg(test)]
+    if seams.crash_at == Some(tests::CrashAt::SourceMarked) {
+        return Err(tests::CRASHED.to_owned());
     }
     #[cfg(not(test))]
     let _ = seams;
-    if let Err(e) = std::fs::remove_file(&marker) {
-        return Err(format!(
-            "the new SQLite database is in place, and {} could not be removed: {e}. It stays \
-             pending, and both configurations refuse to start. Run the same `db copy` again to \
-             settle it",
-            marker.display()
+    if !holding.can_work() {
+        return Err(stays_pending(
+            "the new SQLite database is in place and the PostgreSQL database is marked as left, \
+             and the copy's lease on the source was not renewed in time",
         ));
+    }
+    if let Err(e) = std::fs::remove_file(&marker) {
+        return Err(stays_pending(&format!(
+            "the new SQLite database is in place, and {} could not be removed: {e}",
+            marker.display()
+        )));
     }
     database::sync_dir(data_dir);
     let rows = copied.tables.iter().map(|(_, digest)| digest.rows).sum();
@@ -804,6 +895,28 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     pub(crate) type Hook = Box<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+    /// What a copy back stopped as a killed process says.
+    pub(crate) const CRASHED: &str = "the process was killed (a test)";
+
+    /// Where a copy back is stopped as a killed process is.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum CrashAt {
+        /// The pending marker written, the new file not in place.
+        MarkerWritten,
+        /// The new file in place, the source not marked as left.
+        FileInPlace,
+        /// The source marked as left, the marker not removed.
+        SourceMarked,
+    }
+
+    /// The lock and the lease a killed copy did not give up: dropped, as
+    /// the end of its process, the lock goes; the lease row stays until
+    /// its time runs out.
+    pub(crate) struct Crashed {
+        pub(crate) _lock: openseat_store::sqlite::copy::SqliteTarget,
+        pub(crate) _holding: Arc<Holding>,
+    }
 
     struct Case {
         db: openseat_store::testing_postgres::TestDatabase,
@@ -1280,9 +1393,17 @@ pub(crate) mod tests {
         assert_refused_on_postgres(case.postgres_starts().await);
         let backup = crate::backup::run(&case.to, &case.dir.path().join("backup")).await;
         assert!(backup.unwrap_err().contains("storage.database_moved"));
-        // A second copy back finds the new file in its way.
+        // A second copy back finds the source marked as left (C61(2)).
         let again = run(&case.to, &case.from).await.unwrap_err();
-        assert!(again.contains("hub.db"), "{again}");
+        assert!(again.contains("left it"), "{again}");
+        assert!(again.contains("storage.database_moved"), "{again}");
+        // The new file is private (C61(5)).
+        use std::os::unix::fs::PermissionsExt;
+        let place = crate::config::layout(&case.from).database();
+        assert_eq!(
+            std::fs::metadata(&place).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         // And the installation can move to PostgreSQL again, into a new
         // schema: its marker names that one.
         let other = openseat_store::testing_postgres::server()
@@ -1351,16 +1472,27 @@ pub(crate) mod tests {
             run(&case.from, &case.to).await.unwrap();
             case.move_sqlite_aside();
             let seams = Seams {
-                stop_after_commit: true,
+                crash_at: Some(CrashAt::FileInPlace),
                 ..Seams::default()
             };
             let stopped = to_sqlite(&case.to, &case.from, &seams).await.unwrap_err();
-            assert!(stopped.contains("stopped after"), "{stopped}");
+            assert_eq!(stopped, CRASHED);
             assert!(matches!(
                 database::moved(&case.data_dir()),
                 Ok(Moved::Pending(to)) if to.way == Way::ToSqlite
             ));
             assert_moved_refusal(case.sqlite_starts().await, "back from");
+            // While the killed copy's lock and lease are held, nothing
+            // settles it.
+            let held = run(&case.to, &case.from).await.unwrap_err();
+            assert!(held.contains("storage.database_in_use"), "{held}");
+            // Its process ends, and its lease runs out.
+            drop(seams.crashed.lock().unwrap().take());
+            let mut admin = case.db.admin().await;
+            sqlx::query("UPDATE leases SET expires_at = 0 WHERE name = 'hub'")
+                .execute(&mut admin)
+                .await
+                .unwrap();
             if by_the_hub {
                 assert_refused_on_postgres(case.postgres_starts().await);
             } else {
@@ -1417,6 +1549,7 @@ pub(crate) mod tests {
         };
         let back = MovedTo {
             way: Way::ToSqlite,
+            file_sha256: "the-file-the-copy-made".to_owned(),
             ..to
         };
         database::write_private(

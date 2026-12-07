@@ -100,7 +100,7 @@ fn copy_keys(from: &Path, to: &Path) -> Result<usize, String> {
 /// what was written, for the operator.
 pub async fn run(config: &HubConfig, dir: &Path) -> Result<String, String> {
     if config.database.kind == openseat_types::config::DatabaseKind::Postgres {
-        return postgres(config, dir);
+        return postgres(config, dir).await;
     }
     crate::database::refuse_moved(config::layout(config).data_dir())?;
     let occupied = std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some());
@@ -201,15 +201,43 @@ pub fn pg_dump_command(database: &openseat_types::config::DatabaseConfig, dir: &
     format!("(umask 077 && {})", words.join(" "))
 }
 
-/// The backup on PostgreSQL: the keys, the layout version and the
-/// `[database]` table, and the `pg_dump` command for the database.
-fn postgres(config: &HubConfig, dir: &Path) -> Result<String, String> {
-    // Not a database the data directory says is the installation's (C51).
-    crate::database::refuse_on_postgres(
+/// What `backup` reads of the database before it writes anything.
+#[cfg(feature = "postgres")]
+async fn refuse_postgres(config: &HubConfig) -> Result<(), String> {
+    use openseat_store::postgres::{Migrations, PgStore};
+    let settings =
+        crate::environment::pg_settings(&config.database, rustix::process::geteuid().as_raw())?;
+    let store = PgStore::open_with(&settings, crate::state::now_ms(), Migrations::None)
+        .await
+        .map_err(|e| crate::database::store_refusal(&e))?;
+    let refused = crate::database::refuse_postgres_database(
+        &store,
         config::layout(config).data_dir(),
         &config.database,
         false,
-    )?;
+    )
+    .await;
+    store.close().await;
+    refused.map(|_| ())
+}
+
+#[cfg(not(feature = "postgres"))]
+async fn refuse_postgres(_config: &HubConfig) -> Result<(), String> {
+    Err(format!(
+        "database.kind is \"postgres\", and this build of the Hub was made without PostgreSQL \
+         (the feature `postgres`) ({})",
+        openseat_types::ErrorCode::StorageDatabaseUnsupported.as_str()
+    ))
+}
+
+/// The backup on PostgreSQL: the keys, the layout version and the
+/// `[database]` table, and the `pg_dump` command for the database.
+async fn postgres(config: &HubConfig, dir: &Path) -> Result<String, String> {
+    // Not a database its installation left, nor one the data directory
+    // says is not the installation's, nor one with a pending marker
+    // (C51, C61(2), C61(3), C61(8)): read on the database, which is not
+    // written to.
+    refuse_postgres(config).await?;
     let occupied = std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some());
     if occupied {
         return Err(format!(
