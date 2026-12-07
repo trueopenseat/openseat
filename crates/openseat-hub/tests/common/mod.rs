@@ -228,20 +228,14 @@ pub fn mechanism_only(what: &str) -> bool {
     }
 }
 
-/// Whether the part of a neutral test that follows is skipped because it
+/// Whether the part of a neutral test that follows is left out because it
 /// reads what a backend keeps in the Hub's data directory: environments,
 /// bundles and runs' trees. The `process` and `systemd` kinds keep them
 /// there; the `podman` kind keeps them in trees of its own, which the
-/// Hub's user cannot read (`docs/podman.md`). On `podman` this says so, as
-/// [`mechanism_only`] does, and returns true.
+/// Hub's user cannot read (C89, `docs/podman.md`). On `podman` this says
+/// so with that row, as [`left_out_on_podman`] does, and returns true.
 pub fn trees_in_hub_data_only(what: &str) -> bool {
-    match test_backend() {
-        TestBackend::Process | TestBackend::Systemd => false,
-        TestBackend::Podman => {
-            eprintln!("SKIPPED (names a mechanism): {what}");
-            true
-        }
-    }
+    left_out_on_podman(what, "C89")
 }
 
 /// The variable that names a Podman version outside the tested line
