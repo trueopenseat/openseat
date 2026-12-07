@@ -238,6 +238,26 @@ impl World {
         })
     }
 
+    /// The row of the space's schedule once the scheduler has worked out
+    /// its next firing (`next_at`), as it does at its first look after
+    /// each change of the row, paused or not. Until then a look can write
+    /// `next_at` into the row at any moment. Waits up to 30 seconds:
+    /// the scheduler looks every five.
+    fn settled_schedule_row(&self, space: &str) -> ScheduleRow {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let row = self.schedule_row(space).unwrap();
+            if row.next_at.is_some() {
+                return row;
+            }
+            assert!(
+                Instant::now() < until,
+                "the scheduler did not work out the next firing in 30 s: {row:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// `PATCH /spaces/{space}` with the revision just read.
     fn patch_space(&self, space: &str, body: &str) -> Reply {
         let path = format!("/api/v1/spaces/{space}");
@@ -505,10 +525,16 @@ fn a_settings_patch_keeps_the_schedule_its_mark_and_its_pause() {
     assert_eq!(shown["schedule"], "0 7 * * 1-5");
     assert_eq!(shown["timezone"], "Europe/Warsaw");
     assert_eq!(shown["state"], "paused");
-    let after = w.schedule_row(SPACE).unwrap();
+    // The row compared whole below is the one the scheduler has settled:
+    // its first look after the schedule was set, at a moment of its own,
+    // writes `next_at`, the first firing after the mark, which a paused
+    // schedule keeps too.
+    let after = w.settled_schedule_row(SPACE);
     assert_eq!(after.mark, before.mark);
     assert_eq!(after.key, before.key);
+    assert_eq!(after.revision, before.revision);
     assert!(after.paused);
+    assert_eq!(after.next_at, Some(ms("2026-12-07T06:00:00Z")));
 
     // The schedule is not set or removed through the settings: there it
     // would skip the checks of `PUT .../schedule` and its event.

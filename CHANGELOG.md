@@ -8099,3 +8099,9 @@ point; these are the ones of the lease and the work gate.
   The new test `a_look_that_reads_a_cancel_made_after_the_release_stops_nothing`
   holds the look's read at the test store (`Faulty::hold`), so it reaches
   that moment every time.
+- The test `a_settings_patch_keeps_the_schedule_its_mark_and_its_pause`
+  reads the schedule's row to compare with only once the scheduler has
+  worked out its next firing. A look of the scheduler between the two
+  reads wrote `next_at`, which a paused schedule keeps too, and the test
+  failed in hosted CI on PostgreSQL; a look at the same moment on SQLite
+  writes the same. The store and the scheduler are unchanged.
