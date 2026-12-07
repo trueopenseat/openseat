@@ -492,8 +492,14 @@ the Hub's next start still compares with the record it made itself.
 processes are gone from three sources: `/proc` (the conmon process and
 its start time), a signal 0 to that process, and the instance's cgroup
 scope below the runtime user's manager. Each source is tried before it
-is used: against a probe that sleeps, or a running instance. A source
-that does not see the probe is not used. With no source left the kind is
+is used: against a probe that sleeps, or a running instance. When the
+Hub took its stored record and nothing of it runs, the sources are tried
+at the next start of an instance or a run, on that container, only while
+Podman reports it running: a run that has already ended (Podman then
+names neither its conmon process nor its cgroup) proves nothing and
+leaves them untried for the start after it, and a container whose
+conmon process or cgroup Podman does not name yet is asked again for up
+to 5 seconds. A source that does not see the probe is not used. With no source left the kind is
 refused, and the note names the unit settings that hide them
 (`ProtectProc=`, `PrivatePIDs=`, `ProtectControlGroups=`). The packaged
 unit keeps `ProtectProc=invisible`: the signal and the cgroup scope
