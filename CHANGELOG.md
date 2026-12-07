@@ -8000,6 +8000,26 @@ point; these are the ones of the lease and the work gate.
   no conmon pid and no cgroup when asked to, and can name them late;
   `the_sources_are_tested_only_on_a_container_that_runs` covers both.
 
+### Stage 4, piece 4.3-L: a run started before its runtime was refused (C146(4))
+
+- A run whose container started before the `podman` kind refused its
+  runtime (no source of liveness, C134(1)) is stopped by the kind, which
+  keeps what it made; the start answers the refusal's own code marked as
+  a run that started and was stopped. The Hub records the run
+  `backend.runtime_refused` (state `failed`), not `lost`, with no unit
+  of unknown state, then removes it. It is tried again under the job's
+  `retries`; the retry waits, queued, while the backend's refusal stands
+  (`Backend::runtime_refusal`, which the `systemd` and `testing` kinds
+  answer `None`), and starts once the backend is established again. A
+  run the kind could not stop is answered without the mark, as a start
+  whose outcome is not known, as before.
+- A look at the started container that fails while the sources are
+  tested decides nothing: the run started, and the next start tests
+  them (it used to fail the start).
+- The fake backend has `RunBehaviour::StartedThenRefused` and
+  `set_runtime_refusal`; the fake runtime of the `podman` tests can fail
+  the n-th look at a running run's container.
+
 ### Stage 4, piece 4.3-L: the review's fixes (C145(3), C145(4))
 
 - What the neutral suite leaves out on `podman` is a fixed list in

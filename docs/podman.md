@@ -499,9 +499,17 @@ Podman reports it running: a run that has already ended (Podman then
 names neither its conmon process nor its cgroup) proves nothing and
 leaves them untried for the start after it, and a container whose
 conmon process or cgroup Podman does not name yet is asked again for up
-to 5 seconds. A source that does not see the probe is not used. With no source left the kind is
+to 5 seconds; a look at it that fails then decides nothing, and the
+start after it tries them. A source that does not see the probe is not used. With no source left the kind is
 refused, and the note names the unit settings that hide them
-(`ProtectProc=`, `PrivatePIDs=`, `ProtectControlGroups=`). The packaged
+(`ProtectProc=`, `PrivatePIDs=`, `ProtectControlGroups=`). The refusal
+stands until the backend is established again, at the next start of the
+Hub or a probe after it (C146(4)). A run whose container had started
+before the refusal has run: the kind stops it and keeps what it made,
+and the Hub records the run with `backend.runtime_refused`, not lost,
+removes it, and tries it again under the job's `retries`, but not on
+that backend while the refusal stands: the retry waits, queued, until
+the backend is established again. The packaged
 unit keeps `ProtectProc=invisible`: the signal and the cgroup scope
 still see. It also gives the Hub write access to the kind's two roots
 (`ReadWritePaths=-/run/openseat-ctr -/var/lib/openseat-podman`, each

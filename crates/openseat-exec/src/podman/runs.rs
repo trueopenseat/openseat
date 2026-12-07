@@ -988,9 +988,7 @@ impl PodmanBackend {
         if lock(&self.state).sources.is_some_and(|s| s.none()) {
             return Err(Error::new(
                 ErrorCode::BackendRuntimeRefused,
-                "the Hub cannot see the runtime user's containers through any source of \
-                 liveness, and starts nothing on this backend: `openseat-hub check` says which \
-                 setting of its unit hides them",
+                super::SOURCES_NONE,
             ));
         }
         self.may_start(live, spec.space_id).await?;
@@ -1074,6 +1072,44 @@ impl PodmanBackend {
                     ));
                 }
                 Ok(())
+            }
+            Err((e, Some(container))) if crate::error::started_and_refused(&e) => {
+                // The run has run: it is stopped, and what it made is
+                // kept for the Hub, which stores its end and only then
+                // removes it (C146(4), C136(1)). One that cannot be
+                // stopped is answered as a start whose outcome is not
+                // known, without the mark.
+                lock(&self.lifetimes)
+                    .owners
+                    .insert(spec.instance_id.clone(), host);
+                let run = RunRef {
+                    run_id: spec.run_id,
+                    instance_id: spec.instance_id.clone(),
+                };
+                match self.stop_run_kind(&run, Duration::ZERO).await {
+                    Ok(()) => {
+                        let mut stopped = e;
+                        stopped.message =
+                            format!("{} The run had started, and was stopped.", stopped.message);
+                        Err(stopped)
+                    }
+                    Err(stop) => {
+                        tracing::warn!(
+                            backend = %self.name(),
+                            run = %spec.run_id,
+                            container = %container,
+                            "a run whose runtime was refused after its start could not be \
+                             stopped: {}",
+                            stop.message
+                        );
+                        let mut unknown = crate::error::unmarked(e);
+                        unknown.message = format!(
+                            "{} The run had started and could not be stopped yet: {}",
+                            unknown.message, stop.message
+                        );
+                        Err(unknown)
+                    }
+                }
             }
             Err((e, container)) => {
                 if container.is_none() {
@@ -1254,7 +1290,16 @@ impl PodmanBackend {
                 .start(&created.id)
                 .await
                 .map_err(|e| self.api_error("the run's container was not started", &e))?;
-            self.after_start(live, &plan.name, &created.id).await
+            match self.after_start(live, &plan.name, &created.id).await? {
+                None => Ok(()),
+                // The container started, and the check after the start
+                // refused the runtime: marked here, it is stopped by the
+                // caller, which drops the mark if it cannot (C146(4)).
+                Some(refusal) => Err(crate::error::mark_started_refused(
+                    refusal,
+                    &self.settings.name,
+                )),
+            }
         }
         .await;
         started.map_err(|e| (e, made))

@@ -228,6 +228,10 @@ impl DynBackend for SocketBackend {
         self.inner.run_was_started(run)
     }
 
+    fn runtime_refusal(&self) -> Option<String> {
+        self.inner.runtime_refusal()
+    }
+
     fn stop_run<'a>(&'a self, run: &'a RunRef, grace: Duration) -> BoxFuture<'a, Result<()>> {
         self.inner.stop_run(run, grace)
     }

@@ -305,6 +305,9 @@ impl Backend for Scripted {
     async fn run_was_started(&self, run: &RunRef) -> Option<bool> {
         Backend::run_was_started(&self.fake, run).await
     }
+    fn runtime_refusal(&self) -> Option<String> {
+        Backend::runtime_refusal(&self.fake)
+    }
     async fn stop_run(&self, run: &RunRef, grace: Duration) -> Result<()> {
         Backend::stop_run(&self.fake, run, grace).await
     }

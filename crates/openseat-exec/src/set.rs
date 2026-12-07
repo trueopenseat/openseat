@@ -1053,6 +1053,10 @@ impl Backends {
         self.node().decide(&id, &named.name);
         let started = match named.backend.start_run(spec).await {
             Ok(started) => started,
+            // The run started and its kind stopped it (C146(4)): what it
+            // made is kept until the caller removes it, and this node
+            // still knows where it is.
+            Err(e) if crate::error::started_and_refused(&e) => return Err(e),
             Err(e) => {
                 self.node().forget(&id);
                 return Err(e);
@@ -1759,6 +1763,13 @@ impl Backends {
             all.push((named.name.clone(), Ok(failed)));
         }
         all
+    }
+
+    /// Why the backend `name` refuses the runtime of every run until it is
+    /// established again ([`crate::Backend::runtime_refusal`]). Refused
+    /// for a backend that is not configured.
+    pub fn runtime_refusal(&self, name: &str) -> Result<Option<String>> {
+        Ok(self.named(name)?.backend.runtime_refusal())
     }
 
     /// Has every backend establish its protections.

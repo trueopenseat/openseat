@@ -227,6 +227,12 @@ struct Knobs {
     /// The first so many inspects of a running run's container name no
     /// conmon pid and no cgroup yet, as of a runtime that fills them late.
     proofs_late: usize,
+    /// The n-th inspect of a running run's container (from 1, counted
+    /// from when this is set) answers 500; 0: none does (C146(4)).
+    run_inspect_fails_at: usize,
+    /// The inspects of running runs' containers counted for
+    /// `run_inspect_fails_at`.
+    running_run_inspects: usize,
 }
 
 /// The host's architecture in the runtime's words.
@@ -283,6 +289,8 @@ impl Default for Knobs {
             create_404_removes: false,
             create_404_role: None,
             tag_fails: false,
+            run_inspect_fails_at: 0,
+            running_run_inspects: 0,
         }
     }
 }
@@ -1074,6 +1082,16 @@ impl Fake {
                             .find(&id_of(&path))
                             .and_then(|id| world.alive.get(&id))
                         {
+                            Some(c)
+                                if c.role() == "run" && c.status == "running" && {
+                                    let mut k = knobs.lock().unwrap();
+                                    k.running_run_inspects += 1;
+                                    k.run_inspect_fails_at != 0
+                                        && k.running_run_inspects == k.run_inspect_fails_at
+                                } =>
+                            {
+                                (500, br#"{"message":"the storage is locked"}"#.to_vec())
+                            }
                             Some(c) => {
                                 let mut found =
                                     assumed_inspect::assumed_inspect(&inspected, &c.body, &c.id);
@@ -1719,6 +1737,16 @@ impl Fake {
 
     fn id_of(&self, name: &str) -> Option<String> {
         self.world.lock().unwrap().find(name)
+    }
+
+    /// The status Podman reports for the container `id`, if it is there.
+    fn status_of(&self, id: &str) -> Option<String> {
+        self.world
+            .lock()
+            .unwrap()
+            .alive
+            .get(id)
+            .map(|c| c.status.clone())
     }
 
     /// Removes a container as another party would.
@@ -3355,6 +3383,136 @@ async fn the_sources_are_tested_only_on_a_container_that_runs() {
     // The backend goes on starting.
     let more = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
     second.start_run(more).await.unwrap();
+}
+
+/// A backend that took its record, with nothing running: its sources of
+/// liveness are untested until a start tests them.
+async fn untested(place: &Place) -> PodmanBackend {
+    let first = place.backend();
+    let caps = first.establish().await.unwrap();
+    let last = LastEstablished {
+        hub_version: openseat_types::VERSION.to_owned(),
+        kind_version: first.kind_version(),
+        capabilities: caps,
+    };
+    drop(first);
+    let backend = place.backend();
+    assert!(!backend.establish_needed(Some(last)).await);
+    backend.establish().await.unwrap();
+    assert!(backend.runtime_refusal().is_none());
+    backend
+}
+
+/// [C146(4)] A run whose container was started before the kind refused
+/// its runtime has run: the kind stops it and keeps what it made for the
+/// Hub, and answers the refusal's own code marked as a run that started
+/// and was stopped. While the refusal stands nothing more starts, refused
+/// before anything is made; once the backend is established again, runs
+/// start. Mutations caught: the container deleted at the refusal (the Hub
+/// could then not store the end before the removal), the mark missing (the
+/// Hub records the run lost and gives it up), the refusal not standing.
+#[tokio::test]
+async fn a_run_whose_runtime_is_refused_after_its_start_is_stopped_and_kept() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = untested(&place).await;
+    // No source sees the run's container, which runs on.
+    place.fake.set(|k| {
+        k.scopes_hidden = true;
+        k.run_exits = None;
+    });
+    place
+        .signals
+        .lock()
+        .unwrap()
+        .insert(i32::try_from(CONMON).unwrap(), Presence::NoSuch);
+    let spec = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    let run = openseat_exec::RunRef {
+        run_id: spec.run_id,
+        instance_id: spec.instance_id.clone(),
+    };
+    let name = container_name(&spec.instance_id);
+    let e = backend.start_run(spec).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    assert!(openseat_exec::error::started_and_refused(&e), "{e}");
+    assert!(!openseat_exec::error::refused_before_start(&e), "{e}");
+    assert!(e.message.contains("had started, and was stopped"), "{e}");
+    // Stopped, not deleted: the Hub stores the end, then removes it.
+    let id = place
+        .fake
+        .id_of(&name)
+        .expect("the run's container is kept");
+    assert_ne!(place.fake.status_of(&id).as_deref(), Some("running"));
+    assert!(matches!(
+        backend.run_status(&run).await.unwrap(),
+        openseat_types::spec::RunStatus::Ended { .. }
+    ));
+    // The refusal stands: nothing more starts, and nothing is made.
+    let why = backend.runtime_refusal().expect("the refusal stands");
+    assert!(why.contains("established again"), "{why}");
+    let containers = place.fake.alive_names().len();
+    let other = backend
+        .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
+        .await
+        .unwrap_err();
+    assert_eq!(other.code, ErrorCode::BackendRuntimeRefused, "{other}");
+    assert!(
+        !openseat_exec::error::started_and_refused(&other),
+        "{other}"
+    );
+    assert_eq!(place.fake.alive_names().len(), containers);
+    // The Hub removes the stopped run.
+    backend.remove_run(&run).await.unwrap();
+    assert!(place.fake.id_of(&name).is_none());
+    // Established again, with a source that sees: runs start.
+    place.fake.set(|k| k.scopes_hidden = false);
+    backend.establish().await.unwrap();
+    assert!(backend.runtime_refusal().is_none());
+    backend
+        .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
+        .await
+        .unwrap();
+}
+
+/// [C146(4), C147(5)] What the kind's own check cannot decide is never a
+/// refusal: a look at the started run that fails during the bounded wait
+/// leaves the sources untested, and the run started. Mutation caught: the
+/// look's error answered as the start's (the run is then removed and
+/// recorded lost).
+#[tokio::test]
+async fn a_look_that_fails_while_the_sources_are_tested_refuses_nothing() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = untested(&place).await;
+    place.fake.set(|k| {
+        k.run_exits = None;
+        k.proofs_late = 1;
+        k.running_run_inspects = 0;
+        k.run_inspect_fails_at = 2;
+    });
+    let spec = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    let name = container_name(&spec.instance_id);
+    backend
+        .start_run(spec)
+        .await
+        .expect("a run whose look failed has started");
+    let id = place.fake.id_of(&name).unwrap();
+    assert_eq!(place.fake.status_of(&id).as_deref(), Some("running"));
+    assert!(backend.runtime_refusal().is_none());
+    let note = backend.capabilities().note.unwrap_or_default();
+    assert!(!note.contains("decided from"), "still untested: {note}");
+    // The next start tests them.
+    place.fake.set(|k| k.run_inspect_fails_at = 0);
+    backend
+        .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
+        .await
+        .unwrap();
+    let note = backend.capabilities().note.unwrap_or_default();
+    assert!(note.contains("decided from: "), "{note}");
 }
 
 /// [C134(2), C134(9)] The installation id is kept with the Hub's data,

@@ -246,6 +246,44 @@ pub fn started_and_stopped(error: &CodedError) -> bool {
         .is_ok_and(|detail| detail.backend_error == STARTED_STOPPED)
 }
 
+/// The mark of a run whose container started, and which its kind then
+/// stopped because the kind's own check after the start refused its
+/// runtime (C146(4)): the run has run, nothing of it runs any more, and
+/// nothing of it was removed. It is not a refusal before the start.
+const STARTED_REFUSED: &str = "started_refused";
+
+/// Marks `error`, the refusal of the runtime of the backend `backend`, as
+/// the answer of a run that started and that the kind then stopped. A kind
+/// marks only a run it has stopped; one it could not stop is answered
+/// without the mark, as a start whose outcome is not known.
+pub fn mark_started_refused(mut error: CodedError, backend: &str) -> CodedError {
+    error.internal = serde_json::to_value(Detail {
+        backend_error: STARTED_REFUSED.to_owned(),
+        backend: Some(backend.to_owned()),
+        chosen: None,
+    })
+    .ok();
+    error
+}
+
+/// Whether `error` is the answer of a run that started, whose runtime its
+/// kind then refused, and that the kind stopped
+/// ([`mark_started_refused`]).
+pub fn started_and_refused(error: &CodedError) -> bool {
+    let Some(internal) = error.internal.clone() else {
+        return false;
+    };
+    serde_json::from_value::<Detail>(internal)
+        .is_ok_and(|detail| detail.backend_error == STARTED_REFUSED)
+}
+
+/// `error` without a mark: what the caller is told when the kind could
+/// not do what the mark would say.
+pub(crate) fn unmarked(mut error: CodedError) -> CodedError {
+    error.internal = None;
+    error
+}
+
 /// The error of an operation that this backend cannot do as it is set up,
 /// with the reason and what to change: a kind whose part on the host is of
 /// an earlier release, for one (the `systemd` kind with an older
