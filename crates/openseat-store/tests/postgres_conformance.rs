@@ -1402,6 +1402,7 @@ const WRITE_METHODS: &[&str] = &[
     "reserve_login_attempts",
     "acquire_lease",
     "release_lease",
+    "mark_left",
     "insert_events",
     "delete_events_before",
     "insert_environment",
@@ -1695,6 +1696,7 @@ async fn call(store: &PgStore, method: &str) {
                 .unwrap(),
         ),
         "release_lease" => store.release_lease(&random_hex(), "me", NOW).await.unwrap(),
+        "mark_left" => store.mark_left("left by a test").await.unwrap(),
         "insert_events" => store.insert_events(&[event()]).await.unwrap(),
         "delete_events_before" => ignore(store.delete_events_before(NOW).await.unwrap()),
         "insert_environment" => store

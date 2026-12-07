@@ -261,6 +261,7 @@ macro_rules! forward {
         impl $repo for crate::testing_faults::Faulty {
             $( fn $name(&self $(, $arg: $ty)*) -> impl Future<Output = $out> + Send {
                 async move {
+                    self.gate(stringify!($name)).await;
                     let answer = <HubStore as $repo>::$name(&self.inner $(, $arg)*).await;
                     self.after(stringify!($name), answer)
                 }
