@@ -8140,3 +8140,52 @@ point; these are the ones of the lease and the work gate.
   stopped backend. A stopped backend still stops and removes what was
   under way on it, as `docs/configuration.md` says; nothing in the Hub
   changed.
+
+### Stage 5, piece 5.1-D2: changed after the review of the copy back (C61)
+
+- A pending `database_moved` of a copy back is settled only under the
+  lock at the SQLite database's place, by a rerun of `db copy` or a
+  starting Hub on PostgreSQL, so never while the copy that wrote it still
+  runs. A Hub that finds the lock held refuses with
+  `storage.database_in_use` ("the copy still runs"). The copy looks at its
+  lease again before its rename, before it marks the source, and before it
+  removes the marker; a lease lost there stops it with the marker pending
+  (C61(1)).
+- The PostgreSQL database says itself that it was left: once the SQLite
+  file is in place, the copy back writes a row `database-left` into
+  `leases`, which never runs out. A Hub, `backup` and `rotate-keys` refuse
+  such a database with `storage.database_moved`, and `check` says MOVED,
+  from any host and data directory. A settling that finds the copy's file
+  in place writes the mark before it removes the marker. A copy into such a
+  schema is refused, as a schema with rows is (C61(2)).
+  `PgStore::mark_left` (kind R) and `PgStore::left`.
+- A final marker is matched by the installation it names, not by its
+  address: a marker of the first builds (no port, no installation), a
+  changed host or port, a fail-over and a restore under another name
+  start; one naming another installation is refused, and the message
+  names both in full, the port included (C61(3)).
+- `check` reports a pending marker as MOVED, with the command that
+  settles it (C61(4)); `backup` on PostgreSQL now reads the database (its
+  mark and installation) before it writes anything.
+- The new SQLite file is made with mode 0600 and given to the owner of
+  the data directory, whoever runs the command; markers written by root
+  are given to that owner where possible (C61(5)).
+- The copy back reads the data directory's `installation_id` strictly
+  (C61(6)), and puts the file in place with a rename that fails when a
+  file is there (`RENAME_NOREPLACE`, or a hard link where the file system
+  has no such rename) (C61(7)).
+- Only `db copy` and a starting Hub settle a pending marker; `backup`,
+  `rotate-keys` and the other commands refuse it. The pending marker of a
+  copy back names the SHA-256 of the file it made (`sqlite_sha256`): a
+  file at the place is its result only when it is that file (C61(8)).
+- A SQLite database that cannot be opened is said in the store's words,
+  not SQLite's own (C61(9)).
+- Tests (C61(10)): the copy back is stopped as a killed process is, with
+  its lock and lease held; markers of earlier formats and another
+  installation; the race of a Hub started between the lease check and the
+  rename; a lease lost during the copy back; a copy back while a Hub
+  holds the lease; a killed copy settled by a rerun and by a Hub; an older
+  file under a pending marker; a database left, from another data
+  directory; the rename that replaces nothing; the new file's and a
+  marker's owner (as root). Changed statements: a second copy back is
+  now refused by the mark rather than by the file in its way.

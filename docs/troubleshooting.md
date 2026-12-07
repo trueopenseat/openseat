@@ -1176,6 +1176,12 @@ with this code while a Hub runs on the database: stop the Hub first. So
 does `db copy`, while a Hub has the SQLite file open or holds the
 PostgreSQL schema's `hub` lease.
 
+A Hub on PostgreSQL that must settle a pending `database_moved` of a copy
+back to SQLite refuses with this code, and says that the copy still runs,
+while a process holds the lock at the SQLite database's place: the copy
+back has not ended, or its process is still there. The operator waits for
+it to end, then starts the Hub again.
+
 ### `storage.database_moved`
 
 HTTP none. Fault: operator.
@@ -1190,20 +1196,36 @@ PostgreSQL database. To go back to SQLite before anything was written to
 PostgreSQL, the operator removes the file; afterwards, the operator copies
 the installation back with `db copy` ([postgres.md](./postgres.md#back-to-sqlite)).
 
+The Hub is configured for PostgreSQL, and the database says that its
+installation left it: a copy back to SQLite marked it (a row
+`database-left` in its `leases` table; the message says where the
+installation went, and when). This holds whatever host or data directory
+asks. The operator uses the configuration of the SQLite database; to move
+the installation to PostgreSQL again, the operator copies it into a new
+schema with `db copy`.
+
 The Hub is configured for PostgreSQL, and the data directory says the
 installation's database is another one: it holds a SQLite database and no
-`database_moved` that names this PostgreSQL database (the installation is
-on SQLite, or was copied back to it), or `database_moved` names another
-PostgreSQL database. `serve`, `backup` and `rotate-keys` refuse, and
-`check` reports it. The operator uses the configuration of the database
-the message names, or moves the installation to this database with `db
-copy`.
+`database_moved` that says the installation moved to PostgreSQL (the
+installation is on SQLite, or was copied back to it), or a final
+`database_moved` names another installation than the one the database
+holds (the message names both in full, the port included), or a pending
+one names another database. The address in a final file is not compared:
+a changed host or port, a fail-over and a restore under another name
+start. `serve`, `backup` and `rotate-keys` refuse, and `check` reports it.
+The operator uses the configuration of the database the message names,
+or moves the installation to this database with `db copy`.
 
 A pending file with `to = "sqlite"` means that a copy back stopped after
-it wrote the file, and both configurations refuse. The operator runs the
-same `db copy` again, or starts the Hub with the PostgreSQL configuration:
-either removes the file when the new SQLite database is in place, and
-otherwise says again that the installation is on PostgreSQL.
+it wrote the file, and both configurations refuse; `backup` and
+`rotate-keys` refuse rather than settle it, and `check` reports it. The
+operator runs the same `db copy` again, or starts the Hub with the
+PostgreSQL configuration. Either does it under the lock at the SQLite
+database's place: when the file there is the one the copy made (its
+SHA-256 is the one the file names), it marks the PostgreSQL database and
+removes the file; when there is none, it says again that the installation
+is on PostgreSQL; any other file there is refused, and the operator moves
+it aside and runs the copy back again.
 
 A pending file means that a copy stopped, or lost the answer to its
 commit, and may have committed. The message names the target. The

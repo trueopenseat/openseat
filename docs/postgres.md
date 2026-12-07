@@ -344,36 +344,68 @@ installation's: move it aside with its side files (`hub.db-wal`,
     kept as they are, so the same keys must be used;
 5.  reads every table back from both sides and compares the number of
     rows and the same SHA-256 as the copy to PostgreSQL; then checks the
-    references and commits the new file;
+    references and commits the new file. The file is made with mode 0600
+    and given to the owner of the data directory, whoever runs the
+    command; a user who can do neither (not root, and not that owner) is
+    refused;
 6.  writes `database_moved` with `state = "pending"` and `to = "sqlite"`,
-    naming the PostgreSQL database, renames the new file to `hub.db`, and
+    naming the PostgreSQL database and the SHA-256 of the new file
+    (`sqlite_sha256`); looks at its lease again; renames the new file to
+    `hub.db` with a rename that fails when a file is there; writes a mark
+    into the PostgreSQL database (below); looks at its lease again; and
     removes the marker. Only then does it give up the lock and the lease.
+    When its lease was not renewed in time at one of these steps, it stops
+    and leaves the marker pending, for the settling below.
+
+**The mark.** Once the new file is in place, the copy back writes a row
+named `database-left` into the schema's `leases` table, which never runs
+out and says which installation went, to the SQLite database of which
+data directory on which host, and when. From then on a Hub, `backup` and
+`rotate-keys` with any configuration that names this PostgreSQL database
+refuse with `storage.database_moved`, and `check` reports it as MOVED,
+from any host and any data directory. The mark goes only with the
+schema: a copy to PostgreSQL needs a new or emptied schema, and refuses
+a schema with such a row. Drop the schema, or keep it as a copy of the
+installation at the moment of the copy back; it is not used again.
 
 From then on a Hub on SQLite with that data directory starts on the new
-file, and a Hub, `backup` and `rotate-keys` with the PostgreSQL
-configuration refuse with `storage.database_moved`; `check` reports it.
-A Hub on PostgreSQL refuses a data directory that holds a SQLite database
-unless `database_moved` names that PostgreSQL database as where the
-installation moved. The PostgreSQL schema is left as it was; drop it, or
-keep it as a copy of the installation at the moment of the copy back.
+file. A Hub on PostgreSQL also refuses, with `storage.database_moved`, a
+data directory that holds a SQLite database and no `database_moved` that
+says the installation moved to PostgreSQL: that refusal is read from the
+data directory alone, and the mark from the database.
+
+A final `database_moved` is right for the PostgreSQL database that holds
+the installation it names. The host, port, database name and schema in
+it are for the operator's reading and are not compared, so a marker of
+an earlier build without a port, a changed address, a fail-over and a
+restore under another database name all start. A marker naming another
+installation is refused.
 
 A copy back that fails before the rename puts nothing in place, says
-why, and leaves the marker as it was: the installation stays on
-PostgreSQL. A pending marker with `to = "sqlite"` is left when the
+why, and leaves the marker as it was, or pending: the installation stays
+on PostgreSQL. A pending marker with `to = "sqlite"` is left when the
 command stopped between the marker and its end. Until it is settled,
-both configurations refuse to start. It is settled by looking at the
-SQLite database's place:
+both configurations refuse to start; `check` says so, and `backup` and
+`rotate-keys` refuse it rather than settle it. Only two things settle
+it, each under the schema's lease and the lock at the SQLite database's
+place, so never while the copy that wrote it still runs:
 
-*   run the same command again: when the new database is in place and
-    holds the installation, the marker is removed and nothing is copied
-    again; when there is no database, the marker says again that the
-    installation is on PostgreSQL, and the copy back is made;
-*   or start the Hub with the PostgreSQL configuration: it settles the
-    marker the same way under its lease, and then starts, or refuses
-    because the installation is on SQLite.
+*   run the same command again;
+*   or start the Hub with the PostgreSQL configuration. While a process
+    still holds the lock at the SQLite place, the Hub refuses with
+    `storage.database_in_use`; start it again once the copy has ended.
 
-To move to PostgreSQL again later, copy into a new or emptied schema
-with `db copy`, as the first time.
+Either looks at the SQLite database's place. When the file there is the
+one the copy made (its SHA-256 is the marker's), the copy back
+committed: the PostgreSQL database is marked, and the marker removed;
+the command then copies nothing again, and the Hub refuses. When there
+is no file, it did not: the marker says again that the installation is
+on PostgreSQL, the command then makes the copy back, and the Hub starts.
+Any other file at the place is refused: move it aside, and run the copy
+back again.
+
+To move to PostgreSQL again later, copy into a new schema with `db
+copy`, as the first time.
 
 ## Backup and restore
 
