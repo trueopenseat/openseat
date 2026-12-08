@@ -9163,3 +9163,45 @@ Test code and CI only. No behaviour of the Hub changes.
   migrations.
 - Not in this piece: any change to the Hub, the deployer or the
   commands. No error code is new.
+
+### Stage 5, piece 5.2a1, the C113 round: what the review found
+
+- A join makes a `hub` lease that has run out unrenewable. A command
+  that stalled past its lease's time could renew the lease beside a
+  member that had joined meanwhile, and both wrote. The join now
+  raises the fencing number of a `hub` row that has run out, as a take
+  by another holder does; the command's renewal then answers that the
+  lease is lost. A lease that has not run out refuses the join as
+  before.
+- `hold_lease` on PostgreSQL locks no row of `nodes`. It locked the
+  member's row before the member's lock, the reverse of the order of
+  every ending of a member, so a leave, a declaration, a join over a
+  stale row or a command's take could deadlock with it. For the
+  handle's own member the check at the commit is enough; for another
+  node the member's lock is taken shared, after the lease's row.
+- The succession on PostgreSQL locks the earlier member's running runs
+  and unfinished deployments before it takes the member's lock alone.
+  It changed those rows under that lock, and a writer of the member
+  that held one of them waited for the lock at its commit: the two
+  waited for each other until the server ended one. The strengthened
+  test found this.
+- A member's id, a member's name and a lease's name have a bound in
+  the store, the same on both databases: not empty, no U+0000, at most
+  1024 bytes (`check_name`). A wait longer than about 73 million years
+  is taken as that long (`LONGEST_WAIT_MS`), so that a time plus a
+  wait stays a number the database holds.
+- The trait says what a join does with a row of its own id (step 0),
+  and that a caller whose join or hold failed joins again with the
+  same id.
+- Tests: a command that stalled past its lease against a join, with
+  the join held at its hook and without; a lease taken for a member
+  against the member's leave, by its own handle and by another's; a
+  commit under a lease against the take that follows it. The "meets no
+  deadlock" test declares through the janitor's own handle, has
+  writers that take leases for the member, and ends the member in each
+  of five ways in turn. The 100 ms line of the heartbeat holds for
+  every beat of nine but the slowest. "Timed by the server" runs on
+  servers whose clocks are ahead and behind, which
+  `OPENSEAT_TEST_POSTGRES_AHEAD` and `OPENSEAT_TEST_POSTGRES_BEHIND`
+  name; without them those two tests are skipped with a line each.
+- The test hook `move_clock_back` is removed: no test uses it.
