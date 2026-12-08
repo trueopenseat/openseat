@@ -181,6 +181,14 @@ async fn a_start_among_several_members_puts_right_its_own_nodes_work_only() {
     }
     let stray = hub.layout.data_dir().join("builds").join("0193-stray");
     std::fs::create_dir_all(&stray).unwrap();
+    // An environment's build has a name of a deployment's form and no
+    // row: it may be a living member's.
+    let environment = hub
+        .layout
+        .data_dir()
+        .join("builds")
+        .join(openseat_types::id::DeploymentId::new().to_string());
+    std::fs::create_dir_all(&environment).unwrap();
     let state = |index: usize| state_of(&hub, rows[index].1);
 
     // A start among several members.
@@ -211,6 +219,7 @@ async fn a_start_among_several_members_puts_right_its_own_nodes_work_only() {
     assert!(rows[1].2.exists());
     assert!(rows[2].2.exists());
     assert!(stray.exists());
+    assert!(environment.exists(), "a build that no deployment names");
     for index in [0, 3] {
         assert!(!rows[index].2.exists(), "{}", rows[index].0);
     }

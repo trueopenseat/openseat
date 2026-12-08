@@ -3016,9 +3016,14 @@ impl<S: Store + 'static> Deployer<S> {
                 continue;
             }
             match inner.store.deployment(id).await {
-                Ok(Some(row)) if !row.state.is_terminal() && !earlier.takes(&row.node_id) => {}
-                Ok(_) => undriven.push(entry),
-                Err(_) => {}
+                // A finished deployment's, or one this start takes.
+                Ok(Some(row)) if row.state.is_terminal() || earlier.takes(&row.node_id) => {
+                    undriven.push(entry);
+                }
+                // A living member's deployment; or no deployment at all:
+                // an environment's build has a name of the same form, and
+                // it may be a living member's.
+                Ok(_) | Err(_) => {}
             }
         }
         tokio::task::spawn_blocking(move || {
