@@ -38,6 +38,14 @@ pub struct LeaseTiming {
     pub answer_within: Duration,
 }
 
+/// How long after a heartbeat that succeeded was sent a member's hold
+/// still sends writes (C96): shorter than the node timeout, so that no
+/// write is sent once a janitor may have declared the member gone.
+pub const MEMBER_WRITES_FOR: Duration = Duration::from_secs(20);
+
+/// The statement timeout of a heartbeat sent through a hold.
+pub const MEMBER_BEAT_LIMIT: Duration = Duration::from_secs(5);
+
 #[cfg(test)]
 mod tests {
     use super::*;

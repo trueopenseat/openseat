@@ -22,8 +22,12 @@ use crate::model::{
 use crate::model::{
     AtStart, BackendRow, BackendsAtStart, KindClash, ProtectionCheck, RebuildRow, RebuildSpaceRow,
 };
+use crate::model::{
+    Beat, Beaten, GoneReport, JoinRefused, JoinRule, Joined, LeaseHeld, Leased, LeftRunning,
+    Member, MemberActivated, NewMember, NodeId,
+};
 #[cfg(feature = "postgres")]
-use crate::postgres::{HubLease, PgStore};
+use crate::postgres::{HubLease, MembersRule, PgMemberHold, PgStore};
 use crate::repo::*;
 use crate::sqlite::{SafeguardFacts, SqliteStore};
 use openseat_types::ErrorCode;
@@ -40,6 +44,7 @@ use openseat_types::id::{
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::IpAddr;
+use std::time::Duration;
 
 /// The database of a Hub.
 #[derive(Clone)]
@@ -73,7 +78,7 @@ pub enum HubHold {
     /// SQLite: nothing to renew.
     File,
     #[cfg(feature = "postgres")]
-    Lease(HubLease),
+    Lease(Box<HubLease>),
 }
 
 impl HubHold {
@@ -91,7 +96,7 @@ impl HubHold {
         match self {
             HubHold::File => Ok(()),
             #[cfg(feature = "postgres")]
-            HubHold::Lease(lease) => lease.release().await,
+            HubHold::Lease(lease) => (*lease).release().await,
         }
     }
 
@@ -107,6 +112,133 @@ impl HubHold {
             HubHold::File => None,
             #[cfg(feature = "postgres")]
             HubHold::Lease(lease) => Some(lease.renewed_at()),
+        }
+    }
+}
+
+impl HubHold {
+    /// The members that were stopped while runs of them went on, each
+    /// with its unfinished runs, as the take found them (C111). None on
+    /// SQLite, where the one Hub that opens the database joins it.
+    pub fn left_running(&self) -> &[LeftRunning] {
+        match self {
+            HubHold::File => &[],
+            #[cfg(feature = "postgres")]
+            HubHold::Lease(lease) => lease.left_running(),
+        }
+    }
+}
+
+/// What [`HubStore::hold_member`] answers.
+pub enum HeldMember {
+    /// The join made a member, and this process holds it.
+    Held(Box<MemberHold>),
+    /// The join was refused, as [`Joined::Refused`] says.
+    Refused(JoinRefused),
+}
+
+/// A member, held by the process that joined as it (C96). On Postgres
+/// the hold owns one connection that is in no pool, for the heartbeat; on
+/// SQLite it owns none.
+pub struct MemberHold {
+    member: Member,
+    by: HeldBy,
+}
+
+enum HeldBy {
+    /// SQLite: the lock on the file is the member's fence.
+    File {
+        store: SqliteStore,
+        /// [`crate::lease_clock`] of the last heartbeat, in ms.
+        beat_sent_at: std::sync::atomic::AtomicU64,
+    },
+    #[cfg(feature = "postgres")]
+    Connection(PgMemberHold),
+}
+
+fn clock_ms() -> u64 {
+    u64::try_from(crate::lease_clock().as_millis()).unwrap_or(u64::MAX)
+}
+
+impl MemberHold {
+    pub fn id(&self) -> &NodeId {
+        &self.member.id
+    }
+
+    /// The member as the join made it.
+    pub fn member(&self) -> &Member {
+        &self.member
+    }
+
+    /// The handle as this member. On Postgres its writes are fenced by
+    /// the member's row on the server, and are sent only until
+    /// [`crate::hold::MEMBER_WRITES_FOR`] after the last heartbeat that
+    /// succeeded was sent.
+    pub fn store(&self) -> HubStore {
+        match &self.by {
+            HeldBy::File { store, .. } => HubStore::Sqlite(store.clone()),
+            #[cfg(feature = "postgres")]
+            HeldBy::Connection(hold) => HubStore::Postgres(hold.store()),
+        }
+    }
+
+    /// Sends a heartbeat. On Postgres, on the hold's own connection with
+    /// a statement timeout of 5 s: the moment it is sent is recorded
+    /// first, and when the answer is [`Beaten::Is`] the local check of
+    /// the hold's handles moves to that moment and 20 s; when it is
+    /// [`Beaten::Gone`] they are shut at once. On SQLite nothing is
+    /// written: the answer is the member's state, and the host's time.
+    pub async fn beat(&self, published: Option<&str>) -> StoreResult<Beaten> {
+        match &self.by {
+            HeldBy::File {
+                store,
+                beat_sent_at,
+            } => {
+                let _ = published;
+                let sent = clock_ms();
+                let now = store.database_now().await?;
+                match store.member(&self.member.id).await? {
+                    Some(member) if !member.state.is_ended() => {
+                        beat_sent_at.store(sent, std::sync::atomic::Ordering::SeqCst);
+                        Ok(Beaten::Is(member.state, now))
+                    }
+                    _ => Ok(Beaten::Gone),
+                }
+            }
+            #[cfg(feature = "postgres")]
+            HeldBy::Connection(hold) => hold.beat(published).await,
+        }
+    }
+
+    /// When the last heartbeat that succeeded was sent, on
+    /// [`crate::lease_clock`].
+    pub fn beat_sent_at(&self) -> Duration {
+        match &self.by {
+            HeldBy::File { beat_sent_at, .. } => {
+                Duration::from_millis(beat_sent_at.load(std::sync::atomic::Ordering::SeqCst))
+            }
+            #[cfg(feature = "postgres")]
+            HeldBy::Connection(hold) => hold.beat_sent_at(),
+        }
+    }
+
+    /// Makes the member `active`, as [`MemberRepo::activate_member`]
+    /// says.
+    pub async fn activate(&self) -> StoreResult<MemberActivated> {
+        match &self.by {
+            HeldBy::File { store, .. } => store.activate_member(&self.member.id).await,
+            #[cfg(feature = "postgres")]
+            HeldBy::Connection(hold) => hold.activate().await,
+        }
+    }
+
+    /// Ends the member at an orderly stop, as
+    /// [`MemberRepo::leave_member`] says, and gives the hold up.
+    pub async fn leave(self, running: bool) -> StoreResult<bool> {
+        match self.by {
+            HeldBy::File { store, .. } => store.leave_member(&self.member.id, running).await,
+            #[cfg(feature = "postgres")]
+            HeldBy::Connection(hold) => hold.leave(running).await,
         }
     }
 }
@@ -205,7 +337,101 @@ impl HubStore {
                 Ok(HubHold::File)
             }
             #[cfg(feature = "postgres")]
-            HubStore::Postgres(store) => store.hold_hub(holder, timing).await.map(HubHold::Lease),
+            HubStore::Postgres(store) => store
+                .hold_hub(holder, timing)
+                .await
+                .map(|lease| HubHold::Lease(Box::new(lease))),
+        }
+    }
+
+    /// As [`HubStore::hold_hub`], for a command among the members of a
+    /// cluster (C106, C111): refused with [`StoreError::HeldElsewhere`],
+    /// naming the nodes, while a member is not ended and its heartbeat is
+    /// younger than `node_timeout`, and, with the time left, while a
+    /// member ended as `silent` has a last heartbeat younger than
+    /// `members_wait`. Members with older heartbeats the take ends as
+    /// `silent` itself. [`HubStore::hold_hub`] applies the same with the
+    /// default node timeout and wait.
+    pub async fn hold_hub_among(
+        &self,
+        holder: &str,
+        timing: LeaseTiming,
+        node_timeout: Duration,
+        members_wait: Duration,
+    ) -> StoreResult<HubHold> {
+        match self {
+            HubStore::Sqlite(_) => {
+                let _ = (holder, timing, node_timeout, members_wait);
+                Ok(HubHold::File)
+            }
+            #[cfg(feature = "postgres")]
+            HubStore::Postgres(store) => store
+                .hold_hub_among(
+                    holder,
+                    timing,
+                    MembersRule {
+                        node_timeout,
+                        members_wait,
+                    },
+                )
+                .await
+                .map(|lease| HubHold::Lease(Box::new(lease))),
+        }
+    }
+
+    /// Joins as `member` by `rule` and holds the member the join made
+    /// (C96). On Postgres this store's own handle, and its clones, send
+    /// no writing transaction but a join from then on, for the life of
+    /// the process (C108): the writes go through [`MemberHold::store`].
+    /// After an error, call again with the same `member`, id included: a
+    /// join that had committed answers its own row.
+    pub async fn hold_member(
+        &self,
+        member: &NewMember,
+        rule: &JoinRule,
+    ) -> StoreResult<HeldMember> {
+        match self {
+            HubStore::Sqlite(store) => Ok(match store.join_member(member, rule).await? {
+                Joined::Member(member) => HeldMember::Held(Box::new(MemberHold {
+                    member: *member,
+                    by: HeldBy::File {
+                        store: store.clone(),
+                        beat_sent_at: std::sync::atomic::AtomicU64::new(clock_ms()),
+                    },
+                })),
+                Joined::Refused(why) => HeldMember::Refused(why),
+            }),
+            #[cfg(feature = "postgres")]
+            HubStore::Postgres(store) => Ok(match store.hold_member(member, rule).await? {
+                Ok((member, hold)) => HeldMember::Held(Box::new(MemberHold {
+                    member,
+                    by: HeldBy::Connection(hold),
+                })),
+                Err(why) => HeldMember::Refused(why),
+            }),
+        }
+    }
+
+    /// A handle "as" the member `id`, with the server's check only: for
+    /// tests and the conformance cases. Each of its writing transactions
+    /// ends with the member's check, and is refused for ever once that
+    /// member is ended (C96). On SQLite the same store.
+    pub fn as_member(&self, id: &NodeId) -> HubStore {
+        match self {
+            HubStore::Sqlite(store) => HubStore::Sqlite(store.as_member(id)),
+            #[cfg(feature = "postgres")]
+            HubStore::Postgres(store) => HubStore::Postgres(store.as_member(id)),
+        }
+    }
+
+    /// The same handle, whose writing transactions also end with a read
+    /// of the row of `lease`, before the member's own check (C5). On
+    /// SQLite the same store.
+    pub fn under(&self, lease: &LeaseHeld) -> HubStore {
+        match self {
+            HubStore::Sqlite(store) => HubStore::Sqlite(store.under(lease)),
+            #[cfg(feature = "postgres")]
+            HubStore::Postgres(store) => HubStore::Postgres(store.under(lease)),
         }
     }
 
@@ -418,6 +644,25 @@ forward! {
     LeaseRepo {
         fn acquire_lease(name: &str, holder: &str, ttl: Millis, now: Millis) -> StoreResult<Option<Lease>>;
         fn release_lease(name: &str, holder: &str, now: Millis) -> StoreResult<()>;
+        fn hold_lease(name: &str, node: &NodeId, ttl: Duration) -> StoreResult<Leased>;
+        fn drop_lease(held: &LeaseHeld) -> StoreResult<()>;
+    }
+    MemberRepo {
+        fn members_named(name: &str) -> StoreResult<Vec<(Member, Option<Beat>)>>;
+        fn join_member(member: &NewMember, rule: &JoinRule) -> StoreResult<Joined>;
+        fn activate_member(id: &NodeId) -> StoreResult<MemberActivated>;
+        fn unseen_members() -> StoreResult<Vec<Member>>;
+        fn witness_member(joining: &NodeId, by: &NodeId) -> StoreResult<bool>;
+        fn beat(id: &NodeId, published: Option<&str>) -> StoreResult<Beaten>;
+        fn drain_member(id: &NodeId, deadline: Option<Millis>) -> StoreResult<bool>;
+        fn declare_gone(id: &NodeId, seen_beat_at: Millis, lease: &LeaseHeld) -> StoreResult<bool>;
+        fn uncleaned_members(node_timeout: Duration) -> StoreResult<Vec<NodeId>>;
+        fn clean_member(id: &NodeId, lease: &LeaseHeld) -> StoreResult<Option<GoneReport>>;
+        fn leave_member(id: &NodeId, running: bool) -> StoreResult<bool>;
+        fn members() -> StoreResult<Vec<(Member, Option<Beat>)>>;
+        fn member(id: &NodeId) -> StoreResult<Option<Member>>;
+        fn delete_ended_members(before: Millis, lease: &LeaseHeld) -> StoreResult<u64>;
+        fn database_now() -> StoreResult<Millis>;
     }
     EventRepo {
         fn insert_events(events: &[Event]) -> StoreResult<()>;

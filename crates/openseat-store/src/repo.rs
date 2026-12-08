@@ -27,6 +27,10 @@ use crate::model::{
     AtStart, BackendRow, BackendsAtStart, ImageRow, ImageUseCount, KindClash, ProtectionCheck,
     RebuildRow, RebuildSpaceRow, StoredUid,
 };
+use crate::model::{
+    Beat, Beaten, GoneReport, JoinRule, Joined, LeaseHeld, Leased, Member, MemberActivated,
+    NewMember, NodeId,
+};
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
@@ -42,6 +46,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::net::IpAddr;
+use std::time::Duration;
 
 /// Why a storage operation failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -991,6 +996,38 @@ pub trait EnvironmentRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<()>> + Send;
 }
 
+/// The longest wait the store counts with, in ms: a longer one is taken
+/// as this one, so that a time plus a wait stays a number the database
+/// holds (about 73 million years).
+pub const LONGEST_WAIT_MS: Millis = i64::MAX / 4;
+
+/// A wait in ms, no longer than [`LONGEST_WAIT_MS`].
+pub fn wait_ms(wait: Duration) -> Millis {
+    i64::try_from(wait.as_millis())
+        .unwrap_or(LONGEST_WAIT_MS)
+        .min(LONGEST_WAIT_MS)
+}
+
+/// Refuses a member's id, a member's name or a lease's name that the two
+/// databases would not treat alike (C113(4)): an empty one, one that
+/// holds U+0000, and one longer than
+/// [`openseat_types::text::MAX_INDEXED_BYTES`], which PostgreSQL's
+/// indexes refuse and SQLite stores.
+pub fn check_name(name: &str) -> StoreResult<()> {
+    if name.is_empty() {
+        return Err(StoreError::Invalid("a name is empty"));
+    }
+    if name.contains('\0') {
+        return Err(StoreError::Invalid("a name holds the character U+0000"));
+    }
+    if name.len() > openseat_types::text::MAX_INDEXED_BYTES {
+        return Err(StoreError::Invalid(
+            "a name is longer than 1024 bytes, the most the store takes in a name",
+        ));
+    }
+    Ok(())
+}
+
 /// Leases.
 pub trait LeaseRepo: Send + Sync {
     /// Takes or renews the lease `name` for `holder` until `now + ttl`.
@@ -1011,6 +1048,189 @@ pub trait LeaseRepo: Send + Sync {
         holder: &str,
         now: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+
+    /// Takes or renews the lease `name` for the member `node`, for `ttl`
+    /// from now by the database's clock (on SQLite the host's). A renewal
+    /// by the holder keeps the fencing number; a new holder gets the next.
+    /// [`Leased::Other`] while another member holds it;
+    /// [`Leased::NotAMember`] for an ended member. A lease whose holder is
+    /// ended is free at once. The `hub` lease and the mark of a database
+    /// that was left are not a member's: [`StoreError::Invalid`].
+    /// So is a name that [`check_name`] refuses. A `ttl` longer than
+    /// [`LONGEST_WAIT_MS`] is taken as that. On Postgres no row of `nodes`
+    /// is locked (C113(2)): the member's lock, shared, keeps the member
+    /// from being ended before the lease is its own.
+    fn hold_lease(
+        &self,
+        name: &str,
+        node: &NodeId,
+        ttl: Duration,
+    ) -> impl Future<Output = StoreResult<Leased>> + Send;
+
+    /// Gives up the lease as `held` names it. A lease that has passed to
+    /// another holder is left alone.
+    fn drop_lease(&self, held: &LeaseHeld) -> impl Future<Output = StoreResult<()>> + Send;
+}
+
+/// The members of a cluster (stage 5, milestone 5.2): one row for each
+/// start of a node, its heartbeat, and the acts that end a member.
+///
+/// These methods take no time from the caller: a member's times are the
+/// database's own on Postgres, and the host's on SQLite, where there is
+/// one node and so one clock.
+///
+/// A member is ended (`gone` or `left`) by one of five acts, each of
+/// which deletes its heartbeat row and copies the heartbeat's time into
+/// `last_beat_at`: [`MemberRepo::declare_gone`], the succession and the
+/// stale rows of [`MemberRepo::join_member`], [`MemberRepo::leave_member`]
+/// and a command's take of the `hub` lease.
+pub trait MemberRepo: Send + Sync {
+    /// Every row of the name, ended ones too, oldest first, each with its
+    /// heartbeat if it has one.
+    fn members_named(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = StoreResult<Vec<(Member, Option<Beat>)>>> + Send;
+
+    /// Makes `member` a member, `joining`, in one transaction, in this
+    /// order:
+    ///
+    /// 0. a row with `member.id` exists: a join sent again after its
+    ///    answer was lost. A row that is not ended is answered as the
+    ///    member, and nothing is written; an ended one gives
+    ///    [`JoinRefused::Changed`]. So a caller whose join failed without
+    ///    an answer joins again with the same id, not with a new one,
+    ///    which the row it may have left would refuse as
+    ///    [`JoinRefused::NameHeld`];
+    /// 1. a command holds the `hub` lease: [`JoinRefused::CommandHolds`].
+    ///    A `hub` lease that has run out does not refuse, and the join
+    ///    raises its fencing number, so that the command that held it
+    ///    cannot renew it beside the member (C113(1));
+    /// 2. `rule.succeeds` names a row that cannot be succeeded:
+    ///    [`JoinRefused::Changed`]. A row can be succeeded when it is not
+    ///    ended, or left as `stopped_running` and is not cleaned;
+    /// 3. `rule.succeeds` names a row that can be: it becomes `gone` as
+    ///    `succeeded`, with `last_beat_at` and `cleaned_at`; its running
+    ///    runs move to the new id; its unfinished deployments are ended;
+    /// 4. another row of the name is not ended: with a heartbeat older
+    ///    than `rule.node_timeout` it becomes `gone` as `silent`,
+    ///    otherwise [`JoinRefused::NameHeld`];
+    /// 5. with `rule.alone`, the same for the members of other names:
+    ///    [`JoinRefused::NotAlone`] for one with a fresh heartbeat;
+    /// 6. a member that is not ended is of a release more than one away:
+    ///    [`JoinRefused::Behind`] or [`JoinRefused::Ahead`];
+    /// 7. the row is inserted, on Postgres with its heartbeat row.
+    ///
+    /// An id or a name that [`check_name`] refuses is
+    /// [`StoreError::Invalid`].
+    ///
+    /// A refusal writes nothing. On SQLite every other row that is not
+    /// ended is stale, whatever its name and its heartbeat: the lock on
+    /// the database file is the proof that its process has ended. It is
+    /// ended as `silent` and cleaned in the same transaction, and ended
+    /// rows older than a day are removed. On Postgres a row ended as
+    /// `silent` here is cleaned by the janitor's next pass.
+    fn join_member(
+        &self,
+        member: &NewMember,
+        rule: &JoinRule,
+    ) -> impl Future<Output = StoreResult<Joined>> + Send;
+
+    /// Makes a `joining` member `active`: when another member has seen
+    /// its file, or no other member is active.
+    fn activate_member(
+        &self,
+        id: &NodeId,
+    ) -> impl Future<Output = StoreResult<MemberActivated>> + Send;
+
+    /// The members that are `joining` and that no member has seen yet.
+    fn unseen_members(&self) -> impl Future<Output = StoreResult<Vec<Member>>> + Send;
+
+    /// Records that the member `by` read the file of `joining` and found
+    /// it equal. Whether it was recorded: only while `joining` is
+    /// `joining` and not yet seen, and `by` is `active`.
+    fn witness_member(
+        &self,
+        joining: &NodeId,
+        by: &NodeId,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    /// A heartbeat: one statement on the heartbeat's row, on the condition
+    /// that the member is not ended. `published` replaces what the member
+    /// published; `None` leaves it. A Hub on Postgres sends its
+    /// heartbeats through its hold, not through this method.
+    fn beat(
+        &self,
+        id: &NodeId,
+        published: Option<&str>,
+    ) -> impl Future<Output = StoreResult<Beaten>> + Send;
+
+    /// Moves an `active` member to `draining`, with its deadline. Whether
+    /// it did: false in every other state, `draining` included. There is
+    /// no way back (C109).
+    fn drain_member(
+        &self,
+        id: &NodeId,
+        deadline: Option<Millis>,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    /// The first step of ending a silent member (C94): `gone` as
+    /// `silent`, on the condition that its heartbeat is still the one the
+    /// caller saw and that `lease` is held. Nothing but the member's two
+    /// rows is written. Whether it was declared.
+    fn declare_gone(
+        &self,
+        id: &NodeId,
+        seen_beat_at: Millis,
+        lease: &LeaseHeld,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    /// The ended members that still have to be cleaned: `gone`, or left
+    /// as `stopped_running` with a last heartbeat older than
+    /// `node_timeout`.
+    fn uncleaned_members(
+        &self,
+        node_timeout: Duration,
+    ) -> impl Future<Output = StoreResult<Vec<NodeId>>> + Send;
+
+    /// The second step (C94), under `lease`: ends the member's unfinished
+    /// deployments, sets `cleaned_at` and records the event `node.gone`,
+    /// in one transaction. `None` when the member is cleaned already, is
+    /// not ended, or does not exist. [`StoreError::Unavailable`] when the
+    /// lease is not held: nothing was committed.
+    fn clean_member(
+        &self,
+        id: &NodeId,
+        lease: &LeaseHeld,
+    ) -> impl Future<Output = StoreResult<Option<GoneReport>>> + Send;
+
+    /// Ends the member at an orderly stop (C111). Without `running`:
+    /// `left` as `stopped`, cleaned; false, and nothing changed, while an
+    /// unfinished run or deployment names the member. With `running`:
+    /// `left` as `stopped_running`, not cleaned. False for a member that
+    /// is ended already.
+    fn leave_member(
+        &self,
+        id: &NodeId,
+        running: bool,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    /// Every member, oldest first, each with its heartbeat if it has one.
+    fn members(&self) -> impl Future<Output = StoreResult<Vec<(Member, Option<Beat>)>>> + Send;
+
+    fn member(&self, id: &NodeId) -> impl Future<Output = StoreResult<Option<Member>>> + Send;
+
+    /// Removes the ended and cleaned members that ended before `before`
+    /// and that no unfinished run or deployment names, under `lease`. How
+    /// many were removed.
+    fn delete_ended_members(
+        &self,
+        before: Millis,
+        lease: &LeaseHeld,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+
+    /// The database's time now; on SQLite the host's.
+    fn database_now(&self) -> impl Future<Output = StoreResult<Millis>> + Send;
 }
 
 /// The event log.
@@ -2161,6 +2381,7 @@ pub trait Store:
     + RunRepo
     + EnvironmentRepo
     + LeaseRepo
+    + MemberRepo
     + EventRepo
     + IntegrationRepo
     + ScheduleRepo
@@ -2189,6 +2410,7 @@ impl<T> Store for T where
         + RunRepo
         + EnvironmentRepo
         + LeaseRepo
+        + MemberRepo
         + EventRepo
         + IntegrationRepo
         + ScheduleRepo

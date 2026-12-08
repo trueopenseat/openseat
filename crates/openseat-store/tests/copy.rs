@@ -350,6 +350,7 @@ mod on_postgres {
         let expect = openseat_store::conformance::Expectations {
             nul_in_text: openseat_store::conformance::Outcome::Kept,
             long_indexed_text: openseat_store::conformance::Outcome::Kept,
+            several_members: false,
         };
         openseat_store::conformance::run(
             || {
@@ -453,6 +454,7 @@ mod on_postgres {
         let expect = openseat_store::conformance::Expectations {
             nul_in_text: openseat_store::conformance::Outcome::Kept,
             long_indexed_text: openseat_store::conformance::Outcome::Kept,
+            several_members: false,
         };
         openseat_store::conformance::run(
             || {
@@ -496,6 +498,68 @@ mod on_postgres {
             back += 1;
         }
         assert!(back > 60, "{back} of {databases} came back");
+    }
+
+    /// Stage 5, piece 5.2a1: an import refuses a target with a member
+    /// that is not ended, whatever its heartbeat; with every member ended
+    /// it begins, and leaves the members' rows as they are.
+    #[tokio::test]
+    async fn an_import_refuses_a_target_with_a_member_that_is_not_ended() {
+        use openseat_store::conformance::members::joined;
+        use openseat_store::postgres::MembersRule;
+        use openseat_store::repo::{MemberRepo, StoreError};
+        let Some(server) =
+            server("an_import_refuses_a_target_with_a_member_that_is_not_ended").await
+        else {
+            return;
+        };
+        let (made, target) = fresh(server).await;
+        let member = joined(&target, "node-a").await;
+        // The take itself refuses while the member's heartbeat is fresh.
+        match target.hold_hub("db-copy test", TIMING).await {
+            Err(StoreError::HeldElsewhere(why)) => assert!(why.contains("`node-a`"), "{why}"),
+            other => panic!("{:?}", other.map(|_| ())),
+        }
+        // A member whose row says it is not ended, under a lease that was
+        // taken all the same: the import looks for itself.
+        let mut admin = made.admin().await;
+        sqlx::query("UPDATE node_beats SET beat_at = 0")
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        let lease = target
+            .hold_hub_among(
+                "db-copy test",
+                TIMING,
+                MembersRule {
+                    node_timeout: Duration::from_secs(30),
+                    members_wait: Duration::ZERO,
+                },
+            )
+            .await
+            .unwrap();
+        let ended = target.member(&member.id).await.unwrap().unwrap();
+        assert!(ended.state.is_ended(), "the take ended the stale member");
+        sqlx::query("UPDATE nodes SET state = 'active', ended_at = NULL, ended_why = NULL")
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        match target.begin_import().await {
+            Err(CopyError::Refused(why)) => {
+                assert!(why.contains("1 nodes that are not ended"), "{why}")
+            }
+            other => panic!("{:?}", other.map(|_| ())),
+        }
+        // Ended again, the import begins; the row stays.
+        sqlx::query("UPDATE nodes SET state = 'gone', ended_at = 1, ended_why = 'silent'")
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        let import = target.begin_import().await.unwrap();
+        import.rollback().await;
+        lease.release().await.unwrap();
+        assert_eq!(target.members().await.unwrap().len(), 1);
+        target.close().await;
     }
 
     /// The copy keeps the rule of every write on Postgres (C56, C57): it

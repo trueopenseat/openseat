@@ -21,9 +21,11 @@ pub use openseat_types::podman::StoredUid;
 use openseat_types::project::Visibility;
 use openseat_types::settings::SpaceSettings;
 use openseat_types::{ErrorCode, Fault};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::str::FromStr;
+use std::time::Duration;
 use uuid::Uuid;
 
 /// Milliseconds since the Unix epoch, UTC. The Hub writes every timestamp;
@@ -1601,3 +1603,281 @@ pub struct BackendFacts {
     /// without leaving a file beside it (C132(4)).
     pub unread: Option<String>,
 }
+
+// ---------------------------------------------------------------------
+// Members of a cluster (stage 5, milestone 5.2).
+
+/// A member's id: new at every start of a node. It is what every
+/// `node_id` column holds, and a lease's holder.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NodeId(pub String);
+
+impl NodeId {
+    /// A new id. Ids sort by creation time.
+    pub fn new() -> NodeId {
+        NodeId(Uuid::now_v7().as_hyphenated().to_string())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Default for NodeId {
+    fn default() -> NodeId {
+        NodeId::new()
+    }
+}
+
+impl fmt::Display for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The state of a member. `Gone` and `Left` are ended: such a member
+/// writes nothing, and its row is removed a day later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberState {
+    Joining,
+    Active,
+    Draining,
+    Gone,
+    Left,
+}
+
+impl MemberState {
+    pub const ALL: [MemberState; 5] = [
+        MemberState::Joining,
+        MemberState::Active,
+        MemberState::Draining,
+        MemberState::Gone,
+        MemberState::Left,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            MemberState::Joining => "joining",
+            MemberState::Active => "active",
+            MemberState::Draining => "draining",
+            MemberState::Gone => "gone",
+            MemberState::Left => "left",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<MemberState> {
+        Self::ALL.into_iter().find(|state| state.as_str() == text)
+    }
+
+    /// Whether the member is ended.
+    pub const fn is_ended(self) -> bool {
+        matches!(self, MemberState::Gone | MemberState::Left)
+    }
+}
+
+/// Why a member is ended. `Silent` and `Succeeded` belong to `Gone`,
+/// `Stopped` and `StoppedRunning` to `Left` (C111).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndedWhy {
+    /// Its heartbeat went stale: ended by the janitor, a command or a
+    /// joining node.
+    Silent,
+    /// A later process on the same host took over.
+    Succeeded,
+    /// An orderly stop with nothing left running.
+    Stopped,
+    /// An orderly stop while instances or runs go on.
+    StoppedRunning,
+}
+
+impl EndedWhy {
+    pub const ALL: [EndedWhy; 4] = [
+        EndedWhy::Silent,
+        EndedWhy::Succeeded,
+        EndedWhy::Stopped,
+        EndedWhy::StoppedRunning,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            EndedWhy::Silent => "silent",
+            EndedWhy::Succeeded => "succeeded",
+            EndedWhy::Stopped => "stopped",
+            EndedWhy::StoppedRunning => "stopped_running",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<EndedWhy> {
+        Self::ALL.into_iter().find(|why| why.as_str() == text)
+    }
+}
+
+/// A release, as a member's row names it. Releases are compared by the
+/// serial alone (C105).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Release {
+    pub text: String,
+    pub serial: u32,
+}
+
+/// What lets a later process on the same host prove that this one has
+/// ended (C93): the boot's identifier, and the device and inode numbers
+/// of the lock file the process holds. The process number and its start
+/// time are for a message only: they prove nothing.
+///
+/// `lock_dev`, `lock_ino` and `process_started` are stored as decimal
+/// text, since they do not fit the databases' signed integers. They are
+/// compared for equality only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostMark {
+    pub boot_id: String,
+    pub lock_dev: u64,
+    pub lock_ino: u64,
+    pub pid: u32,
+    pub process_started: u64,
+}
+
+/// A member to be made by `join_member`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewMember {
+    pub id: NodeId,
+    pub name: String,
+    pub release: Release,
+    pub platform: String,
+    pub fingerprints: BTreeMap<String, String>,
+    pub host: HostMark,
+    /// A random value that is also in the member's file on the shared
+    /// directory (C104).
+    pub proof: String,
+}
+
+/// A row of `nodes`: one start of a node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Member {
+    pub id: NodeId,
+    pub name: String,
+    pub release: Release,
+    pub platform: String,
+    pub fingerprints: BTreeMap<String, String>,
+    pub host: HostMark,
+    pub proof: String,
+    /// The member that read this member's file and found it equal.
+    pub seen_by: Option<NodeId>,
+    pub state: MemberState,
+    pub created_at: Millis,
+    pub ended_at: Option<Millis>,
+    pub ended_why: Option<EndedWhy>,
+    /// The database's time of the member's last heartbeat: set when the
+    /// member is ended, never else. Absent on SQLite unless a heartbeat
+    /// was written there.
+    pub last_beat_at: Option<Millis>,
+    /// When what the member left in other tables was cleaned.
+    pub cleaned_at: Option<Millis>,
+    pub drain_deadline: Option<Millis>,
+}
+
+/// A member's heartbeat row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Beat {
+    pub node_id: NodeId,
+    /// By the database's clock.
+    pub beat_at: Millis,
+    pub published: Option<String>,
+}
+
+/// A lease as its holder holds it: what a write "under" the lease is
+/// checked against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaseHeld {
+    pub name: String,
+    pub holder: NodeId,
+    pub fencing: i64,
+}
+
+/// How `join_member` judges the members it finds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JoinRule {
+    /// A heartbeat older than this, by the database's clock, is stale.
+    pub node_timeout: Duration,
+    /// C90: join only when no other member is left that is not ended.
+    pub alone: bool,
+    /// The row the caller has the proof of C93 for.
+    pub succeeds: Option<NodeId>,
+}
+
+/// Why `join_member` made no member. Nothing was written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JoinRefused {
+    /// A command holds the `hub` lease: its holder.
+    CommandHolds(String),
+    /// `succeeds` names a row that cannot be succeeded any more: the
+    /// caller reads the rows of its name again.
+    Changed,
+    /// Another member of the name is not ended and its heartbeat is fresh.
+    NameHeld(Box<Member>, Beat),
+    /// The rule "alone": a member of another name is not ended and its
+    /// heartbeat is fresh.
+    NotAlone(Box<Member>),
+    /// A member that is not ended is of a release more than one behind
+    /// this one: its serial.
+    Behind { serial: u32 },
+    /// A member that is not ended is of a release more than one ahead.
+    Ahead { serial: u32 },
+}
+
+/// The answer of `join_member`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Joined {
+    /// The new member, `joining`.
+    Member(Box<Member>),
+    Refused(JoinRefused),
+}
+
+/// The answer of `activate_member`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberActivated {
+    /// The member is `active` (or was already, or is `draining`).
+    Yes,
+    /// Another member is active and none has seen this member's file yet.
+    NotSeen,
+    /// The member is ended, or there is no such member.
+    Ended,
+}
+
+/// The answer of a heartbeat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Beaten {
+    /// The member's state, and the database's time now.
+    Is(MemberState, Millis),
+    /// The member is ended: it was declared gone, or it left.
+    Gone,
+}
+
+/// The answer of `hold_lease`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Leased {
+    Held(LeaseHeld),
+    /// Another member holds it.
+    Other(NodeId),
+    /// The caller is an ended member, or no member: it gets no lease.
+    NotAMember,
+}
+
+/// What cleaning after a member changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GoneReport {
+    pub deployments_failed: u32,
+}
+
+/// A member that left as `stopped_running`, and the runs that were not
+/// finished when a command looked: what the command says it leaves
+/// running (C111).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeftRunning {
+    pub member: Member,
+    pub runs: Vec<RunId>,
+}
+
+/// The names of the leases that are not a member's to hold: the `hub`
+/// lease of commands, and the mark of a database that was left.
+pub const RESERVED_LEASES: [&str; 2] = ["hub", "database-left"];

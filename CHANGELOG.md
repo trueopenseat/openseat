@@ -8946,6 +8946,75 @@ The review found no fault of high severity.
   and the end, and the Hub's removal takes them; a unit test of the
   one-step removal; the render's test states the new instance id.
 
+### Stage 5, piece 5.2-H: the cluster harness
+
+Test code and CI only. No behaviour of the Hub changes.
+
+- New: a harness for the tests of several nodes, in
+  `crates/openseat-hub/tests/common/`. `cluster.rs` holds `Cluster`,
+  `Node`, `NodeOptions` and `ClusterOptions`: node processes started
+  from the built `openseat-hub` binary, each with a name, a port, a
+  configuration file and a log of its own, all with one data directory
+  at one path and one PostgreSQL database. A test includes `cluster.rs`
+  beside `mod common;`.
+- A node can be started, stopped cleanly, have its Hub alone killed, be
+  "powered off" (the Hub and everything it started are killed), and be
+  frozen and woken with the stop and continue signals: the Hub alone,
+  or the Hub with every process it started.
+- `cluster_net.rs`: one TCP relay per node between the node and the
+  database. It passes, holds every byte (a network that drops
+  packets), delays what the node sends, or refuses (a stopped server).
+  One switch sets all relays at once. A relay counts the bytes it saw,
+  so a test can show that a node sent nothing, or that what it sent got
+  no answer.
+- `cluster_db.rs`: `Database`. For the tests that fault the server, the
+  harness runs a PostgreSQL server of its own from the server programs
+  on the machine, with a certificate it makes, and owns the process
+  (C112). `stop` and `start` stop and start it. `restart_shifted` starts
+  it again on the same data with a clock that is ahead, by the library
+  `libfaketime`; it reads the server's time afterwards and fails when
+  the shift does not show within 2 s. The other tests use the server
+  `OPENSEAT_TEST_POSTGRES` names; there "stopped" is the relays'
+  switch. `sql` runs a statement beside the nodes and gives rows as
+  JSON; `sql_through` sends one through a node's relay.
+- `cluster_ns.rs`: a node whose Hub is process 1 of a process-id
+  namespace of its own, with `/proc` of that namespace alone and a
+  runtime directory of its own, or another node's, mounted for it. It
+  needs root; the Hub runs as the user `OPENSEAT_TEST_CLUSTER_USER`
+  names.
+- `balancer.rs`: a small reverse proxy with a cookie that names the
+  node. It carries WebSockets, asks every node's readiness address
+  every two seconds, takes a node out after two failed checks, keeps a
+  node's browsers and sends it no new ones after a `404`, and leaves
+  alone a cookie of its name that the node set. Stand-in nodes are in
+  the same file.
+- `tests/cluster_harness.rs`: the harness's own tests. Each fault is
+  shown with one node. The balancer is shown with stand-in nodes. Three
+  real nodes are shown one after another on one database and one data
+  directory behind the balancer, with a second node beside the first
+  that waits and stops with `storage.database_in_use`.
+- The Hub's `Cargo.toml` has a feature `cluster-preview` that changes
+  nothing (C112). Piece 5.2a2 gives it its meaning.
+- CI: a job `cluster` with PostgreSQL 19 in a container, the server
+  programs of PostgreSQL 19 and `libfaketime` from packages. It sets
+  `OPENSEAT_REQUIRE_CLUSTER=1`, so a test that lacks its database fails.
+  The `host` job runs the test of a node in a namespace as root, before
+  the host tests, with `OPENSEAT_REQUIRE_CLUSTER_ROOT=1`.
+- The README describes the harness and what its tests need.
+- Not yet possible, and said in the harness and the README:
+  - Two nodes that serve at the same time. Until piece 5.2a2 a Hub
+    takes the `hub` lease of its database.
+  - A runtime directory per node outside a namespace. A Hub on the
+    testing backend keeps its runtime files in `run` below the data
+    directory and has no key for another place. The nodes share it.
+  - Nodes on the systemd backend, with a helper per node. The harness
+    runs nodes on the testing backend only. The lines of the plan that
+    need a helper bring it.
+  - `[node] name` in a node's configuration. The Hub refuses a table it
+    does not know; one constant in `cluster.rs` turns it on.
+- Not run: the two CI jobs have not run on a hosted runner. The server
+  of the harness's own was run with PostgreSQL 16 only.
+
 ### Stage 5, piece 5.1-D2: what the review of the C65 round left (C67)
 
 - A side file beside the place of a copy back's database
@@ -9030,6 +9099,71 @@ The review found no fault of high severity.
   with the store failing at the second read, in place and for a move.
   The fake backend has a start that fails with its record kept.
 
+### Stage 5, piece 5.2a1: members in the store
+
+- The store knows the members of a cluster. Migration 21, with the same
+  number on SQLite and on PostgreSQL, adds three tables: `nodes` (one
+  row for each time a node started), `node_beats` (the heartbeat of a
+  member that is not ended) and `space_placement` (one row per space,
+  made when first needed). Nothing reads them in a running Hub yet: a
+  Hub on SQLite or on PostgreSQL behaves as before. Piece 5.2a2 makes
+  the Hub a member.
+- New in the store's interface: `MemberRepo` (join, activate, witness,
+  heartbeat, drain, declare gone, clean, leave, list, remove ended
+  rows, the database's time), and on `LeaseRepo` the leases of members,
+  `hold_lease` and `drop_lease`. On PostgreSQL every time of a member
+  and of such a lease is the server's.
+- A handle of the PostgreSQL store can write "as" a member
+  (`as_member`, and the handle of a `MemberHold`). Each of its writing
+  transactions ends with a read of the member's row, under the
+  member's own advisory lock, and commits only while the member is not
+  ended. Whoever ends a member takes that lock alone, so it waits for
+  the member's transactions that are committing, and every later one
+  commits nothing. A handle "under" a lease (`under`) also reads the
+  lease's row first.
+- `hold_member` joins and holds the member: on PostgreSQL the hold has
+  a connection of its own for the heartbeat, and its handle sends
+  writes only until 20 seconds after the last heartbeat that succeeded
+  was sent. Once a store holds a member, the store's own handle sends
+  no write but a join.
+- A member is ended in one place, whatever ends it: its heartbeat row
+  is deleted and the heartbeat's time is kept in `last_beat_at`. A
+  successor (`join_member` with `succeeds`) takes over the running
+  runs of the earlier member and ends its unfinished deployments in
+  the same transaction. A deployment whose version is already the
+  space's active version is recorded as succeeded; the others fail
+  with `deploy.interrupted`. `clean_member` does the same for a member
+  that was declared gone, and records the event `node.gone` once.
+- A command's take of the `hub` lease (`hold_hub`) now looks at the
+  members. It is refused while a member is not ended and its
+  heartbeat is fresh, naming the nodes. Members with a stale heartbeat
+  it ends itself, and it is then refused, with the time left, until
+  the wait has passed since their last heartbeat. A member that was
+  stopped on purpose does not hold it up; the lease says which runs
+  such a member left. A join is refused while a command holds the
+  lease. With no members the take is as before. `hold_hub_among`
+  takes the node timeout and the wait; `hold_hub` uses 30 seconds and
+  340 seconds.
+- On SQLite the lock on the database file is the fence. A join there
+  ends every other row that is not ended, whatever its name, cleans
+  it, and removes ended rows older than a day. It is never refused.
+- `db copy` leaves out `nodes`, `node_beats` and `space_placement`, as
+  it leaves out leases. An import refuses a target that has a member
+  that is not ended.
+- Tests: the conformance suite has the cases of members, run on both
+  databases; the PostgreSQL tests show the fence, the hold, the
+  leases, the succession and a command's take with the store's race
+  hooks; the kinds table lists every new write method; the pins of
+  SQLite's earlier SQL are unchanged, with new pins for the migration
+  and for `src/sqlite/members.rs`.
+- Tests changed because what they stated is no longer true: the
+  schema's version is 21, and it has 55 tables. The tests that undo
+  migration 20 (SQLite) or 18 (PostgreSQL) to make an older database
+  now undo migration 21 first, and expect 21 in the list of applied
+  migrations.
+- Not in this piece: any change to the Hub, the deployer or the
+  commands. No error code is new.
+
 ### A test fault: a deletion's ten seconds, used up by the test's clock
 
 - Seen on a hosted run (PostgreSQL 19):
@@ -9052,3 +9186,211 @@ The review found no fault of high severity.
   beside two busy loops: before, the `remains` suite failed in 3 of 25
   runs, with the hosted run's message; with the helper alone changed, in
   2 of 40, both in the second place; with all three changed, in 0 of 40.
+
+### Stage 5, piece 5.2a1, the C113 round: what the review found
+
+- A join makes a `hub` lease that has run out unrenewable. A command
+  that stalled past its lease's time could renew the lease beside a
+  member that had joined meanwhile, and both wrote. The join now
+  raises the fencing number of a `hub` row that has run out, as a take
+  by another holder does; the command's renewal then answers that the
+  lease is lost. A lease that has not run out refuses the join as
+  before.
+- `hold_lease` on PostgreSQL locks no row of `nodes`. It locked the
+  member's row before the member's lock, the reverse of the order of
+  every ending of a member, so a leave, a declaration, a join over a
+  stale row or a command's take could deadlock with it. For the
+  handle's own member the check at the commit is enough; for another
+  node the member's lock is taken shared, after the lease's row.
+- The succession on PostgreSQL locks the earlier member's running runs
+  and unfinished deployments before it takes the member's lock alone.
+  It changed those rows under that lock, and a writer of the member
+  that held one of them waited for the lock at its commit: the two
+  waited for each other until the server ended one. The strengthened
+  test found this.
+- A member's id, a member's name and a lease's name have a bound in
+  the store, the same on both databases: not empty, no U+0000, at most
+  1024 bytes (`check_name`). A wait longer than about 73 million years
+  is taken as that long (`LONGEST_WAIT_MS`), so that a time plus a
+  wait stays a number the database holds.
+- The trait says what a join does with a row of its own id (step 0),
+  and that a caller whose join or hold failed joins again with the
+  same id.
+- Tests: a command that stalled past its lease against a join, with
+  the join held at its hook and without; a lease taken for a member
+  against the member's leave, by its own handle and by another's; a
+  commit under a lease against the take that follows it. The "meets no
+  deadlock" test declares through the janitor's own handle, has
+  writers that take leases for the member, and ends the member in each
+  of five ways in turn. The 100 ms line of the heartbeat holds for
+  every beat of nine but the slowest. "Timed by the server" runs on
+  servers whose clocks are ahead and behind, which
+  `OPENSEAT_TEST_POSTGRES_AHEAD` and `OPENSEAT_TEST_POSTGRES_BEHIND`
+  name; without them those two tests are skipped with a line each.
+- The test hook `move_clock_back` is removed: no test uses it.
+
+### Stage 5, piece 5.2-H: the harness says only what it did (C114)
+
+Test code and CI only. No behaviour of the Hub changes. The review of
+the harness found places where it reported an effect it did not have.
+
+- A node's processes are known for as long as they live. Each Hub is
+  started with `setsid` as the leader of a session of its own. A node's
+  processes are those in the sessions of its Hubs, those below the Hub
+  that runs, and those an earlier look found. Before, they were found
+  by their parent alone, and a Hub that ended by itself took its job
+  out of the books. `Node::power_off` stops the Hub first, ends
+  everything, looks again until a look finds nothing, and fails the
+  test if a process is left. The end of a cluster does the same, and
+  also fails the test for a process that names the cluster's directory
+  and was in no node's books. `Process` has the new field `session`.
+- The end of a cluster stops the harness's own database server in
+  order, after the nodes. Before, it was killed with everything else
+  and left shared memory. `Database::close` names what the server left
+  of its System V segments and its files under `/dev/shm`, and removes
+  it; the cluster fails its test for any. `Database::shared_memory`
+  lists what is there now.
+- A required test does not skip. With `OPENSEAT_REQUIRE_CLUSTER=1` a
+  test for an unprivileged user fails when the test program is root.
+  `verdict` decides from `Facts` whether a test runs, is skipped or
+  fails; `can_run` uses it. One test fails where a variable requires
+  the cluster tests and a kind of them cannot run.
+- CI, job `host`: the step that runs the harness as root names its one
+  test with `--exact` and fails unless the result says that one test
+  passed. Where it has to install the server programs it runs
+  `apt-get update` first and makes no cluster of the system's own.
+- "Slow" says what it is. `Mode::Delay`, `Node::slow_database` and
+  `Database::slow` are now `Mode::DelayPieces`,
+  `Node::slow_database_pieces` and `Database::slow_pieces`. They delay
+  every piece that arrives from the node, a read of up to 16 KiB: once
+  for a simple query, twice for the first use of a prepared statement,
+  once for every piece of a long statement or of a new connection's
+  handshake. `Counts::pieces_from_node` counts the pieces,
+  `Through::prepared` runs a prepared statement, and
+  `Database::new_connection` measures the pieces and the time of a new
+  connection. On PostgreSQL 16 with TLS and a password that is six or
+  seven pieces.
+- A switch that cannot act fails. A node's way to the database is not
+  cut, slowed or reconnected while the database as a whole is slowed
+  or stopped, and the database as a whole is not slowed, stopped or
+  restarted while a node's way is cut or slowed. Each such call fails
+  the test with the reason and changes nothing. `Relay::try_set` gives
+  the reason as a value. `Database::start` undoes a stop and nothing
+  else: a slowdown that was set stays. `Database::whole` and
+  `Relay::own_mode` say what is set.
+- A change of a relay's mode is exact: when the call returns, no piece
+  passes under the mode that was in force before. The first run of the
+  hosted `cluster` job failed in `after_cut_off_...` because 99 bytes
+  of an answer reached the node just after `cut_database` had
+  returned: the relay had read the piece before the cut and wrote it
+  after. The cause was this race, not the server's version.
+- While a node is cut, a relay also holds the end of a connection:
+  the server does not learn that the node closed, and the node does
+  not learn that the server did.
+- The superuser's password of the harness's server is written with
+  mode 0600 into a directory of mode 0700 and removed once the server
+  has it. The cluster's directory is closed to other users; where the
+  nodes run as another user than the test, that user's group may
+  enter.
+- `RuntimeDir::Shared` is new and the default: the one place a Hub has
+  for its runtime files. `RuntimeDir::Own` for a node outside a
+  namespace is refused at `Cluster::start` with the reason, as is
+  `RuntimeDir::Of` a node whose directory cannot be given.
+  `runtime_places` says where each node's files are.
+- The balancer closes a connection on which nothing passes for
+  `BalancerOptions::idle_limit`, 75 seconds by default: an upgraded
+  connection is cut, and a request whose answer does not come gets
+  `504`. It removes the forwarded headers a browser sent and sends
+  `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` of its
+  own. The nodes of a cluster with a balancer list this machine in
+  `server.trusted_proxies`. The head of `balancer.rs` lists what the
+  balancer does not do that a real one does: it keeps no connection to
+  a node, tries no other node, and brings a node back after one good
+  check.
+- Smaller points of the review. A start of the harness's server that
+  fails leaves no server behind. A signal goes to a process only while
+  it is still the same process. A Hub in a namespace that ends before
+  the test saw it is told from one that does not start.
+  `Node::kill_hub` and `Node::stop_clean` keep what is frozen right;
+  `stop_clean` refuses a frozen node. As root, the Hubs and the server
+  get a small environment: the `PATH` and their user's home.
+  `Database::sql` gives the rows of `TABLE` and of `RETURNING`, and
+  fails for a statement it cannot classify, where it gave no rows
+  before. A second cluster on the thread that holds one is refused.
+- Tests: 12 new tests in `tests/cluster_harness.rs`, 26 in all. Each
+  of the eight points of C114 and the exact cut has a test that fails
+  without it. Of the smaller points only the environment and `sql`
+  have one.
+- Not built: the two kinds of fault in force together; a runtime
+  directory of a node's own outside a namespace, which needs a key in
+  the Hub.
+- Not run: this round has not run on a hosted runner. The server of
+  the harness's own was run with PostgreSQL 16 only.
+
+### Stage 5, piece 5.2-H: what the review of the C114 round left (C115)
+
+Test code only.
+
+- A look at a node's processes goes below the Hub's number only while
+  that number is still the Hub's, by number and start time. The Hub of
+  a node in a namespace is collected by another process, so its number
+  could pass to a stranger before the test knew of the Hub's end, and
+  the test runs as root there.
+- A session stays a node's while the Hub that led it is there, or,
+  once that Hub is gone, while somebody is in it whom an earlier look
+  found. A Hub that is the test's own child is collected only after a
+  last look, made while its number is still its own.
+- A System V segment or a file of the time-shifting library counts as
+  the harness's server's only when it is no older than that server's
+  start, not by a process number alone.
+- The head of `cluster.rs` says which variable requires the test that
+  needs root.
+- Not taken from the review: a time limit for a relay's write (B4),
+  and reporting a stray process without killing it (B5).
+
+### Stage 5, piece 5.2a1, the C115 round: one reading, one lock order
+
+- A join reads the `hub` lease once. It raised a lease that had run
+  out in one statement and refused beside a valid lease in the next,
+  each with its own reading of the server's clock. A lease that ran
+  out between the two was neither raised nor a refusal, and the
+  stalled command could renew beside the member. The join now locks
+  the `hub` row and decides on one reading: a valid lease refuses the
+  join, any other is raised.
+- One lock order for every transaction that ends or cleans a member
+  and changes its work: the rows of runs and deployments first, by id,
+  then the member's row, then the member's lock. The succession and
+  `clean_member` are the two such transactions. The cleaning locked
+  the member's row first and the deployments after, the reverse of the
+  succession since the last round, and the two could deadlock. The
+  cleaning now locks the deployments first; the succession also locks
+  the member's row, where it is ended and not cleaned, before the
+  member's lock.
+- A renewal that finds its lease ended by a join says so: "the `hub`
+  lease ran out before it was renewed, and a node has joined this
+  database since". It named the command itself as "another Hub".
+- `hold_lease` refuses a node id that `check_name` refuses, on both
+  databases.
+- CI: the job `cluster` starts two PostgreSQL servers whose clocks are
+  a minute ahead and a minute behind, and runs the store's three
+  "timed by the server" tests against them. With
+  `OPENSEAT_REQUIRE_CLUSTER=1` the two tests that need those servers
+  fail without them, and no longer report a pass.
+- Tests: a join held right after it read the lease, with the lease
+  made to run out there; a cleaning and a succession, each held with
+  its locks taken while the other comes; in the test that meets no
+  deadlock, a sixth kind of round races a cleaning with the
+  successor's join.
+
+### Stage 5, piece 5.2a1: an ending stores one time
+
+- On PostgreSQL a member that is cleaned with its ending (an orderly
+  leave with nothing running, the succession) could get `cleaned_at`
+  one millisecond after `ended_at`: the statement read the server's
+  clock twice. It now reads it once. The same for the other statements
+  of the members that used the time in two places: the two that end a
+  member's deployments (`finished_at`, `updated_at`), the two of a
+  member's lease, and the read of how long a silent member still keeps
+  a command out. SQLite always took one time.
+- Tests: each of these statements reads the clock once (read from the
+  source); 300 leaves and 300 successions each store one time.

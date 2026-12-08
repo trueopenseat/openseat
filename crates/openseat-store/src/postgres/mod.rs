@@ -32,6 +32,7 @@ mod integrations;
 pub mod kinds;
 mod leases;
 mod mail;
+mod members;
 mod migrate;
 mod providers;
 mod rebuilds;
@@ -46,7 +47,11 @@ mod spaces;
 mod variants;
 
 pub use copy::PgImport;
-pub use leases::{HubLease, LeftMark, new_copy_id};
+pub use leases::{
+    HubLease, LeftMark, MEMBER_CHECK, MEMBER_GATE_ALONE, MEMBER_GATE_SHARED, MembersRule,
+    NAMED_LEASE_CHECK, new_copy_id,
+};
+pub use members::{LOCK_PLACEMENT, PgMemberHold};
 pub use report::ServerReport;
 #[cfg(feature = "race-hooks")]
 pub use tx::{Fault, Pause, Point, Statement};
@@ -229,8 +234,14 @@ struct Inner {
     schema: Arc<str>,
     /// This process's identity (C56).
     identity: Arc<str>,
-    /// What keeps writes from being sent without the `hub` lease (C56).
-    fence: leases::Fence,
+    /// The fence of the store's own handle, the one it was opened with:
+    /// what keeps its writes from being sent without the `hub` lease
+    /// (C56), and what refuses them once the store holds a member (C108).
+    base: Arc<leases::Fence>,
+    /// For tests: how far the clock of the local deadlines is ahead of
+    /// [`crate::lease_clock`], in ms.
+    #[cfg(feature = "race-hooks")]
+    clock_ahead: std::sync::atomic::AtomicI64,
     /// Set by a test that shows the server-side fence alone (C57(7)): a
     /// take then leaves the sessions of the holder before as they are.
     keeps_sessions: std::sync::atomic::AtomicBool,
@@ -238,11 +249,20 @@ struct Inner {
     hooks: tx::Hooks,
 }
 
-/// A store over one schema of a Postgres database.
+/// A store over one schema of a Postgres database: a handle. The handle
+/// a store is opened with writes as in 5.1, under the `hub` lease if one
+/// is taken. [`PgStore::as_member`] gives a handle that writes "as" a
+/// member, and [`PgStore::under`] one whose writes are also checked
+/// against a named lease (C96, C5). Clones of a handle share its fence;
+/// two handles do not.
 #[derive(Clone)]
 pub struct PgStore {
     inner: Arc<Inner>,
     lane: Lane,
+    /// What this handle's writes are fenced by.
+    fence: Arc<leases::Fence>,
+    /// The leases this handle writes under.
+    under: Arc<Vec<crate::model::LeaseHeld>>,
 }
 
 /// Refuses settings that the store does not use from the environment.
@@ -582,7 +602,10 @@ impl PgStore {
                 .connect_lazy_with(options.clone())
         };
         let (requests, background) = split_pool(settings.pool_size);
+        let base = Arc::new(leases::Fence::default());
         let store = PgStore {
+            fence: Arc::clone(&base),
+            under: Arc::new(Vec::new()),
             inner: Arc::new(Inner {
                 requests: pool(requests),
                 background: pool(background),
@@ -592,7 +615,9 @@ impl PgStore {
                 installation: std::sync::OnceLock::new(),
                 schema: Arc::clone(&schema),
                 identity: Arc::from(settings.identity.as_str()),
-                fence: leases::Fence::default(),
+                base,
+                #[cfg(feature = "race-hooks")]
+                clock_ahead: std::sync::atomic::AtomicI64::new(0),
                 keeps_sessions: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "race-hooks")]
                 hooks: tx::Hooks::default(),
@@ -618,7 +643,7 @@ impl PgStore {
                 &mut conn,
                 &self.inner.schema,
                 now,
-                Some(&self.inner.fence),
+                Some(&self.fence),
                 adopt,
                 false,
             )
@@ -659,9 +684,69 @@ impl PgStore {
     /// (C42), so that requests cannot take every connection from it.
     pub fn background(&self) -> PgStore {
         PgStore {
-            inner: Arc::clone(&self.inner),
             lane: Lane::Background,
+            ..self.clone()
         }
+    }
+
+    /// A handle "as" the member `id` (C96): each of its writing
+    /// transactions ends with the member's lock, shared, and a read of
+    /// the member's row, and commits only while the member is not ended.
+    /// Once the member is ended the handle is refused for ever. It has
+    /// the server's check only, no local deadline: for tests and the
+    /// conformance cases. A Hub uses the handle of its member's hold.
+    pub fn as_member(&self, id: &crate::model::NodeId) -> PgStore {
+        let key = leases::member_key(&self.inner.schema, id.as_str());
+        PgStore {
+            fence: Arc::new(leases::Fence::of_member(id.as_str(), key, None)),
+            ..self.clone()
+        }
+    }
+
+    /// The same handle, whose writing transactions also end with a read
+    /// of the row of `lease`, before the member's own check, and commit
+    /// only while the lease is held as `lease` says (C5).
+    pub fn under(&self, lease: &crate::model::LeaseHeld) -> PgStore {
+        let mut under = (*self.under).clone();
+        under.push(lease.clone());
+        PgStore {
+            under: Arc::new(under),
+            ..self.clone()
+        }
+    }
+
+    /// The handle the store was opened with, whatever handle this is.
+    pub(crate) fn base(&self) -> PgStore {
+        PgStore {
+            fence: Arc::clone(&self.inner.base),
+            under: Arc::new(Vec::new()),
+            ..self.clone()
+        }
+    }
+
+    /// The time on the clock that local deadlines are counted by, in ms:
+    /// [`crate::lease_clock`], and in a test as far ahead of it as the
+    /// test moved it.
+    pub(crate) fn clock_ms(&self) -> u64 {
+        let now = u64::try_from(crate::lease_clock().as_millis()).unwrap_or(u64::MAX);
+        #[cfg(feature = "race-hooks")]
+        let now = now.saturating_add_signed(
+            self.inner
+                .clock_ahead
+                .load(std::sync::atomic::Ordering::SeqCst),
+        );
+        now
+    }
+
+    /// For tests: moves the clock of this store's local deadlines ahead
+    /// by `by`, as if that time had passed without a heartbeat or a
+    /// renewal.
+    #[cfg(feature = "race-hooks")]
+    pub fn move_clock_ahead(&self, by: Duration) {
+        self.inner.clock_ahead.fetch_add(
+            i64::try_from(by.as_millis()).unwrap_or(i64::MAX),
+            std::sync::atomic::Ordering::SeqCst,
+        );
     }
 
     /// Whether the database answers a query now.
@@ -856,6 +941,9 @@ pub const UNIQUE_KEYS: &[(&str, UniqueMeans)] = &[
         UniqueMeans::NameTaken,
     ),
     ("mail_counts_space_id_hour_key", UniqueMeans::NameTaken),
+    ("node_beats_pkey", UniqueMeans::NameTaken),
+    ("nodes_pkey", UniqueMeans::NameTaken),
+    ("nodes_name_not_ended", UniqueMeans::NameTaken),
     ("mail_outbox_pkey", UniqueMeans::NameTaken),
     ("outputs_pkey", UniqueMeans::NameTaken),
     ("outputs_run_id_key", UniqueMeans::NameTaken),
@@ -884,6 +972,7 @@ pub const UNIQUE_KEYS: &[(&str, UniqueMeans)] = &[
     ("space_hub_pkey", UniqueMeans::NameTaken),
     ("space_integrations_pkey", UniqueMeans::NameTaken),
     ("space_mail_pkey", UniqueMeans::NameTaken),
+    ("space_placement_pkey", UniqueMeans::NameTaken),
     ("spaces_pkey", UniqueMeans::NameTaken),
     ("spaces_name_key", UniqueMeans::NameTaken),
     ("spaces_external_id", UniqueMeans::NameTaken),

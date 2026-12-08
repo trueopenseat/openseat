@@ -60,6 +60,8 @@ use std::time::Duration;
 
 #[path = "postgres_calls/mod.rs"]
 mod calls;
+#[path = "postgres_members/mod.rs"]
+mod members;
 #[path = "postgres_races/mod.rs"]
 mod races;
 
@@ -259,6 +261,11 @@ fn uuid_hex(text: &str) -> String {
 async fn case_shaped(shape: Shape) -> Option<Case> {
     let server = server()?;
     prepared(server).await;
+    Some(case_on(server, shape).await)
+}
+
+/// A case on `server`, whose test database exists.
+async fn case_on(server: &'static Server, shape: Shape) -> Case {
     let id = random_hex();
     let case = Case {
         server,
@@ -285,7 +292,7 @@ async fn case_shaped(shape: Shape) -> Option<Case> {
         .await
         .unwrap();
     let _ = conn.close().await;
-    Some(case)
+    case
 }
 
 async fn case() -> Option<Case> {
@@ -402,6 +409,16 @@ cases! {
     mail_a_variant_has_mail_settings_of_its_own =>
         conformance::mail::a_variant_has_mail_settings_of_its_own,
     crud_environments => conformance::crud::environments,
+    members_one_member_from_join_to_leave => conformance::members::one_member_from_join_to_leave,
+    members_a_host_mark_above_the_signed_range =>
+        conformance::members::a_host_mark_above_the_signed_range,
+    members_names_have_a_bound => conformance::members::names_have_a_bound,
+    members_draining_and_leaving => conformance::members::draining_and_leaving,
+    members_the_succession => conformance::members::the_succession,
+    members_leases_of_members => conformance::members::leases_of_members,
+    members_a_member_is_seen_declared_gone_and_cleaned =>
+        conformance::members::a_member_is_seen_declared_gone_and_cleaned,
+    members_joining_beside_other_members => conformance::members::joining_beside_other_members,
     integrations_integrations_and_connections =>
         conformance::integrations::integrations_and_connections,
     integrations_sources_and_removal => conformance::integrations::sources_and_removal,
@@ -788,6 +805,17 @@ fn translated(sqlite: &str) -> String {
 }
 
 #[test]
+fn migration_21_is_sqlite_s_translated() {
+    let sqlite = statements(include_str!("../migrations/sqlite/0021_members.sql"));
+    let postgres = statements(include_str!("../migrations/postgres/0021_members.sql"));
+    assert_eq!(sqlite.len(), 5, "{sqlite:#?}");
+    assert_eq!(sqlite.iter().filter(|s| s.ends_with(") STRICT")).count(), 3);
+    let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
+    assert_eq!(postgres, want);
+    assert!(postgres.iter().all(|s| !s.contains("STRICT")));
+}
+
+#[test]
 fn migration_19_is_sqlite_s_translated() {
     let sqlite = statements(include_str!("../migrations/sqlite/0019_remains.sql"));
     let postgres = statements(include_str!("../migrations/postgres/0019_remains.sql"));
@@ -809,10 +837,23 @@ fn migration_18_is_sqlite_s_translated() {
     assert!(postgres.iter().all(|s| !s.contains("STRICT")));
 }
 
-/// Undoes migrations 20, 19 and 18 on Postgres, as `UNDO_20`, `UNDO_19`
-/// and `UNDO_18` of the SQLite tests do there: what the baseline at 17
-/// had is left.
-const UNDO_18: &str = "DROP TABLE installation;
+/// Undoes migrations 21 and 20 on Postgres: the members' tables of 5.2a1
+/// first, then the installation's id.
+const UNDO_20: &str = "DROP TABLE space_placement;
+    DROP TABLE node_beats;
+    DROP TABLE nodes;
+    DELETE FROM schema_migrations WHERE number = 21;
+    DROP TABLE installation;
+    DELETE FROM schema_migrations WHERE number = 20;";
+
+/// Undoes migrations 21, 20, 19 and 18 on Postgres, as `UNDO_20`,
+/// `UNDO_19` and `UNDO_18` of the SQLite tests do there: what the
+/// baseline at 17 had is left.
+const UNDO_18: &str = "DROP TABLE space_placement;
+    DROP TABLE node_beats;
+    DROP TABLE nodes;
+    DELETE FROM schema_migrations WHERE number = 21;
+    DROP TABLE installation;
     DELETE FROM schema_migrations WHERE number = 20;
     DROP INDEX remains_tried_at;
     DROP TABLE remains;
@@ -859,7 +900,7 @@ async fn a_populated_database_at_17_takes_migration_18() {
             .fetch_all(&mut conn)
             .await
             .unwrap();
-    assert_eq!(applied, [17, 18, 19, 20]);
+    assert_eq!(applied, [17, 18, 19, 20, 21]);
     assert_eq!(
         store.space(space.id).await.unwrap().unwrap().name,
         space.name
@@ -1403,6 +1444,17 @@ const WRITE_METHODS: &[&str] = &[
     "acquire_lease",
     "release_lease",
     "mark_left",
+    "hold_lease",
+    "drop_lease",
+    "join_member",
+    "activate_member",
+    "witness_member",
+    "beat",
+    "drain_member",
+    "declare_gone",
+    "clean_member",
+    "leave_member",
+    "delete_ended_members",
     "insert_events",
     "delete_events_before",
     "insert_environment",
@@ -1729,7 +1781,7 @@ async fn call(store: &PgStore, method: &str) {
             .await
             .unwrap(),
         other => {
-            if !calls::call(store, &owner, other).await {
+            if !calls::call(store, &owner, other).await && !members::call(store, other).await {
                 panic!("the test does not call `{other}`: add it")
             }
         }
@@ -3176,14 +3228,7 @@ async fn a_renewal_during_a_migration_lets_it_commit() {
     let store = upgraded.open().await;
     store.close().await;
     let mut admin = upgraded.admin().await;
-    sqlx::query("DROP TABLE installation")
-        .execute(&mut admin)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM schema_migrations WHERE number = 20")
-        .execute(&mut admin)
-        .await
-        .unwrap();
+    sqlx::raw_sql(UNDO_20).execute(&mut admin).await.unwrap();
     let mut settings = upgraded.settings();
     settings.identity = "c4000000000000000000000000000003".to_owned();
     let store = PgStore::open_with(&settings, NOW, Migrations::None)
@@ -3225,14 +3270,7 @@ async fn a_schema_upgraded_takes_the_installation_s_id_it_is_given() {
     let store = upgraded.open().await;
     store.close().await;
     let mut admin = upgraded.admin().await;
-    sqlx::query("DROP TABLE installation")
-        .execute(&mut admin)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM schema_migrations WHERE number = 20")
-        .execute(&mut admin)
-        .await
-        .unwrap();
+    sqlx::raw_sql(UNDO_20).execute(&mut admin).await.unwrap();
     let store = PgStore::open_with(&upgraded.settings(), NOW, Migrations::None)
         .await
         .unwrap();

@@ -1,9 +1,10 @@
 //! `leases`.
 
 use super::{SqliteStore, get, map_error};
-use crate::model::{Lease, Millis};
+use crate::model::{Lease, LeaseHeld, Leased, Millis, NodeId};
 use crate::repo::{LeaseRepo, StoreResult};
 use openseat_types::id::EventId;
+use std::time::Duration;
 
 impl LeaseRepo for SqliteStore {
     async fn acquire_lease(
@@ -67,5 +68,14 @@ impl LeaseRepo for SqliteStore {
         .await
         .map_err(map_error)?;
         Ok(())
+    }
+
+    // The statements of the members' leases are in `members.rs`.
+    async fn hold_lease(&self, name: &str, node: &NodeId, ttl: Duration) -> StoreResult<Leased> {
+        self.hold_member_lease(name, node, ttl).await
+    }
+
+    async fn drop_lease(&self, held: &LeaseHeld) -> StoreResult<()> {
+        self.drop_member_lease(held).await
     }
 }
