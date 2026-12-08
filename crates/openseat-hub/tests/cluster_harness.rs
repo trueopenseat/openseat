@@ -877,7 +877,16 @@ fn slow_delays_each_statement_by_the_time_set_within_a_tenth() {
     );
     // The Hub's own statements take the same way: a request that it can
     // only answer from the database waits at least as long.
-    let slowed_users = users();
+    // The Hub's own tasks wait for the same connections while every
+    // statement is slow, so a request may find none free in time and is
+    // then asked again: the one that is answered is the one measured.
+    let slowed_users = (0..6)
+        .find_map(|_| {
+            let started = Instant::now();
+            let users = node.api().get("/api/v1/users", Some(&token));
+            (users.status == 200).then(|| started.elapsed())
+        })
+        .expect("no request was answered while the statements were slow");
     assert!(
         slowed_users >= by,
         "the Hub's statements were not delayed: {slowed_users:?}"
