@@ -57,6 +57,11 @@ pub enum RunBehaviour {
     Lost,
     /// `start_run` fails with this error.
     StartFails(Error),
+    /// `start_run` fails with this error after the run was started, and
+    /// the backend keeps its record of the start, with the run's end as
+    /// lost, until the run is removed: as the `podman` kind does of a
+    /// start that failed after its mark (C154(1)).
+    StartFailsKept(Error),
     /// The run's unit starts, the kind's check after the start refuses the
     /// runtime with this reason, and the kind stops the unit (C146(4)):
     /// `start_run` answers the refusal marked as such, the run is held
@@ -1849,6 +1854,19 @@ impl Backend for FakeBackend {
                     ErrorCode::BackendRuntimeRefused,
                     why,
                 )));
+            }
+            RunBehaviour::StartFailsKept(error) => {
+                inner.started_runs.push(spec.clone());
+                inner.runs.insert(
+                    spec.run_id,
+                    FakeRun {
+                        spec,
+                        status: RunStatus::Lost,
+                        output: FakeOutput::Files(Vec::new()),
+                        finished: None,
+                    },
+                );
+                return Err(error);
             }
             RunBehaviour::StartedThenRefused(why) => {
                 inner.runtime_refusal = Some(why.clone());

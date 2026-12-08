@@ -4600,6 +4600,18 @@ async fn a_start_refused_after_the_mark_keeps_the_kinds_record() {
     );
     assert!(note.join("run.json").exists(), "the note is kept");
     assert!(note.join("started").exists(), "the mark is kept");
+    // What the Hub's sweep of left runs reads is kept beside it
+    // (C156(1)): the sweep then reaches the note when the Hub's own
+    // removal is not done.
+    let scratch = place.settings.layout.run_scratch(spec.run_id);
+    assert!(scratch.exists(), "the run's scratch directory is kept");
+    assert!(
+        openseat_exec::runs::scratch_directories(&place.settings.layout)
+            .unwrap()
+            .0
+            .contains(&spec.run_id),
+        "the sweep finds the run"
+    );
     assert_eq!(backend.run_was_started(&run).await, Some(true));
     assert_eq!(
         backend.run_status(&run).await.unwrap(),
@@ -4619,6 +4631,7 @@ async fn a_start_refused_after_the_mark_keeps_the_kinds_record() {
         .await
         .expect("the record is removed");
     assert!(!note.exists(), "nothing is left of the note");
+    assert!(!scratch.exists(), "nor of the scratch directory");
     assert_eq!(backend.run_was_started(&run).await, Some(false));
     // The run starts again, under another instance id.
     place.fake.set(|k| k.starts_refused.clear());
