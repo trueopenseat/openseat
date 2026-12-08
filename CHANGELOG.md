@@ -9014,3 +9014,48 @@ Test code and CI only. No behaviour of the Hub changes.
     does not know; one constant in `cluster.rs` turns it on.
 - Not run: the two CI jobs have not run on a hosted runner. The server
   of the harness's own was run with PostgreSQL 16 only.
+
+### Stage 5, piece 5.1-D2: what the review of the C65 round left (C67)
+
+- A side file beside the place of a copy back's database
+  (`hub.db.copying-journal`, `-wal`, `-shm`) that cannot be removed no
+  longer stops the settling of a copy back that committed. Since C65 it
+  did: the marker stayed pending, and no Hub started on SQLite until an
+  operator removed the file. A side file is no name of the database in
+  place. It is now left, and the log names it; the marker is removed. The
+  copy itself does the same when it removes its file's other name. The
+  copy's file itself, the second name of the database a rename by a hard
+  link leaves, still stops the settling when it cannot be removed. For a
+  copy that did not commit nothing changes: the Hub on PostgreSQL starts
+  and leaves the marker (C65).
+- While a Hub runs on PostgreSQL with the marker of a copy back pending,
+  `rotate-keys` and the backend commands now say that this Hub runs, that
+  it settles the marker only when it starts, and that it must be
+  restarted after `hub.db.copying` and its side files are removed. Before,
+  they said "start the Hub with this configuration", also after the file
+  was gone, while a Hub was running. `docs/postgres.md` says the same.
+- A close of a SQLite database that could not take every connection out
+  within its 10 s, because something still uses one, is now logged with
+  the number of connections it left to the driver's own close. The wait
+  is measured on the clock it sleeps on.
+- A SQLite store that opened its writer and cannot open its readers
+  closes the writer before it answers, as it does after a failed
+  migration. Before, the writer was closed later, after the lock on the
+  database had been given up.
+- Tests:
+  - `a_side_file_that_cannot_be_removed_does_not_stop_the_settling_of_a_committed_copy`
+    (by a rerun and by a Hub) and
+    `a_hub_that_runs_with_the_marker_pending_is_to_be_restarted_and_keeps_the_copy_out`,
+    which also reruns the copy against a Hub that holds the lease: the
+    rerun answers `storage.database_in_use` and changes nothing. Both
+    fail without the change.
+  - `a_store_that_cannot_open_its_readers_closes_its_writer` fails
+    without the change most times (the late close is a race), and
+    `a_close_that_falls_back_says_how_many_connections_it_left`.
+  - The tests' own pools on a SQLite file (ten places in the Hub's
+    tests) are closed as the store's pools are, through
+    `close_test_pool`, before the file is read or a store opens it.
+- A comment that had lost its first line in C65 has it again.
+- The PostgreSQL store is not changed: its advisory locks end with their
+  transactions, and the `hub` lease has a connection of its own that is
+  closed by name.

@@ -467,6 +467,12 @@ Either reads the mark, and looks at the SQLite database's place:
     `-shm`), or what keeps them from being removed; the next start then
     settles the marker. Until then a Hub with the SQLite configuration
     still refuses.
+
+    A Hub that runs with the marker pending settles it only when it
+    starts. Removing the file while the Hub runs is therefore not enough:
+    restart the Hub afterwards. Until the marker is settled, `rotate-keys`
+    and the backend commands refuse, and while such a Hub runs their
+    refusal says that it must be restarted.
 *   **The database is marked by this copy, and there is no file at the
     place**: the copy back stopped between its mark and its rename, or was
     told that its mark failed although it was written. When the new file
@@ -520,6 +526,11 @@ a file system without one, with a hard link, whose other name
 (`hub.db.copying`) it then removes. When that name cannot be removed, the
 copy says that its database is in place and leaves the marker pending;
 the settling removes the name, then the marker.
+
+A side file beside the place (`hub.db.copying-journal`, `-wal`, `-shm`)
+that cannot be removed does not stop a copy back that committed, nor its
+settling: it is no name of the database. It is left, and the log names
+it. Remove it when you can.
 
 Some network and FUSE file systems make neither the rename nor a hard
 link. There the copy back fails after its mark, and so does every

@@ -982,12 +982,21 @@ async fn back_under_lease(
             "a test kept it",
         ));
     }
-    if let Err(e) = target.remove_copy_beside(&back.file_sha256) {
-        let why = match e {
-            CopyError::Store(e) => e.to_string(),
-            other => other.to_string(),
-        };
-        return Err(in_place_with_its_other_name(target, &marker, &why));
+    match target.remove_copy_beside_leaving(&back.file_sha256) {
+        // A side file is no name of the database: it is left and named,
+        // and the copy goes on (C67(1)).
+        Ok((_, sides)) => {
+            for side in &sides {
+                tracing::warn!("{}", database::side_file_left(side));
+            }
+        }
+        Err(e) => {
+            let why = match e {
+                CopyError::Store(e) => e.to_string(),
+                other => other.to_string(),
+            };
+            return Err(in_place_with_its_other_name(target, &marker, &why));
+        }
     }
     #[cfg(test)]
     if seams.crash_at == Some(tests::CrashAt::FileInPlace) {
@@ -2820,6 +2829,122 @@ pub(crate) mod tests {
             let copied = run(&case.to, &case.from).await.unwrap();
             assert!(copied.contains("Copied"), "{copied}");
             assert!(!case.building().exists());
+            case.sqlite_starts().await.unwrap();
+            assert_refused_on_postgres(case.postgres_starts().await);
+        }
+    }
+
+    /// C67(2), (3): a Hub runs on PostgreSQL with the marker of a copy
+    /// back pending, because of what is beside the place. A command says
+    /// that this Hub must be restarted once the file is removed, also
+    /// after the file is gone; a rerun of the copy does not go on while
+    /// the Hub holds the lease, and changes nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hub_that_runs_with_the_marker_pending_is_to_be_restarted_and_keeps_the_copy_out() {
+        let name =
+            "a_hub_that_runs_with_the_marker_pending_is_to_be_restarted_and_keeps_the_copy_out";
+        let Some(case) = case(name).await else {
+            return;
+        };
+        case.on_postgres().await;
+        let seams = Seams {
+            crash_at: Some(CrashAt::MarkerWritten),
+            ..Seams::default()
+        };
+        assert_eq!(
+            to_sqlite(&case.to, &case.from, &seams).await.unwrap_err(),
+            CRASHED
+        );
+        drop(seams.crashed.lock().unwrap().take());
+        case.end_lease().await;
+        let mut wal = case.building().into_os_string();
+        wal.push("-wal");
+        let wal = std::path::PathBuf::from(wal);
+        let _ = std::fs::remove_file(&wal);
+        std::fs::create_dir(&wal).unwrap();
+        std::fs::write(wal.join("kept"), b"").unwrap();
+        // The Hub starts, leaves the marker, and runs.
+        let layout = crate::config::layout(&case.to);
+        let hub = database::open(&case.to, &layout, &database::holder("test"), Duration::ZERO)
+            .await
+            .unwrap();
+        assert!(case.pending_back());
+        let marker = std::fs::read(case.data_dir().join(database::MOVED_MARKER)).unwrap();
+        for removed in [false, true] {
+            if removed {
+                std::fs::remove_dir_all(&wal).unwrap();
+            }
+            let refused = database::open_for_command(&case.to, "a-test-command").await;
+            let why = refused.err().expect("the command opened the database");
+            assert!(why.contains("storage.database_moved"), "{why}");
+            assert!(why.contains("a Hub runs on this database"), "{why}");
+            assert!(why.contains("then restart the Hub"), "{why}");
+            // The rerun cannot go on under the Hub's lease.
+            let why = run(&case.to, &case.from).await.unwrap_err();
+            assert!(why.contains("storage.database_in_use"), "{why}");
+            assert_eq!(
+                std::fs::read(case.data_dir().join(database::MOVED_MARKER)).unwrap(),
+                marker
+            );
+            assert!(!case.place().exists());
+            assert!(!case.building().exists());
+            assert_eq!(wal.exists(), !removed);
+            assert!(case.marked().await.is_none());
+        }
+        hub.finish().await;
+        // Restarted, the Hub settles the marker; the command then opens.
+        assert_eq!(case.postgres_starts().await.unwrap(), case.source_id);
+        assert!(matches!(
+            database::moved(&case.data_dir()),
+            Ok(Moved::Final(to)) if to.way == Way::ToPostgres
+        ));
+        let opened = database::open_for_command(&case.to, "a-test-command")
+            .await
+            .unwrap();
+        opened.finish().await;
+    }
+
+    /// C67(1): the copy back committed, its database is in place, and a
+    /// side file beside the place cannot be removed. The settling leaves
+    /// it and goes on, by a rerun and by a Hub: the marker goes, and the
+    /// installation is on SQLite. Before, the marker stayed pending and
+    /// no Hub started on SQLite.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_side_file_that_cannot_be_removed_does_not_stop_the_settling_of_a_committed_copy() {
+        let name =
+            "a_side_file_that_cannot_be_removed_does_not_stop_the_settling_of_a_committed_copy";
+        for by_the_hub in [false, true] {
+            let Some(case) = case(name).await else {
+                return;
+            };
+            case.on_postgres().await;
+            let seams = Seams {
+                crash_at: Some(CrashAt::FileInPlace),
+                ..Seams::default()
+            };
+            assert_eq!(
+                to_sqlite(&case.to, &case.from, &seams).await.unwrap_err(),
+                CRASHED
+            );
+            drop(seams.crashed.lock().unwrap().take());
+            case.end_lease().await;
+            assert!(case.pending_back());
+            assert!(case.place().exists());
+            assert!(!case.building().exists());
+            // A side file that cannot be removed as a file, for root too.
+            let mut journal = case.building().into_os_string();
+            journal.push("-journal");
+            let journal = std::path::PathBuf::from(journal);
+            std::fs::create_dir(&journal).unwrap();
+            std::fs::write(journal.join("kept"), b"").unwrap();
+            if by_the_hub {
+                assert_refused_on_postgres(case.postgres_starts().await);
+            } else {
+                let settled = run(&case.to, &case.from).await.unwrap();
+                assert!(settled.contains("Nothing was copied again"), "{settled}");
+            }
+            assert_eq!(database::moved(&case.data_dir()), Ok(Moved::No));
+            assert!(journal.join("kept").exists(), "it is left");
             case.sqlite_starts().await.unwrap();
             assert_refused_on_postgres(case.postgres_starts().await);
         }

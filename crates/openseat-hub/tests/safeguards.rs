@@ -1577,7 +1577,7 @@ async fn on_the_database(dir: &Path, statement: &str) {
         .await
         .unwrap();
     sqlx::query(statement).execute(&pool).await.unwrap();
-    pool.close().await;
+    openseat_store::sqlite::close_test_pool(&pool).await;
 }
 
 fn timestamp(at: i64) -> serde_json::Value {
