@@ -1217,15 +1217,32 @@ The operator uses the configuration of the database the message names,
 or moves the installation to this database with `db copy`.
 
 A pending file with `to = "sqlite"` means that a copy back stopped after
-it wrote the file, and both configurations refuse; `backup` and
-`rotate-keys` refuse rather than settle it, and `check` reports it. The
-operator runs the same `db copy` again, or starts the Hub with the
-PostgreSQL configuration. Either does it under the lock at the SQLite
-database's place: when the file there is the one the copy made (its
-SHA-256 is the one the file names), it marks the PostgreSQL database and
-removes the file; when there is none, it says again that the installation
-is on PostgreSQL; any other file there is refused, and the operator moves
-it aside and runs the copy back again.
+it wrote the file, and both configurations refuse; `backup`,
+`rotate-keys`, `init-admin` and the `backend` commands refuse rather than
+settle it, and `check` reports it. The operator runs the same `db copy`
+again, or starts the Hub with the PostgreSQL configuration. Either does
+it under the lock at the SQLite database's place, and reads whether the
+PostgreSQL database is marked as left; the copy back marks it before it
+puts its file in place:
+
+*   not marked, and no file at the place: the installation stays on
+    PostgreSQL, and the file says so again;
+*   marked, and no file at the place: the copy's file beside the place
+    (`hub.db.copying`) is put in place when its SHA-256 is the one the
+    file names, and the file is removed. When the copy's file is not there
+    (lost, or another file in its place), this code is returned with the
+    `pg_dump` command to run: the PostgreSQL database still holds the
+    installation as the copy read it, and the operator dumps it, makes the
+    schema again, restores the dump into it (the dump has no mark), and
+    runs the same `db copy` again
+    ([postgres.md](./postgres.md#back-to-sqlite));
+*   the copy's file at the place (its SHA-256 is the one the file names):
+    when the database is marked, the copy back committed and the file is
+    removed; when it is not, this code is returned, since the database may
+    have been written to after the copy read it, and the operator moves
+    the SQLite file aside and runs the copy back again;
+*   any other file at the place is refused, and the operator moves it
+    aside and runs the copy back again.
 
 A pending file means that a copy stopped, or lost the answer to its
 commit, and may have committed. The message names the target. The

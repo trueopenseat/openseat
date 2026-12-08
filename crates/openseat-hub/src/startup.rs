@@ -784,7 +784,7 @@ pub async fn build_with_clocks(
         checker,
         clock,
         Vec::new(),
-        crate::database::START_WAIT,
+        Opening::Hub,
     )
     .await
 }
@@ -792,6 +792,8 @@ pub async fn build_with_clocks(
 /// As [`build`], for a command that writes beside the Hub, such as
 /// `init-admin`: it refuses at once while another process holds the
 /// database (`storage.database_in_use`), and does not wait for it (C44).
+/// It refuses a pending marker of `db copy` rather than settling it
+/// (C62(3)).
 pub async fn build_for_command(config: HubConfig) -> Result<Arc<App>, String> {
     build_app(
         config,
@@ -800,7 +802,7 @@ pub async fn build_for_command(config: HubConfig) -> Result<Arc<App>, String> {
         crate::eval_child::Checker::of_this_program(),
         Arc::new(SystemClock::new()),
         Vec::new(),
-        Duration::ZERO,
+        Opening::Command,
     )
     .await
 }
@@ -823,9 +825,18 @@ pub async fn build_with_backends(
         checker,
         clock,
         given,
-        crate::database::START_WAIT,
+        Opening::Hub,
     )
     .await
+}
+
+/// Who opens the database: a Hub waits for another holder's lease to run
+/// out and settles a pending marker of `db copy`; a command, such as
+/// `init-admin`, refuses at once and refuses such a marker (C44, C62(3)).
+#[derive(Clone, Copy)]
+enum Opening {
+    Hub,
+    Command,
 }
 
 /// What every `build*` comes to: the refusals of a start come first, so
@@ -837,7 +848,7 @@ async fn build_app(
     checker: crate::eval_child::Checker,
     clock: Arc<dyn Clock>,
     given: Vec<(String, Arc<dyn KindBackend>)>,
-    lease_wait: Duration,
+    opening: Opening,
 ) -> Result<Arc<App>, String> {
     refuse_testing_backend(&config, privileges(), present)?;
     crate::environment::before_opening(&config)?;
@@ -851,11 +862,18 @@ async fn build_app(
     )?;
     // In the order of C44 on PostgreSQL: checked, migrated when new, held,
     // then migrated further.
-    let opened = crate::database::open(
+    // A Hub settles a pending marker of `db copy`; a command refuses it
+    // (C61(8), C62(3)).
+    let (lease_wait, settles) = match opening {
+        Opening::Hub => (crate::database::START_WAIT, true),
+        Opening::Command => (Duration::ZERO, false),
+    };
+    let opened = crate::database::open_as(
         &config,
         &layout,
         &crate::database::holder("hub"),
         lease_wait,
+        settles,
     )
     .await?;
     // Renewed since it was taken (C56); a lease lost from here on stops

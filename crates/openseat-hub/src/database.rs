@@ -156,8 +156,8 @@ pub async fn open(
 }
 
 /// [`open`], for a Hub (`settles`) or for a command, which refuses a
-/// pending marker rather than settling it (C61(8)).
-async fn open_as(
+/// pending marker rather than settling it (C61(8), C62(3)).
+pub(crate) async fn open_as(
     config: &HubConfig,
     layout: &Layout,
     holder: &str,
@@ -341,7 +341,8 @@ async fn open_postgres(
                         ),
                         other => copy_refusal(other),
                     })?;
-                    let settled = settle_back(data_dir, &to, &sqlite, &store).await;
+                    let settled =
+                        settle_back(data_dir, &to, &sqlite, &store, &config.database).await;
                     sqlite.release();
                     settled?;
                 }
@@ -746,25 +747,69 @@ pub fn refuse_left(mark: Option<String>) -> Result<(), String> {
     }
 }
 
-/// Settles a pending marker of a copy back (C51, C59(1), C61(1)), under
-/// the source's lease and the lock at the SQLite database's place, which
-/// the caller holds: so never while the copy that wrote the marker runs.
-/// When the database at the place is the file the copy made (its SHA-256
-/// is the one the marker names), the copy back committed: the mark is
-/// written into the PostgreSQL database, then the marker goes. When there
-/// is no database, it did not, and the marker says again that the
-/// installation is on the PostgreSQL database it names. Another file at
-/// the place is refused (C61(8)). What the marker says now.
+/// Settles a pending marker of a copy back (C51, C59(1), C61(1), C62(2)),
+/// under the source's lease and the lock at the SQLite database's place,
+/// which the caller holds: so never while the copy that wrote the marker
+/// runs. The copy marks its source before it renames its file into place
+/// (C62(1)), so the mark says whether it got that far:
+///
+/// *   a database at the place that is not the file the copy made (its
+///     SHA-256 is not the marker's) is refused (C61(8));
+/// *   the copy's file at the place, and the source marked: the copy back
+///     committed, and the marker goes;
+/// *   the copy's file at the place and no mark: refused, since the source
+///     may have been written after the copy read it;
+/// *   no database at the place and the source marked: the rename is
+///     finished from the copy's file beside the place; without that file,
+///     or with another, refused with the way out ([`marked_without_file`]).
+///     The mark is never taken back;
+/// *   no database at the place and no mark: the copy back did not commit,
+///     and the marker says again that the installation is on the
+///     PostgreSQL database it names.
+///
+/// What the marker says now.
 #[cfg(feature = "postgres")]
 pub async fn settle_back(
     data_dir: &Path,
     to: &MovedTo,
     sqlite: &openseat_store::sqlite::copy::SqliteTarget,
     source: &openseat_store::postgres::PgStore,
+    database: &config::DatabaseConfig,
 ) -> Result<Moved, String> {
+    use openseat_store::sqlite::copy::Beside;
     let marker = data_dir.join(MOVED_MARKER);
     let place = sqlite.path();
+    let marked = source
+        .left()
+        .await
+        .map_err(|e| store_refusal(&e))?
+        .is_some();
+    let committed = || -> Result<Moved, String> {
+        match std::fs::remove_file(&marker) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{} cannot be removed: {e}", marker.display())),
+        }
+        sync_dir(data_dir);
+        tracing::warn!(
+            "{} was pending, and the PostgreSQL database is marked as left with the copy back's \
+             SQLite database in place: it committed, and the marker is removed",
+            marker.display()
+        );
+        Ok(Moved::No)
+    };
     match std::fs::symlink_metadata(place) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && marked => {
+            match sqlite
+                .put_in_place_from_beside(&to.file_sha256)
+                .map_err(copy_refusal)?
+            {
+                Beside::Placed => committed(),
+                Beside::Missing | Beside::Other => {
+                    Err(marked_without_file(data_dir, sqlite, database))
+                }
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let on_postgres = MovedTo {
                 way: Way::ToPostgres,
@@ -775,10 +820,11 @@ pub async fn settle_back(
                 &marker,
                 &on_postgres.marker("final", SqliteStore::schema_version()),
             )?;
+            sqlite.remove_beside();
             tracing::warn!(
-                "{} was pending, and there is no SQLite database: the earlier copy back did not \
-                 put its database in place, and the marker says again that the installation is \
-                 on PostgreSQL",
+                "{} was pending, and there is no SQLite database and no mark in the PostgreSQL \
+                 database: the earlier copy back did not put its database in place, and the \
+                 marker says again that the installation is on PostgreSQL",
                 marker.display()
             );
             Ok(Moved::Final(on_postgres))
@@ -799,25 +845,53 @@ pub async fn settle_back(
                     ErrorCode::StorageDatabaseMoved,
                 ));
             }
-            // The database says so itself before the marker goes (C61(2)).
-            source
-                .mark_left(&left_said(&to.installation, data_dir))
-                .await
-                .map_err(|e| store_refusal(&e))?;
-            match std::fs::remove_file(&marker) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("{} cannot be removed: {e}", marker.display())),
+            if !marked {
+                return Err(with_code(
+                    format!(
+                        "{} says that a `db copy` back to SQLite was under way, and the SQLite \
+                         database {} is the one that copy made, but the PostgreSQL database is \
+                         not marked as left: a copy back marks it before its database is put in \
+                         place, so the PostgreSQL database may have been written to since. \
+                         Move the SQLite database aside, and run the copy back again: it copies \
+                         what the PostgreSQL database holds now",
+                        marker.display(),
+                        place.display()
+                    ),
+                    ErrorCode::StorageDatabaseMoved,
+                ));
             }
-            sync_dir(data_dir);
-            tracing::warn!(
-                "{} was pending, and the SQLite database is the one the copy back made: it \
-                 committed. The PostgreSQL database is marked as left, and the marker is removed",
-                marker.display()
-            );
-            Ok(Moved::No)
+            committed()
         }
     }
+}
+
+/// The refusal of a pending copy back whose source is marked as left and
+/// whose file is neither in place nor beside it (C62(2)). The PostgreSQL
+/// database holds the installation as the copy read it, and nothing was
+/// written to it since its mark: a dump of it, which leaves out the rows
+/// of `leases` and with them the mark, restored into its schema, is copied
+/// back again.
+#[cfg(feature = "postgres")]
+fn marked_without_file(
+    data_dir: &Path,
+    sqlite: &openseat_store::sqlite::copy::SqliteTarget,
+    database: &config::DatabaseConfig,
+) -> String {
+    with_code(
+        format!(
+            "{} says that a `db copy` back to SQLite was under way, and the PostgreSQL database \
+             is marked as left, but neither {} nor the copy's file {} is there (or the file \
+             there is not the one the copy made). The PostgreSQL database still holds the \
+             installation as the copy read it: make the copy again from it. Take a dump of it \
+             with\n  {}\nmake its schema again and restore the dump into it as for any \
+             backup (the dump has no mark), then run the same `db copy` again",
+            data_dir.join(MOVED_MARKER).display(),
+            sqlite.path().display(),
+            sqlite.beside().display(),
+            crate::backup::pg_dump_command(database, Path::new("."))
+        ),
+        ErrorCode::StorageDatabaseMoved,
+    )
 }
 
 /// Refuses to use a PostgreSQL database for this data directory when the

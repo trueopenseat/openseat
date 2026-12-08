@@ -39,6 +39,7 @@ use sqlx::sqlite::{
     SqliteRow, SqliteSynchronous,
 };
 use std::fs::{File, OpenOptions, TryLockError};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 /// How `check` opens the database at `path` without leaving a file beside
@@ -280,6 +281,23 @@ impl SqliteStore {
     }
 }
 
+/// Gives `file`, just opened at `path`, to the owner of the directory it
+/// is in, when another user has it (C61(5), C62(4)): files that a command
+/// run as root makes in a data directory stay the Hub's own.
+pub(crate) fn give_to_directory_owner(file: &std::fs::File, path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let owner = std::fs::metadata(dir)?;
+    let made = file.metadata()?;
+    if (made.uid(), made.gid()) != (owner.uid(), owner.gid()) {
+        std::os::unix::fs::fchown(file, Some(owner.uid()), Some(owner.gid()))?;
+    }
+    Ok(())
+}
+
 /// Takes the lock that keeps a second process off the database. SQLite's own
 /// locks let several processes share a file; the Hub relies on being alone,
 /// because state it holds in memory would otherwise go stale.
@@ -290,6 +308,7 @@ fn lock_for_this_process(path: &Path) -> StoreResult<File> {
         .create(true)
         .truncate(false)
         .write(true)
+        .mode(0o600)
         .open(&lock_path)
         .map_err(|e| {
             StoreError::Unavailable(format!(
@@ -297,6 +316,9 @@ fn lock_for_this_process(path: &Path) -> StoreResult<File> {
                 Path::new(&lock_path).display()
             ))
         })?;
+    // A lock file a command run as root makes stays the Hub's to open
+    // (C62(4)). Best effort: a user who is not root keeps its own.
+    let _ = give_to_directory_owner(&file, Path::new(&lock_path));
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => Err(StoreError::Unavailable(format!(
