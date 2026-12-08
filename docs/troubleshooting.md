@@ -931,8 +931,11 @@ message cannot tell the two apart. A run with `retries` set is tried
 again; otherwise start it again with `openseat run <space>`. On a
 `podman` backend the second case loses no run: the kind keeps a note of
 each run it made anything for, so a run with neither a note nor a
-container was not started, and the next Hub queues it again with no
-attempt used.
+container was not started, and neither was one whose container was
+made and never started. The next Hub queues such a run again with no
+attempt used. A Hub that stopped while the run's start was still
+preparing, before its container was made, leaves a note and no
+container: that run is lost once its time limit has passed.
 
 The message "the run was stopped by a signal, and the Hub did not stop
 it" means that the run's unit was ended by a terminating signal that
@@ -2185,6 +2188,15 @@ counted lost for that alone. If the runtime user's manager
 restarted, Podman's state may need repair: run the commands that
 `openseat-hub containers recover --print` prints, as root.
 
+A run shown as `queued` with this code waits because the backend cannot
+yet remove what an earlier start of the same run left: a stopped
+container, or the run's directories. The message has the backend's
+words. Nothing of the run runs, no attempt is used, and other runs of
+the job start meanwhile. The Hub asks again by itself, after 30 seconds
+and then at most every 10 minutes, and its log has a warning at each
+try. Look there for what holds the removal; cancel the run if it is no
+longer wanted.
+
 ### `backend.runtime_refused`
 
 HTTP none. Fault: operator.
@@ -2225,8 +2237,10 @@ refusal stands: the message says that the start waited for the test of
 the sources of liveness on another start, and was not made. Such a
 start waited 15 seconds for a container that was being tested. Nothing
 was started and nothing is wrong: a run waits again with no attempt
-used and is asked again at once; an instance's start is no crash, and
-a deployment that failed with it can be deployed again.
+used and is asked again 15 seconds later; an instance's start is no
+crash. A deployment asks for its new instance once more, and fails
+with this code only when that start waited as long too; deploy again
+then.
 `docs/podman.md` says more under "A refusal of the runtime after the
 start".
 

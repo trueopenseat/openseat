@@ -8738,3 +8738,70 @@ severity, and found the waking of the starts that wait correct.
   connection slow and asks that no connection is open after the close,
   and that the files stay as they are once the store is dropped. It
   fails without the change each time.
+
+### Stage 4, piece 4.3-L: what the review of the C151 round left (C152)
+
+The review found no fault of high severity.
+
+- A run whose Hub stopped while its start waited at the gate is no
+  longer lost. The gate comes after the run's note and container are
+  made, so such a run has both; the C151 round queued again only a run
+  with neither, and its test showed that on the fake backend only,
+  whose gate left nothing. The `podman` kind now says of a run whose
+  container was made and never started (Podman's state `created`,
+  `configured` or `initialized`, the run's label, the note naming it,
+  no start under way) that nothing of it was started. The next Hub
+  queues the run again with its attempt unused and removes the
+  container and the note before the run is chosen. A test of the kind
+  stops a Hub at the gate; the fake backend's gate now leaves a record
+  and a unit that was made and never started. Not covered: a Hub that
+  stopped while a start was still preparing, before its container was
+  made. That run is lost once its time limit has passed, as before.
+- The removal of what a run's start left is no longer cut off after 60
+  seconds. A maintenance operation must run to its own limit: one cut
+  off half-way left its directory busy until the hourly housekeeping,
+  and counted against the backend's limit of operations left over. The
+  removal now runs to the kind's own limits. The run is not chosen
+  while it goes on, and other runs are.
+- A run whose start cannot remove what an earlier start of it left
+  waits `queued`, not `running`. Before, it was `running` for 10
+  minutes at a time without end, held its job's place and a slot, and
+  `run.started` was written every 10 minutes. Now the start is asked
+  again after 30 seconds, then after twice as long each time, up to 10
+  minutes; other runs of the job start meanwhile; the run is shown with
+  the reason `backend.runtime_unavailable` and the backend's words; and
+  `run.started` is written once.
+- A run refused at the gate because its wait ran out is chosen again
+  after 15 seconds, not at once. Before, its working copy and container
+  were made and deleted in a loop while another start was tested. The
+  starts that wait at the gate are now woken at the verdict, not only
+  when the test start is over.
+- A deployment's candidate that waited the bound at the gate is asked
+  for once more before the deployment fails. No refusal stands in that
+  case, and nothing is wrong with the backend. The answer has a mark of
+  its own (`waited_at_gate`).
+- The turns of the test are forgotten when a backend no longer refuses.
+  A space's removal is asked about again after a wait at the gate.
+- Tests: the test start goes to each of three variants of one space in
+  turn (the test over three spaces did not need the fix it named). The
+  kind's tests that hold a first start by withholding its proofs no
+  longer depend on the kind's fixed wait of 5 seconds for them: the
+  wait is a setting of the test.
+  `a_run_cancelled_before_its_unit_exists_is_stopped_once_it_does` now
+  waits until the held start is reached before it cancels; the one
+  failure seen was the test's order, and the product is right in both
+  orders.
+- Tests changed because what they stated is no longer true:
+  `a_removal_that_never_answers_does_not_keep_the_run_from_starting`
+  is now
+  `a_run_whose_removal_is_under_way_is_not_chosen_and_others_are`;
+  `a_run_that_waited_at_the_gate_when_the_hub_stopped_is_queued_again`
+  is now
+  `a_run_that_was_never_started_when_the_hub_stopped_is_queued_again`,
+  with the record and the unit that the gate leaves;
+  the test of the unremovable earlier try states the wait, the reason
+  and the one event; the two tests of a start that waited too long
+  state the pause and the second asking.
+- Corrected in the C151 section's claims: "a Hub stopped while a run
+  waited at the gate" was shown there for the fake backend only, and
+  the removal's limit of 60 seconds is gone.
