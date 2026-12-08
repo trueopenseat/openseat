@@ -8270,3 +8270,48 @@ point; these are the ones of the lease and the work gate.
   directory; the rename that replaces nothing; the new file's and a
   marker's owner (as root). Changed statements: a second copy back is
   now refused by the mark rather than by the file in its way.
+
+### Stage 5, piece 5.1-D2: the mark comes before the rename (C62)
+
+- The copy back to SQLite writes the `database-left` mark into the
+  PostgreSQL database, fenced by its lease, before it renames the new file
+  into place; it looked at its lease before the rename before. A copy that
+  stalled after its last look at its lease could put its file in place
+  after a Hub with another data directory had taken the lease and accepted
+  writes, and a later settling lost them. Now the lease's own check refuses
+  the mark, and the copy stops with nothing in place and the source
+  unmarked; once the mark is written no Hub accepts writes there, from any
+  data directory (C62(1)). A file that appeared at the place is looked for
+  again before the marker is written. A lease found not renewed before the
+  mark puts the marker back as it was; a refused mark leaves it pending and
+  the new file beside its place.
+- Settling a pending copy back reads the mark first (C62(2)). Marked and
+  nothing in place: the file beside the place is renamed into place when
+  its SHA-256 is the marker's; otherwise it is refused with the `pg_dump`
+  command of the way out, and the marker stays pending. The mark is never
+  taken back, and such a marker is no longer rewritten to a final one
+  (review A-L3). Not marked and nothing in place: the installation stays on
+  PostgreSQL, as before, and the file beside the place is removed. The
+  copy's file in place and no mark is refused: the source may have been
+  written to since.
+- `init-admin` refuses a pending marker rather than settling it, as
+  `rotate-keys`, `backup` and the `backend` commands do; only `db copy` and
+  a starting Hub settle (C62(3)).
+- The lock file `hub.db.lock` is made with mode 0600 and given to the owner
+  of the data directory where possible, as the new file and the markers are
+  (C62(4)).
+- `SqliteTarget::publish` keeps a committed file that cannot be put in
+  place beside its place; `SqliteTarget::put_in_place_from_beside`,
+  `remove_beside` and `beside` are new.
+- Tests (C62(6)): a Hub with another data directory takes the lease while
+  the copy is held before its mark (the copy stops, that Hub works on,
+  nothing is in place, and a rerun copies what it wrote); a crash after the
+  mark and before the rename, settled by a rerun and by a Hub; a marked
+  source without the copy's file, or with another file beside the place,
+  refused with the way out; the copy's file in place without the mark;
+  `init-admin` refusing a pending marker; the lock file's mode and owner;
+  the file beside put in place only with its digest. Changed statements:
+  the race test with a Hub on the same data directory, held before the
+  rename, now ends with the copy committed (its source is marked by then);
+  a lease found lost after the marker now leaves the marker as it was and
+  the source unmarked, rather than the marker pending.

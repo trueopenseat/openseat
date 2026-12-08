@@ -384,20 +384,17 @@ fn make_private_file(path: &Path) -> Result<(), CopyError> {
         .mode(0o600)
         .open(path)
         .map_err(|e| unavailable(path, e))?;
-    let dir = path.parent().unwrap_or(Path::new("."));
-    let owner = std::fs::metadata(dir).map_err(|e| unavailable(dir, e))?;
-    let made = file.metadata().map_err(|e| unavailable(path, e))?;
-    if (made.uid(), made.gid()) != (owner.uid(), owner.gid())
-        && let Err(e) = std::os::unix::fs::fchown(&file, Some(owner.uid()), Some(owner.gid()))
-    {
+    if let Err(e) = super::give_to_directory_owner(&file, path) {
         drop(file);
         let _ = std::fs::remove_file(path);
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let owner = std::fs::metadata(dir).map(|meta| meta.uid().to_string());
         return Err(CopyError::Refused(format!(
             "the new database must belong to the owner of {} (user id {}), as the Hub's own \
              files do, and cannot be given to it ({e}). Run the copy back as that user, or as \
              root",
             dir.display(),
-            owner.uid()
+            owner.unwrap_or_else(|_| "unknown".to_owned())
         )));
     }
     Ok(())
@@ -437,6 +434,18 @@ pub fn file_sha256(path: &Path) -> std::io::Result<String> {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect())
+}
+
+/// What is beside the place of a copy back's database, for settling it
+/// (C62(2)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Beside {
+    /// The copy's file was there, and is now in place.
+    Placed,
+    /// No file is there.
+    Missing,
+    /// A file that is not the copy's is there; it is left as it is.
+    Other,
 }
 
 /// The place of a new SQLite database that a copy back fills (stage 5,
@@ -565,8 +574,10 @@ impl SqliteTarget {
 
     /// Puts a committed import in place: renamed to the path, which must
     /// still be free, and the directory synced. Until this, no database is
-    /// at the path; after it, the whole one is. On failure the import's
-    /// file is removed and nothing is at the path.
+    /// at the path; after it, the whole one is. A committed file that
+    /// cannot be put in place stays beside the path (C62(1)): the copy
+    /// back has marked its source by then, and settling finishes the
+    /// rename from it ([`SqliteTarget::put_in_place_from_beside`]).
     pub async fn publish(&self, import: SqliteImport) -> Result<(), CopyError> {
         if !import.committed {
             import.abandon().await;
@@ -574,6 +585,51 @@ impl SqliteTarget {
                 "the copy was not committed, and is not put in place".to_owned(),
             ));
         }
+        self.rename_into_place(&import.building)
+    }
+
+    /// The file a copy back makes beside the path, before it is put in
+    /// place.
+    pub fn beside(&self) -> PathBuf {
+        beside(&self.path, BUILDING)
+    }
+
+    /// Settles a copy back that marked its source and stopped before its
+    /// rename (C62(2)): the file beside the path is put in place when its
+    /// SHA-256 is `sha256`, the one the copy's marker names.
+    pub fn put_in_place_from_beside(&self, sha256: &str) -> Result<Beside, CopyError> {
+        let building = self.beside();
+        match std::fs::symlink_metadata(&building) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Beside::Missing),
+            Err(e) => return Err(unavailable(&building, e)),
+            Ok(meta) if !meta.file_type().is_file() => return Ok(Beside::Other),
+            Ok(_) => {}
+        }
+        // A file with a hot journal beside it was not committed.
+        let journal = SIDE_FILES
+            .iter()
+            .any(|suffix| std::fs::symlink_metadata(beside(&building, suffix)).is_ok());
+        let sha = file_sha256(&building).map_err(|e| unavailable(&building, e))?;
+        if journal || sha != sha256 {
+            return Ok(Beside::Other);
+        }
+        self.rename_into_place(&building)?;
+        Ok(Beside::Placed)
+    }
+
+    /// Removes what a copy back that did not commit left beside the path.
+    pub fn remove_beside(&self) {
+        let building = self.beside();
+        let _ = remove_if_there(&building);
+        for suffix in SIDE_FILES {
+            let _ = remove_if_there(&beside(&building, suffix));
+        }
+        sync_dir(&building);
+    }
+
+    /// Renames the committed file `from` to the path, which must still be
+    /// free; `from` stays where it is when it cannot.
+    fn rename_into_place(&self, from: &Path) -> Result<(), CopyError> {
         let appeared = |what: &Path| {
             CopyError::Refused(format!(
                 "{} appeared while the copy ran; nothing was put in place",
@@ -582,19 +638,16 @@ impl SqliteTarget {
         };
         let in_the_way = self.in_the_way();
         if !in_the_way.is_empty() {
-            import.abandon().await;
             return Err(appeared(&in_the_way[0]));
         }
         // A rename that fails when a file is at the path, not a look
         // followed by a rename (C61(7)).
-        match rename_no_replace(&import.building, &self.path) {
+        match rename_no_replace(from, &self.path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                import.abandon().await;
                 return Err(appeared(&self.path));
             }
             Err(e) => {
-                import.abandon().await;
                 return Err(CopyError::Store(StoreError::Unavailable(format!(
                     "the copy could not be put in place at {}: {e}",
                     self.path.display()
@@ -788,5 +841,64 @@ mod tests {
         if !root {
             eprintln!("skipped in part: the hand-over to another owner needs root");
         }
+    }
+
+    /// C62(4): the lock file a copy back makes is private and its
+    /// directory's owner's, as the new database is.
+    #[test]
+    fn the_lock_file_is_private_and_the_directory_owner_s() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = rustix::process::geteuid().is_root();
+        if root {
+            std::os::unix::fs::chown(dir.path(), Some(65534), Some(65534)).unwrap();
+        }
+        let target = SqliteStore::lock_target(&dir.path().join("hub.db")).unwrap();
+        let meta = std::fs::metadata(dir.path().join("hub.db.lock")).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        let owner = std::fs::metadata(dir.path()).unwrap();
+        assert_eq!((meta.uid(), meta.gid()), (owner.uid(), owner.gid()));
+        target.release();
+        if !root {
+            eprintln!("skipped in part: the hand-over to another owner needs root");
+        }
+    }
+
+    /// C62(2): the file beside the place is put in place only when its
+    /// SHA-256 is the marker's, and never over a file at the place.
+    #[test]
+    fn a_file_beside_is_put_in_place_only_with_its_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = SqliteStore::lock_target(&dir.path().join("hub.db")).unwrap();
+        let sha = |text: &[u8]| {
+            let file = dir.path().join("probe");
+            std::fs::write(&file, text).unwrap();
+            let sha = file_sha256(&file).unwrap();
+            std::fs::remove_file(&file).unwrap();
+            sha
+        };
+        let made = sha(b"the copy's file");
+        assert_eq!(
+            target.put_in_place_from_beside(&made).unwrap(),
+            Beside::Missing
+        );
+        std::fs::write(target.beside(), b"another file").unwrap();
+        assert_eq!(
+            target.put_in_place_from_beside(&made).unwrap(),
+            Beside::Other
+        );
+        assert!(!target.path().exists());
+        std::fs::write(target.beside(), b"the copy's file").unwrap();
+        std::fs::write(target.path(), b"there before").unwrap();
+        assert!(target.put_in_place_from_beside(&made).is_err());
+        assert_eq!(std::fs::read(target.path()).unwrap(), b"there before");
+        assert!(target.beside().exists());
+        std::fs::remove_file(target.path()).unwrap();
+        assert_eq!(
+            target.put_in_place_from_beside(&made).unwrap(),
+            Beside::Placed
+        );
+        assert_eq!(std::fs::read(target.path()).unwrap(), b"the copy's file");
+        assert!(!target.beside().exists());
+        target.release();
     }
 }
