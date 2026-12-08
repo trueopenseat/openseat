@@ -119,67 +119,104 @@ pub(crate) const MARK_LEFT: &str = "INSERT INTO leases (id, created_at, updated_
     FROM (SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS t) AS now
     ON CONFLICT (name) DO NOTHING";
 
-/// What comes before the digest in the mark's text.
-const MARK_COPY: &str = " [sqlite_sha256 ";
+/// What comes before the copy's id in the mark's text.
+const MARK_COPY: &str = " [copy ";
+/// What stands between the copy's id and the digest, and before the
+/// digest in a mark of the build that named a copy by its digest alone.
+const MARK_SHA256: &str = "sqlite_sha256 ";
 
-/// What a database's mark says (C61(2), C63(1)): the words a refusal
-/// prints, and the copy that wrote it, named by the SHA-256 of the SQLite
-/// file that copy made, the same digest as in its pending marker.
+/// What a database's mark says (C61(2), C63(1), C64(1)): the words a
+/// refusal prints, and the copy that wrote it, named by a random id of
+/// that copy and by the SHA-256 of the SQLite file it made, the same two
+/// as in its pending marker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeftMark {
     /// Which installation went where and when, for the operator.
     pub said: String,
+    /// The id of the copy, 32 hex digits. `None` for a mark of a build
+    /// that wrote no id: it is no copy's mark.
+    pub copy: Option<String>,
     /// The digest of the copy's file, in hex. `None` for a mark of a build
-    /// that named no copy: it is no copy's mark.
+    /// that named no copy.
     pub sha256: Option<String>,
 }
 
 impl LeftMark {
     /// The mark's text as it is stored.
-    fn stored(said: &str, sha256: &str) -> String {
-        format!("{said}{MARK_COPY}{sha256}]")
+    fn stored(said: &str, copy: &str, sha256: &str) -> String {
+        format!("{said}{MARK_COPY}{copy} {MARK_SHA256}{sha256}]")
     }
 
-    /// Reads a stored text. One without a digest at its end, as the first
-    /// marks were, names no copy.
+    /// Reads a stored text: the id and the digest at its end, or the
+    /// digest alone as the build before the id wrote it, or neither as the
+    /// first marks were.
     fn read(stored: &str) -> LeftMark {
-        let named = stored
-            .strip_suffix(']')
+        let inner = stored.strip_suffix(']');
+        let both = inner
             .and_then(|text| text.rsplit_once(MARK_COPY))
-            .filter(|(_, sha256)| is_sha256(sha256));
-        match named {
+            .and_then(|(said, named)| {
+                let (copy, sha256) = named.split_once(' ')?;
+                let sha256 = sha256.strip_prefix(MARK_SHA256)?;
+                (is_hex(copy, 32) && is_hex(sha256, 64)).then_some((said, copy, sha256))
+            });
+        if let Some((said, copy, sha256)) = both {
+            return LeftMark {
+                said: said.to_owned(),
+                copy: Some(copy.to_owned()),
+                sha256: Some(sha256.to_owned()),
+            };
+        }
+        let digest_only = inner
+            .and_then(|text| text.rsplit_once(" ["))
+            .and_then(|(said, named)| Some((said, named.strip_prefix(MARK_SHA256)?)))
+            .filter(|(_, sha256)| is_hex(sha256, 64));
+        match digest_only {
             Some((said, sha256)) => LeftMark {
                 said: said.to_owned(),
+                copy: None,
                 sha256: Some(sha256.to_owned()),
             },
             None => LeftMark {
                 said: stored.to_owned(),
+                copy: None,
                 sha256: None,
             },
         }
     }
 
-    /// Whether the copy whose file has the digest `sha256` wrote this
-    /// mark (C63(2)).
-    pub fn names(&self, sha256: &str) -> bool {
-        self.sha256.as_deref() == Some(sha256)
+    /// Whether the copy with the id `copy`, whose file has the digest
+    /// `sha256`, wrote this mark (C63(2), C64(1)): both are the mark's. A
+    /// mark without an id is no copy's, and so is every mark for a marker
+    /// without one.
+    pub fn names(&self, copy: &str, sha256: &str) -> bool {
+        self.copy.as_deref() == Some(copy) && self.sha256.as_deref() == Some(sha256)
     }
 
     /// What the mark says, with the copy it names, for a refusal.
     pub fn described(&self) -> String {
-        match &self.sha256 {
-            Some(sha256) => format!(
-                "{} (the SQLite file of that copy has the SHA-256 {sha256})",
+        match (&self.copy, &self.sha256) {
+            (Some(copy), Some(sha256)) => format!(
+                "{} (that copy has the id {copy}, and its SQLite file the SHA-256 {sha256})",
                 self.said
             ),
-            None => format!("{} (the mark names no copy)", self.said),
+            (_, Some(sha256)) => format!(
+                "{} (the mark names no copy's id; the SQLite file of its copy has the SHA-256 \
+                 {sha256})",
+                self.said
+            ),
+            _ => format!("{} (the mark names no copy)", self.said),
         }
     }
 }
 
-/// Whether `text` is a SHA-256 in lower-case hex.
-fn is_sha256(text: &str) -> bool {
-    text.len() == 64
+/// A new id for a copy back: 32 digits of lower-case hex, random (C64(1)).
+pub fn new_copy_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// Whether `text` is `len` digits of lower-case hex.
+fn is_hex(text: &str, len: usize) -> bool {
+    text.len() == len
         && text
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
@@ -438,17 +475,23 @@ impl PgStore {
 
     /// Marks the database as left by its installation (C61(2), C62(1)), in
     /// a transaction the `hub` lease fences. `said` is what a refusal
-    /// prints; `sha256` is the digest of the SQLite file the copy back
-    /// made, which names that copy (C63(1)). A mark that is there already
-    /// is kept, whoever wrote it. Answers the mark the database has now:
-    /// the caller's own only when it names `sha256`.
-    pub async fn mark_left(&self, said: &str, sha256: &str) -> StoreResult<LeftMark> {
-        if !is_sha256(sha256) {
+    /// prints; `copy` is the random id of the copy back, 32 hex digits,
+    /// and `sha256` the digest of the SQLite file it made: together they
+    /// name that copy (C63(1), C64(1)). A mark that is there already is
+    /// kept, whoever wrote it. Answers the mark the database has now: the
+    /// caller's own only when it names both.
+    pub async fn mark_left(&self, said: &str, copy: &str, sha256: &str) -> StoreResult<LeftMark> {
+        if !is_hex(copy, 32) {
+            return Err(StoreError::Invalid(
+                "the id that names a copy back is not 32 digits of lower-case hex",
+            ));
+        }
+        if !is_hex(sha256, 64) {
             return Err(StoreError::Invalid(
                 "the digest that names a copy back is not a SHA-256 in lower-case hex",
             ));
         }
-        let stored = LeftMark::stored(said, sha256);
+        let stored = LeftMark::stored(said, copy, sha256);
         let now = with_retry!(self, "mark_left", |tx| {
             tx.execute(
                 sql(MARK_LEFT)

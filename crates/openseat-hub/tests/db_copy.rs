@@ -559,6 +559,7 @@ fn a_hub_started_on_the_target_during_a_copy_waits_for_it() {
         schema: settings.schema.clone(),
         way: openseat_hub::database::Way::ToPostgres,
         file_sha256: String::new(),
+        copy_id: String::new(),
     };
     std::fs::write(
         hub.data_dir().join("database_moved"),

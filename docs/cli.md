@@ -1019,8 +1019,8 @@ It reads PostgreSQL in one `REPEATABLE READ` transaction under the
 schema's `hub` lease, makes the new file beside its place (mode 0600, the
 data directory owner's), compares every table's count and digest, marks
 the PostgreSQL database as left under its lease, then renames the file
-into place without replacing anything. The mark names the copy by the
-SHA-256 of its file. From then on a Hub, `backup` and `rotate-keys` with
+into place without replacing anything. The mark names the copy by a
+random id and by the SHA-256 of its file. From then on a Hub, `backup` and `rotate-keys` with
 a configuration that names that database are refused with
 `storage.database_moved`, from any data directory. Run again after it
 stopped half way, it settles what it left and says so; `init-admin` and

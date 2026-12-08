@@ -141,6 +141,10 @@ struct Seams {
     /// without a rename that replaces nothing (C63(4)).
     #[cfg(test)]
     no_safe_rename: bool,
+    /// The copy back: its file is in place by a hard link, and the file's
+    /// other name beside the place is not removed (C64(5)).
+    #[cfg(test)]
+    old_name_left: bool,
     #[cfg(test)]
     crashed: std::sync::Mutex<Option<tests::Crashed>>,
 }
@@ -177,7 +181,9 @@ async fn to_postgres(from: &HubConfig, to: &HubConfig, seams: &Seams) -> Result<
         CopyError::InUse(why) => with_code(why, ErrorCode::StorageDatabaseInUse),
         CopyError::Refused(why) => format!("the copy was refused: {why}"),
         CopyError::Store(e) => database::store_refusal(&e),
-        CopyError::Unknown(why) => with_code(why, ErrorCode::StorageDatabaseUnavailable),
+        CopyError::Unknown(why) | CopyError::NoSafeRename(why) => {
+            with_code(why, ErrorCode::StorageDatabaseUnavailable)
+        }
     };
 
     // 1. The source, under the lock a Hub holds on it.
@@ -247,6 +253,7 @@ async fn to_postgres(from: &HubConfig, to: &HubConfig, seams: &Seams) -> Result<
         schema: settings.schema.clone(),
         way: Way::ToPostgres,
         file_sha256: String::new(),
+        copy_id: String::new(),
     };
     let done = under_lease(
         &target,
@@ -308,7 +315,9 @@ async fn under_lease(
         CopyError::Store(e) => {
             format!("{}; nothing was committed", database::store_refusal(&e))
         }
-        CopyError::Unknown(why) => with_code(why, ErrorCode::StorageDatabaseUnavailable),
+        CopyError::Unknown(why) | CopyError::NoSafeRename(why) => {
+            with_code(why, ErrorCode::StorageDatabaseUnavailable)
+        }
     };
 
     // 3. An earlier copy's pending marker, settled by the target.
@@ -540,7 +549,9 @@ async fn to_sqlite(from: &HubConfig, to: &HubConfig, seams: &Seams) -> Result<St
         CopyError::InUse(why) => with_code(why, ErrorCode::StorageDatabaseInUse),
         CopyError::Refused(why) => format!("the copy was refused: {why}"),
         CopyError::Store(e) => format!("{}; nothing was committed", database::store_refusal(&e)),
-        CopyError::Unknown(why) => with_code(why, ErrorCode::StorageDatabaseUnavailable),
+        CopyError::Unknown(why) | CopyError::NoSafeRename(why) => {
+            with_code(why, ErrorCode::StorageDatabaseUnavailable)
+        }
     };
 
     // 1. The SQLite database's place, under the lock a Hub takes.
@@ -668,7 +679,9 @@ async fn back_under_lease(
         CopyError::Store(e) => {
             format!("{}; nothing was committed", database::store_refusal(&e))
         }
-        CopyError::Unknown(why) => with_code(why, ErrorCode::StorageDatabaseUnavailable),
+        CopyError::Unknown(why) | CopyError::NoSafeRename(why) => {
+            with_code(why, ErrorCode::StorageDatabaseUnavailable)
+        }
     };
     let peek = source
         .peek_installation()
@@ -814,6 +827,9 @@ async fn back_under_lease(
         schema: settings.schema.clone(),
         way: Way::ToSqlite,
         file_sha256,
+        // Random, so that two copies are two also when their files are
+        // equal (C64(1)).
+        copy_id: openseat_store::postgres::new_copy_id(),
     };
     let version = openseat_store::sqlite::SqliteStore::schema_version();
     let before = std::fs::read(&marker).ok();
@@ -869,11 +885,12 @@ async fn back_under_lease(
     if let Some(hook) = &seams.before_mark {
         hook().await;
     }
-    // The mark names this copy by the digest of its file, as the pending
-    // marker does (C63(1)).
+    // The mark names this copy by its id and by the digest of its file,
+    // as the pending marker does (C63(1), C64(1)).
     let marked = source
         .mark_left(
             &database::left_said(&back.installation, data_dir),
+            &back.copy_id,
             &back.file_sha256,
         )
         .await;
@@ -885,7 +902,7 @@ async fn back_under_lease(
         other => other,
     };
     let mark = match marked {
-        Ok(mark) if mark.names(&back.file_sha256) => mark,
+        Ok(mark) if mark.names(&back.copy_id, &back.file_sha256) => mark,
         Ok(other) => {
             // A mark that was there already is kept: another copy left
             // this database, and this copy's file is stale (C63(2)).
@@ -919,28 +936,50 @@ async fn back_under_lease(
     if let Some(hook) = &seams.before_rename {
         hook().await;
     }
-    if let Err(e) = target.publish(import).await {
-        if openseat_store::sqlite::copy::is_no_safe_rename(&e) {
-            // The file system cannot make the rename (C63(4)).
+    match target.publish(import).await {
+        Ok(()) => {}
+        // The rename cannot be made here (C63(4), C64(3)).
+        Err(CopyError::NoSafeRename(why)) => {
             return Err(database::no_safe_rename(
                 data_dir,
                 target,
                 database_table,
                 &mark,
-                &e,
+                &why,
             ));
         }
-        // Not `before_commit`: the mark is written, so something was.
+        Err(e) => {
+            // Not `before_commit`: the mark is written, so something was.
+            let why = match e {
+                CopyError::Store(e) => database::store_refusal(&e),
+                other => other.to_string(),
+            };
+            return Err(stays_pending(&format!(
+                "the PostgreSQL database is marked as left, and the new SQLite database could \
+                 not be put in place: {why}. The copy's file is kept at {}, and the settling \
+                 puts it in place",
+                target.beside().display()
+            )));
+        }
+    }
+    // In place. On a file system without a rename that replaces nothing
+    // the file got there by a hard link, and its other name may still be
+    // beside the place: it goes before the marker does (C64(4), (5)).
+    #[cfg(test)]
+    if seams.old_name_left {
+        std::fs::hard_link(target.path(), target.beside()).map_err(|e| e.to_string())?;
+        return Err(in_place_with_its_other_name(
+            target,
+            &marker,
+            "a test kept it",
+        ));
+    }
+    if let Err(e) = target.remove_copy_beside(&back.file_sha256) {
         let why = match e {
-            CopyError::Store(e) => database::store_refusal(&e),
+            CopyError::Store(e) => e.to_string(),
             other => other.to_string(),
         };
-        return Err(stays_pending(&format!(
-            "the PostgreSQL database is marked as left, and the new SQLite database could not \
-             be put in place: {why}. The copy's file is kept at {} or at its place, and the \
-             settling finishes the step",
-            target.beside().display()
-        )));
+        return Err(in_place_with_its_other_name(target, &marker, &why));
     }
     #[cfg(test)]
     if seams.crash_at == Some(tests::CrashAt::FileInPlace) {
@@ -960,6 +999,29 @@ async fn back_under_lease(
         rows,
         tables: copied.tables.len(),
     })
+}
+
+/// What a copy back says when its database is in place and the file's
+/// other name beside the place could not be removed (C64(5)).
+#[cfg(feature = "postgres")]
+fn in_place_with_its_other_name(
+    target: &openseat_store::sqlite::copy::SqliteTarget,
+    marker: &std::path::Path,
+    why: &str,
+) -> String {
+    with_code(
+        format!(
+            "the PostgreSQL database is marked as left, and the new SQLite database is in place \
+             at {}; its other name {} could not be removed ({why}). {} stays pending: both \
+             configurations refuse to start until it is settled. Run the same `db copy` again, \
+             or start the Hub with the PostgreSQL configuration: either removes that name and \
+             settles it",
+            target.path().display(),
+            target.beside().display(),
+            marker.display()
+        ),
+        ErrorCode::StorageDatabaseUnavailable,
+    )
 }
 
 #[cfg(all(test, feature = "postgres"))]
@@ -1706,6 +1768,14 @@ pub(crate) mod tests {
             )
         }
 
+        /// The copy's id the pending marker names.
+        fn marker_copy_id(&self) -> String {
+            match database::moved(&self.data_dir()) {
+                Ok(Moved::Pending(to)) => to.copy_id,
+                other => panic!("no pending marker: {other:?}"),
+            }
+        }
+
         /// The digest the pending marker names.
         fn marker_sha256(&self) -> String {
             match database::moved(&self.data_dir()) {
@@ -2404,6 +2474,12 @@ pub(crate) mod tests {
                 );
                 assert!(!why.contains("pg_dump"), "{what}: {why}");
                 assert!(!why.contains("settles it"), "{what}: {why}");
+                // How the directory is cleared for use again (C64(2)).
+                assert!(
+                    why.contains("To clear this data directory for use again"),
+                    "{what}: {why}"
+                );
+                assert!(why.contains("then remove"), "{what}: {why}");
             };
             let again = run(&case.to, &case.from).await.unwrap_err();
             refused(&again, "a rerun");
@@ -2425,6 +2501,12 @@ pub(crate) mod tests {
             assert!(!case.place().exists());
             assert!(case.pending_back());
             assert_eq!(case.marked().await.as_deref(), Some(&*mark));
+            // Cleared as the message says, the directory holds no marker:
+            // the PostgreSQL configuration is refused by the mark alone.
+            std::fs::remove_file(case.data_dir().join(database::MOVED_MARKER)).unwrap();
+            let cleared = case.postgres_starts().await.unwrap_err();
+            assert!(cleared.contains("left it"), "{cleared}");
+            assert!(!cleared.contains("another copy"), "{cleared}");
 
             // B holds the installation, with the later write.
             if !b_in_full {
@@ -2453,12 +2535,19 @@ pub(crate) mod tests {
         }
     }
 
-    /// C63(2): a mark that names no copy, as an earlier build wrote it, is
+    /// C63(2), C64(1): a mark that names no copy's id, as earlier builds
+    /// wrote it (with the digest of the copy's file, or with nothing), is
     /// no copy's mark: a pending marker is not settled by it, with the
-    /// copy's file beside its place or in place.
+    /// copy's file beside its place or in place, also when the digest is
+    /// the marker's.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_mark_that_names_no_copy_settles_no_marker() {
-        for at in [CrashAt::SourceMarked, CrashAt::FileInPlace] {
+        for (at, with_digest) in [
+            (CrashAt::SourceMarked, false),
+            (CrashAt::SourceMarked, true),
+            (CrashAt::FileInPlace, false),
+            (CrashAt::FileInPlace, true),
+        ] {
             let Some(case) = case("a_mark_that_names_no_copy_settles_no_marker").await else {
                 return;
             };
@@ -2473,15 +2562,28 @@ pub(crate) mod tests {
             );
             drop(seams.crashed.lock().unwrap().take());
             case.end_lease().await;
-            // The mark's digest is the marker's.
+            // The mark's id and digest are the marker's.
             let mark = case.marked().await.unwrap();
+            assert_eq!(case.marker_copy_id().len(), 32);
             assert!(
-                mark.ends_with(&format!(" [sqlite_sha256 {}]", case.marker_sha256())),
+                mark.ends_with(&format!(
+                    " [copy {} sqlite_sha256 {}]",
+                    case.marker_copy_id(),
+                    case.marker_sha256()
+                )),
                 "{mark}"
             );
+            let earlier = if with_digest {
+                format!(
+                    "the installation was copied back, said an earlier build [sqlite_sha256 {}]",
+                    case.marker_sha256()
+                )
+            } else {
+                "the installation was copied back, said an earlier build".to_owned()
+            };
             let mut admin = case.db.admin().await;
             sqlx::query("UPDATE leases SET holder = $1 WHERE name = 'database-left'")
-                .bind("the installation was copied back, said an earlier build")
+                .bind(&earlier)
                 .execute(&mut admin)
                 .await
                 .unwrap();
@@ -2491,8 +2593,12 @@ pub(crate) mod tests {
             let again = run(&case.to, &case.from).await.unwrap_err();
             for why in [&hub, &again] {
                 assert!(why.contains("storage.database_moved"), "{at:?}: {why}");
-                assert!(why.contains("the mark names no copy"), "{at:?}: {why}");
+                assert!(why.contains("names no copy"), "{at:?}: {why}");
                 assert!(why.contains("said an earlier build"), "{at:?}: {why}");
+                assert!(
+                    why.contains("A build before the copy's id wrote this mark"),
+                    "{at:?}: {why}"
+                );
                 assert!(!why.contains("pg_dump"), "{at:?}: {why}");
             }
             assert!(case.pending_back(), "{at:?}");
@@ -2508,6 +2614,172 @@ pub(crate) mod tests {
                 .unwrap_err();
             assert!(why.contains("left it"), "{why}");
             assert!(why.contains("storage.database_moved"), "{why}");
+        }
+    }
+
+    /// C64(1), (6): two copies made equal. The copy back in the data
+    /// directory A stops after its marker; the copy back in B is made in
+    /// full. Then A's file is made the same bytes as B's, and A's marker
+    /// names that digest, as two copies of an unchanged source could be
+    /// were the new file reproducible. The mark is still B's: it carries
+    /// B's id. A's rerun and a Hub in A refuse, and A's file is not put in
+    /// place. A marker without an id, as an earlier build wrote it, is
+    /// settled by no mark either.
+    /// Mutation caught: the copy told by the digest alone (A's file, equal
+    /// to B's at this moment and stale from B's next write on, is put in
+    /// place: two SQLite databases of one installation).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_copies_with_equal_files_are_two_copies() {
+        for marker_has_id in [true, false] {
+            let Some(case) = case("two_copies_with_equal_files_are_two_copies").await else {
+                return;
+            };
+            case.on_postgres().await;
+            let seams = Seams {
+                crash_at: Some(CrashAt::MarkerWritten),
+                ..Seams::default()
+            };
+            assert_eq!(
+                to_sqlite(&case.to, &case.from, &seams).await.unwrap_err(),
+                CRASHED
+            );
+            drop(seams.crashed.lock().unwrap().take());
+            case.end_lease().await;
+            let Ok(Moved::Pending(a)) = database::moved(&case.data_dir()) else {
+                panic!("no pending marker");
+            };
+            // B's copy, in full.
+            let elsewhere = tempfile::tempdir().unwrap();
+            let b_postgres = case.postgres_in(elsewhere.path());
+            let b_sqlite = case.sqlite_in(elsewhere.path());
+            let hub = b_postgres.clone();
+            tokio::task::spawn_blocking(move || hub_writes(&hub, "written-elsewhere"))
+                .await
+                .unwrap()
+                .unwrap();
+            run(&b_postgres, &b_sqlite).await.unwrap();
+            let b_file = crate::config::layout(&b_sqlite).database();
+            let b_sha256 = openseat_store::sqlite::copy::file_sha256(&b_file).unwrap();
+            let mark = case.marked().await.unwrap();
+            assert!(mark.contains(&b_sha256), "{mark}");
+            assert!(!mark.contains(&a.copy_id), "{mark}");
+            // A's copy made equal to B's.
+            std::fs::copy(&b_file, case.building()).unwrap();
+            let equal = MovedTo {
+                file_sha256: b_sha256.clone(),
+                copy_id: if marker_has_id {
+                    a.copy_id.clone()
+                } else {
+                    String::new()
+                },
+                ..a.clone()
+            };
+            case.write_marker(&equal.marker("pending", 20));
+            assert_eq!(case.marker_sha256(), b_sha256);
+            let again = run(&case.to, &case.from).await.unwrap_err();
+            let hub = case.postgres_starts().await.unwrap_err();
+            for why in [&again, &hub] {
+                assert!(why.contains("storage.database_moved"), "{why}");
+                assert!(why.contains("another copy left this database"), "{why}");
+                assert!(!why.contains("pg_dump"), "{why}");
+            }
+            assert!(!case.place().exists());
+            assert_eq!(
+                openseat_store::sqlite::copy::file_sha256(&case.building()).unwrap(),
+                b_sha256
+            );
+            assert!(case.pending_back());
+            assert_moved_refusal(case.sqlite_starts().await, "back from");
+        }
+    }
+
+    /// C64(4): settling removes from beside the place only the file its
+    /// copy made, by its digest. Another file there is left: when the
+    /// copy's file is in place (the marker goes), and when the copy did
+    /// not get as far as its mark (the marker says PostgreSQL again).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settling_leaves_a_file_beside_the_place_that_is_not_its_copy_s() {
+        for at in [CrashAt::FileInPlace, CrashAt::MarkerWritten] {
+            let Some(case) =
+                case("settling_leaves_a_file_beside_the_place_that_is_not_its_copy_s").await
+            else {
+                return;
+            };
+            case.on_postgres().await;
+            let seams = Seams {
+                crash_at: Some(at),
+                ..Seams::default()
+            };
+            assert_eq!(
+                to_sqlite(&case.to, &case.from, &seams).await.unwrap_err(),
+                CRASHED
+            );
+            drop(seams.crashed.lock().unwrap().take());
+            case.end_lease().await;
+            std::fs::write(case.building(), b"a file the operator put there").unwrap();
+            assert_refused_or_started(&case, at).await;
+            assert_eq!(
+                std::fs::read(case.building()).unwrap(),
+                b"a file the operator put there",
+                "{at:?}"
+            );
+        }
+    }
+
+    /// A Hub on PostgreSQL settles the marker a copy stopped at `at` left:
+    /// after the file is in place it refuses, and the marker is gone;
+    /// before the mark it starts, and the marker says PostgreSQL again.
+    async fn assert_refused_or_started(case: &Case, at: CrashAt) {
+        if at == CrashAt::FileInPlace {
+            assert_refused_on_postgres(case.postgres_starts().await);
+            assert_eq!(database::moved(&case.data_dir()), Ok(Moved::No));
+        } else {
+            assert_eq!(case.postgres_starts().await.unwrap(), case.source_id);
+            assert!(matches!(
+                database::moved(&case.data_dir()),
+                Ok(Moved::Final(to)) if to.way == Way::ToPostgres
+            ));
+        }
+    }
+
+    /// C63(4), C64(4), (5): the copy's file is in place by a hard link, and
+    /// its other name beside the place could not be removed. The copy says
+    /// that its database is in place, not that it could not be put there,
+    /// and leaves its marker pending. The settling removes the other name
+    /// first, then the marker.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_in_place_with_its_other_name_left_says_so_and_is_settled() {
+        use std::os::unix::fs::MetadataExt;
+        for by_the_hub in [false, true] {
+            let Some(case) =
+                case("a_copy_in_place_with_its_other_name_left_says_so_and_is_settled").await
+            else {
+                return;
+            };
+            case.on_postgres().await;
+            let seams = Seams {
+                old_name_left: true,
+                ..Seams::default()
+            };
+            let why = to_sqlite(&case.to, &case.from, &seams).await.unwrap_err();
+            assert!(why.contains("the new SQLite database is in place"), "{why}");
+            assert!(why.contains("its other name"), "{why}");
+            assert!(why.contains("stays pending"), "{why}");
+            assert!(!why.contains("could not be put in place"), "{why}");
+            assert!(case.pending_back());
+            assert_eq!(std::fs::metadata(case.place()).unwrap().nlink(), 2);
+            assert!(case.building().exists());
+            assert_moved_refusal(case.sqlite_starts().await, "back from");
+            if by_the_hub {
+                assert_refused_on_postgres(case.postgres_starts().await);
+            } else {
+                let settled = run(&case.to, &case.from).await.unwrap();
+                assert!(settled.contains("Nothing was copied again"), "{settled}");
+            }
+            assert_eq!(database::moved(&case.data_dir()), Ok(Moved::No));
+            assert!(!case.building().exists());
+            assert_eq!(std::fs::metadata(case.place()).unwrap().nlink(), 1);
+            case.sqlite_starts().await.unwrap();
         }
     }
 
@@ -2738,10 +3010,10 @@ pub(crate) mod tests {
         let why = to_sqlite(&case.to, &case.from, &seams).await.unwrap_err();
         assert!(why.contains("storage.database_moved"), "{why}");
         assert!(
-            why.contains("neither a rename that replaces nothing nor a hard link"),
+            why.contains("makes no rename that replaces nothing"),
             "{why}"
         );
-        assert!(why.contains("to a file system that makes such a rename"));
+        assert!(why.contains("to a file system that does"), "{why}");
         assert!(why.contains("1. Dump") && why.contains("pg_dump"), "{why}");
         assert!(why.contains("2. Restore"), "{why}");
         assert!(case.pending_back());
@@ -2751,6 +3023,27 @@ pub(crate) mod tests {
             openseat_store::sqlite::copy::file_sha256(&case.building()).unwrap(),
             case.marker_sha256()
         );
+        // The wording of C64(5).
+        assert!(why.contains("server.data_dir"), "{why}");
+        assert!(why.contains("keep no second copy"), "{why}");
+        // The settling's own path, on the same file system (C64(6)): the
+        // rerun finds this copy's mark and its file beside the place, and
+        // cannot put it in place either. Same message, same state.
+        let again = to_sqlite(&case.to, &case.from, &seams).await.unwrap_err();
+        assert!(again.contains("storage.database_moved"), "{again}");
+        assert!(
+            again.contains("makes no rename that replaces nothing"),
+            "{again}"
+        );
+        assert!(again.contains("Every settling here fails the same way"));
+        assert!(again.contains("1. Dump") && again.contains("2. Restore"));
+        assert!(case.pending_back());
+        assert!(!case.place().exists());
+        assert_eq!(
+            openseat_store::sqlite::copy::file_sha256(&case.building()).unwrap(),
+            case.marker_sha256()
+        );
+        // Where the rename can be made, the settling finishes it.
         let settled = run(&case.to, &case.from).await.unwrap();
         assert!(settled.contains("Nothing was copied again"), "{settled}");
         case.sqlite_starts().await.unwrap();
