@@ -1256,7 +1256,10 @@ and before the Hub takes the move up again. While the neutral form
 helper does, saying that the space's data is in the middle of a move:
 the space's data is not simply here then. What the owner is told names
 the space and the state; the path of the note or of the neutral form
-is in the Hub's log (C147(3)). These refusals, and a keep tag that
+is in the Hub's log (C147(3)). So it is for a note that cannot be
+read: the owner is told that the note of the space's move cannot be
+read and that nothing was started; the path and the reason are in the
+Hub's log (C148(4)). These refusals, and a keep tag that
 cannot be added (C141(1)), come before anything is made, and say so
 (C147(1)): the Hub tries such a run again under the job's `retries`,
 with no unit of unknown state, and a refused start of an instance does

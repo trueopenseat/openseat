@@ -560,7 +560,29 @@ impl PodmanBackend {
                 format!("{what} waits: an operation of the space's move runs on this backend"),
             ));
         }
-        match self.move_note(space).await? {
+        // A note that cannot be read refuses before anything was made
+        // (C148(4)): its path is the Hub's, for its log; the owner is told
+        // the space and the state.
+        let noted = self.move_note(space).await.map_err(|e| {
+            if e.code != ErrorCode::BackendRuntimeRefused {
+                return e;
+            }
+            tracing::warn!(
+                backend = %self.settings.name,
+                space = %space,
+                "{what} is refused: {}",
+                e.message
+            );
+            crate::error::mark_not_started(Error::new(
+                e.code,
+                format!(
+                    "{what} is refused, and nothing was started: the note of the move of space \
+                     `{space}` cannot be read; nothing of the space's move goes on here until \
+                     the operator has made it readable"
+                ),
+            ))
+        })?;
+        match noted {
             None => {
                 // The neutral form counts as the helper counts it: the
                 // space's data is not simply here while it exists

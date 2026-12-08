@@ -8000,6 +8000,16 @@ point; these are the ones of the lease and the work gate.
   no conmon pid and no cgroup when asked to, and can name them late;
   `the_sources_are_tested_only_on_a_container_that_runs` covers both.
 
+### Stage 4, piece 4.3-L: a move note that cannot be read is told to the owner without its path (C148(4))
+
+- A start, run or build the `podman` kind refuses because the note of
+  the space's move cannot be read tells the owner the space, that the
+  note cannot be read and that nothing was started; the path and the
+  reason are in the Hub's log. The refusal is marked as made before
+  anything, so a run is tried again under the job's retries and an
+  instance's start is no crash. The operator's move commands still name
+  the path.
+
 ### Stage 4, piece 4.3-L: the keep tag is decided under the image's lock (C148(3))
 
 - A start decides whether its image has the installation's keep tag

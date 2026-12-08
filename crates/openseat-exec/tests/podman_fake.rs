@@ -7730,6 +7730,8 @@ async fn a_crossing_that_cleaned_up_after_itself_is_a_typed_refusal() {
 /// [4.3-K] C142(5), (7), K7, K13: a note that cannot be read is an error
 /// naming its path, never a refusal read as "nothing changed", and
 /// `unreadable_notes` names it; so is a notes' directory open to others.
+/// A start it refuses names the space to its owner, not the path, and is
+/// marked as made before anything (C148(4)).
 #[tokio::test]
 async fn an_unreadable_note_is_named_and_never_read_as_nothing_changed() {
     if as_root() {
@@ -7762,6 +7764,16 @@ async fn an_unreadable_note_is_named_and_never_read_as_nothing_changed() {
     }
     let named = backend.unreadable_notes().await;
     assert!(named.iter().any(|n| n.contains(&path)), "{named:?}");
+    // A run of the space is refused before anything is made, and its
+    // owner is told the space and the state, not the path (C148(4)).
+    let mut run = run_spec(&place, &["true"]);
+    run.space_id = space;
+    let e = backend.start_run(run).await.unwrap_err();
+    assert!(openseat_exec::error::refused_before_start(&e), "{e}");
+    assert!(!e.message.contains(&path), "{e}");
+    assert!(e.message.contains(&space.to_string()), "{e}");
+    assert!(e.message.contains("cannot be read"), "{e}");
+    assert!(e.message.contains("nothing was started"), "{e}");
     // A directory of notes open to others is not read.
     std::fs::write(move_note(&place, space), "take").unwrap();
     let dir = move_note(&place, space).parent().unwrap().to_path_buf();
