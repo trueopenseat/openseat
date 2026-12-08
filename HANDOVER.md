@@ -13,9 +13,11 @@ list is empty. Decision rows (C…) are in the specification repository,
 ## Stage 5: cluster (5.2)
 
 *   Piece 5.2-H (the harness) is built and reviewed.
-*   Piece 5.2a1 (members in the store): the C115 round is built; its review
-    is not yet made.
-*   Piece 5.2a2 (the Hub joins as a member): the C116 round is built; its review is not yet made.
+*   Piece 5.2a1 (members in the store) is built and reviewed. The small
+    change after it (one reading of the clock in an ending) is not yet
+    reviewed.
+*   Piece 5.2a2 (the Hub joins as a member): the C116 round is built; its
+    review is not yet made.
 *   The Hub joins its database as a member, holds the lock in its runtime
     directory, sends a heartbeat on PostgreSQL and rejoins after it was
     declared gone. It admits one member: several at once need the feature
