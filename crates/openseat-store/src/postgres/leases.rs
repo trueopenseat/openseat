@@ -249,21 +249,23 @@ const LIVE_MEMBER: &str = "SELECT 1 AS member FROM nodes
 
 /// Gives a lease to the holder `$2` for `$3` ms by the server's clock,
 /// with the fencing number `$4` (`$1` its name).
-const GIVE_LEASE: &str = "UPDATE leases SET holder = $2, fencing = $4,
-        expires_at = (extract(epoch FROM clock_timestamp()) * 1000)::bigint + $3,
-        updated_at = (extract(epoch FROM clock_timestamp()) * 1000)::bigint,
+pub(crate) const GIVE_LEASE: &str = "UPDATE leases SET holder = $2, fencing = $4,
+        expires_at = now.t + $3,
+        updated_at = now.t,
         revision = revision + 1
+    FROM (SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS t) AS now
     WHERE name = $1";
 
 /// The statement of `drop_lease` (kind R): the lease has run out now, by
 /// the server's clock. The row stays, so that the fencing number keeps
 /// rising.
 pub(crate) const DROP_LEASE: &str = "UPDATE leases
-    SET expires_at = (extract(epoch FROM clock_timestamp()) * 1000)::bigint,
-        updated_at = (extract(epoch FROM clock_timestamp()) * 1000)::bigint,
+    SET expires_at = now.t,
+        updated_at = now.t,
         revision = revision + 1
+    FROM (SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS t) AS now
     WHERE name = $1 AND holder = $2 AND fencing = $3
-      AND expires_at > (extract(epoch FROM clock_timestamp()) * 1000)::bigint";
+      AND expires_at > now.t";
 
 /// Whether the schema has `nodes`: one whose migrations have not reached
 /// the members has none, and no member.
@@ -276,13 +278,12 @@ const LIVE_MEMBERS: &str = "SELECT id, name FROM nodes
 /// The members ended as `silent` whose last heartbeat is younger than
 /// `$1` ms by the server's clock, and how long each still keeps a command
 /// out (C106).
-const SILENT_WAITS: &str = "SELECT name,
-        COALESCE(last_beat_at, ended_at) + $1
-            - (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS left_ms
-    FROM nodes
+pub(crate) const SILENT_WAITS: &str = "SELECT name,
+        COALESCE(last_beat_at, ended_at) + $1 - now.t AS left_ms
+    FROM nodes,
+        (SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS t) AS now
     WHERE ended_why = 'silent'
-      AND COALESCE(last_beat_at, ended_at) + $1
-            > (extract(epoch FROM clock_timestamp()) * 1000)::bigint
+      AND COALESCE(last_beat_at, ended_at) + $1 > now.t
     ORDER BY name, id";
 
 /// The members that were stopped while something of them ran, and are
