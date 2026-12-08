@@ -1632,6 +1632,48 @@ fn a_run_held_by_a_refusal_of_the_runtime_is_shown_as_waiting_with_the_reason() 
     hub.stop();
 }
 
+/// [C152(3)] A run that waits because its backend cannot yet remove what
+/// an earlier start of the run left is shown as waiting, with that as
+/// the reason of its wait, where its owner sees the run: the run of the
+/// API is `queued` with the reason `backend.runtime_unavailable` and a
+/// sentence with the backend's words. The reason is not stored.
+/// Mutation caught: the run shown as running, or as a plain `queued`
+/// run.
+#[test]
+fn a_run_that_waits_for_the_removal_of_an_earlier_try_is_shown_with_the_reason() {
+    let dir = temp();
+    let fakes = Fakes::new();
+    let hub = Hub::start(dir.path(), &fakes, false, "");
+    let token = hub.token();
+    let space = hub.space("job", "script-bash", None);
+    hub.deploy(space.id, &script(&project("job", "script-bash")))
+        .unwrap();
+    fakes
+        .a
+        .set_run_behaviour(RunBehaviour::StartFails(openseat_exec::error::busy(
+            openseat_exec::error::EARLIER_TRY,
+            "scripted fault: the container of an earlier start cannot be removed yet",
+        )));
+    let run = hub
+        .on(hub.app.deployer.request_run(space.id, Some(hub.user)))
+        .unwrap();
+    let path = format!("/api/v1/runs/{}", run.id);
+    hub.until("the run to be shown as waiting", |hub| {
+        hub.api(&token, "GET", &path, None).body["reason"] == "backend.runtime_unavailable"
+    });
+    let shown = hub.api(&token, "GET", &path, None);
+    assert_eq!(shown.status, 200, "{}", shown.body);
+    assert_eq!(shown.body["state"], "queued", "{}", shown.body);
+    let message = shown.body["message"].as_str().unwrap_or_default();
+    assert!(message.contains("the run waits"), "{message}");
+    assert!(message.contains("cannot be removed yet"), "{message}");
+    // Nothing of the wait is stored with the run but its time.
+    let stored = hub.on(hub.app.deployer.run(run.id)).unwrap();
+    assert_eq!(stored.reason, None, "{stored:?}");
+    assert_eq!(stored.attempt, 1, "{stored:?}");
+    hub.stop();
+}
+
 /// [C150(2)] A run is shown with the refusal only while its backend
 /// refuses. The second run of a job that queues is found held at a try
 /// that is not seen. Once the first run is seen and runs on, the refusal

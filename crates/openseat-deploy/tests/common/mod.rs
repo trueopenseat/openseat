@@ -137,6 +137,8 @@ pub struct Scripted {
     /// the Hub that asked for it stops there.
     hold_removals: Arc<std::sync::atomic::AtomicBool>,
     removals_held: Arc<AtomicUsize>,
+    pause_removals: Arc<std::sync::atomic::AtomicBool>,
+    removals_paused: Arc<AtomicUsize>,
 }
 
 impl Scripted {
@@ -153,6 +155,8 @@ impl Scripted {
             said_states: Arc::new(Mutex::new(BTreeMap::new())),
             hold_removals: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             removals_held: Arc::new(AtomicUsize::new(0)),
+            pause_removals: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            removals_paused: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -160,6 +164,17 @@ impl Scripted {
     /// that asked for it there: it never returns, and removes nothing.
     pub fn hold_removals(&self, hold: bool) {
         self.hold_removals.store(hold, Ordering::SeqCst);
+    }
+
+    /// While paused, every removal of a run waits, and goes on when the
+    /// pause is taken away: a removal that takes long.
+    pub fn pause_removals(&self, pause: bool) {
+        self.pause_removals.store(pause, Ordering::SeqCst);
+    }
+
+    /// How many removals of runs wait in the pause now.
+    pub fn removals_paused(&self) -> usize {
+        self.removals_paused.load(Ordering::SeqCst)
     }
 
     /// How many removals of runs were held.
@@ -327,6 +342,13 @@ impl Backend for Scripted {
         if self.hold_removals.load(Ordering::SeqCst) {
             self.removals_held.fetch_add(1, Ordering::SeqCst);
             std::future::pending::<()>().await;
+        }
+        if self.pause_removals.load(Ordering::SeqCst) {
+            self.removals_paused.fetch_add(1, Ordering::SeqCst);
+            while self.pause_removals.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+            self.removals_paused.fetch_sub(1, Ordering::SeqCst);
         }
         Backend::remove_run(&self.fake, run).await
     }

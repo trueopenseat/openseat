@@ -251,18 +251,22 @@ async fn a_start_refused_while_the_runtime_is_refused_is_no_crash() {
     assert!(openseat_exec::Backend::runtime_refusal(&h.fake).is_none());
 }
 
-/// C151(2): a start of an instance that waited at the kind's gate, beside
-/// the test of untried sources, and was refused there when its wait ran
-/// out, made nothing: no crash at start, no crash-loop count, and the
-/// candidate fails with the refusal's own code though no refusal stands.
-/// The same space starts afterwards. Mutation caught: the answer of the
-/// gate unmarked (the start then counts as `instance.exited_at_start`).
+/// C151(2), C152(5): a start of an instance that waited at the kind's
+/// gate, beside the test of untried sources, and was refused there when
+/// its wait ran out, made nothing: no crash at start, no crash-loop
+/// count. No refusal stands and nothing is wrong with the backend, so a
+/// deployment's candidate so refused is asked for once more, and the
+/// deployment goes on when that start is made. A candidate refused so
+/// twice fails with the refusal's own code. The same space starts
+/// afterwards. Mutations caught: the answer of the gate unmarked (the
+/// start then counts as `instance.exited_at_start`); the deployment
+/// failed at the first such answer; the candidate asked for without end.
 #[tokio::test]
 async fn a_start_that_waited_too_long_at_the_gate_is_no_crash() {
     let h = Hub::new();
     let app = App::request();
     h.fake.hold_gate(true);
-    h.fake.refuse_at_gate(5);
+    h.fake.refuse_at_gate(1);
     let change = h.d.set_spec(app.space, app.spec("h1"), Gate::Deploy);
     for _ in 0..100_000 {
         if h.fake.gate_waiting() == 1 {
@@ -273,8 +277,19 @@ async fn a_start_that_waited_too_long_at_the_gate_is_no_crash() {
     assert_eq!(h.fake.gate_waiting(), 1, "the start waits at the gate");
     assert_eq!(h.in_state(app.space, InstanceState::Starting).len(), 1);
     assert!(h.events.of("instance.crashed").is_empty());
-    // The wait runs out.
+    // The wait runs out. The candidate is asked for once more, and
+    // starts.
     h.fake.hold_gate(false);
+    h.settle().await;
+    change.wait().await.expect("asked once more");
+    assert_eq!(h.events.of("instance.start_failed").len(), 1);
+    assert!(h.events.of("instance.crashed").is_empty());
+    assert!(h.events.of("space.crash_loop").is_empty());
+    assert_eq!(h.in_state(app.space, InstanceState::Ready).len(), 1);
+
+    // Refused so twice: the deployment fails, and what ran still runs.
+    h.fake.refuse_at_gate(5);
+    let change = h.d.set_spec(app.space, app.spec("h2"), Gate::Deploy);
     h.settle().await;
     let failure = change.wait().await.unwrap_err();
     assert_eq!(
@@ -283,16 +298,16 @@ async fn a_start_that_waited_too_long_at_the_gate_is_no_crash() {
         "{failure:?}"
     );
     assert_ne!(failure.reason, Some(ErrorCode::InstanceExitedAtStart));
+    assert_eq!(h.events.of("instance.start_failed").len(), 3);
     assert!(h.events.of("instance.crashed").is_empty());
     assert!(h.events.of("space.crash_loop").is_empty());
-    assert!(h.live(app.space).is_empty());
+    assert_eq!(h.in_state(app.space, InstanceState::Ready).len(), 1);
     assert!(openseat_exec::Backend::runtime_refusal(&h.fake).is_none());
 
     h.fake.refuse_at_gate(0);
-    let change = h.d.set_spec(app.space, app.spec("h2"), Gate::Deploy);
+    let change = h.d.set_spec(app.space, app.spec("h3"), Gate::Deploy);
     h.settle().await;
     change.wait().await.unwrap();
-    assert_eq!(h.in_state(app.space, InstanceState::Ready).len(), 1);
 }
 
 #[tokio::test]

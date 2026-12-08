@@ -235,6 +235,7 @@ pub fn refused_before_start(error: &CodedError) -> bool {
                 | PROTECTION
                 | NOT_STARTED
                 | RUNTIME_REFUSED
+                | GATE_WAITED
         )
     )
 }
@@ -263,7 +264,38 @@ pub fn mark_runtime_refused(mut error: CodedError) -> CodedError {
 /// started ([`mark_runtime_refused`]). It is also a refusal made before
 /// the start ([`refused_before_start`]).
 pub fn refused_for_runtime(error: &CodedError) -> bool {
-    backend_error(error).as_deref() == Some(RUNTIME_REFUSED)
+    matches!(
+        backend_error(error).as_deref(),
+        Some(RUNTIME_REFUSED | GATE_WAITED)
+    )
+}
+
+/// The mark of a start that waited, while the sources of liveness were
+/// untried, for the start that tested them, and was not made when its
+/// wait ran out (C151(2)). It is a refusal of the runtime that left
+/// nothing started ([`refused_for_runtime`]), though no refusal stands:
+/// nothing is wrong with the backend, and the same start can go on a
+/// moment later.
+const GATE_WAITED: &str = "runtime_refused_waited";
+
+/// Marks `error` as the answer of a start whose wait for the test of
+/// untried sources ran out (for the kinds, and for the fakes of tests).
+pub fn mark_waited_at_gate(mut error: CodedError) -> CodedError {
+    error.internal = serde_json::to_value(Detail {
+        backend_error: GATE_WAITED.to_owned(),
+        backend: None,
+        chosen: None,
+    })
+    .ok();
+    error
+}
+
+/// Whether `error` is the answer of a start whose wait for the test of
+/// untried sources ran out ([`mark_waited_at_gate`]). A deployment's
+/// candidate so answered is asked once more, and a run so answered is
+/// not chosen again at once (C152(4), C152(5)).
+pub fn waited_at_gate(error: &CodedError) -> bool {
+    backend_error(error).as_deref() == Some(GATE_WAITED)
 }
 
 /// Whether `error` is a refusal a kind made before it made anything for
@@ -275,7 +307,7 @@ pub fn refused_for_runtime(error: &CodedError) -> bool {
 pub fn refused_by_kind_before_start(error: &CodedError) -> bool {
     matches!(
         backend_error(error).as_deref(),
-        Some(NOT_STARTED | RUNTIME_REFUSED)
+        Some(NOT_STARTED | RUNTIME_REFUSED | GATE_WAITED)
     )
 }
 

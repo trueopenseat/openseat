@@ -36,6 +36,10 @@ pub(crate) struct Rollout {
     /// does only once the instance is ready.
     pub committed: bool,
     pub phase: Phase,
+    /// The change's instance was asked for a second time, after its
+    /// first start waited out another start's test of the backend's
+    /// sources of liveness (C152(5)).
+    pub asked_again: bool,
     pub done: oneshot::Sender<Result<(), ChangeFailure>>,
 }
 
@@ -165,6 +169,7 @@ impl SpaceCore {
             spec,
             committed,
             phase: Phase::Pending,
+            asked_again: false,
             done,
         });
         handle
@@ -310,12 +315,21 @@ impl SpaceCore {
     /// The start of the change's instance was refused before any backend
     /// was asked: the backend is stopped or missing, or lacks a protection
     /// it requires. The change fails with that refusal's own code. What ran
-    /// before keeps serving.
+    /// before keeps serving. One refusal is not final: see within.
     pub(crate) fn candidate_refused(&mut self, id: &InstanceId, error: &openseat_types::Error) {
         let Some(rollout) = &mut self.rollout else {
             return;
         };
         if !matches!(&rollout.phase, Phase::Waiting(waiting) if waiting == id) {
+            return;
+        }
+        // A start that only waited too long for another start's test of
+        // the backend's sources of liveness found nothing wrong with the
+        // backend, and no refusal stands: the change's instance is asked
+        // for once more before the change fails (C152(5)).
+        if openseat_exec::error::waited_at_gate(error) && !rollout.asked_again {
+            rollout.asked_again = true;
+            rollout.phase = Phase::Pending;
             return;
         }
         let kept = if rollout.committed {

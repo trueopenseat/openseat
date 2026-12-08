@@ -117,7 +117,7 @@ pub(super) const SOURCES_NONE: &str = "the Hub cannot see the runtime user's con
 /// How long a start waits for Podman to name the conmon pid and the cgroup
 /// of a container it reports running, before the sources of liveness are
 /// tested on what it shows (C134(1)), and how often it asks.
-const PROOFS_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const PROOFS_WAIT: Duration = Duration::from_secs(5);
 const PROOFS_STEP: Duration = Duration::from_millis(100);
 
 /// Whether Podman reports the container running, by its status and its
@@ -390,6 +390,9 @@ impl TestGuard<'_> {
     fn decided(&self) {
         self.decided
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        // The starts that wait go on by the verdict now, not only when
+        // this start is over (C152).
+        self.done.notify_waiters();
     }
 }
 
@@ -1790,7 +1793,7 @@ impl PodmanBackend {
                 }
             }
             if tokio::time::timeout_at(until, done).await.is_err() {
-                return Err(crate::error::mark_runtime_refused(Error::new(
+                return Err(crate::error::mark_waited_at_gate(Error::new(
                     ErrorCode::BackendRuntimeRefused,
                     format!(
                         "the Hub is still finding out, on another container it started, \
@@ -2131,6 +2134,8 @@ impl PodmanBackend {
             // While the sources are untried, one container at a time is
             // started and tested (C150(3), C151(1)).
             test = self.test_turn(test.take()).await?;
+            // The wait may have been long: asked again (C152).
+            self.not_removing(spec.space_id)?;
             live.client
                 .start(&created.id)
                 .await
@@ -2297,7 +2302,7 @@ impl PodmanBackend {
             );
             Ok(None)
         };
-        let deadline = tokio::time::Instant::now() + PROOFS_WAIT;
+        let deadline = tokio::time::Instant::now() + self.host.proofs_wait;
         loop {
             if !runs_now(&found) {
                 tracing::info!(
