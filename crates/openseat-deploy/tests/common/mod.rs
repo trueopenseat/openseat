@@ -1115,19 +1115,33 @@ impl Hub {
     /// the backend does next, clears or counts its calls, or leaves files
     /// where the run had its own, would race with that removal.
     pub async fn run_task_over(&self, id: openseat_types::id::RunId) {
-        tokio::time::timeout(Duration::from_secs(120), self.deployer.wait_run_task(id))
-            .await
-            .unwrap_or_else(|_| panic!("the task of run {id} did not finish"));
+        for _ in 0..24000 {
+            if !self.deployer.run_in_hand(id) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the task of run {id} did not finish");
     }
 
     /// Waits, while time passes half a second of the clock at a time (a
     /// look of the runner), until the run is over and the Hub's task for
     /// it has finished ([`Hub::run_task_over`]).
     pub async fn run_ended(&self, id: openseat_types::id::RunId) -> openseat_store::model::Run {
+        let run = self.run_end_stored(id).await;
+        self.run_task_over(id).await;
+        run
+    }
+
+    /// As [`Hub::run_ended`], but returns as soon as the run's row says
+    /// that it is over: for a test that holds the removal which follows.
+    pub async fn run_end_stored(
+        &self,
+        id: openseat_types::id::RunId,
+    ) -> openseat_store::model::Run {
         for _ in 0..4000 {
             let run = self.deployer.run(id).await.unwrap();
             if run.state.is_terminal() {
-                self.run_task_over(id).await;
                 return run;
             }
             self.clock.advance(Duration::from_millis(500));

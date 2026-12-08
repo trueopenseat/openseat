@@ -1325,7 +1325,9 @@ async fn a_while(hub: &Hub) {
         tick(hub).await;
     }
     for _ in 0..SETTLE_BREATHS {
-        if hub.deployer.runs_in_hand() <= hub.fake.running_runs().len() {
+        // A removal the test has paused stays in hand as long as it likes.
+        let held = hub.fake.running_runs().len() + hub.backend.removals_paused();
+        if hub.deployer.runs_in_hand() <= held {
             return;
         }
         hub.breathe().await;
@@ -1999,8 +2001,9 @@ async fn a_run_whose_removal_is_under_way_is_not_chosen_and_others_are() {
     assert_eq!(starts_of(&hub, run.id), 1, "its removal still goes on");
     assert_eq!(hub.backend.removals_paused(), 1, "and was not cut off");
     // A run of another space is taken as the test, and runs.
+    // Its own removal waits in the pause too: only its end is waited for.
     let beside = request(&hub, other.id).await;
-    let ran = ended(&hub, beside.id).await;
+    let ran = hub.run_end_stored(beside.id).await;
     assert_eq!(ran.state, RunState::Succeeded, "{ran:?}");
     assert_eq!(starts_of(&hub, run.id), 1);
 

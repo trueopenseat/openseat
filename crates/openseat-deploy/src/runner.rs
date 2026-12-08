@@ -1009,18 +1009,15 @@ impl<S: Store + 'static> Deployer<S> {
         watched.len() + clearing.iter().filter(|id| !watched.contains(*id)).count()
     }
 
-    /// Waits until this process has no task that carries the run: the
-    /// run's end is stored first, and the task then asks the backend once
-    /// to remove what it holds of the run. Answers at once for a run this
-    /// process carries no task for. A test waits here before it changes
-    /// what the backend does next, or counts what it was asked.
-    pub async fn wait_run_task(&self, id: RunId) {
-        let done = locked(&self.inner.jobs.done)
-            .get(&id)
-            .map(|done| done.subscribe());
-        if let Some(mut done) = done {
-            let _ = done.wait_for(|done| *done).await;
-        }
+    /// Whether a task of this process still works on the run: one that
+    /// carries it, or one that removes what its unseen test start left.
+    /// The task of a run that is over stores the run's end first, and
+    /// then asks the backend once to remove what it holds of the run. A
+    /// test waits for this to be false before it changes what the
+    /// backend does next, or counts what it was asked.
+    pub fn run_in_hand(&self, id: RunId) -> bool {
+        let jobs = &self.inner.jobs;
+        locked(&jobs.watched).contains(&id) || locked(&jobs.clearing).contains(&id)
     }
 
     /// Cancels a run. One that waits is cancelled at once. One that is

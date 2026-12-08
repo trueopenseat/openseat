@@ -825,9 +825,18 @@ async fn each_mail_sent_is_recorded_at_once_so_a_stop_mails_nobody_twice() {
         .unwrap()
         .insert("v2@example.com".into(), Answer::Hang);
     let (_, run) = mailed_run(&mail, &["viewers"], &[], true).await;
-    // The Hub stops while it sends the second mail.
-    let look = tokio::time::timeout(Duration::from_millis(300), hub.deployer.tick_outbox()).await;
-    assert!(look.is_err());
+    // The Hub stops while it sends the second mail: the look is ended
+    // once the second mail is under way, however long the first took.
+    let look = {
+        let deployer = hub.deployer.clone();
+        tokio::spawn(async move { deployer.tick_outbox().await })
+    };
+    hub.until("the second mail to be under way", || async {
+        mail.sender.tries() == 2
+    })
+    .await;
+    look.abort();
+    assert!(look.await.unwrap_err().is_cancelled());
     assert_eq!(mail.sender.sent_to(), ["v1@example.com"]);
     let rows = outbox(hub, run.id).await;
     assert_eq!(rows[0].done, ["v1@example.com"]);
