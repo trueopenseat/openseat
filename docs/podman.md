@@ -504,12 +504,25 @@ start after it tries them. A source that does not see the probe is not used. Wit
 refused, and the note names the unit settings that hide them
 (`ProtectProc=`, `PrivatePIDs=`, `ProtectControlGroups=`). The refusal
 stands until the backend is established again, at the next start of the
-Hub or a probe after it (C146(4)). A run whose container had started
+Hub, or until the kind tries it again and its sources see: the Hub looks
+every 30 seconds whether a backend refuses its runtime, and while it
+does, has the kind try again at once, and after 10 seconds, doubled
+each time up to 5 minutes (C146(4), C148(2)). The kind tests the
+sources on a running instance of this Hub's, or, with none running,
+leaves them untried for the next start, whose container is stopped as
+above if they still see nothing; it starts no probe and touches nothing
+that runs. The Hub's log says when a backend begins to refuse, with the
+reason, and when it no longer does. A run whose container had started
 before the refusal has run: the kind stops it and keeps what it made,
 and the Hub records the run with `backend.runtime_refused`, not lost,
-removes it, and tries it again under the job's `retries`, but not on
-that backend while the refusal stands: the retry waits, queued, until
-the backend is established again. The packaged
+removes it, and tries it again under the job's `retries`. While the
+refusal stands, nothing is started on that backend, and what the kind
+refuses on that ground was refused before anything was made, and says
+so (C148(1)): a run, the first attempt as much as a retry, waits,
+queued, until the backend is established again, and the Hub's log
+names each run that waits, once, with the refusal (C148(2)); a refused
+start of an instance does not count as the application ending at its
+start. The packaged
 unit keeps `ProtectProc=invisible`: the signal and the cgroup scope
 still see. It also gives the Hub write access to the kind's two roots
 (`ReadWritePaths=-/run/openseat-ctr -/var/lib/openseat-podman`, each
@@ -723,9 +736,15 @@ from the reference.
     instance or a run on that id. Each time, the look at the image that
     the start makes anyway decides: when its tags do not name the
     installation's tag, as after a tag removed behind the Hub's back,
-    the tag is added (C145(2), C147(2)). At most one tag call for an
-    image runs at a time, and a start of another image does not wait for
-    it. A tag that cannot be added fails the start, the run or the build
+    the tag is added (C145(2), C147(2)). The decision is made under a
+    lock of that image which the housekeeping takes to remove the
+    image's tag, and the start holds it until what it starts exists: a
+    tag removed after the start's look is seen, and added again, and the
+    housekeeping leaves the tag of an image a start holds, or chose after
+    the housekeeping read the ids needed, for its next pass (C148(3)).
+    Starts share the lock; the lock of an image that is gone is dropped.
+    At most one tag call for an image runs at a time, and a start of
+    another image does not wait for it. A tag that cannot be added fails the start, the run or the build
     with `backend.runtime_unavailable` before anything is made, which the
     Hub repeats (C147(1)); nothing is used without its tag. So `podman image prune` is safe at
     every step. The backend's housekeeping, at the Hub's start and then
@@ -1237,7 +1256,10 @@ and before the Hub takes the move up again. While the neutral form
 helper does, saying that the space's data is in the middle of a move:
 the space's data is not simply here then. What the owner is told names
 the space and the state; the path of the note or of the neutral form
-is in the Hub's log (C147(3)). These refusals, and a keep tag that
+is in the Hub's log (C147(3)). So it is for a note that cannot be
+read: the owner is told that the note of the space's move cannot be
+read and that nothing was started; the path and the reason are in the
+Hub's log (C148(4)). These refusals, and a keep tag that
 cannot be added (C141(1)), come before anything is made, and say so
 (C147(1)): the Hub tries such a run again under the job's `retries`,
 with no unit of unknown state, and a refused start of an instance does

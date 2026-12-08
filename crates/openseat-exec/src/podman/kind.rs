@@ -83,6 +83,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::UnixStream;
 
+/// The keep tag of one image id (C148(3)).
+#[derive(Default)]
+struct ImageKeep {
+    /// Held for reading by each start from its decision until what it
+    /// starts exists, and for writing by the pass while it removes the
+    /// tag.
+    held: Arc<tokio::sync::RwLock<()>>,
+    /// At most one tag call for the image at a time (C147(2)).
+    tagging: tokio::sync::Mutex<()>,
+    /// When a start last chose the image, in the order of `keep_order`.
+    chosen: std::sync::atomic::AtomicU64,
+}
+
 /// The refusal that stands while no source of liveness sees the runtime
 /// user's containers, until the backend is established again (C134(1),
 /// C146(4)).
@@ -364,14 +377,18 @@ pub struct PodmanBackend {
     lifetimes: Mutex<Lifetimes>,
     establishing: tokio::sync::Mutex<()>,
     housekeeping: tokio::sync::Mutex<()>,
-    /// Held for writing by the pass of the keep tags, and for reading by
-    /// each keep tag added when an id is chosen (C141(1)), so that the pass
-    /// never removes a tag added after it read the ids needed; starts do
-    /// not wait for each other on it (C147(2)).
-    keeping: tokio::sync::RwLock<()>,
-    /// One lock for each image id whose keep tag a start adds: at most one
-    /// tag call for an image runs at a time (C147(2)).
-    tagging: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// What keeps the keep tag of each image id a start chose or the pass
+    /// removes (C148(3)): no lock of the whole backend is held across a
+    /// runtime call (C147(2)). An image that is gone loses its entry.
+    keeps: Mutex<BTreeMap<String, Arc<ImageKeep>>>,
+    /// Counts the choices of image ids by starts and the passes of the
+    /// keep tags, in one order: a pass removes no tag of an id a start
+    /// chose after the pass began to read the ids needed (I13).
+    keep_order: std::sync::atomic::AtomicU64,
+    /// How many keep tags of this installation the pass began to remove:
+    /// a start whose look at its image came before one looks again
+    /// (C148(3)).
+    untags: std::sync::atomic::AtomicU64,
     /// Held while the images are examined (IF5).
     examining: tokio::sync::Mutex<()>,
     /// Whether the keep tags this installation did not add were named in
@@ -522,8 +539,9 @@ impl PodmanBackend {
             lifetimes: Mutex::new(Lifetimes::default()),
             establishing: tokio::sync::Mutex::new(()),
             housekeeping: tokio::sync::Mutex::new(()),
-            keeping: tokio::sync::RwLock::new(()),
-            tagging: Mutex::new(BTreeMap::new()),
+            keeps: Mutex::new(BTreeMap::new()),
+            keep_order: std::sync::atomic::AtomicU64::new(0),
+            untags: std::sync::atomic::AtomicU64::new(0),
             examining: tokio::sync::Mutex::new(()),
             foreign_tags_said: std::sync::atomic::AtomicBool::new(false),
             empty_said: std::sync::atomic::AtomicBool::new(false),
@@ -607,46 +625,80 @@ impl PodmanBackend {
         }
     }
 
+    /// What a start reads before it looks at its image, for
+    /// [`Self::keep_now`]: whether a keep tag was removed since.
+    pub(super) fn keep_seen(&self) -> u64 {
+        self.untags.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The entry of the image id `image` (C148(3)).
+    fn image_keep(&self, image: &str) -> Arc<ImageKeep> {
+        Arc::clone(lock(&self.keeps).entry(image.to_owned()).or_default())
+    }
+
     /// Adds this installation's keep tag of the image `found` now when it
     /// is missing (C141(1), C144(2), C147(2)): when an environment is
     /// built on it, and at each start of an instance or a run on it, so
     /// that `podman image prune` leaves it from the moment it is chosen.
-    /// The look at the image that every start makes decides: its tags
-    /// name the installation's tag, or the tag is added, also one the
-    /// runtime lost (an `untag` behind the Hub's back, C145(2)). An image
-    /// that is gone is `backend.image_missing`. A tag that cannot be added
-    /// fails the start, the run or the build with
+    /// `seen` is [`Self::keep_seen`] from before the look `found`.
+    ///
+    /// The decision is made under the image's own lock, for reading, which
+    /// the pass takes for writing to remove the image's tag (C148(3)): the
+    /// look decides when no tag was removed since it, and otherwise the
+    /// image is looked at again under the lock; a tag missing is added,
+    /// also one the runtime lost (an `untag` behind the Hub's back,
+    /// C145(2)), at most one tag call for an image at a time. The lock is
+    /// returned, and the caller holds it until what it starts exists: a
+    /// tag cannot go between the look and the start. Starts share it; the
+    /// pass does not wait for it, and leaves the tag of an image a start
+    /// holds. An image that is gone is `backend.image_missing`. A tag that
+    /// cannot be added fails the start, the run or the build with
     /// `backend.runtime_unavailable` before anything was made, which the
     /// caller may repeat: an id that is not kept could be pruned under a
-    /// version (C141(1)). No lock of the whole backend is held across the
-    /// call: one per image, and the pass's for reading. `check` adds
-    /// nothing.
-    async fn keep_now(&self, live: &Live, found: &api::ImageInspect) -> Result<()> {
+    /// version (C141(1)). `check` adds nothing.
+    async fn keep_now(
+        &self,
+        live: &Live,
+        found: &api::ImageInspect,
+        seen: u64,
+    ) -> Result<Option<tokio::sync::OwnedRwLockReadGuard<()>>> {
         use super::images as img;
+        use std::sync::atomic::Ordering;
         let image = found.id.as_str();
         if self.settings.observe || !img::is_image_id(image) {
-            return Ok(());
+            return Ok(None);
         }
         let wanted = img::keep_tag(&live.hub_label, image);
-        if found.repo_tags.contains(&wanted) {
-            return Ok(());
-        }
-        // Under the pass's lock, for reading: a tag added here is never
-        // removed by a pass that read the ids needed before this id was
-        // stored (I13). Starts share it.
-        let _keeping = self.keeping.read().await;
-        let one = Arc::clone(
-            lock(&self.tagging)
-                .entry(image.to_owned())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        let keep = self.image_keep(image);
+        let held = Arc::clone(&keep.held).read_owned().await;
+        // Chosen now: a pass that began to read the ids needed before
+        // this removes no tag of it (I13).
+        keep.chosen.store(
+            self.keep_order.fetch_add(1, Ordering::SeqCst) + 1,
+            Ordering::SeqCst,
         );
-        let _tagging = one.lock().await;
+        let tagged = if self.keep_seen() == seen {
+            found.repo_tags.contains(&wanted)
+        } else {
+            // A tag was removed since the look: the image is looked at
+            // again, under the lock.
+            match live.client.image_inspect(image).await {
+                Ok(again) => again.repo_tags.contains(&wanted),
+                Err(ApiError::Status { code: 404, .. }) => return Err(self.image_gone(image)),
+                // Not known: asked for.
+                Err(_) => false,
+            }
+        };
+        if tagged {
+            return Ok(Some(held));
+        }
+        let _tagging = keep.tagging.lock().await;
         match live
             .client
             .tag(image, &img::keep_repo(&live.hub_label), image)
             .await
         {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(Some(held)),
             Err(ApiError::Status { code: 404, .. }) => Err(self.image_gone(image)),
             // Before anything is made: marked so, a run is tried again
             // and an instance's start is no crash (C147(1)).
@@ -1513,6 +1565,34 @@ impl PodmanBackend {
         Ok(None)
     }
 
+    /// Tries again the sources of liveness while none sees (C148(2)), as
+    /// an establishment with the record does, and nothing else: no probe,
+    /// no maintenance, nothing that runs is touched. On a running instance
+    /// of this Hub's, the sources are tested and the verdict kept; with
+    /// none running, they are left untried, and the next start tries them
+    /// on its container (C146(1)), which is stopped if they still see
+    /// nothing (C146(4)). A look that fails leaves the refusal.
+    async fn retry_sources(&self) -> Result<()> {
+        if !lock(&self.state).sources.is_some_and(|s| s.none()) {
+            return Ok(());
+        }
+        let live = self.live()?;
+        let found = self
+            .sources_from_running(
+                &live.client,
+                &live.hub_label,
+                live.runtime.0,
+                live.manager_cgroup.as_deref(),
+            )
+            .await?;
+        let mut state = lock(&self.state);
+        // Only a refusal that still stands is replaced.
+        if state.sources.is_some_and(|s| s.none()) {
+            state.sources = found;
+        }
+        Ok(())
+    }
+
     /// The log watcher (C96), started once.
     fn watch_logs(&self) {
         let mut watcher = lock(&self.watcher);
@@ -1626,8 +1706,12 @@ impl PodmanBackend {
 
     async fn start_inner(&self, live: &Live, spec: &InstanceSpec) -> Result<InstanceRef> {
         let instance = InstanceRef::new(spec.instance_id.clone());
+        // Made before anything, so no crash of the application (C148(1)).
         if lock(&self.state).sources.is_some_and(|s| s.none()) {
-            return Err(Error::new(ErrorCode::BackendRuntimeRefused, SOURCES_NONE));
+            return Err(crate::error::mark_not_started(Error::new(
+                ErrorCode::BackendRuntimeRefused,
+                SOURCES_NONE,
+            )));
         }
         self.may_start(live, spec.space_id).await?;
         self.id_unused(live, spec).await?;
@@ -1665,6 +1749,8 @@ impl PodmanBackend {
                     )
                 })?;
         }
+        // Whether a keep tag was removed after the look (C148(3)).
+        let seen = self.keep_seen();
         let found_image = live
             .client
             .image_inspect(&image)
@@ -1676,7 +1762,8 @@ impl PodmanBackend {
         self.image_here(&found_image.id);
         api::check_image(&found_image).map_err(|e| self.api_error("the instance's image", &e))?;
         // Kept from now on, whatever the hourly pass last saw (C141(1)).
-        self.keep_now(live, &found_image).await?;
+        // Held until what is started exists (C148(3)).
+        let _kept = self.keep_now(live, &found_image, seen).await?;
         let (uid, host) = self.space_ids(live, spec.space_id).await?;
         trees::prepare_space(&live.maint, spec.space_id, uid)
             .await
@@ -2614,7 +2701,12 @@ impl PodmanBackend {
                 ));
             }
         };
-        let _keeping = self.keeping.write().await;
+        // Read before the ids needed: a start that chooses an id after it
+        // keeps that id's tag (I13).
+        let from = self
+            .keep_order
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
         let mut first = None;
         let needed = match self.records.images_needed().await {
             Ok(needed) => Some(needed),
@@ -2730,6 +2822,25 @@ impl PodmanBackend {
         }
         let mut old_gone = BTreeSet::new();
         for gone in &untag {
+            // This installation's tag is removed under the image's lock,
+            // never while a start holds it, nor once a start chose the
+            // image after the ids needed were read (C148(3)). An old-form
+            // tag is not what a start looks for.
+            let keep = (gone.repo != KEEP_REPO).then(|| self.image_keep(&gone.image));
+            let _removing = match &keep {
+                None => None,
+                Some(keep) => match Arc::clone(&keep.held).try_write_owned() {
+                    Ok(removing)
+                        if keep.chosen.load(std::sync::atomic::Ordering::SeqCst) <= from =>
+                    {
+                        self.untags
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Some(removing)
+                    }
+                    // Left for the next pass.
+                    _ => continue,
+                },
+            };
             match live.client.untag(&gone.image, &gone.repo, &gone.tag).await {
                 Ok(()) | Err(ApiError::Status { code: 404, .. }) => {
                     if gone.repo == KEEP_REPO {
@@ -2774,6 +2885,11 @@ impl PodmanBackend {
                 absent.join(", ")
             );
         }
+        // The entries of images that are gone are dropped, unless a start
+        // holds one now (C148(3)).
+        lock(&self.keeps).retain(|id, keep| {
+            Arc::strong_count(keep) > 1 || listed.iter().any(|image| image.id == *id)
+        });
         self.records
             .note_images(&self.settings.name, &absent, &present);
         first
@@ -3420,6 +3536,10 @@ impl Backend for PodmanBackend {
             .sources
             .is_some_and(|s| s.none())
             .then(|| SOURCES_NONE.to_owned())
+    }
+
+    async fn retry_runtime(&self) -> Result<()> {
+        self.retry_sources().await
     }
 
     async fn stop_run(&self, run: &RunRef, grace: Duration) -> Result<()> {

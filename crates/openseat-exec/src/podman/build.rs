@@ -1057,6 +1057,8 @@ impl PodmanBackend {
         }
         self.heal_locked(&key, &lease).await?;
         // The image id: gone is said, for a reuse too (C138(5)).
+        // Whether a keep tag was removed after the look (C148(3)).
+        let seen = self.keep_seen();
         let found = live
             .client
             .image_inspect(&image)
@@ -1073,7 +1075,8 @@ impl PodmanBackend {
         self.image_here(&found.id);
         // The id is kept from the moment it is chosen, before the build
         // starts (C141(1)).
-        self.keep_now(&live, &found).await?;
+        // Held until the build ends: the pass leaves the tag meanwhile.
+        let _kept = self.keep_now(&live, &found, seen).await?;
         let path = self.settings.layout.environment(&key);
         if self.env_record(&key)?.is_some() {
             let finished = self

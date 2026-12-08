@@ -8000,6 +8000,61 @@ point; these are the ones of the lease and the work gate.
   no conmon pid and no cgroup when asked to, and can name them late;
   `the_sources_are_tested_only_on_a_container_that_runs` covers both.
 
+### Stage 4, piece 4.3-L: what the `podman` job being required means (C148(5))
+
+- `platforms.yml` says when it runs (after a push to `main`, and when it
+  is asked for) and no longer that its jobs do not gate a change; the
+  `podman` job's failure fails the workflow run, once a change is
+  merged. `docs/platforms.md` says the same.
+
+### Stage 4, piece 4.3-L: a move note that cannot be read is told to the owner without its path (C148(4))
+
+- A start, run or build the `podman` kind refuses because the note of
+  the space's move cannot be read tells the owner the space, that the
+  note cannot be read and that nothing was started; the path and the
+  reason are in the Hub's log. The refusal is marked as made before
+  anything, so a run is tried again under the job's retries and an
+  instance's start is no crash. The operator's move commands still name
+  the path.
+
+### Stage 4, piece 4.3-L: the keep tag is decided under the image's lock (C148(3))
+
+- A start decides whether its image has the installation's keep tag
+  under a lock of that image, which the housekeeping takes to remove the
+  image's tag, and holds it until what it starts exists. A tag the
+  housekeeping removed after the start's look is seen, and added again;
+  the housekeeping leaves the tag of an image a start holds, or chose
+  after it read the ids needed, for its next pass. Before, a start that
+  saw the tag in its look did not wait for the housekeeping, which
+  could remove the tag between the look and the start.
+- No lock of the whole backend is left: the housekeeping no longer holds
+  one while it removes tags. The lock of an image that is gone is
+  dropped.
+- The fake runtime of the tests can answer a look at an image late;
+  `a_tag_the_pass_removes_after_a_starts_look_is_there_when_it_starts`
+  uses it.
+
+### Stage 4, piece 4.3-L: a refusal of the runtime that stands made nothing, and is tried again (C148(1), C148(2))
+
+- While the `podman` kind refuses its runtime (no source of liveness
+  sees the runtime user's containers), the start of a run or of an
+  instance it refuses on that ground says that nothing was started.
+  Before, a run's first attempt so refused was recorded `run.lost`,
+  given up and counted as a unit of unknown state of its space, and an
+  instance's start counted as the application ending at its start.
+- The Hub holds every waiting run on a backend that refuses its
+  runtime, the first attempt as much as a retry, until the backend is
+  established again; the log names each run so held once, with the
+  refusal, at the level an operator reads.
+- The Hub looks every 30 seconds whether a backend refuses its runtime,
+  and while it does, has the kind try the refusal again at once, and
+  then after 10 seconds, doubled each time up to 5 minutes
+  (`Backend::retry_runtime`, a new operation of the backend interface):
+  the `podman` kind tests its sources of liveness on a running instance
+  of the Hub's, or leaves them untried for the next start, and starts
+  no probe and touches nothing that runs. Before, the refusal stood
+  until the Hub restarted.
+
 ### Stage 4, piece 4.3-L: the `podman` job is required (C145(6))
 
 - The `podman` job of `platforms.yml` is required on both hosted

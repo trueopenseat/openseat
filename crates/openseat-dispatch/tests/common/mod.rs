@@ -105,6 +105,9 @@ impl Backend for Scripted {
     fn runtime_refusal(&self) -> Option<String> {
         Backend::runtime_refusal(&self.fake)
     }
+    async fn retry_runtime(&self) -> Result<()> {
+        Backend::retry_runtime(&self.fake).await
+    }
     async fn stop_run(&self, run: &openseat_exec::RunRef, grace: Duration) -> Result<()> {
         Backend::stop_run(&self.fake, run, grace).await
     }

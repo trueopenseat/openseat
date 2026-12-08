@@ -1371,6 +1371,52 @@ async fn a_run_whose_runtime_was_refused_after_its_start_is_tried_again_once_est
     );
 }
 
+/// C148(1): while a backend's kind refuses its runtime, the first attempt
+/// of a run waits for it as a retry does: another job's run after a run
+/// whose runtime was refused is neither started, lost nor counted as a
+/// unit of unknown state, and runs once the backend is established again.
+/// Mutation caught: only retries held (the run then reaches the kind and
+/// ends refused at its first attempt).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_attempt_waits_while_its_backend_refuses_its_runtime() {
+    let hub = Hub::new().await;
+    let refused = script(&hub, "nightly", "").await;
+    let other = script(&hub, "weekly", "").await;
+    hub.fake
+        .push_run_behaviour(RunBehaviour::StartedThenRefused(
+            "no source of liveness sees the containers".to_owned(),
+        ));
+    hub.fake.set_run_behaviour(RunBehaviour::succeeds(&[]));
+    let first = ended(&hub, request(&hub, refused.id).await.id).await;
+    assert_eq!(first.reason, Some(ErrorCode::BackendRuntimeRefused));
+
+    let waiting = request(&hub, other.id).await;
+    hub.clock.advance(Duration::from_secs(120));
+    for _ in 0..20 {
+        tick(&hub).await;
+    }
+    let now = hub.deployer.run(waiting.id).await.unwrap();
+    assert_eq!(now.state, RunState::Queued, "{now:?}");
+    assert!(
+        !hub.fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::StartRun { run } if *run == waiting.id)),
+        "not started while the refusal stands"
+    );
+    assert!(
+        hub.store
+            .stray_units(other.id, hub.now())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    openseat_exec::Backend::establish(&hub.fake).await.unwrap();
+    let ran = ended(&hub, waiting.id).await;
+    assert_eq!(ran.state, RunState::Succeeded, "{ran:?}");
+}
+
 /// C146(4): the retry of a refused run is not started on the backend while
 /// the refusal stands, and the job's retries bound it as any other: with
 /// none, the run is not tried again.
