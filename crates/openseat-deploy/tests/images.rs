@@ -658,6 +658,7 @@ async fn a_rebuild_that_cannot_take_its_second_look_cancels_and_looks_again() {
     // queued is the rebuild's second look: it is held. The deployment
     // itself waits in its preparation.
     hub.backend.hold_prepare(true);
+    let builds = hub.backend.prepares_begun();
     let once = std::sync::atomic::AtomicBool::new(false);
     let store = hub.store.clone();
     hub.events.on_event(Some(Box::new(move |event| {
@@ -690,6 +691,13 @@ async fn a_rebuild_that_cannot_take_its_second_look_cancels_and_looks_again() {
     };
     let first = rebuilds(&hub).await;
     assert_eq!(first.len(), 1, "{first:?}");
+    // The deployment's own task reads the space too, at its beginning.
+    // It stands in its preparation before the fault is set: the fault
+    // can then only be taken by the read that is held.
+    hub.until("the rebuild's deployment to wait in its preparation", || async {
+        hub.backend.prepares_begun() > builds
+    })
+    .await;
     // The read fails.
     hub.store.arm("space", 1);
     hub.store.let_go("space");

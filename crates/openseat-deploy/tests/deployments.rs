@@ -427,9 +427,16 @@ async fn a_deployment_cut_off_by_a_hub_stop_is_marked_interrupted_at_the_next_st
     // The Hub "dies" while the environment is built: the build never
     // returns to the process that started it.
     hub.backend.hold_prepare(true);
+    let builds = hub.backend.prepares_begun();
     let project = project("sales", "");
     let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_V2)).await;
     hub.until_state(begun.id, DeploymentState::Restoring).await;
+    // The process that "died" still runs here, and writes to the same
+    // log: it is at its build, where it writes nothing more.
+    hub.until("the build to begin", || async {
+        hub.backend.prepares_begun() > builds
+    })
+    .await;
     // What a crash leaves in the data directory.
     let stray_upload = hub
         .layout
