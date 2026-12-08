@@ -210,13 +210,18 @@ struct OwnServer {
     /// Every shared-memory segment and file under `/dev/shm` that a
     /// process of this server was seen with.
     shared_memory: BTreeSet<String>,
+    /// When the server process that runs was started.
+    started_at: u64,
 }
 
 /// The shared memory of the processes `pids`, as the system shows it:
 /// the files under `/dev/shm` that one of them has mapped or that carry
 /// its number in their name, by path, and the System V segments that one
-/// of them made, as `sysv:<id>`.
-fn shared_memory_of(pids: &[u32]) -> BTreeSet<String> {
+/// of them made, as `sysv:<id>`. What is claimed by a number alone, not
+/// by a mapping, must also be no older than `since`, in seconds of the
+/// machine's clock: a process that is gone may have had the same number
+/// and left a file or a segment that is not this server's.
+fn shared_memory_of(pids: &[u32], since: u64) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     for pid in pids {
         let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default();
@@ -234,20 +239,33 @@ fn shared_memory_of(pids: &[u32]) -> BTreeSet<String> {
     {
         let name = entry.file_name().to_string_lossy().into_owned();
         let number = name.rsplit('_').next().and_then(|n| n.parse::<u32>().ok());
-        if name.contains("faketime") && number.is_some_and(|n| pids.contains(&n)) {
+        let changed = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+            .map(|at| at.as_secs());
+        if name.contains("faketime")
+            && number.is_some_and(|n| pids.contains(&n))
+            && changed.is_some_and(|at| at >= since)
+        {
             found.insert(entry.path().display().to_string());
         }
     }
     let segments = std::fs::read_to_string("/proc/sysvipc/shm").unwrap_or_default();
     for line in segments.lines().skip(1) {
         let fields: Vec<&str> = line.split_whitespace().collect();
-        // key, id, permissions, size, the process that made it, ...
-        let (Some(id), Some(maker)) = (fields.get(1), fields.get(4)) else {
+        // key, id, permissions, size, the process that made it, the last
+        // to use it, attached, four ids, three times: the last is when it
+        // was made or last changed.
+        let (Some(id), Some(maker), Some(made)) = (fields.get(1), fields.get(4), fields.get(13))
+        else {
             continue;
         };
         if maker
             .parse::<u32>()
             .is_ok_and(|maker| pids.contains(&maker))
+            && made.parse::<u64>().is_ok_and(|made| made >= since)
         {
             found.insert(format!("sysv:{id}"));
         }
@@ -355,6 +373,10 @@ impl OwnServer {
         }
         // Kept from the first moment, so that a start that fails leaves no
         // server behind.
+        // By the machine's clock, with a second to spare for its grain.
+        self.started_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |now| now.as_secs().saturating_sub(1));
         self.child = Some(command.spawn().expect("the database server starts"));
         let options = self.admin_options("postgres");
         let deadline = Instant::now() + Duration::from_secs(120);
@@ -395,7 +417,7 @@ impl OwnServer {
     /// Notes the shared memory of the server's processes that run now.
     fn look_at_shared_memory(&mut self) {
         if let Some(child) = &self.child {
-            let found = shared_memory_of(&with_children(child.id()));
+            let found = shared_memory_of(&with_children(child.id()), self.started_at);
             self.shared_memory.extend(found);
         }
     }
@@ -483,6 +505,7 @@ impl Database {
             child: None,
             shift: Duration::ZERO,
             shared_memory: BTreeSet::new(),
+            started_at: 0,
         };
         // The directory holds the superuser's password for a moment and
         // the server's key for good: its owner alone enters it.

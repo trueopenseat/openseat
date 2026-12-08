@@ -50,9 +50,11 @@
 //! directory in its command line and fails the test for one it finds.
 //!
 //! **A test that cannot run.** [`can_run`] says whether a test has what
-//! it needs. With `OPENSEAT_REQUIRE_CLUSTER=1` a test that cannot run
-//! fails, whatever it lacks: also when the test program runs as root and
-//! the test is one for an unprivileged user.
+//! it needs. With `OPENSEAT_REQUIRE_CLUSTER=1` a test for an unprivileged
+//! user that cannot run fails, whatever it lacks: also when the test
+//! program runs as root. The one test that needs root is required by
+//! `OPENSEAT_REQUIRE_CLUSTER_ROOT=1` instead: without that variable it
+//! is skipped where it cannot run, as in the `cluster` job of CI.
 
 #![allow(dead_code)]
 
@@ -1212,18 +1214,37 @@ impl Node {
         let deadline = Instant::now() + within;
         loop {
             let mut state = self.state();
-            // While the Hub is still to be seen: what is below it now.
             Self::look(&mut state);
-            let running = state.running.as_mut()?;
-            if let Some(status) = running.child.try_wait().expect("the node's state is read") {
-                state.running = None;
-                return Some(status);
+            if Self::ended(state.running.as_mut()?) {
+                // The last look, before the Hub is collected.
+                Self::look(&mut state);
+                let mut running = state.running.take()?;
+                return Some(running.child.wait().expect("the node's state is read"));
             }
             drop(state);
             if Instant::now() >= deadline {
                 return None;
             }
             std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Whether the Hub has ended, without collecting a Hub that is the
+    /// test's own child: until it is collected its number and its
+    /// session's number are nobody else's, and it starts nothing more. So
+    /// a look that follows finds everything it left, and the session is
+    /// known to be this node's. The caller looks, then collects.
+    fn ended(running: &mut Running) -> bool {
+        match running.hub {
+            Some(hub) if hub.pid == running.child.id() => {
+                Process::read(hub.pid).is_none_or(|now| now.state == 'Z')
+            }
+            // In a namespace: everything there ends with the Hub.
+            _ => running
+                .child
+                .try_wait()
+                .expect("the node's state is read")
+                .is_some(),
         }
     }
 
@@ -1252,16 +1273,36 @@ impl Node {
     /// found is remembered.
     fn look(state: &mut NodeState) -> Vec<Process> {
         let all = Process::all();
-        let hub = state.running.as_ref().and_then(|running| running.hub);
+        // The Hub only while its number is still its own. The Hub of a
+        // node in a namespace is collected by another process, so its
+        // number may be another process's before the test knows that the
+        // Hub has ended; nothing is looked for below such a number, and
+        // no signal follows from it.
+        let hub = state
+            .running
+            .as_ref()
+            .and_then(|running| running.hub)
+            .filter(|hub| {
+                all.iter()
+                    .any(|p| p.identity() == hub.identity() && p.state != 'Z')
+            });
         // A session's number is free for another process once nobody is
-        // in it. The session is this node's while somebody is, and while
-        // its leader, if there is one, is the Hub that led it.
+        // in it. The session is this node's while its leader is the Hub
+        // that led it, or, once that Hub is gone, while somebody is in it
+        // whom an earlier look found: a session that emptied and was made
+        // again under the same number by others is not this node's.
         state.sessions.retain(|session, led_by| {
-            let reused = all
+            let leaders: Vec<&Process> = all.iter().filter(|p| p.pid == *session).collect();
+            if leaders.iter().any(|p| p.started != led_by.started) {
+                return false;
+            }
+            let mut members = all
                 .iter()
-                .any(|p| p.pid == *session && p.started != led_by.started);
-            let members = all.iter().any(|p| p.session == *session && p.state != 'Z');
-            members && !reused
+                .filter(|p| p.session == *session && p.state != 'Z');
+            if leaders.iter().any(|p| p.state != 'Z') {
+                return true;
+            }
+            members.any(|p| state.known.contains(&p.identity()))
         });
         // The Hub that runs is not one of the processes it started, and a
         // process that has ended and waits to be collected is gone.
@@ -1315,12 +1356,7 @@ impl Node {
             hub.signal(Signal::TERM);
         }
         let deadline = Instant::now() + Duration::from_secs(60);
-        while running
-            .child
-            .try_wait()
-            .expect("the node's state is read")
-            .is_none()
-        {
+        while !Self::ended(&mut running) {
             assert!(
                 Instant::now() < deadline,
                 "node {} did not stop on SIGTERM within 60 s:\n{}",
@@ -1329,6 +1365,9 @@ impl Node {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
+        // The last look, before the Hub is collected.
+        Self::look(&mut state);
+        let _ = running.child.wait();
     }
 
     /// Ends the Hub's process alone with `SIGKILL`: nothing is flushed,
@@ -1348,6 +1387,9 @@ impl Node {
             if self.options.pid_namespace {
                 let _ = running.child.kill();
             }
+            // The last look, before the Hub is collected.
+            until(Duration::from_secs(30), || Self::ended(&mut running));
+            Self::look(&mut state);
             let _ = running.child.wait();
         }
     }

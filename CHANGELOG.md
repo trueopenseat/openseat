@@ -9326,3 +9326,24 @@ the harness found places where it reported an effect it did not have.
   the Hub.
 - Not run: this round has not run on a hosted runner. The server of
   the harness's own was run with PostgreSQL 16 only.
+
+### Stage 5, piece 5.2-H: what the review of the C114 round left (C115)
+
+Test code only.
+
+- A look at a node's processes goes below the Hub's number only while
+  that number is still the Hub's, by number and start time. The Hub of
+  a node in a namespace is collected by another process, so its number
+  could pass to a stranger before the test knew of the Hub's end, and
+  the test runs as root there.
+- A session stays a node's while the Hub that led it is there, or,
+  once that Hub is gone, while somebody is in it whom an earlier look
+  found. A Hub that is the test's own child is collected only after a
+  last look, made while its number is still its own.
+- A System V segment or a file of the time-shifting library counts as
+  the harness's server's only when it is no older than that server's
+  start, not by a process number alone.
+- The head of `cluster.rs` says which variable requires the test that
+  needs root.
+- Not taken from the review: a time limit for a relay's write (B4),
+  and reporting a stray process without killing it (B5).

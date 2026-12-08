@@ -12,8 +12,7 @@ list is empty. Decision rows (C…) are in the specification repository,
 
 ## Stage 5: cluster (5.2)
 
-*   Piece 5.2-H (the harness): the C114 round is built; its review is not
-    yet made.
+*   Piece 5.2-H (the harness) is built and reviewed.
 *   Piece 5.2a1 (members in the store): the C113 round is built; its review
     is not yet made.
 *   The Hub does not use the members yet: it joins nothing and holds the
