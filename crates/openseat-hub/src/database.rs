@@ -270,13 +270,19 @@ async fn open_postgres(
                 refuse_on_postgres(data_dir, &config.database, peek.id.as_deref(), settles)
             });
             if let Err(why) = compared {
-                let copying = store
-                    .hub_holder()
-                    .await
-                    .ok()
-                    .flatten()
+                let holder = store.hub_holder().await.ok().flatten();
+                let copying = holder
+                    .as_deref()
                     .is_some_and(|holder| holder.starts_with(crate::db_copy::HOLDER));
                 if !copying {
+                    // A Hub that runs with the marker pending settles it
+                    // only at a start: the command says so (C67(2)).
+                    if let Some(holder) = holder.filter(|_| !settles)
+                        && matches!(moved(data_dir), Ok(Moved::Pending(to))
+                            if to.way == Way::ToSqlite && to.names_table(&config.database))
+                    {
+                        return Err(pending_under_a_hub(data_dir, &holder));
+                    }
                     return Err(why);
                 }
             }
@@ -931,11 +937,14 @@ pub async fn settle_back(
             );
         }
     };
-    let committed = || -> Result<Moved, String> {
-        // A second name of the database in place, left by a rename made
-        // with a hard link (C63(4)). Here a name that cannot be removed
-        // stops the settling: it is a name of the live database.
-        let left = sqlite.remove_copy_beside(&to.file_sha256).map_err(|e| {
+    let committed =
+        || -> Result<Moved, String> {
+            // A second name of the database in place, left by a rename made
+            // with a hard link (C63(4)). Here a name that cannot be removed
+            // stops the settling: it is a name of the live database. A side
+            // file is not: one that cannot be removed is left and named, and
+            // the settling goes on (C67(1)).
+            let left = sqlite.remove_copy_beside_leaving(&to.file_sha256).map_err(|e| {
             with_code(
                 format!(
                     "the copy back's SQLite database is in place, and the copy's file beside \
@@ -949,20 +958,24 @@ pub async fn settle_back(
                 ErrorCode::StorageDatabaseUnavailable,
             )
         })?;
-        other_kept(left);
-        match std::fs::remove_file(&marker) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{} cannot be removed: {e}", marker.display())),
-        }
-        sync_dir(data_dir);
-        tracing::warn!(
-            "{} was pending, and the PostgreSQL database is marked as left by its copy back, \
+            let (left, sides) = left;
+            other_kept(left);
+            for side in &sides {
+                tracing::warn!("{}", side_file_left(side));
+            }
+            match std::fs::remove_file(&marker) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("{} cannot be removed: {e}", marker.display())),
+            }
+            sync_dir(data_dir);
+            tracing::warn!(
+                "{} was pending, and the PostgreSQL database is marked as left by its copy back, \
              with that copy's SQLite database in place: it committed, and the marker is removed",
-            marker.display()
-        );
-        Ok(Moved::No)
-    };
+                marker.display()
+            );
+            Ok(Moved::No)
+        };
     match (std::fs::symlink_metadata(place), &mark) {
         (Err(e), Some(mark)) if e.kind() == std::io::ErrorKind::NotFound => {
             match sqlite.put_in_place_from_beside(&to.file_sha256) {
@@ -1104,6 +1117,44 @@ fn copy_cause(e: openseat_store::copy::CopyError) -> String {
         openseat_store::copy::CopyError::Store(e) => e.to_string(),
         other => other.to_string(),
     }
+}
+
+/// The refusal of a command while a Hub runs on the PostgreSQL database
+/// with the marker of a copy back pending (C65(1), C67(2)). The Hub
+/// started because the copy did not commit, and left the marker because
+/// of what is beside the place. It settles the marker only at a start, so
+/// removing the file is not enough: the Hub must be restarted.
+#[cfg(feature = "postgres")]
+fn pending_under_a_hub(data_dir: &Path, holder: &str) -> String {
+    let beside = beside_place(&data_dir.join("hub.db"));
+    with_code(
+        format!(
+            "{} says that a `db copy` back from this database to SQLite was under way, and a \
+             Hub runs on this database with that marker pending ({holder}). That copy did not \
+             commit; the Hub left the marker because it could not read or remove what the \
+             copy left at {}, and its log says why. The Hub settles the marker only when it \
+             starts. Remove {} and its side files (-journal, -wal, -shm), or what keeps them \
+             from being removed, and then restart the Hub: removing them is not enough while \
+             the Hub runs",
+            data_dir.join(MOVED_MARKER).display(),
+            beside.display(),
+            beside.display()
+        ),
+        ErrorCode::StorageDatabaseMoved,
+    )
+}
+
+/// What is logged for a side file beside the place that a copy back
+/// which committed could not remove (C67(1)).
+#[cfg(feature = "postgres")]
+pub(crate) fn side_file_left(side: &openseat_store::sqlite::copy::SideFileLeft) -> String {
+    format!(
+        "the copy back's SQLite database is in place. A side file an earlier copy left \
+         beside it could not be removed: {}. It is left: it is no part of the database in \
+         place, and nothing reads it. Remove {} when you can",
+        side.why,
+        side.path.display()
+    )
 }
 
 /// What a Hub on PostgreSQL says at each start while the marker of a copy
@@ -1716,12 +1767,16 @@ mod tests {
             .await
             .unwrap();
         for undo in [
+            "DROP TABLE space_placement",
+            "DROP TABLE node_beats",
+            "DROP TABLE nodes",
+            "DELETE FROM schema_migrations WHERE number = 21",
             "DROP TABLE installation",
             "DELETE FROM schema_migrations WHERE number = 20",
         ] {
             sqlx::query(undo).execute(&pool).await.unwrap();
         }
-        pool.close().await;
+        openseat_store::sqlite::close_test_pool(&pool).await;
         let again = opened(&config).await.unwrap();
         assert_eq!(again.store.installation_id().await.unwrap(), id);
         again.finish().await;

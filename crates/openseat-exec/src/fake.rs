@@ -57,6 +57,11 @@ pub enum RunBehaviour {
     Lost,
     /// `start_run` fails with this error.
     StartFails(Error),
+    /// `start_run` fails with this error after the run was started, and
+    /// the backend keeps its record of the start, with the run's end as
+    /// lost, until the run is removed: as the `podman` kind does of a
+    /// start that failed after its mark (C154(1)).
+    StartFailsKept(Error),
     /// The run's unit starts, the kind's check after the start refuses the
     /// runtime with this reason, and the kind stops the unit (C146(4)):
     /// `start_run` answers the refusal marked as such, the run is held
@@ -315,6 +320,8 @@ struct Inner {
     /// How many starts the gate refuses after their wait, as one whose
     /// wait ran out (C151(2)).
     gate_refuses: usize,
+    /// The instance id of each start of a run that was asked for.
+    started_as: Vec<(RunId, InstanceId)>,
     /// Whether a run with no record of its start was surely not started
     /// ([`Backend::start_record_lasts`]).
     start_record_lasts: bool,
@@ -470,6 +477,7 @@ impl FakeBackend {
                 held_waiting: 0,
                 starts_left: 0,
                 gate_refuses: 0,
+                started_as: Vec::new(),
                 start_record_lasts: false,
                 held_stops: false,
                 held_prepares: false,
@@ -1151,6 +1159,17 @@ impl FakeBackend {
         self.lock().gate_refuses = count;
     }
 
+    /// The instance ids under which the starts of a run were asked for,
+    /// in their order.
+    pub fn started_as(&self, run: RunId) -> Vec<InstanceId> {
+        self.lock()
+            .started_as
+            .iter()
+            .filter(|(id, _)| *id == run)
+            .map(|(_, instance)| instance.clone())
+            .collect()
+    }
+
     /// Whether the backend's record of a run's start lasts
     /// ([`Backend::start_record_lasts`]), as the `podman` kind's does
     /// (it does not, by default).
@@ -1735,6 +1754,9 @@ impl Backend for FakeBackend {
         {
             let mut inner = self.lock();
             inner.calls.push(Call::StartRun { run: spec.run_id });
+            inner
+                .started_as
+                .push((spec.run_id, spec.instance_id.clone()));
             // As the `podman` kind's: a unit of an earlier start of the
             // run that was made and never started goes first.
             if inner
@@ -1832,6 +1854,19 @@ impl Backend for FakeBackend {
                     ErrorCode::BackendRuntimeRefused,
                     why,
                 )));
+            }
+            RunBehaviour::StartFailsKept(error) => {
+                inner.started_runs.push(spec.clone());
+                inner.runs.insert(
+                    spec.run_id,
+                    FakeRun {
+                        spec,
+                        status: RunStatus::Lost,
+                        output: FakeOutput::Files(Vec::new()),
+                        finished: None,
+                    },
+                );
+                return Err(error);
             }
             RunBehaviour::StartedThenRefused(why) => {
                 inner.runtime_refusal = Some(why.clone());

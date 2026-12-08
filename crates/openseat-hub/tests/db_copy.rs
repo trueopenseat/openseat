@@ -190,7 +190,7 @@ fn sqlite_counts(hub: &Hub) -> Vec<(&'static str, i64)> {
             let n: i64 = sqlx::query_scalar(&count).fetch_one(&pool).await.unwrap();
             counts.push((table.name, n));
         }
-        pool.close().await;
+        openseat_store::sqlite::close_test_pool(&pool).await;
         counts
     })
 }
@@ -233,7 +233,7 @@ fn on_sqlite(hub: &Hub, statement: &str) {
             .await
             .unwrap();
         sqlx::query(statement).execute(&pool).await.unwrap();
-        pool.close().await;
+        openseat_store::sqlite::close_test_pool(&pool).await;
     });
 }
 
@@ -253,7 +253,7 @@ fn admin_id(hub: &Hub) -> String {
             .fetch_one(&pool)
             .await
             .unwrap();
-        pool.close().await;
+        openseat_store::sqlite::close_test_pool(&pool).await;
         id
     })
 }

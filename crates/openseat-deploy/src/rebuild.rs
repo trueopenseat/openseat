@@ -1123,6 +1123,65 @@ impl<S: Store + 'static> Deployer<S> {
                     true,
                 )
                 .await;
+            // The space was looked at before the deployment was made, and
+            // a person's deployment may have ended in between: the space
+            // then has another active version than the one read above,
+            // and this deployment would put the older bundle over it.
+            // From here on no other deployment of the space can begin, so
+            // the space is read once more. When its active version is
+            // another one, this deployment is asked to stop. A rebuild in
+            // place then looks at the space again, as after a wait for a
+            // deployment; a move takes the end of its cancelled deployment
+            // as it takes any other.
+            //
+            // A read that fails cannot tell, and is taken as another
+            // active version: the deployment is asked to stop on the same
+            // path. Nothing here leaves this function before the
+            // deployment is recorded below, or waited for (C156(3)).
+            if let Ok(deployment) = &created {
+                let same = match inner.store.space(space.id).await {
+                    Ok(now) => now.and_then(|space| space.active_version_id) == Some(active.id),
+                    Err(e) => {
+                        tracing::warn!(
+                            rebuild = %rebuild.id,
+                            space = %space.name,
+                            "the space could not be read again once the rebuild's deployment \
+                             was made: {e}"
+                        );
+                        false
+                    }
+                };
+                if !same {
+                    tracing::info!(
+                        rebuild = %rebuild.id,
+                        space = %space.name,
+                        deployment = %deployment.id,
+                        "the rebuild cancels its deployment: another version of the space \
+                         became active meanwhile, or the space could not be read again"
+                    );
+                    if let Err(e) = self.cancel_deployment(deployment.id).await {
+                        tracing::warn!(
+                            rebuild = %rebuild.id,
+                            deployment = %deployment.id,
+                            "the rebuild's deployment could not be asked to stop: {}",
+                            e.message
+                        );
+                    }
+                    if !self.is_moving(space.id) {
+                        drop(step);
+                        match self.wait_deployment(deployment.id).await {
+                            // Asked too late: the deployment is the
+                            // space's, and the row says so.
+                            Ok(ended) if ended.state == DeploymentState::Succeeded => {
+                                next.deployment_id = Some(deployment.id);
+                                next.state = RebuildSpaceState::Succeeded;
+                                return self.store_rebuild_space(next).await;
+                            }
+                            _ => continue,
+                        }
+                    }
+                }
+            }
             match created {
                 Ok(deployment) => {
                     next.deployment_id = Some(deployment.id);

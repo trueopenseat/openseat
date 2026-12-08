@@ -93,8 +93,16 @@ impl TableSpec {
 
 /// The tables that are not copied: the target's migrations make its own
 /// record of them, and a lease belongs to the database it was taken in
-/// (C50).
-pub const NOT_COPIED: [&str; 2] = ["leases", "schema_migrations"];
+/// (C50). So do the members of a cluster, their heartbeats and where the
+/// instances of a space are placed: the Hubs that start on the target
+/// join it anew.
+pub const NOT_COPIED: [&str; 5] = [
+    "leases",
+    "node_beats",
+    "nodes",
+    "schema_migrations",
+    "space_placement",
+];
 
 /// The longest text a copy takes in an indexed column (C39).
 pub const MAX_INDEXED_BYTES: usize = openseat_types::text::MAX_INDEXED_BYTES;

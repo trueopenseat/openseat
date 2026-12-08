@@ -8861,6 +8861,91 @@ The review found no fault of high severity.
   run again. The kind had deleted the container and the note, so no
   mark is left.
 
+### Tests on slow machines, and a rebuild that met a deployment that had just ended
+
+- Product fault, found through a test that failed on a hosted machine: a
+  rebuild read which version of a space is active, and made its own
+  deployment of that version's bundle a moment later. A person's
+  deployment of the space that ended in between was not seen: the
+  rebuild's deployment was no longer refused, because nothing was in
+  progress any more, and it put the older bundle over the person's new
+  version. Now the rebuild reads the space again once its own deployment
+  exists, when no other deployment of the space can begin. If the active
+  version is another one, it asks its deployment to stop. A rebuild in
+  place then looks at the space again, as it does after it waited for a
+  deployment: the space is skipped, or the new version is rebuilt. A
+  move takes the end of its cancelled deployment as it takes any other.
+  The cancelled deployment stays in the space's list of deployments.
+- Test: `a_deployment_that_ends_between_the_rebuild_s_look_and_its_deployment_is_kept`
+  holds the rebuild between its look and its deployment, lets a person
+  deploy, and asks that the space is skipped and the person's version
+  stays active. It fails without the change each time.
+- The deployer has two additions that only tests use: `run_in_hand`
+  says whether a task of the runner still works on a run, and
+  `runs_in_hand` counts the runs a task of the runner works on.
+- Test faults, none of them a fault of the product:
+  - The helpers that wait for the end of a run returned when the run's
+    end was stored. The runner removes the run from its backend after
+    that. A test that then set how the fake backend answers, cleared or
+    counted its calls, or put files in place could meet that removal.
+    The helpers of all suites are now one, `Hub::run_ended`, which also
+    waits until the run's task has finished. Seen once with the
+    processor throttled, as a removal counted too early in
+    `a_run_whose_removal_is_under_way_is_not_chosen_and_others_are`.
+  - The wait of the tests about runs that are held back moved the clock
+    and waited a fixed number of short pauses. On a slow machine a
+    start was asked for and its refusal not yet stored, and the run was
+    read as `running` where `queued` was expected (seen twice with the
+    processor throttled). The wait now also lasts until the runner has
+    no run in hand that the backend does not run.
+  - A test's hook that waits at an event was called with a lock of the
+    test's event list held, on a thread of the runtime. Another event
+    recorded meanwhile waited for the lock on the runtime's second
+    thread. With both threads held nothing read the database
+    connections, and the test's next read failed after 30 s with "no
+    database connection became free or could be made in time". The hook
+    is now called without the lock, and the one hook that waits tells
+    the runtime so. Test:
+    `a_hook_that_waits_at_an_event_does_not_hold_other_events_or_the_store`
+    fails without the change each time.
+  - The count of the tries of a move that cannot end moved the clock
+    twelve times with a few short pauses each. It now waits for the try
+    that follows each pause.
+  - `each_mail_sent_is_recorded_at_once_so_a_stop_mails_nobody_twice`
+    stopped the look at the outbox after 300 ms of real time, and
+    expected the first mail to be sent by then. With the processor
+    throttled it was not (seen once). The test now stops the look once
+    the second mail is under way.
+
+### Stage 4, piece 4.3-L: the kind keeps its record of a start that failed after the mark (C154)
+
+- On `podman`, a start that fails after the mark of the start was
+  written keeps its note directory. Before, the kind removed the note
+  and the mark itself. A Hub that stopped, or let go of its runs,
+  before it stored the failure then left a run that may have run and
+  that the next Hub ran again with its attempt unused. Now the kind
+  removes the container and the run's directories, keeps the note and
+  the mark, and stores the run's end there as lost once the container's
+  deletion answered. The Hub removes the rest after it stored the end.
+  The same holds when the note cannot be read at that moment, and for a
+  start whose scope could not be noted. This closes the case the C153
+  section named as not closed.
+- A note directory is removed in one step: it is renamed to a name
+  that is no run id, and then removed. A removal that was cut off no
+  longer leaves a mark or an end without its note for a later start of
+  the run to take over.
+- The removal of a run is refused as busy while a start of the same
+  run under the same instance id is under way in this process.
+- A render that is asked once more after a wait at the gate is asked
+  under a new instance id, stored in the run's row first.
+- `docs/upgrade.md` says that an earlier release cannot read the notes
+  of this one, so a way back is taken with no run going.
+- Tests: a Hub stopped between the mark and Podman's answer to the
+  start (the start is held in the fake Podman) reads started and lost;
+  a start that Podman refuses after the mark keeps the note, the mark
+  and the end, and the Hub's removal takes them; a unit test of the
+  one-step removal; the render's test states the new instance id.
+
 ### Stage 5, piece 5.2-H: the cluster harness
 
 Test code and CI only. No behaviour of the Hub changes.
@@ -8929,3 +9014,152 @@ Test code and CI only. No behaviour of the Hub changes.
     does not know; one constant in `cluster.rs` turns it on.
 - Not run: the two CI jobs have not run on a hosted runner. The server
   of the harness's own was run with PostgreSQL 16 only.
+
+### Stage 5, piece 5.1-D2: what the review of the C65 round left (C67)
+
+- A side file beside the place of a copy back's database
+  (`hub.db.copying-journal`, `-wal`, `-shm`) that cannot be removed no
+  longer stops the settling of a copy back that committed. Since C65 it
+  did: the marker stayed pending, and no Hub started on SQLite until an
+  operator removed the file. A side file is no name of the database in
+  place. It is now left, and the log names it; the marker is removed. The
+  copy itself does the same when it removes its file's other name. The
+  copy's file itself, the second name of the database a rename by a hard
+  link leaves, still stops the settling when it cannot be removed. For a
+  copy that did not commit nothing changes: the Hub on PostgreSQL starts
+  and leaves the marker (C65).
+- While a Hub runs on PostgreSQL with the marker of a copy back pending,
+  `rotate-keys` and the backend commands now say that this Hub runs, that
+  it settles the marker only when it starts, and that it must be
+  restarted after `hub.db.copying` and its side files are removed. Before,
+  they said "start the Hub with this configuration", also after the file
+  was gone, while a Hub was running. `docs/postgres.md` says the same.
+- A close of a SQLite database that could not take every connection out
+  within its 10 s, because something still uses one, is now logged with
+  the number of connections it left to the driver's own close. The wait
+  is measured on the clock it sleeps on.
+- A SQLite store that opened its writer and cannot open its readers
+  closes the writer before it answers, as it does after a failed
+  migration. Before, the writer was closed later, after the lock on the
+  database had been given up.
+- Tests:
+  - `a_side_file_that_cannot_be_removed_does_not_stop_the_settling_of_a_committed_copy`
+    (by a rerun and by a Hub) and
+    `a_hub_that_runs_with_the_marker_pending_is_to_be_restarted_and_keeps_the_copy_out`,
+    which also reruns the copy against a Hub that holds the lease: the
+    rerun answers `storage.database_in_use` and changes nothing. Both
+    fail without the change.
+  - `a_store_that_cannot_open_its_readers_closes_its_writer` fails
+    without the change most times (the late close is a race), and
+    `a_close_that_falls_back_says_how_many_connections_it_left`.
+  - The tests' own pools on a SQLite file (ten places in the Hub's
+    tests) are closed as the store's pools are, through
+    `close_test_pool`, before the file is read or a store opens it.
+- A comment that had lost its first line in C65 has it again.
+- The PostgreSQL store is not changed: its advisory locks end with their
+  transactions, and the `hub` lease has a connection of its own that is
+  closed by name.
+
+### Stage 4, piece 4.3-L: a kept record can be found again; a rebuild that cannot take its second look cancels (C156)
+
+- On `podman`, the kind that keeps its note of a start that failed
+  after the mark (C154) now keeps the run's scratch directory too. The
+  sweep of left runs finds runs by that directory. Before, a kept note
+  had none: when the Hub stopped, let go of its runs, or ran out of
+  tries before the removal was done, the note stayed until the space
+  was removed, and a move of the space was refused as busy.
+- No note at all is no record to keep: the failure arm then keeps
+  nothing and stores no end. Before, it could store an end without a
+  note.
+- The removal of a run that has no note also removes what a removal of
+  the note that was cut off left under its other name.
+- The set of backends does not forget the instance of a run's start
+  that failed with its record kept. The runner's stop and removal then
+  reach the backend that holds the note, also for the render of a
+  move's deployment, for which the store still names the source.
+- A rebuild whose read of the space fails after its own deployment was
+  made (C155) treats that as "cannot tell". It cancels the deployment
+  on the same path as for another active version. A rebuild in place
+  waits for it and looks at the space anew; a move records it and is
+  undone by its usual ending. Before, the failed read left the turn
+  with the deployment running, not cancelled and recorded nowhere, and
+  a move begun and not undone.
+- The rebuild's cancellation is written to the Hub's log, and a cancel
+  that fails is logged as a warning.
+- The message of a start whose scope could not be noted says that the
+  run was stopped and removed, not that it was not started.
+- `docs/podman.md` says what an operator sees and does if a note is
+  left. `docs/upgrade.md` says to go back only when `podman-runs` is
+  empty.
+- Tests: the kept record's test states that the scratch directory is
+  there and that the sweep's listing finds the run; a set test that a
+  start failed with its record kept is still found on its backend
+  after many other failed starts; a runner test that a kept record
+  whose removal failed is removed by the next sweep; a rebuild test
+  with the store failing at the second read, in place and for a move.
+  The fake backend has a start that fails with its record kept.
+
+### Stage 5, piece 5.2a1: members in the store
+
+- The store knows the members of a cluster. Migration 21, with the same
+  number on SQLite and on PostgreSQL, adds three tables: `nodes` (one
+  row for each time a node started), `node_beats` (the heartbeat of a
+  member that is not ended) and `space_placement` (one row per space,
+  made when first needed). Nothing reads them in a running Hub yet: a
+  Hub on SQLite or on PostgreSQL behaves as before. Piece 5.2a2 makes
+  the Hub a member.
+- New in the store's interface: `MemberRepo` (join, activate, witness,
+  heartbeat, drain, declare gone, clean, leave, list, remove ended
+  rows, the database's time), and on `LeaseRepo` the leases of members,
+  `hold_lease` and `drop_lease`. On PostgreSQL every time of a member
+  and of such a lease is the server's.
+- A handle of the PostgreSQL store can write "as" a member
+  (`as_member`, and the handle of a `MemberHold`). Each of its writing
+  transactions ends with a read of the member's row, under the
+  member's own advisory lock, and commits only while the member is not
+  ended. Whoever ends a member takes that lock alone, so it waits for
+  the member's transactions that are committing, and every later one
+  commits nothing. A handle "under" a lease (`under`) also reads the
+  lease's row first.
+- `hold_member` joins and holds the member: on PostgreSQL the hold has
+  a connection of its own for the heartbeat, and its handle sends
+  writes only until 20 seconds after the last heartbeat that succeeded
+  was sent. Once a store holds a member, the store's own handle sends
+  no write but a join.
+- A member is ended in one place, whatever ends it: its heartbeat row
+  is deleted and the heartbeat's time is kept in `last_beat_at`. A
+  successor (`join_member` with `succeeds`) takes over the running
+  runs of the earlier member and ends its unfinished deployments in
+  the same transaction. A deployment whose version is already the
+  space's active version is recorded as succeeded; the others fail
+  with `deploy.interrupted`. `clean_member` does the same for a member
+  that was declared gone, and records the event `node.gone` once.
+- A command's take of the `hub` lease (`hold_hub`) now looks at the
+  members. It is refused while a member is not ended and its
+  heartbeat is fresh, naming the nodes. Members with a stale heartbeat
+  it ends itself, and it is then refused, with the time left, until
+  the wait has passed since their last heartbeat. A member that was
+  stopped on purpose does not hold it up; the lease says which runs
+  such a member left. A join is refused while a command holds the
+  lease. With no members the take is as before. `hold_hub_among`
+  takes the node timeout and the wait; `hold_hub` uses 30 seconds and
+  340 seconds.
+- On SQLite the lock on the database file is the fence. A join there
+  ends every other row that is not ended, whatever its name, cleans
+  it, and removes ended rows older than a day. It is never refused.
+- `db copy` leaves out `nodes`, `node_beats` and `space_placement`, as
+  it leaves out leases. An import refuses a target that has a member
+  that is not ended.
+- Tests: the conformance suite has the cases of members, run on both
+  databases; the PostgreSQL tests show the fence, the hold, the
+  leases, the succession and a command's take with the store's race
+  hooks; the kinds table lists every new write method; the pins of
+  SQLite's earlier SQL are unchanged, with new pins for the migration
+  and for `src/sqlite/members.rs`.
+- Tests changed because what they stated is no longer true: the
+  schema's version is 21, and it has 55 tables. The tests that undo
+  migration 20 (SQLite) or 18 (PostgreSQL) to make an older database
+  now undo migration 21 first, and expect 21 in the list of applied
+  migrations.
+- Not in this piece: any change to the Hub, the deployer or the
+  commands. No error code is new.

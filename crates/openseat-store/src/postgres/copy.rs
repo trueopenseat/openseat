@@ -23,6 +23,9 @@ use sqlx::postgres::{PgConnection, PgRow};
 use sqlx::{Connection, Row as _};
 use tokio::sync::mpsc;
 
+/// How many members of a cluster the target has that are not ended.
+const LIVE_MEMBERS: &str = "SELECT count(*) AS n FROM nodes WHERE ended_at IS NULL";
+
 /// Sessions are read-only by default (C58(4)); the copy's transaction
 /// asks to write.
 const BEGIN: &str = "BEGIN READ WRITE";
@@ -77,7 +80,7 @@ impl PgStore {
     /// caller holds the `hub` lease ([`PgStore::hold_hub`]); without it
     /// nothing begins.
     pub async fn begin_import(&self) -> Result<PgImport, CopyError> {
-        if self.inner.fence.server_check().is_none() {
+        if self.fence.server_check().is_none() {
             return Err(CopyError::Refused(format!(
                 "the copy does not hold the target's `{HUB_LEASE}` lease"
             )));
@@ -174,6 +177,18 @@ impl PgImport {
         if other > 0 {
             return Err(not_empty(format!("`leases` has {other} rows of a Hub")));
         }
+        let members: i64 = sql(LIVE_MEMBERS)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(failed)?
+            .try_get("n")
+            .map_err(failed)?;
+        if members > 0 {
+            return Err(CopyError::Refused(format!(
+                "the target has {members} nodes that are not ended: a copy does not go into a \
+                 database that Hubs use. Stop them, or give the copy a new schema"
+            )));
+        }
         let external: Vec<(i64, i64)> = sql(EXTERNAL_IDS)
             .fetch_all(&mut *conn)
             .await
@@ -225,7 +240,7 @@ impl PgImport {
             return Err(e.into());
         }
         let conn = self.conn();
-        match read_lease_for_commit(&store.inner.fence, conn).await {
+        match read_lease_for_commit(&store.fence, conn).await {
             Ok(Some(true)) => {}
             Ok(Some(false)) => {
                 self.rollback().await;
@@ -413,7 +428,7 @@ impl PgStore {
     /// columns must be those of [`crate::copy::TABLES`]. The caller holds
     /// the `hub` lease ([`PgStore::hold_hub`]); without it nothing begins.
     pub async fn begin_export(&self) -> Result<PgExport, CopyError> {
-        if self.inner.fence.server_check().is_none() {
+        if self.fence.server_check().is_none() {
             return Err(CopyError::Refused(format!(
                 "the copy does not hold the source's `{HUB_LEASE}` lease"
             )));

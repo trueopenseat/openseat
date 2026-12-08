@@ -533,6 +533,23 @@ pub enum Leftover {
     OtherKept,
 }
 
+/// A side file beside the place of a copy back's database that could not
+/// be removed, and why (C67(1)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SideFileLeft {
+    pub path: PathBuf,
+    pub why: String,
+}
+
+/// The text of a store's error without the words that say it is one: the
+/// caller's sentence says what could not be done.
+fn store_text(e: StoreError) -> String {
+    match e {
+        StoreError::Unavailable(why) => why,
+        other => other.to_string(),
+    }
+}
+
 /// The place of a new SQLite database that a copy back fills (stage 5,
 /// piece 5.1-D2; C51), held by the lock a Hub takes on it, so that no Hub
 /// opens it until the copy is over.
@@ -724,30 +741,62 @@ impl SqliteTarget {
     /// side files. Side files there without a database are removed too
     /// (C65(3)).
     pub fn remove_copy_beside(&self, sha256: &str) -> Result<Leftover, CopyError> {
+        let (left, sides) = self.remove_copy_beside_leaving(sha256)?;
+        match sides.into_iter().next() {
+            Some(side) => Err(CopyError::Store(StoreError::Unavailable(side.why))),
+            None => Ok(left),
+        }
+    }
+
+    /// As [`SqliteTarget::remove_copy_beside`], for a copy that did
+    /// commit (C67(1)): a side file that cannot be removed is no error. It
+    /// is left and returned, for the caller to name. A side file is not a
+    /// name of the database in place; the copy's file itself still is, and
+    /// an error for it stays one.
+    pub fn remove_copy_beside_leaving(
+        &self,
+        sha256: &str,
+    ) -> Result<(Leftover, Vec<SideFileLeft>), CopyError> {
         let building = self.beside();
+        let sides = || {
+            SIDE_FILES
+                .iter()
+                .filter_map(|suffix| {
+                    let path = beside(&building, suffix);
+                    match remove_if_there(&path) {
+                        Ok(()) => None,
+                        Err(CopyError::Store(e)) => Some(SideFileLeft {
+                            path,
+                            why: store_text(e),
+                        }),
+                        Err(e) => Some(SideFileLeft {
+                            path,
+                            why: e.to_string(),
+                        }),
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
         match std::fs::symlink_metadata(&building) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // Side files without their database are no one's but an
                 // earlier copy's (C65(3)).
-                for suffix in SIDE_FILES {
-                    remove_if_there(&beside(&building, suffix))?;
-                }
-                return Ok(Leftover::None);
+                return Ok((Leftover::None, sides()));
             }
             Err(e) => return Err(unavailable(&building, e)),
-            Ok(meta) if !meta.file_type().is_file() => return Ok(Leftover::OtherKept),
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Ok((Leftover::OtherKept, Vec::new()));
+            }
             Ok(_) => {}
         }
         let sha = file_sha256(&building).map_err(|e| unavailable(&building, e))?;
         if sha != sha256 {
-            return Ok(Leftover::OtherKept);
+            return Ok((Leftover::OtherKept, Vec::new()));
         }
         remove_if_there(&building)?;
-        for suffix in SIDE_FILES {
-            remove_if_there(&beside(&building, suffix))?;
-        }
+        let sides = sides();
         sync_dir(&building);
-        Ok(Leftover::Removed)
+        Ok((Leftover::Removed, sides))
     }
 
     /// Renames the committed file `from` to the path, which must still be
@@ -1079,6 +1128,31 @@ mod tests {
         assert!(!beside(&target.beside(), "-journal").exists());
         assert_eq!(std::fs::read(target.path()).unwrap(), b"the copy's file");
         assert_eq!(std::fs::metadata(target.path()).unwrap().nlink(), 1);
+        // C67(1): a side file that cannot be removed (here a directory of
+        // its name) is an error to the one, and left and named by the
+        // other, without and with the copy's file.
+        let wal = beside(&target.beside(), "-wal");
+        std::fs::create_dir(&wal).unwrap();
+        for with_file in [false, true] {
+            if with_file {
+                std::fs::hard_link(target.path(), target.beside()).unwrap();
+            }
+            let (left, sides) = target.remove_copy_beside_leaving(&sha).unwrap();
+            let expected = if with_file {
+                Leftover::Removed
+            } else {
+                Leftover::None
+            };
+            assert_eq!(left, expected);
+            assert_eq!(sides.len(), 1, "{sides:?}");
+            assert_eq!(sides[0].path, wal);
+            assert!(sides[0].why.contains("cannot be removed"), "{sides:?}");
+            assert!(!target.beside().exists());
+            assert!(wal.is_dir());
+            let e = target.remove_copy_beside(&sha).unwrap_err();
+            assert!(e.to_string().contains("cannot be removed"), "{e}");
+        }
+        std::fs::remove_dir(&wal).unwrap();
         target.release();
     }
 
@@ -1100,6 +1174,7 @@ mod tests {
         drop(second);
     }
 
+    /// C63(6): a lock file that is there with another mode, as an earlier
     /// build made it, is made private when it is opened.
     #[test]
     fn a_lock_file_that_exists_is_made_private() {

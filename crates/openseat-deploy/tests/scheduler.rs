@@ -75,15 +75,7 @@ async fn runs(hub: &Hub, space: SpaceId) -> Vec<Run> {
 }
 
 async fn ended(hub: &Hub, id: RunId) -> Run {
-    for _ in 0..4000 {
-        let run = hub.deployer.run(id).await.unwrap();
-        if run.state.is_terminal() {
-            return run;
-        }
-        hub.clock.advance(Duration::from_millis(500));
-        hub.breathe().await;
-    }
-    panic!("run {id} did not end");
+    hub.run_ended(id).await
 }
 
 async fn tick(hub: &Hub) -> openseat_deploy::TickReport {

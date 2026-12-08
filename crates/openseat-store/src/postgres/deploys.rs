@@ -27,7 +27,7 @@ const VERSION: &str = "SELECT * FROM versions WHERE id = $1";
 const DEPLOYMENT_BUSY: &str = "SELECT EXISTS (SELECT 1 FROM deployments
         WHERE space_id = $1 AND state NOT IN ('succeeded', 'failed', 'cancelled')) AS busy";
 
-fn fault_text(fault: Fault) -> &'static str {
+pub(crate) fn fault_text(fault: Fault) -> &'static str {
     match fault {
         Fault::Caller => "caller",
         Fault::Bundle => "bundle",

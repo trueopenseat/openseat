@@ -59,14 +59,7 @@ async fn tick(hub: &Hub) {
 
 /// Waits, while time passes, until the run is over.
 async fn ended(hub: &Hub, id: RunId) -> Run {
-    for _ in 0..4000 {
-        let run = hub.deployer.run(id).await.unwrap();
-        if run.state.is_terminal() {
-            return run;
-        }
-        tick(hub).await;
-    }
-    panic!("run {id} did not end");
+    hub.run_ended(id).await
 }
 
 async fn until_running(hub: &Hub, id: RunId) -> Run {
@@ -1319,13 +1312,31 @@ fn starts_of(hub: &Hub, id: RunId) -> usize {
         .count()
 }
 
-/// Lets a minute pass, a look of the runner at a time.
+/// Lets a minute pass, a look of the runner at a time, and then lets the
+/// Hub finish what it has in hand, in real time: a start is asked before
+/// its answer is stored, so a run whose start was just refused is still
+/// `running` for a moment, and for a longer one on a slow database. The
+/// Hub has in hand what the backend runs, and nothing more, once it is
+/// done; a test that holds a start or a removal open waits here for the
+/// whole bound and goes on.
 async fn a_while(hub: &Hub) {
     hub.clock.advance(Duration::from_secs(120));
     for _ in 0..20 {
         tick(hub).await;
     }
+    for _ in 0..SETTLE_BREATHS {
+        // A removal the test has paused stays in hand as long as it likes.
+        let held = hub.fake.running_runs().len() + hub.backend.removals_paused();
+        if hub.deployer.runs_in_hand() <= held {
+            return;
+        }
+        hub.breathe().await;
+    }
 }
+
+/// How long [`a_while`] waits for the Hub to finish what it has in hand:
+/// at least ten seconds of real time.
+const SETTLE_BREATHS: usize = 2000;
 
 /// C146(4), C149(1): a run whose unit started before the backend's kind
 /// refused its runtime has run. The kind stops it, and the run is recorded
@@ -1990,8 +2001,9 @@ async fn a_run_whose_removal_is_under_way_is_not_chosen_and_others_are() {
     assert_eq!(starts_of(&hub, run.id), 1, "its removal still goes on");
     assert_eq!(hub.backend.removals_paused(), 1, "and was not cut off");
     // A run of another space is taken as the test, and runs.
+    // Its own removal waits in the pause too: only its end is waited for.
     let beside = request(&hub, other.id).await;
-    let ran = ended(&hub, beside.id).await;
+    let ran = hub.run_end_stored(beside.id).await;
     assert_eq!(ran.state, RunState::Succeeded, "{ran:?}");
     assert_eq!(starts_of(&hub, run.id), 1);
 
@@ -2329,13 +2341,68 @@ async fn a_render_fails_at_once_while_its_backend_refuses_its_runtime() {
     }
 }
 
+/// C156(1), C154(1): a start that failed after the backend had started
+/// the run leaves the backend's record of it, kept until the Hub removes
+/// it. When that removal fails, and its tries in the background run out,
+/// the record is not left for ever: the next sweep of left runs finds
+/// the run by its directory and removes the record through the backend.
+/// The run ends lost, with its attempt used. Mutation caught: the sweep
+/// not asking the backend for a run that is over (the record then stays,
+/// and holds the space's move).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_record_whose_removal_failed_is_removed_by_the_next_sweep() {
+    let hub = Hub::with(with_runs(RunLimits {
+        remove_retries: 0,
+        ..RunLimits::default()
+    }))
+    .await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake
+        .set_run_behaviour(RunBehaviour::StartFailsKept(Error::new(
+            ErrorCode::BackendRuntimeUnavailable,
+            "the run's container was not started",
+        )));
+    hub.fake.fail_run_removals(1);
+    let run = request(&hub, space.id).await;
+    let lost = ended(&hub, run.id).await;
+    assert_eq!(lost.state, RunState::Lost, "{lost:?}");
+    assert_eq!(lost.attempt, 1, "{lost:?}");
+    hub.until("the runner's removal to have failed", || async {
+        removals_of(&hub, run.id) == 1 && !hub.deployer.run_in_hand(run.id)
+    })
+    .await;
+    let target = openseat_exec::RunRef {
+        run_id: run.id,
+        instance_id: lost.instance_id.clone().unwrap(),
+    };
+    assert_eq!(
+        openseat_exec::Backend::run_was_started(&hub.fake, &target).await,
+        Some(true),
+        "the backend still holds its record"
+    );
+    // The `podman` kind keeps the run's directory beside its record
+    // (its own test states that); the fake backend makes none, so the
+    // test puts it there.
+    std::fs::create_dir_all(hub.layout.run_scratch(run.id)).unwrap();
+    let swept = hub.deployer.sweep_runs().await.unwrap();
+    assert_eq!(swept.removed, [run.id], "{swept:?}");
+    assert_eq!(
+        openseat_exec::Backend::run_was_started(&hub.fake, &target).await,
+        Some(false),
+        "the record is removed"
+    );
+    assert!(!hub.layout.run_scratch(run.id).exists());
+}
+
 /// C153(6): a deployment's render whose start waited too long at the
 /// kind's gate, beside the test of untried sources, with no refusal
 /// standing, is asked once more, as a service's candidate is: the
 /// deployment goes on when that start is made. A render answered so
 /// twice fails its deployment with the refusal's own code, and is not
-/// asked a third time. Mutations caught: the render failed at the first
-/// such answer; the render asked without end.
+/// asked a third time. The second asking is under a new instance id,
+/// which the run's row then names (C154(3)). Mutations caught: the
+/// render failed at the first such answer; the render asked without end;
+/// the second asking under the first one's id.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_render_that_waited_too_long_at_the_gate_is_asked_once_more() {
     let hub = Hub::new().await;
@@ -2355,6 +2422,9 @@ async fn a_render_that_waited_too_long_at_the_gate_is_asked_once_more() {
     assert_eq!(run.state, RunState::Succeeded, "{run:?}");
     assert_eq!(run.attempt, 1, "{run:?}");
     assert_eq!(starts_of(&hub, run.id), 2, "asked once more");
+    let asked_as = hub.fake.started_as(run.id);
+    assert_ne!(asked_as[0], asked_as[1], "under a new instance id");
+    assert_eq!(run.instance_id.as_ref(), Some(&asked_as[1]), "{run:?}");
     assert_eq!(
         hub.store.list_runs(space.id, None, 10).await.unwrap().len(),
         1

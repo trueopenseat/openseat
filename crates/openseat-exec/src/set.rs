@@ -1057,6 +1057,7 @@ impl Backends {
         self.check_starting(named).await?;
         require(named, Work::Runs)?;
         let id = spec.instance_id.clone();
+        let run_id = spec.run_id;
         self.node().decide(&id, &named.name);
         let started = match named.backend.start_run(spec).await {
             Ok(started) => started,
@@ -1065,7 +1066,18 @@ impl Backends {
             // still knows where it is.
             Err(e) if crate::error::started_and_refused(&e) => return Err(e),
             Err(e) => {
-                self.node().forget(&id);
+                // A start that failed with its record kept by the kind
+                // (C154(1)) is not forgotten either: the caller's stop
+                // and removal must reach the backend that holds the
+                // record, which for the render of a move's deployment
+                // the store does not name yet (C156(2)).
+                let kept = RunRef {
+                    run_id,
+                    instance_id: id.clone(),
+                };
+                if named.backend.run_was_started(&kept).await != Some(true) {
+                    self.node().forget(&id);
+                }
                 return Err(e);
             }
         };
