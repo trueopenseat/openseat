@@ -111,6 +111,9 @@ impl Backend for Scripted {
     fn runtime_test(&self) -> bool {
         Backend::runtime_test(&self.fake)
     }
+    fn start_record_lasts(&self) -> bool {
+        Backend::start_record_lasts(&self.fake)
+    }
     async fn stop_run(&self, run: &openseat_exec::RunRef, grace: Duration) -> Result<()> {
         Backend::stop_run(&self.fake, run, grace).await
     }

@@ -93,10 +93,12 @@ pub(crate) struct Jobs {
     /// its backend, until this process no longer carries them (C149(1)):
     /// one per backend at a time.
     testing: Mutex<HashMap<RunId, String>>,
-    /// The space and the variant of the run that was last the test of
-    /// each backend: the next test is another's, when another waits
-    /// (C150(5)).
-    last_test: Mutex<HashMap<String, (SpaceId, String)>>,
+    /// When the runs of each space and variant were last the test of
+    /// each backend, in the order of `tests`: the next test is the
+    /// waiting one whose turn was longest ago (C150(5), C151(7)).
+    last_test: Mutex<HashMap<String, Turns>>,
+    /// Counts the test starts.
+    tests: std::sync::atomic::AtomicU64,
     /// Runs that wait again while what their test start left is removed
     /// (C150(1)): none is started meanwhile.
     clearing: Mutex<HashSet<RunId>>,
@@ -106,7 +108,30 @@ pub(crate) struct Jobs {
     pub(crate) refresh: tokio::sync::Mutex<()>,
 }
 
+/// When each space and variant was last the test of a backend, by the
+/// count of tests (C151(7)).
+type Turns = HashMap<(SpaceId, String), u64>;
+
+/// Takes a run out of [`Jobs::clearing`] when it is dropped, however the
+/// removal it stands for ended (C151(6)).
+struct Clearing<'a>(&'a Jobs, RunId);
+
+impl Drop for Clearing<'_> {
+    fn drop(&mut self) {
+        locked(&self.0.clearing).remove(&self.1);
+    }
+}
+
 impl Jobs {
+    /// A run of this space and variant is the test of the backend now.
+    fn tested_now(&self, on: &str, space: SpaceId, variant: &str) {
+        let turn = self.tests.fetch_add(1, Ordering::SeqCst) + 1;
+        locked(&self.last_test)
+            .entry(on.to_owned())
+            .or_default()
+            .insert((space, variant.to_owned()), turn);
+    }
+
     /// Whether this process stopped looking after runs and schedules.
     pub(crate) fn released(&self) -> bool {
         self.released.load(Ordering::SeqCst)
@@ -128,6 +153,7 @@ impl Jobs {
             held_on_refusal: Mutex::new(HashMap::new()),
             testing: Mutex::new(HashMap::new()),
             last_test: Mutex::new(HashMap::new()),
+            tests: std::sync::atomic::AtomicU64::new(0),
             clearing: Mutex::new(HashSet::new()),
             index: OutputIndex::default(),
             refresh: tokio::sync::Mutex::new(()),
@@ -391,6 +417,10 @@ fn start_made_nothing(error: &Error) -> bool {
             Some(openseat_exec::error::Error::Busy(_))
         )
 }
+
+/// How long the one removal of what a test start left may take before
+/// its run can be started again (C151(6)).
+const CLEAR_LIMIT: Duration = Duration::from_secs(60);
 
 /// How long a start that the backend answers busy is asked again, in all.
 const BUSY_START_LIMIT: Duration = Duration::from_secs(600);
@@ -1632,11 +1662,18 @@ impl<S: Store + 'static> Deployer<S> {
         // The backends that refuse their runtime and for which this pass
         // chose the one run that is the test (C149(1)).
         let mut tested: HashSet<String> = HashSet::new();
-        // The test of a refusal is not the run that was the test last,
-        // while another waits (C150(5)): that run is passed over at
-        // first, and taken only when the pass found no other.
-        let mut rotate = true;
-        let mut passed_over: HashSet<String> = HashSet::new();
+        // The test of a refusal goes to each waiting space and variant
+        // in turn (C150(5), C151(7)). The pass first finds, for each
+        // backend that offers a test, every run that could be it, and
+        // starts none of them; it then takes the one whose space and
+        // variant were the test longest ago, or never.
+        // Whether a backend offers a test is read once in a pass: an offer
+        // that comes while the pass looks at the runs would be seen by
+        // the later runs only, and the turn would go to one of those.
+        let mut offered: HashMap<String, bool> = HashMap::new();
+        let mut choosing = true;
+        let mut candidates: HashMap<String, Vec<(SpaceId, String)>> = HashMap::new();
+        let mut picked: HashMap<String, (SpaceId, String)> = HashMap::new();
         loop {
             if total >= usize::try_from(limits.concurrent).unwrap_or(usize::MAX) {
                 return;
@@ -1764,17 +1801,22 @@ impl<S: Store + 'static> Deployer<S> {
                         as_test = room
                             && !tested.contains(on)
                             && !locked(&inner.jobs.testing).values().any(|b| b == on)
-                            && inner.backends.runtime_test(on).unwrap_or(false);
+                            && *offered.entry(on.to_owned()).or_insert_with(|| {
+                                inner.backends.runtime_test(on).unwrap_or(false)
+                            });
                         // Runs of one variant keep their order: the turn
                         // goes to another variant or another space.
-                        if as_test
-                            && rotate
-                            && locked(&inner.jobs.last_test)
-                                .get(on)
-                                .is_some_and(|(s, v)| *s == space && *v == run.variant)
-                        {
-                            passed_over.insert(on.to_owned());
-                            as_test = false;
+                        if as_test {
+                            let key = (space, run.variant.clone());
+                            if choosing {
+                                let found = candidates.entry(on.to_owned()).or_default();
+                                if !found.contains(&key) {
+                                    found.push(key);
+                                }
+                                as_test = false;
+                            } else {
+                                as_test = picked.get(on) == Some(&key);
+                            }
                         }
                         if !as_test {
                             if locked(&inner.jobs.held_on_refusal)
@@ -1818,9 +1860,6 @@ impl<S: Store + 'static> Deployer<S> {
                 if full.contains(&budget) {
                     continue;
                 }
-                if let Some(on) = &test_of {
-                    tested.insert(on.clone());
-                }
                 let Some(reservation) = inner.dispatcher.reserve_run(
                     budget_of(&context.version),
                     context.settings.memory.as_bytes(),
@@ -1828,6 +1867,10 @@ impl<S: Store + 'static> Deployer<S> {
                     full.insert(budget);
                     continue;
                 };
+                // Only a run that is started spends the pass's test.
+                if let Some(on) = &test_of {
+                    tested.insert(on.clone());
+                }
                 waiting.remove(at);
                 let mut next = run.clone();
                 next.state = RunState::Running;
@@ -1844,8 +1887,7 @@ impl<S: Store + 'static> Deployer<S> {
                                 "the run is started as the test of its backend's refusal of \
                                  its runtime; the other runs of the backend wait"
                             );
-                            locked(&inner.jobs.last_test)
-                                .insert(on.clone(), (space, stored.variant.clone()));
+                            inner.jobs.tested_now(&on, space, &stored.variant);
                             locked(&inner.jobs.testing).insert(stored.id, on);
                         }
                         total += 1;
@@ -1867,10 +1909,20 @@ impl<S: Store + 'static> Deployer<S> {
                 }
             }
             if !started {
-                // No other run was there to be the test of a backend:
-                // the one that was the test last is taken again.
-                if rotate && passed_over.iter().any(|on| !tested.contains(on)) {
-                    rotate = false;
+                // Every run that could be a backend's test was found:
+                // the one whose turn was longest ago is taken.
+                if choosing && !candidates.is_empty() {
+                    choosing = false;
+                    let last = locked(&inner.jobs.last_test);
+                    for (on, found) in candidates.drain() {
+                        let turns = last.get(&on);
+                        if let Some(key) = found
+                            .into_iter()
+                            .min_by_key(|key| turns.and_then(|t| t.get(key)).copied().unwrap_or(0))
+                        {
+                            picked.insert(on, key);
+                        }
+                    }
                     continue;
                 }
                 return;
@@ -1954,6 +2006,60 @@ impl<S: Store + 'static> Deployer<S> {
             }
         }
         false
+    }
+
+    /// [`Self::wait_again`], and this task's giving the run up, in one
+    /// step with the scheduler's passes: once the run is `queued` a pass
+    /// may start it again, and this task must then hold nothing of it.
+    /// `None` when the run does not wait again. With `clearing`, the run
+    /// is not chosen until the guard returned is dropped (C150(1),
+    /// C151(6)).
+    async fn requeue(&self, run: &Run, clearing: bool) -> Option<Option<Clearing<'_>>> {
+        let jobs = &self.inner.jobs;
+        let _admitted = jobs.admit.lock().await;
+        if !self.wait_again(run).await {
+            return None;
+        }
+        let clearing = clearing.then(|| {
+            locked(&jobs.clearing).insert(run.id);
+            Clearing(jobs, run.id)
+        });
+        locked(&jobs.testing).remove(&run.id);
+        locked(&jobs.watched).remove(&run.id);
+        Some(clearing)
+    }
+
+    /// Removes what the test start of a run that waits again left
+    /// (C150(1)), in one try and none in the background: the run may
+    /// start again once this has returned, and what a removal that
+    /// failed left, or a Hub that stopped here, the kind removes at that
+    /// start. The try has a time limit, and a removal that breaks off is
+    /// only said: the run is never kept from starting for it (C151(6)).
+    async fn remove_test_start(&self, run: &Run, target: &RunRef) {
+        let inner = &self.inner;
+        if inner.jobs.released() {
+            return;
+        }
+        let mut removal = {
+            let (backends, target) = (inner.backends.clone(), target.clone());
+            tokio::spawn(async move { backends.remove_run(&target).await })
+        };
+        let why = tokio::select! {
+            ended = &mut removal => match ended {
+                Ok(Ok(())) => return,
+                Ok(Err(left)) => left.message,
+                Err(broke) => format!("the removal broke off: {broke}"),
+            },
+            () = inner.clock.sleep(CLEAR_LIMIT) => {
+                removal.abort();
+                format!("no answer within {} seconds", CLEAR_LIMIT.as_secs())
+            }
+        };
+        tracing::warn!(
+            run = %run.id,
+            "what the run's test start left was not removed; its next start removes it \
+             first: {why}"
+        );
     }
 
     /// Starts a run, if it is fresh, waits for it to end and records how.
@@ -2098,52 +2204,41 @@ impl<S: Store + 'static> Deployer<S> {
             if test && let Ok(on) = backend_of(&context.version) {
                 // Also a test the scheduler did not choose, of sources
                 // that were untried (C150(3), (5)).
-                locked(&inner.jobs.last_test)
-                    .insert(on.to_owned(), (run.space_id, run.variant.clone()));
+                inner.jobs.tested_now(on, run.space_id, &run.variant);
             }
             if !render && (test || openseat_exec::error::refused_for_runtime(&error)) {
-                // Stored and given up in one step with the scheduler's
-                // passes: from here on this task touches nothing of the
-                // run but what its own start left, and the run is not
-                // started again before that is removed (C150(1)).
-                let again = {
-                    let _admitted = inner.jobs.admit.lock().await;
-                    let again = self.wait_again(&run).await;
-                    if again {
-                        if test {
-                            locked(&inner.jobs.clearing).insert(run.id);
-                        }
-                        locked(&inner.jobs.testing).remove(&run.id);
-                        locked(&inner.jobs.watched).remove(&run.id);
-                    }
-                    again
-                };
-                if again {
+                // From here on this task touches nothing of the run but
+                // what its own start left, and the run is not started
+                // again before that is removed (C150(1)).
+                if let Some(clearing) = self.requeue(&run, test).await {
                     tracing::info!(
                         run = %run.id,
                         "the run's start was refused and left nothing started; the run waits \
                          again, with its attempt unused: {}",
                         error.message
                     );
-                    if test {
-                        // One try, and none in the background: the run
-                        // may start again once this has answered, and
-                        // what a removal that failed left, or a Hub that
-                        // stopped here, the kind removes at that start.
-                        if !inner.jobs.released()
-                            && let Err(left) = inner.backends.remove_run(&target).await
-                        {
-                            tracing::warn!(
-                                run = %run.id,
-                                "what the run's test start left was not removed; its next \
-                                 start removes it first: {}",
-                                left.message
-                            );
-                        }
-                        locked(&inner.jobs.clearing).remove(&run.id);
+                    if clearing.is_some() {
+                        self.remove_test_start(&run, &target).await;
                     }
+                    drop(clearing);
+                    inner.jobs.wake.notify_one();
                     return Some(Carried::WaitsAgain);
                 }
+            }
+            // What an earlier start of the run left could not be removed
+            // for the whole time a busy start is asked again: nothing
+            // was made, and the run waits again, not lost (C151(5)).
+            if !render
+                && openseat_exec::error::busy_with_earlier_try(&error)
+                && self.requeue(&run, false).await.is_some()
+            {
+                tracing::warn!(
+                    run = %run.id,
+                    "the run waits again, with its attempt unused: its start could not remove \
+                     what an earlier start of it left, and is asked again: {}",
+                    error.message
+                );
+                return Some(Carried::WaitsAgain);
             }
             if openseat_exec::error::started_and_refused(&error) {
                 let ending = Ending {
@@ -2350,6 +2445,27 @@ impl<S: Store + 'static> Deployer<S> {
         } else {
             None
         };
+        // On a backend whose record of a start lasts, a run with neither
+        // the record nor a unit was not started: the Hub that stored it
+        // as running stopped before the backend made anything, or while
+        // the start waited. Nothing of it runs, and it waits again with
+        // its attempt (C151(3)). The record goes only at `remove_run`,
+        // which every path here asks for after the run's end is stored,
+        // or after the run was stored as waiting again.
+        if asked == Some(false)
+            && !cancelled
+            && !matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
+            && matches!(inner.backends.start_record_lasts(&target).await, Ok(true))
+            && self.requeue(&run, false).await.is_some()
+        {
+            tracing::info!(
+                run = %run.id,
+                "a run this Hub took up at its start was never started: its backend has \
+                 neither a record of its start nor a unit; it waits again, with its attempt \
+                 unused"
+            );
+            return Some(Carried::WaitsAgain);
+        }
         let finished = if keep {
             // A fault of finishing is the Hub's, and is tried again (R3).
             match self.finish_kept(&run, &target, &log).await {
@@ -2522,11 +2638,22 @@ impl<S: Store + 'static> Deployer<S> {
                         Some(openseat_exec::error::Error::Busy(_))
                     ) && self.now() < until =>
                 {
-                    tracing::info!(
-                        run = %run.id,
-                        "the backend is busy; the run's start is asked again: {}",
-                        error.message
-                    );
+                    // What an earlier start left is the Hub's own to
+                    // remove: said at each try where an operator reads
+                    // (C151(5)).
+                    if openseat_exec::error::busy_with_earlier_try(&error) {
+                        tracing::warn!(
+                            run = %run.id,
+                            "the run's start is asked again: {}",
+                            error.message
+                        );
+                    } else {
+                        tracing::info!(
+                            run = %run.id,
+                            "the backend is busy; the run's start is asked again: {}",
+                            error.message
+                        );
+                    }
                     inner.clock.sleep(wait).await;
                     if inner.jobs.released() || self.is_cancelled(run.id).await {
                         return Err(error);

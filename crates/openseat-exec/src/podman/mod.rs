@@ -28,3 +28,7 @@ pub mod transfer;
 pub mod trees;
 
 pub use kind::PodmanBackend;
+
+/// How long a start waits, while the sources of liveness are untried,
+/// for the start that tests them on its container (C151(2)).
+pub const GATE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);

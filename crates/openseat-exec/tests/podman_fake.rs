@@ -229,6 +229,10 @@ struct Knobs {
     /// A look at this image reference answers what it found only after so
     /// many milliseconds (C148(3)).
     inspect_reply_delay: Option<(String, u64)>,
+    /// Gates: a `start`, a `stop` or a `kill` of a container is done only
+    /// once its entry, as `start <name>`, is taken away, and is answered
+    /// only once its entry `after start <name>` is (C151(9)).
+    ops_held: Vec<String>,
     /// A run's container has ended already when its start answers, and
     /// its inspect, as Podman's of an ended container, names no conmon pid
     /// and no cgroup.
@@ -304,6 +308,7 @@ impl Default for Knobs {
             tag_delay: None,
             untag_delay: None,
             inspect_reply_delay: None,
+            ops_held: Vec::new(),
             run_inspect_fails_at: 0,
             running_run_inspects: 0,
             no_proofs_for: Vec::new(),
@@ -935,6 +940,25 @@ impl Fake {
                             .to_owned()
                     };
                     let not_found = (404, br#"{"message":"no such container"}"#.to_vec());
+                    let mut held_after: Option<String> = None;
+                    if let Some(op) = ["start", "stop", "kill"]
+                        .into_iter()
+                        .find(|op| path.ends_with(&format!("/{op}")))
+                    {
+                        let name = {
+                            let world = world.lock().unwrap();
+                            world
+                                .find(&id_of(&path))
+                                .and_then(|id| world.alive.get(&id).map(|c| c.name.clone()))
+                        };
+                        if let Some(name) = name {
+                            let gate = format!("{op} {name}");
+                            while knobs.lock().unwrap().ops_held.contains(&gate) {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                            held_after = Some(format!("after {op} {name}"));
+                        }
+                    }
                     if let Some((slow, ms)) = &knobs_now.tag_delay
                         && path.ends_with("/tag")
                         && percent_decode(path.trim_start_matches("/images/")).strip_suffix("/tag")
@@ -1704,6 +1728,11 @@ impl Fake {
                     {
                         tokio::time::sleep(Duration::from_millis(*ms)).await;
                     }
+                    if let Some(gate) = held_after {
+                        while knobs.lock().unwrap().ops_held.contains(&gate) {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    }
                     answer(&mut stream, status, out).await;
                 });
             }
@@ -2007,6 +2036,7 @@ impl Place {
                 };
                 std::net::TcpListener::bind((at, 0))
             }),
+            gate_wait: openseat_exec::podman::GATE_WAIT,
         };
         let layout = Layout::new(r.join("hub-data"), r.join("hub-run"));
         let settings = Settings {
@@ -3827,20 +3857,58 @@ async fn a_refusal_is_tried_on_what_runs() {
     assert_eq!(running_of(&place), [kept_name]);
 }
 
-/// [C149(3), C150(3)] A start that was already past the gate (a source
-/// had seen a container when it was asked for), and whose container
-/// starts after the sources were tried anew and a test start stored that
-/// no source sees, is under the refusal too: its container is stopped,
-/// and the run is answered as one that started and was stopped
-/// (C146(4)), not as the test. Mutation caught: the start answered
-/// without a look at the stored verdict (its container ran on, and its
-/// loss could not be seen).
+/// Waits until `done`, as long as a loaded machine may need.
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let asked = std::time::Instant::now();
+    while !done() {
+        assert!(asked.elapsed() < Duration::from_secs(20), "{what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A place whose calls of the API have 30 seconds: for a test that holds
+/// a call at a gate, so that no step of it depends on the call's limit.
+fn patient() -> Place {
+    let mut place = Place::new();
+    place.settings.podman.api_timeout = openseat_types::units::Duration::from_secs(30);
+    place
+}
+
+/// Whether Podman reports the container `name` running.
+fn runs(place: &Place, name: &str) -> bool {
+    place
+        .fake
+        .id_of(name)
+        .and_then(|id| place.fake.status_of(&id))
+        .as_deref()
+        == Some("running")
+}
+
+/// Whether the kind asked Podman for the operation `op` (`init`, `start`,
+/// `kill`) on the container `name`, by its id or by its name.
+fn asked_to(place: &Place, name: &str, op: &str) -> bool {
+    place.fake.id_of(name).is_some_and(|id| {
+        let calls = place.fake.calls();
+        calls.contains(&format!("POST /containers/{id}/{op}"))
+            || calls.contains(&format!("POST /containers/{name}/{op}"))
+    })
+}
+
+/// [C149(3), C150(3), C151(1)] A start that was already past the gate (a
+/// source had seen a container when its container was to be started),
+/// and whose container starts after the sources were tried anew and a
+/// test start stored that no source sees, is under the refusal too: its
+/// container is stopped, and the run is answered as one that started and
+/// was stopped (C146(4)), not as the test. The late start is held at a
+/// gate of the fake runtime, not by a delay. Mutation caught: the start
+/// answered without a look at the stored verdict (its container ran on,
+/// and its loss could not be seen).
 #[tokio::test]
 async fn a_start_that_finds_the_refusal_stored_by_another_is_stopped() {
     if as_root() {
         return;
     }
-    let place = Place::new();
+    let place = patient();
     let (backend, last) = untested_with_record(&place).await;
     let backend = Arc::new(backend);
     // A run is seen: a start is like any other from now on.
@@ -3851,22 +3919,8 @@ async fn a_start_that_finds_the_refusal_stored_by_another_is_stopped() {
     let note = backend.capabilities().note.unwrap_or_default();
     assert!(note.contains("decided from: "), "{note}");
     hide_sources(&place);
-    // The late start passes the gate, and waits for the look at its
-    // image.
-    place
-        .fake
-        .set(|k| k.inspect_reply_delay = Some((IMAGE_REF.to_owned(), 1800)));
-    let looks = |place: &Place| {
-        place
-            .fake
-            .calls()
-            .iter()
-            .filter(|c| {
-                c.starts_with("GET /images/") && c.ends_with("/json") && *c != "GET /images/json"
-            })
-            .count()
-    };
-    let before = looks(&place);
+    // The late start passes the gate, and Podman is slow to start its
+    // container.
     let late = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
     let (late_name, late_run) = (
         container_name(&late.instance_id),
@@ -3875,16 +3929,17 @@ async fn a_start_that_finds_the_refusal_stored_by_another_is_stopped() {
             instance_id: late.instance_id.clone(),
         },
     );
+    place
+        .fake
+        .set(|k| k.ops_held = vec![format!("start {late_name}")]);
     let starting = {
         let backend = Arc::clone(&backend);
         tokio::spawn(async move { backend.start_run(late).await })
     };
-    let asked = std::time::Instant::now();
-    while looks(&place) == before {
-        assert!(asked.elapsed() < Duration::from_secs(10));
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    place.fake.set(|k| k.inspect_reply_delay = None);
+    until("the late start to ask for its container's start", || {
+        asked_to(&place, &late_name, "start")
+    })
+    .await;
     // Meanwhile the sources are untried again, and the next start is
     // their test: it stores that no source sees.
     untried_again(&backend, &last).await;
@@ -3898,6 +3953,7 @@ async fn a_start_that_finds_the_refusal_stored_by_another_is_stopped() {
     assert!(backend.runtime_refusal().is_some());
     backend.remove_run(&first_run).await.unwrap();
     assert!(!starting.is_finished(), "the late start still waits");
+    place.fake.set(|k| k.ops_held.clear());
     let e = starting.await.unwrap().unwrap_err();
     assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
     assert!(openseat_exec::error::started_and_refused(&e), "{e}");
@@ -4018,14 +4074,18 @@ async fn the_next_hub_starts_a_run_whose_test_start_was_left_behind() {
     assert_eq!(running_of(&place), [container_name(&again.instance_id)]);
 }
 
-/// [C150(3)] While the sources of liveness are untried, one start goes
-/// through as their test and a start beside it waits. When the first is
-/// not seen, the second is refused before it made anything, marked as
-/// one that left nothing started: its run waits, and is not stopped and
+/// [C150(3), C151(1)] While the sources of liveness are untried, one
+/// container at a time is started and tested, and a start beside it
+/// waits just before its own container's start: what comes before is
+/// made beside the first. When the first is not seen, the second is
+/// refused, marked as one that left nothing started, and its container,
+/// never started, is deleted: its run waits, and is not stopped and
 /// charged. When the first is seen, the second starts like any other.
-/// Mutations caught: the second start let through beside the first (it
-/// is then stopped, and its run has used an attempt); the second refused
-/// though the first was seen.
+/// The first is held by its proofs, which the fake runtime withholds
+/// until the test lets them show. Mutations caught: the second start let
+/// through beside the first (it is then stopped, and its run has used an
+/// attempt); the second refused though the first was seen; the gate
+/// taken before the start prepared anything.
 #[tokio::test]
 async fn a_start_beside_the_test_of_untried_sources_waits_for_it() {
     if as_root() {
@@ -4039,48 +4099,37 @@ async fn a_start_beside_the_test_of_untried_sources_waits_for_it() {
         } else {
             place.fake.set(|k| k.run_exits = None);
         }
-        // The first start passes the gate, and waits for the look at
-        // its image.
+        // The first start's container runs, and is being tested.
+        let first_spec = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+        let first_name = container_name(&first_spec.instance_id);
         place
             .fake
-            .set(|k| k.inspect_reply_delay = Some((IMAGE_REF.to_owned(), 1200)));
-        let looks = |place: &Place| {
-            place
-                .fake
-                .calls()
-                .iter()
-                .filter(|c| {
-                    c.starts_with("GET /images/")
-                        && c.ends_with("/json")
-                        && *c != "GET /images/json"
-                })
-                .count()
-        };
-        let before = looks(&place);
+            .set(|k| k.no_proofs_for = vec![first_name.clone()]);
         let first = {
-            let (backend, spec) = (
-                Arc::clone(&backend),
-                run_spec(&place, &["/bin/sh", "-c", "sleep 600"]),
-            );
-            tokio::spawn(async move { backend.start_run(spec).await })
+            let backend = Arc::clone(&backend);
+            tokio::spawn(async move { backend.start_run(first_spec).await })
         };
-        let asked = std::time::Instant::now();
-        while looks(&place) == before {
-            assert!(asked.elapsed() < Duration::from_secs(10));
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        place.fake.set(|k| k.inspect_reply_delay = None);
-        // The second start waits at the gate: it asks Podman nothing
-        // about its image while the first is the test.
+        until("the first container to run", || runs(&place, &first_name)).await;
+        // The second start makes its container beside the first, and
+        // waits before it starts it.
         let second_spec = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
         let second_name = container_name(&second_spec.instance_id);
         let second = {
             let backend = Arc::clone(&backend);
             tokio::spawn(async move { backend.start_run(second_spec).await })
         };
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        until("the second container to be made", || {
+            asked_to(&place, &second_name, "init")
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!second.is_finished(), "the second start waits");
-        assert_eq!(looks(&place), before + 1, "and has made nothing");
+        assert!(
+            !asked_to(&place, &second_name, "start"),
+            "its container is not started beside the test"
+        );
+        // The first container's proofs show: the verdict.
+        place.fake.set(|k| k.no_proofs_for.clear());
         let first = first.await.unwrap();
         let second = second.await.unwrap();
         if hidden {
@@ -4091,7 +4140,7 @@ async fn a_start_beside_the_test_of_untried_sources_waits_for_it() {
             assert!(openseat_exec::error::refused_for_runtime(&e), "{e}");
             assert!(openseat_exec::error::refused_before_start(&e), "{e}");
             assert!(!openseat_exec::error::started_and_refused(&e), "{e}");
-            assert!(place.fake.id_of(&second_name).is_none(), "nothing made");
+            assert!(place.fake.id_of(&second_name).is_none(), "nothing left");
             assert!(running_of(&place).is_empty(), "{:?}", running_of(&place));
         } else {
             first.expect("the test start is seen");
@@ -4113,58 +4162,167 @@ async fn a_start_that_waited_is_the_next_test_of_untried_sources() {
     }
     let place = Place::new();
     let backend = Arc::new(untested(&place).await);
-    place.fake.set(|k| {
-        k.run_ended_at_start = true;
-        k.run_exits = Some(0);
-        k.inspect_reply_delay = Some((IMAGE_REF.to_owned(), 1200));
-    });
-    let looks = |place: &Place| {
-        place
-            .fake
-            .calls()
-            .iter()
-            .filter(|c| {
-                c.starts_with("GET /images/") && c.ends_with("/json") && *c != "GET /images/json"
-            })
-            .count()
-    };
-    let before = looks(&place);
+    place.fake.set(|k| k.run_exits = None);
+    let first_spec = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    let first_name = container_name(&first_spec.instance_id);
+    place
+        .fake
+        .set(|k| k.no_proofs_for = vec![first_name.clone()]);
     let first = {
-        let (backend, spec) = (
-            Arc::clone(&backend),
-            run_spec(&place, &["/bin/sh", "-c", "true"]),
-        );
-        tokio::spawn(async move { backend.start_run(spec).await })
+        let backend = Arc::clone(&backend);
+        tokio::spawn(async move { backend.start_run(first_spec).await })
     };
-    let asked = std::time::Instant::now();
-    while looks(&place) == before {
-        assert!(asked.elapsed() < Duration::from_secs(10));
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    place.fake.set(|k| k.inspect_reply_delay = None);
+    until("the first container to run", || runs(&place, &first_name)).await;
+    let second_spec = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    let second_name = container_name(&second_spec.instance_id);
     let second = {
-        let (backend, spec) = (
-            Arc::clone(&backend),
-            run_spec(&place, &["/bin/sh", "-c", "sleep 600"]),
-        );
-        tokio::spawn(async move { backend.start_run(spec).await })
+        let backend = Arc::clone(&backend);
+        tokio::spawn(async move { backend.start_run(second_spec).await })
     };
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until("the second container to be made", || {
+        asked_to(&place, &second_name, "init")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!second.is_finished(), "the second start waits");
+    // The first container ends before it was tested: nothing is decided.
+    place.fake.end(&first_name, 0);
     first
         .await
         .unwrap()
         .expect("a run that ended at once has started");
-    let note = backend.capabilities().note.unwrap_or_default();
-    assert!(!note.contains("decided from"), "still untried: {note}");
-    // The second start's container runs on, and is tested.
-    place.fake.set(|k| {
-        k.run_ended_at_start = false;
-        k.run_exits = None;
-    });
+    // The second start's container is started, and tested.
     second.await.unwrap().expect("the next test is seen");
+    assert!(runs(&place, &second_name));
     let note = backend.capabilities().note.unwrap_or_default();
     assert!(note.contains("decided from: "), "{note}");
+}
+
+/// [C151(2)] The wait before a container's start is bounded. A run and
+/// an instance that waited that long for the test of untried sources are
+/// refused with the kind's refusal of its runtime, marked as one that
+/// left nothing started: the container each had made is deleted, a run
+/// so answered waits again with its attempt, and an instance's start is
+/// no crash. The backend refuses nothing for it, and both start once the
+/// test is over. Mutations caught: the wait without a bound (an instance
+/// then meets its own start's time limit, and is counted a crash); the
+/// answer unmarked; the container that was made left behind.
+#[tokio::test]
+async fn a_start_that_waited_past_the_bound_is_refused_and_leaves_nothing() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    place.host.gate_wait = Duration::from_millis(300);
+    let backend = Arc::new(untested(&place).await);
+    place.fake.set(|k| k.run_exits = None);
+    let first_spec = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    let first_name = container_name(&first_spec.instance_id);
+    place
+        .fake
+        .set(|k| k.no_proofs_for = vec![first_name.clone()]);
+    let first = {
+        let backend = Arc::clone(&backend);
+        tokio::spawn(async move { backend.start_run(first_spec).await })
+    };
+    until("the first container to run", || runs(&place, &first_name)).await;
+
+    let run = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    let run_name = container_name(&run.instance_id);
+    let e = backend.start_run(run.clone()).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    assert!(openseat_exec::error::refused_for_runtime(&e), "{e}");
+    assert!(openseat_exec::error::refused_before_start(&e), "{e}");
+    assert!(!openseat_exec::error::started_and_refused(&e), "{e}");
+    assert!(e.message.contains("waited"), "{e}");
+    assert!(place.fake.id_of(&run_name).is_none(), "nothing left");
+
+    let instance = place.spec(Network::Deny);
+    let instance_name = container_name(&instance.instance_id);
+    let e = backend.start(instance.clone()).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    assert!(openseat_exec::error::refused_for_runtime(&e), "{e}");
+    assert!(openseat_exec::error::refused_before_start(&e), "{e}");
+    assert!(e.message.contains("waited"), "{e}");
+    assert!(place.fake.id_of(&instance_name).is_none(), "nothing left");
+    // No refusal stands for it.
+    assert!(backend.runtime_refusal().is_none());
+    assert!(!first.is_finished(), "the test is still under way");
+
+    // The test is over, and seen: the same run and instance start.
+    place.fake.set(|k| k.no_proofs_for.clear());
+    first.await.unwrap().expect("the test start is seen");
+    backend.start_run(run).await.expect("the run starts");
+    backend.start(instance).await.expect("the instance starts");
+    assert!(runs(&place, &run_name));
+    assert!(runs(&place, &instance_name));
+}
+
+/// [C151(4)] A test start that gave its verdict does not hand the test
+/// on when it ends. The first test start is not seen, and Podman is slow
+/// to answer its kill; a try of the refusal finds nothing running and
+/// offers the test, and a second start takes it. When the first start
+/// then ends, the test stays the second's: no third start is let
+/// through beside it. Mutation caught: the guard of the first start
+/// giving back a test that was no longer its own.
+#[tokio::test]
+async fn a_test_that_gave_its_verdict_does_not_hand_the_test_on() {
+    if as_root() {
+        return;
+    }
+    let place = patient();
+    let backend = Arc::new(untested(&place).await);
+    hide_sources(&place);
+    let first_spec = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    let first_name = container_name(&first_spec.instance_id);
+    let second_spec = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    let second_name = container_name(&second_spec.instance_id);
+    place.fake.set(|k| {
+        k.ops_held = vec![
+            format!("after kill {first_name}"),
+            format!("start {second_name}"),
+        ];
+    });
+    let first = {
+        let backend = Arc::clone(&backend);
+        tokio::spawn(async move { backend.start_run(first_spec).await })
+    };
+    until("the first container to be stopped", || {
+        asked_to(&place, &first_name, "kill") && !runs(&place, &first_name)
+    })
+    .await;
+    assert!(backend.runtime_refusal().is_some(), "the verdict is given");
+    // A try with nothing running offers the test; the second start
+    // takes it.
+    backend.retry_runtime().await.unwrap();
+    assert!(backend.runtime_test());
+    let second = {
+        let backend = Arc::clone(&backend);
+        tokio::spawn(async move { backend.start_run(second_spec).await })
+    };
+    until("the second start to ask for its container's start", || {
+        asked_to(&place, &second_name, "start")
+    })
+    .await;
+    assert!(!backend.runtime_test());
+    // The first start ends now.
+    place
+        .fake
+        .set(|k| k.ops_held.retain(|gate| !gate.starts_with("after kill")));
+    let e = first.await.unwrap().unwrap_err();
+    assert!(openseat_exec::error::test_start_refused(&e), "{e}");
+    assert!(!backend.runtime_test(), "the test is the second start's");
+    let made = place.fake.alive_names().len();
+    let third = backend
+        .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
+        .await
+        .unwrap_err();
+    assert!(openseat_exec::error::refused_for_runtime(&third), "{third}");
+    assert_eq!(place.fake.alive_names().len(), made);
+    assert!(!second.is_finished());
+    place.fake.set(|k| k.ops_held.clear());
+    let e = second.await.unwrap().unwrap_err();
+    assert!(openseat_exec::error::test_start_refused(&e), "{e}");
 }
 
 /// [C150(4)] A test start of a refusal that fails before its container
@@ -4249,21 +4407,22 @@ async fn a_look_that_fails_while_the_sources_are_tested_refuses_nothing() {
     assert!(note.contains("decided from: "), "{note}");
 }
 
-/// [C147(5), C150(3)] A verdict on the sources of liveness that one start
-/// stored is not replaced by a concurrent start's. While the sources are
-/// untried one start at a time tests them, so the two here are a start
-/// that was past the gate when the sources were tried anew, and the test
-/// start after it: the first, a run whose proofs Podman never names,
-/// tested past the bounded wait, keeps the verdict the test stored
-/// meanwhile, and neither it nor the backend is refused. Mutation
-/// caught: the later verdict stored over the first (the backend then
-/// refuses every start).
+/// [C147(5), C150(3), C151(1)] A verdict on the sources of liveness that
+/// one start stored is not replaced by a concurrent start's. While the
+/// sources are untried one container at a time is tested, so the two
+/// here are a start that was past the gate when the sources were tried
+/// anew, and the test start after it: the first, a run whose proofs
+/// Podman never names, tested past the bounded wait, keeps the verdict
+/// the test stored meanwhile, and neither it nor the backend is refused.
+/// The first is held at a gate of the fake runtime, not by a delay; its
+/// own wait for its proofs is the kind's. Mutation caught: the later
+/// verdict stored over the first (the backend then refuses every start).
 #[tokio::test]
 async fn a_verdict_stored_first_is_not_replaced_by_a_concurrent_start() {
     if as_root() {
         return;
     }
-    let place = Place::new();
+    let place = patient();
     let (backend, last) = untested_with_record(&place).await;
     let backend = Arc::new(backend);
     place.fake.set(|k| k.run_exits = None);
@@ -4274,44 +4433,42 @@ async fn a_verdict_stored_first_is_not_replaced_by_a_concurrent_start() {
         .unwrap();
     let blind = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
     let blind_name = container_name(&blind.instance_id);
-    // The blind start passes the gate, and waits for the look at its
-    // image while the sources are untried again.
+    // The blind start passes the gate, and Podman is slow to start its
+    // container while the sources are untried again.
     place.fake.set(|k| {
         k.no_proofs_for = vec![blind_name.clone()];
-        k.inspect_reply_delay = Some((IMAGE_REF.to_owned(), 1800));
+        k.ops_held = vec![format!("start {blind_name}")];
     });
     let waiting = {
         let backend = Arc::clone(&backend);
         tokio::spawn(async move { backend.start_run(blind).await })
     };
+    until("the blind start to ask for its container's start", || {
+        asked_to(&place, &blind_name, "start")
+    })
+    .await;
+    untried_again(&backend, &last).await;
+    let note = backend.capabilities().note.unwrap_or_default();
+    assert!(!note.contains("decided from"), "untried again: {note}");
+    // Its container starts. Once it has looked at it twice, it has read
+    // that nothing is stored, and waits for its proofs.
+    let id = place.fake.id_of(&blind_name).unwrap();
     let looks = |place: &Place| {
         place
             .fake
             .calls()
             .iter()
-            .filter(|c| {
-                c.starts_with("GET /images/") && c.ends_with("/json") && *c != "GET /images/json"
-            })
+            .filter(|c| **c == format!("GET /containers/{id}/json"))
             .count()
     };
     let before = looks(&place);
-    let asked = std::time::Instant::now();
-    while looks(&place) == before {
-        assert!(asked.elapsed() < Duration::from_secs(10));
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    untried_again(&backend, &last).await;
-    let note = backend.capabilities().note.unwrap_or_default();
-    assert!(!note.contains("decided from"), "untried again: {note}");
-    place.fake.set(|k| k.inspect_reply_delay = None);
-    // While it waits for its proofs, a run that shows them stores its
+    place.fake.set(|k| k.ops_held.clear());
+    until("the blind start to wait for its proofs", || {
+        looks(&place) >= before + 2
+    })
+    .await;
+    // Meanwhile a run that shows its proofs is the test, and stores its
     // verdict.
-    let asked = std::time::Instant::now();
-    while place.fake.id_of(&blind_name).is_none() {
-        assert!(asked.elapsed() < Duration::from_secs(10));
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(300)).await;
     backend
         .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
         .await
@@ -9361,7 +9518,8 @@ async fn the_pass_leaves_the_tag_of_an_image_chosen_after_its_read() {
     }
     let id = fixture_image_id();
     let other = "e".repeat(64);
-    let place = Place::new();
+    // The held call has 30 seconds, so the start beside it has them too.
+    let place = patient();
     place.fake.set(|k| {
         k.extra_images = vec![other.clone()];
         k.run_exits = None;

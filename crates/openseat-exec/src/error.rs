@@ -335,9 +335,10 @@ pub fn mark_started_refused(mut error: CodedError, backend: &str) -> CodedError 
 
 /// The mark of a run that was let through as the test of a refusal of
 /// the runtime (C149(1)), or that tested sources that were untried
-/// (C150(3)), that no source of liveness saw, and that its kind stopped: as [`STARTED_REFUSED`], nothing of it runs and nothing
-/// of it was removed; but the run was the kind's test, so it uses no
-/// attempt and waits again once what it made is removed.
+/// (C150(3)), that no source of liveness saw, and that its kind stopped:
+/// as [`STARTED_REFUSED`], nothing of it runs and nothing of it was
+/// removed; but the run was the kind's test, so it uses no attempt and
+/// waits again once what it made is removed.
 const TEST_REFUSED: &str = "started_refused_test";
 
 /// Marks `error` as the answer of a run that was the test of a refusal of
@@ -389,6 +390,18 @@ pub fn unsupported_here(message: impl Into<String>) -> CodedError {
 /// later can succeed ([`Error::retryable`]).
 pub fn busy(what: impl Into<String>, message: impl Into<String>) -> CodedError {
     Error::Busy(what.into()).coded(message.into())
+}
+
+/// What is busy when a run's start could not yet remove what an earlier
+/// start of the same run left (C150(1)).
+pub const EARLIER_TRY: &str = "what an earlier start of the run left";
+
+/// Whether `error` is a run's start answered busy because what an
+/// earlier start of the run left cannot be removed yet. Nothing was
+/// made; a run so answered for the Hub's whole busy time waits again and
+/// is not lost (C151(5)).
+pub fn busy_with_earlier_try(error: &CodedError) -> bool {
+    matches!(Error::of(error), Some(Error::Busy(what)) if what == EARLIER_TRY)
 }
 
 /// The error of an operation of a move that a rule of the kind refused

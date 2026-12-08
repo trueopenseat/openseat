@@ -296,6 +296,19 @@ struct Inner {
     stuck_stops: std::collections::HashSet<RunId>,
     /// `start_run` waits while this is set, as a slow start of a unit does.
     held_starts: bool,
+    /// Starts wait while this is set, as at the `podman` kind's gate
+    /// before a container's start (C151).
+    gate_held: bool,
+    /// How many starts are waiting at the gate now.
+    gate_waiting: usize,
+    /// Counts [`FakeBackend::leave_gate`].
+    gate_left: u64,
+    /// How many starts the gate refuses after their wait, as one whose
+    /// wait ran out (C151(2)).
+    gate_refuses: usize,
+    /// Whether a run with no record of its start was surely not started
+    /// ([`Backend::start_record_lasts`]).
+    start_record_lasts: bool,
     /// `stop_run` waits, once it is recorded, while this is set.
     held_stops: bool,
     /// `prepare` waits while this is set, as a long build does.
@@ -441,6 +454,11 @@ impl FakeBackend {
                 stuck_removals: std::collections::HashSet::new(),
                 stuck_stops: std::collections::HashSet::new(),
                 held_starts: false,
+                gate_held: false,
+                gate_waiting: 0,
+                gate_left: 0,
+                gate_refuses: 0,
+                start_record_lasts: false,
                 held_stops: false,
                 held_prepares: false,
                 held_finishes: false,
@@ -1073,6 +1091,70 @@ impl FakeBackend {
         self.lock().held_starts = hold;
     }
 
+    /// Holds every start of an instance or of a run at the gate, as the
+    /// `podman` kind holds a start whose container is not started while
+    /// another start tests the sources of liveness (C151): the start was
+    /// asked for and nothing of it is started. Released, the starts go
+    /// on.
+    pub fn hold_gate(&self, hold: bool) {
+        self.lock().gate_held = hold;
+    }
+
+    /// Opens the gate for the starts asked from now on. The starts that
+    /// wait at it never go on and make nothing: they are those of a Hub
+    /// that stopped while they waited.
+    pub fn leave_gate(&self) {
+        let mut inner = self.lock();
+        inner.gate_left += 1;
+        inner.gate_held = false;
+    }
+
+    /// How many starts wait at the gate now.
+    pub fn gate_waiting(&self) -> usize {
+        self.lock().gate_waiting
+    }
+
+    /// The next `count` starts are refused at the gate, as starts whose
+    /// wait there ran out (C151(2)): with the kind's refusal of its
+    /// runtime, marked as one that left nothing started. The backend
+    /// refuses nothing else for it.
+    pub fn refuse_at_gate(&self, count: usize) {
+        self.lock().gate_refuses = count;
+    }
+
+    /// Whether the backend's record of a run's start lasts
+    /// ([`Backend::start_record_lasts`]), as the `podman` kind's does
+    /// (it does not, by default).
+    pub fn set_start_record_lasts(&self, lasts: bool) {
+        self.lock().start_record_lasts = lasts;
+    }
+
+    /// The gate of [`Self::hold_gate`] and [`Self::refuse_at_gate`].
+    async fn gate(&self) -> Result<()> {
+        let left = self.lock().gate_left;
+        if self.lock().gate_held {
+            self.lock().gate_waiting += 1;
+            while self.lock().gate_held {
+                tokio::task::yield_now().await;
+            }
+            self.lock().gate_waiting -= 1;
+            if self.lock().gate_left != left {
+                // The Hub that asked stopped: its start never goes on.
+                std::future::pending::<()>().await;
+            }
+        }
+        let mut inner = self.lock();
+        if inner.gate_refuses > 0 {
+            inner.gate_refuses -= 1;
+            return Err(crate::error::mark_runtime_refused(Error::new(
+                ErrorCode::BackendRuntimeRefused,
+                "the test of the sources of liveness is under way on another start; this \
+                 start waited for it and was not made",
+            )));
+        }
+        Ok(())
+    }
+
     /// Putting the key right fails with `error` from now on, at a `heal`
     /// of it and in `heal_all`, as when the earlier environment cannot be
     /// put back; `None` ends it.
@@ -1315,10 +1397,11 @@ impl Backend for FakeBackend {
     }
 
     async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
-        let mut inner = self.lock();
-        inner.calls.push(Call::Start {
+        self.lock().calls.push(Call::Start {
             instance: spec.instance_id.clone(),
         });
+        self.gate().await?;
+        let mut inner = self.lock();
         // As the `podman` kind's: a refusal of its runtime that stands is
         // made before anything was started (C148(1)), but for the one
         // start let through as its test (C149(1)), whose container is
@@ -1589,8 +1672,9 @@ impl Backend for FakeBackend {
         while self.lock().held_starts {
             tokio::task::yield_now().await;
         }
+        self.lock().calls.push(Call::StartRun { run: spec.run_id });
+        self.gate().await?;
         let mut inner = self.lock();
-        inner.calls.push(Call::StartRun { run: spec.run_id });
         // As the `podman` kind's: what an earlier try of the run left,
         // its stopped unit, is removed first (C150(1)).
         if inner.runs.get(&spec.run_id).is_some_and(|held| {
@@ -1764,6 +1848,10 @@ impl Backend for FakeBackend {
             inner.runtime_test = true;
         }
         Ok(())
+    }
+
+    fn start_record_lasts(&self) -> bool {
+        self.lock().start_record_lasts
     }
 
     fn runtime_test(&self) -> bool {

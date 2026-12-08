@@ -106,6 +106,9 @@ impl Backend for WithImage {
     fn runtime_test(&self) -> bool {
         self.inner.runtime_test()
     }
+    fn start_record_lasts(&self) -> bool {
+        self.inner.start_record_lasts()
+    }
     async fn stop_run(&self, run: &RunRef, grace: Duration) -> Result<()> {
         self.inner.stop_run(run, grace).await
     }

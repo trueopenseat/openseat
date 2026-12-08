@@ -1190,6 +1190,17 @@ pub trait Backend: Send + Sync + 'static {
     /// gone, to say whether a Hub stopped before it asked for the start.
     fn run_was_started(&self, run: &RunRef) -> impl Future<Output = Option<bool>> + Send;
 
+    /// Whether the record [`Self::run_was_started`] reads is written
+    /// before anything of the run is made, outlasts the Hub and a restart
+    /// of the host, and goes only when the run is removed, which the Hub
+    /// asks for after it stored the run's end. Of a run that the Hub
+    /// stored as running, and of which such a backend has neither the
+    /// record nor a unit, nothing was started and nothing runs: the next
+    /// Hub queues it again with its attempt, and does not end it as lost
+    /// (C151(3)). `false` from a kind whose record a restart of the host
+    /// removes, or that keeps none.
+    fn start_record_lasts(&self) -> bool;
+
     /// Why this backend refuses the runtime of every start from now on:
     /// a refusal its own check made after it was established, such as one
     /// made on a container it had started (C146(4)). It stands until the
@@ -1375,6 +1386,7 @@ pub trait DynBackend: Send + Sync + 'static {
     fn start_run(&self, spec: RunSpec) -> BoxFuture<'_, Result<RunRef>>;
     fn run_status<'a>(&'a self, run: &'a RunRef) -> BoxFuture<'a, Result<RunStatus>>;
     fn run_was_started<'a>(&'a self, run: &'a RunRef) -> BoxFuture<'a, Option<bool>>;
+    fn start_record_lasts(&self) -> bool;
     fn runtime_refusal(&self) -> Option<String>;
     fn retry_runtime(&self) -> BoxFuture<'_, Result<()>>;
     fn runtime_test(&self) -> bool;
@@ -1466,6 +1478,9 @@ impl<T: Backend> DynBackend for T {
     }
     fn run_was_started<'a>(&'a self, run: &'a RunRef) -> BoxFuture<'a, Option<bool>> {
         Box::pin(Backend::run_was_started(self, run))
+    }
+    fn start_record_lasts(&self) -> bool {
+        Backend::start_record_lasts(self)
     }
     fn runtime_refusal(&self) -> Option<String> {
         Backend::runtime_refusal(self)
