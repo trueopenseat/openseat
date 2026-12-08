@@ -397,6 +397,7 @@ jobs:
             --test e2e_mail --test e2e_variants --test e2e_params --test e2e_addresses
             --test e2e_sessions --test e2e_follow --test foreign_bundles --test integrations
             --test e2e_integrations --test e2e_fastapi --test e2e_postgres --test db_copy
+            --test members
       # The image's first start runs a server on its socket alone; the
       # server is ready when it answers on TCP.
       - name: Wait for the server
@@ -437,6 +438,9 @@ jobs:
           cargo test --locked -p openseat-hub --lib database::tests
           # Timed against the lease's 20 and 30 seconds: one test at a time.
           cargo test --locked -p openseat-hub --test e2e_postgres -- --test-threads=1
+          # One Hub as a member, as a release is built: without the
+          # feature `cluster-preview` (C116(6)). Timed as well.
+          cargo test --locked -p openseat-hub --test members -- --test-threads=1
           # `db copy` and the backup on PostgreSQL (5.1-D1); the restore
           # needs the client programs above, and fails without them.
           OPENSEAT_REQUIRE_CLIENTS=1 cargo test --locked -p openseat-hub --test db_copy
@@ -460,8 +464,11 @@ jobs:
   # members on one database, and the tests of several Hubs on one database
   # (`e2e_postgres.rs`) run here with it. No release is built with it: the
   # scripts that build the package and the image refuse its marker.
-  # The tests that need root, which are those of several nodes with one
-  # data directory, run in the `host` job.
+  # Each node has a runtime directory of its own through `[node]
+  # runtime_dir` (C116(3)), so the tests of several nodes with one data
+  # directory run here, without root. The tests that need root, which are
+  # those of a node in a process-id namespace of its own, run in the `host`
+  # job.
   cluster:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -760,13 +767,13 @@ jobs:
       # test starts from the server programs on the machine.
       # OPENSEAT_REQUIRE_CLUSTER_ROOT makes the test fail, not skip, when it
       # is not root. Built without the feature `cluster-preview`, as the
-      # host tests build the Hub, and then with it for the tests of
-      # several nodes at once (piece 5.2a2), which need a namespace for
-      # each node. The tests of the harness that need root are named
-      # exactly: the step fails unless each ran and passed. The server programs
-      # are those of the runner's image, or the distribution's, installed
-      # without a cluster of the system's own; the `cluster` job runs the
-      # version under test.
+      # host tests build the Hub, and then with it (piece 5.2a2). The
+      # tests of several nodes at once need no namespace and no root
+      # (C116(3)): they run in the `cluster` job. The tests of the harness
+      # that need root are named exactly: the step fails unless each ran
+      # and passed. The server programs are those of the runner's image, or
+      # the distribution's, installed without a cluster of the system's
+      # own; the `cluster` job runs the version under test.
       - name: Cluster harness, as root
         run: |
           if ! ls /usr/lib/postgresql/*/bin/initdb > /dev/null 2>&1; then
@@ -803,9 +810,7 @@ jobs:
             a_node_in_a_namespace_of_its_own_sees_no_process_of_the_test \
             a_second_hub_with_the_name_of_a_running_one_in_a_namespace_of_its_own_is_refused
           run_as_root "--features cluster-preview" \
-            a_second_hub_with_the_name_of_a_running_one_in_a_namespace_of_its_own_is_refused \
-            three_nodes_at_once_are_all_active_and_each_runs_a_space_deployed_through_another \
-            the_schedules_fire_once_per_firing_across_three_nodes_for_ten_minutes
+            a_second_hub_with_the_name_of_a_running_one_in_a_namespace_of_its_own_is_refused
       # OPENSEAT_TEST_SHADOW_MODE: one test of openseat-pam makes
       # /etc/shadow mode 0000 for one attempt, as on Rocky; the script puts
       # the mode back on any exit. On this throwaway machine only.

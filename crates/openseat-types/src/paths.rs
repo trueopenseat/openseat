@@ -35,6 +35,9 @@ pub const BUILD_RELAY_PORT: u16 = 3128;
 pub struct Layout {
     data_dir: PathBuf,
     run_dir: PathBuf,
+    /// Where the member's lock is, when it is not in `run_dir`
+    /// (`node.runtime_dir`, C116(3)).
+    lock_dir: Option<PathBuf>,
 }
 
 impl Default for Layout {
@@ -48,7 +51,16 @@ impl Layout {
         Self {
             data_dir: data_dir.into(),
             run_dir: run_dir.into(),
+            lock_dir: None,
         }
+    }
+
+    /// The same layout with the member's lock in `dir`
+    /// (`node.runtime_dir`, C116(3)). Nothing else moves.
+    #[must_use]
+    pub fn with_lock_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.lock_dir = Some(dir.into());
+        self
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -131,7 +143,13 @@ impl Layout {
     /// The lock file that a Hub holds locked for its life, in the local
     /// runtime directory (stage 5, C93). Never removed.
     pub fn member_lock(&self) -> PathBuf {
-        self.run_dir.join("member.lock")
+        self.lock_dir().join("member.lock")
+    }
+
+    /// The directory of the member's lock: `node.runtime_dir` when it is
+    /// set, else the runtime directory.
+    pub fn lock_dir(&self) -> &Path {
+        self.lock_dir.as_deref().unwrap_or(&self.run_dir)
     }
 
     /// The runtime directory.

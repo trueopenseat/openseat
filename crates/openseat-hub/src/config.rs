@@ -394,6 +394,8 @@ pub fn deploy_config(config: &HubConfig) -> DeployConfig {
 /// The deployer's configuration, for the member `node`.
 pub fn deploy_config_for(config: &HubConfig, node: &str) -> DeployConfig {
     let mut deploy = DeployConfig::from_hub(config, node);
+    // What a start puts right follows the build's rule (C90, C116(2)).
+    deploy.one_member = crate::membership::ALONE;
     // The address a space is told and shown includes the port of a
     // development listener.
     deploy.address = match config.content.mode {

@@ -2824,19 +2824,31 @@ impl<S: Store + 'static> Deployer<S> {
     /// marked failed and their files removed, and temporary directories
     /// of uploads and builds are removed.
     ///
-    /// Among several nodes (stage 5, milestone 5.2) a start touches only
-    /// what no other member that is not ended holds: the deployments of
-    /// the members this node succeeded, which the succession has failed
-    /// already, and rows that name no member at all, as a release before
-    /// the members wrote them. While another member lives, what is shared
-    /// by every node is left alone: unfinished changes, builds in
-    /// progress and temporary directories may be another node's.
+    /// Whose work that is (stage 5, C116(2)), see [`Earlier`]:
+    ///
+    /// *   In a build that admits one member, all of it, as before the
+    ///     members: nothing else will ever end it.
+    /// *   Among several nodes, the work of this node's own earlier
+    ///     members: the row it succeeded (the succession has failed its
+    ///     deployments and moved its runs here already), ended rows of
+    ///     this node's name, and rows that name no member at all. Work of
+    ///     an ended member of another name is the janitor's (5.2a3), which
+    ///     can see whether it ended. Work of a member that is not ended is
+    ///     that member's.
+    ///
+    /// What names no member is judged so among several nodes: a build's
+    /// directory is the deployment's whose id it carries, and is kept
+    /// while a member that is not ended drives that deployment. A change,
+    /// an environment that is `building` and an unfinished upload cannot
+    /// be told from those of a member that lives, so they are put right
+    /// only when no other member lives; else they are left and the log
+    /// says so. With one member all of this is as before.
     pub async fn recover(&self) -> Result<RecoveryReport> {
         let inner = &self.inner;
         let mut report = RecoveryReport::default();
-        let others = self.other_members().await?;
+        let earlier = self.earlier_work().await?;
         for row in inner.store.list_unfinished_deployments().await? {
-            if locked(&inner.running).contains_key(&row.id) || others.contains(&row.node_id) {
+            if locked(&inner.running).contains_key(&row.id) || !earlier.takes(&row.node_id) {
                 continue;
             }
             let id = row.id;
@@ -2858,7 +2870,24 @@ impl<S: Store + 'static> Deployer<S> {
         for (id, space) in self.leftover_resolutions().await {
             self.discard_resolution_of(id, space).await;
         }
-        if !others.is_empty() {
+        if !earlier.others.is_empty() {
+            // Build directories of deployments that no living member
+            // drives: this node's own cut-off builds among them.
+            report.temp_dirs = self.remove_undriven_builds(&earlier).await;
+            let changes = inner.store.list_unfinished_changes().await?.len();
+            let building = inner
+                .store
+                .list_environments_in_state(EnvironmentState::Building)
+                .await?
+                .len();
+            if changes > 0 || building > 0 {
+                tracing::warn!(
+                    changes,
+                    building,
+                    "unfinished changes and builds are left as they are: they name no member, \
+                     and other members live that may drive them"
+                );
+            }
             return Ok(report);
         }
         for change in inner.store.list_unfinished_changes().await? {
@@ -2965,19 +2994,125 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(report)
     }
 
-    /// The ids of the members that are not ended, other than this
-    /// process's own: what they hold is not this node's to put right.
-    pub(crate) async fn other_members(&self) -> Result<std::collections::HashSet<String>> {
+    /// Removes the build directories that no deployment of a living
+    /// member needs: the start's part among several nodes (C116(2)).
+    async fn remove_undriven_builds(&self, earlier: &Earlier) -> usize {
+        let inner = &self.inner;
+        let builds = inner.layout.data_dir().join("builds");
+        let entries = tokio::task::spawn_blocking(move || read_dir(&builds))
+            .await
+            .unwrap_or_default();
+        let mut undriven = Vec::new();
+        for entry in entries {
+            let id = entry
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.parse::<DeploymentId>().ok());
+            let Some(id) = id else {
+                // Not named by a deployment: it cannot be told whose it is.
+                continue;
+            };
+            if locked(&inner.running).contains_key(&id) {
+                continue;
+            }
+            match inner.store.deployment(id).await {
+                Ok(Some(row)) if !row.state.is_terminal() && !earlier.takes(&row.node_id) => {}
+                Ok(_) => undriven.push(entry),
+                Err(_) => {}
+            }
+        }
+        tokio::task::spawn_blocking(move || {
+            undriven
+                .iter()
+                .filter(|entry| remove_tree(entry).is_ok())
+                .count()
+        })
+        .await
+        .unwrap_or(0)
+    }
+
+    /// Whose unfinished work this process puts right at its start.
+    pub(crate) async fn earlier_work(&self) -> Result<Earlier> {
         let me = self.node_id();
-        Ok(self
-            .inner
-            .store
-            .members()
-            .await?
-            .into_iter()
-            .filter(|(member, _)| !member.state.is_ended() && member.id.as_str() != me)
-            .map(|(member, _)| member.id.as_str().to_owned())
-            .collect())
+        let members = self.inner.store.members().await?;
+        let name = members
+            .iter()
+            .find(|(member, _)| member.id.as_str() == me)
+            .map(|(member, _)| member.name.clone());
+        let mut earlier = Earlier {
+            one_member: self.inner.config.one_member,
+            ..Earlier::default()
+        };
+        for (member, _) in members {
+            let id = member.id.as_str().to_owned();
+            if id == me {
+                continue;
+            }
+            if !member.state.is_ended() {
+                earlier.others.insert(id);
+            } else if name.as_ref().is_some_and(|name| *name != member.name) {
+                earlier.of_other_nodes.insert(id);
+            }
+        }
+        Ok(earlier)
+    }
+
+    /// Ends what the member `earlier` of this process left unfinished
+    /// when the process rejoined as another member (stage 5, C92,
+    /// C116(1)): its deployments, whether a task still holds them or not,
+    /// and the changes in `changes`, which the caller read before the
+    /// rejoin ([`Deployer::changes_under_way`]). The tasks that drove them
+    /// keep the earlier member's handle and can write no end (C96); this
+    /// writes it through the handle of the member the process is now. A
+    /// deployment whose version is active is recorded as succeeded, any
+    /// other as failed with `deploy.interrupted`; either way its space can
+    /// be deployed again. The housekeeping ends what this leaves
+    /// ([`Deployer::release_undriven_locks`]).
+    pub async fn end_member_work(
+        &self,
+        earlier: &str,
+        changes: &[openseat_types::id::ChangeId],
+    ) -> Result<EndedWork> {
+        let inner = &self.inner;
+        let mut ended = EndedWork::default();
+        for row in inner.store.list_unfinished_deployments().await? {
+            if row.node_id != earlier || locked(&inner.locking).contains(&row.id) {
+                continue;
+            }
+            let id = row.id;
+            if self.end_undriven(row).await?.is_some() {
+                ended.deployments.push(id);
+            }
+        }
+        for id in changes {
+            let Some(change) = inner.store.change(*id).await? else {
+                continue;
+            };
+            if change.state.is_terminal() {
+                continue;
+            }
+            let expected = change.state;
+            let mut last = change.clone();
+            last.state = ChangeState::Failed;
+            last.error_code = Some(ErrorCode::DeployInterrupted);
+            last.updated_at = self.now();
+            last.finished_at = Some(last.updated_at);
+            match inner.store.update_change(&last, expected).await {
+                Ok(_) => {
+                    ended.changes += 1;
+                    self.event(
+                        "change.failed",
+                        change.space_id,
+                        None,
+                        Some(ErrorCode::DeployInterrupted),
+                        json!({ "change": change.id.to_string() }),
+                    );
+                }
+                Err(StoreError::Conflict) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(ended)
     }
 
     /// What every deployed space should run, made from its active version
@@ -3303,8 +3438,12 @@ impl<S: Store + 'static> Deployer<S> {
     pub async fn release_undriven_locks(&self) -> Result<usize> {
         let inner = &self.inner;
         let mut released = 0;
+        // Also those of the members this process was before a rejoin
+        // (C116(1)): nothing else ends them before the next start.
+        let mut mine = locked(&inner.earlier).clone();
+        mine.push(self.node_id());
         for row in inner.store.list_unfinished_deployments().await? {
-            if row.node_id != self.node_id()
+            if !mine.contains(&row.node_id)
                 || locked(&inner.running).contains_key(&row.id)
                 || locked(&inner.locking).contains(&row.id)
             {
@@ -3335,6 +3474,33 @@ impl<S: Store + 'static> Deployer<S> {
         }
         None
     }
+}
+
+/// Whose unfinished work a start puts right (stage 5, C116(2)).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Earlier {
+    /// The build admits one member: everything is this start's.
+    pub one_member: bool,
+    /// The members that are not ended, other than this process's own.
+    pub others: std::collections::HashSet<String>,
+    /// The ended members of other names than this node's.
+    pub of_other_nodes: std::collections::HashSet<String>,
+}
+
+impl Earlier {
+    /// Whether work stored with the member `node` is this start's: never
+    /// that of a member that is not ended, and among several nodes never
+    /// that of an ended member of another name.
+    pub fn takes(&self, node: &str) -> bool {
+        !self.others.contains(node) && (self.one_member || !self.of_other_nodes.contains(node))
+    }
+}
+
+/// What [`Deployer::end_member_work`] ended.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EndedWork {
+    pub deployments: Vec<DeploymentId>,
+    pub changes: usize,
 }
 
 /// A deployment whose space's lock this process is asking for, marked in

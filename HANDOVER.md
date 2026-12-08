@@ -15,15 +15,17 @@ list is empty. Decision rows (C…) are in the specification repository,
 *   Piece 5.2-H (the harness) is built and reviewed.
 *   Piece 5.2a1 (members in the store): the C115 round is built; its review
     is not yet made.
-*   Piece 5.2a2 (the Hub joins as a member) is built; its review is not yet made.
+*   Piece 5.2a2 (the Hub joins as a member): the C116 round is built; its review is not yet made.
 *   The Hub joins its database as a member, holds the lock in its runtime
     directory, sends a heartbeat on PostgreSQL and rejoins after it was
     declared gone. It admits one member: several at once need the feature
     `cluster-preview`, which no release has. Not built yet: the janitor
     (5.2a3), the checks of the shared directory, placement, and moving a
-    lost run. A node outside a process-id namespace cannot be given a
-    runtime directory of its own, so the tests of several nodes at once
-    need root (the `host` job).
+    lost run. The directory of the member's lock can be set with `[node]
+    runtime_dir`; the harness gives each node its own with it, so the
+    tests of several nodes at once need no root (the `cluster` job). Only
+    the tests of a node in a process-id namespace of its own need root
+    (the `host` job).
 
 ## Reviews not yet made
 

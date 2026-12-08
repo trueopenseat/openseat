@@ -336,8 +336,22 @@ pub fn missing_controllers() -> Vec<&'static str> {
         .collect()
 }
 
+/// The directory of the member's lock of a Hub on the systemd backend in
+/// the tests: one of this user's own in the temporary directory, named
+/// with `node.runtime_dir` (C116(3)). The backend's runtime directory is
+/// the machine's `/run/openseat`, where no test makes or locks anything.
+/// The Hubs of a test program follow each other there as they did in
+/// `/run/openseat`: one at a time.
+pub fn test_lock_dir() -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "openseat-test-lock-{}",
+        rustix::process::geteuid().as_raw()
+    ))
+}
+
 /// The configuration of a Hub on the systemd backend: the helper's
-/// directories, and the protections `require` names.
+/// directories, the protections `require` names, and the member's lock
+/// in [`test_lock_dir`].
 pub fn hub_config(host: &HubConfig, port: u16, require: Option<&[&str]>) -> String {
     hub_config_with(
         host,
@@ -394,6 +408,7 @@ pub fn hub_config_with(
          data_dir = \"{}\"\nkeys_dir = \"{}\"\nallow_insecure_cookies = true\n\n\
          [content]\n{content}\n\
          [isolation]\nuid_range = [{}, {}]\n{require}\n\
+         [node]\nruntime_dir = \"{}\"\n\n\
          [tools]\nuv = \"{}\"\nrenv_version = \"{}\"\n\n\
          [repositories]\n{repository}r_platform = \"{}\"\nallowed_hosts = [{}]\n\n\
          [[interpreters.python]]\nversion = \"{}\"\npath = \"{}\"\n{r}\n\
@@ -403,6 +418,7 @@ pub fn hub_config_with(
         host.server.keys_dir.display(),
         host.isolation.uid_range[0],
         host.isolation.uid_range[1],
+        test_lock_dir().display(),
         host.tools.uv.display(),
         host.tools.renv_version,
         repositories.r_platform,

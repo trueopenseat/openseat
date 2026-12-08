@@ -34,10 +34,16 @@ pub fn layout(config: &HubConfig) -> Layout {
     let helper = entries(config)
         .iter()
         .any(|entry| served_by_helper(entry.kind));
-    if helper {
+    let layout = if helper {
         Layout::new(data, DEFAULT_RUN_DIR)
     } else {
         Layout::new(data, data.join("run"))
+    };
+    // The member's lock is where `node.runtime_dir` says (C116(3)); the
+    // sockets and every other runtime file stay in the runtime directory.
+    match &config.node.runtime_dir {
+        Some(dir) => layout.with_lock_dir(dir),
+        None => layout,
     }
 }
 

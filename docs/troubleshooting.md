@@ -1219,6 +1219,26 @@ which.
 lock and whether a Hub started now could join. See
 [cluster.md](./cluster.md#what-a-start-does).
 
+A node that has no `node.name` takes its name from the host's name
+(lower case, `-` for every other character). Two hosts whose names give
+the same node name meet the second case: set `node.name` on one of them.
+
+### `node.runtime_dir`
+
+HTTP none. Fault: operator.
+
+A Hub refused to start because it could not make the directory of its
+lock file `member.lock`, or could not open or lock the file. The message
+names the path and the system's reason.
+
+The directory is `/run/openseat` where a backend uses the helper, `run`
+inside the data directory otherwise, or what
+[`node.runtime_dir`](./configuration.md#node) names. The packaged unit
+makes `/run/openseat` for the Hub's user (`RuntimeDirectory=openseat`). A
+Hub started another way needs the directory made for its user, or
+`node.runtime_dir` set to a directory on this machine that its user can
+write.
+
 ### `node.mismatch`
 
 HTTP none. Fault: operator.

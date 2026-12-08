@@ -971,6 +971,13 @@ pub struct NodeConfig {
     /// the host's own name on PostgreSQL, `local` on SQLite (C85).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The directory of the member's lock file `member.lock` (C93,
+    /// C116(3)): an absolute path on this machine. Without the key:
+    /// `/run/openseat` where a backend uses the helper, else `run` in
+    /// the data directory. Only the lock is there; every other runtime
+    /// file stays where it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_dir: Option<PathBuf>,
 }
 
 /// The longest name of a node.
@@ -991,9 +998,9 @@ pub fn is_node_name(name: &str) -> bool {
 
 impl NodeConfig {
     /// The name this node goes by (C85): `node.name` when it is set; else
-    /// `local` on SQLite, and on PostgreSQL the host's own name
-    /// `host_name`, which is refused, naming the key, when it does not
-    /// fit the rule of a node's name.
+    /// `local` on SQLite, and on PostgreSQL the name made from the host's
+    /// own name `host_name` ([`name_from_host`], C116(4)). A host without
+    /// a name is refused, naming the key.
     pub fn resolve(&self, sqlite: bool, host_name: &str) -> Result<String, ConfigError> {
         if let Some(name) = &self.name {
             return Ok(name.clone());
@@ -1001,17 +1008,39 @@ impl NodeConfig {
         if sqlite {
             return Ok(SQLITE_NODE_NAME.to_owned());
         }
-        if is_node_name(host_name) {
-            return Ok(host_name.to_owned());
+        let name = name_from_host(host_name);
+        if is_node_name(&name) {
+            return Ok(name);
         }
         Err(fail(
             "node.name",
             format!(
-                "is not set, and the host's own name `{host_name}` cannot be a node's name: \
-                 set node.name to 1 to {MAX_NODE_NAME} lower-case letters, digits and `-`"
+                "is not set, and this host has no name of its own: set node.name to 1 to \
+                 {MAX_NODE_NAME} lower-case letters, digits and `-`"
             ),
         ))
     }
+}
+
+/// The default name of a node, made from its host's name (C116(4)):
+/// letters in lower case, every character outside `a` to `z`, `0` to `9`
+/// and `-` as `-`, cut to [`MAX_NODE_NAME`] characters. So a host named
+/// `Hub_1.example.com` gives `hub-1-example-com`. Two hosts whose names
+/// fall together are told apart by `node.name`. A name set with
+/// `node.name` is never changed: it is checked as it is written.
+pub fn name_from_host(host_name: &str) -> String {
+    host_name
+        .chars()
+        .take(MAX_NODE_NAME)
+        .map(|c| {
+            let c = c.to_ascii_lowercase();
+            if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
 }
 
 /// The `[cluster]` table (stage 5, milestone 5.2). Only with PostgreSQL;
@@ -1980,7 +2009,7 @@ pub struct HubConfig {
 }
 
 fn node_is_unnamed(node: &NodeConfig) -> bool {
-    node.name.is_none()
+    node.name.is_none() && node.runtime_dir.is_none()
 }
 
 impl Default for HubConfig {
@@ -2277,6 +2306,9 @@ impl HubConfig {
                 "node.name",
                 "must be 1 to 40 lower-case letters, digits and `-`",
             )?;
+        }
+        if let Some(dir) = &self.node.runtime_dir {
+            absolute("node.runtime_dir", dir)?;
         }
         let c = &self.cluster;
         if self.database.is_sqlite() {
@@ -7022,15 +7054,71 @@ mod database_tests {
         let unnamed = NodeConfig::default();
         assert_eq!(unnamed.resolve(true, "Some_Host").unwrap(), "local");
         assert_eq!(unnamed.resolve(false, "hub-1").unwrap(), "hub-1");
-        for host in ["Hub-1", "hub.example.com", "", &"h".repeat(41)] {
-            let message = unnamed.resolve(false, host).unwrap_err().message;
-            assert!(message.contains("node.name"), "{host}: {message}");
-        }
+        // A host without a name has no default.
+        let message = unnamed.resolve(false, "").unwrap_err().message;
+        assert!(message.contains("node.name"), "{message}");
         let named = NodeConfig {
             name: Some("east".into()),
+            ..NodeConfig::default()
         };
         assert_eq!(named.resolve(true, "x").unwrap(), "east");
         assert_eq!(named.resolve(false, "Not A Name").unwrap(), "east");
+    }
+
+    /// [C116(4)] The default name is made from the host's name, so a host
+    /// whose name has a dot, a capital or an underscore needs no key. A
+    /// name that is set is still checked as it is written.
+    #[test]
+    fn the_default_name_is_made_from_the_hosts_and_a_set_name_is_checked_strictly() {
+        let unnamed = NodeConfig::default();
+        for (host, name) in [
+            ("Hub-1", "hub-1"),
+            ("hub.example.com", "hub-example-com"),
+            ("Hub_1.Example.COM", "hub-1-example-com"),
+            ("h\u{f6}st 1", "h-st-1"),
+            ("-", "-"),
+        ] {
+            assert_eq!(unnamed.resolve(false, host).unwrap(), name, "{host}");
+            assert!(is_node_name(name));
+        }
+        // Cut to the bound of a name.
+        let long = format!("{}.example.com", "H".repeat(60));
+        let name = unnamed.resolve(false, &long).unwrap();
+        assert_eq!(name, "h".repeat(MAX_NODE_NAME));
+        // Two hosts whose names fall together get one name: the second is
+        // refused at its join, and sets `node.name`.
+        assert_eq!(
+            unnamed.resolve(false, "hub_1").unwrap(),
+            unnamed.resolve(false, "hub.1").unwrap()
+        );
+        // What the operator wrote is not mapped.
+        for name in ["Hub-1", "hub.example.com", "hub_1"] {
+            let text = format!("{BASE}[node]\nname = \"{name}\"\n");
+            let message = HubConfig::parse(&text).unwrap_err().message;
+            assert!(message.contains("node.name"), "{name}: {message}");
+        }
+    }
+
+    /// [C116(3)] `node.runtime_dir` is an absolute path, and is written
+    /// out only when set.
+    #[test]
+    fn the_runtime_directory_of_a_node_is_an_absolute_path() {
+        let config = HubConfig::parse(&format!(
+            "{BASE}[node]\nruntime_dir = \"/var/local/hub-1\"\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            config.node.runtime_dir.as_deref(),
+            Some(Path::new("/var/local/hub-1"))
+        );
+        assert!(toml::to_string(&config).unwrap().contains("runtime_dir"));
+        let plain = HubConfig::parse(BASE).unwrap();
+        assert_eq!(plain.node.runtime_dir, None);
+        assert!(!toml::to_string(&plain).unwrap().contains("[node]"));
+        let message = HubConfig::parse(&format!("{BASE}[node]\nruntime_dir = \"run/hub\"\n"))
+            .unwrap_err()
+            .message;
+        assert!(message.contains("node.runtime_dir"), "{message}");
     }
 
     #[test]

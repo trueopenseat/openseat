@@ -113,6 +113,82 @@ fn a_second_hub_with_the_runtime_directory_of_a_running_one_is_refused_with_node
     );
 }
 
+/// Puts a `[node]` table with `runtime_dir` before the configuration of
+/// `hub`.
+fn with_runtime_dir(hub: &Hub, dir: &std::path::Path) {
+    let path = hub.config_path();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        format!("[node]\nruntime_dir = \"{}\"\n\n{text}", dir.display()),
+    )
+    .unwrap();
+}
+
+/// [C116(3)] `node.runtime_dir` names the directory of the member's
+/// lock. A Hub takes the lock there and nowhere else; `check` names the
+/// directory; a second Hub with a data directory of its own and the same
+/// `runtime_dir` is refused at once with `node.name_taken`.
+#[test]
+fn the_lock_is_in_the_directory_that_node_runtime_dir_names() {
+    let mut hub = Hub::new();
+    let place = hub.dir.path().join("of-its-own").join("lock");
+    with_runtime_dir(&hub, &place);
+    let _token = admin(&mut hub);
+    assert!(place.join("member.lock").is_file(), "the lock is there");
+    let default = hub.dir.path().join("data/run/member.lock");
+    assert!(!default.exists(), "and not in the default place");
+    let checked = hub.operator(&["check"]);
+    assert!(
+        checked.all().contains(&place.display().to_string()),
+        "{}",
+        checked.all()
+    );
+    // Another Hub, with another data directory, and the same directory
+    // for its lock: the same node on the same host.
+    let other = Hub::new();
+    with_runtime_dir(&other, &place);
+    let started = Instant::now();
+    let second = other.operator(&["serve"]);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_ne!(second.code, 0, "{}", second.all());
+    assert!(second.all().contains("node.name_taken"), "{}", second.all());
+}
+
+/// [C116(3)] A Hub that cannot make the directory of its lock, or cannot
+/// lock the file, refuses to start with `node.runtime_dir`, names the
+/// path, and joins nothing.
+#[test]
+fn a_hub_that_cannot_make_or_lock_its_runtime_directory_refuses_with_node_runtime_dir() {
+    // A directory that cannot be made: its parent is a file.
+    let hub = Hub::new();
+    let file = hub.dir.path().join("a-file");
+    std::fs::write(&file, "").unwrap();
+    let place = file.join("lock");
+    with_runtime_dir(&hub, &place);
+    let refused = hub.operator(&["serve"]);
+    assert_ne!(refused.code, 0, "{}", refused.all());
+    let said = refused.all();
+    assert!(said.contains("node.runtime_dir"), "{said}");
+    assert!(said.contains(&place.display().to_string()), "{said}");
+    assert!(
+        !said.contains("storage.database_unavailable"),
+        "not a code of the database: {said}"
+    );
+    // A lock file that cannot be opened: a directory is in its place.
+    let hub = Hub::new();
+    let place = hub.dir.path().join("lock");
+    std::fs::create_dir_all(place.join("member.lock")).unwrap();
+    with_runtime_dir(&hub, &place);
+    let refused = hub.operator(&["serve"]);
+    assert_ne!(refused.code, 0, "{}", refused.all());
+    assert!(
+        refused.all().contains("node.runtime_dir"),
+        "{}",
+        refused.all()
+    );
+}
+
 /// [5.2a2, C111] A Hub stopped by the stop signal with nothing running
 /// leaves its row `left` as `stopped`. Killed, it leaves its row as it
 /// was, and the next start on the host succeeds that row at once:
@@ -196,6 +272,40 @@ fn check_beside_a_serving_hub_reads_the_lock_and_does_not_disturb_it() {
     assert!(
         listed.iter().any(|node| text(node, "ended") == "succeeded"),
         "{listed:?}"
+    );
+}
+
+/// [C116] The start log of a Hub on the backend for testing only still
+/// begins with that backend's warning: the line that says how the Hub
+/// joined comes after it. The image's test reads the first line. On
+/// PostgreSQL the line that names the database is before it.
+#[test]
+fn the_start_log_says_how_the_hub_joined_after_the_warning_of_the_testing_backend() {
+    if test_backend() != TestBackend::Process {
+        eprintln!("skipped: the line is about the backend for testing only");
+        return;
+    }
+    let mut hub = Hub::new();
+    let _token = admin(&mut hub);
+    let log = hub.log();
+    let warned = log
+        .find("TESTING ONLY: content is not isolated")
+        .unwrap_or_else(|| panic!("no warning in:\n{log}"));
+    let joined = log
+        .find("this Hub joined as a new member")
+        .unwrap_or_else(|| panic!("no line of the join in:\n{log}"));
+    assert!(warned < joined, "{log}");
+    // On SQLite, as in the image, it is the first line. On PostgreSQL the
+    // line that names the database comes first.
+    let mut lines = log.lines();
+    if on_postgres() {
+        let database = lines.next().unwrap_or_default();
+        assert!(database.contains("database: postgres"), "{log}");
+    }
+    let first = lines.next().unwrap_or_default();
+    assert!(
+        first.contains("TESTING ONLY: content is not isolated"),
+        "the first line: {first}"
     );
 }
 

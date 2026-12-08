@@ -9472,3 +9472,98 @@ Test code only.
   data directory, the take-back of runs and instances at a rejoin
   beyond keeping them, and a way to give a Hub outside a namespace a
   runtime directory of its own.
+
+### Stage 5, piece 5.2a2, the C116 round: what the review found, and `[node] runtime_dir`
+
+- A rejoin ends what the earlier member left (C116(1)). At the step
+  `joined` the Hub ends, through the new member's handle, the
+  unfinished deployments that name the earlier member and that no task
+  of this process drives, as `deploy.interrupted`, fails the changes
+  that were under way when the rejoin began, and frees their spaces.
+  The space no longer answers `deploy.in_progress` until a restart.
+  The deployer learns the new member's id before the handles follow
+  it. The housekeeping counts the earlier ids of its own process as
+  its own.
+- A start recovers its own earlier member's work only (C116(2)).
+  With one member (a build without `cluster-preview`, and SQLite) a
+  start does what 5.1 did: it takes up or fails everything that no
+  live other member holds. With several members it takes the work
+  that names its own id, the work of ended members with its own
+  node's name, and the rows that name no member. It leaves the work
+  of ended members of other names to the janitor (5.2a3), and the
+  work of live members alone. While another member lives it leaves
+  unfinished changes, environments in `building` and temporary
+  directories of uploads as they are and says so in the log: such a
+  row names no member, so the start cannot know whose it is.
+- New key `[node] runtime_dir` (C116(3)): the directory of the
+  member's lock. It must be an absolute path. The default is as
+  before. A Hub that cannot make or lock the directory refuses to
+  start with the new code `node.runtime_dir`. `check` judges the
+  directory that is used, and warns about
+  `RuntimeDirectoryPreserve=restart` as well. The error code count is
+  145.
+- A node's default name is made from the host's name (C116(4)):
+  lower case, every other character than `a` to `z`, `0` to `9` and
+  `-` becomes `-`, cut to 40 characters. A name set with `node.name`
+  is still checked strictly. The message of `node.name_taken` names
+  the key.
+- The outbox is not marked before sending (C116(5)): nothing changed
+  in the product. A new test kills the sender between sending and
+  recording: the mail arrives twice at most and is recorded once.
+- In the store (commits of their own): the succession locks runs
+  `FOR NO KEY UPDATE` (C116(7)), and a store says whether it was
+  closed (`is_closed`).
+- Two faults that the first hosted run of the tests showed. A start
+  that was refused, and a Hub that was dropped, kept the member's
+  lock and the database open: the rejoin steps held the deployer,
+  the deployer's start gate held the membership. The gate now holds
+  it weakly. And a Hub whose store was closed counted as running for
+  the lock: the next Hub of the same process was refused by its own
+  process's lock. A process now holds one lock per directory, and a
+  later Hub of the process takes it over from an earlier one whose
+  store is closed. Another process is refused as before. A start that
+  is refused after it opened the database now closes it before it
+  answers: on SQLite the next start in the same process was refused
+  with `storage.database_unavailable` by the connections still open.
+- The tests never make or lock anything in the machine's
+  `/run/openseat`. The host tests on the `systemd` backend put the
+  member's lock in a directory of the test user's own in the temporary
+  directory, with `node.runtime_dir`; so do the tests of
+  `[isolation] require` and of the safeguards on `systemd`.
+- The line that says how the Hub joined is written after the
+  warnings of the start, so that the start log of a Hub with a
+  backend for testing begins with `TESTING ONLY` again (the image's
+  test).
+- The harness gives a node outside a namespace a runtime directory of
+  its own through the key. The tests of three nodes at once and of
+  the schedules across three nodes need no root and run in the
+  `cluster` job. `tests/members.rs` on PostgreSQL without the feature
+  runs in the `postgres` job.
+- Tests: a deployment under way at a rejoin, end to end on
+  PostgreSQL; a first Hub that lives but is silent, for the build
+  without the feature; the lock's directory and its refusal; a Hub
+  stopped by closing its store, and a Hub dropped, in one process;
+  the deployer's `tests/members.rs`; the store's test of the lock
+  mode; the name made from the host's; the mail test above. The body
+  of `a_backend_without_a_required_protection_serves_the_api_and_deploys_nothing`
+  is back.
+- Tests changed because what they stated is no longer true. The
+  harness's test that a runtime directory of its own outside a
+  namespace is refused now states that it is given, and that a
+  directory "of" a node that does not exist is refused before
+  anything starts; it has a new name. The unit test of `check` now
+  states that `RuntimeDirectoryPreserve=restart` is warned about. The
+  test of a node without a name now states the mapped name. The test
+  of the schedules across three nodes waits, before it stops the
+  holder, until the run of the last firing has ended and the next
+  firing is at least 20 s away. A run that is under way when its
+  member stops stays unfinished until the janitor (5.2a3) ends it, and
+  holds every later firing of the schedule back with
+  `run.already_active`, whichever node holds the lease. That, not a
+  late take-over of the lease, made the hosted run fail: in a run
+  here with a job of 20 s the lease was taken over within 10 s, and
+  each later firing was refused. The test of the start log's first line
+  allows the line that names the database first on PostgreSQL.
+- Comments only (C116(8)): a run's watcher will pin its handle at its
+  spawn with piece 5.2d1; a refused rejoin will stop the runs it
+  could not keep with the take-back.

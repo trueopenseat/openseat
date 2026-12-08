@@ -955,18 +955,20 @@ fn memory_backed(path: &Path) -> Option<bool> {
     Some(kind == TMPFS || kind == RAMFS)
 }
 
-/// The finding for the runtime directory of `layout`. `in_memory` is
+/// The finding for the directory of the member's lock in `layout`: the
+/// runtime directory, or what `node.runtime_dir` names. `in_memory` is
 /// whether its file system keeps its files in memory; `shared` is whether
 /// the database is one that several nodes can share.
 pub fn run_dir_finding(layout: &Layout, in_memory: Option<bool>, shared: bool) -> RunDirFinding {
-    let run = layout.run_dir();
+    let run = layout.lock_dir();
     if run.starts_with(layout.data_dir()) {
         // An unprivileged Hub keeps it inside its data directory.
         return if shared {
             RunDirFinding::Warning(format!(
                 "the runtime directory {} is inside the data directory. Nodes that share the \
                  data directory would share it, and one Hub at a time holds the lock \
-                 `member.lock` in it: only one node can run with this configuration",
+                 `member.lock` in it: only one node can run with this configuration. Give \
+                 each node a directory of its own machine with `node.runtime_dir`",
                 run.display()
             ))
         } else {
@@ -989,16 +991,17 @@ pub fn run_dir_finding(layout: &Layout, in_memory: Option<bool>, shared: bool) -
 }
 
 /// The warning for a unit whose `RuntimeDirectoryPreserve` is `value`, as
-/// `systemctl show` prints it: anything but `yes` and `restart` removes
-/// the directory at a stop.
+/// `systemctl show` prints it: anything but `yes` removes the directory
+/// at a stop (`restart` keeps it only across a restart that the service
+/// manager makes itself).
 pub fn unit_removes_run_dir(value: &str) -> Option<String> {
     match value.trim() {
-        "yes" | "restart" => None,
+        "yes" => None,
         other => Some(format!(
             "the unit openseat-hub.service has RuntimeDirectoryPreserve={}: the service \
              manager removes the runtime directory at a stop. The lock file then has other \
-             numbers at every start, and a start never takes over at once from the Hub before \
-             it. Set RuntimeDirectoryPreserve=yes, as the packaged unit does",
+             numbers at the next start, and that start does not take over at once from the \
+             Hub before it. Set RuntimeDirectoryPreserve=yes, as the packaged unit does",
             if other.is_empty() { "no" } else { other }
         )),
     }
@@ -1019,7 +1022,7 @@ async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems:
         }
     };
     let _ = writeln!(out, "node: `{name}`");
-    let run = layout.run_dir();
+    let run = layout.lock_dir();
     let shared = matches!(db, DbRead::Postgres(_));
     let _ = writeln!(out, "  runtime directory: {}", run.display());
     match run_dir_finding(&layout, memory_backed(run), shared) {
@@ -1032,7 +1035,10 @@ async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems:
             let _ = writeln!(out, "  PROBLEM: {text}");
         }
     }
-    if !run.starts_with(layout.data_dir())
+    // The unit's own runtime directory: not one that `node.runtime_dir`
+    // names, which the service manager does not make or remove.
+    if config.node.runtime_dir.is_none()
+        && !run.starts_with(layout.data_dir())
         && let Ok(shown) = tokio::process::Command::new("systemctl")
             .args([
                 "show",
@@ -2175,6 +2181,18 @@ mod tests {
             run_dir_finding(&inside, Some(false), true),
             RunDirFinding::Warning(_)
         ));
+        // A directory named with `node.runtime_dir` is judged in the
+        // runtime directory's place (C116(3)).
+        let named = Layout::new("/var/lib/openseat", "/var/lib/openseat/run")
+            .with_lock_dir("/var/local/hub-1");
+        assert!(matches!(
+            run_dir_finding(&named, Some(false), true),
+            RunDirFinding::Problem(text) if text.contains("/var/local/hub-1")
+        ));
+        assert_eq!(
+            run_dir_finding(&named, Some(true), true),
+            RunDirFinding::Good
+        );
         // What this machine says of two places.
         assert_eq!(memory_backed(Path::new("/proc/self")), Some(false));
         if let Some(found) = memory_backed(Path::new("/dev/shm")) {
@@ -2182,7 +2200,13 @@ mod tests {
         }
 
         assert_eq!(unit_removes_run_dir("yes\n"), None);
-        assert_eq!(unit_removes_run_dir("restart"), None);
+        // Kept across a restart by the service manager only: a stop and
+        // a start have a new file.
+        assert!(
+            unit_removes_run_dir("restart")
+                .expect("a warning")
+                .contains("RuntimeDirectoryPreserve=restart")
+        );
         for value in ["no\n", ""] {
             let warning = unit_removes_run_dir(value).expect("a warning");
             assert!(
