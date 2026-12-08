@@ -821,6 +821,12 @@ async fn a_sweep_removes_the_directories_of_runs_that_are_over_or_unknown() {
     let space = script(&hub, "nightly", "[job]\nconcurrency = \"allow\"\n").await;
     let over = request(&hub, space.id).await;
     let over = ended(&hub, over.id).await;
+    // The run's own removal comes after its end is stored: it must not
+    // take what the test leaves behind below.
+    hub.until("the run's own removal", || async {
+        hub.fake.removed_runs().contains(&over.id)
+    })
+    .await;
     hub.fake.set_run_behaviour(RunBehaviour::Hangs);
     let going = request(&hub, space.id).await;
     until_running(&hub, going.id).await;
