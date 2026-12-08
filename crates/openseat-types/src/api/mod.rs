@@ -26,6 +26,7 @@ pub mod interpreters;
 pub mod logs;
 pub mod mail;
 pub mod meta;
+pub mod nodes;
 pub mod params;
 pub mod rebuilds;
 pub mod runs;
@@ -847,6 +848,8 @@ pub const ROUTES: &[Route] = &[
     rebuilds::CANCEL,
     // Stage 4.3.
     images::LIST,
+    // Stage 5, milestone 5.2.
+    nodes::LIST,
 ];
 
 #[cfg(test)]
@@ -892,7 +895,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 91);
+        assert_eq!(ROUTES.len(), 92);
     }
 
     #[test]

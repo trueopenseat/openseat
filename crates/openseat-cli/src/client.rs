@@ -600,6 +600,12 @@ impl Client {
         self.get(api::images::LIST.path)
     }
 
+    /// `GET /admin/nodes` (stage 5, piece 5.2a2): the members of the
+    /// cluster.
+    pub fn nodes(&self) -> Result<api::nodes::NodesResponse> {
+        self.get(api::nodes::LIST.path)
+    }
+
     /// Reads every page of a list. `path` gets the `after` of the page
     /// before and returns the path with its query.
     pub fn list_all<T: DeserializeOwned>(

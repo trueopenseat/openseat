@@ -697,7 +697,7 @@ impl<S: Store + 'static> Deployer<S> {
             finished_at: None,
             instance_id: None,
             time_limit: None,
-            node_id: self.inner.config.node_id.clone(),
+            node_id: self.node_id(),
             scheduled_for: None,
             // The defaults; a request that gives values replaces them.
             params: (!version.params.is_empty())
@@ -1300,8 +1300,12 @@ impl<S: Store + 'static> Deployer<S> {
         let inner = &self.inner;
         let mut report = ResumeReport::default();
         let mut of_deployments = Vec::new();
+        // Among several nodes, the runs of another member that is not
+        // ended are that member's (stage 5): the succession has moved the
+        // runs of the member this node succeeded to its own id.
+        let others = self.other_members().await?;
         for run in inner.store.list_unfinished_runs().await? {
-            if locked(&inner.jobs.watched).contains(&run.id) {
+            if locked(&inner.jobs.watched).contains(&run.id) || others.contains(&run.node_id) {
                 continue;
             }
             let _ = self.track(run.id);

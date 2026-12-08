@@ -200,7 +200,7 @@ async fn every_route_of_the_api_is_mounted() {
     // and interpreters, the parameters of stage 3d, the list of
     // variants, the five of stage 4: backends and rebuilds, and the
     // image list of stage 4.3.
-    assert_eq!(ROUTES.len(), 91);
+    assert_eq!(ROUTES.len(), 92);
     for route in ROUTES {
         let path = concrete(route.path);
         let mut headers = vec![("content-type", "application/json")];

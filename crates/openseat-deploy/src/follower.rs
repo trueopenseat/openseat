@@ -192,20 +192,24 @@ impl<S: Store + 'static> Deployer<S> {
         }
         let deployer = self.clone();
         tokio::spawn(async move {
-            let mut held_since: Option<Millis> = None;
+            let mut held_since: Option<(openseat_store::model::LeaseHeld, Millis)> = None;
             loop {
                 if deployer.inner.jobs.released() {
                     return;
                 }
                 let now = deployer.now();
-                let fresh = held_since.is_some_and(|at| {
+                let fresh = held_since.as_ref().is_some_and(|(_, at)| {
                     (0..crate::scheduler::LEASE_RENEW_AFTER).contains(&(now - at))
                 });
                 if !fresh {
-                    held_since = deployer.hold_scheduler_lease().await.then_some(now);
+                    held_since = deployer
+                        .hold_scheduler_lease()
+                        .await
+                        .map(|lease| (lease, now));
                 }
-                if held_since.is_some()
-                    && let Err(e) = deployer.tick_follow().await
+                // Every write of a look is made under the lease (C5).
+                if let Some((lease, _)) = &held_since
+                    && let Err(e) = openseat_store::under_lease(lease, deployer.tick_follow()).await
                 {
                     tracing::warn!("the followed sources could not be looked at: {e}");
                 }

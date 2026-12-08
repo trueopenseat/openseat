@@ -1,0 +1,1541 @@
+//! A Hub as a member of its database's cluster (stage 5, piece 5.2a2).
+//!
+//! A serving Hub no longer holds the `hub` lease: it joins. Every start
+//! makes a new row in `nodes`, and the Hub writes through the handle of
+//! that member, which the store fences (C81, C96). An installation with
+//! one node is a cluster of one.
+//!
+//! In this order at a start: the lock on `member.lock` in the runtime
+//! directory ([`RuntimeLock`], C93); the rows of the node's name compared
+//! with this host ([`case_of`], the table of "A successor on the same
+//! host"); the joining transaction, with its waits; the heartbeat, every
+//! five seconds on the hold's own connection; and, once the Hub's checks
+//! are over, the activation.
+//!
+//! **One member only** (C90). A build without the feature
+//! `cluster-preview` joins with the rule "alone": while another member
+//! with a fresh heartbeat exists that this process cannot succeed, it
+//! waits 35 seconds and stops with `storage.database_in_use`. No release
+//! is built with the feature.
+//!
+//! **Rejoining** (C92). A Hub whose heartbeat answers "gone" was declared
+//! gone. It is the same process, with what it runs still in its memory.
+//! It cancels the work of the earlier member, joins as a new member,
+//! takes back what it may keep, and is `active` again. Until its new row
+//! is decided it answers its readiness as it did before.
+
+use openseat_store::model::{
+    Beat, Beaten, EndedWhy, HostMark, JoinRefused, JoinRule, Member, MemberActivated, MemberState,
+    Millis, NewMember, NodeId, Release,
+};
+use openseat_store::repo::{MemberRepo, StoreError};
+use openseat_store::{DatabaseKind, Follow, HeldMember, HubStore, MemberHold, lease_clock};
+use openseat_types::ErrorCode;
+use openseat_types::config::HubConfig;
+use openseat_types::paths::Layout;
+use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
+use std::io::{Read, Seek, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::watch;
+
+/// The lock file in the runtime directory (C93).
+pub const LOCK_FILE: &str = "member.lock";
+/// How often a member sends its heartbeat.
+pub const BEAT_EVERY: Duration = Duration::from_secs(5);
+/// How often a heartbeat that failed is tried again.
+const BEAT_RETRY: Duration = Duration::from_secs(1);
+/// After how long since the last heartbeat that succeeded was sent the
+/// Hub starts no work; the store sends no write past then (C96).
+pub const STOP_WORK_AFTER: Duration = openseat_store::hold::MEMBER_WRITES_FOR;
+/// How long a joining Hub waits for a command's lease, and, under the
+/// rule "alone", for another member to end (C90): as the second Hub of
+/// 5.1 waited for the `hub` lease.
+pub const ALONE_WAIT: Duration = crate::database::START_WAIT;
+/// How long a joining Hub waits for a fresh row of its own name, which
+/// it cannot succeed, to become stale (C106).
+pub const NAME_WAIT: Duration = Duration::from_secs(45);
+/// How long a node that rejoins keeps asking a database that does not
+/// answer.
+const REJOIN_PATIENCE: Duration = Duration::from_secs(3600);
+/// How many heartbeats the rule of the janitor looks back on.
+pub const BEATS_REMEMBERED: usize = 6;
+
+/// Whether this build joins with the rule "alone" (C90): every build but
+/// one made with the feature `cluster-preview`, which only the tests and
+/// the cluster harness use.
+pub const ALONE: bool = !cfg!(feature = "cluster-preview");
+
+/// The wait of §4 for a run grace: after it, what a node that went silent
+/// ran has been stopped by its deadlines. A row that ended as `silent`
+/// longer ago is not taken back at a start (C100).
+pub fn wait_of(run_grace: Duration) -> Duration {
+    run_grace + Duration::from_secs(10) + Duration::from_secs(30).max(run_grace / 10)
+}
+
+// ---------------------------------------------------------------------
+// The lock in the runtime directory.
+
+/// The exclusive lock on `member.lock` in the local runtime directory,
+/// held for the life of the process (C93). The file is made if it is
+/// absent and never removed; no child inherits it. What proves that an
+/// earlier process of the node has ended is that this process holds the
+/// lock on the file whose numbers the earlier member's row has.
+pub struct RuntimeLock {
+    file: Mutex<std::fs::File>,
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+/// Why the lock was not taken.
+#[derive(Debug)]
+pub enum LockRefused {
+    /// Another process holds it: the member's id and the process number
+    /// that the file names, for the message only.
+    Held {
+        path: PathBuf,
+        id: Option<String>,
+        pid: Option<u32>,
+    },
+    /// The file cannot be made or opened.
+    Io(String),
+}
+
+impl LockRefused {
+    /// The refusal of a start, with its code.
+    pub fn message(&self) -> String {
+        match self {
+            LockRefused::Held { path, id, pid } => {
+                let who = match (pid, id) {
+                    (Some(pid), Some(id)) => format!("the process {pid} (member {id})"),
+                    (Some(pid), None) => format!("the process {pid}"),
+                    _ => "another process".to_owned(),
+                };
+                format!(
+                    "{who} holds the lock on {}: a Hub of this node is running on this host, \
+                     and two Hubs cannot have one name on one host. Stop that Hub first. A \
+                     process that cannot end, because it waits on a mount that does not answer, \
+                     holds the lock until the host restarts ({})",
+                    path.display(),
+                    ErrorCode::NodeNameTaken.as_str()
+                )
+            }
+            LockRefused::Io(why) => format!(
+                "{why}. The Hub needs its lock file in the runtime directory ({})",
+                ErrorCode::StorageDatabaseUnavailable.as_str()
+            ),
+        }
+    }
+}
+
+impl RuntimeLock {
+    /// Takes the lock in the runtime directory of `layout`.
+    pub fn take(layout: &Layout) -> Result<RuntimeLock, LockRefused> {
+        Self::take_at(&layout.member_lock())
+    }
+
+    /// Takes the lock on the file at `path`.
+    pub fn take_at(path: &Path) -> Result<RuntimeLock, LockRefused> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| {
+                LockRefused::Io(format!(
+                    "the runtime directory {} cannot be made: {e}",
+                    dir.display()
+                ))
+            })?;
+        }
+        // The standard library opens every file so that no child
+        // inherits it. A link in the file's place is not followed.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(path)
+            .map_err(|e| {
+                LockRefused::Io(format!(
+                    "the lock file {} cannot be opened: {e}",
+                    path.display()
+                ))
+            })?;
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {}
+            Err(e) if e == rustix::io::Errno::WOULDBLOCK => {
+                let (id, pid) = read_note(&file);
+                return Err(LockRefused::Held {
+                    path: path.to_owned(),
+                    id,
+                    pid,
+                });
+            }
+            Err(e) => {
+                return Err(LockRefused::Io(format!(
+                    "the lock file {} cannot be locked: {e}",
+                    path.display()
+                )));
+            }
+        }
+        let meta = file.metadata().map_err(|e| {
+            LockRefused::Io(format!(
+                "the lock file {} cannot be looked at: {e}",
+                path.display()
+            ))
+        })?;
+        let lock = RuntimeLock {
+            file: Mutex::new(file),
+            path: path.to_owned(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        };
+        lock.note(None);
+        Ok(lock)
+    }
+
+    /// The file's device and inode numbers.
+    pub fn numbers(&self) -> (u64, u64) {
+        (self.dev, self.ino)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Writes who holds the lock into the file, for the message of a
+    /// process that finds it held. Nothing reads it for a decision.
+    pub fn note(&self, id: Option<&NodeId>) {
+        let text = format!(
+            "pid = {}\nmember = {}\n",
+            std::process::id(),
+            id.map_or("", NodeId::as_str)
+        );
+        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        let written = file
+            .set_len(0)
+            .and_then(|()| file.rewind())
+            .and_then(|()| file.write_all(text.as_bytes()));
+        if let Err(e) = written {
+            tracing::debug!("the lock file {} was not written: {e}", self.path.display());
+        }
+    }
+}
+
+/// What a lock file says of its holder: the member and the process.
+fn read_note(file: &std::fs::File) -> (Option<String>, Option<u32>) {
+    let mut text = String::new();
+    let _ = file.take(512).read_to_string(&mut text);
+    let value = |key: &str| {
+        text.lines()
+            .filter_map(|line| line.split_once('='))
+            .find(|(found, _)| found.trim() == key)
+            .map(|(_, value)| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    (
+        value("member"),
+        value("pid").and_then(|pid| pid.parse().ok()),
+    )
+}
+
+/// Who holds the lock file at `path`, read without taking the lock:
+/// `check` and the commands do not take it (C112).
+pub fn lock_holder(path: &Path) -> Option<(Option<String>, Option<u32>)> {
+    let file = std::fs::File::open(path).ok()?;
+    Some(read_note(&file))
+}
+
+/// How long this host was suspended since it booted: what its clock
+/// that goes on in a suspension counted more than the one that stops.
+pub fn suspended_for() -> Duration {
+    use rustix::time::{ClockId, clock_gettime};
+    let of = |id| {
+        let at = clock_gettime(id);
+        Duration::new(
+            u64::try_from(at.tv_sec).unwrap_or(0),
+            u32::try_from(at.tv_nsec).unwrap_or(0),
+        )
+    };
+    of(ClockId::Boottime).saturating_sub(of(ClockId::Monotonic))
+}
+
+/// The warning of a start and of `check` on a host that was suspended
+/// since it booted (C92).
+pub fn suspended_warning() -> Option<String> {
+    let stood = suspended_for();
+    (stood >= Duration::from_secs(1)).then(|| {
+        format!(
+            "this host was suspended or paused for {} s since it booted. A node that stands \
+             still can be declared gone while its runs live; nodes must not be suspended, \
+             paused or snapshotted with their memory",
+            stood.as_secs()
+        )
+    })
+}
+
+/// This boot's identifier, as the kernel gives it.
+pub fn boot_id() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map(|text| text.trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// When this process started, in clock ticks since boot: for a message
+/// only.
+fn process_started() -> u64 {
+    std::fs::read_to_string("/proc/self/stat")
+        .ok()
+        .and_then(|stat| {
+            // After the command's name, which may hold spaces.
+            let rest = stat.rsplit_once(')')?.1.to_owned();
+            rest.split_whitespace().nth(19)?.parse().ok()
+        })
+        .unwrap_or(0)
+}
+
+/// What a member's row holds of this process and its host (C93).
+pub fn host_mark(lock: &RuntimeLock) -> HostMark {
+    HostMark {
+        boot_id: boot_id(),
+        lock_dev: lock.dev,
+        lock_ino: lock.ino,
+        pid: std::process::id(),
+        process_started: process_started(),
+    }
+}
+
+// ---------------------------------------------------------------------
+// The cases of a start.
+
+/// What a starting node is to the rows of its own name: the table of "A
+/// successor on the same host" (§2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartCase {
+    /// No row of the name concerns this start.
+    New,
+    /// The earlier process of this node has ended, and its row is not
+    /// ended or was left with work running: the node is its successor.
+    Succeed(NodeId),
+    /// The node joins as a new member and takes back what these rows,
+    /// ended while the host lived, still run (C100).
+    TakeBack(Vec<NodeId>),
+    /// A row that is not ended and that this host has no proof for: the
+    /// joining transaction ends it once its heartbeat is stale, and the
+    /// node waits for that.
+    WaitThenJoin(NodeId),
+}
+
+/// Whether this host has the proof of C93 for `member`: the row has this
+/// boot's identifier, and the lock file that this process holds has the
+/// row's numbers. `mark` is made from a lock that is held
+/// ([`host_mark`]). The process number is not looked at: it proves
+/// nothing.
+fn proven(member: &Member, mark: &HostMark) -> bool {
+    !mark.boot_id.is_empty()
+        && member.host.boot_id == mark.boot_id
+        && member.host.lock_dev == mark.lock_dev
+        && member.host.lock_ino == mark.lock_ino
+}
+
+/// The case of a start, from the rows of the node's name, this host's
+/// mark, the wait of §4 and the database's time. It has no effect.
+pub fn case_of(
+    rows: &[(Member, Option<Beat>)],
+    mark: &HostMark,
+    wait: Duration,
+    now: Millis,
+) -> StartCase {
+    let wait = Millis::try_from(wait.as_millis()).unwrap_or(Millis::MAX);
+    // A row that can be succeeded: not ended, or left with work running
+    // and not yet cleaned. The index allows one row that is not ended.
+    for (member, _) in rows {
+        let left_running = member.state == MemberState::Left
+            && member.ended_why == Some(EndedWhy::StoppedRunning)
+            && member.cleaned_at.is_none();
+        if !member.state.is_ended() {
+            return if proven(member, mark) {
+                StartCase::Succeed(member.id.clone())
+            } else {
+                StartCase::WaitThenJoin(member.id.clone())
+            };
+        }
+        if left_running && proven(member, mark) {
+            return StartCase::Succeed(member.id.clone());
+        }
+    }
+    // Rows that ended while the host lived, not longer ago than the wait.
+    let mut back: Vec<&Member> = rows
+        .iter()
+        .map(|(member, _)| member)
+        .filter(|member| {
+            let silent =
+                member.state == MemberState::Gone && member.ended_why == Some(EndedWhy::Silent);
+            let left_cleaned = member.state == MemberState::Left
+                && member.ended_why == Some(EndedWhy::StoppedRunning)
+                && member.cleaned_at.is_some();
+            let since = member.last_beat_at.or(member.ended_at).unwrap_or(0);
+            (silent || left_cleaned) && proven(member, mark) && now.saturating_sub(since) <= wait
+        })
+        .collect();
+    if back.is_empty() {
+        return StartCase::New;
+    }
+    back.sort_by_key(|member| member.created_at);
+    StartCase::TakeBack(back.into_iter().map(|member| member.id.clone()).collect())
+}
+
+// ---------------------------------------------------------------------
+// The membership.
+
+/// What a start gives the membership.
+pub struct Facts {
+    /// The node's name ([`node_name`]).
+    pub name: String,
+    /// For example `ubuntu 24.04 x86_64`.
+    pub platform: String,
+    pub lock: RuntimeLock,
+    /// How long the start waits for a command's lease and, under the
+    /// rule "alone", for another member: [`ALONE_WAIT`] for a Hub.
+    pub wait: Duration,
+}
+
+/// The name this node goes by (C85).
+pub fn node_name(config: &HubConfig) -> Result<String, String> {
+    let host = rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned();
+    config
+        .node
+        .resolve(config.database.is_sqlite(), &host)
+        .map_err(|e| e.message)
+}
+
+/// A refusal of a join, with its code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl Refusal {
+    fn new(code: ErrorCode, message: impl Into<String>) -> Refusal {
+        Refusal {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// The refusal as every start refusal is written.
+    pub fn text(&self) -> String {
+        format!("{} ({})", self.message, self.code.as_str())
+    }
+}
+
+type Step = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// What the Hub does at the steps of a rejoin (C92). Set once, before
+/// the Hub serves.
+pub struct RejoinSteps {
+    /// Step 1: cancels the tasks that work as the earlier member. They
+    /// hold its handle, which is refused from now on.
+    pub cancel: Box<dyn Fn(&NodeId) + Send + Sync>,
+    /// Steps 3 and 5: the Hub is the member `now`; it takes back from
+    /// `earlier` what it may keep, and stops the rest.
+    pub joined: Box<dyn Fn(NodeId, NodeId) -> Step + Send + Sync>,
+    /// A rejoin was refused: the node stops what it runs, and exits.
+    pub refused: Box<dyn Fn() -> Step + Send + Sync>,
+}
+
+/// One heartbeat, as the membership remembers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BeatSeen {
+    /// Whether it was answered within its timeout.
+    on_time: bool,
+}
+
+/// This process as a member (C96): the hold of its row, the heartbeat,
+/// and the handle that the rest of the Hub writes through.
+pub struct Membership {
+    kind: DatabaseKind,
+    /// The handle the store was opened with: it joins, and reads.
+    base: HubStore,
+    name: String,
+    platform: String,
+    node_timeout: Duration,
+    wait: Duration,
+    lock: RuntimeLock,
+    mark: HostMark,
+    hold: tokio::sync::Mutex<Option<MemberHold>>,
+    id: Mutex<NodeId>,
+    /// The member's state as the database last said it.
+    state: watch::Sender<MemberState>,
+    /// The state that readiness answers by: unchanged through a rejoin.
+    shown: watch::Sender<MemberState>,
+    /// The handle of the member this process is now.
+    handle: watch::Sender<HubStore>,
+    /// The handle the Hub's parts hold, which follows `handle`.
+    following: HubStore,
+    follow: Follow,
+    /// When the last heartbeat that succeeded was sent, in ms on
+    /// [`lease_clock`].
+    beat_sent_at: AtomicU64,
+    /// Set once this process is no member and will not be one again.
+    lost: watch::Sender<bool>,
+    why_lost: Mutex<Option<Refusal>>,
+    published: Mutex<Option<String>>,
+    beats: Mutex<VecDeque<BeatSeen>>,
+    steps: std::sync::OnceLock<RejoinSteps>,
+    /// The row this start succeeded, and the rows it takes back from.
+    succeeded: Mutex<Option<NodeId>>,
+    takes_back: Mutex<Vec<NodeId>>,
+    failing: AtomicBool,
+    tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+}
+
+fn ms(at: Duration) -> u64 {
+    u64::try_from(at.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What one try of the joining transaction came to.
+enum Tried {
+    Held(Box<MemberHold>, StartCase),
+    /// Refused for now, for this reason: asked again until the wait of
+    /// its kind is over.
+    Wait(Waiting, Refusal),
+    Refused(Refusal),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Waiting {
+    /// A command holds the `hub` lease.
+    Command,
+    /// Another member keeps this one out under the rule "alone".
+    Alone,
+    /// A fresh row of this node's name that it cannot succeed.
+    Name,
+    /// The database did not answer.
+    Database,
+}
+
+impl Membership {
+    /// Joins as a new member through `store`, the handle the store was
+    /// opened with, and holds the member. The heartbeat runs from now
+    /// on; the member is `joining` until [`Membership::activate`]. Must
+    /// be called inside a tokio runtime.
+    pub async fn join(
+        store: &HubStore,
+        config: &HubConfig,
+        facts: Facts,
+    ) -> Result<Arc<Membership>, String> {
+        let mark = host_mark(&facts.lock);
+        if let Some(warning) = suspended_warning() {
+            tracing::warn!("{warning}");
+        }
+        let node_timeout = config.cluster.node_timeout.as_std();
+        let wait = wait_of(config.cluster.run_grace.as_std());
+        let (hold, case) = join_as(
+            store,
+            &facts.name,
+            &facts.platform,
+            &mark,
+            node_timeout,
+            wait,
+            Some(facts.wait),
+        )
+        .await
+        .map_err(|refusal| refusal.text())?;
+        facts.lock.note(Some(hold.id()));
+        let handle = hold.store();
+        let (following, follow) = HubStore::following(&handle);
+        let membership = Arc::new(Membership {
+            kind: store.kind(),
+            base: store.clone(),
+            name: facts.name,
+            platform: facts.platform,
+            node_timeout,
+            wait,
+            lock: facts.lock,
+            mark,
+            id: Mutex::new(hold.id().clone()),
+            state: watch::channel(MemberState::Joining).0,
+            shown: watch::channel(MemberState::Joining).0,
+            handle: watch::channel(handle).0,
+            following,
+            follow,
+            beat_sent_at: AtomicU64::new(ms(hold.beat_sent_at())),
+            hold: tokio::sync::Mutex::new(Some(*hold)),
+            lost: watch::channel(false).0,
+            why_lost: Mutex::new(None),
+            published: Mutex::new(None),
+            beats: Mutex::new(VecDeque::new()),
+            steps: std::sync::OnceLock::new(),
+            succeeded: Mutex::new(None),
+            takes_back: Mutex::new(Vec::new()),
+            failing: AtomicBool::new(false),
+            tasks: Mutex::new(Vec::new()),
+        });
+        membership.note_case(&case);
+        // On SQLite no heartbeat is written and nobody judges the one
+        // member: nothing runs every five seconds.
+        if membership.kind == DatabaseKind::Postgres {
+            let weak = Arc::downgrade(&membership);
+            let beating = tokio::spawn(async move {
+                let mut failed = false;
+                loop {
+                    tokio::time::sleep(if failed { BEAT_RETRY } else { BEAT_EVERY }).await;
+                    let Some(membership) = weak.upgrade() else {
+                        return;
+                    };
+                    failed = !membership.beat().await;
+                    if membership.is_lost() {
+                        return;
+                    }
+                }
+            });
+            locked(&membership.tasks).push(beating.abort_handle());
+            #[cfg(feature = "cluster-preview")]
+            {
+                let weak = Arc::downgrade(&membership);
+                let witness = tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        let Some(membership) = weak.upgrade() else {
+                            return;
+                        };
+                        membership.witness().await;
+                    }
+                });
+                locked(&membership.tasks).push(witness.abort_handle());
+            }
+        }
+        Ok(membership)
+    }
+
+    fn note_case(&self, case: &StartCase) {
+        match case {
+            StartCase::Succeed(earlier) => {
+                tracing::info!(
+                    node = %self.name,
+                    member = %self.id(),
+                    "this Hub took over from the earlier process of its node (member {earlier})"
+                );
+                *locked(&self.succeeded) = Some(earlier.clone());
+            }
+            StartCase::TakeBack(rows) => {
+                tracing::info!(
+                    node = %self.name,
+                    member = %self.id(),
+                    "this Hub joined as a new member; {} earlier row(s) of its node ended while \
+                     the host lived, and what they still run is taken back",
+                    rows.len()
+                );
+                locked(&self.takes_back).extend(rows.iter().cloned());
+            }
+            StartCase::New | StartCase::WaitThenJoin(_) => {
+                tracing::info!(node = %self.name, member = %self.id(), "this Hub joined as a new member");
+            }
+        }
+    }
+
+    /// Until piece 5.2b1 reads a joining member's file on the shared
+    /// directory (C104): an active member records itself as the one that
+    /// saw each joining member, so that several nodes become active in a
+    /// build made for the tests. The check of the file is not made here.
+    #[cfg(feature = "cluster-preview")]
+    async fn witness(&self) {
+        if *self.state.borrow() != MemberState::Active {
+            return;
+        }
+        let me = self.id();
+        let store = self.following.clone();
+        let Ok(unseen) = store.unseen_members().await else {
+            return;
+        };
+        for member in unseen {
+            if member.id != me {
+                let _ = store.witness_member(&member.id, &me).await;
+            }
+        }
+    }
+
+    /// Sets what the Hub does at the steps of a rejoin. Once.
+    pub fn set_rejoin_steps(&self, steps: RejoinSteps) {
+        let _ = self.steps.set(steps);
+    }
+
+    /// Makes the member `active`, once the Hub's checks are over. While
+    /// another member is active and none has seen this one, it stays
+    /// `joining` and asks again each second.
+    pub async fn activate(&self) -> Result<(), String> {
+        let mut said = false;
+        loop {
+            let answer = {
+                let hold = self.hold.lock().await;
+                let Some(hold) = hold.as_ref() else {
+                    return Err(self.left_text());
+                };
+                hold.activate().await
+            };
+            match answer {
+                Ok(MemberActivated::Yes) => {
+                    self.state.send_replace(MemberState::Active);
+                    self.shown.send_replace(MemberState::Active);
+                    let id = self.id();
+                    if let Err(e) = self
+                        .following
+                        .record_node_event("node.joined", id.as_str(), &self.name)
+                        .await
+                    {
+                        tracing::debug!("the event `node.joined` was not recorded: {e}");
+                    }
+                    return Ok(());
+                }
+                Ok(MemberActivated::NotSeen) => {
+                    if !said {
+                        tracing::info!(
+                            node = %self.name,
+                            "waiting until an active member of the cluster has seen this node"
+                        );
+                        said = true;
+                    }
+                }
+                Ok(MemberActivated::Ended) => {
+                    return Err(Refusal::new(
+                        ErrorCode::StorageDatabaseInUse,
+                        format!(
+                            "the member `{}` of the node `{}` was ended before it became active",
+                            self.id(),
+                            self.name
+                        ),
+                    )
+                    .text());
+                }
+                Err(e) if !e.is_lasting() => {
+                    tracing::warn!("the member could not be made active yet: {e}");
+                }
+                Err(e) => return Err(crate::database::store_refusal(&e)),
+            }
+            if self.is_lost() {
+                return Err(self.left_text());
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    /// The member's id: a new one after a rejoin.
+    pub fn id(&self) -> NodeId {
+        locked(&self.id).clone()
+    }
+
+    /// The node's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn kind(&self) -> DatabaseKind {
+        self.kind
+    }
+
+    /// The member's state, as the database last said it.
+    pub fn state(&self) -> watch::Receiver<MemberState> {
+        self.state.subscribe()
+    }
+
+    /// The handle of the member this process is now; a new one after a
+    /// rejoin (C96). A task that works as the member keeps the handle it
+    /// took when it started.
+    pub fn store(&self) -> watch::Receiver<HubStore> {
+        self.handle.subscribe()
+    }
+
+    /// The handle that the parts of the Hub hold for its life: it writes
+    /// as the member the process is now, and a task run inside
+    /// [`openseat_store::pin_task`] keeps the member it started as.
+    pub fn following(&self) -> HubStore {
+        self.following.clone()
+    }
+
+    /// When the last heartbeat that succeeded was sent, on
+    /// [`lease_clock`].
+    pub fn beat_sent_at(&self) -> Duration {
+        Duration::from_millis(self.beat_sent_at.load(Ordering::SeqCst))
+    }
+
+    /// How long since the last heartbeat that succeeded was sent; zero on
+    /// SQLite.
+    pub fn age(&self) -> Duration {
+        if self.kind == DatabaseKind::Sqlite {
+            return Duration::ZERO;
+        }
+        lease_clock().saturating_sub(self.beat_sent_at())
+    }
+
+    /// Whether the Hub may start work and write: it is a member that is
+    /// `active`, and its last heartbeat is young enough. A draining
+    /// member takes no new work.
+    pub fn can_work(&self) -> bool {
+        !self.is_lost()
+            && *self.state.borrow() == MemberState::Active
+            && self.age() <= STOP_WORK_AFTER
+    }
+
+    /// Whether `/ready` may answer `200`: the member is `active`, or it
+    /// is rejoining and was active before (C92).
+    pub fn serves(&self) -> bool {
+        !self.is_lost() && *self.shown.borrow() == MemberState::Active
+    }
+
+    /// Whether this process is no member and will not be one again.
+    pub fn is_lost(&self) -> bool {
+        *self.lost.borrow()
+    }
+
+    /// Ends with `true` once this process is no member for good.
+    pub fn lost(&self) -> watch::Receiver<bool> {
+        self.lost.subscribe()
+    }
+
+    /// Why the Hub left, as its last line says it.
+    pub fn left_text(&self) -> String {
+        locked(&self.why_lost).as_ref().map_or_else(
+            || {
+                format!(
+                    "the Hub left: it is no member of its database's cluster any more ({})",
+                    ErrorCode::StorageDatabaseInUse.as_str()
+                )
+            },
+            |refusal| format!("the Hub left: {}", refusal.text()),
+        )
+    }
+
+    /// Whether the last six heartbeats each were answered within their
+    /// timeout: what the janitor needs before it judges another node.
+    pub fn beats_on_time(&self) -> bool {
+        let beats = locked(&self.beats);
+        beats.len() >= BEATS_REMEMBERED && beats.iter().all(|beat| beat.on_time)
+    }
+
+    /// What the next heartbeats publish.
+    pub fn publish(&self, published: Option<String>) {
+        *locked(&self.published) = published;
+    }
+
+    /// The row this start succeeded, if it is a successor.
+    pub fn succeeded(&self) -> Option<NodeId> {
+        locked(&self.succeeded).clone()
+    }
+
+    /// The rows this start takes back from (C100).
+    pub fn takes_back(&self) -> Vec<NodeId> {
+        locked(&self.takes_back).clone()
+    }
+
+    fn remember(&self, on_time: bool) {
+        let mut beats = locked(&self.beats);
+        if beats.len() == BEATS_REMEMBERED {
+            beats.pop_front();
+        }
+        beats.push_back(BeatSeen { on_time });
+    }
+
+    /// One heartbeat. Whether it succeeded.
+    async fn beat(self: &Arc<Self>) -> bool {
+        let published = locked(&self.published).clone();
+        let was_late = self.age() > STOP_WORK_AFTER;
+        let answer = {
+            let hold = self.hold.lock().await;
+            let Some(hold) = hold.as_ref() else {
+                return true;
+            };
+            let answer = hold.beat(published.as_deref()).await;
+            if matches!(answer, Ok(Beaten::Is(..))) {
+                self.beat_sent_at
+                    .store(ms(hold.beat_sent_at()), Ordering::SeqCst);
+            }
+            answer
+        };
+        match answer {
+            Ok(Beaten::Is(state, _)) => {
+                self.remember(true);
+                self.failing.store(false, Ordering::SeqCst);
+                // `joining` becomes `active` by the activation alone.
+                if state == MemberState::Draining && *self.state.borrow() != state {
+                    tracing::info!(node = %self.name, "this node is draining: it takes no new work");
+                    self.state.send_replace(state);
+                    self.shown.send_replace(state);
+                }
+                if was_late {
+                    tracing::info!(
+                        "the heartbeat is answered again: this Hub starts work and writes again"
+                    );
+                }
+                true
+            }
+            Ok(Beaten::Gone) => {
+                self.remember(true);
+                self.rejoin().await;
+                true
+            }
+            Err(e) => {
+                self.remember(false);
+                let age = self.age();
+                let first = !self.failing.swap(true, Ordering::SeqCst);
+                if !was_late && age > STOP_WORK_AFTER {
+                    tracing::error!(
+                        "the last heartbeat that was answered was sent {} s ago: this Hub starts \
+                         no work and answers writes 503 until one is answered; its apps and jobs \
+                         keep running ({e})",
+                        age.as_secs()
+                    );
+                } else if first {
+                    tracing::warn!("the heartbeat was not answered: {e}; tried again each second");
+                }
+                false
+            }
+        }
+    }
+
+    /// The five steps of a rejoin (C92).
+    async fn rejoin(self: &Arc<Self>) {
+        let earlier = self.id();
+        tracing::warn!(
+            node = %self.name,
+            "the member `{earlier}` was declared gone: this Hub rejoins as a new member. What \
+             it runs keeps running"
+        );
+        // Step 1: no write as the earlier member. Its handle is refused
+        // from now on; the tasks that hold it are cancelled.
+        self.state.send_replace(MemberState::Gone);
+        *self.hold.lock().await = None;
+        if let Some(steps) = self.steps.get() {
+            (steps.cancel)(&earlier);
+        }
+        // Step 2: a new member row, and a new handle.
+        let joined = join_as(
+            &self.base,
+            &self.name,
+            &self.platform,
+            &self.mark,
+            self.node_timeout,
+            self.wait,
+            None,
+        )
+        .await;
+        let (hold, case) = match joined {
+            Ok(joined) => joined,
+            Err(refusal) => {
+                // Step 4's refusal: the node stops what it runs and
+                // exits with the code.
+                tracing::error!("this Hub could not rejoin and leaves: {}", refusal.text());
+                if let Some(steps) = self.steps.get() {
+                    (steps.refused)().await;
+                }
+                *locked(&self.why_lost) = Some(refusal);
+                self.shown.send_replace(MemberState::Gone);
+                self.lost.send_replace(true);
+                return;
+            }
+        };
+        let now = hold.id().clone();
+        self.lock.note(Some(&now));
+        *locked(&self.id) = now.clone();
+        self.beat_sent_at
+            .store(ms(hold.beat_sent_at()), Ordering::SeqCst);
+        locked(&self.beats).clear();
+        let handle = hold.store();
+        self.follow.set(&handle);
+        self.handle.send_replace(handle);
+        *self.hold.lock().await = Some(*hold);
+        self.state.send_replace(MemberState::Joining);
+        if let StartCase::TakeBack(rows) = &case {
+            *locked(&self.takes_back) = rows.clone();
+        }
+        // Step 3: what the node must not run is stopped, before anything
+        // else; what it may keep is moved to its new id.
+        if let Some(steps) = self.steps.get() {
+            (steps.joined)(earlier.clone(), now.clone()).await;
+        }
+        // Step 4: the checks of the shared directory and of likeness run
+        // again here, once the pieces that bring them have landed.
+        // Step 5: active, and only then work.
+        if let Err(why) = self.activate().await {
+            tracing::error!("this Hub could not become active again and leaves: {why}");
+            if let Some(steps) = self.steps.get() {
+                (steps.refused)().await;
+            }
+            self.shown.send_replace(MemberState::Gone);
+            self.lost.send_replace(true);
+            return;
+        }
+        tracing::info!(
+            node = %self.name,
+            "this Hub rejoined: it was the member `{earlier}` and is the member `{now}`"
+        );
+    }
+
+    /// Ends the member at an orderly stop (C111): `left` as `stopped`
+    /// when nothing of it runs, as `stopped_running` when `running` says
+    /// that instances or runs go on, or when a run or a deployment that
+    /// is not finished still names it. Stops the heartbeat.
+    pub async fn leave(&self, running: bool) {
+        for task in locked(&self.tasks).drain(..) {
+            task.abort();
+        }
+        let Some(hold) = self.hold.lock().await.take() else {
+            return;
+        };
+        let id = hold.id().clone();
+        let event = self
+            .following
+            .record_node_event("node.left", id.as_str(), &self.name)
+            .await;
+        if let Err(e) = event {
+            tracing::debug!("the event `node.left` was not recorded: {e}");
+        }
+        match hold.leave(running).await {
+            Ok(true) => {}
+            // Ended before, or a run or a deployment that is not finished
+            // still names it: the row stays for its successor.
+            Ok(false) => tracing::info!(
+                "the member `{id}` was not ended at this stop: it was ended before, or work \
+                 that is not finished names it. The next start of this node takes over from it"
+            ),
+            Err(e) => tracing::warn!(
+                "the member `{id}` was not ended at this stop: {e}. The next start of this \
+                 node takes over from it"
+            ),
+        }
+        self.state.send_replace(MemberState::Left);
+    }
+}
+
+impl Drop for Membership {
+    fn drop(&mut self) {
+        for task in locked(&self.tasks).drain(..) {
+            task.abort();
+        }
+    }
+}
+
+/// An event of a node, written through a member's handle.
+trait NodeEvents {
+    fn record_node_event(
+        &self,
+        kind: &str,
+        member: &str,
+        node: &str,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+}
+
+impl NodeEvents for HubStore {
+    async fn record_node_event(
+        &self,
+        kind: &str,
+        member: &str,
+        node: &str,
+    ) -> Result<(), StoreError> {
+        use openseat_store::repo::EventRepo;
+        let mut event = openseat_types::event::Event::new(kind, crate::state::now_ms());
+        event.detail = serde_json::json!({ "node": node, "member": member });
+        self.insert_events(std::slice::from_ref(&event)).await
+    }
+}
+
+/// Joins as a new member of the node `name`. A start (`start_wait`) waits
+/// that long, 35 s for a Hub, for a command's lease and, under the rule
+/// "alone", for another member; and 45 s for a fresh row of the name that
+/// this host cannot succeed. A rejoin (`None`) waits for a command's
+/// lease alone: another member in its place refuses it at once.
+async fn join_as(
+    store: &HubStore,
+    name: &str,
+    platform: &str,
+    mark: &HostMark,
+    node_timeout: Duration,
+    wait: Duration,
+    start_wait: Option<Duration>,
+) -> Result<(Box<MemberHold>, StartCase), Refusal> {
+    let rejoin = start_wait.is_none();
+    let start_wait = start_wait.unwrap_or(ALONE_WAIT);
+    let started = std::time::Instant::now();
+    let mut said = false;
+    loop {
+        let (waiting, refusal) =
+            match try_join(store, name, platform, mark, node_timeout, wait).await {
+                Tried::Held(hold, case) => return Ok((hold, case)),
+                Tried::Refused(refusal) => return Err(refusal),
+                Tried::Wait(waiting, refusal) => (waiting, refusal),
+            };
+        let limit = match waiting {
+            // A rejoining node finds another member in its place: it
+            // leaves at once.
+            Waiting::Alone | Waiting::Name if rejoin => Duration::ZERO,
+            Waiting::Command | Waiting::Alone => start_wait,
+            // A caller that waits for nothing does not wait for a name.
+            Waiting::Name => NAME_WAIT.min(start_wait.saturating_mul(2)),
+            // A node that rejoins keeps asking while the database is
+            // away again: what it runs goes on meanwhile.
+            Waiting::Database if rejoin => REJOIN_PATIENCE,
+            Waiting::Database => crate::database::STALLED_WAIT,
+        };
+        if started.elapsed() >= limit {
+            return Err(refusal);
+        }
+        if !said {
+            tracing::warn!(
+                "{}; waiting up to {} s for it",
+                refusal.message,
+                limit.as_secs()
+            );
+            said = true;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// One try: the rows of the name, the case, and the joining transaction.
+async fn try_join(
+    store: &HubStore,
+    name: &str,
+    platform: &str,
+    mark: &HostMark,
+    node_timeout: Duration,
+    wait: Duration,
+) -> Tried {
+    let unavailable = |e: &StoreError| {
+        let refusal = Refusal::new(
+            match e {
+                StoreError::Unsupported(_) => ErrorCode::StorageDatabaseUnsupported,
+                StoreError::HeldElsewhere(_) => ErrorCode::StorageDatabaseInUse,
+                _ => ErrorCode::StorageDatabaseUnavailable,
+            },
+            format!(
+                "the node `{name}` could not join: {}",
+                openseat_store::repo::composed_cause(&e.to_string())
+            ),
+        );
+        if matches!(e, StoreError::Unavailable(_)) && !e.is_lasting() {
+            Tried::Wait(Waiting::Database, refusal)
+        } else {
+            Tried::Refused(refusal)
+        }
+    };
+    let rows = match store.members_named(name).await {
+        Ok(rows) => rows,
+        Err(e) => return unavailable(&e),
+    };
+    let now = match store.database_now().await {
+        Ok(now) => now,
+        Err(e) => return unavailable(&e),
+    };
+    let case = case_of(&rows, mark, wait, now);
+    let rule = JoinRule {
+        node_timeout,
+        alone: ALONE,
+        succeeds: match &case {
+            StartCase::Succeed(earlier) => Some(earlier.clone()),
+            _ => None,
+        },
+    };
+    let member = NewMember {
+        id: NodeId::new(),
+        name: name.to_owned(),
+        release: Release {
+            text: openseat_types::VERSION.to_owned(),
+            serial: openseat_types::release::SERIAL,
+        },
+        platform: platform.to_owned(),
+        // Piece 5.2b3 fills what must be alike between nodes.
+        fingerprints: BTreeMap::new(),
+        host: mark.clone(),
+        proof: random_proof(),
+    };
+    let refused = match store.hold_member(&member, &rule).await {
+        Ok(HeldMember::Held(hold)) => return Tried::Held(hold, case),
+        Ok(HeldMember::Refused(refused)) => refused,
+        Err(e) => return unavailable(&e),
+    };
+    let described = |member: &Member| {
+        format!(
+            "the node `{}` (hub pid {}, member {})",
+            member.name, member.host.pid, member.id
+        )
+    };
+    match refused {
+        JoinRefused::CommandHolds(holder) => Tried::Wait(
+            Waiting::Command,
+            Refusal::new(
+                ErrorCode::StorageDatabaseInUse,
+                format!(
+                    "the database is in use by a command: the `hub` lease is held by `{holder}`. \
+                     Start the Hub again once the command has ended"
+                ),
+            ),
+        ),
+        // The rows changed between the read and the join: read again.
+        JoinRefused::Changed => Tried::Wait(
+            Waiting::Database,
+            Refusal::new(
+                ErrorCode::StorageDatabaseUnavailable,
+                format!("the rows of the node `{name}` changed while it joined"),
+            ),
+        ),
+        // Under the rule "alone" a member that keeps this one out is the
+        // other Hub of 5.1, whatever its name: 35 s, then the same code.
+        JoinRefused::NameHeld(member, _) if ALONE => Tried::Wait(
+            Waiting::Alone,
+            Refusal::new(
+                ErrorCode::StorageDatabaseInUse,
+                format!(
+                    "the database is in use by {}: another Hub uses this database. Stop the \
+                     other Hub, or wait until its heartbeat has stopped for {} s",
+                    described(&member),
+                    node_timeout.as_secs()
+                ),
+            ),
+        ),
+        JoinRefused::NameHeld(member, _) => Tried::Wait(
+            Waiting::Name,
+            Refusal::new(
+                ErrorCode::NodeNameTaken,
+                format!(
+                    "the name `{name}` is taken by {}, which sends heartbeats and is not the \
+                     earlier process of this node on this host: a name belongs to one host. \
+                     Give this node another node.name, or stop the other Hub",
+                    described(&member)
+                ),
+            ),
+        ),
+        JoinRefused::NotAlone(member) => Tried::Wait(
+            Waiting::Alone,
+            Refusal::new(
+                ErrorCode::StorageDatabaseInUse,
+                format!(
+                    "the database is in use by {}: this release serves a database with one \
+                     node. Stop the other Hub, or wait until its heartbeat has stopped for {} s",
+                    described(&member),
+                    node_timeout.as_secs()
+                ),
+            ),
+        ),
+        JoinRefused::Behind { serial } => Tried::Refused(Refusal::new(
+            ErrorCode::NodeMismatch,
+            format!(
+                "a member of the cluster runs a release more than one behind this one (its \
+                 serial is {serial}, this one's is {}): upgrade the nodes one release at a time",
+                openseat_types::release::SERIAL
+            ),
+        )),
+        JoinRefused::Ahead { serial } => Tried::Refused(Refusal::new(
+            ErrorCode::NodeMismatch,
+            format!(
+                "a member of the cluster runs a release more than one ahead of this one (its \
+                 serial is {serial}, this one's is {}): install a newer release on this node",
+                openseat_types::release::SERIAL
+            ),
+        )),
+    }
+}
+
+/// A random value for the member's file on the shared directory (C104).
+fn random_proof() -> String {
+    let mut bytes = [0u8; 16];
+    let read = std::fs::File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut bytes));
+    if read.is_err() {
+        return NodeId::new().as_str().to_owned();
+    }
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mark() -> HostMark {
+        HostMark {
+            boot_id: "boot-a".into(),
+            lock_dev: 40,
+            lock_ino: 7,
+            pid: 100,
+            process_started: 5,
+        }
+    }
+
+    fn row(id: &str, host: HostMark) -> Member {
+        Member {
+            id: NodeId(id.into()),
+            name: "n".into(),
+            release: Release {
+                text: "1".into(),
+                serial: 1,
+            },
+            platform: "p".into(),
+            fingerprints: BTreeMap::new(),
+            host,
+            proof: "x".into(),
+            seen_by: None,
+            state: MemberState::Active,
+            created_at: 1_000,
+            ended_at: None,
+            ended_why: None,
+            last_beat_at: None,
+            cleaned_at: None,
+            drain_deadline: None,
+        }
+    }
+
+    fn ended(mut member: Member, state: MemberState, why: EndedWhy, at: Millis) -> Member {
+        member.state = state;
+        member.ended_why = Some(why);
+        member.ended_at = Some(at);
+        member.last_beat_at = Some(at);
+        member
+    }
+
+    const WAIT: Duration = Duration::from_secs(340);
+    const NOW: Millis = 10_000_000;
+
+    fn case(rows: &[Member]) -> StartCase {
+        let rows: Vec<(Member, Option<Beat>)> =
+            rows.iter().map(|member| (member.clone(), None)).collect();
+        case_of(&rows, &mark(), WAIT, NOW)
+    }
+
+    /// [5.2a2] `case_of`, row by row of §2's table.
+    #[test]
+    fn no_row_and_rows_that_ended_in_order_are_a_new_start() {
+        assert_eq!(case(&[]), StartCase::New);
+        let stopped = ended(row("a", mark()), MemberState::Left, EndedWhy::Stopped, NOW);
+        let succeeded = ended(
+            row("b", mark()),
+            MemberState::Gone,
+            EndedWhy::Succeeded,
+            NOW,
+        );
+        assert_eq!(case(&[stopped, succeeded]), StartCase::New);
+    }
+
+    #[test]
+    fn row_one_a_row_that_is_not_ended_with_the_proof_is_succeeded() {
+        for state in [
+            MemberState::Joining,
+            MemberState::Active,
+            MemberState::Draining,
+        ] {
+            let mut member = row("a", mark());
+            member.state = state;
+            assert_eq!(case(&[member]), StartCase::Succeed(NodeId("a".into())));
+        }
+        // Left with work running, and not cleaned yet.
+        let mut left = ended(
+            row("a", mark()),
+            MemberState::Left,
+            EndedWhy::StoppedRunning,
+            NOW,
+        );
+        assert_eq!(
+            case(std::slice::from_ref(&left)),
+            StartCase::Succeed(NodeId("a".into()))
+        );
+        // Long ago too: the wait is not asked of a row that is succeeded.
+        left.last_beat_at = Some(0);
+        assert_eq!(case(&[left]), StartCase::Succeed(NodeId("a".into())));
+    }
+
+    #[test]
+    fn the_proof_needs_this_boot_and_the_lock_files_own_numbers() {
+        let other_boot = HostMark {
+            boot_id: "boot-b".into(),
+            ..mark()
+        };
+        let other_dev = HostMark {
+            lock_dev: 41,
+            ..mark()
+        };
+        let other_ino = HostMark {
+            lock_ino: 8,
+            ..mark()
+        };
+        for host in [other_boot, other_dev, other_ino] {
+            // Row four: not ended, and no proof.
+            assert_eq!(
+                case(&[row("a", host.clone())]),
+                StartCase::WaitThenJoin(NodeId("a".into())),
+                "{host:?}"
+            );
+            // Left with work running, without the proof: nothing to
+            // succeed, nothing to take back.
+            let left = ended(
+                row("a", host.clone()),
+                MemberState::Left,
+                EndedWhy::StoppedRunning,
+                NOW,
+            );
+            assert_eq!(case(&[left]), StartCase::New, "{host:?}");
+            let silent = ended(row("a", host), MemberState::Gone, EndedWhy::Silent, NOW);
+            assert_eq!(case(&[silent]), StartCase::New);
+        }
+        // A host that could not read its boot identifier proves nothing.
+        let unknown = HostMark {
+            boot_id: String::new(),
+            ..mark()
+        };
+        let rows = vec![(row("a", unknown.clone()), None)];
+        assert_eq!(
+            case_of(&rows, &unknown, WAIT, NOW),
+            StartCase::WaitThenJoin(NodeId("a".into()))
+        );
+    }
+
+    #[test]
+    fn a_process_number_changes_no_answer() {
+        // A number that no process has, and this process's own.
+        for pid in [u32::MAX - 1, std::process::id(), 1] {
+            for started in [0, 5, u64::MAX] {
+                let host = HostMark {
+                    pid,
+                    process_started: started,
+                    ..mark()
+                };
+                assert_eq!(
+                    case(&[row("a", host.clone())]),
+                    StartCase::Succeed(NodeId("a".into()))
+                );
+                let unproven = HostMark {
+                    lock_ino: 99,
+                    ..host
+                };
+                assert_eq!(
+                    case(&[row("a", unproven)]),
+                    StartCase::WaitThenJoin(NodeId("a".into()))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn row_three_rows_that_went_silent_within_the_wait_are_taken_back() {
+        let wait = Millis::try_from(WAIT.as_millis()).unwrap();
+        let within = ended(
+            row("a", mark()),
+            MemberState::Gone,
+            EndedWhy::Silent,
+            NOW - wait,
+        );
+        assert_eq!(
+            case(std::slice::from_ref(&within)),
+            StartCase::TakeBack(vec![NodeId("a".into())])
+        );
+        let older = ended(
+            row("b", mark()),
+            MemberState::Gone,
+            EndedWhy::Silent,
+            NOW - wait - 1,
+        );
+        assert_eq!(case(std::slice::from_ref(&older)), StartCase::New);
+        // Left with work running and cleaned by the janitor since.
+        let mut cleaned = ended(
+            row("c", mark()),
+            MemberState::Left,
+            EndedWhy::StoppedRunning,
+            NOW - 5,
+        );
+        cleaned.cleaned_at = Some(NOW - 1);
+        cleaned.created_at = 500;
+        // Several rows are treated one by one, the oldest first.
+        assert_eq!(
+            case(&[within.clone(), older, cleaned.clone()]),
+            StartCase::TakeBack(vec![NodeId("c".into()), NodeId("a".into())])
+        );
+        // A row that is not ended comes first: it is succeeded.
+        assert_eq!(
+            case(&[within, row("d", mark())]),
+            StartCase::Succeed(NodeId("d".into()))
+        );
+    }
+
+    #[test]
+    fn the_wait_of_a_run_grace_is_as_the_plan_counts_it() {
+        assert_eq!(
+            wait_of(Duration::from_secs(300)),
+            Duration::from_secs(340),
+            "five minutes, ten seconds, and a margin of thirty"
+        );
+        assert_eq!(
+            wait_of(Duration::from_secs(1200)),
+            Duration::from_secs(1330)
+        );
+    }
+
+    #[test]
+    fn the_lock_is_one_process_s_and_keeps_its_numbers() {
+        let dir = std::env::temp_dir().join(format!(
+            "openseat-member-lock-{}-{}",
+            std::process::id(),
+            NodeId::new()
+        ));
+        let path = dir.join("run").join(LOCK_FILE);
+        let lock = RuntimeLock::take_at(&path).unwrap();
+        let numbers = lock.numbers();
+        lock.note(Some(&NodeId("member-1".into())));
+        // A second taker in the same process has another open file: it
+        // is refused, and reads who holds the lock.
+        match RuntimeLock::take_at(&path) {
+            Err(LockRefused::Held { id, pid, .. }) => {
+                assert_eq!(id.as_deref(), Some("member-1"));
+                assert_eq!(pid, Some(std::process::id()));
+            }
+            _ => panic!("the lock was taken twice"),
+        }
+        // Reading the holder takes no lock (C112).
+        assert_eq!(
+            lock_holder(&path),
+            Some((Some("member-1".into()), Some(std::process::id())))
+        );
+        let again = RuntimeLock::take_at(&path);
+        assert!(again.is_err(), "reading the holder disturbed the lock");
+        drop(lock);
+        // The file is never removed: the next holder finds the numbers.
+        let next = RuntimeLock::take_at(&path).unwrap();
+        assert_eq!(next.numbers(), numbers);
+        let mark = host_mark(&next);
+        assert_eq!((mark.lock_dev, mark.lock_ino), numbers);
+        assert_eq!(mark.pid, std::process::id());
+        assert!(!mark.boot_id.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_child_does_not_inherit_the_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "openseat-member-child-{}-{}",
+            std::process::id(),
+            NodeId::new()
+        ));
+        let path = dir.join(LOCK_FILE);
+        let lock = RuntimeLock::take_at(&path).unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        drop(lock);
+        // The child lives on; were the file open in it, the lock would
+        // still be held.
+        let again = RuntimeLock::take_at(&path);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(again.is_ok(), "a child held the lock");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

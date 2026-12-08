@@ -149,8 +149,15 @@ pub fn command(hub: &Path, config: &Path, user: &RunAs, over: Option<(&Path, &Pa
 
 /// The number, as the test sees it, of the Hub that the `unshare`
 /// process `outer` started: its child, once that child runs the program
-/// `hub`. Fails the test after `limit`.
-pub fn hub_under(outer: u32, hub: &Path, limit: Duration) -> u32 {
+/// `hub`. `None` when `ended` says first that `outer` has ended: a Hub
+/// that refuses to start may be gone before it is seen. Fails the test
+/// after `limit`.
+pub fn hub_under(
+    outer: u32,
+    hub: &Path,
+    limit: Duration,
+    mut ended: impl FnMut() -> bool,
+) -> Option<u32> {
     let hub = std::fs::canonicalize(hub).unwrap_or_else(|_| hub.to_owned());
     let deadline = Instant::now() + limit;
     loop {
@@ -159,8 +166,11 @@ pub fn hub_under(outer: u32, hub: &Path, limit: Duration) -> u32 {
         for child in children.split_whitespace() {
             let exe = std::fs::read_link(format!("/proc/{child}/exe")).unwrap_or_default();
             if exe == hub {
-                return child.parse().expect("a process number");
+                return Some(child.parse().expect("a process number"));
             }
+        }
+        if ended() {
+            return None;
         }
         assert!(
             Instant::now() < deadline,

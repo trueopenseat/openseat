@@ -120,7 +120,14 @@ pub async fn status_of(app: &App) -> AdminStatus {
     let meta = meta_of(app);
     AdminStatus {
         node: NodeStatus {
-            id: crate::config::NODE_ID.to_owned(),
+            // The node's name: `local` on SQLite unless `node.name` is set.
+            id: app
+                .holding
+                .member()
+                .map_or(openseat_types::config::SQLITE_NODE_NAME, |member| {
+                    member.name()
+                })
+                .to_owned(),
             host: host_name(),
             platform: platform_text(),
         },

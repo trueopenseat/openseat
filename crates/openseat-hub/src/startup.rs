@@ -21,7 +21,6 @@ use openseat_store::HubStore;
 use openseat_store::repo::{BackendRepo, SpaceRepo};
 use openseat_store::sqlite::EventWriter;
 use openseat_telemetry::{LineAttributes, LogTail, LogTailConfig, Metrics, StartAt};
-use openseat_types::ErrorCode;
 use openseat_types::config::{BackendConfig, HubConfig, Protection};
 use openseat_types::event::EventSink;
 use openseat_types::helper_protocol::HELPER_SOCKET;
@@ -1069,7 +1068,12 @@ async fn build_app(
             );
         }
     }
-    let deploy_config = config::deploy_config(&config);
+    // A serving Hub works as its member: every deployment and run it
+    // writes is stored with the member's id (stage 5, C81).
+    let deploy_config = match holding.member() {
+        Some(member) => config::deploy_config_for(&config, member.id().as_str()),
+        None => config::deploy_config(&config),
+    };
     let deployer = Deployer::new(Parts {
         store: Arc::new(store.clone()),
         backends: Arc::clone(&backends),
@@ -1087,6 +1091,46 @@ async fn build_app(
     // starts; what runs keeps running and is served (stage 5, C57(3)).
     let gate = Arc::clone(&holding);
     deployer.gate_starts(Arc::new(move || gate.can_work()));
+    // What a Hub that was declared gone does when it rejoins (C92).
+    if let Some(member) = holding.member() {
+        let cancelling = deployer.clone();
+        let joining = deployer.clone();
+        let stopping = dispatcher.clone();
+        member.set_rejoin_steps(crate::membership::RejoinSteps {
+            cancel: Box::new(move |earlier| {
+                let cancelled = cancelling.cancel_member_work();
+                if cancelled > 0 {
+                    tracing::warn!(
+                        cancelled,
+                        "the deployments that the member `{earlier}` drove were cancelled"
+                    );
+                }
+            }),
+            joined: Box::new(move |earlier, now| {
+                let deployer = joining.clone();
+                Box::pin(async move {
+                    deployer.set_member(now.as_str());
+                    let back = deployer.take_back_member(earlier.as_str()).await;
+                    if !back.kept.is_empty() || !back.stopped.is_empty() {
+                        tracing::info!(
+                            kept = back.kept.len(),
+                            stopped = back.stopped.len(),
+                            "the runs of the member `{earlier}` were taken back"
+                        );
+                    }
+                })
+            }),
+            refused: Box::new(move || {
+                let dispatcher = stopping.clone();
+                Box::pin(async move {
+                    // A node that may not rejoin must not go on serving
+                    // what another member may run now.
+                    let stopped = stop_instances(&dispatcher).await;
+                    tracing::warn!(stopped, "this node's instances were stopped");
+                })
+            }),
+        });
+    }
     // A listed certificate that cannot be used is reported, and the Hub
     // starts: the domains only it covered are not served.
     let certificates = Arc::new(crate::certs::Certificates::read(&config));
@@ -1724,12 +1768,59 @@ fn announce_missing(app: &App, name: &str) {
     }
 }
 
-/// The end of a Hub that found another holding its database (C56).
-fn left() -> String {
-    format!(
-        "the Hub left: another Hub holds the database's lease now ({})",
-        ErrorCode::StorageDatabaseInUse.as_str()
-    )
+/// The instances of `dispatcher` that are not over.
+fn live_instances(dispatcher: &Dispatcher) -> Vec<(SpaceId, InstanceId)> {
+    let mut live = Vec::new();
+    for space in dispatcher.spaces() {
+        let Some(status) = dispatcher.status(space) else {
+            continue;
+        };
+        for instance in status.instances {
+            if !instance.state.is_terminal() {
+                live.push((space, instance.id));
+            }
+        }
+    }
+    live
+}
+
+/// Stops every instance of this node now, without draining, and waits up
+/// to ten seconds for them to be over: what a node does that was declared
+/// gone and may not rejoin (C92). Answers how many it stopped.
+async fn stop_instances(dispatcher: &Dispatcher) -> usize {
+    let live = live_instances(dispatcher);
+    for (space, instance) in &live {
+        let _ = dispatcher.stop_instance(*space, instance);
+    }
+    let started = std::time::Instant::now();
+    while !live_instances(dispatcher).is_empty() && started.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    live.len()
+}
+
+/// Whether something of this node goes on after its Hub stopped: an
+/// instance, or a run or a deployment that is not finished and names the
+/// member (C111). When the database cannot say, the answer is yes: the
+/// row then stays for the janitor or the next start to clean.
+async fn runs_something(app: &App) -> bool {
+    use openseat_store::repo::{DeploymentRepo, RunRepo};
+    let Some(member) = app.holding.member() else {
+        return false;
+    };
+    let me = member.id();
+    if !live_instances(&app.dispatcher).is_empty() {
+        return true;
+    }
+    let runs = app.store.list_unfinished_runs().await;
+    let deployments = app.store.list_unfinished_deployments().await;
+    match (runs, deployments) {
+        (Ok(runs), Ok(deployments)) => {
+            runs.iter().any(|run| run.node_id == me.as_str())
+                || deployments.iter().any(|row| row.node_id == me.as_str())
+        }
+        _ => true,
+    }
 }
 
 /// Runs the server until it is asked to stop.
@@ -1745,8 +1836,8 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
     let tls = listener::tls_config(&app.config, &app.certificates)?;
     note_config_file(&app, config_path);
     announce(&app);
-    // A lease that another Hub takes while this one recovers stops the
-    // start (C56).
+    // A Hub that is refused as a member while it recovers stops the start
+    // (C56, C92).
     let mut lost = app.holding.lost();
     tokio::select! {
         recovered = recover(&app) => recovered?,
@@ -1754,7 +1845,7 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
             // The runs taken up so far are let go of, not stopped: the
             // Hub that holds the database now takes them up (C136(2)).
             app.deployer.release_runs();
-            return Err(left());
+            return Err(app.holding.left_text());
         }
     }
 
@@ -1810,10 +1901,10 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
     let signal = tokio::select! {
         signal = shutdown::requested() => signal,
         _ = lost.wait_for(|lost| *lost) => {
-            // C56: another Hub holds the database now. This one leaves at
-            // once and touches neither runs nor instances: a successor on
-            // this host has adopted them. Its runs are let go of first, as
-            // at a stop (C136(2)): from now on it stops and removes none.
+            // C56, C92: this Hub was declared gone and may not rejoin:
+            // another member is in its place. It leaves at once. Its runs
+            // are let go of first, as at a stop (C136(2)): from now on it
+            // stops and removes none.
             app.deployer.release_runs();
             let _ = stop.send(true);
             cleaner.abort();
@@ -1821,7 +1912,7 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
             if let Some((_, task)) = log_export {
                 task.abort();
             }
-            return Err(left());
+            return Err(app.holding.left_text());
         }
     };
     tracing::info!("{signal} received: finishing open requests; instances keep running");
@@ -1847,8 +1938,11 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
     app.events.flush().await;
     let limit = shutdown::TELEMETRY_LIMIT;
     let _ = tokio::task::spawn_blocking(move || telemetry.shutdown(limit)).await;
-    // A clean stop gives the lease up: the next Hub starts at once.
-    app.holding.release().await;
+    // An orderly stop ends the member's row (C111): as `stopped` when
+    // nothing of this node runs, as `stopped_running` while instances or
+    // runs go on. The next Hub on this host succeeds it at once.
+    let running = runs_something(&app).await;
+    app.holding.leave(running).await;
     app.store.close().await;
     Ok(())
 }

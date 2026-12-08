@@ -21,17 +21,21 @@
 //! mod cluster;
 //! ```
 //!
-//! **What a cluster is today.** Until piece 5.2a2 a Hub takes the `hub`
-//! lease of its database, so one node at a time serves: a second node
-//! waits 35 seconds and stops with `storage.database_in_use`. A test that
-//! wants several nodes started asks for [`StartNodes::None`] or
-//! [`StartNodes::First`] and starts them one after another.
+//! **What a cluster is today.** Since piece 5.2a2 each Hub joins the
+//! database as a member. A build without the feature `cluster-preview`
+//! admits one member that is not ended: a second node of another name
+//! waits 35 seconds and stops with `storage.database_in_use`. A build
+//! with the feature admits several.
 //!
 //! **The runtime directory.** A Hub on the `process` backend keeps its
 //! runtime files in `run` below its data directory and has no key to put
-//! them elsewhere. So the nodes of a cluster share that directory, except
-//! a node in a namespace of its own, which gets a directory of its own
-//! mounted there. [`Node::runtime_dir`] says where a node's files are.
+//! them elsewhere. Every Hub holds a lock on `member.lock` there for its
+//! life, so two nodes that share the directory cannot run at one time:
+//! the second stops at once with `node.name_taken`. A node in a
+//! namespace of its own gets a directory of its own mounted there; that
+//! needs root. So several nodes at one time are nodes in namespaces, and
+//! a test without root starts its nodes one after another.
+//! [`Node::runtime_dir`] says where a node's files are.
 
 #![allow(dead_code)]
 
@@ -325,10 +329,9 @@ pub enum Freeze {
 // ---------------------------------------------------------------------
 // The cluster.
 
-/// Whether a node's configuration has a `[node]` table with its name.
-/// The Hub refuses a table it does not know; piece 5.2a2, which brings
-/// the table, sets this.
-const WRITES_NODE_TABLE: bool = false;
+/// Whether a node's configuration has a `[node]` table with its name:
+/// since piece 5.2a2, which brought the table.
+const WRITES_NODE_TABLE: bool = true;
 
 /// One cluster at a time in a test program: the tests are timed against
 /// leases and heartbeats, and a server of the harness's own is restarted.
@@ -896,14 +899,20 @@ impl Node {
             command.arg("serve").arg("--config").arg(self.config_path());
             command
         };
-        let child = command
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(log.try_clone().expect("the log is shared"))
             .stderr(log)
             .spawn()
             .expect("the node starts");
         let hub = if self.options.pid_namespace {
-            ns::hub_under(child.id(), &hub_binary(), Duration::from_secs(30))
+            // A Hub that refused to start may have ended already: the
+            // node is then known by the process that made its namespace.
+            let outer = child.id();
+            ns::hub_under(outer, &hub_binary(), Duration::from_secs(30), || {
+                matches!(child.try_wait(), Ok(Some(_)))
+            })
+            .unwrap_or(outer)
         } else {
             child.id()
         };

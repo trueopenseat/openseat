@@ -123,8 +123,8 @@ pub struct Health {
     answered: AtomicU64,
     max_stale: Duration,
     pinger: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
-    /// Also needed for `/ready`: on PostgreSQL, that the `hub` lease is
-    /// held and not being lost (C44).
+    /// Also needed for `/ready`: that the Hub is an active member of its
+    /// database's cluster (stage 5, piece 5.2a2).
     gate: std::sync::Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
 }
 
@@ -261,7 +261,9 @@ pub fn health_of(app: &App) -> Arc<Health> {
         },
         Duration::from_millis(app.config.access.max_stale.as_millis()),
     )
-    .with_gate(Arc::new(move || !holding.is_lost()))
+    // An active member (stage 5, piece 5.2a2): `503` while the node is
+    // joining or draining, and unchanged while it rejoins (C92).
+    .with_gate(Arc::new(move || holding.serves()))
 }
 
 /// Chooses the certificate by the server name the client asks for: the
