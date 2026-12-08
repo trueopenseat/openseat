@@ -59,14 +59,7 @@ async fn tick(hub: &Hub) {
 
 /// Waits, while time passes, until the run is over.
 async fn ended(hub: &Hub, id: RunId) -> Run {
-    for _ in 0..4000 {
-        let run = hub.deployer.run(id).await.unwrap();
-        if run.state.is_terminal() {
-            return run;
-        }
-        tick(hub).await;
-    }
-    panic!("run {id} did not end");
+    hub.run_ended(id).await
 }
 
 async fn until_running(hub: &Hub, id: RunId) -> Run {
@@ -1313,13 +1306,29 @@ fn starts_of(hub: &Hub, id: RunId) -> usize {
         .count()
 }
 
-/// Lets a minute pass, a look of the runner at a time.
+/// Lets a minute pass, a look of the runner at a time, and then lets the
+/// Hub finish what it has in hand, in real time: a start is asked before
+/// its answer is stored, so a run whose start was just refused is still
+/// `running` for a moment, and for a longer one on a slow database. The
+/// Hub has in hand what the backend runs, and nothing more, once it is
+/// done; a test that holds a start or a removal open waits here for the
+/// whole bound and goes on.
 async fn a_while(hub: &Hub) {
     hub.clock.advance(Duration::from_secs(120));
     for _ in 0..20 {
         tick(hub).await;
     }
+    for _ in 0..SETTLE_BREATHS {
+        if hub.deployer.runs_in_hand() <= hub.fake.running_runs().len() {
+            return;
+        }
+        hub.breathe().await;
+    }
 }
+
+/// How long [`a_while`] waits for the Hub to finish what it has in hand:
+/// at least ten seconds of real time.
+const SETTLE_BREATHS: usize = 2000;
 
 /// C146(4), C149(1): a run whose unit started before the backend's kind
 /// refused its runtime has run. The kind stops it, and the run is recorded

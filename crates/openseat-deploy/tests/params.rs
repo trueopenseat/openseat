@@ -64,15 +64,7 @@ async fn job_space(hub: &Hub, name: &str, content_type: &str) -> Space {
 }
 
 async fn ended_run(hub: &Hub, id: openseat_types::id::RunId) -> RunState {
-    for _ in 0..4000 {
-        let run = hub.deployer.run(id).await.unwrap();
-        if run.state.is_terminal() {
-            return run.state;
-        }
-        hub.clock.advance(Duration::from_millis(500));
-        hub.breathe().await;
-    }
-    panic!("run {id} did not end");
+    hub.run_ended(id).await.state
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

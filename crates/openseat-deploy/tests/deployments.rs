@@ -706,10 +706,14 @@ async fn a_deployment_read_as_failed_says_why_before_its_log_has_the_result() {
     hub.events.on_event(Some(Box::new(move |event| {
         if event.kind == "deployment.failed" {
             let _ = at_event.send(());
-            let _ = wait
-                .lock()
-                .unwrap()
-                .recv_timeout(std::time::Duration::from_secs(30));
+            // The wait holds a thread; the runtime is told, so that it
+            // gives this thread's other tasks to another one.
+            tokio::task::block_in_place(|| {
+                let _ = wait
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(30));
+            });
         }
     })));
     let begun = hub
@@ -741,6 +745,58 @@ async fn a_deployment_read_as_failed_says_why_before_its_log_has_the_result() {
     let ended = hub.finish(begun.id).await;
     hub.events.on_event(None);
     assert_eq!(hub.deployer.deployment_error(&ended), Some(error));
+}
+
+/// A test's hook that waits at an event holds one thread of the runtime.
+/// Another event recorded meanwhile must not wait behind it: with both
+/// threads of the runtime held, no database connection is read, and the
+/// test's next read of the store ends with "no database connection became
+/// free or could be made in time". Seen once on a slow server, in the test
+/// above, when the Hub recorded a second event while the hook waited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hook_that_waits_at_an_event_does_not_hold_other_events_or_the_store() {
+    use openseat_types::event::{Event, EventSink};
+    let hub = Hub::new().await;
+    let event = |kind: &str| Event {
+        id: openseat_types::id::EventId::new(),
+        created_at: 0,
+        space_id: None,
+        actor_id: None,
+        kind: kind.to_owned(),
+        reason: None,
+        detail: serde_json::Value::Null,
+        source_addr: None,
+    };
+    let (at_event, mut reached) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (go_on, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    hub.events.on_event(Some(Box::new(move |event| {
+        if event.kind == "test.held" {
+            let _ = at_event.send(());
+            let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(30));
+        }
+    })));
+    let held = {
+        let (events, event) = (hub.events.clone(), event("test.held"));
+        tokio::spawn(async move { events.record(event) })
+    };
+    reached.recv().await.unwrap();
+    let other = {
+        let (events, event) = (hub.events.clone(), event("test.other"));
+        tokio::spawn(async move { events.record(event) })
+    };
+    let started = std::time::Instant::now();
+    other.await.unwrap();
+    hub.user("someone").await;
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "the second event and the store waited for the hook: {:?}",
+        started.elapsed()
+    );
+    go_on.send(()).unwrap();
+    held.await.unwrap();
+    hub.events.on_event(None);
+    assert_eq!(hub.events.kinds("test."), ["test.other", "test.held"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
