@@ -8000,6 +8000,23 @@ point; these are the ones of the lease and the work gate.
   no conmon pid and no cgroup when asked to, and can name them late;
   `the_sources_are_tested_only_on_a_container_that_runs` covers both.
 
+### Stage 4, piece 4.3-L: the keep tag is decided under the image's lock (C148(3))
+
+- A start decides whether its image has the installation's keep tag
+  under a lock of that image, which the housekeeping takes to remove the
+  image's tag, and holds it until what it starts exists. A tag the
+  housekeeping removed after the start's look is seen, and added again;
+  the housekeeping leaves the tag of an image a start holds, or chose
+  after it read the ids needed, for its next pass. Before, a start that
+  saw the tag in its look did not wait for the housekeeping, which
+  could remove the tag between the look and the start.
+- No lock of the whole backend is left: the housekeeping no longer holds
+  one while it removes tags. The lock of an image that is gone is
+  dropped.
+- The fake runtime of the tests can answer a look at an image late;
+  `a_tag_the_pass_removes_after_a_starts_look_is_there_when_it_starts`
+  uses it.
+
 ### Stage 4, piece 4.3-L: a refusal of the runtime that stands made nothing, and is tried again (C148(1), C148(2))
 
 - While the `podman` kind refuses its runtime (no source of liveness

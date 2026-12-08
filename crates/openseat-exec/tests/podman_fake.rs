@@ -223,6 +223,9 @@ struct Knobs {
     /// A `tag` of this image id answers only after so many milliseconds
     /// (C147(2)).
     tag_delay: Option<(String, u64)>,
+    /// A look at this image reference answers what it found only after so
+    /// many milliseconds (C148(3)).
+    inspect_reply_delay: Option<(String, u64)>,
     /// A run's container has ended already when its start answers, and
     /// its inspect, as Podman's of an ended container, names no conmon pid
     /// and no cgroup.
@@ -296,6 +299,7 @@ impl Default for Knobs {
             create_404_role: None,
             tag_fails: false,
             tag_delay: None,
+            inspect_reply_delay: None,
             run_inspect_fails_at: 0,
             running_run_inspects: 0,
             no_proofs_for: Vec::new(),
@@ -1674,6 +1678,13 @@ impl Fake {
                     } else {
                         (599, Vec::new())
                     };
+                    if let Some((slow, ms)) = &knobs_now.inspect_reply_delay
+                        && path.starts_with("/images/")
+                        && percent_decode(path.trim_start_matches("/images/")).strip_suffix("/json")
+                            == Some(slow.as_str())
+                    {
+                        tokio::time::sleep(Duration::from_millis(*ms)).await;
+                    }
                     answer(&mut stream, status, out).await;
                 });
             }
@@ -8376,6 +8387,81 @@ async fn the_keep_tag_is_asked_for_only_when_missing_and_one_image_waits_for_no_
     slow.await.unwrap().unwrap();
     assert!(place.fake.tags()[&id].contains(&keep));
     assert!(place.fake.tags()[&other].contains(&keep_of(place.settings.layout.data_dir(), &other)));
+}
+
+/// [C148(3)] The pass removes an image's keep tag between a start's look
+/// at the image, which named the tag, and its start: the start ends with
+/// the tag there, added again under the image's lock. While a start holds
+/// that lock, the pass leaves the tag. Mutation caught: the decision taken
+/// from the look alone (the start then runs on an image with no tag).
+#[tokio::test]
+async fn a_tag_the_pass_removes_after_a_starts_look_is_there_when_it_starts() {
+    if as_root() {
+        return;
+    }
+    let id = fixture_image_id();
+    let other = "e".repeat(64);
+    let place = Place::new();
+    place.fake.set(|k| {
+        k.extra_images = vec![other.clone()];
+        k.run_exits = None;
+    });
+    let backend = Arc::new(established(&place).await);
+    let keep = keep_of(place.settings.layout.data_dir(), &id);
+    backend
+        .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
+        .await
+        .unwrap();
+    assert!(place.fake.tags()[&id].contains(&keep));
+    // Nothing needs the fixture's image any more, as far as the pass
+    // reads; a start's look at it is answered late.
+    place.records.set_images_needed(&[&other]);
+    place
+        .fake
+        .set(|k| k.inspect_reply_delay = Some((IMAGE_REF.to_owned(), 1500)));
+    let looks = |place: &Place| {
+        place
+            .fake
+            .calls()
+            .iter()
+            .filter(|c| {
+                c.starts_with("GET /images/") && c.ends_with("/json") && *c != "GET /images/json"
+            })
+            .count()
+    };
+    let before = looks(&place);
+    let starting = {
+        let (backend, spec) = (
+            Arc::clone(&backend),
+            run_spec(&place, &["/bin/sh", "-c", "sleep 600"]),
+        );
+        tokio::spawn(async move { backend.start_run(spec).await })
+    };
+    let asked = std::time::Instant::now();
+    while looks(&place) == before {
+        assert!(asked.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The look was answered with the tag; the pass removes it now.
+    backend.housekeeping().await.unwrap();
+    assert!(
+        place
+            .fake
+            .tags()
+            .get(&id)
+            .is_none_or(|tags| !tags.contains(&keep)),
+        "the pass removed the tag"
+    );
+    assert!(!starting.is_finished(), "the look is not answered yet");
+    starting.await.unwrap().unwrap();
+    assert!(
+        place
+            .fake
+            .tags()
+            .get(&id)
+            .is_some_and(|tags| tags.contains(&keep)),
+        "the start ends with its image's tag there"
+    );
 }
 
 /// [4.3-I, C141(2), C144(2)] Two installations on one runtime user, with

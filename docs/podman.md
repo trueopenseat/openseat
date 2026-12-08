@@ -736,9 +736,15 @@ from the reference.
     instance or a run on that id. Each time, the look at the image that
     the start makes anyway decides: when its tags do not name the
     installation's tag, as after a tag removed behind the Hub's back,
-    the tag is added (C145(2), C147(2)). At most one tag call for an
-    image runs at a time, and a start of another image does not wait for
-    it. A tag that cannot be added fails the start, the run or the build
+    the tag is added (C145(2), C147(2)). The decision is made under a
+    lock of that image which the housekeeping takes to remove the
+    image's tag, and the start holds it until what it starts exists: a
+    tag removed after the start's look is seen, and added again, and the
+    housekeeping leaves the tag of an image a start holds, or chose after
+    the housekeeping read the ids needed, for its next pass (C148(3)).
+    Starts share the lock; the lock of an image that is gone is dropped.
+    At most one tag call for an image runs at a time, and a start of
+    another image does not wait for it. A tag that cannot be added fails the start, the run or the build
     with `backend.runtime_unavailable` before anything is made, which the
     Hub repeats (C147(1)); nothing is used without its tag. So `podman image prune` is safe at
     every step. The backend's housekeeping, at the Hub's start and then
