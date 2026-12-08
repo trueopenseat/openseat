@@ -644,12 +644,13 @@ sudo systemctl stop openseat-hub
 sudo apt-get install -y --allow-downgrades ./openseat-hub_0.1.0_amd64.deb
 ```
 
-Go back only while no run is going on a `podman` backend. The kind's
-note of a run has a field that an earlier release does not know, and
-that release refuses a note it cannot read: such a run is not decided
-until its time limit has passed, and its removal and its space's
-removal fail until the run's directory under `podman-runs` in the data
-directory is removed by hand.
+Go back only when `podman-runs` in the data directory is empty. It
+holds the `podman` kind's note of each run that is going, and of each
+run that is over and not removed yet. The note has a field that an
+earlier release does not know, and that release refuses a note it
+cannot read: such a run is not decided until its time limit has
+passed, and its removal and its space's removal fail until the run's
+directory under `podman-runs` is removed by hand.
 
 Installing the old package does not start a Hub that was stopped. The test
 does these four steps and then requires that the old Hub serves the space

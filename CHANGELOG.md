@@ -9014,3 +9014,42 @@ Test code and CI only. No behaviour of the Hub changes.
     does not know; one constant in `cluster.rs` turns it on.
 - Not run: the two CI jobs have not run on a hosted runner. The server
   of the harness's own was run with PostgreSQL 16 only.
+
+### Stage 4, piece 4.3-L: a kept record can be found again; a rebuild that cannot take its second look cancels (C156)
+
+- On `podman`, the kind that keeps its note of a start that failed
+  after the mark (C154) now keeps the run's scratch directory too. The
+  sweep of left runs finds runs by that directory. Before, a kept note
+  had none: when the Hub stopped, let go of its runs, or ran out of
+  tries before the removal was done, the note stayed until the space
+  was removed, and a move of the space was refused as busy.
+- No note at all is no record to keep: the failure arm then keeps
+  nothing and stores no end. Before, it could store an end without a
+  note.
+- The removal of a run that has no note also removes what a removal of
+  the note that was cut off left under its other name.
+- The set of backends does not forget the instance of a run's start
+  that failed with its record kept. The runner's stop and removal then
+  reach the backend that holds the note, also for the render of a
+  move's deployment, for which the store still names the source.
+- A rebuild whose read of the space fails after its own deployment was
+  made (C155) treats that as "cannot tell". It cancels the deployment
+  on the same path as for another active version. A rebuild in place
+  waits for it and looks at the space anew; a move records it and is
+  undone by its usual ending. Before, the failed read left the turn
+  with the deployment running, not cancelled and recorded nowhere, and
+  a move begun and not undone.
+- The rebuild's cancellation is written to the Hub's log, and a cancel
+  that fails is logged as a warning.
+- The message of a start whose scope could not be noted says that the
+  run was stopped and removed, not that it was not started.
+- `docs/podman.md` says what an operator sees and does if a note is
+  left. `docs/upgrade.md` says to go back only when `podman-runs` is
+  empty.
+- Tests: the kept record's test states that the scratch directory is
+  there and that the sweep's listing finds the run; a set test that a
+  start failed with its record kept is still found on its backend
+  after many other failed starts; a runner test that a kept record
+  whose removal failed is removed by the next sweep; a rebuild test
+  with the store failing at the second read, in place and for a move.
+  The fake backend has a start that fails with its record kept.

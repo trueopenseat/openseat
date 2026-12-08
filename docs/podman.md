@@ -588,14 +588,27 @@ A start that fails after the mark was written may have run for a
 moment: Podman answered the start with an error, or the first look at
 the container failed. The kind then removes the container and the
 run's directories, and keeps the note and the mark, with the run's end
-stored beside them as lost. The Hub removes them after it stored the
-run's end, as it does for every run. So a Hub that stopped before it
+stored beside them as lost. It also keeps the run's directory under
+`runs` in the Hub's data directory. The Hub removes all of it after it
+stored the run's end. When that removal is not done, because the Hub
+stopped or Podman did not answer, the Hub's sweep of left runs finds
+the run by that directory, at its start and from time to time, and
+removes the note through the backend. So a Hub that stopped before it
 stored the failure leaves a run that the next Hub reads as started and
 lost; it is not run again with its attempt unused. A start that failed
 before the mark ran nothing, and the kind removes its note itself. A
 note directory is removed in one step: it is renamed away and then
 removed, so a removal that was cut off leaves no mark without its
 note.
+
+If a note is left all the same, the space's move to another backend is
+refused as busy, and the message says how many of the space's runs are
+still noted on this backend. The Hub's log names each removal the sweep
+could not do, with the backend's reason. Correct what the reason names
+(most often Podman does not answer) and wait for the next sweep, or
+restart the Hub, which sweeps at its start. Remove a run's directory
+under `podman-runs` by hand only when the run is over and no container
+of it is left; remove its directory under `runs` with it.
 
 A start that was already past this gate when the sources were tried
 anew, and whose container starts after another start found the refusal,
