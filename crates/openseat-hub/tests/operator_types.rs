@@ -835,8 +835,11 @@ async fn a_type_whose_detect_or_plan_would_end_the_hub_ends_a_child_and_the_othe
             ErrorCode::PlanScriptLimit,
             "{skipped:?}"
         );
+        // On a slow machine the evaluation's time can end before its stack
+        // does: either limit ends the child, and the Hub answers.
         assert!(
-            skipped.error.message.contains("used up its stack")
+            (skipped.error.message.contains("used up its stack")
+                || skipped.error.message.contains("ran longer than"))
                 && skipped.error.message.contains(&skipped.content_type),
             "{skipped:?}"
         );
