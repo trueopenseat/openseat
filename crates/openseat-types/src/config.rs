@@ -5961,7 +5961,7 @@ path = "/usr/bin/python3.12"
             "client_secret_file",
             "tls_client_key",
         ];
-        const NOT_CREDENTIALS: [&str; 12] = [
+        const NOT_CREDENTIALS: [&str; 13] = [
             "tls_cert",
             "cert",
             "ca_file",
@@ -5976,6 +5976,8 @@ path = "/usr/bin/python3.12"
             "uv",
             "dir",
             "socket",
+            // The directory of the member's lock (C116(3)).
+            "runtime_dir",
         ];
         let example = include_str!("../hub.example.toml");
         let mut seen = Vec::new();
