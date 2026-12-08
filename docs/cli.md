@@ -858,11 +858,13 @@ be used, and the names custom domains are served for), each interpreter and uv a
 protections with how it is established. It ends with a result line. The exit
 status is 0 when the Hub would serve deployments, and 1 otherwise.
 
-Under `node:` it prints the node's name, the runtime directory, and which
-process last took the lock `member.lock` in it. A runtime directory
-outside the data directory that is on a disk or a network file system is a
-problem; a unit `openseat-hub.service` that would remove the directory at a
-stop, and a host that was suspended since it booted, are warnings. On
+Under `node:` it prints the node's name, the directory of the lock
+`member.lock` (the runtime directory, or what `node.runtime_dir` names),
+and which process last took the lock. Such a directory outside the data
+directory that is on a disk or a network file system is a problem. A unit
+`openseat-hub.service` that would remove the runtime directory at a stop
+(any `RuntimeDirectoryPreserve` but `yes`, when `node.runtime_dir` is not
+set), and a host that was suspended since it booted, are warnings. On
 PostgreSQL it also prints each member that is not ended, how far this host's
 clock is from the database's, and whether a Hub started here now could join.
 `check` reads the lock file and takes no lock: it does not disturb a serving

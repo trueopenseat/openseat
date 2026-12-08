@@ -949,294 +949,345 @@ async fn build_app(
     // the start.
     let holding = opened.holding;
     let store = opened.store;
-    let keys = Keys::load_or_create(&config.server.keys_dir).map_err(|e| {
-        format!(
-            "the keys in {} cannot be used: {e}",
-            config.server.keys_dir.display()
-        )
-    })?;
-    let registry = Arc::new(
-        config::registry(&config)
-            .map_err(|e| format!("the content types cannot be loaded: {}", e.message))?,
-    );
-    // The records of backends, over the store: the set reads them, and
-    // the kinds keep what is theirs there.
-    let records: Arc<dyn Records> = Arc::new(StoreRecords::new(Arc::new(store.clone())));
-    let made = make_backends(&config, &layout, given, Arc::clone(&records), false)?;
-    let budgets = own_budgets(&made)?;
-    // C50: a backend unprotected by its declarations, before anything is
-    // established, refuses a start over what it should not hold.
-    let declared_unprotected: Vec<String> = made
-        .iter()
-        .filter(|(_, backend)| backend.capabilities().unprotected())
-        .map(|(entry, _)| entry.name.clone())
-        .collect();
-    if !declared_unprotected.is_empty() {
-        let stored = crate::safeguards::Stored::of(&store).await?;
-        crate::safeguards::start_refusal(&config, &declared_unprotected, stored)?;
-    }
-    let kinds: HashMap<String, String> = made
-        .iter()
-        .map(|(entry, _)| (entry.name.clone(), entry.kind.as_str().to_owned()))
-        .collect();
-    // The store learns the configured backends; one it records with
-    // another kind refuses the start.
-    let configured: Vec<(String, String)> = made
-        .iter()
-        .map(|(entry, _)| (entry.name.clone(), entry.kind.as_str().to_owned()))
-        .collect();
-    // Before anything reads the backend of a space, a version, a run or
-    // an environment: a closed default refuses the start, the rows of an
-    // upgraded database are assigned, and missing backends are noted
-    // (C32, C59, C60).
-    for line in crate::backend_records::at_start(&store, &config, &configured, now_ms()).await? {
-        tracing::warn!("{line}");
-    }
-    // Every unit gets its Hub socket through the wrapper of the backend
-    // it runs on.
-    let hub_sockets = Arc::new(crate::hub_socket::HubSockets::with_limits(
-        crate::hub_socket::SocketLimits {
-            total: usize::try_from(config.limits.hub_socket_connections).unwrap_or(usize::MAX),
-            ..crate::hub_socket::SocketLimits::default()
-        },
-    ));
-    let mut named = Vec::new();
-    let mut socket_backends = Vec::new();
-    for (entry, backend) in made {
-        let wrapped = Arc::new(crate::hub_socket::SocketBackend::new(
-            backend,
-            Arc::clone(&hub_sockets),
-        ));
-        socket_backends.push((entry.name.clone(), Arc::clone(&wrapped)));
-        named.push(Named {
-            required: crate::state::exec_protections(&config.required_protections(&entry)),
-            name: entry.name,
-            backend: wrapped,
-        });
-    }
-    let backends = Arc::new(Backends::new(
-        named,
-        &config.default_backend().name,
-        records,
-    )?);
-    let events = EventWriter::start(store.clone());
-    let sink: Arc<dyn EventSink> = Arc::new(events.clone());
-    let observer = Arc::new(crate::safeguards::Observer::new(
-        store.clone(),
-        Arc::clone(&sink),
-        metrics.clone(),
-        kinds,
-        &config,
-    ));
-    establish_at_start(&backends, &observer).await;
-    record_images(&backends, &store).await;
-    let signer: Arc<dyn Signer> = Arc::new(keys.signer());
-    let mut options = DispatchOptions::from_config(&config.dispatch, &config.limits);
-    options.budgets = budgets;
-    let dispatcher = Dispatcher::new(
-        Arc::clone(&backends),
-        clock.clone(),
-        Arc::clone(&sink),
-        Arc::clone(&signer),
-        metrics.clone(),
-        options,
-    );
-    let auth = Auth::new(
-        store.clone(),
-        Arc::clone(&signer),
-        keys.sealer(),
-        Arc::clone(&sink),
-        auth_clock,
-        config::auth_config(&config),
-    )
-    .map_err(|e| format!("sign-in cannot be set up: {}", e.message))?;
-    if let Some(metrics) = &metrics {
-        auth.set_host_metrics(metrics.clone());
-    }
-    // A provider that does not fit what the database holds is left out,
-    // and the Hub starts: the local administrator must be able to sign in.
-    let providers = auth
-        .prepare_providers()
-        .await
-        .map_err(|e| format!("the sign-in providers cannot be checked: {}", e.message))?;
-    for provider in &providers {
-        if let Some(problem) = &provider.problem {
-            tracing::warn!(
-                provider = %provider.id,
-                "the sign-in provider `{}` is not used: {problem}",
-                provider.name
-            );
+    // A start that is refused from here on has opened the database and
+    // joined: it closes the database before it answers, so that the
+    // next start in this process is not refused by connections that
+    // are still open (C116). The member's lock goes with the values.
+    let closing = store.clone();
+    let built: Result<Arc<App>, String> = async move {
+        let keys = Keys::load_or_create(&config.server.keys_dir).map_err(|e| {
+            format!(
+                "the keys in {} cannot be used: {e}",
+                config.server.keys_dir.display()
+            )
+        })?;
+        let registry = Arc::new(
+            config::registry(&config)
+                .map_err(|e| format!("the content types cannot be loaded: {}", e.message))?,
+        );
+        // The records of backends, over the store: the set reads them, and
+        // the kinds keep what is theirs there.
+        let records: Arc<dyn Records> = Arc::new(StoreRecords::new(Arc::new(store.clone())));
+        let made = make_backends(&config, &layout, given, Arc::clone(&records), false)?;
+        let budgets = own_budgets(&made)?;
+        // C50: a backend unprotected by its declarations, before anything is
+        // established, refuses a start over what it should not hold.
+        let declared_unprotected: Vec<String> = made
+            .iter()
+            .filter(|(_, backend)| backend.capabilities().unprotected())
+            .map(|(entry, _)| entry.name.clone())
+            .collect();
+        if !declared_unprotected.is_empty() {
+            let stored = crate::safeguards::Stored::of(&store).await?;
+            crate::safeguards::start_refusal(&config, &declared_unprotected, stored)?;
         }
-    }
-    // A serving Hub works as its member: every deployment and run it
-    // writes is stored with the member's id (stage 5, C81).
-    let deploy_config = match holding.member() {
-        Some(member) => config::deploy_config_for(&config, member.id().as_str()),
-        None => config::deploy_config(&config),
-    };
-    let deployer = Deployer::new(Parts {
-        store: Arc::new(store.clone()),
-        backends: Arc::clone(&backends),
-        dispatcher: dispatcher.clone(),
-        registry: Arc::clone(&registry),
-        sealer: keys.sealer(),
-        events: Arc::clone(&sink),
-        clock,
-        metrics: metrics.clone(),
-        layout: layout.clone(),
-        config: deploy_config.clone(),
-    });
-    register_converters(&config, &deployer);
-    // From 20 s without a renewal of the lease, no run, firing or instance
-    // starts; what runs keeps running and is served (stage 5, C57(3)).
-    let gate = Arc::clone(&holding);
-    deployer.gate_starts(Arc::new(move || gate.can_work()));
-    // What a Hub that was declared gone does when it rejoins (C92).
-    if let Some(member) = holding.member() {
-        let cancelling = deployer.clone();
-        let joining = deployer.clone();
-        let stopping = dispatcher.clone();
-        member.set_rejoin_steps(crate::membership::RejoinSteps {
-            cancel: Box::new(move |earlier| {
-                let cancelled = cancelling.cancel_member_work();
-                if cancelled > 0 {
-                    tracing::warn!(
-                        cancelled,
-                        "the deployments that the member `{earlier}` drove were cancelled"
-                    );
-                }
-            }),
-            joined: Box::new(move |earlier, now| {
-                let deployer = joining.clone();
-                Box::pin(async move {
-                    deployer.set_member(now.as_str());
-                    let back = deployer.take_back_member(earlier.as_str()).await;
-                    if !back.kept.is_empty() || !back.stopped.is_empty() {
-                        tracing::info!(
-                            kept = back.kept.len(),
-                            stopped = back.stopped.len(),
-                            "the runs of the member `{earlier}` were taken back"
+        let kinds: HashMap<String, String> = made
+            .iter()
+            .map(|(entry, _)| (entry.name.clone(), entry.kind.as_str().to_owned()))
+            .collect();
+        // The store learns the configured backends; one it records with
+        // another kind refuses the start.
+        let configured: Vec<(String, String)> = made
+            .iter()
+            .map(|(entry, _)| (entry.name.clone(), entry.kind.as_str().to_owned()))
+            .collect();
+        // Before anything reads the backend of a space, a version, a run or
+        // an environment: a closed default refuses the start, the rows of an
+        // upgraded database are assigned, and missing backends are noted
+        // (C32, C59, C60).
+        for line in crate::backend_records::at_start(&store, &config, &configured, now_ms()).await?
+        {
+            tracing::warn!("{line}");
+        }
+        // Every unit gets its Hub socket through the wrapper of the backend
+        // it runs on.
+        let hub_sockets = Arc::new(crate::hub_socket::HubSockets::with_limits(
+            crate::hub_socket::SocketLimits {
+                total: usize::try_from(config.limits.hub_socket_connections).unwrap_or(usize::MAX),
+                ..crate::hub_socket::SocketLimits::default()
+            },
+        ));
+        let mut named = Vec::new();
+        let mut socket_backends = Vec::new();
+        for (entry, backend) in made {
+            let wrapped = Arc::new(crate::hub_socket::SocketBackend::new(
+                backend,
+                Arc::clone(&hub_sockets),
+            ));
+            socket_backends.push((entry.name.clone(), Arc::clone(&wrapped)));
+            named.push(Named {
+                required: crate::state::exec_protections(&config.required_protections(&entry)),
+                name: entry.name,
+                backend: wrapped,
+            });
+        }
+        let backends = Arc::new(Backends::new(
+            named,
+            &config.default_backend().name,
+            records,
+        )?);
+        let events = EventWriter::start(store.clone());
+        let sink: Arc<dyn EventSink> = Arc::new(events.clone());
+        let observer = Arc::new(crate::safeguards::Observer::new(
+            store.clone(),
+            Arc::clone(&sink),
+            metrics.clone(),
+            kinds,
+            &config,
+        ));
+        establish_at_start(&backends, &observer).await;
+        record_images(&backends, &store).await;
+        let signer: Arc<dyn Signer> = Arc::new(keys.signer());
+        let mut options = DispatchOptions::from_config(&config.dispatch, &config.limits);
+        options.budgets = budgets;
+        let dispatcher = Dispatcher::new(
+            Arc::clone(&backends),
+            clock.clone(),
+            Arc::clone(&sink),
+            Arc::clone(&signer),
+            metrics.clone(),
+            options,
+        );
+        let auth = Auth::new(
+            store.clone(),
+            Arc::clone(&signer),
+            keys.sealer(),
+            Arc::clone(&sink),
+            auth_clock,
+            config::auth_config(&config),
+        )
+        .map_err(|e| format!("sign-in cannot be set up: {}", e.message))?;
+        if let Some(metrics) = &metrics {
+            auth.set_host_metrics(metrics.clone());
+        }
+        // A provider that does not fit what the database holds is left out,
+        // and the Hub starts: the local administrator must be able to sign in.
+        let providers = auth
+            .prepare_providers()
+            .await
+            .map_err(|e| format!("the sign-in providers cannot be checked: {}", e.message))?;
+        for provider in &providers {
+            if let Some(problem) = &provider.problem {
+                tracing::warn!(
+                    provider = %provider.id,
+                    "the sign-in provider `{}` is not used: {problem}",
+                    provider.name
+                );
+            }
+        }
+        // A serving Hub works as its member: every deployment and run it
+        // writes is stored with the member's id (stage 5, C81).
+        let deploy_config = match holding.member() {
+            Some(member) => config::deploy_config_for(&config, member.id().as_str()),
+            None => config::deploy_config(&config),
+        };
+        let deployer = Deployer::new(Parts {
+            store: Arc::new(store.clone()),
+            backends: Arc::clone(&backends),
+            dispatcher: dispatcher.clone(),
+            registry: Arc::clone(&registry),
+            sealer: keys.sealer(),
+            events: Arc::clone(&sink),
+            clock,
+            metrics: metrics.clone(),
+            layout: layout.clone(),
+            config: deploy_config.clone(),
+        });
+        register_converters(&config, &deployer);
+        // From 20 s without a renewal of the lease, no run, firing or instance
+        // starts; what runs keeps running and is served (stage 5, C57(3)).
+        // The gate does not keep the hold alive: the hold's membership keeps
+        // the deployer (its steps of a rejoin), and a start that is refused
+        // further down must let go of the database and of the lock.
+        let gate = Arc::downgrade(&holding);
+        deployer.gate_starts(Arc::new(move || {
+            gate.upgrade().is_some_and(|holding| holding.can_work())
+        }));
+        // What a Hub that was declared gone does when it rejoins (C92).
+        if let Some(member) = holding.member() {
+            let cancelling = deployer.clone();
+            let naming = deployer.clone();
+            let joining = deployer.clone();
+            let stopping = dispatcher.clone();
+            // The changes the earlier member drove, read at the first step
+            // and ended at the third.
+            let changes = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = Arc::clone(&changes);
+            member.set_rejoin_steps(crate::membership::RejoinSteps {
+                cancel: Box::new(move |earlier| {
+                    let cancelled = cancelling.cancel_member_work();
+                    if cancelled > 0 {
+                        tracing::warn!(
+                            cancelled,
+                            "the deployments that the member `{earlier}` drove were cancelled"
                         );
                     }
-                })
-            }),
-            refused: Box::new(move || {
-                let dispatcher = stopping.clone();
-                Box::pin(async move {
-                    // A node that may not rejoin must not go on serving
-                    // what another member may run now.
-                    let stopped = stop_instances(&dispatcher).await;
-                    tracing::warn!(stopped, "this node's instances were stopped");
-                })
-            }),
-        });
-    }
-    // A listed certificate that cannot be used is reported, and the Hub
-    // starts: the domains only it covered are not served.
-    let certificates = Arc::new(crate::certs::Certificates::read(&config));
-    for problem in &certificates.problems {
-        tracing::warn!("{problem}");
-    }
-    let resolver = Arc::new(StoreResolver::new(
-        store.clone(),
-        deploy_config,
-        config.access.max_stale.as_std(),
-        ServableDomains {
-            upstream: config.content.tls_terminated_upstream,
-            certificates: Arc::clone(&certificates),
-        },
-    ));
-    // The client of the integrations needs the TLS provider chosen.
-    listener::install_crypto_provider();
-    let integrations = Arc::new(
-        openseat_integrations::Integrations::new(
+                    seen.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(cancelling.changes_under_way());
+                }),
+                member: Box::new(move |now| naming.set_member(now.as_str())),
+                joined: Box::new(move |earlier, now| {
+                    let deployer = joining.clone();
+                    let changes =
+                        std::mem::take(&mut *changes.lock().unwrap_or_else(|e| e.into_inner()));
+                    Box::pin(async move {
+                        deployer.set_member(now.as_str());
+                        // What the earlier member left unfinished is ended
+                        // through the new member's handle: its own tasks can
+                        // write no end, and its spaces would stay locked
+                        // (C116(1)). The housekeeping ends what fails here.
+                        match deployer.end_member_work(earlier.as_str(), &changes).await {
+                            Ok(ended) if ended.deployments.is_empty() && ended.changes == 0 => {}
+                            Ok(ended) => tracing::warn!(
+                                deployments = ended.deployments.len(),
+                                changes = ended.changes,
+                                "what the member `{earlier}` left unfinished was ended"
+                            ),
+                            Err(e) => tracing::warn!(
+                                "what the member `{earlier}` left unfinished could not be ended \
+                                 now: {}",
+                                e.message
+                            ),
+                        }
+                        let back = deployer.take_back_member(earlier.as_str()).await;
+                        if !back.kept.is_empty() || !back.stopped.is_empty() {
+                            tracing::info!(
+                                kept = back.kept.len(),
+                                stopped = back.stopped.len(),
+                                "the runs of the member `{earlier}` were taken back"
+                            );
+                        }
+                    })
+                }),
+                refused: Box::new(move || {
+                    let dispatcher = stopping.clone();
+                    Box::pin(async move {
+                        // A node that may not rejoin must not go on serving
+                        // what another member may run now. Its runs are let
+                        // go for now: stopping the runs it could not keep
+                        // comes with the take-back (piece 5.2d1, C116(8)).
+                        let stopped = stop_instances(&dispatcher).await;
+                        tracing::warn!(stopped, "this node's instances were stopped");
+                    })
+                }),
+            });
+            // A rejoin that happened before the steps were set changed the
+            // member without telling the deployer: it is told now.
+            deployer.set_member(member.id().as_str());
+        }
+        // A listed certificate that cannot be used is reported, and the Hub
+        // starts: the domains only it covered are not served.
+        let certificates = Arc::new(crate::certs::Certificates::read(&config));
+        for problem in &certificates.problems {
+            tracing::warn!("{problem}");
+        }
+        let resolver = Arc::new(StoreResolver::new(
             store.clone(),
-            keys.sealer(),
-            config::integrations_settings(&config)?,
-        )
-        .map_err(|e| format!("integrations cannot be set up: {e}"))?
-        .with_events(Arc::clone(&sink)),
-    );
-    if let Some(warning) = crate::check::outbound_proxy_warning(&config) {
-        tracing::warn!("{warning}");
-    }
-    // Mail whose settings cannot be used is off, and the Hub starts all
-    // the same. Runs still write their rows, which wait and are given up
-    // after a day, with `mail.send_failed`: the settings are fixed with a
-    // restart, and mail written meanwhile is not lost before then.
-    let (mail, sender): (_, Option<Arc<dyn openseat_types::ports::MailSender>>) =
-        match config::mail_sender(&config) {
-            Some(Ok(sender)) => {
-                let sender = Arc::new(sender);
-                (Some(sender.clone()), Some(sender))
-            }
-            Some(Err(why)) => {
-                tracing::warn!(
-                    "no mail can be sent: {why}; the outbox keeps its rows for 24 hours"
-                );
-                (None, Some(Arc::new(Unusable(why))))
-            }
-            None => (None, None),
-        };
-    if let Some(sender) = sender {
-        deployer.set_mail(openseat_deploy::MailParts {
-            sender,
-            recipients: Arc::new(
-                openseat_auth::recipients::StoreRecipients::new(Arc::new(store.clone()))
-                    .with_unverified(!config.email.verified_addresses_only),
-            ),
-            compose: Arc::new(openseat_mail::compose),
-            compose_follow: Arc::new(openseat_mail::compose_follow_failed),
-            hub_host: config.server.hub_host.clone(),
-            allowed_domains: config.email.allowed_domains.clone(),
-            per_space_per_hour: config.limits.mail_per_space_per_hour,
-            per_hour: config.limits.mail_per_hour,
+            deploy_config,
+            config.access.max_stale.as_std(),
+            ServableDomains {
+                upstream: config.content.tls_terminated_upstream,
+                certificates: Arc::clone(&certificates),
+            },
+        ));
+        // The client of the integrations needs the TLS provider chosen.
+        listener::install_crypto_provider();
+        let integrations = Arc::new(
+            openseat_integrations::Integrations::new(
+                store.clone(),
+                keys.sealer(),
+                config::integrations_settings(&config)?,
+            )
+            .map_err(|e| format!("integrations cannot be set up: {e}"))?
+            .with_events(Arc::clone(&sink)),
+        );
+        if let Some(warning) = crate::check::outbound_proxy_warning(&config) {
+            tracing::warn!("{warning}");
+        }
+        // Mail whose settings cannot be used is off, and the Hub starts all
+        // the same. Runs still write their rows, which wait and are given up
+        // after a day, with `mail.send_failed`: the settings are fixed with a
+        // restart, and mail written meanwhile is not lost before then.
+        let (mail, sender): (_, Option<Arc<dyn openseat_types::ports::MailSender>>) =
+            match config::mail_sender(&config) {
+                Some(Ok(sender)) => {
+                    let sender = Arc::new(sender);
+                    (Some(sender.clone()), Some(sender))
+                }
+                Some(Err(why)) => {
+                    tracing::warn!(
+                        "no mail can be sent: {why}; the outbox keeps its rows for 24 hours"
+                    );
+                    (None, Some(Arc::new(Unusable(why))))
+                }
+                None => (None, None),
+            };
+        if let Some(sender) = sender {
+            deployer.set_mail(openseat_deploy::MailParts {
+                sender,
+                recipients: Arc::new(
+                    openseat_auth::recipients::StoreRecipients::new(Arc::new(store.clone()))
+                        .with_unverified(!config.email.verified_addresses_only),
+                ),
+                compose: Arc::new(openseat_mail::compose),
+                compose_follow: Arc::new(openseat_mail::compose_follow_failed),
+                hub_host: config.server.hub_host.clone(),
+                allowed_domains: config.email.allowed_domains.clone(),
+                per_space_per_hour: config.limits.mail_per_space_per_hour,
+                per_hour: config.limits.mail_per_hour,
+            });
+        }
+        let upload_limits = crate::api::uploads::UploadLimits::of(&config.limits);
+        let app = Arc::new(App {
+            bundle_uploads: Arc::new(crate::api::uploads::Uploads::new("bundles", upload_limits)),
+            held_uploads: Arc::new(crate::api::uploads::Uploads::new("archives", upload_limits)),
+            mail,
+            hub_sockets,
+            socket_backends,
+            integrations,
+            hub_origin: config::hub_origin(&config),
+            certificates,
+            config,
+            layout,
+            store,
+            events,
+            auth,
+            deployer,
+            dispatcher,
+            backends,
+            registry,
+            resolver,
+            metrics,
+            signer,
+            open_addresses: Arc::default(),
+            follows: Arc::default(),
+            detects: Arc::default(),
+            checker,
+            safeguards: observer.decided(),
+            holding,
+            config_file_warning: std::sync::OnceLock::new(),
         });
+        app.hub_sockets.attach(&app);
+        crate::follow::set_up(&app);
+        crate::safeguards::connect_deployer(&app);
+        // `detect` and `plan` of the operator's definitions run in a process
+        // of their own, at every call.
+        app.registry
+            .evaluate_operator_types_outside(app.checker.outside());
+        // The operator's own content types. A file with a mistake is skipped
+        // and reported; the Hub starts all the same, and spaces of a type
+        // that is missing keep running from the plans their versions hold.
+        if let Err(why) = crate::content_dir::load(&app).await {
+            tracing::warn!("the operator's content types are not loaded: {why}");
+        }
+        Ok(app)
     }
-    let upload_limits = crate::api::uploads::UploadLimits::of(&config.limits);
-    let app = Arc::new(App {
-        bundle_uploads: Arc::new(crate::api::uploads::Uploads::new("bundles", upload_limits)),
-        held_uploads: Arc::new(crate::api::uploads::Uploads::new("archives", upload_limits)),
-        mail,
-        hub_sockets,
-        socket_backends,
-        integrations,
-        hub_origin: config::hub_origin(&config),
-        certificates,
-        config,
-        layout,
-        store,
-        events,
-        auth,
-        deployer,
-        dispatcher,
-        backends,
-        registry,
-        resolver,
-        metrics,
-        signer,
-        open_addresses: Arc::default(),
-        follows: Arc::default(),
-        detects: Arc::default(),
-        checker,
-        safeguards: observer.decided(),
-        holding,
-        config_file_warning: std::sync::OnceLock::new(),
-    });
-    app.hub_sockets.attach(&app);
-    crate::follow::set_up(&app);
-    crate::safeguards::connect_deployer(&app);
-    // `detect` and `plan` of the operator's definitions run in a process
-    // of their own, at every call.
-    app.registry
-        .evaluate_operator_types_outside(app.checker.outside());
-    // The operator's own content types. A file with a mistake is skipped
-    // and reported; the Hub starts all the same, and spaces of a type
-    // that is missing keep running from the plans their versions hold.
-    if let Err(why) = crate::content_dir::load(&app).await {
-        tracing::warn!("the operator's content types are not loaded: {why}");
+    .await;
+    if built.is_err() {
+        closing.close().await;
     }
-    Ok(app)
+    built
 }
 
 /// What answers requests: the API and pages of the Hub host, and the
@@ -1714,6 +1765,11 @@ pub fn note_config_file(app: &App, path: &Path) -> Option<String> {
 fn announce(app: &App) {
     for warning in app.warnings() {
         tracing::warn!("{warning}");
+    }
+    // How this Hub joined is said only now: a start log begins with the
+    // warnings above, the line of a backend for testing only first.
+    if let Some(member) = app.holding.member() {
+        member.announce();
     }
     for name in app.backends.names() {
         announce_missing(app, name);

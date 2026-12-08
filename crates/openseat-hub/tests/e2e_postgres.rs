@@ -16,6 +16,8 @@
 //! a network that drops them does.
 
 mod common;
+#[path = "common/types_dir.rs"]
+mod types_dir;
 
 use common::*;
 use openseat_store::model::{EndedWhy, MemberState};
@@ -383,7 +385,7 @@ fn ends_well_where_a_start_takes_runs_up(
         "the job was stopped by the start: {}",
         hub.log()
     );
-    std::fs::write(gate, "").unwrap();
+    open_gate(gate, ticks);
     if test_backend() == TestBackend::Process {
         return;
     }
@@ -715,6 +717,23 @@ fn lines(path: &Path) -> usize {
     std::fs::read_to_string(path).map_or(0, |text| text.lines().count())
 }
 
+/// Lets the ticking job end, and waits until it has: its loop sees the
+/// gate within 0.2 s. A test that removed its directory first would
+/// leave the loop running for ever.
+fn open_gate(gate: &Path, ticks: &Path) {
+    std::fs::write(gate, "").unwrap();
+    let mut at = lines(ticks);
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(500));
+        let now = lines(ticks);
+        if now == at {
+            return;
+        }
+        at = now;
+    }
+    panic!("the job goes on writing after its gate was opened");
+}
+
 /// Runs `work` on the database of `db`, beside the Hubs, on a store of
 /// its own that only reads.
 fn on_database<T: Send>(
@@ -827,7 +846,293 @@ fn a_hub_cut_off_keeps_its_job_writes_nothing_and_carries_on_as_the_same_member(
         1,
         "a run was started after the cut"
     );
-    std::fs::write(&gate, "").unwrap();
+    open_gate(&gate, &ticks);
+}
+
+/// How old the heartbeat of the member `id` is, by the database's clock.
+fn beat_age(db: &TestDatabase, id: &str) -> Duration {
+    let id = id.to_owned();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        use sqlx::Connection;
+                        let mut conn = db.admin().await;
+                        let (age,): (i64,) = sqlx::query_as(
+                            "SELECT (extract(epoch from clock_timestamp()) * 1000)::bigint \
+                             - beat_at FROM node_beats WHERE node_id = $1",
+                        )
+                        .bind(&id)
+                        .fetch_one(&mut conn)
+                        .await
+                        .unwrap();
+                        let _ = conn.close().await;
+                        Duration::from_millis(u64::try_from(age).unwrap_or(0))
+                    })
+            })
+            .join()
+            .unwrap()
+    })
+}
+
+/// [5.2a2, C90, C116(6)] The hard rule with a first Hub that lives but is
+/// silent, in a build without `cluster-preview`. The first is cut off
+/// from the database with a job running. A second Hub gets in only once
+/// the first's heartbeat is `cluster.node_timeout` old by the database's
+/// clock, never before; it ends the first's row as `gone`. The first,
+/// when it reaches the database again, finds that it may not rejoin and
+/// leaves with `storage.database_in_use`. Nothing the first was asked
+/// after its deadline was written.
+#[test]
+fn a_hub_that_lives_but_is_silent_is_taken_over_only_once_its_hold_ran_out_and_then_leaves() {
+    let test = "a_hub_that_lives_but_is_silent";
+    let Some(server) = server(test) else {
+        return;
+    };
+    if cfg!(feature = "cluster-preview") {
+        eprintln!(
+            "skipped: {test}: a build with the feature `cluster-preview` admits a second \
+             member beside the first"
+        );
+        return;
+    }
+    const NODE_TIMEOUT: Duration = Duration::from_secs(30);
+    let db = fresh(server);
+    let proxy = Proxy::start(server);
+    let mut first = named(hub_on(&db, proxy.port, ""), "a");
+    let token = admin(&mut first);
+    let ticks = first.dir.path().join("ticks");
+    let gate = first.dir.path().join("gate");
+    ticking_job(&first, "ticking", &ticks, &gate);
+    run_job(&first, &token, "ticking");
+    assert!(
+        until(Duration::from_secs(60), || lines(&ticks) > 0).is_some(),
+        "the job runs"
+    );
+    let before = live_members(&db);
+    assert_eq!(before.len(), 1, "{before:?}");
+    let earlier = before[0].id.clone();
+    // The packets stop. The last heartbeat that arrived is read after
+    // that: how long the first's hold still lasts by the server's clock.
+    proxy.set(HOLD);
+    let cut = Instant::now();
+    std::thread::sleep(Duration::from_millis(500));
+    let read = Instant::now();
+    let left = NODE_TIMEOUT.saturating_sub(beat_age(&db, earlier.as_str()));
+    let mut second = with_keys_of(named(hub_on(&db, server.port, ""), "b"), &first);
+    second.launch();
+
+    // From 20 s after the cut no write of the first's is sent, nor is any
+    // work started.
+    std::thread::sleep(Duration::from_secs(21).saturating_sub(cut.elapsed()));
+    let (late_user, took) = create_user(&first, &token, "late");
+    assert_ne!(late_user.status, 201, "{}", late_user.text());
+    assert!(took <= Duration::from_secs(36), "{took:?}");
+    let late_run = first.api("POST", "/api/v1/spaces/ticking/runs", Some(&token), None);
+    assert_ne!(late_run.status, 202, "{}", late_run.text());
+    assert_eq!(live(&first), 200);
+    assert_eq!(ready(&first), 200);
+
+    // The second gets in once the hold ran out, never before.
+    let mut taken = None;
+    while cut.elapsed() < Duration::from_secs(80) {
+        if members(&db).iter().any(|m| m.id != earlier) {
+            taken = Some(read.elapsed());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let taken = taken.unwrap_or_else(|| panic!("the second Hub never joined: {}", second.log()));
+    assert!(
+        taken + Duration::from_millis(500) >= left,
+        "the second joined {taken:?} after the first's hold was read to last {left:?}"
+    );
+    let rows = members(&db);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].id, earlier);
+    assert_eq!(rows[0].state, MemberState::Gone, "{rows:?}");
+    assert_eq!(rows[0].ended_why, Some(EndedWhy::Silent), "{rows:?}");
+    // The job kept running all along.
+    let at = lines(&ticks);
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(lines(&ticks) > at, "the job was stopped");
+
+    // Packets flow again: the first may not rejoin beside the second,
+    // and leaves.
+    proxy.set(PASS);
+    let status = first
+        .ended_within(Duration::from_secs(30))
+        .expect("the first Hub leaves");
+    assert!(!status.success());
+    let log = first.log();
+    assert!(log.contains("storage.database_in_use"), "{log}");
+    assert!(
+        until(Duration::from_secs(40), || ready(&second) == 200).is_some(),
+        "{}",
+        second.log()
+    );
+    let live_now = live_members(&db);
+    assert_eq!(live_now.len(), 1, "one member serves: {live_now:?}");
+    assert_eq!(live_now[0].name, "b");
+    // Nothing the first was asked after its deadline was written.
+    let users = on_database(&db, async |store| {
+        use openseat_store::repo::UserRepo;
+        store.user_by_name("late").await.unwrap()
+    });
+    assert!(users.is_none(), "a write of the cut-off Hub landed");
+    assert_eq!(
+        runs_of(&db, "ticking"),
+        1,
+        "a run was started after the cut"
+    );
+    open_gate(&gate, &ticks);
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+/// The unfinished deployments, read from the database.
+fn unfinished_deployments(db: &TestDatabase) -> Vec<openseat_store::model::Deployment> {
+    use openseat_store::repo::DeploymentRepo;
+    on_database(db, async |store| {
+        store.list_unfinished_deployments().await.unwrap()
+    })
+}
+
+/// [5.2a2, C92, C116(1)] A deployment under way when its Hub is cut off,
+/// declared gone and reconnected. The Hub rejoins as a new member; the
+/// task of the earlier member can write no end. The deployment is ended
+/// as failed with `deploy.interrupted` all the same, still naming the
+/// earlier member, and its space is deployed again at once, without a
+/// restart of the Hub.
+#[test]
+fn a_deployment_under_way_at_a_rejoin_ends_interrupted_and_its_space_deploys_again() {
+    use openseat_store::model::DeploymentState;
+    let Some(server) = server("a_deployment_under_way_at_a_rejoin") else {
+        return;
+    };
+    let db = fresh(server);
+    let proxy = Proxy::start(server);
+    // A content type whose deployment runs a script of the bundle, which
+    // waits here while a file exists.
+    let types = types_dir::new();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let definition = types.path().join("output-script.star");
+    std::fs::copy(fixtures.join("output-type/output-script.star"), &definition).unwrap();
+    std::fs::set_permissions(
+        &definition,
+        std::os::unix::fs::PermissionsExt::from_mode(0o644),
+    )
+    .unwrap();
+    let mut hub = hub_on(
+        &db,
+        proxy.port,
+        &format!("\n[content_types]\ndir = \"{}\"\n", types.path().display()),
+    );
+    let token = admin(&mut hub);
+    let dir = hub.dir.path().join("projects").join("slow");
+    std::fs::create_dir_all(&dir).unwrap();
+    let held = hub.dir.path().join("held");
+    std::fs::write(&held, "").unwrap();
+    copy_tree(&fixtures.join("output-script"), &dir);
+    std::fs::write(dir.join("hold.txt"), held.display().to_string()).unwrap();
+    std::fs::write(
+        dir.join("openseat.toml"),
+        "schema_version = 1\n\n[space]\nname = \"slow\"\ntype = \"output-script\"\n",
+    )
+    .unwrap();
+    // The deployment starts and waits in its run. The command that asked
+    // for it is not waited for: it ends when the deployment does.
+    let mut asking = cli_command(&hub.dir.path().join("cli").join("admin"), &["deploy"])
+        .current_dir(&dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("the CLI starts");
+    assert!(
+        until(Duration::from_secs(60), || {
+            unfinished_deployments(&db).len() == 1 && runs_of(&db, "slow") == 1
+        })
+        .is_some(),
+        "the deployment reaches its run: {:?}\n{}",
+        unfinished_deployments(&db),
+        hub.log()
+    );
+    let before = live_members(&db);
+    assert_eq!(before.len(), 1, "{before:?}");
+    let earlier = before[0].id.clone();
+    let under_way = unfinished_deployments(&db);
+    assert_eq!(under_way.len(), 1, "{under_way:?}");
+    assert_eq!(under_way[0].node_id, earlier.as_str());
+    let deployment = under_way[0].id;
+
+    // Cut off, declared gone as the janitor of piece 5.2a3 will, and
+    // reconnected: the Hub rejoins as a new member.
+    proxy.set(HOLD);
+    std::thread::sleep(Duration::from_secs(40));
+    declare_gone(&db, earlier.as_str());
+    proxy.set(PASS);
+    assert!(
+        until(Duration::from_secs(60), || {
+            live_members(&db)
+                .iter()
+                .any(|m| m.id != earlier && m.state == MemberState::Active)
+        })
+        .is_some(),
+        "{}",
+        hub.log()
+    );
+    // The earlier member's deployment is ended, by the member the Hub is
+    // now; the row still names the member that drove it.
+    assert!(
+        until(Duration::from_secs(30), || unfinished_deployments(&db)
+            .is_empty())
+        .is_some(),
+        "the deployment stays unfinished: {:?}\n{}",
+        unfinished_deployments(&db),
+        hub.log()
+    );
+    let row = on_database(&db, async move |store| {
+        use openseat_store::repo::DeploymentRepo;
+        store.deployment(deployment).await.unwrap().unwrap()
+    });
+    assert_eq!(row.state, DeploymentState::Failed, "{row:?}");
+    assert_eq!(
+        row.error_code,
+        Some(openseat_types::error::ErrorCode::DeployInterrupted),
+        "{row:?}"
+    );
+    assert_eq!(row.node_id, earlier.as_str(), "{row:?}");
+    assert!(row.finished_at.is_some(), "{row:?}");
+    let _ = asking.wait();
+
+    // The space is free: the next deployment is taken and succeeds.
+    std::fs::remove_file(&held).unwrap();
+    assert!(
+        until(Duration::from_secs(30), || {
+            create_user(&hub, &token, "after").0.status == 201
+        })
+        .is_some(),
+        "{}",
+        hub.log()
+    );
+    deploy(&hub, &dir);
+    assert!(unfinished_deployments(&db).is_empty());
 }
 
 /// [5.2a2, C92] A Hub cut off for 40 s, declared gone meanwhile, and

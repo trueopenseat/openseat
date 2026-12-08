@@ -19,10 +19,15 @@ releases before starts and is the one member.
 
 A node has a name: 1 to 40 lower-case letters, digits and `-`.
 
-*   On SQLite the name is always `local`.
-*   On PostgreSQL the name is `node.name` from the configuration, or the
-    host's own name when the key is not set. A host name that does not
-    fit the rule is refused at the start, naming the key `node.name`.
+*   The name is `node.name` from the configuration when the key is set.
+    It is checked as it is written.
+*   Without the key, on SQLite the name is `local`.
+*   Without the key, on PostgreSQL the name is made from the host's own
+    name: letters in lower case, `-` in place of every character that is
+    not `a` to `z`, `0` to `9` or `-`, cut to 40 characters. The host
+    `Hub_1.example.com` is the node `hub-1-example-com`. Two hosts whose
+    names give the same node name cannot both join; the second is
+    refused with `node.name_taken` and sets `node.name`.
 
 A name belongs to one host. `openseat admin nodes` and the messages show
 it. See [`[node]`](./configuration.md#node).
@@ -39,12 +44,13 @@ ways:
 | `left` | `stopped` | The Hub was stopped by the stop signal, and nothing it started went on running. |
 | `left` | `stopped_running` | The Hub was stopped by the stop signal, and instances or runs went on without it. |
 | `gone` | `succeeded` | A later start on the same host took over from it. |
-| `gone` | `silent` | Its heartbeat stopped for longer than `cluster.node_timeout`, and a start of its name, or a command, declared it gone. |
+| `gone` | `silent` | Its heartbeat stopped for longer than `cluster.node_timeout`, and a start, or a command, declared it gone. In this release any start does so, whatever its node's name: it serves a database with one node. |
 
 A Hub that is killed leaves its row as it was. The next start decides
 what becomes of it.
 
-Rows of ended members are kept for a day and then removed.
+Rows of ended members are kept. A later release removes them a day
+after they ended.
 
 ## The lock in the runtime directory
 
@@ -52,14 +58,21 @@ Every Hub, before anything else at its start, takes an exclusive lock on
 the file `member.lock` in its runtime directory, and holds it for its
 life. The runtime directory is `/run/openseat` for a packaged Hub, and
 `run` inside the data directory for an unprivileged Hub that runs the
-testing backend.
+testing backend. The key [`node.runtime_dir`](./configuration.md#node)
+names another directory for the lock; nothing else moves with it.
 
 The lock is what proves, at the next start, that the earlier Hub of this
 node has ended. A process number proves nothing: the number of a process
 that ended is given to another one.
 
-*   A Hub that cannot make the directory or open the file refuses to
-    start, and names the directory.
+*   A Hub that cannot make the directory, or open or lock the file,
+    refuses to start with
+    [`node.runtime_dir`](./troubleshooting.md#noderuntime_dir), and
+    names the directory.
+*   The directory must be on the node's own machine. Nodes that share
+    a data directory must each set `node.runtime_dir`: with the default
+    inside the data directory they would share one lock, and only one of
+    them could run.
 *   The runtime directory must be local storage in memory (`tmpfs`), as
     `/run` is. `openseat-hub check` fails a runtime directory on a disk
     or a network file system.
@@ -120,10 +133,13 @@ member.
 A Hub whose heartbeat is answered "gone" was declared gone while it was
 cut off. It is the same process, and what it runs is still there. It:
 
-1.  stops the work of the earlier member that was under way (a
-    deployment it drove fails with `deploy.interrupted`);
+1.  cancels the work of the earlier member that was under way;
 2.  joins as a new member;
-3.  keeps what it runs;
+3.  ends, as the new member, the deployments and changes that the
+    earlier member left unfinished, and keeps what it runs. A deployment
+    whose version had become active is recorded as succeeded; any other
+    fails with `deploy.interrupted`, and its space can be deployed again
+    at once;
 4.  is `active` again.
 
 The readiness address `/.openseat-hub/ready` answers as it did before

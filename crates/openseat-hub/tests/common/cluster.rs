@@ -28,18 +28,18 @@
 //! with the feature admits several.
 //!
 //! **The runtime directory.** A Hub on the `process` backend keeps its
-//! runtime files in `run` below its data directory and has no key to put
-//! them elsewhere. So the nodes of a cluster share that directory
-//! ([`RuntimeDir::Shared`], the default), except a node in a namespace of
-//! its own, which can have a directory of its own mounted there
-//! ([`RuntimeDir::Own`]). `Own` for a node outside a namespace is refused
-//! with that reason until a Hub can be given its runtime directory.
-//! Every Hub holds a lock on `member.lock` in its runtime directory for
-//! its life (piece 5.2a2), so two nodes that share the directory cannot
-//! run at one time: the second stops at once with `node.name_taken`.
-//! Several nodes at one time are nodes in namespaces, which needs root;
-//! a test without root starts its nodes one after another.
-//! [`Node::runtime_dir`] says where a node's files are.
+//! runtime files in `run` below its data directory, and the nodes of a
+//! cluster share that directory ([`RuntimeDir::Shared`], the default).
+//! Every Hub holds a lock on `member.lock` for its life (piece 5.2a2),
+//! so two nodes that share the lock's directory cannot run at one time:
+//! the second stops at once with `node.name_taken`. A node is given a
+//! directory of its own with [`RuntimeDir::Own`]: outside a namespace by
+//! the key `node.runtime_dir` (C116(3)), which moves the lock and nothing
+//! else; in a namespace of its own by a directory mounted over the one
+//! place, which hides the other nodes' runtime files too.
+//! Several nodes at one time each have a directory of their own; that
+//! needs no root. Only a node in a namespace does.
+//! [`Node::runtime_dir`] says where a node's lock is.
 //!
 //! **A node's processes.** Each Hub is started as the leader of a session
 //! of its own (`setsid`). Everything it starts is in that session, and
@@ -375,14 +375,15 @@ pub enum RuntimeDir {
     /// which every node of the cluster that asks for nothing else shares.
     #[default]
     Shared,
-    /// A directory of the node's own. Only for a node in a process-id
-    /// namespace of its own, where the harness can mount one over the
-    /// Hub's one place: [`Cluster::start`] refuses it elsewhere, with
-    /// that reason, until a Hub can be given its runtime directory.
+    /// A directory of the node's own. Outside a namespace the node's
+    /// configuration names it with `node.runtime_dir` (C116(3)): the
+    /// lock is there, the other runtime files stay in the one place. In
+    /// a process-id namespace of its own the harness mounts it over the
+    /// Hub's one place.
     Own,
     /// The runtime directory of the node with this index, as a second
-    /// Hub on the same host has it. Outside a namespace only a node that
-    /// shares the one place can be named.
+    /// Hub on the same host has it. A node outside a namespace cannot
+    /// have the directory of a node in one, which is mounted there.
     Of(usize),
 }
 
@@ -469,16 +470,7 @@ pub fn runtime_places(options: &ClusterOptions, root: &Path) -> Result<Vec<PathB
         let node = of(index);
         places.push(match node.runtime_dir {
             RuntimeDir::Shared => shared.clone(),
-            RuntimeDir::Own if node.pid_namespace => own(index),
-            RuntimeDir::Own => {
-                return Err(format!(
-                    "node {index}: RuntimeDir::Own outside a process-id namespace cannot be \
-                     given: a Hub keeps its runtime files in `run` below its data directory \
-                     and has no key for another place, so the node would share that directory \
-                     with the others. Ask for RuntimeDir::Shared, or for a node in a namespace \
-                     of its own (NodeOptions::pid_namespace, which needs root)"
-                ));
-            }
+            RuntimeDir::Own => own(index),
             RuntimeDir::Of(other) => {
                 if other >= options.nodes {
                     return Err(format!("node {index}: there is no node {other}"));
@@ -486,16 +478,15 @@ pub fn runtime_places(options: &ClusterOptions, root: &Path) -> Result<Vec<PathB
                 let named = of(other);
                 match named.runtime_dir {
                     RuntimeDir::Shared => shared.clone(),
-                    RuntimeDir::Own if named.pid_namespace => {
-                        if !node.pid_namespace {
-                            return Err(format!(
-                                "node {index}: RuntimeDir::Of({other}) cannot be given: node \
-                                 {other} has a directory of its own, and only a node in a \
-                                 namespace can have another directory mounted over its one place"
-                            ));
-                        }
-                        own(other)
+                    RuntimeDir::Own if named.pid_namespace && !node.pid_namespace => {
+                        return Err(format!(
+                            "node {index}: RuntimeDir::Of({other}) cannot be given: node \
+                             {other} has a directory of its own in a namespace, where it is \
+                             mounted over the one place; a node outside a namespace is not \
+                             given that one"
+                        ));
                     }
+                    RuntimeDir::Own => own(other),
                     _ => {
                         return Err(format!(
                             "node {index}: RuntimeDir::Of({other}) names a node that has no \
@@ -987,7 +978,16 @@ impl Node {
         let port = free_port();
         let relay = shared.database.relay();
         let root = shared.dir.display();
-        let node_table = if WRITES_NODE_TABLE {
+        // A directory of the node's own outside a namespace is named in
+        // its configuration (C116(3)); in a namespace it is mounted.
+        let named = !options.pid_namespace && run_dir != shared.data_dir().join("run");
+        let node_table = if WRITES_NODE_TABLE && named {
+            std::fs::create_dir_all(&run_dir).unwrap();
+            format!(
+                "[node]\nname = \"{name}\"\nruntime_dir = \"{}\"\n\n",
+                run_dir.display()
+            )
+        } else if WRITES_NODE_TABLE {
             format!("[node]\nname = \"{name}\"\n\n")
         } else {
             String::new()
@@ -1080,10 +1080,9 @@ impl Node {
     }
 
     /// Whether the node has a runtime directory that no other node uses
-    /// unless that node asked for it: today only a node in a namespace of
-    /// its own that did not ask for another node's.
+    /// unless that node asked for it.
     pub fn has_own_runtime_dir(&self) -> bool {
-        self.options.pid_namespace && self.options.runtime_dir == RuntimeDir::Own
+        self.options.runtime_dir == RuntimeDir::Own
     }
 
     /// Where the node's runtime files are, as the test sees them. The
