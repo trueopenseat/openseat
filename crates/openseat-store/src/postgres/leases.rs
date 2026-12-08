@@ -4,7 +4,7 @@
 use super::tx::End;
 use super::{PgStore, get, map_error, sql};
 use crate::hold::{LeaseTiming, lease_clock};
-use crate::model::{Lease, Millis};
+use crate::model::{Lease, LeaseHeld, Leased, LeftRunning, Millis, NodeId, RESERVED_LEASES};
 use crate::repo::{LeaseRepo, StoreError, StoreResult};
 use openseat_types::id::EventId;
 use sqlx::postgres::{PgConnection, PgRow};
@@ -222,6 +222,76 @@ fn is_hex(text: &str, len: usize) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// Makes the row of a member's lease if it has none (kind C): `$1` the
+/// row's id, `$2` the name. Such a row has no holder and has run out.
+pub(crate) const PLACE_LEASE: &str = "INSERT INTO leases (id, created_at, updated_at, revision,
+        name, holder, fencing, expires_at)
+    SELECT $1, t, t, 1, $2, '', 0, 0
+    FROM (SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS t) AS now
+    ON CONFLICT (name) DO NOTHING";
+
+/// Locks a lease's row and reads it with the server's time: whether it
+/// has run out, and whether its holder is a member that is not ended.
+const LOCK_LEASE: &str = "SELECT l.holder, l.fencing,
+        l.expires_at > (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS valid,
+        EXISTS (SELECT 1 FROM nodes n WHERE n.id = l.holder AND n.ended_at IS NULL) AS member
+    FROM leases l WHERE l.name = $1
+    FOR UPDATE OF l";
+
+/// Whether `$1` is a member that is not ended; its row is locked for
+/// sharing, so that it is not ended before the lease is its own.
+const LIVE_MEMBER: &str = "SELECT 1 AS member FROM nodes
+    WHERE id = $1 AND ended_at IS NULL FOR SHARE";
+
+/// Gives a lease to the holder `$2` for `$3` ms by the server's clock,
+/// with the fencing number `$4` (`$1` its name).
+const GIVE_LEASE: &str = "UPDATE leases SET holder = $2, fencing = $4,
+        expires_at = (extract(epoch FROM clock_timestamp()) * 1000)::bigint + $3,
+        updated_at = (extract(epoch FROM clock_timestamp()) * 1000)::bigint,
+        revision = revision + 1
+    WHERE name = $1";
+
+/// The statement of `drop_lease` (kind R): the lease has run out now, by
+/// the server's clock. The row stays, so that the fencing number keeps
+/// rising.
+pub(crate) const DROP_LEASE: &str = "UPDATE leases
+    SET expires_at = (extract(epoch FROM clock_timestamp()) * 1000)::bigint,
+        updated_at = (extract(epoch FROM clock_timestamp()) * 1000)::bigint,
+        revision = revision + 1
+    WHERE name = $1 AND holder = $2 AND fencing = $3
+      AND expires_at > (extract(epoch FROM clock_timestamp()) * 1000)::bigint";
+
+/// Whether the schema has `nodes`: one whose migrations have not reached
+/// the members has none, and no member.
+const HAS_NODES: &str = "SELECT to_regclass('nodes') IS NOT NULL";
+
+/// The members that are not ended.
+const LIVE_MEMBERS: &str = "SELECT id, name FROM nodes
+    WHERE ended_at IS NULL ORDER BY created_at, id";
+
+/// The members ended as `silent` whose last heartbeat is younger than
+/// `$1` ms by the server's clock, and how long each still keeps a command
+/// out (C106).
+const SILENT_WAITS: &str = "SELECT name,
+        COALESCE(last_beat_at, ended_at) + $1
+            - (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS left_ms
+    FROM nodes
+    WHERE ended_why = 'silent'
+      AND COALESCE(last_beat_at, ended_at) + $1
+            > (extract(epoch FROM clock_timestamp()) * 1000)::bigint
+    ORDER BY name, id";
+
+/// The members that were stopped while something of them ran, and are
+/// not cleaned (C111).
+const STOPPED_RUNNING: &str = "SELECT n.*, NULL::bigint AS beat_at, NULL::text AS published
+    FROM nodes n
+    WHERE n.state = 'left' AND n.ended_why = 'stopped_running' AND n.cleaned_at IS NULL
+    ORDER BY n.created_at, n.id";
+
+/// The unfinished runs that name the member `$1`.
+const RUNS_LEFT: &str = "SELECT id FROM runs
+    WHERE node_id = $1 AND state IN ('queued', 'running') ORDER BY id";
+
 /// Whether the schema has `leases`: one made before it has none, and no
 /// mark.
 const HAS_LEASES: &str = "SELECT to_regclass('leases') IS NOT NULL";
@@ -265,6 +335,71 @@ impl LeaseRepo for PgStore {
         with_retry!(self, "release_lease", |tx| {
             tx.execute(sql(RELEASE_LEASE).bind(now).bind(name).bind(holder))
                 .await?;
+            Ok(End::Commit(()))
+        })
+    }
+
+    async fn hold_lease(&self, name: &str, node: &NodeId, ttl: Duration) -> StoreResult<Leased> {
+        if RESERVED_LEASES.contains(&name) {
+            return Err(StoreError::Invalid(
+                "this lease is not a member's to hold: it belongs to commands",
+            ));
+        }
+        let ttl = super::members::ms(ttl);
+        with_retry!(self, "hold_lease", |tx| {
+            tx.guard_row(sql(PLACE_LEASE).bind(EventId::new().to_string()).bind(name))
+                .await?;
+            let (holder, fencing, valid, holder_lives) = tx
+                .one(sql(LOCK_LEASE).bind(name), |row| {
+                    Ok((
+                        get::<String, _>(row, "holder")?,
+                        get::<i64, _>(row, "fencing")?,
+                        get::<bool, _>(row, "valid")?,
+                        get::<bool, _>(row, "member")?,
+                    ))
+                })
+                .await?;
+            if tx
+                .optional(sql(LIVE_MEMBER).bind(node.as_str()), |_| Ok(()))
+                .await?
+                .is_none()
+            {
+                return Ok(End::Rollback(Leased::NotAMember));
+            }
+            // A renewal keeps the number; a new holder gets the next. A
+            // lease that ran out, or whose holder is ended, is free.
+            let fencing = if holder == node.as_str() {
+                fencing
+            } else if valid && holder_lives {
+                return Ok(End::Rollback(Leased::Other(NodeId(holder))));
+            } else {
+                fencing.saturating_add(1)
+            };
+            tx.execute(
+                sql(GIVE_LEASE)
+                    .bind(name)
+                    .bind(node.as_str())
+                    .bind(ttl)
+                    .bind(fencing),
+            )
+            .await?;
+            Ok(End::Commit(Leased::Held(LeaseHeld {
+                name: name.to_owned(),
+                holder: node.clone(),
+                fencing,
+            })))
+        })
+    }
+
+    async fn drop_lease(&self, held: &LeaseHeld) -> StoreResult<()> {
+        with_retry!(self, "drop_lease", |tx| {
+            tx.execute(
+                sql(DROP_LEASE)
+                    .bind(held.name.as_str())
+                    .bind(held.holder.as_str())
+                    .bind(held.fencing),
+            )
+            .await?;
             Ok(End::Commit(()))
         })
     }
@@ -313,14 +448,90 @@ pub(crate) fn gate_key(schema: &str) -> i64 {
     super::tx::advisory_key(schema, "lease", HUB_LEASE)
 }
 
-/// Reads the lease row as [`LEASE_CHECK`] does, on `conn`, inside the
-/// transaction that is about to commit. `Ok(None)` when no lease is held;
-/// `Ok(Some(false))` when the server no longer has this holder's lease, or
-/// has it for less than the margin: the transaction must be rolled back.
+/// The read that ends every writing transaction of a handle "as" a member
+/// (C81): the member's row, locked for sharing, while the member is not
+/// ended (`$1` its id). Whoever ends a member changes that row, and so
+/// waits until every such transaction has ended; every transaction that
+/// reads the row afterwards finds it ended and sends no `COMMIT`. No time
+/// is compared: a member stops being one only by a recorded act.
+pub const MEMBER_CHECK: &str = "SELECT 1 AS member FROM nodes
+    WHERE id = $1 AND state IN ('joining', 'active', 'draining')
+    FOR SHARE";
+
+/// The turn a member's writing transaction takes before [`MEMBER_CHECK`]:
+/// the member's own advisory lock, shared (`$1` its key, [`member_key`]).
+/// A change of the member's state takes the same lock alone
+/// ([`MEMBER_GATE_ALONE`]). It is the lease gate of 5.1 with one key per
+/// member (C82): the lock manager's fair queue keeps a stream of writers
+/// from holding up the change for ever.
+pub const MEMBER_GATE_SHARED: &str = "SELECT pg_advisory_xact_lock_shared($1)";
+
+/// The member's advisory lock, alone: taken by whoever changes the
+/// member's state, before it touches the member's rows (`$1` its key).
+pub const MEMBER_GATE_ALONE: &str = "SELECT pg_advisory_xact_lock($1)";
+
+/// The read that ends, before the member's own check, every writing
+/// transaction of a handle "under" a lease (C5): the lease's row, locked
+/// for sharing, while it has this name (`$1`), this holder (`$2`) and this
+/// fencing number (`$3`), runs out later than the server's clock says now,
+/// and its holder is a member that is not ended.
+pub const NAMED_LEASE_CHECK: &str = "SELECT 1 AS held FROM leases
+    WHERE name = $1 AND holder = $2 AND fencing = $3
+      AND expires_at > (extract(epoch FROM clock_timestamp()) * 1000)::bigint
+      AND EXISTS (SELECT 1 FROM nodes WHERE nodes.id = leases.holder
+                    AND nodes.ended_at IS NULL)
+    FOR SHARE OF leases";
+
+/// The key of a member's advisory lock: one per member and schema.
+pub(crate) fn member_key(schema: &str, id: &str) -> i64 {
+    super::tx::advisory_key(schema, "member", id)
+}
+
+/// What the server answered to the check that ends a writing transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Checked {
+    /// The `hub` lease, in this holder's hands.
+    Lease,
+    /// The member, not ended.
+    Member,
+}
+
+/// Reads, on `conn`, inside the transaction that is about to commit, what
+/// the handle's fence asks the server for: the `hub` lease's row as
+/// [`LEASE_CHECK`] does, or the member's row as [`MEMBER_CHECK`] does.
+/// `Ok(None)` when the handle has no fence on the server (no lease is
+/// held and it is not "as" a member); `Ok(Some(false))` when the server
+/// no longer has this holder's lease, or has it for less than the margin,
+/// or the member is ended: the transaction must be rolled back.
 pub(crate) async fn read_lease_for_commit(
     fence: &Fence,
     conn: &mut PgConnection,
 ) -> Result<Option<bool>, sqlx::Error> {
+    Ok(check_for_commit(fence, conn)
+        .await?
+        .map(|checked| checked.is_some()))
+}
+
+/// As [`read_lease_for_commit`], saying which check passed.
+pub(crate) async fn check_for_commit(
+    fence: &Fence,
+    conn: &mut PgConnection,
+) -> Result<Option<Option<Checked>>, sqlx::Error> {
+    if let Some((id, key)) = fence.member() {
+        // As below: a client that stalls from here on holds the member's
+        // lock and row for no more than this (C58(1), C82).
+        sql(STALLED_WRITER).execute(&mut *conn).await?;
+        sql(MEMBER_GATE_SHARED)
+            .bind(key)
+            .execute(&mut *conn)
+            .await?;
+        let row = sql(MEMBER_CHECK).bind(id).fetch_optional(conn).await?;
+        if row.is_none() {
+            // Ended is for ever (C96): the handle sends nothing more.
+            fence.shut();
+        }
+        return Ok(Some(row.map(|_| Checked::Member)));
+    }
     let Some((holder, fencing, margin, key)) = fence.server_check() else {
         return Ok(None);
     };
@@ -336,7 +547,22 @@ pub(crate) async fn read_lease_for_commit(
         .bind(margin)
         .fetch_optional(conn)
         .await?;
-    Ok(Some(row.is_some()))
+    Ok(Some(row.map(|_| Checked::Lease)))
+}
+
+/// Reads a named lease's row as [`NAMED_LEASE_CHECK`] does: whether
+/// `lease` is held now.
+pub(crate) async fn read_named_lease(
+    lease: &LeaseHeld,
+    conn: &mut PgConnection,
+) -> Result<bool, sqlx::Error> {
+    let row = sql(NAMED_LEASE_CHECK)
+        .bind(lease.name.as_str())
+        .bind(lease.holder.as_str())
+        .bind(lease.fencing)
+        .fetch_optional(conn)
+        .await?;
+    Ok(row.is_some())
 }
 
 /// The answer of a writing transaction that [`LEASE_CHECK`] stopped.
@@ -347,34 +573,114 @@ pub(crate) fn not_held_on_the_server() -> StoreError {
     ))
 }
 
-/// What keeps a store's writes from being sent without the `hub` lease
-/// (C56, C57). Until a lease is taken it lets everything through; then it
-/// lets writes through until the local deadline, which a renewal moves on,
-/// and none once the lease was released or found in another holder's
-/// hands. It also names the lease that [`LEASE_CHECK`] asks the server
-/// for. Shared by every clone of the store.
+/// The answer of a writing transaction that [`MEMBER_CHECK`] stopped.
+pub(crate) fn member_ended_on_the_server() -> StoreError {
+    StoreError::Unavailable(
+        "the member this handle writes as is ended: nothing was committed".to_owned(),
+    )
+}
+
+/// The answer of a writing transaction that [`NAMED_LEASE_CHECK`] stopped.
+pub(crate) fn named_lease_lost(name: &str) -> StoreError {
+    StoreError::Unavailable(format!(
+        "the lease `{name}` is no longer held by this member: nothing was committed"
+    ))
+}
+
+/// What keeps a handle's writes from being sent without what it writes
+/// under (C56, C57, C81, C96). It has two forms.
+///
+/// The form of 5.1, for a handle that is not "as" a member: until the
+/// `hub` lease is taken it lets everything through; then it lets writes
+/// through until the local deadline, which a renewal moves on, and none
+/// once the lease was released or found in another holder's hands. It
+/// also names the lease that [`LEASE_CHECK`] asks the server for. Once a
+/// member is held on the store, this form refuses every writing
+/// transaction but the joining ones (C108).
+///
+/// The form of a handle "as" a member: it names the member that
+/// [`MEMBER_CHECK`] asks the server for, and lets writes through until
+/// the local deadline, which only a heartbeat of the member's hold moves
+/// on; a handle from `as_member` has no local deadline. Once the member
+/// is found ended, or its hold is dropped, it lets nothing through, for
+/// ever.
+///
+/// A fence belongs to a handle: clones of a handle share it, two handles
+/// do not.
 #[derive(Default)]
 pub(crate) struct Fence {
     held: AtomicBool,
-    /// On the lease's clock, in ms; 0 once the lease is gone.
+    /// On the lease's clock, in ms; 0 once the lease or the member is
+    /// gone.
     deadline: AtomicU64,
     /// The holder, fencing number and margin [`LEASE_CHECK`] asks for,
     /// and the key of the lease gate ([`GATE_SHARED`]).
     lease: std::sync::Mutex<Option<(String, i64, Millis, i64)>>,
+    /// The member this handle writes as, and the key of its lock.
+    member: Option<(String, i64)>,
+    /// Set on a store's base fence once a member is held on the store.
+    member_held: AtomicBool,
 }
 
 fn millis(at: Duration) -> u64 {
     u64::try_from(at.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// The one method whose transaction a store's base handle still sends
+/// once the store holds a member (C108): the joining one.
+pub(crate) const JOINING: &str = "join_member";
+
 impl Fence {
-    /// `Unavailable` once no write may be sent.
-    pub(crate) fn check(&self) -> StoreResult<()> {
+    /// The fence of a handle "as" the member `id`, whose writes are sent
+    /// until `deadline` on the lease's clock; `None` for no local
+    /// deadline.
+    pub(crate) fn of_member(id: &str, key: i64, deadline: Option<Duration>) -> Fence {
+        Fence {
+            held: AtomicBool::new(true),
+            deadline: AtomicU64::new(deadline.map_or(u64::MAX, |at| millis(at).max(1))),
+            lease: std::sync::Mutex::new(None),
+            member: Some((id.to_owned(), key)),
+            member_held: AtomicBool::new(false),
+        }
+    }
+
+    /// `Unavailable` once no write of `method` may be sent. `now` is the
+    /// time on the lease's clock, in ms.
+    pub(crate) fn check_at(&self, method: &str, now: u64) -> StoreResult<()> {
+        if let Some((id, _)) = &self.member {
+            let deadline = self.deadline.load(Ordering::SeqCst);
+            if now < deadline {
+                return Ok(());
+            }
+            return Err(StoreError::Unavailable(if deadline == 0 {
+                format!(
+                    "the member `{id}` is ended, or its hold was given up: no write is sent \
+                     through its handle"
+                )
+            } else {
+                format!(
+                    "no heartbeat of the member `{id}` succeeded in time: no write is sent \
+                     until one does"
+                )
+            }));
+        }
+        if self.member_held.load(Ordering::SeqCst) && method != JOINING {
+            tracing::warn!(
+                method,
+                "a write was refused: this process holds a member, and the store's own handle \
+                 writes nothing but a join. The caller must use the member's handle"
+            );
+            return Err(StoreError::Unavailable(
+                "this process holds a member: no write is sent through the store's own handle, \
+                 only through the member's"
+                    .to_owned(),
+            ));
+        }
         if !self.held.load(Ordering::SeqCst) {
             return Ok(());
         }
         let deadline = self.deadline.load(Ordering::SeqCst);
-        if millis(lease_clock()) < deadline {
+        if now < deadline {
             return Ok(());
         }
         Err(StoreError::Unavailable(if deadline == 0 {
@@ -384,18 +690,29 @@ impl Fence {
         }))
     }
 
+    /// `Unavailable` once no write may be sent, by the lease's clock as
+    /// it is: for the callers that have no store at hand.
+    pub(crate) fn check(&self) -> StoreResult<()> {
+        self.check_at("", millis(lease_clock()))
+    }
+
     /// The holder, fencing number and margin the server is asked for at
     /// the end of a writing transaction; `None` while no lease was taken
     /// (a store that holds none, or the migrations of a new schema, which
-    /// run before the lease can exist).
+    /// run before the lease can exist), and for a handle "as" a member.
     pub(crate) fn server_check(&self) -> Option<(String, i64, Millis, i64)> {
-        if !self.held.load(Ordering::SeqCst) {
+        if self.member.is_some() || !self.held.load(Ordering::SeqCst) {
             return None;
         }
         self.lease
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// The member this handle writes as, and the key of its lock.
+    pub(crate) fn member(&self) -> Option<(&str, i64)> {
+        self.member.as_ref().map(|(id, key)| (id.as_str(), *key))
     }
 
     fn open_until(&self, deadline: Duration, holder: &str, fencing: i64, margin: Millis, key: i64) {
@@ -409,7 +726,23 @@ impl Fence {
         self.held.store(true, Ordering::SeqCst);
     }
 
-    fn shut(&self) {
+    /// Moves a member's local deadline on: called by the member's hold
+    /// alone, for a heartbeat that succeeded. A fence that was shut stays
+    /// shut.
+    pub(crate) fn member_beat_until(&self, deadline: u64) {
+        let _ = self
+            .deadline
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |now| {
+                (now != 0).then_some(deadline.max(1))
+            });
+    }
+
+    /// From now on the base handle writes nothing but a join (C108).
+    pub(crate) fn member_is_held(&self) {
+        self.member_held.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn shut(&self) {
         self.held.store(true, Ordering::SeqCst);
         self.deadline.store(0, Ordering::SeqCst);
     }
@@ -425,10 +758,47 @@ pub struct HubLease {
     store: PgStore,
     holder: String,
     timing: LeaseTiming,
+    rule: MembersRule,
+    /// What the members that were stopped while something of them ran
+    /// left running, as the take found it (C111).
+    left_running: Vec<LeftRunning>,
     lease: Lease,
     /// When the last take or renewal that succeeded was sent, on the
     /// lease's clock.
     renewed_at: Duration,
+}
+
+/// How a command that takes the `hub` lease treats the members of a
+/// cluster (C106).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MembersRule {
+    /// A member whose heartbeat is older, by the server's clock, is ended
+    /// as `silent` by the take; one with a younger heartbeat keeps the
+    /// command out.
+    pub node_timeout: Duration,
+    /// How long after its last heartbeat a member ended as `silent` still
+    /// keeps the command out: until then that node may serve sessions and
+    /// run jobs.
+    pub members_wait: Duration,
+}
+
+impl Default for MembersRule {
+    /// The node timeout a cluster has by default, and the wait that goes
+    /// with the default grace of a run.
+    fn default() -> MembersRule {
+        MembersRule {
+            node_timeout: Duration::from_secs(30),
+            members_wait: Duration::from_secs(340),
+        }
+    }
+}
+
+/// What a take of the `hub` lease answered.
+struct Taken {
+    row: PgRow,
+    /// The members stopped while something ran, each with its unfinished
+    /// runs.
+    left: Vec<(PgRow, Vec<String>)>,
 }
 
 fn held_from(row: &PgRow) -> StoreResult<(i64, Millis)> {
@@ -454,13 +824,40 @@ impl PgStore {
     /// [`StoreError::HeldElsewhere`] while another holder's lease is
     /// valid. The lease names `holder` and this store's identity (C56).
     /// From now on the store sends writes only while the lease is renewed.
+    ///
+    /// Among the members of a cluster the take is a command's (C106): it
+    /// is refused, with [`StoreError::HeldElsewhere`] too, by the rule of
+    /// [`MembersRule::default`]. See [`PgStore::hold_hub_among`].
     pub async fn hold_hub(&self, holder: &str, timing: LeaseTiming) -> StoreResult<HubLease> {
+        self.hold_hub_among(holder, timing, MembersRule::default())
+            .await
+    }
+
+    /// As [`PgStore::hold_hub`], with the rule for the members given
+    /// (C106, C111). In the transaction of the take, which holds the
+    /// schema's lock alone as a join does: a member that is not ended and
+    /// whose heartbeat is older than `rule.node_timeout` is ended as
+    /// `silent`, and that is kept whatever follows. The take is refused
+    /// with [`StoreError::HeldElsewhere`], naming the nodes, while a
+    /// member is not ended, and, with the time left, while a member ended
+    /// as `silent` has a last heartbeat younger than `rule.members_wait`.
+    /// A member that left does not hold the take up;
+    /// [`HubLease::left_running`] names what such a member left running.
+    /// A schema without the members' tables has no member.
+    pub async fn hold_hub_among(
+        &self,
+        holder: &str,
+        timing: LeaseTiming,
+        rule: MembersRule,
+    ) -> StoreResult<HubLease> {
         let holder = format!("{holder} [{}]", self.inner.identity);
         let mut lease = HubLease {
             conn: None,
-            store: self.clone(),
+            store: self.base(),
             holder: holder.clone(),
             timing,
+            rule,
+            left_running: Vec::new(),
             lease: Lease {
                 name: HUB_LEASE.to_owned(),
                 holder,
@@ -598,7 +995,13 @@ impl PgStore {
 
     /// Asks the fence whether a write may be sent (C56).
     pub(crate) fn fence(&self) -> StoreResult<()> {
-        self.inner.fence.check()
+        self.fence_for("")
+    }
+
+    /// Asks the handle's fence whether a write of `method` may be sent
+    /// (C56, C96, C108).
+    pub(crate) fn fence_for(&self, method: &str) -> StoreResult<()> {
+        self.fence.check_at(method, self.clock_ms())
     }
 }
 
@@ -606,6 +1009,13 @@ impl HubLease {
     /// The lease as last taken or renewed.
     pub fn lease(&self) -> &Lease {
         &self.lease
+    }
+
+    /// The members that were stopped while runs of them went on, and are
+    /// not cleaned, each with its unfinished runs, as the take found them
+    /// (C111): what the command says it leaves running.
+    pub fn left_running(&self) -> &[LeftRunning] {
+        &self.left_running
     }
 
     /// When the last take or renewal that succeeded was sent, on
@@ -659,7 +1069,7 @@ impl HubLease {
                 Ok(&self.lease)
             }
             Err(e @ StoreError::HeldElsewhere(_)) => {
-                self.store.inner.fence.shut();
+                self.store.fence.shut();
                 Err(e)
             }
             Err(e) => Err(e),
@@ -669,7 +1079,7 @@ impl HubLease {
     /// Gives the lease up, on a clean stop. The store sends no write from
     /// now on.
     pub async fn release(mut self) -> StoreResult<()> {
-        self.store.inner.fence.shut();
+        self.store.fence.shut();
         let fencing = self.lease.fencing;
         let holder = self.holder.clone();
         let limit = self.store.client_timeout();
@@ -707,7 +1117,7 @@ impl HubLease {
         let margin = ttl_ms(&self.timing)
             .saturating_sub(i64::try_from(self.timing.writes_for.as_millis()).unwrap_or(i64::MAX))
             .max(0);
-        self.store.inner.fence.open_until(
+        self.store.fence.open_until(
             sent.saturating_add(self.timing.writes_for),
             &self.holder,
             self.lease.fencing,
@@ -723,27 +1133,42 @@ impl HubLease {
         let ttl = ttl_ms(&self.timing);
         let limit = self.store.client_timeout();
         let key = gate_key(&self.store.inner.schema);
-        let row = self
+        let schema = self.store.inner.schema.clone();
+        let rule = self.rule;
+        let taken = self
             .on_own_connection(limit, |conn| {
                 let holder = holder.clone();
+                let schema = schema.clone();
                 Box::pin(async move {
-                    let row = alone_at_the_gate(
+                    take_among_members(
                         conn,
                         key,
+                        &schema,
+                        rule,
                         sql(TAKE)
                             .bind(EventId::new().to_string())
                             .bind(HUB_LEASE)
                             .bind(holder)
                             .bind(ttl),
                     )
-                    .await?;
-                    match row {
-                        Some(row) => Ok(row),
-                        None => Err(held_by(conn).await),
-                    }
+                    .await
                 })
             })
             .await?;
+        self.left_running = taken
+            .left
+            .iter()
+            .map(|(member, runs)| {
+                Ok(LeftRunning {
+                    member: super::members::member_from(member)?,
+                    runs: runs
+                        .iter()
+                        .map(|run| run.parse().map_err(|_| super::corrupt("id")))
+                        .collect::<StoreResult<Vec<_>>>()?,
+                })
+            })
+            .collect::<StoreResult<Vec<_>>>()?;
+        let row = taken.row;
         let (fencing, expires_at) = held_from(&row)?;
         self.lease.fencing = fencing;
         self.lease.expires_at = expires_at;
@@ -882,10 +1307,86 @@ async fn alone_at_the_gate<'q>(
     Ok(row)
 }
 
+/// The transaction of a take (C106): the lease gate alone, as
+/// [`alone_at_the_gate`] takes it; then the members, as
+/// [`PgStore::hold_hub_among`] says; then `take`. The members ended here
+/// stay ended also when the take is refused.
+async fn take_among_members<'q>(
+    conn: &mut PgConnection,
+    key: i64,
+    schema: &str,
+    rule: MembersRule,
+    take: super::Query<'q>,
+) -> Result<Taken, sqlx::Error> {
+    use super::members::{EndAs, Ending, end_on, ms};
+    let mut tx = conn.begin_with(super::tx::BEGIN_WRITING).await?;
+    sql(GATE_ALONE).bind(key).execute(&mut *tx).await?;
+    let has_members: bool = sqlx::query_scalar(HAS_NODES).fetch_one(&mut *tx).await?;
+    let mut left = Vec::new();
+    if has_members {
+        let mut fresh: Vec<String> = Vec::new();
+        for row in sql(LIVE_MEMBERS).fetch_all(&mut *tx).await? {
+            let id: String = row.try_get("id")?;
+            sql(MEMBER_GATE_ALONE)
+                .bind(member_key(schema, &id))
+                .execute(&mut *tx)
+                .await?;
+            let ended = end_on(
+                &mut tx,
+                &id,
+                Ending::Stale(ms(rule.node_timeout)),
+                EndAs::SILENT,
+            )
+            .await?;
+            if !ended
+                && sql(LIVE_MEMBER)
+                    .bind(id.as_str())
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .is_some()
+            {
+                fresh.push(row.try_get("name")?);
+            }
+        }
+        let waits = sql(SILENT_WAITS)
+            .bind(ms(rule.members_wait))
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(|row| Ok((row.try_get("name")?, row.try_get("left_ms")?)))
+            .collect::<Result<Vec<(String, Millis)>, sqlx::Error>>()?;
+        if !fresh.is_empty() || !waits.is_empty() {
+            // What was ended stays ended.
+            tx.commit().await?;
+            return Err(sqlx::Error::Configuration(Box::new(HeldBy::Members {
+                fresh,
+                waits,
+            })));
+        }
+        for member in sql(STOPPED_RUNNING).fetch_all(&mut *tx).await? {
+            let id: String = member.try_get("id")?;
+            let runs = sql(RUNS_LEFT)
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await?
+                .iter()
+                .map(|row| row.try_get("id"))
+                .collect::<Result<Vec<String>, sqlx::Error>>()?;
+            left.push((member, runs));
+        }
+    }
+    let row = take.fetch_optional(&mut *tx).await?;
+    tx.commit().await?;
+    match row {
+        Some(row) => Ok(Taken { row, left }),
+        None => Err(held_by(conn).await),
+    }
+}
+
 /// Who holds the lease, as the error that says so.
 async fn held_by(conn: &mut PgConnection) -> sqlx::Error {
     match sql(HOLDER).bind(HUB_LEASE).fetch_optional(conn).await {
-        Ok(other) => sqlx::Error::Configuration(Box::new(HeldBy(other.map(|row| {
+        Ok(other) => sqlx::Error::Configuration(Box::new(HeldBy::Holder(other.map(|row| {
             let holder: String = row.get("holder");
             let until: i64 = row.get("expires_at");
             let now: i64 = row.get("now");
@@ -904,9 +1405,19 @@ struct Session {
     ended: bool,
 }
 
-/// Another holder has the lease: its name and how long it still holds it.
+/// Why the lease was not taken.
 #[derive(Debug)]
-struct HeldBy(Option<(String, Millis)>);
+enum HeldBy {
+    /// Another holder has it: its name and how long it still holds it.
+    Holder(Option<(String, Millis)>),
+    /// Members of the cluster keep a command out (C106): the names of
+    /// those that are not ended, and of those that went silent with the
+    /// ms each still keeps it out.
+    Members {
+        fresh: Vec<String>,
+        waits: Vec<(String, Millis)>,
+    },
+}
 
 impl std::fmt::Display for HeldBy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -916,15 +1427,47 @@ impl std::fmt::Display for HeldBy {
 
 impl std::error::Error for HeldBy {}
 
+fn seconds(ms: Millis) -> Millis {
+    (ms.max(0) + 999) / 1000
+}
+
+fn named(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 impl HeldBy {
     fn into_error(self) -> StoreError {
-        StoreError::HeldElsewhere(match self.0 {
-            Some((holder, left)) => format!(
+        StoreError::HeldElsewhere(match self {
+            HeldBy::Holder(Some((holder, left))) => format!(
                 "the `{HUB_LEASE}` lease is held by `{holder}` for {} s more: another Hub uses \
                  this database",
-                (left.max(0) + 999) / 1000
+                seconds(left)
             ),
-            None => format!("the `{HUB_LEASE}` lease is held by another Hub"),
+            HeldBy::Holder(None) => format!("the `{HUB_LEASE}` lease is held by another Hub"),
+            HeldBy::Members { fresh, waits } => {
+                let mut said = Vec::new();
+                if !fresh.is_empty() {
+                    said.push(format!(
+                        "the database is in use by the nodes {}: stop their Hubs first",
+                        named(&fresh)
+                    ));
+                }
+                if !waits.is_empty() {
+                    let longest = waits.iter().map(|(_, left)| *left).max().unwrap_or(0);
+                    let names: Vec<String> = waits.into_iter().map(|(name, _)| name).collect();
+                    said.push(format!(
+                        "the nodes {} went silent and may still serve sessions and run jobs: \
+                         {} s more must pass",
+                        named(&names),
+                        seconds(longest)
+                    ));
+                }
+                said.join("; ")
+            }
         })
     }
 }

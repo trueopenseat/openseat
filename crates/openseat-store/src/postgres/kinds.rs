@@ -6,8 +6,8 @@
 //! fails for a write method that this table leaves out.
 
 use super::{
-    accounts, backends, events, hub_socket, images, integrations, leases, providers, rebuilds,
-    remains, runs, saml, schedules, sessions, spaces,
+    accounts, backends, events, hub_socket, images, integrations, leases, members, providers,
+    rebuilds, remains, runs, saml, schedules, sessions, spaces,
 };
 
 /// How a transaction keeps its decision at READ COMMITTED (§1, P8).
@@ -178,6 +178,28 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Guard::First(leases::RELEASE_LEASE),
     ),
     ("mark_left", Kind::R, Guard::First(leases::MARK_LEFT)),
+    ("hold_lease", Kind::C, Guard::First(leases::PLACE_LEASE)),
+    ("drop_lease", Kind::R, Guard::First(leases::DROP_LEASE)),
+    // members.rs: a member's state is changed under the member's lock
+    // alone; a join and an activation under the schema's first (C81,
+    // C82, C104).
+    ("join_member", Kind::K, Guard::Advisory("schema")),
+    ("activate_member", Kind::K, Guard::Advisory("schema")),
+    ("witness_member", Kind::K, Guard::Advisory("member")),
+    ("beat", Kind::R, Guard::First(members::BEAT)),
+    ("drain_member", Kind::K, Guard::Advisory("member")),
+    ("declare_gone", Kind::K, Guard::Advisory("member")),
+    (
+        "clean_member",
+        Kind::O,
+        Guard::First(members::LOCK_UNCLEANED),
+    ),
+    ("leave_member", Kind::K, Guard::Advisory("member")),
+    (
+        "delete_ended_members",
+        Kind::N,
+        Guard::First(members::DELETE_ENDED),
+    ),
     // events.rs
     (
         "insert_events",

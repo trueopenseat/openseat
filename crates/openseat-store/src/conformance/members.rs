@@ -1,0 +1,960 @@
+//! The members of a cluster, their leases, the succession and the
+//! janitor's act (stage 5, piece 5.2a1).
+//!
+//! The cases at the top hold on every database. Those under "Several
+//! members" need two members that are not ended at once, which only a
+//! database that several Hubs use can have; the case under "One Hub on
+//! its database" says what a database of one Hub does in their place.
+
+use super::runs::{job_plan, run};
+use super::{T0, bundle, deployment, space, user, version};
+use crate::model::{
+    Beaten, DeploymentState, EndedWhy, HostMark, JoinRefused, JoinRule, Joined, LeaseHeld, Leased,
+    Member, MemberActivated, MemberState, NewMember, NodeId, Release, Run, SpaceKind,
+};
+use crate::repo::{Store, StoreError};
+use openseat_types::api::runs::RunState;
+use openseat_types::{ErrorCode, Fault};
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+/// A day, in ms: how long an ended row is kept.
+const DAY: i64 = 24 * 60 * 60 * 1000;
+
+/// A member to join as, with the serial 7.
+pub fn new_member(name: &str) -> NewMember {
+    NewMember {
+        id: NodeId::new(),
+        name: name.to_owned(),
+        release: Release {
+            text: "1.7.0".to_owned(),
+            serial: 7,
+        },
+        platform: "linux-x86_64".to_owned(),
+        fingerprints: BTreeMap::from([
+            ("definitions".to_owned(), "sha256:aaaa".to_owned()),
+            ("settings".to_owned(), "sha256:bbbb".to_owned()),
+        ]),
+        host: HostMark {
+            boot_id: "6f1c9a52-0d0b-4f0e-9c1d-0a4b8a2f6f10".to_owned(),
+            lock_dev: 64_769,
+            lock_ino: 1_310_723,
+            pid: 4711,
+            process_started: 123_456_789,
+        },
+        proof: "sha256:cccc".to_owned(),
+    }
+}
+
+/// The rule of a node that joins beside others, with a node timeout of
+/// 30 s.
+pub fn rule() -> JoinRule {
+    JoinRule {
+        node_timeout: Duration::from_secs(30),
+        alone: false,
+        succeeds: None,
+    }
+}
+
+/// Joins as a new member named `name`.
+pub async fn joined<S: Store>(store: &S, name: &str) -> Member {
+    match store.join_member(&new_member(name), &rule()).await.unwrap() {
+        Joined::Member(member) => *member,
+        Joined::Refused(why) => panic!("the join of `{name}` was refused: {why:?}"),
+    }
+}
+
+async fn stored<S: Store>(store: &S, id: &NodeId) -> Member {
+    store.member(id).await.unwrap().expect("the member's row")
+}
+
+async fn beat_of<S: Store>(store: &S, id: &NodeId) -> Option<i64> {
+    store
+        .members()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(member, _)| member.id == *id)
+        .and_then(|(_, beat)| beat.map(|beat| beat.beat_at))
+}
+
+async fn lease<S: Store>(store: &S, name: &str, node: &NodeId) -> LeaseHeld {
+    match store
+        .hold_lease(name, node, Duration::from_secs(60))
+        .await
+        .unwrap()
+    {
+        Leased::Held(held) => held,
+        other => panic!("the lease `{name}` was not given: {other:?}"),
+    }
+}
+
+/// Lets the clock that times the rows go on by at least a millisecond.
+async fn a_moment() {
+    tokio::time::sleep(Duration::from_millis(5)).await;
+}
+
+/// What a member leaves in other tables: a job space with a version, and
+/// who owns it.
+struct World {
+    ada: crate::model::User,
+    one: crate::model::Version,
+}
+
+async fn world<S: Store>(store: &S, name: &str) -> World {
+    let ada = match store.user_by_name("ada").await.unwrap() {
+        Some(ada) => ada,
+        None => {
+            let ada = user("ada");
+            store.insert_user(&ada).await.unwrap();
+            ada
+        }
+    };
+    let mut report = space(name, &ada);
+    report.kind = SpaceKind::Job;
+    report.content_type = "quarto".to_owned();
+    store.insert_space(&report).await.unwrap();
+    let files = bundle(&report, "sha256:aaaa");
+    store.insert_bundle(&files).await.unwrap();
+    let mut one = version(&files);
+    one.plan = job_plan();
+    let one = store.insert_version(&one).await.unwrap();
+    World { ada, one }
+}
+
+/// A run of `w` that names the member `node`, queued or running.
+async fn run_of<S: Store>(store: &S, w: &World, node: &NodeId, running: bool) -> Run {
+    let mut row = run(&w.one, &w.ada);
+    row.node_id = node.as_str().to_owned();
+    store.insert_run(&row).await.unwrap();
+    if !running {
+        return row;
+    }
+    row.state = RunState::Running;
+    row.started_at = Some(T0 + 1);
+    store.update_run(&row, RunState::Queued).await.unwrap()
+}
+
+/// An unfinished deployment in the space of `w` that names `node`.
+async fn deployment_of<S: Store>(store: &S, w: &World, node: &NodeId) -> crate::model::Deployment {
+    let files = store
+        .bundle(w.one.bundle_id)
+        .await
+        .unwrap()
+        .expect("the bundle");
+    let mut row = deployment(&files, &w.ada);
+    row.node_id = node.as_str().to_owned();
+    store.lock_space(&row).await.unwrap();
+    row
+}
+
+// ---------------------------------------------------------------------
+// On every database.
+
+/// One member, from its join to its orderly stop.
+pub async fn one_member_from_join_to_leave<S: Store>(store: &S) {
+    assert!(store.members().await.unwrap().is_empty());
+    let before = store.database_now().await.unwrap();
+    let new = new_member("alpha");
+    let Joined::Member(member) = store.join_member(&new, &rule()).await.unwrap() else {
+        panic!("the first member joins");
+    };
+    let after = store.database_now().await.unwrap();
+    assert_eq!(member.id, new.id);
+    assert_eq!(member.name, "alpha");
+    assert_eq!(member.release, new.release);
+    assert_eq!(member.platform, new.platform);
+    assert_eq!(member.fingerprints, new.fingerprints);
+    assert_eq!(member.host, new.host);
+    assert_eq!(member.proof, new.proof);
+    assert_eq!(member.state, MemberState::Joining);
+    assert!((before..=after).contains(&member.created_at));
+    assert_eq!(member.seen_by, None);
+    assert_eq!(member.ended_at, None);
+    assert_eq!(member.ended_why, None);
+    assert_eq!(member.cleaned_at, None);
+    assert_eq!(stored(store, &new.id).await, *member);
+    // A join sent again finds its own row, and makes no second one.
+    assert_eq!(
+        store.join_member(&new, &rule()).await.unwrap(),
+        Joined::Member(member.clone())
+    );
+    assert_eq!(store.members().await.unwrap().len(), 1);
+    let named = store.members_named("alpha").await.unwrap();
+    assert_eq!(named.len(), 1);
+    assert_eq!(named[0].0, *member);
+    assert!(store.members_named("beta").await.unwrap().is_empty());
+    assert_eq!(
+        store.unseen_members().await.unwrap(),
+        vec![(*member).clone()]
+    );
+
+    // The first member has nobody to ask: it becomes active unseen.
+    assert_eq!(
+        store.activate_member(&new.id).await.unwrap(),
+        MemberActivated::Yes
+    );
+    assert_eq!(stored(store, &new.id).await.state, MemberState::Active);
+    assert_eq!(
+        store.activate_member(&new.id).await.unwrap(),
+        MemberActivated::Yes
+    );
+    assert!(store.unseen_members().await.unwrap().is_empty());
+
+    // The heartbeat says the state and the database's time.
+    let before = store.database_now().await.unwrap();
+    let Beaten::Is(state, at) = store.beat(&new.id, Some("published")).await.unwrap() else {
+        panic!("a member that is not ended beats");
+    };
+    let after = store.database_now().await.unwrap();
+    assert_eq!(state, MemberState::Active);
+    assert!((before..=after).contains(&at));
+    let (_, beat) = store.members().await.unwrap().remove(0);
+    let beat = beat.expect("the heartbeat's row");
+    assert_eq!(beat.node_id, new.id);
+    assert_eq!(beat.beat_at, at);
+    assert_eq!(beat.published.as_deref(), Some("published"));
+    // A heartbeat that publishes nothing keeps what was published.
+    store.beat(&new.id, None).await.unwrap();
+    let (_, beat) = store.members().await.unwrap().remove(0);
+    assert_eq!(beat.unwrap().published.as_deref(), Some("published"));
+
+    // The orderly stop, with nothing running.
+    assert!(store.leave_member(&new.id, false).await.unwrap());
+    let left = stored(store, &new.id).await;
+    assert_eq!(left.state, MemberState::Left);
+    assert_eq!(left.ended_why, Some(EndedWhy::Stopped));
+    assert!(left.ended_at.is_some());
+    assert!(left.last_beat_at.is_some(), "the last heartbeat is kept");
+    assert_eq!(left.cleaned_at, left.ended_at, "nothing is left to clean");
+    assert_eq!(beat_of(store, &new.id).await, None, "the beat row is gone");
+    // Ended is for ever.
+    assert!(!store.leave_member(&new.id, false).await.unwrap());
+    assert!(!store.leave_member(&new.id, true).await.unwrap());
+    assert_eq!(store.beat(&new.id, None).await.unwrap(), Beaten::Gone);
+    assert_eq!(
+        store.activate_member(&new.id).await.unwrap(),
+        MemberActivated::Ended
+    );
+    assert!(!store.drain_member(&new.id, None).await.unwrap());
+    assert_eq!(
+        store.join_member(&new, &rule()).await.unwrap(),
+        Joined::Refused(JoinRefused::Changed)
+    );
+    assert_eq!(stored(store, &new.id).await, left);
+    // A member that does not exist.
+    let nobody = NodeId::new();
+    assert_eq!(store.member(&nobody).await.unwrap(), None);
+    assert_eq!(store.beat(&nobody, None).await.unwrap(), Beaten::Gone);
+    assert_eq!(
+        store.activate_member(&nobody).await.unwrap(),
+        MemberActivated::Ended
+    );
+    assert!(!store.leave_member(&nobody, true).await.unwrap());
+}
+
+/// A host mark whose numbers are above the largest signed integer is
+/// stored and read back equal.
+pub async fn a_host_mark_above_the_signed_range<S: Store>(store: &S) {
+    let mut new = new_member("alpha");
+    new.host = HostMark {
+        boot_id: "b".repeat(36),
+        lock_dev: u64::MAX,
+        lock_ino: u64::MAX - 1,
+        pid: u32::MAX,
+        process_started: (1 << 63) + 17,
+    };
+    new.release.serial = u32::MAX;
+    let Joined::Member(member) = store.join_member(&new, &rule()).await.unwrap() else {
+        panic!("the member joins");
+    };
+    assert_eq!(member.host, new.host);
+    assert_eq!(stored(store, &new.id).await.host, new.host);
+    assert_eq!(stored(store, &new.id).await.release, new.release);
+    let (listed, _) = store.members().await.unwrap().remove(0);
+    assert_eq!(listed.host, new.host);
+}
+
+/// `drain_member`, and `leave_member` in its two forms.
+pub async fn draining_and_leaving<S: Store>(store: &S) {
+    let alpha = joined(store, "alpha").await;
+    // Only an active member drains.
+    assert!(!store.drain_member(&alpha.id, Some(T0)).await.unwrap());
+    assert_eq!(stored(store, &alpha.id).await.state, MemberState::Joining);
+    store.activate_member(&alpha.id).await.unwrap();
+    assert!(store.drain_member(&alpha.id, Some(T0 + 9)).await.unwrap());
+    let draining = stored(store, &alpha.id).await;
+    assert_eq!(draining.state, MemberState::Draining);
+    assert_eq!(draining.drain_deadline, Some(T0 + 9));
+    assert!(!store.drain_member(&alpha.id, Some(T0 + 99)).await.unwrap());
+    assert_eq!(stored(store, &alpha.id).await, draining);
+    assert_eq!(
+        store.activate_member(&alpha.id).await.unwrap(),
+        MemberActivated::Yes
+    );
+    assert_eq!(stored(store, &alpha.id).await.state, MemberState::Draining);
+    assert_eq!(
+        store.beat(&alpha.id, None).await.unwrap(),
+        Beaten::Is(
+            MemberState::Draining,
+            beat_of(store, &alpha.id).await.unwrap()
+        )
+    );
+
+    // While a run names the member it does not leave as stopped.
+    let w = world(store, "report").await;
+    let queued = run_of(store, &w, &alpha.id, false).await;
+    assert!(!store.leave_member(&alpha.id, false).await.unwrap());
+    assert_eq!(stored(store, &alpha.id).await.state, MemberState::Draining);
+    assert!(beat_of(store, &alpha.id).await.is_some());
+    // With something running it leaves as `stopped_running`, and is not
+    // cleaned.
+    assert!(store.leave_member(&alpha.id, true).await.unwrap());
+    let left = stored(store, &alpha.id).await;
+    assert_eq!(left.state, MemberState::Left);
+    assert_eq!(left.ended_why, Some(EndedWhy::StoppedRunning));
+    assert_eq!(left.cleaned_at, None);
+    assert!(left.last_beat_at.is_some());
+    assert_eq!(beat_of(store, &alpha.id).await, None);
+    assert_eq!(
+        store.run(queued.id).await.unwrap().unwrap().node_id,
+        alpha.id.as_str(),
+        "leaving touches no other table"
+    );
+    // It is to be cleaned only once its last heartbeat is older than the
+    // node timeout.
+    a_moment().await;
+    assert!(
+        store
+            .uncleaned_members(Duration::from_secs(3600))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store.uncleaned_members(Duration::ZERO).await.unwrap(),
+        vec![alpha.id.clone()]
+    );
+
+    // A deployment keeps a member from leaving as stopped too.
+    let beta = joined(store, "beta").await;
+    let other = world(store, "other").await;
+    deployment_of(store, &other, &beta.id).await;
+    assert!(!store.leave_member(&beta.id, false).await.unwrap());
+    assert_eq!(stored(store, &beta.id).await.state, MemberState::Joining);
+}
+
+/// The succession, by `join_member` with `succeeds`.
+pub async fn the_succession<S: Store>(store: &S) {
+    let earlier = joined(store, "alpha").await;
+    store.activate_member(&earlier.id).await.unwrap();
+    let Beaten::Is(_, last_beat) = store.beat(&earlier.id, None).await.unwrap() else {
+        panic!("the member beats");
+    };
+    let w = world(store, "report").await;
+    let running = run_of(store, &w, &earlier.id, true).await;
+    let queued = run_of(store, &w, &earlier.id, false).await;
+    let interrupted = deployment_of(store, &w, &earlier.id).await;
+    // A deployment that did activate its version is not failed (C57(4)).
+    let done = world(store, "done").await;
+    let mut activated = deployment_of(store, &done, &earlier.id).await;
+    activated.version_id = Some(done.one.id);
+    activated.state = DeploymentState::Activating;
+    let activated = store
+        .update_deployment(&activated, DeploymentState::Queued)
+        .await
+        .unwrap();
+    let mut serving = store.space(done.one.space_id).await.unwrap().unwrap();
+    serving.active_version_id = Some(done.one.id);
+    store.update_space(&serving).await.unwrap();
+
+    a_moment().await;
+    let mut new = new_member("alpha");
+    new.host.pid = 4712;
+    let succeeding = JoinRule {
+        succeeds: Some(earlier.id.clone()),
+        ..rule()
+    };
+    let Joined::Member(successor) = store.join_member(&new, &succeeding).await.unwrap() else {
+        panic!("the successor joins");
+    };
+    assert_eq!(successor.state, MemberState::Joining);
+    let ended = stored(store, &earlier.id).await;
+    assert_eq!(ended.state, MemberState::Gone);
+    assert_eq!(ended.ended_why, Some(EndedWhy::Succeeded));
+    assert_eq!(ended.last_beat_at, Some(last_beat));
+    assert_eq!(ended.cleaned_at, ended.ended_at);
+    assert!(ended.ended_at.is_some());
+    assert_eq!(beat_of(store, &earlier.id).await, None);
+    // Its running runs name the new member; a queued one is no one's yet.
+    let moved = store.run(running.id).await.unwrap().unwrap();
+    assert_eq!(moved.node_id, new.id.as_str());
+    assert_eq!(moved.state, RunState::Running);
+    assert_eq!(moved.revision, running.revision + 1);
+    assert_eq!(
+        store.run(queued.id).await.unwrap().unwrap().node_id,
+        earlier.id.as_str()
+    );
+    // Its unfinished deployments are ended.
+    let failed = store.deployment(interrupted.id).await.unwrap().unwrap();
+    assert_eq!(failed.state, DeploymentState::Failed);
+    assert_eq!(failed.error_code, Some(ErrorCode::DeployInterrupted));
+    assert_eq!(failed.fault, Some(Fault::Hub));
+    assert!(failed.finished_at.is_some());
+    let late = store.deployment(activated.id).await.unwrap().unwrap();
+    assert_eq!(late.state, DeploymentState::Succeeded);
+    assert_eq!(late.error_code, None);
+    assert!(
+        store
+            .list_unfinished_deployments()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Nothing is left for a janitor.
+    assert!(
+        store
+            .uncleaned_members(Duration::ZERO)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // A row that is ended cannot be succeeded: nothing is written.
+    let late = new_member("gamma");
+    assert_eq!(
+        store.join_member(&late, &succeeding).await.unwrap(),
+        Joined::Refused(JoinRefused::Changed)
+    );
+    assert_eq!(store.member(&late.id).await.unwrap(), None);
+    let nobody = JoinRule {
+        succeeds: Some(NodeId::new()),
+        ..rule()
+    };
+    assert_eq!(
+        store.join_member(&late, &nobody).await.unwrap(),
+        Joined::Refused(JoinRefused::Changed)
+    );
+    assert_eq!(store.member(&late.id).await.unwrap(), None);
+
+    // A member that left while something ran can be succeeded until it
+    // is cleaned (C111).
+    let going = run_of(store, &w, &new.id, true).await;
+    assert!(store.leave_member(&new.id, true).await.unwrap());
+    let third = new_member("alpha");
+    let after_stop = JoinRule {
+        succeeds: Some(new.id.clone()),
+        ..rule()
+    };
+    let Joined::Member(third) = store.join_member(&third, &after_stop).await.unwrap() else {
+        panic!("a member that left running is succeeded");
+    };
+    let ended = stored(store, &new.id).await;
+    assert_eq!(ended.state, MemberState::Gone);
+    assert_eq!(ended.ended_why, Some(EndedWhy::Succeeded));
+    assert!(ended.cleaned_at.is_some());
+    assert_eq!(
+        store.run(going.id).await.unwrap().unwrap().node_id,
+        third.id.as_str()
+    );
+    assert_eq!(
+        store.run(running.id).await.unwrap().unwrap().node_id,
+        third.id.as_str()
+    );
+}
+
+/// `hold_lease` and `drop_lease`, with one member at a time.
+pub async fn leases_of_members<S: Store>(store: &S) {
+    let alpha = joined(store, "alpha").await;
+    // The leases of commands are no member's to hold.
+    for reserved in crate::model::RESERVED_LEASES {
+        assert!(matches!(
+            store
+                .hold_lease(reserved, &alpha.id, Duration::from_secs(60))
+                .await,
+            Err(StoreError::Invalid(_))
+        ));
+    }
+    let nobody = NodeId::new();
+    assert_eq!(
+        store
+            .hold_lease("janitor", &nobody, Duration::from_secs(60))
+            .await
+            .unwrap(),
+        Leased::NotAMember
+    );
+    let first = lease(store, "janitor", &alpha.id).await;
+    assert_eq!(first.name, "janitor");
+    assert_eq!(first.holder, alpha.id);
+    // A renewal keeps the fencing number.
+    assert_eq!(lease(store, "janitor", &alpha.id).await, first);
+    // Another lease has a number of its own.
+    let scheduler = lease(store, "scheduler", &alpha.id).await;
+    assert_eq!(scheduler.name, "scheduler");
+    // Dropped and held again by the same member: its own still.
+    store.drop_lease(&first).await.unwrap();
+    store.drop_lease(&first).await.unwrap();
+    assert_eq!(lease(store, "janitor", &alpha.id).await, first);
+
+    // An ended member holds nothing, and what it held is free at once.
+    assert!(store.leave_member(&alpha.id, false).await.unwrap());
+    assert_eq!(
+        store
+            .hold_lease("janitor", &alpha.id, Duration::from_secs(60))
+            .await
+            .unwrap(),
+        Leased::NotAMember
+    );
+    let beta = joined(store, "beta").await;
+    let second = lease(store, "janitor", &beta.id).await;
+    assert_eq!(second.holder, beta.id);
+    assert_eq!(second.fencing, first.fencing + 1, "a new holder: the next");
+    assert_eq!(lease(store, "janitor", &beta.id).await, second);
+    // Dropping a lease that is another's changes nothing.
+    store.drop_lease(&first).await.unwrap();
+    assert_eq!(lease(store, "janitor", &beta.id).await, second);
+}
+
+// ---------------------------------------------------------------------
+// Several members.
+
+/// A member joins, is seen, becomes active, beats, is declared gone, is
+/// cleaned, and its ended row is removed a day later and not before.
+pub async fn a_member_is_seen_declared_gone_and_cleaned<S: Store>(store: &S) {
+    let alpha = joined(store, "alpha").await;
+    assert_eq!(
+        store.activate_member(&alpha.id).await.unwrap(),
+        MemberActivated::Yes
+    );
+    let beta = joined(store, "beta").await;
+    a_moment().await;
+    let gamma = joined(store, "gamma").await;
+    assert_eq!(
+        store.unseen_members().await.unwrap(),
+        vec![beta.clone(), gamma.clone()]
+    );
+    // While another member is active, a member must be seen by one.
+    assert_eq!(
+        store.activate_member(&beta.id).await.unwrap(),
+        MemberActivated::NotSeen
+    );
+    assert_eq!(stored(store, &beta.id).await.state, MemberState::Joining);
+    // A member that is not active is no witness.
+    assert!(!store.witness_member(&beta.id, &gamma.id).await.unwrap());
+    assert!(!store.witness_member(&beta.id, &beta.id).await.unwrap());
+    assert!(
+        !store
+            .witness_member(&beta.id, &NodeId::new())
+            .await
+            .unwrap()
+    );
+    assert_eq!(stored(store, &beta.id).await.seen_by, None);
+    assert_eq!(
+        store.activate_member(&beta.id).await.unwrap(),
+        MemberActivated::NotSeen
+    );
+    assert!(store.witness_member(&beta.id, &alpha.id).await.unwrap());
+    assert_eq!(
+        stored(store, &beta.id).await.seen_by,
+        Some(alpha.id.clone())
+    );
+    // The first witness stays.
+    assert!(!store.witness_member(&beta.id, &alpha.id).await.unwrap());
+    assert_eq!(store.unseen_members().await.unwrap(), vec![gamma.clone()]);
+    assert_eq!(
+        store.activate_member(&beta.id).await.unwrap(),
+        MemberActivated::Yes
+    );
+    assert_eq!(stored(store, &beta.id).await.state, MemberState::Active);
+    // An active member is not witnessed again.
+    assert!(!store.witness_member(&beta.id, &alpha.id).await.unwrap());
+
+    let Beaten::Is(MemberState::Active, beat_at) = store.beat(&beta.id, None).await.unwrap() else {
+        panic!("an active member beats");
+    };
+    assert_eq!(beat_of(store, &beta.id).await, Some(beat_at));
+    let w = world(store, "report").await;
+    let running = run_of(store, &w, &beta.id, true).await;
+    let interrupted = deployment_of(store, &w, &beta.id).await;
+
+    // The janitor's lease; another member asks and is told who has it.
+    let janitor = lease(store, "janitor", &alpha.id).await;
+    assert_eq!(
+        store
+            .hold_lease("janitor", &beta.id, Duration::from_secs(60))
+            .await
+            .unwrap(),
+        Leased::Other(alpha.id.clone())
+    );
+    let events_before = store.list_events(None, None, 100).await.unwrap().len();
+
+    // Declared with an older heartbeat than the row has: nothing.
+    assert!(
+        !store
+            .declare_gone(&beta.id, beat_at - 1, &janitor)
+            .await
+            .unwrap()
+    );
+    // Declared without the lease: nothing.
+    let not_held = LeaseHeld {
+        fencing: janitor.fencing + 1,
+        ..janitor.clone()
+    };
+    assert!(
+        !store
+            .declare_gone(&beta.id, beat_at, &not_held)
+            .await
+            .unwrap()
+    );
+    let not_the_holder = LeaseHeld {
+        holder: gamma.id.clone(),
+        ..janitor.clone()
+    };
+    assert!(
+        !store
+            .declare_gone(&beta.id, beat_at, &not_the_holder)
+            .await
+            .unwrap()
+    );
+    assert_eq!(stored(store, &beta.id).await.state, MemberState::Active);
+    assert_eq!(beat_of(store, &beta.id).await, Some(beat_at));
+    assert!(
+        store
+            .uncleaned_members(Duration::ZERO)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Declared: the member's two rows change, and nothing else.
+    assert!(
+        store
+            .declare_gone(&beta.id, beat_at, &janitor)
+            .await
+            .unwrap()
+    );
+    let gone = stored(store, &beta.id).await;
+    assert_eq!(gone.state, MemberState::Gone);
+    assert_eq!(gone.ended_why, Some(EndedWhy::Silent));
+    assert_eq!(gone.last_beat_at, Some(beat_at));
+    assert_eq!(gone.cleaned_at, None);
+    assert!(gone.ended_at.is_some());
+    assert_eq!(beat_of(store, &beta.id).await, None);
+    assert_eq!(
+        store.run(running.id).await.unwrap().unwrap(),
+        running,
+        "the declaration touches no run"
+    );
+    assert_eq!(
+        store
+            .deployment(interrupted.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        DeploymentState::Queued,
+        "the declaration touches no deployment"
+    );
+    assert_eq!(
+        store.list_events(None, None, 100).await.unwrap().len(),
+        events_before
+    );
+    // Declared once.
+    assert!(
+        !store
+            .declare_gone(&beta.id, beat_at, &janitor)
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.beat(&beta.id, None).await.unwrap(), Beaten::Gone);
+    assert_eq!(
+        store
+            .uncleaned_members(Duration::from_secs(30))
+            .await
+            .unwrap(),
+        vec![beta.id.clone()]
+    );
+
+    // Cleaned, by another holder of the lease than the one that declared.
+    assert!(store.witness_member(&gamma.id, &alpha.id).await.unwrap());
+    assert_eq!(
+        store.activate_member(&gamma.id).await.unwrap(),
+        MemberActivated::Yes
+    );
+    store.drop_lease(&janitor).await.unwrap();
+    let next = lease(store, "janitor", &gamma.id).await;
+    assert_eq!(next.fencing, janitor.fencing + 1);
+    // The earlier holder cleans nothing.
+    assert!(matches!(
+        store.clean_member(&beta.id, &janitor).await,
+        Err(StoreError::Unavailable(_))
+    ));
+    assert_eq!(stored(store, &beta.id).await.cleaned_at, None);
+    let report = store
+        .clean_member(&beta.id, &next)
+        .await
+        .unwrap()
+        .expect("the member is cleaned");
+    assert_eq!(report.deployments_failed, 1);
+    let cleaned = stored(store, &beta.id).await;
+    assert!(cleaned.cleaned_at.is_some());
+    assert_eq!(cleaned.last_beat_at, Some(beat_at));
+    let failed = store.deployment(interrupted.id).await.unwrap().unwrap();
+    assert_eq!(failed.state, DeploymentState::Failed);
+    assert_eq!(failed.error_code, Some(ErrorCode::DeployInterrupted));
+    assert_eq!(failed.fault, Some(Fault::Hub));
+    // `node.gone` is recorded once, however often the cleaning is called.
+    let gone_events = |events: Vec<openseat_types::event::Event>| {
+        events
+            .into_iter()
+            .filter(|event| event.kind == "node.gone")
+            .collect::<Vec<_>>()
+    };
+    let recorded = gone_events(store.list_events(None, None, 100).await.unwrap());
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].detail["node"], beta.id.as_str());
+    assert_eq!(recorded[0].detail["name"], "beta");
+    assert_eq!(recorded[0].detail["deployments_failed"], 1);
+    assert_eq!(store.clean_member(&beta.id, &next).await.unwrap(), None);
+    assert_eq!(store.clean_member(&alpha.id, &next).await.unwrap(), None);
+    assert_eq!(stored(store, &beta.id).await, cleaned);
+    assert_eq!(
+        gone_events(store.list_events(None, None, 100).await.unwrap()).len(),
+        1
+    );
+    assert!(
+        store
+            .uncleaned_members(Duration::ZERO)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Its ended row is removed a day after it ended and not before, and
+    // not while an unfinished run names it.
+    let ended_at = cleaned.ended_at.unwrap();
+    assert!(matches!(
+        store.delete_ended_members(ended_at + 1, &janitor).await,
+        Err(StoreError::Unavailable(_))
+    ));
+    assert_eq!(
+        store.delete_ended_members(ended_at, &next).await.unwrap(),
+        0,
+        "not before"
+    );
+    assert_eq!(
+        store
+            .delete_ended_members(ended_at + 1, &next)
+            .await
+            .unwrap(),
+        0,
+        "a run still names it"
+    );
+    let mut over = store.run(running.id).await.unwrap().unwrap();
+    over.state = RunState::Lost;
+    over.finished_at = Some(T0 + DAY);
+    store.update_run(&over, RunState::Running).await.unwrap();
+    assert_eq!(
+        store
+            .delete_ended_members(ended_at + 1, &next)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(store.member(&beta.id).await.unwrap(), None);
+    assert_eq!(store.members().await.unwrap().len(), 2);
+}
+
+/// `join_member`, each step of its order.
+pub async fn joining_beside_other_members<S: Store>(store: &S) {
+    let alpha = joined(store, "alpha").await;
+    let Beaten::Is(_, alpha_beat) = store.beat(&alpha.id, None).await.unwrap() else {
+        panic!("the member beats");
+    };
+    // A second member of a name whose heartbeat is fresh.
+    let second = new_member("alpha");
+    let Joined::Refused(JoinRefused::NameHeld(holder, beat)) =
+        store.join_member(&second, &rule()).await.unwrap()
+    else {
+        panic!("the name is held");
+    };
+    assert_eq!(holder.id, alpha.id);
+    assert_eq!(beat.beat_at, alpha_beat);
+    assert_eq!(store.member(&second.id).await.unwrap(), None);
+    assert_eq!(stored(store, &alpha.id).await.state, MemberState::Joining);
+
+    // With the rule "alone", a member of another name with a fresh
+    // heartbeat keeps the node out, and nothing is written.
+    let beta = new_member("beta");
+    let alone = JoinRule {
+        alone: true,
+        ..rule()
+    };
+    let Joined::Refused(JoinRefused::NotAlone(other)) =
+        store.join_member(&beta, &alone).await.unwrap()
+    else {
+        panic!("the node is not alone");
+    };
+    assert_eq!(other.id, alpha.id);
+    assert_eq!(store.member(&beta.id).await.unwrap(), None);
+    assert_eq!(store.members().await.unwrap().len(), 1);
+    // Without it, the node joins beside the other.
+    let Joined::Member(beta) = store.join_member(&beta, &rule()).await.unwrap() else {
+        panic!("a member of another name joins");
+    };
+    assert!(beat_of(store, &beta.id).await.is_some());
+
+    // No member more than one release away.
+    for (serial, refused) in [
+        (9, Some(JoinRefused::Behind { serial: 7 })),
+        (5, Some(JoinRefused::Ahead { serial: 7 })),
+        (8, None),
+        (10, Some(JoinRefused::Behind { serial: 7 })),
+        (6, Some(JoinRefused::Ahead { serial: 8 })),
+    ] {
+        let mut new = new_member(&format!("serial-{serial}"));
+        new.release.serial = serial;
+        let answer = store.join_member(&new, &rule()).await.unwrap();
+        match refused {
+            Some(why) => {
+                assert_eq!(answer, Joined::Refused(why), "{serial}");
+                assert_eq!(store.member(&new.id).await.unwrap(), None);
+            }
+            None => assert!(matches!(answer, Joined::Member(_)), "{serial}"),
+        }
+    }
+
+    // With a heartbeat older than the node timeout, the earlier row of
+    // the name is ended as silent in the joining transaction, with its
+    // last heartbeat, and the join succeeds. A member of another name is
+    // left alone.
+    a_moment().await;
+    let stale = JoinRule {
+        node_timeout: Duration::ZERO,
+        ..rule()
+    };
+    let Joined::Member(again) = store.join_member(&second, &stale).await.unwrap() else {
+        panic!("a stale row of the name is ended");
+    };
+    assert_eq!(again.id, second.id);
+    let ended = stored(store, &alpha.id).await;
+    assert_eq!(ended.state, MemberState::Gone);
+    assert_eq!(ended.ended_why, Some(EndedWhy::Silent));
+    assert_eq!(ended.last_beat_at, Some(alpha_beat));
+    assert_eq!(ended.cleaned_at, None, "a janitor cleans it");
+    assert_eq!(beat_of(store, &alpha.id).await, None);
+    assert_eq!(stored(store, &beta.id).await.state, MemberState::Joining);
+    assert_eq!(
+        store
+            .uncleaned_members(Duration::from_secs(30))
+            .await
+            .unwrap(),
+        vec![alpha.id.clone()]
+    );
+
+    // With "alone", every stale member is ended, whatever its name.
+    a_moment().await;
+    let last = new_member("omega");
+    let alone_and_stale = JoinRule {
+        alone: true,
+        ..stale
+    };
+    let Joined::Member(last) = store.join_member(&last, &alone_and_stale).await.unwrap() else {
+        panic!("the stale members are ended");
+    };
+    for (member, beat) in store.members().await.unwrap() {
+        if member.id == last.id {
+            assert_eq!(member.state, MemberState::Joining);
+            assert!(beat.is_some());
+        } else {
+            assert_eq!(member.state, MemberState::Gone, "{}", member.name);
+            assert_eq!(member.ended_why, Some(EndedWhy::Silent));
+            assert!(member.last_beat_at.is_some());
+            assert_eq!(beat, None);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// One Hub on its database.
+
+/// A database that one Hub uses at a time: a row that is not ended when a
+/// Hub joins belongs to a process that has ended, whatever its name. The
+/// join ends it as silent and cleans it, and never refuses.
+pub async fn one_hub_on_its_database<S: Store>(store: &S) {
+    let alpha = joined(store, "alpha").await;
+    store.activate_member(&alpha.id).await.unwrap();
+    let Beaten::Is(_, beat_at) = store.beat(&alpha.id, None).await.unwrap() else {
+        panic!("the member beats");
+    };
+    let w = world(store, "report").await;
+    let running = run_of(store, &w, &alpha.id, true).await;
+    let interrupted = deployment_of(store, &w, &alpha.id).await;
+
+    // The Hub's name was changed between two starts.
+    let beta = new_member("beta");
+    let alone = JoinRule {
+        alone: true,
+        ..rule()
+    };
+    let Joined::Member(beta) = store.join_member(&beta, &alone).await.unwrap() else {
+        panic!("the join never answers NotAlone here");
+    };
+    let ended = stored(store, &alpha.id).await;
+    assert_eq!(ended.state, MemberState::Gone);
+    assert_eq!(ended.ended_why, Some(EndedWhy::Silent));
+    assert_eq!(ended.last_beat_at, Some(beat_at));
+    assert!(ended.cleaned_at.is_some(), "the join cleans it");
+    assert_eq!(beat_of(store, &alpha.id).await, None);
+    let failed = store.deployment(interrupted.id).await.unwrap().unwrap();
+    assert_eq!(failed.state, DeploymentState::Failed);
+    assert_eq!(failed.error_code, Some(ErrorCode::DeployInterrupted));
+    assert_eq!(
+        store.run(running.id).await.unwrap().unwrap().node_id,
+        alpha.id.as_str(),
+        "without `succeeds` no run is moved"
+    );
+    let gone: Vec<_> = store
+        .list_events(None, None, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "node.gone")
+        .collect();
+    assert_eq!(gone.len(), 1);
+    assert_eq!(gone[0].detail["node"], alpha.id.as_str());
+    assert!(
+        store
+            .uncleaned_members(Duration::ZERO)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // A member of the same name is ended the same way: never NameHeld.
+    store.beat(&beta.id, None).await.unwrap();
+    let again = new_member("beta");
+    let Joined::Member(again) = store.join_member(&again, &rule()).await.unwrap() else {
+        panic!("the join never answers NameHeld here");
+    };
+    assert_eq!(stored(store, &beta.id).await.state, MemberState::Gone);
+    assert_eq!(store.members().await.unwrap().len(), 3);
+
+    // Ended rows are removed by the lease's holder a day after they
+    // ended and not before, and not while an unfinished run names them.
+    let held = lease(store, "janitor", &again.id).await;
+    let beta_ended = stored(store, &beta.id).await.ended_at.unwrap();
+    assert_eq!(
+        store.delete_ended_members(beta_ended, &held).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .delete_ended_members(beta_ended + 1, &held)
+            .await
+            .unwrap(),
+        1,
+        "the row of `beta`; a run names the row of `alpha`"
+    );
+    assert_eq!(store.member(&beta.id).await.unwrap(), None);
+    assert!(store.member(&alpha.id).await.unwrap().is_some());
+}
