@@ -280,6 +280,12 @@ struct Ending {
     /// retried, whatever `retries` says: a second copy of a script must
     /// not start while the first may still go.
     given_up: bool,
+    /// The run ends with a refusal's code and is tried again under the
+    /// job's retries all the same: its backend's kind refused its runtime
+    /// after it started and stopped it (C146(4)), tried again once the
+    /// backend is established again, or the kind refused it before it made
+    /// anything, for a passing state of the host (C147(1)).
+    retried_on_refusal: bool,
 }
 
 impl Ending {
@@ -295,15 +301,17 @@ impl Ending {
             message: Some(message.into()),
             exit_code: None,
             given_up: false,
+            retried_on_refusal: false,
         }
     }
 }
 
 /// Whether a run that ended as `run` is tried again: it failed or was
-/// lost, was not given up, was started by a schedule, the API, the space
-/// itself or a retry, and has attempts left. `retries` is `None` where the
-/// caller never tries again.
-fn will_retry(run: &Run, given_up: bool, retries: Option<u32>) -> bool {
+/// lost, or was refused in a way that is tried again (C146(4), C147(1)),
+/// was not given up, was started by a schedule, the API, the space itself
+/// or a retry, and has attempts left. `retries` is `None` where the caller
+/// never tries again.
+fn will_retry(run: &Run, ending: &Ending, retries: Option<u32>) -> bool {
     let Some(retries) = retries else {
         return false;
     };
@@ -314,10 +322,11 @@ fn will_retry(run: &Run, given_up: bool, retries: Option<u32>) -> bool {
         // (C34).
         RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Refresh => false,
     };
-    !given_up
-        && matches!(run.reason, Some(ErrorCode::RunFailed | ErrorCode::RunLost))
-        && tried_again
-        && run.attempt <= i64::from(retries)
+    let retried = match run.reason {
+        Some(ErrorCode::RunFailed | ErrorCode::RunLost) => true,
+        _ => ending.retried_on_refusal,
+    };
+    !ending.given_up && retried && tried_again && run.attempt <= i64::from(retries)
 }
 
 /// The end of a run that was cancelled while it went, whatever else
@@ -1668,6 +1677,22 @@ impl<S: Store + 'static> Deployer<S> {
                         held.insert(run.variant.clone());
                         continue;
                     }
+                    // A retry waits, queued, while the backend of its
+                    // version refuses the runtime of every run: it is not
+                    // tried again there until the backend is established
+                    // again (C146(4)). Later runs of its variant wait
+                    // behind it.
+                    if run.trigger == RunTrigger::Retry
+                        && let Ok(Some(why)) =
+                            inner.backends.runtime_refusal(budget_of(&context.version))
+                    {
+                        tracing::debug!(
+                            run = %run.id,
+                            "a retry waits while its backend refuses its runtime: {why}"
+                        );
+                        held.insert(run.variant.clone());
+                        continue;
+                    }
                     if room {
                         chosen = Some((at, context));
                         break;
@@ -1885,6 +1910,25 @@ impl<S: Store + 'static> Deployer<S> {
                 }
                 return;
             }
+            // The run started, and its backend's kind then refused its
+            // runtime and stopped it (C146(4)): it has run, so it is
+            // neither lost nor given up. Its end is stored with the
+            // refusal's own code, and only then is it removed; it is tried
+            // again under the job's retries, which wait while the refusal
+            // stands.
+            if openseat_exec::error::started_and_refused(&error) {
+                let ending = Ending {
+                    retried_on_refusal: true,
+                    ..Ending::failed(
+                        ErrorCode::BackendRuntimeRefused,
+                        format!("the run could not go on: {}", error.message),
+                    )
+                };
+                if self.conclude(&run, &context, ending, None).await {
+                    self.remove_run(&target).await;
+                }
+                return;
+            }
             // The unit may exist though the start reported an error, as
             // when the helper made it but its answer did not arrive in
             // time, and it may appear only after a stop found nothing (M3
@@ -1895,8 +1939,9 @@ impl<S: Store + 'static> Deployer<S> {
             // beside it.
             // A refusal of the set of backends (a backend stopped, not
             // configured, none recorded, or lacking a protection it
-            // requires) came before any backend was asked: nothing was
-            // made, and nothing is asked of a backend that is not open.
+            // requires) came before any backend was asked, and a kind's
+            // marked refusal before it made anything (C147(1)): nothing
+            // was made, and nothing is asked of a backend that is not open.
             let refused = openseat_exec::error::refused_before_start(&error);
             let unknown = !made_nothing && !refused;
             if unknown {
@@ -1930,6 +1975,9 @@ impl<S: Store + 'static> Deployer<S> {
             }
             let ending = Ending {
                 given_up: unknown,
+                // A kind's refusal before it made anything is a passing
+                // state of the host: the run is tried again (C147(1)).
+                retried_on_refusal: openseat_exec::error::refused_by_kind_before_start(&error),
                 ..Ending::failed(reason, message)
             };
             if self.conclude(&run, &context, ending, None).await && !refused {
@@ -2675,6 +2723,7 @@ impl<S: Store + 'static> Deployer<S> {
                             message: None,
                             exit_code: code,
                             given_up: false,
+                            retried_on_refusal: false,
                         },
                         None,
                     ),
@@ -2730,6 +2779,7 @@ impl<S: Store + 'static> Deployer<S> {
                                     message: None,
                                     exit_code: code,
                                     given_up: false,
+                                    retried_on_refusal: false,
                                 },
                                 Some(output),
                             ),
@@ -2834,7 +2884,7 @@ impl<S: Store + 'static> Deployer<S> {
                 } else {
                     None
                 },
-                retry: will_retry(&last, ending.given_up, retries).then(|| self.retry_of(&last)),
+                retry: will_retry(&last, &ending, retries).then(|| self.retry_of(&last)),
             };
             match inner.store.end_run(&last, row.state, &writes).await {
                 Ok(ended) => {

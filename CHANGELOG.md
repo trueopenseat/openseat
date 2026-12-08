@@ -8000,6 +8000,87 @@ point; these are the ones of the lease and the work gate.
   no conmon pid and no cgroup when asked to, and can name them late;
   `the_sources_are_tested_only_on_a_container_that_runs` covers both.
 
+### Stage 4, piece 4.3-L: the `podman` job is required (C145(6))
+
+- The `podman` job of `platforms.yml` is required on both hosted
+  architectures: it no longer runs with `continue-on-error`. Its hosted
+  run passed with the neutral suite, the images journey through a Hub
+  (CUJ-C3) and the moves, and a run of the sections IMAGE, NEUTRAL, CUJ
+  and MOVE on a test host with Podman 5.7 passed with nothing failed.
+
+### Stage 4, piece 4.3-L: a neutral form no move explains is named (C147(4))
+
+- `openseat admin status` and `openseat-hub check` name the neutral form
+  `moving/<space>` of a space on a `podman` backend that has no note of
+  a move there and no move under way in the store: every start of that
+  space is refused while it is there, and before, only the start errors
+  pointed at it. The records of the set of backends say whether a move
+  of a space is under way (`Records::move_under_way`: a space of the
+  running or an unsettled rebuild that is `deploying` with a phase);
+  `check`, which reads no moves, names it with that condition.
+
+### Stage 4, piece 4.3-L: a verdict on the sources of liveness stands (C147(5))
+
+- Fixed: of two starts that tested the sources of liveness at once, the
+  later one stored its verdict over the first; a container whose proofs
+  Podman named late could so replace a verdict a running container had
+  just proven, and refuse every later start until the Hub restarted. The
+  verdict stored first now stands, and a start is refused only when the
+  verdict in effect finds no source. (That a look which fails during the
+  bounded wait no longer fails the start came with C146(4).)
+- A run stopped after its runtime was refused says so after the refusal's
+  own text, separated by a semicolon.
+
+### Stage 4, piece 4.3-L: the keep tag is asked for only when missing (C147(2))
+
+- Fixed: every start, run and build on `podman` called the runtime's
+  `tag` while it held one lock of the whole backend, so one slow tag
+  call (Podman's image store busy) held up every start in line. The look
+  at the image every start makes now decides: the tag is added only when
+  the image's tags do not name the installation's. The pass of the keep
+  tags holds its lock for writing; starts hold it for reading, with one
+  lock per image across the tag call.
+- The fake runtime of the tests names the tags added in an image's
+  inspect, and can make the tag call of one image slow.
+
+### Stage 4, piece 4.3-L: refusals before anything was made say so (C147(1), C147(3))
+
+- Fixed: a start, run or build the `podman` kind refused because an
+  image's keep tag could not be added, or because the space's data is in
+  the neutral form or under the note of a move, made no container, but
+  its error did not say so. The runner then counted a unit of unknown
+  state, recorded the run `lost` and never tried it again; the
+  dispatcher counted the instance as ending at its start (toward
+  `space.crash_loop`, and failing a deployment's candidate as the
+  content's fault). The errors now carry the mark of a refusal made
+  before anything was made (`openseat_exec::error::mark_not_started`),
+  read by `refused_before_start`: the runner records the refusal's code,
+  counts no unit, and tries the run again under the job's `retries`;
+  the dispatcher refuses the start without a crash.
+- The refusals of a move tell the owner the space and its state ("in the
+  middle of a move", what the note says); the path of the note or of the
+  neutral form goes to the Hub's log only.
+
+### Stage 4, piece 4.3-L: a run started before its runtime was refused (C146(4))
+
+- A run whose container started before the `podman` kind refused its
+  runtime (no source of liveness, C134(1)) is stopped by the kind, which
+  keeps what it made; the start answers the refusal's own code marked as
+  a run that started and was stopped. The Hub records the run
+  `backend.runtime_refused` (state `failed`), not `lost`, with no unit
+  of unknown state, then removes it. It is tried again under the job's
+  `retries`; the retry waits, queued, while the backend's refusal stands
+  (`Backend::runtime_refusal`, which the `systemd` and `testing` kinds
+  answer `None`), and starts once the backend is established again. A
+  run the kind could not stop is answered without the mark, as a start
+  whose outcome is not known, as before.
+- A look at the started container that fails while the sources are
+  tested decides nothing: the run started, and the next start tests
+  them (it used to fail the start).
+- The fake backend has `RunBehaviour::StartedThenRefused` and
+  `set_runtime_refusal`; the fake runtime of the `podman` tests can fail
+  the n-th look at a running run's container.
+
 ### Stage 4, piece 4.3-L: the review's fixes (C145(3), C145(4))
 
 - What the neutral suite leaves out on `podman` is a fixed list in
@@ -8140,3 +8221,52 @@ point; these are the ones of the lease and the work gate.
   stopped backend. A stopped backend still stops and removes what was
   under way on it, as `docs/configuration.md` says; nothing in the Hub
   changed.
+
+### Stage 5, piece 5.1-D2: changed after the review of the copy back (C61)
+
+- A pending `database_moved` of a copy back is settled only under the
+  lock at the SQLite database's place, by a rerun of `db copy` or a
+  starting Hub on PostgreSQL, so never while the copy that wrote it still
+  runs. A Hub that finds the lock held refuses with
+  `storage.database_in_use` ("the copy still runs"). The copy looks at its
+  lease again before its rename, before it marks the source, and before it
+  removes the marker; a lease lost there stops it with the marker pending
+  (C61(1)).
+- The PostgreSQL database says itself that it was left: once the SQLite
+  file is in place, the copy back writes a row `database-left` into
+  `leases`, which never runs out. A Hub, `backup` and `rotate-keys` refuse
+  such a database with `storage.database_moved`, and `check` says MOVED,
+  from any host and data directory. A settling that finds the copy's file
+  in place writes the mark before it removes the marker. A copy into such a
+  schema is refused, as a schema with rows is (C61(2)).
+  `PgStore::mark_left` (kind R) and `PgStore::left`.
+- A final marker is matched by the installation it names, not by its
+  address: a marker of the first builds (no port, no installation), a
+  changed host or port, a fail-over and a restore under another name
+  start; one naming another installation is refused, and the message
+  names both in full, the port included (C61(3)).
+- `check` reports a pending marker as MOVED, with the command that
+  settles it (C61(4)); `backup` on PostgreSQL now reads the database (its
+  mark and installation) before it writes anything.
+- The new SQLite file is made with mode 0600 and given to the owner of
+  the data directory, whoever runs the command; markers written by root
+  are given to that owner where possible (C61(5)).
+- The copy back reads the data directory's `installation_id` strictly
+  (C61(6)), and puts the file in place with a rename that fails when a
+  file is there (`RENAME_NOREPLACE`, or a hard link where the file system
+  has no such rename) (C61(7)).
+- Only `db copy` and a starting Hub settle a pending marker; `backup`,
+  `rotate-keys` and the other commands refuse it. The pending marker of a
+  copy back names the SHA-256 of the file it made (`sqlite_sha256`): a
+  file at the place is its result only when it is that file (C61(8)).
+- A SQLite database that cannot be opened is said in the store's words,
+  not SQLite's own (C61(9)).
+- Tests (C61(10)): the copy back is stopped as a killed process is, with
+  its lock and lease held; markers of earlier formats and another
+  installation; the race of a Hub started between the lease check and the
+  rename; a lease lost during the copy back; a copy back while a Hub
+  holds the lease; a killed copy settled by a rerun and by a Hub; an older
+  file under a pending marker; a database left, from another data
+  directory; the rename that replaces nothing; the new file's and a
+  marker's owner (as root). Changed statements: a second copy back is
+  now refused by the mark rather than by the file in its way.

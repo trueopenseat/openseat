@@ -1298,6 +1298,169 @@ async fn a_failed_start_that_may_have_made_its_unit_counts_although_a_stop_finds
     );
 }
 
+/// C146(4): a run whose unit started before the backend's kind refused
+/// its runtime has run. The kind stops it, and the run is recorded with the
+/// refusal's own code, not lost, with no unit of unknown state; it is not
+/// tried again on the backend while the refusal stands, and is tried again
+/// under the job's retries once the backend is established again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_whose_runtime_was_refused_after_its_start_is_tried_again_once_established() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "[job]\nretries = 2\n").await;
+    hub.fake
+        .push_run_behaviour(RunBehaviour::StartedThenRefused(
+            "no source of liveness sees the containers".to_owned(),
+        ));
+    hub.fake.set_run_behaviour(RunBehaviour::succeeds(&[]));
+    let first = ended(&hub, request(&hub, space.id).await.id).await;
+    assert_eq!(first.state, RunState::Failed, "{first:?}");
+    assert_eq!(
+        first.reason,
+        Some(ErrorCode::BackendRuntimeRefused),
+        "{first:?}"
+    );
+    let message = first.message.clone().unwrap_or_default();
+    assert!(
+        message.contains("had started, and was stopped"),
+        "{message}"
+    );
+    assert!(!message.contains("not tried again"), "{message}");
+    assert!(
+        hub.store
+            .stray_units(space.id, hub.now())
+            .await
+            .unwrap()
+            .is_empty(),
+        "a run the kind stopped is no unit of unknown state"
+    );
+    // Its end stored, what it made is removed.
+    hub.until("the stopped run to be removed", || async {
+        hub.fake.removed_runs().contains(&first.id)
+    })
+    .await;
+
+    // Tried again under the job's retries, but not while the refusal
+    // stands: its time comes and goes, and it is not started.
+    let retry = runs_of(&hub, space.id, 2).await[0].clone();
+    assert_eq!(retry.trigger, RunTrigger::Retry);
+    assert_eq!(retry.retry_of, Some(first.id));
+    assert_eq!(retry.attempt, 2);
+    hub.clock.advance(Duration::from_secs(120));
+    for _ in 0..20 {
+        tick(&hub).await;
+    }
+    assert_eq!(
+        hub.deployer.run(retry.id).await.unwrap().state,
+        RunState::Queued
+    );
+    assert!(
+        !hub.fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::StartRun { run } if *run == retry.id)),
+        "the retry is not started while the refusal stands"
+    );
+
+    // The backend is established again: the retry runs.
+    openseat_exec::Backend::establish(&hub.fake).await.unwrap();
+    let second = ended(&hub, retry.id).await;
+    assert_eq!(second.state, RunState::Succeeded, "{second:?}");
+    assert_eq!(
+        hub.store.list_runs(space.id, None, 10).await.unwrap().len(),
+        2
+    );
+}
+
+/// C146(4): the retry of a refused run is not started on the backend while
+/// the refusal stands, and the job's retries bound it as any other: with
+/// none, the run is not tried again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_whose_runtime_was_refused_after_its_start_has_only_the_jobs_retries() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake
+        .push_run_behaviour(RunBehaviour::StartedThenRefused("refused".to_owned()));
+    let first = ended(&hub, request(&hub, space.id).await.id).await;
+    assert_eq!(
+        first.reason,
+        Some(ErrorCode::BackendRuntimeRefused),
+        "{first:?}"
+    );
+    openseat_exec::Backend::establish(&hub.fake).await.unwrap();
+    for _ in 0..200 {
+        tick(&hub).await;
+    }
+    assert_eq!(
+        hub.store.list_runs(space.id, None, 10).await.unwrap().len(),
+        1,
+        "no retries: not tried again"
+    );
+}
+
+/// C147(1): a start the backend's kind refused before it made anything,
+/// for a passing state of the host (a keep tag that could not be added, a
+/// space's data in the middle of a move), says so: the run keeps the
+/// refusal's code, counts no unit of unknown state, is not given up, asks
+/// the backend to stop or remove nothing, and is tried again under the
+/// job's retries. Mutation caught: the mark not read (the run is then lost
+/// and given up, beside a unit of unknown state).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_a_kind_refused_before_it_made_anything_is_tried_again() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "[job]\nretries = 2\n").await;
+    for (code, why) in [
+        (
+            ErrorCode::BackendRuntimeUnavailable,
+            "the keep tag of the image cannot be added now; nothing was started",
+        ),
+        (
+            ErrorCode::BackendRuntimeRefused,
+            "a run of the space is refused: its data is in the middle of a move",
+        ),
+    ] {
+        hub.fake.push_run_behaviour(RunBehaviour::StartFails(
+            openseat_exec::error::mark_not_started(Error::new(code, why)),
+        ));
+    }
+    hub.fake.set_run_behaviour(RunBehaviour::succeeds(&[]));
+    let first = ended(&hub, request(&hub, space.id).await.id).await;
+    assert_eq!(first.state, RunState::Failed, "{first:?}");
+    assert_eq!(first.reason, Some(ErrorCode::BackendRuntimeUnavailable));
+    assert!(
+        !first
+            .message
+            .clone()
+            .unwrap_or_default()
+            .contains("not tried again"),
+        "{first:?}"
+    );
+    let second = ended(&hub, runs_of(&hub, space.id, 2).await[0].id).await;
+    assert_eq!(
+        second.reason,
+        Some(ErrorCode::BackendRuntimeRefused),
+        "{second:?}"
+    );
+    assert_eq!(second.attempt, 2);
+    let third = ended(&hub, runs_of(&hub, space.id, 3).await[0].id).await;
+    assert_eq!(third.state, RunState::Succeeded, "{third:?}");
+    assert!(
+        hub.store
+            .stray_units(space.id, hub.now())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for run in [first.id, second.id] {
+        assert!(
+            !hub.fake.calls().iter().any(|call| matches!(
+                call,
+                Call::StopRun { run: id } if *id == run
+            )),
+            "nothing is stopped for a start that made nothing"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_few_looks_that_find_nothing_out_after_the_time_limit_do_not_give_a_run_up() {
     let hub = Hub::new().await;

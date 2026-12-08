@@ -167,6 +167,41 @@ async fn a_start_the_backend_refuses_counts_as_a_crash_at_start() {
     assert!(h.live(app.space).is_empty());
 }
 
+/// C147(1): a start the backend's kind refused before it made anything
+/// (a keep tag that could not be added, a space's data in the middle of a
+/// move) is no crash at start: it feeds no crash-loop count, and the
+/// deployment's candidate fails with the refusal's own code, not as the
+/// content's fault. Mutation caught: the kind's mark not read as a refusal
+/// before the start (the start then counts as `instance.exited_at_start`).
+#[tokio::test]
+async fn a_start_a_kind_refused_before_it_made_anything_is_no_crash() {
+    let h = Hub::new();
+    let app = App::request();
+    for _ in 0..5 {
+        h.fake.push_behaviour(Behaviour::StartFails(
+            openseat_exec::error::mark_not_started(Error::new(
+                ErrorCode::BackendRuntimeUnavailable,
+                "the keep tag of the image cannot be added now; nothing was started",
+            )),
+        ));
+    }
+    let change = h.d.set_spec(app.space, app.spec("h1"), Gate::Deploy);
+    h.settle().await;
+    let failure = change.wait().await.unwrap_err();
+    assert_eq!(
+        failure.code,
+        ErrorCode::BackendRuntimeUnavailable,
+        "{failure:?}"
+    );
+    assert_ne!(failure.reason, Some(ErrorCode::InstanceExitedAtStart));
+    assert!(h.events.of("instance.crashed").is_empty());
+    assert!(h.events.of("space.crash_loop").is_empty());
+    let failed = h.events.of("instance.start_failed");
+    assert!(!failed.is_empty());
+    assert_eq!(failed[0].reason, Some(ErrorCode::BackendRuntimeUnavailable));
+    assert!(h.live(app.space).is_empty());
+}
+
 #[tokio::test]
 async fn a_ready_instance_drains_when_its_spec_is_no_longer_wanted() {
     let h = Hub::new();

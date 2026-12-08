@@ -1187,6 +1187,14 @@ pub trait Backend: Send + Sync + 'static {
     /// gone, to say whether a Hub stopped before it asked for the start.
     fn run_was_started(&self, run: &RunRef) -> impl Future<Output = Option<bool>> + Send;
 
+    /// Why this backend refuses the runtime of every run from now on,
+    /// until it is established again: a refusal its own check made after
+    /// it was established, such as one made on a container it had started
+    /// (C146(4)). `None` while no such refusal stands, and from a kind
+    /// whose checks refuse nothing once it is established. The Hub starts
+    /// no retry on the backend while it is `Some`.
+    fn runtime_refusal(&self) -> Option<String>;
+
     /// Ends a run that is still going: asks, then ends it by force after
     /// the grace period. A run that has ended already is left as it is.
     fn stop_run(&self, run: &RunRef, grace: Duration) -> impl Future<Output = Result<()>> + Send;
@@ -1336,6 +1344,7 @@ pub trait DynBackend: Send + Sync + 'static {
     fn start_run(&self, spec: RunSpec) -> BoxFuture<'_, Result<RunRef>>;
     fn run_status<'a>(&'a self, run: &'a RunRef) -> BoxFuture<'a, Result<RunStatus>>;
     fn run_was_started<'a>(&'a self, run: &'a RunRef) -> BoxFuture<'a, Option<bool>>;
+    fn runtime_refusal(&self) -> Option<String>;
     fn stop_run<'a>(&'a self, run: &'a RunRef, grace: Duration) -> BoxFuture<'a, Result<()>>;
     fn finish_run<'a>(
         &'a self,
@@ -1424,6 +1433,9 @@ impl<T: Backend> DynBackend for T {
     }
     fn run_was_started<'a>(&'a self, run: &'a RunRef) -> BoxFuture<'a, Option<bool>> {
         Box::pin(Backend::run_was_started(self, run))
+    }
+    fn runtime_refusal(&self) -> Option<String> {
+        Backend::runtime_refusal(self)
     }
     fn stop_run<'a>(&'a self, run: &'a RunRef, grace: Duration) -> BoxFuture<'a, Result<()>> {
         Box::pin(Backend::stop_run(self, run, grace))

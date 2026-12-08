@@ -201,21 +201,50 @@ pub(crate) fn mark_protection(mut error: CodedError, backend: &str) -> CodedErro
     error
 }
 
-/// Whether `error` is a refusal of the set of backends made before any
-/// backend was asked to start something: the backend is stopped, missing,
-/// not the one recorded, not recorded at all, or lacks a protection it
-/// requires. Nothing was made, so nothing is left to stop or remove.
+/// The mark of a refusal a kind made before it made anything for the
+/// start, run or build (C147(1)): nothing was started, and asking again
+/// later may go on.
+const NOT_STARTED: &str = "not_started";
+
+/// Marks `error` as a kind's refusal made before anything was made (for
+/// the kinds, and for the fakes of tests).
+pub fn mark_not_started(mut error: CodedError) -> CodedError {
+    error.internal = serde_json::to_value(Detail {
+        backend_error: NOT_STARTED.to_owned(),
+        backend: None,
+        chosen: None,
+    })
+    .ok();
+    error
+}
+
+/// Whether `error` is a refusal made before anything was started: one of
+/// the set of backends, made before any backend was asked (the backend is
+/// stopped, missing, not the one recorded, not recorded at all, or lacks a
+/// protection it requires), or one a kind made before it made anything
+/// ([`refused_by_kind_before_start`]). Nothing was made, so nothing is
+/// left to stop or remove.
 pub fn refused_before_start(error: &CodedError) -> bool {
-    let Some(internal) = error.internal.clone() else {
-        return false;
-    };
-    let Ok(detail) = serde_json::from_value::<Detail>(internal) else {
-        return false;
-    };
     matches!(
-        detail.backend_error.as_str(),
-        "stopped" | "missing" | "unassigned" | "mismatch" | PROTECTION
+        backend_error(error).as_deref(),
+        Some("stopped" | "missing" | "unassigned" | "mismatch" | PROTECTION | NOT_STARTED)
     )
+}
+
+/// Whether `error` is a refusal a kind made before it made anything for
+/// the start (C147(1)): a passing state of the host, such as an image's
+/// keep tag that could not be added, or a space's data in the middle of a
+/// move. Unlike the set's refusals, it says nothing of the backend's
+/// configuration: a run so refused is tried again under its job's
+/// retries.
+pub fn refused_by_kind_before_start(error: &CodedError) -> bool {
+    backend_error(error).as_deref() == Some(NOT_STARTED)
+}
+
+/// The mark `error` carries, if any.
+fn backend_error(error: &CodedError) -> Option<String> {
+    let detail: Detail = serde_json::from_value(error.internal.clone()?).ok()?;
+    Some(detail.backend_error)
 }
 
 /// The mark of a run that started and was then stopped by the set of
@@ -244,6 +273,44 @@ pub fn started_and_stopped(error: &CodedError) -> bool {
     };
     serde_json::from_value::<Detail>(internal)
         .is_ok_and(|detail| detail.backend_error == STARTED_STOPPED)
+}
+
+/// The mark of a run whose container started, and which its kind then
+/// stopped because the kind's own check after the start refused its
+/// runtime (C146(4)): the run has run, nothing of it runs any more, and
+/// nothing of it was removed. It is not a refusal before the start.
+const STARTED_REFUSED: &str = "started_refused";
+
+/// Marks `error`, the refusal of the runtime of the backend `backend`, as
+/// the answer of a run that started and that the kind then stopped. A kind
+/// marks only a run it has stopped; one it could not stop is answered
+/// without the mark, as a start whose outcome is not known.
+pub fn mark_started_refused(mut error: CodedError, backend: &str) -> CodedError {
+    error.internal = serde_json::to_value(Detail {
+        backend_error: STARTED_REFUSED.to_owned(),
+        backend: Some(backend.to_owned()),
+        chosen: None,
+    })
+    .ok();
+    error
+}
+
+/// Whether `error` is the answer of a run that started, whose runtime its
+/// kind then refused, and that the kind stopped
+/// ([`mark_started_refused`]).
+pub fn started_and_refused(error: &CodedError) -> bool {
+    let Some(internal) = error.internal.clone() else {
+        return false;
+    };
+    serde_json::from_value::<Detail>(internal)
+        .is_ok_and(|detail| detail.backend_error == STARTED_REFUSED)
+}
+
+/// `error` without a mark: what the caller is told when the kind could
+/// not do what the mark would say.
+pub(crate) fn unmarked(mut error: CodedError) -> CodedError {
+    error.internal = None;
+    error
 }
 
 /// The error of an operation that this backend cannot do as it is set up,

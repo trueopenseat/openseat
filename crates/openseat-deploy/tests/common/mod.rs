@@ -305,6 +305,9 @@ impl Backend for Scripted {
     async fn run_was_started(&self, run: &RunRef) -> Option<bool> {
         Backend::run_was_started(&self.fake, run).await
     }
+    fn runtime_refusal(&self) -> Option<String> {
+        Backend::runtime_refusal(&self.fake)
+    }
     async fn stop_run(&self, run: &RunRef, grace: Duration) -> Result<()> {
         Backend::stop_run(&self.fake, run, grace).await
     }
@@ -1308,6 +1311,9 @@ impl Records for SaidRecords {
     }
     fn container_uids(&self) -> openseat_exec::BoxFuture<'_, Result<Vec<StoredUid>>> {
         self.store.container_uids()
+    }
+    fn move_under_way(&self, space: SpaceId) -> openseat_exec::BoxFuture<'_, Result<Option<bool>>> {
+        self.store.move_under_way(space)
     }
     fn images_needed(&self) -> openseat_exec::BoxFuture<'_, Result<Vec<String>>> {
         self.store.images_needed()

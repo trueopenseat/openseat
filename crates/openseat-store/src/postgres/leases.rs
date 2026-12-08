@@ -103,6 +103,28 @@ const RELEASE_BY_SERVER_CLOCK: &str = "UPDATE leases
 /// The lease that one Hub at a time holds on a database.
 pub const HUB_LEASE: &str = "hub";
 
+/// The row that says a database was left (C61(2)): a lease of its own
+/// name that never runs out, written by the copy back to SQLite once the
+/// SQLite database is in place. No one takes it: the Hub and every command
+/// refuse a database that has it, and a copy into the schema refuses a
+/// lease row other than `hub` (only the schema's removal takes it away).
+pub const LEFT_MARK: &str = "database-left";
+
+/// Writes the mark, once (kind R): `$1` the row's id, `$2` the name, `$3`
+/// what it says. An existing mark is kept.
+pub(crate) const MARK_LEFT: &str = "INSERT INTO leases (id, created_at, updated_at, revision,
+        name, holder, fencing, expires_at)
+    SELECT $1, t, t, 1, $2, $3, 0, 9223372036854775807
+    FROM (SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS t) AS now
+    ON CONFLICT (name) DO NOTHING";
+
+/// Whether the schema has `leases`: one made before it has none, and no
+/// mark.
+const HAS_LEASES: &str = "SELECT to_regclass('leases') IS NOT NULL";
+
+/// What the mark says, if there is one.
+const LEFT: &str = "SELECT holder FROM leases WHERE name = $1";
+
 impl LeaseRepo for PgStore {
     async fn acquire_lease(
         &self,
@@ -345,6 +367,42 @@ impl PgStore {
         };
         lease.take().await?;
         Ok(lease)
+    }
+
+    /// Marks the database as left by its installation (C61(2)), in a
+    /// transaction the `hub` lease fences: the copy back writes it once
+    /// the SQLite database is in place. `said` is what a refusal prints.
+    pub async fn mark_left(&self, said: &str) -> StoreResult<()> {
+        with_retry!(self, "mark_left", |tx| {
+            tx.execute(
+                sql(MARK_LEFT)
+                    .bind(EventId::new().to_string())
+                    .bind(LEFT_MARK)
+                    .bind(said),
+            )
+            .await?;
+            Ok(End::Commit(()))
+        })
+    }
+
+    /// What the database's mark says, if it was left (C61(2)): read before
+    /// anything is written, by the Hub, `backup`, `rotate-keys`, `check`
+    /// and `db copy`. `None` for a schema without `leases`.
+    pub async fn left(&self) -> StoreResult<Option<String>> {
+        let mut conn = self.connection().await?;
+        let has: bool = sqlx::query_scalar(HAS_LEASES)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(map_error)?;
+        if !has {
+            return Ok(None);
+        }
+        let row = sql(LEFT)
+            .bind(LEFT_MARK)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_error)?;
+        Ok(row.map(|row| row.get("holder")))
     }
 
     /// The holder of the `hub` lease while it is valid by the server's

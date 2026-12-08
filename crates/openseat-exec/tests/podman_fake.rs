@@ -220,6 +220,9 @@ struct Knobs {
     create_404_role: Option<&'static str>,
     /// Every `tag` of an image answers 500 (C145(2)).
     tag_fails: bool,
+    /// A `tag` of this image id answers only after so many milliseconds
+    /// (C147(2)).
+    tag_delay: Option<(String, u64)>,
     /// A run's container has ended already when its start answers, and
     /// its inspect, as Podman's of an ended container, names no conmon pid
     /// and no cgroup.
@@ -227,6 +230,15 @@ struct Knobs {
     /// The first so many inspects of a running run's container name no
     /// conmon pid and no cgroup yet, as of a runtime that fills them late.
     proofs_late: usize,
+    /// The n-th inspect of a running run's container (from 1, counted
+    /// from when this is set) answers 500; 0: none does (C146(4)).
+    run_inspect_fails_at: usize,
+    /// The inspects of running runs' containers counted for
+    /// `run_inspect_fails_at`.
+    running_run_inspects: usize,
+    /// The containers, by name, whose inspect never names a conmon pid or
+    /// a cgroup while they run (C147(5)).
+    no_proofs_for: Vec<String>,
 }
 
 /// The host's architecture in the runtime's words.
@@ -283,6 +295,10 @@ impl Default for Knobs {
             create_404_removes: false,
             create_404_role: None,
             tag_fails: false,
+            tag_delay: None,
+            run_inspect_fails_at: 0,
+            running_run_inspects: 0,
+            no_proofs_for: Vec::new(),
         }
     }
 }
@@ -911,6 +927,13 @@ impl Fake {
                             .to_owned()
                     };
                     let not_found = (404, br#"{"message":"no such container"}"#.to_vec());
+                    if let Some((slow, ms)) = &knobs_now.tag_delay
+                        && path.ends_with("/tag")
+                        && percent_decode(path.trim_start_matches("/images/")).strip_suffix("/tag")
+                            == Some(slow.as_str())
+                    {
+                        tokio::time::sleep(Duration::from_millis(*ms)).await;
+                    }
                     let (status, out) = if path == "/_ping" {
                         (200, b"OK".to_vec())
                     } else if path == "/info" {
@@ -998,6 +1021,21 @@ impl Fake {
                                 reference.hash(&mut h);
                                 image["Id"] = json!(format!("{:064x}", h.finish()));
                             }
+                            // Its tags as Podman names them: the fixture's
+                            // own, then those added since.
+                            let id = image["Id"].as_str().unwrap().to_owned();
+                            let added: Vec<String> = world
+                                .lock()
+                                .unwrap()
+                                .tags
+                                .get(&id)
+                                .map(|t| t.iter().cloned().collect())
+                                .unwrap_or_default();
+                            if let Some(tags) = image["RepoTags"].as_array_mut() {
+                                tags.extend(added.into_iter().map(Value::from));
+                            } else {
+                                image["RepoTags"] = json!(added);
+                            }
                             (200, serde_json::to_vec(&image).unwrap())
                         }
                     } else if path == "/containers/create"
@@ -1074,6 +1112,16 @@ impl Fake {
                             .find(&id_of(&path))
                             .and_then(|id| world.alive.get(&id))
                         {
+                            Some(c)
+                                if c.role() == "run" && c.status == "running" && {
+                                    let mut k = knobs.lock().unwrap();
+                                    k.running_run_inspects += 1;
+                                    k.run_inspect_fails_at != 0
+                                        && k.running_run_inspects == k.run_inspect_fails_at
+                                } =>
+                            {
+                                (500, br#"{"message":"the storage is locked"}"#.to_vec())
+                            }
                             Some(c) => {
                                 let mut found =
                                     assumed_inspect::assumed_inspect(&inspected, &c.body, &c.id);
@@ -1098,7 +1146,10 @@ impl Fake {
                                         k.proofs_late = k.proofs_late.saturating_sub(1);
                                         late
                                     };
-                                    if late || (!running && knobs_now.run_ended_at_start) {
+                                    if late
+                                        || (!running && knobs_now.run_ended_at_start)
+                                        || knobs_now.no_proofs_for.contains(&c.name)
+                                    {
                                         found["State"]["ConmonPid"] = json!(0);
                                         found["State"]["CgroupPath"] = json!("");
                                     }
@@ -1719,6 +1770,16 @@ impl Fake {
 
     fn id_of(&self, name: &str) -> Option<String> {
         self.world.lock().unwrap().find(name)
+    }
+
+    /// The status Podman reports for the container `id`, if it is there.
+    fn status_of(&self, id: &str) -> Option<String> {
+        self.world
+            .lock()
+            .unwrap()
+            .alive
+            .get(id)
+            .map(|c| c.status.clone())
     }
 
     /// Removes a container as another party would.
@@ -3355,6 +3416,183 @@ async fn the_sources_are_tested_only_on_a_container_that_runs() {
     // The backend goes on starting.
     let more = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
     second.start_run(more).await.unwrap();
+}
+
+/// A backend that took its record, with nothing running: its sources of
+/// liveness are untested until a start tests them.
+async fn untested(place: &Place) -> PodmanBackend {
+    let first = place.backend();
+    let caps = first.establish().await.unwrap();
+    let last = LastEstablished {
+        hub_version: openseat_types::VERSION.to_owned(),
+        kind_version: first.kind_version(),
+        capabilities: caps,
+    };
+    drop(first);
+    let backend = place.backend();
+    assert!(!backend.establish_needed(Some(last)).await);
+    backend.establish().await.unwrap();
+    assert!(backend.runtime_refusal().is_none());
+    backend
+}
+
+/// [C146(4)] A run whose container was started before the kind refused
+/// its runtime has run: the kind stops it and keeps what it made for the
+/// Hub, and answers the refusal's own code marked as a run that started
+/// and was stopped. While the refusal stands nothing more starts, refused
+/// before anything is made; once the backend is established again, runs
+/// start. Mutations caught: the container deleted at the refusal (the Hub
+/// could then not store the end before the removal), the mark missing (the
+/// Hub records the run lost and gives it up), the refusal not standing.
+#[tokio::test]
+async fn a_run_whose_runtime_is_refused_after_its_start_is_stopped_and_kept() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = untested(&place).await;
+    // No source sees the run's container, which runs on.
+    place.fake.set(|k| {
+        k.scopes_hidden = true;
+        k.run_exits = None;
+    });
+    place
+        .signals
+        .lock()
+        .unwrap()
+        .insert(i32::try_from(CONMON).unwrap(), Presence::NoSuch);
+    let spec = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    let run = openseat_exec::RunRef {
+        run_id: spec.run_id,
+        instance_id: spec.instance_id.clone(),
+    };
+    let name = container_name(&spec.instance_id);
+    let e = backend.start_run(spec).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    assert!(openseat_exec::error::started_and_refused(&e), "{e}");
+    assert!(!openseat_exec::error::refused_before_start(&e), "{e}");
+    assert!(e.message.contains("had started, and was stopped"), "{e}");
+    // Stopped, not deleted: the Hub stores the end, then removes it.
+    let id = place
+        .fake
+        .id_of(&name)
+        .expect("the run's container is kept");
+    assert_ne!(place.fake.status_of(&id).as_deref(), Some("running"));
+    assert!(matches!(
+        backend.run_status(&run).await.unwrap(),
+        openseat_types::spec::RunStatus::Ended { .. }
+    ));
+    // The refusal stands: nothing more starts, and nothing is made.
+    let why = backend.runtime_refusal().expect("the refusal stands");
+    assert!(why.contains("established again"), "{why}");
+    let containers = place.fake.alive_names().len();
+    let other = backend
+        .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
+        .await
+        .unwrap_err();
+    assert_eq!(other.code, ErrorCode::BackendRuntimeRefused, "{other}");
+    assert!(
+        !openseat_exec::error::started_and_refused(&other),
+        "{other}"
+    );
+    assert_eq!(place.fake.alive_names().len(), containers);
+    // The Hub removes the stopped run.
+    backend.remove_run(&run).await.unwrap();
+    assert!(place.fake.id_of(&name).is_none());
+    // Established again, with a source that sees: runs start.
+    place.fake.set(|k| k.scopes_hidden = false);
+    backend.establish().await.unwrap();
+    assert!(backend.runtime_refusal().is_none());
+    backend
+        .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
+        .await
+        .unwrap();
+}
+
+/// [C146(4), C147(5)] What the kind's own check cannot decide is never a
+/// refusal: a look at the started run that fails during the bounded wait
+/// leaves the sources untested, and the run started. Mutation caught: the
+/// look's error answered as the start's (the run is then removed and
+/// recorded lost).
+#[tokio::test]
+async fn a_look_that_fails_while_the_sources_are_tested_refuses_nothing() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = untested(&place).await;
+    place.fake.set(|k| {
+        k.run_exits = None;
+        k.proofs_late = 1;
+        k.running_run_inspects = 0;
+        k.run_inspect_fails_at = 2;
+    });
+    let spec = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    let name = container_name(&spec.instance_id);
+    backend
+        .start_run(spec)
+        .await
+        .expect("a run whose look failed has started");
+    let id = place.fake.id_of(&name).unwrap();
+    assert_eq!(place.fake.status_of(&id).as_deref(), Some("running"));
+    assert!(backend.runtime_refusal().is_none());
+    let note = backend.capabilities().note.unwrap_or_default();
+    assert!(!note.contains("decided from"), "still untested: {note}");
+    // The next start tests them.
+    place.fake.set(|k| k.run_inspect_fails_at = 0);
+    backend
+        .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
+        .await
+        .unwrap();
+    let note = backend.capabilities().note.unwrap_or_default();
+    assert!(note.contains("decided from: "), "{note}");
+}
+
+/// [C147(5)] A verdict on the sources of liveness that one start stored is
+/// not replaced by a concurrent start's: a run whose proofs Podman never
+/// names, tested past the bounded wait, keeps the verdict a run started
+/// meanwhile stored, and neither it nor the backend is refused. Mutation
+/// caught: the later verdict stored over the first (the backend then
+/// refuses every start).
+#[tokio::test]
+async fn a_verdict_stored_first_is_not_replaced_by_a_concurrent_start() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = Arc::new(untested(&place).await);
+    place.fake.set(|k| k.run_exits = None);
+    let blind = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    let blind_name = container_name(&blind.instance_id);
+    place
+        .fake
+        .set(|k| k.no_proofs_for = vec![blind_name.clone()]);
+    let waiting = {
+        let backend = Arc::clone(&backend);
+        tokio::spawn(async move { backend.start_run(blind).await })
+    };
+    // While it waits for its proofs, a run that shows them stores its
+    // verdict.
+    let asked = std::time::Instant::now();
+    while place.fake.id_of(&blind_name).is_none() {
+        assert!(asked.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    backend
+        .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
+        .await
+        .unwrap();
+    assert!(!waiting.is_finished(), "the blind run still waits");
+    let note = backend.capabilities().note.unwrap_or_default();
+    assert!(note.contains("decided from: "), "{note}");
+    waiting
+        .await
+        .unwrap()
+        .expect("the verdict stored first stands");
+    assert!(backend.runtime_refusal().is_none());
+    let note = backend.capabilities().note.unwrap_or_default();
+    assert!(note.contains("decided from: "), "{note}");
 }
 
 /// [C134(2), C134(9)] The installation id is kept with the Hub's data,
@@ -7665,9 +7903,11 @@ async fn a_state_the_note_cannot_explain_keeps_its_note() {
 
 /// [4.3-K] C145(1), A1: while the neutral form `moving/<space>` exists the
 /// space's data is not simply here, as the helper holds: a start, a run, a
-/// build and the preparation of the space are refused, naming the neutral
-/// form, with no note at all (the hand-over ended and removed its note);
-/// once it is gone they go on. Mutation caught: `not_moving` looking at the
+/// build and the preparation of the space are refused, saying the space's
+/// data is in the middle of a move, with no note at all (the hand-over
+/// ended and removed its note); once it is gone they go on. Each refusal
+/// is marked as made before anything was made, and names no path of the
+/// host (C147(1), C147(3)). Mutation caught: `not_moving` looking at the
 /// note only.
 #[tokio::test]
 async fn a_neutral_form_keeps_the_space_from_starting_running_and_building() {
@@ -7700,10 +7940,46 @@ async fn a_neutral_form_keeps_the_space_from_starting_running_and_building() {
             .unwrap_err(),
         backend.prepare_space(space).await.map(|_| ()).unwrap_err(),
     ];
+    // C147(1), C147(3): refused before anything was made, and said so;
+    // the owner is told the state, not the Hub's path.
+    let data = place.settings.layout.data_dir().display().to_string();
     for e in &refused {
-        assert!(e.message.contains("neutral form"), "{e}");
+        assert!(e.message.contains("in the middle of a move"), "{e}");
+        assert!(!e.message.contains(&data), "no path of the host: {e}");
+        assert!(openseat_exec::error::refused_before_start(e), "{e}");
+        assert!(openseat_exec::error::refused_by_kind_before_start(e), "{e}");
     }
+    // C147(4): `check` and `admin status` name the neutral form that no
+    // move explains, on a space of this backend; a move under way, or a
+    // space on another backend, explains it.
+    let named = |notes: Vec<String>| {
+        notes
+            .iter()
+            .any(|n| n.contains("neutral form") && n.contains(&space.to_string()))
+    };
+    assert!(
+        !named(backend.unreadable_notes().await),
+        "a space on no backend here"
+    );
+    place.records.set_space(space, &place.settings.name);
+    let notes = backend.unreadable_notes().await;
+    assert!(named(notes.clone()), "{notes:?}");
+    assert!(
+        notes.iter().any(|n| n.contains("cannot say")),
+        "records that do not know of moves say so: {notes:?}"
+    );
+    place.records.set_move_under_way(space, true);
+    assert!(!named(backend.unreadable_notes().await));
+    place.records.set_move_under_way(space, false);
+    let notes = backend.unreadable_notes().await;
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("no move of the space is under way")),
+        "{notes:?}"
+    );
     std::fs::remove_dir_all(neutral(&place, space)).unwrap();
+    assert!(!named(backend.unreadable_notes().await));
     backend.prepare_space(space).await.unwrap();
 }
 
@@ -7975,6 +8251,11 @@ async fn a_keep_tag_lost_or_refused_is_seen_at_the_next_start() {
     for e in [&started, &ran, &built] {
         assert_eq!(e.code, ErrorCode::BackendRuntimeUnavailable, "{e:?}");
         assert!(e.message.contains("keep tag"), "{e:?}");
+        // Nothing was made, and the callers read it so (C147(1)).
+        assert!(
+            openseat_exec::error::refused_by_kind_before_start(e),
+            "{e:?}"
+        );
     }
     let calls = place.fake.calls().split_off(since);
     assert!(
@@ -7982,6 +8263,82 @@ async fn a_keep_tag_lost_or_refused_is_seen_at_the_next_start() {
         "{calls:?}"
     );
     assert!(kept(&place).is_empty());
+}
+
+/// [C147(2)] The look at the image every start makes decides: a start
+/// whose image names the installation's keep tag asks for no tag, and the
+/// tag call of one image holds up no start of another image. Mutations
+/// caught: a tag call at every start; one lock of the whole backend
+/// across the tag call (the other image's start then waits for it).
+#[tokio::test]
+async fn the_keep_tag_is_asked_for_only_when_missing_and_one_image_waits_for_no_other() {
+    if as_root() {
+        return;
+    }
+    let id = fixture_image_id();
+    let other = "e".repeat(64);
+    let place = Place::new();
+    place.fake.set(|k| {
+        k.extra_images = vec![other.clone()];
+        k.run_exits = None;
+    });
+    let backend = Arc::new(established(&place).await);
+    let tags_asked = |place: &Place| {
+        place
+            .fake
+            .calls()
+            .iter()
+            .filter(|c| c.ends_with("/tag"))
+            .count()
+    };
+    // The first start of the fixture's image adds its tag; the next one
+    // finds it named and asks for nothing.
+    backend
+        .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
+        .await
+        .unwrap();
+    assert_eq!(tags_asked(&place), 1);
+    backend
+        .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        tags_asked(&place),
+        1,
+        "the tag is named: not asked for again"
+    );
+
+    // The fixture's tag lost, and its tag call slow: a start of the other
+    // image does not wait for it (the call answers within the runtime's
+    // time limit of 2 seconds).
+    let keep = keep_of(place.settings.layout.data_dir(), &id);
+    place.fake.untag_behind(&id, &keep);
+    place.fake.set(|k| k.tag_delay = Some((id.clone(), 1800)));
+    let slow = {
+        let (backend, spec) = (
+            Arc::clone(&backend),
+            run_spec(&place, &["/bin/sh", "-c", "sleep 600"]),
+        );
+        tokio::spawn(async move { backend.start_run(spec).await })
+    };
+    let asked = std::time::Instant::now();
+    while tags_asked(&place) < 2 {
+        assert!(asked.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut quick = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    quick.image = Some(other.clone());
+    let began = std::time::Instant::now();
+    backend.start_run(quick).await.unwrap();
+    assert!(
+        began.elapsed() < Duration::from_millis(1000),
+        "the other image's start waited {:?}",
+        began.elapsed()
+    );
+    assert!(!slow.is_finished(), "the slow tag call still runs");
+    slow.await.unwrap().unwrap();
+    assert!(place.fake.tags()[&id].contains(&keep));
+    assert!(place.fake.tags()[&other].contains(&keep_of(place.settings.layout.data_dir(), &other)));
 }
 
 /// [4.3-I, C141(2), C144(2)] Two installations on one runtime user, with

@@ -25,14 +25,15 @@ jobs:
   # Hub prints it, the conformance suite on the kind, the checks of
   # tests/research/podman-43f.sh, the neutral suite with
   # OPENSEAT_TEST_BACKEND=podman and CUJ-C3 through a running Hub (piece
-  # 4.3-L), on a normally booted Ubuntu 24.04 on both architectures.
+  # 4.3-L), on a normally booted Ubuntu 24.04 on both architectures. The
+  # job is required (C145(6)): a failure on either architecture fails the
+  # workflow.
   podman:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
-    continue-on-error: true
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4

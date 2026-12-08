@@ -57,6 +57,12 @@ pub enum RunBehaviour {
     Lost,
     /// `start_run` fails with this error.
     StartFails(Error),
+    /// The run's unit starts, the kind's check after the start refuses the
+    /// runtime with this reason, and the kind stops the unit (C146(4)):
+    /// `start_run` answers the refusal marked as such, the run is held
+    /// ended by the stop, and the refusal stands until the next `establish`
+    /// that succeeds.
+    StartedThenRefused(String),
 }
 
 impl RunBehaviour {
@@ -233,6 +239,9 @@ struct Inner {
     capabilities: Capabilities,
     /// Set: `establish` fails with it, leaving every protection pending.
     establish_error: Option<Error>,
+    /// A refusal of the runtime that stands until the next successful
+    /// `establish` ([`Backend::runtime_refusal`]).
+    runtime_refusal: Option<String>,
     /// Declarations that replace the current ones once this many more
     /// reads have answered with the current ones.
     flip: Option<(usize, Capabilities)>,
@@ -442,6 +451,7 @@ impl FakeBackend {
                 remove_space_error: None,
                 environments: None,
                 establish_error: None,
+                runtime_refusal: None,
                 flip: None,
             })),
         }
@@ -519,6 +529,13 @@ impl FakeBackend {
     /// again. `None` lets it succeed, declaring what was set since.
     pub fn set_establish_error(&self, error: Option<Error>) {
         self.lock().establish_error = error;
+    }
+
+    /// The refusal of the runtime the backend answers from now on, as a
+    /// kind whose check after a start refused it (C146(4)): it stands
+    /// until the next `establish` that succeeds.
+    pub fn set_runtime_refusal(&self, refusal: Option<&str>) {
+        self.lock().runtime_refusal = refusal.map(str::to_owned);
     }
 
     /// Whether the three operations of a move are implemented (they are
@@ -1498,6 +1515,9 @@ impl Backend for FakeBackend {
         }
         let mut inner = self.lock();
         inner.calls.push(Call::StartRun { run: spec.run_id });
+        if let Some(why) = &inner.runtime_refusal {
+            return Err(Error::new(ErrorCode::BackendRuntimeRefused, why.clone()));
+        }
         if inner.runs.contains_key(&spec.run_id) {
             return Err(Error::new(
                 ErrorCode::RunLost,
@@ -1510,6 +1530,32 @@ impl Backend for FakeBackend {
             .unwrap_or_else(|| inner.run_behaviour.clone());
         let (status, output) = match behaviour {
             RunBehaviour::StartFails(error) => return Err(error),
+            RunBehaviour::StartedThenRefused(why) => {
+                inner.runtime_refusal = Some(why.clone());
+                inner.started_runs.push(spec.clone());
+                inner.runs.insert(
+                    spec.run_id,
+                    FakeRun {
+                        spec,
+                        status: RunStatus::Ended {
+                            end: RunEnd::Stopped,
+                            exit_code: None,
+                        },
+                        output: FakeOutput::Files(Vec::new()),
+                        finished: None,
+                    },
+                );
+                return Err(crate::error::mark_started_refused(
+                    Error::new(
+                        ErrorCode::BackendRuntimeRefused,
+                        format!(
+                            "the backend refuses its runtime and starts nothing: {why}; the run \
+                             had started, and was stopped"
+                        ),
+                    ),
+                    "fake",
+                ));
+            }
             RunBehaviour::Ends {
                 end,
                 exit_code,
@@ -1556,6 +1602,10 @@ impl Backend for FakeBackend {
 
     async fn run_was_started(&self, run: &RunRef) -> Option<bool> {
         Some(self.lock().runs.contains_key(&run.run_id))
+    }
+
+    fn runtime_refusal(&self) -> Option<String> {
+        self.lock().runtime_refusal.clone()
     }
 
     async fn stop_run(&self, run: &RunRef, _grace: Duration) -> Result<()> {
@@ -1899,6 +1949,7 @@ impl Backend for FakeBackend {
             inner.capabilities = caps;
             return Err(error);
         }
+        inner.runtime_refusal = None;
         Ok(inner.capabilities.clone())
     }
 

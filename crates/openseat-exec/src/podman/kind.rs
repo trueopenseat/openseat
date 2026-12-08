@@ -83,6 +83,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::UnixStream;
 
+/// The refusal that stands while no source of liveness sees the runtime
+/// user's containers, until the backend is established again (C134(1),
+/// C146(4)).
+pub(super) const SOURCES_NONE: &str = "the Hub cannot see the runtime user's containers through \
+     any source of liveness, and starts nothing on this backend until it is established again: \
+     `openseat-hub check` says which setting of its unit hides them";
+
 /// How long a start waits for Podman to name the conmon pid and the cgroup
 /// of a container it reports running, before the sources of liveness are
 /// tested on what it shows (C134(1)), and how often it asks.
@@ -357,10 +364,14 @@ pub struct PodmanBackend {
     lifetimes: Mutex<Lifetimes>,
     establishing: tokio::sync::Mutex<()>,
     housekeeping: tokio::sync::Mutex<()>,
-    /// Held by the pass of the keep tags and by each keep tag added when
-    /// an id is chosen (C141(1)), so that the pass never removes a tag
-    /// added after it read the ids needed.
-    keeping: tokio::sync::Mutex<()>,
+    /// Held for writing by the pass of the keep tags, and for reading by
+    /// each keep tag added when an id is chosen (C141(1)), so that the pass
+    /// never removes a tag added after it read the ids needed; starts do
+    /// not wait for each other on it (C147(2)).
+    keeping: tokio::sync::RwLock<()>,
+    /// One lock for each image id whose keep tag a start adds: at most one
+    /// tag call for an image runs at a time (C147(2)).
+    tagging: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Held while the images are examined (IF5).
     examining: tokio::sync::Mutex<()>,
     /// Whether the keep tags this installation did not add were named in
@@ -511,7 +522,8 @@ impl PodmanBackend {
             lifetimes: Mutex::new(Lifetimes::default()),
             establishing: tokio::sync::Mutex::new(()),
             housekeeping: tokio::sync::Mutex::new(()),
-            keeping: tokio::sync::Mutex::new(()),
+            keeping: tokio::sync::RwLock::new(()),
+            tagging: Mutex::new(BTreeMap::new()),
             examining: tokio::sync::Mutex::new(()),
             foreign_tags_said: std::sync::atomic::AtomicBool::new(false),
             empty_said: std::sync::atomic::AtomicBool::new(false),
@@ -595,24 +607,40 @@ impl PodmanBackend {
         }
     }
 
-    /// Adds this installation's keep tag of the image id `image` now
-    /// (C141(1), C144(2)): when an environment is built on it, and at each
-    /// start of an instance or a run on it, so that `podman image prune`
-    /// leaves it from the moment it is chosen. The runtime is asked every
-    /// time: a tag it lost (an `untag` behind the Hub's back) is added
-    /// again (C145(2)). An image that is gone is `backend.image_missing`.
-    /// A tag that cannot be added fails the start, the run or the build
-    /// with `backend.runtime_unavailable`, which the caller may repeat: an
-    /// id that is not kept could be pruned under a version (C141(1)).
-    /// `check` adds nothing.
-    async fn keep_now(&self, live: &Live, image: &str) -> Result<()> {
+    /// Adds this installation's keep tag of the image `found` now when it
+    /// is missing (C141(1), C144(2), C147(2)): when an environment is
+    /// built on it, and at each start of an instance or a run on it, so
+    /// that `podman image prune` leaves it from the moment it is chosen.
+    /// The look at the image that every start makes decides: its tags
+    /// name the installation's tag, or the tag is added, also one the
+    /// runtime lost (an `untag` behind the Hub's back, C145(2)). An image
+    /// that is gone is `backend.image_missing`. A tag that cannot be added
+    /// fails the start, the run or the build with
+    /// `backend.runtime_unavailable` before anything was made, which the
+    /// caller may repeat: an id that is not kept could be pruned under a
+    /// version (C141(1)). No lock of the whole backend is held across the
+    /// call: one per image, and the pass's for reading. `check` adds
+    /// nothing.
+    async fn keep_now(&self, live: &Live, found: &api::ImageInspect) -> Result<()> {
         use super::images as img;
+        let image = found.id.as_str();
         if self.settings.observe || !img::is_image_id(image) {
             return Ok(());
         }
-        // Under the pass's lock: a tag added here is never removed by a
-        // pass that read the ids needed before this id was stored (I13).
-        let _keeping = self.keeping.lock().await;
+        let wanted = img::keep_tag(&live.hub_label, image);
+        if found.repo_tags.contains(&wanted) {
+            return Ok(());
+        }
+        // Under the pass's lock, for reading: a tag added here is never
+        // removed by a pass that read the ids needed before this id was
+        // stored (I13). Starts share it.
+        let _keeping = self.keeping.read().await;
+        let one = Arc::clone(
+            lock(&self.tagging)
+                .entry(image.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        );
+        let _tagging = one.lock().await;
         match live
             .client
             .tag(image, &img::keep_repo(&live.hub_label), image)
@@ -620,7 +648,9 @@ impl PodmanBackend {
         {
             Ok(()) => Ok(()),
             Err(ApiError::Status { code: 404, .. }) => Err(self.image_gone(image)),
-            Err(e) => Err(Error::new(
+            // Before anything is made: marked so, a run is tried again
+            // and an instance's start is no crash (C147(1)).
+            Err(e) => Err(crate::error::mark_not_started(Error::new(
                 ErrorCode::BackendRuntimeUnavailable,
                 format!(
                     "{}; nothing was started, so that the image is never used without its \
@@ -631,7 +661,7 @@ impl PodmanBackend {
                     )
                     .message
                 ),
-            )),
+            ))),
         }
     }
 
@@ -1597,12 +1627,7 @@ impl PodmanBackend {
     async fn start_inner(&self, live: &Live, spec: &InstanceSpec) -> Result<InstanceRef> {
         let instance = InstanceRef::new(spec.instance_id.clone());
         if lock(&self.state).sources.is_some_and(|s| s.none()) {
-            return Err(Error::new(
-                ErrorCode::BackendRuntimeRefused,
-                "the Hub cannot see the runtime user's containers through any source of \
-                 liveness, and starts nothing on this backend: `openseat-hub check` says which \
-                 setting of its unit hides them",
-            ));
+            return Err(Error::new(ErrorCode::BackendRuntimeRefused, SOURCES_NONE));
         }
         self.may_start(live, spec.space_id).await?;
         self.id_unused(live, spec).await?;
@@ -1651,7 +1676,7 @@ impl PodmanBackend {
         self.image_here(&found_image.id);
         api::check_image(&found_image).map_err(|e| self.api_error("the instance's image", &e))?;
         // Kept from now on, whatever the hourly pass last saw (C141(1)).
-        self.keep_now(live, &found_image.id).await?;
+        self.keep_now(live, &found_image).await?;
         let (uid, host) = self.space_ids(live, spec.space_id).await?;
         trees::prepare_space(&live.maint, spec.space_id, uid)
             .await
@@ -1812,7 +1837,10 @@ impl PodmanBackend {
                 .start(&created.id)
                 .await
                 .map_err(|e| self.api_error("the instance's container was not started", &e))?;
-            self.after_start(live, &plan.name, &created.id).await
+            match self.after_start(live, &plan.name, &created.id).await? {
+                None => Ok(()),
+                Some(refusal) => Err(refusal),
+            }
         }
         .await;
         if let Err(e) = compared {
@@ -1888,15 +1916,30 @@ impl PodmanBackend {
     /// tests them. A running container whose conmon pid or cgroup Podman
     /// does not name yet is asked again, within [`PROOFS_WAIT`]; past it,
     /// the sources are tested on what it shows, and refuse as before.
-    async fn after_start(&self, live: &Live, name: &str, id: &str) -> Result<()> {
+    ///
+    /// `Ok(Some(refusal))` when the test refused the runtime: the
+    /// container was started and still runs, and the caller stops it
+    /// (C146(4)). What the test cannot decide, a container Podman cannot
+    /// be asked about while it is tested, is never a refusal: the sources
+    /// stay untested, and the next start tests them.
+    async fn after_start(&self, live: &Live, name: &str, id: &str) -> Result<Option<Error>> {
         let mut found = match live.client.inspect(id).await {
             Ok(found) => found,
             Err(e) => return Err(self.api_error("the started container cannot be inspected", &e)),
         };
         self.note_cgroup(live, name, &found);
         if lock(&self.state).sources.is_some() {
-            return Ok(());
+            return Ok(None);
         }
+        let undecided = |e: &ApiError| -> Result<Option<Error>> {
+            tracing::warn!(
+                backend = %self.name(),
+                container = name,
+                "the started container could not be inspected while the sources of liveness \
+                 were tested ({e}); nothing is decided, and the next start tests them"
+            );
+            Ok(None)
+        };
         let deadline = tokio::time::Instant::now() + PROOFS_WAIT;
         loop {
             if !runs_now(&found) {
@@ -1906,7 +1949,7 @@ impl PodmanBackend {
                     "the sources of liveness are not tested on a container that no longer \
                      runs; the next start tests them"
                 );
-                return Ok(());
+                return Ok(None);
             }
             if has_proofs(&found) || tokio::time::Instant::now() >= deadline {
                 break;
@@ -1914,9 +1957,7 @@ impl PodmanBackend {
             tokio::time::sleep(PROOFS_STEP).await;
             found = match live.client.inspect(id).await {
                 Ok(found) => found,
-                Err(e) => {
-                    return Err(self.api_error("the started container cannot be inspected", &e));
-                }
+                Err(e) => return undecided(&e),
             };
         }
         let (sources, why) =
@@ -1932,16 +1973,30 @@ impl PodmanBackend {
                     "the container ended while the sources of liveness were tested; the next \
                      start tests them"
                 );
-                return Ok(());
+                return Ok(None);
             }
-            Err(e) => return Err(self.api_error("the started container cannot be inspected", &e)),
+            Err(e) => return undecided(&e),
         }
-        lock(&self.state).sources = Some(sources);
-        if sources.none() {
-            return Err(Refusal::Refused(lifetime::unseen_text(&sources, &why))
-                .to_error(&self.settings.name));
+        // A verdict a concurrent start stored first stands: it is not
+        // replaced by this one (C147(5)).
+        let kept = {
+            let mut state = lock(&self.state);
+            *state.sources.get_or_insert(sources)
+        };
+        if kept != sources {
+            tracing::info!(
+                backend = %self.name(),
+                container = name,
+                "the sources of liveness were tested by another start meanwhile; its verdict \
+                 stands"
+            );
         }
-        Ok(())
+        if kept.none() {
+            return Ok(Some(
+                Refusal::Refused(lifetime::unseen_text(&kept, &why)).to_error(&self.settings.name),
+            ));
+        }
+        Ok(None)
     }
 
     /// The status of an instance whose container `found` is, by C97 and
@@ -2559,7 +2614,7 @@ impl PodmanBackend {
                 ));
             }
         };
-        let _keeping = self.keeping.lock().await;
+        let _keeping = self.keeping.write().await;
         let mut first = None;
         let needed = match self.records.images_needed().await {
             Ok(needed) => Some(needed),
@@ -3358,6 +3413,13 @@ impl Backend for PodmanBackend {
 
     async fn run_was_started(&self, run: &RunRef) -> Option<bool> {
         self.run_was_started_kind(run).await
+    }
+
+    fn runtime_refusal(&self) -> Option<String> {
+        lock(&self.state)
+            .sources
+            .is_some_and(|s| s.none())
+            .then(|| SOURCES_NONE.to_owned())
     }
 
     async fn stop_run(&self, run: &RunRef, grace: Duration) -> Result<()> {

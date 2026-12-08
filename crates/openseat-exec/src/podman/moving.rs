@@ -567,27 +567,43 @@ impl PodmanBackend {
                 // (C145(1)).
                 let neutral = self.settings.layout.moving(space);
                 if self.hub_has(neutral.clone()).await? {
-                    return Err(Error::new(
+                    // The path is the Hub's, for its log; the owner is told
+                    // the state (C147(3)).
+                    tracing::warn!(
+                        backend = %self.settings.name,
+                        space = %space,
+                        "{what} is refused: the space's data is in the neutral form {} of a \
+                         move",
+                        neutral.display()
+                    );
+                    return Err(crate::error::mark_not_started(Error::new(
                         ErrorCode::BackendRuntimeRefused,
                         format!(
-                            "{what} is refused: the space's data is in the neutral form {} of \
+                            "{what} is refused: the data of space `{space}` is in the middle of \
                              a move; the move's next step settles it, or, with no move under \
-                             way, the operator decides which copy is the space's",
-                            neutral.display()
+                             way, the operator decides which copy is the space's"
                         ),
-                    ));
+                    )));
                 }
                 Ok(())
             }
-            Some(noted) => Err(Error::new(
-                ErrorCode::BackendRuntimeRefused,
-                format!(
-                    "{what} is refused: a move of the space is not settled on this backend (its \
-                     note {} says `{}`); the move's next step settles it",
+            Some(noted) => {
+                tracing::warn!(
+                    backend = %self.settings.name,
+                    space = %space,
+                    "{what} is refused: the note {} of the space's move says `{}`",
                     note_path(&self.moves_data_dir(), space).display(),
                     noted.word()
-                ),
-            )),
+                );
+                Err(crate::error::mark_not_started(Error::new(
+                    ErrorCode::BackendRuntimeRefused,
+                    format!(
+                        "{what} is refused: a move of space `{space}` is not settled on this \
+                         backend (its note says `{}`); the move's next step settles it",
+                        noted.word()
+                    ),
+                )))
+            }
         }
     }
 
@@ -662,9 +678,86 @@ impl PodmanBackend {
                 gone.push(space);
             }
         }
-        maint::blocking(move || notes_to_name(&data, &gone))
+        let mut out = {
+            let gone = gone.clone();
+            maint::blocking(move || notes_to_name(&data, &gone))
+                .await
+                .unwrap_or_else(|e| vec![format!("the notes of moves cannot be looked at: {e}")])
+        };
+        out.extend(self.neutral_forms_to_name().await);
+        out
+    }
+
+    /// The neutral forms `moving/<space>` that no move explains (C147(4)):
+    /// of a space on this backend, with no note of a move here and no move
+    /// of it under way in the records. Each refuses every start of its
+    /// space until the operator decides which copy is the space's. Records
+    /// that cannot say whether a move is under way have it named with that
+    /// condition.
+    async fn neutral_forms_to_name(&self) -> Vec<String> {
+        let dir = self.settings.layout.moving_dir();
+        let notes = self.moves_data_dir();
+        let listed = {
+            let dir = dir.clone();
+            maint::blocking(move || -> std::io::Result<Vec<(SpaceId, bool)>> {
+                let entries = match std::fs::read_dir(&dir) {
+                    Ok(entries) => entries,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                    Err(e) => return Err(e),
+                };
+                let mut out = Vec::new();
+                for entry in entries {
+                    let Ok(space) = entry?.file_name().to_string_lossy().parse::<SpaceId>() else {
+                        continue;
+                    };
+                    let noted = std::fs::symlink_metadata(note_path(&notes, space)).is_ok();
+                    out.push((space, noted));
+                }
+                out.sort();
+                Ok(out)
+            })
             .await
-            .unwrap_or_else(|e| vec![format!("the notes of moves cannot be looked at: {e}")])
+        };
+        let listed = match listed {
+            Ok(Ok(listed)) => listed,
+            Ok(Err(e)) => {
+                return vec![format!(
+                    "the neutral forms of moves in {} cannot be looked at: {e}",
+                    dir.display()
+                )];
+            }
+            Err(e) => {
+                return vec![format!(
+                    "the neutral forms of moves cannot be looked at: {e}"
+                )];
+            }
+        };
+        let mut out = Vec::new();
+        for (space, noted) in listed {
+            if noted {
+                continue;
+            }
+            match self.records.space(space).await {
+                Ok(Some(name)) if name == self.settings.name => {}
+                _ => continue,
+            }
+            let why = match self.records.move_under_way(space).await {
+                Ok(Some(true)) => continue,
+                Ok(Some(false)) => "no move of the space is under way",
+                Ok(None) | Err(_) => {
+                    "the records cannot say whether a move of the space is under way; if none \
+                     is"
+                }
+            };
+            out.push(format!(
+                "the neutral form {} of space `{space}` is here with no note of a move on this \
+                 backend, and {why}, nothing explains it: the space's starts, runs and builds \
+                 are refused while it is there. The operator decides which copy is the \
+                 space's, and removes the other",
+                dir.join(space.to_string()).display()
+            ));
+        }
+        out
     }
 
     async fn set_move_note(&self, space: SpaceId, noted: Option<Noted>) -> Result<()> {

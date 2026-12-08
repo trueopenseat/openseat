@@ -499,9 +499,17 @@ Podman reports it running: a run that has already ended (Podman then
 names neither its conmon process nor its cgroup) proves nothing and
 leaves them untried for the start after it, and a container whose
 conmon process or cgroup Podman does not name yet is asked again for up
-to 5 seconds. A source that does not see the probe is not used. With no source left the kind is
+to 5 seconds; a look at it that fails then decides nothing, and the
+start after it tries them. A source that does not see the probe is not used. With no source left the kind is
 refused, and the note names the unit settings that hide them
-(`ProtectProc=`, `PrivatePIDs=`, `ProtectControlGroups=`). The packaged
+(`ProtectProc=`, `PrivatePIDs=`, `ProtectControlGroups=`). The refusal
+stands until the backend is established again, at the next start of the
+Hub or a probe after it (C146(4)). A run whose container had started
+before the refusal has run: the kind stops it and keeps what it made,
+and the Hub records the run with `backend.runtime_refused`, not lost,
+removes it, and tries it again under the job's `retries`, but not on
+that backend while the refusal stands: the retry waits, queued, until
+the backend is established again. The packaged
 unit keeps `ProtectProc=invisible`: the signal and the cgroup scope
 still see. It also gives the Hub write access to the kind's two roots
 (`ReadWritePaths=-/run/openseat-ctr -/var/lib/openseat-podman`, each
@@ -712,11 +720,14 @@ from the reference.
     so `podman image prune` leaves it. An id is kept from the moment it
     is chosen: the tag is added when a deployment chooses the image for
     an environment, before the build starts, and at every start of an
-    instance or a run on that id; each time the runtime is asked, so a
-    tag removed behind the Hub's back is added again. A tag that cannot
-    be added fails the start, the run or the build with
-    `backend.runtime_unavailable`, which the caller may repeat; nothing
-    is used without its tag (C145(2)). So `podman image prune` is safe at
+    instance or a run on that id. Each time, the look at the image that
+    the start makes anyway decides: when its tags do not name the
+    installation's tag, as after a tag removed behind the Hub's back,
+    the tag is added (C145(2), C147(2)). At most one tag call for an
+    image runs at a time, and a start of another image does not wait for
+    it. A tag that cannot be added fails the start, the run or the build
+    with `backend.runtime_unavailable` before anything is made, which the
+    Hub repeats (C147(1)); nothing is used without its tag. So `podman image prune` is safe at
     every step. The backend's housekeeping, at the Hub's start and then
     every hour, only adds a tag that went missing and removes the tags
     of ids no longer needed. An id is needed while a stored version or
@@ -1219,19 +1230,32 @@ is not taken for gone.
 **The kind holds what the frame holds (C142(7), C145(1)).** While a note
 of a space's move exists, the `podman` kind itself refuses a start, a
 run, a build, the preparation of the space's data and the removal of
-that space (`backend.runtime_refused`, naming the note; `busy` while an
-operation of the move runs), also after a restart of the Hub and before
-the Hub takes the move up again. While the neutral form
+that space (`backend.runtime_refused`, saying what the note says; `busy`
+while an operation of the move runs), also after a restart of the Hub
+and before the Hub takes the move up again. While the neutral form
 `moving/<space>` exists it refuses the same but the removal, as the
-helper does, naming the neutral form: the space's data is not simply
-here then. A start, a run, a build or a preparation is registered
+helper does, saying that the space's data is in the middle of a move:
+the space's data is not simply here then. What the owner is told names
+the space and the state; the path of the note or of the neutral form
+is in the Hub's log (C147(3)). These refusals, and a keep tag that
+cannot be added (C141(1)), come before anything is made, and say so
+(C147(1)): the Hub tries such a run again under the job's `retries`,
+with no unit of unknown state, and a refused start of an instance does
+not count as the application ending at its start (no crash loop, and a
+deployment's candidate fails with the refusal's own code). A start, a run, a build or a preparation is registered
 before it looks, under the lock a move's operation takes its hold with,
 so the two always see each other: a move's operation waits for one that
 passed its look. The count before a move holds nothing of this
 (C144(1)): it runs while the space still serves, and its starts, runs
 and builds go on; only the move's own operations wait for the count. The
 hand-over counts the stopped space again before it copies. A note of a space that no longer exists is named by
-`openseat-hub check` and removed by that space's removal. The removal's
+`openseat-hub check` and removed by that space's removal. A neutral
+form of a space on this backend with no note here and no move of the
+space under way (a removal that was not durable, a note removed by hand)
+is named by `openseat admin status` and `openseat-hub check` with its
+path (C147(4)): its space starts nothing until the operator decides
+which copy is the space's. `check` reads no moves from the database and
+names it with that condition. The removal's
 maintenance container mounts the kind's whole `data/spaces` directory,
 not only the space's tree: a tree cannot be removed through a mount of
 itself (it is the mount point), and its parent must be writable to

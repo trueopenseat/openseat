@@ -605,8 +605,11 @@ putting the old configuration in place again and removing
 has written to PostgreSQL, copy the installation back with `db copy`
 from the PostgreSQL configuration to the SQLite one, into a new SQLite
 file: move the old `hub.db` aside first, with its side files. Nothing
-written on PostgreSQL is lost. [postgres.md](./postgres.md#back-to-sqlite)
-gives the steps and what the copy back refuses. Back up
+written on PostgreSQL is lost. The copy back marks the PostgreSQL
+database as left, so that no Hub, from any host, starts on it again; a
+later move to PostgreSQL goes into a new schema.
+[postgres.md](./postgres.md#back-to-sqlite) gives the steps and what the
+copy back refuses. Back up
 a Hub on PostgreSQL as [postgres.md](./postgres.md#backup-and-restore)
 says.
 
