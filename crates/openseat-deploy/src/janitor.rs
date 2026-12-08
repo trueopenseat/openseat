@@ -1,0 +1,698 @@
+//! The janitor (stage 5, piece 5.2a3): the task that ends the members of
+//! a cluster whose heartbeat stopped, and cleans after every ended
+//! member.
+//!
+//! One node at a time holds the lease `janitor`. Every ten seconds its
+//! holder makes one pass, in two steps (C94):
+//!
+//! 1. **Declare.** A member that is not ended, other than this one, whose
+//!    heartbeat is older than `cluster.node_timeout` by the database's
+//!    clock, is declared `gone` as `silent`, on the condition that its
+//!    heartbeat is still the one that was read. Nothing else is written.
+//!    The janitor judges only while its own node can work and its own
+//!    heartbeats were each answered in time for at least the node
+//!    timeout, and for six at least (C4, C118(1)): a slow database makes
+//!    every heartbeat late, and then it judges nobody.
+//! 2. **Clean.** Every ended member that is not cleaned yet is cleaned:
+//!    a member declared gone, by this pass or another, by a join or by a
+//!    command; and a member that left as `stopped_running` once its last
+//!    heartbeat is older than the node timeout (C111). The store fails
+//!    the member's unfinished deployments with `deploy.interrupted` and
+//!    records `node.gone` once; the janitor then writes what any other
+//!    interrupted deployment gets: the last line of its log, the event
+//!    `deployment.failed` and the failed try of a followed source
+//!    (C118(4)).
+//!
+//! Ended rows are removed a day after they ended, or after the wait of
+//! §4 and ten minutes when that is longer, and never while their wait is
+//! still being counted (C118(3)).
+//!
+//! **The second wait** (C95). What a gone member ran is acted on only
+//! once both clocks say the wait is over: the database's, since the
+//! member's last heartbeat, and the holder's own, since it first saw the
+//! row ended. [`Waits`] keeps the second count; [`after_wait`] asks
+//! both. A holder that loses the lease, or whose id changes, or whose
+//! renewal came late, counts again from its next look. Nothing acts on
+//! the wait yet: runs come with piece 5.2d1, caches with 5.2d2, held
+//! spaces with 5.2d3.
+//!
+//! The decision of a pass is [`plan`], a function without a database
+//! (C118(10)); the task around it reads, writes and keeps the lease.
+//!
+//! On SQLite there is no janitor: the one Hub's join cleans every other
+//! row (C106).
+
+use openseat_store::model::{Beat, EndedWhy, Member, MemberState, Millis, NodeId};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The lease the janitor works under.
+pub const LEASE: &str = "janitor";
+
+/// How often the holder makes a pass.
+pub const PASS_EVERY: Duration = Duration::from_secs(10);
+
+/// How long the lease is held without a renewal. Each pass renews it.
+pub const LEASE_TTL: Duration = Duration::from_secs(30);
+
+/// A holder stops its work once this has passed, on its own clock, since
+/// it sent the renewal that last succeeded (§2 Leases).
+pub const STOP_AFTER: Duration = openseat_store::MEMBER_WRITES_FOR;
+
+/// How often a member sends its heartbeat.
+pub const BEAT_EVERY: Duration = Duration::from_secs(5);
+
+/// The fewest heartbeats in time the janitor asks of its own node before
+/// it judges another (C4).
+pub const FEWEST_BEATS: usize = 6;
+
+/// How long an ended row is kept at least.
+pub const KEEP_ENDED: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long after the wait an ended row is kept at least (C118(3)).
+pub const KEPT_AFTER_THE_WAIT: Duration = Duration::from_secs(10 * 60);
+
+/// The stop time of a run (C101).
+const RUN_STOP_TIME: Duration = Duration::from_secs(10);
+
+/// The wait of §4 for a run grace (C101): `run_grace`, the stop time of
+/// a run (10 s), and a margin of 30 s or a tenth of `run_grace`,
+/// whichever is longer. After it, what a node that went silent ran has
+/// been stopped by its deadlines.
+pub fn wait_of(run_grace: Duration) -> Duration {
+    run_grace + RUN_STOP_TIME + Duration::from_secs(30).max(run_grace / 10)
+}
+
+/// How many of its own heartbeats in a row a node must have had answered
+/// in time before its janitor judges another node (C118(1)): enough to
+/// cover `node_timeout` at one heartbeat every [`BEAT_EVERY`], and
+/// [`FEWEST_BEATS`] at least.
+pub fn beats_needed(node_timeout: Duration) -> usize {
+    let every = BEAT_EVERY.as_millis();
+    let covering = node_timeout.as_millis().div_ceil(every);
+    usize::try_from(covering)
+        .unwrap_or(usize::MAX)
+        .max(FEWEST_BEATS)
+}
+
+/// What the janitor asks of the member this process is. The Hub's
+/// membership answers it.
+pub trait MemberView: Send + Sync {
+    /// The member's id: a new one after a rejoin.
+    fn id(&self) -> NodeId;
+    /// Whether the node's own last heartbeats were each answered in time,
+    /// as many as [`beats_needed`] asks for the node timeout (C118(1)).
+    fn beats_on_time(&self) -> bool;
+    /// Whether the node may work now: it is `active` and its last
+    /// heartbeat that was answered is young enough.
+    fn can_work(&self) -> bool;
+}
+
+/// The two times of `[cluster]` that the janitor works with (C118(8)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Times {
+    /// A heartbeat older than this, by the database's clock, is stale.
+    pub node_timeout: Duration,
+    /// The grace of a run, from which the wait of §4 is made.
+    pub run_grace: Duration,
+}
+
+impl Times {
+    /// The wait of §4 ([`wait_of`]).
+    pub fn wait(&self) -> Duration {
+        wait_of(self.run_grace)
+    }
+}
+
+/// A clock that counts the holder's own time: [`openseat_store::lease_clock`]
+/// in the product, which goes on while the host sleeps; a test gives its
+/// own.
+pub type OwnClock = Arc<dyn Fn() -> Duration + Send + Sync>;
+
+/// Whether the wait of §4 is counted for `member`: it was ended as gone
+/// while silent, or left while something of it still ran (C95, C111).
+/// A member that was succeeded, or that left with nothing running, left
+/// nothing to wait for.
+pub fn counted(member: &Member) -> bool {
+    match (member.state, member.ended_why) {
+        (MemberState::Gone, Some(EndedWhy::Silent)) => true,
+        (MemberState::Left, Some(EndedWhy::StoppedRunning)) => true,
+        _ => false,
+    }
+}
+
+/// Per ended member, when this holder of the lease first saw it ended,
+/// on its own clock (C95, C118(2)). A new holder starts with none.
+pub struct Waits {
+    clock: OwnClock,
+    seen: BTreeMap<NodeId, Duration>,
+}
+
+impl Default for Waits {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for Waits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Waits").field("seen", &self.seen).finish()
+    }
+}
+
+impl Waits {
+    /// Counts on [`openseat_store::lease_clock`].
+    pub fn new() -> Waits {
+        Waits::with_clock(Arc::new(openseat_store::lease_clock))
+    }
+
+    /// Counts on `clock`.
+    pub fn with_clock(clock: OwnClock) -> Waits {
+        Waits {
+            clock,
+            seen: BTreeMap::new(),
+        }
+    }
+
+    /// The time on the holder's own clock.
+    pub fn now(&self) -> Duration {
+        (self.clock)()
+    }
+
+    /// Notes that the member `id` is seen ended now, unless it was seen
+    /// before.
+    pub fn start(&mut self, id: &NodeId) {
+        let now = self.now();
+        self.seen.entry(id.clone()).or_insert(now);
+    }
+
+    /// When the member `id` was first seen ended, if it was.
+    pub fn seen_at(&self, id: &NodeId) -> Option<Duration> {
+        self.seen.get(id).copied()
+    }
+
+    /// How long this holder has seen the member `id` ended.
+    pub fn seen_for(&self, id: &NodeId) -> Option<Duration> {
+        self.seen_at(id).map(|at| self.now().saturating_sub(at))
+    }
+
+    /// Whether the member `id` is counted.
+    pub fn counts(&self, id: &NodeId) -> bool {
+        self.seen.contains_key(id)
+    }
+
+    /// Forgets every count: the lease was lost, the holder's id changed,
+    /// or a renewal came late. The next look starts each count again.
+    pub fn reset(&mut self) {
+        self.seen.clear();
+    }
+
+    /// How many members are counted.
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
+
+    /// Keeps the counts of the members `keep` names, and forgets the rest.
+    fn keep_only(&mut self, keep: &[&NodeId]) {
+        self.seen.retain(|id, _| keep.contains(&id));
+    }
+}
+
+/// The time a member's wait is counted from by the database's clock: its
+/// last heartbeat, or, for a row that has none, its end.
+fn last_beat_of(member: &Member) -> Option<Millis> {
+    member.last_beat_at.or(member.ended_at)
+}
+
+fn millis(d: Duration) -> Millis {
+    Millis::try_from(d.as_millis()).unwrap_or(Millis::MAX)
+}
+
+/// Whether the wait of §4 is over for `member` (C95): `wait` has passed
+/// since its last heartbeat by the database's clock (`database_now`),
+/// **and** this holder has itself seen the member ended for `wait` on
+/// its own clock. False for a member whose wait is not counted.
+pub fn after_wait(member: &Member, waits: &Waits, database_now: Millis, wait: Duration) -> bool {
+    if !counted(member) {
+        return false;
+    }
+    let Some(last) = last_beat_of(member) else {
+        return false;
+    };
+    let by_database = database_now.saturating_sub(last) >= millis(wait);
+    let by_own_clock = waits.seen_for(&member.id).is_some_and(|seen| seen >= wait);
+    by_database && by_own_clock
+}
+
+/// What one pass reads: who this is, every member with its heartbeat,
+/// the database's time after they were read, and whether this node may
+/// judge another now.
+#[derive(Clone, Copy, Debug)]
+pub struct Look<'a> {
+    /// The member this process is.
+    pub me: &'a NodeId,
+    pub members: &'a [(Member, Option<Beat>)],
+    /// The database's time, read after the members.
+    pub database_now: Millis,
+    /// The node can work and its own heartbeats cover the node timeout
+    /// (C118(1)).
+    pub judges: bool,
+    pub times: Times,
+}
+
+/// One thing a pass does, in the order [`plan`] gives them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Act {
+    /// Ends the member as `gone` with `silent`, if its heartbeat is still
+    /// `seen_beat_at` (the first step).
+    Declare { id: NodeId, seen_beat_at: Millis },
+    /// Cleans after the ended member (the second step).
+    Clean(NodeId),
+    /// Removes the ended and cleaned rows that ended before `before`.
+    Remove { before: Millis },
+}
+
+/// The decision of one pass (C118(10)): what to declare, what to clean
+/// and up to when ended rows may be removed, from what the pass read.
+/// It notes in `waits` each member it sees ended whose wait is counted,
+/// and forgets those it no longer sees so.
+///
+/// * A member is declared when it is not ended, is not this one, and its
+///   heartbeat is older than the node timeout by the database's clock;
+///   only when `look.judges`.
+/// * A member is cleaned when it is ended and not cleaned, and is `gone`,
+///   or left as `stopped_running` with a last heartbeat older than the
+///   node timeout; and so is every member declared by this pass.
+/// * Rows are removed up to a day ago, or the wait and ten minutes ago
+///   when that is longer; earlier still when a row ended before that
+///   whose wait this holder has not counted through yet (C118(3)). No
+///   act is given while no ended row is old enough.
+pub fn plan(look: &Look<'_>, waits: &mut Waits) -> Vec<Act> {
+    let timeout = millis(look.times.node_timeout);
+    let now = look.database_now;
+    let wait = look.times.wait();
+    // The counts of the second wait.
+    let mut followed: Vec<&NodeId> = Vec::new();
+    for (member, _) in look.members {
+        if member.state.is_ended() && counted(member) {
+            waits.start(&member.id);
+            followed.push(&member.id);
+        }
+    }
+    waits.keep_only(&followed);
+
+    let mut acts = Vec::new();
+    let mut declared = Vec::new();
+    if look.judges {
+        for (member, beat) in look.members {
+            if member.state.is_ended() || member.id == *look.me {
+                continue;
+            }
+            let Some(beat) = beat else {
+                continue;
+            };
+            if now.saturating_sub(beat.beat_at) > timeout {
+                declared.push(member.id.clone());
+                acts.push(Act::Declare {
+                    id: member.id.clone(),
+                    seen_beat_at: beat.beat_at,
+                });
+            }
+        }
+    }
+    for (member, _) in look.members {
+        if !member.state.is_ended() || member.cleaned_at.is_some() {
+            continue;
+        }
+        let left_running_long = member.state == MemberState::Left
+            && member.ended_why == Some(EndedWhy::StoppedRunning)
+            && last_beat_of(member).is_some_and(|at| at < now.saturating_sub(timeout));
+        if member.state == MemberState::Gone || left_running_long {
+            acts.push(Act::Clean(member.id.clone()));
+        }
+    }
+    acts.extend(declared.into_iter().map(Act::Clean));
+
+    let kept = millis(KEEP_ENDED.max(wait + KEPT_AFTER_THE_WAIT));
+    let mut before = now.saturating_sub(kept);
+    for (member, _) in look.members {
+        if let Some(ended_at) = member.ended_at
+            && ended_at < before
+            && counted(member)
+            && !after_wait(member, waits, now, wait)
+        {
+            before = ended_at;
+        }
+    }
+    let old_enough = look
+        .members
+        .iter()
+        .any(|(member, _)| member.ended_at.is_some_and(|at| at < before));
+    if old_enough {
+        acts.push(Act::Remove { before });
+    }
+    acts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openseat_store::model::{HostMark, Release};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const MIN: Millis = 60_000;
+    const T: Millis = 1_800_000_000_000;
+
+    fn member(name: &str, state: MemberState, why: Option<EndedWhy>) -> Member {
+        Member {
+            id: NodeId(format!("{name}-id")),
+            name: name.to_owned(),
+            release: Release {
+                text: "1".to_owned(),
+                serial: 1,
+            },
+            platform: "test".to_owned(),
+            fingerprints: BTreeMap::new(),
+            host: HostMark {
+                boot_id: String::new(),
+                lock_dev: 0,
+                lock_ino: 0,
+                pid: 1,
+                process_started: 0,
+            },
+            proof: String::new(),
+            seen_by: None,
+            state,
+            created_at: T - 60 * MIN,
+            ended_at: why.map(|_| T - MIN),
+            ended_why: why,
+            last_beat_at: why.map(|_| T - MIN),
+            cleaned_at: None,
+            drain_deadline: None,
+        }
+    }
+
+    fn beat(member: &Member, at: Millis) -> Option<Beat> {
+        Some(Beat {
+            node_id: member.id.clone(),
+            beat_at: at,
+            published: None,
+        })
+    }
+
+    /// A clock a test moves by hand.
+    fn hand_clock() -> (Arc<AtomicU64>, Waits) {
+        let at = Arc::new(AtomicU64::new(1_000_000));
+        let read = Arc::clone(&at);
+        (
+            at,
+            Waits::with_clock(Arc::new(move || {
+                Duration::from_millis(read.load(Ordering::SeqCst))
+            })),
+        )
+    }
+
+    fn times() -> Times {
+        Times {
+            node_timeout: Duration::from_secs(30),
+            run_grace: Duration::from_secs(120),
+        }
+    }
+
+    #[test]
+    fn the_wait_is_the_grace_the_stop_time_and_the_margin() {
+        assert_eq!(wait_of(Duration::from_secs(300)), Duration::from_secs(340));
+        assert_eq!(wait_of(Duration::from_secs(120)), Duration::from_secs(160));
+        // From 300 s up the margin is a tenth of the grace.
+        assert_eq!(wait_of(Duration::from_secs(600)), Duration::from_secs(670));
+        assert_eq!(
+            wait_of(Duration::from_secs(86_400)),
+            Duration::from_secs(86_400 + 10 + 8_640)
+        );
+        assert_eq!(times().wait(), Duration::from_secs(160));
+    }
+
+    #[test]
+    fn the_heartbeats_asked_cover_the_node_timeout_and_are_six_at_least() {
+        assert_eq!(beats_needed(Duration::from_secs(25)), 6);
+        assert_eq!(beats_needed(Duration::from_secs(30)), 6);
+        assert_eq!(beats_needed(Duration::from_secs(31)), 7);
+        assert_eq!(beats_needed(Duration::from_secs(60)), 12);
+        assert_eq!(beats_needed(Duration::from_secs(3600)), 720);
+        assert_eq!(beats_needed(Duration::ZERO), 6);
+    }
+
+    #[test]
+    fn a_silent_member_is_declared_and_cleaned_and_a_fresh_one_and_this_one_are_not() {
+        let me = member("me", MemberState::Active, None);
+        let silent = member("silent", MemberState::Active, None);
+        let fresh = member("fresh", MemberState::Draining, None);
+        let rows = vec![
+            (me.clone(), beat(&me, T - 31_000)),
+            (silent.clone(), beat(&silent, T - 30_001)),
+            (fresh.clone(), beat(&fresh, T - 30_000)),
+        ];
+        let (_, mut waits) = hand_clock();
+        let look = Look {
+            me: &me.id,
+            members: &rows,
+            database_now: T,
+            judges: true,
+            times: times(),
+        };
+        assert_eq!(
+            plan(&look, &mut waits),
+            vec![
+                Act::Declare {
+                    id: silent.id.clone(),
+                    seen_beat_at: T - 30_001
+                },
+                Act::Clean(silent.id.clone()),
+            ]
+        );
+        // A node whose own heartbeats were late judges nobody.
+        let not_judging = Look {
+            judges: false,
+            ..look
+        };
+        assert_eq!(plan(&not_judging, &mut waits), vec![]);
+        // A member with no heartbeat row cannot be declared on condition.
+        let rows = vec![(silent.clone(), None)];
+        assert_eq!(
+            plan(
+                &Look {
+                    members: &rows,
+                    ..look
+                },
+                &mut waits
+            ),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn every_ended_row_not_cleaned_is_cleaned_and_a_left_one_only_once_its_beat_is_stale() {
+        let me = member("me", MemberState::Active, None);
+        let declared = member("declared", MemberState::Gone, Some(EndedWhy::Silent));
+        let succeeded = member("succeeded", MemberState::Gone, Some(EndedWhy::Succeeded));
+        let mut left_young = member("young", MemberState::Left, Some(EndedWhy::StoppedRunning));
+        left_young.last_beat_at = Some(T - 29_000);
+        let left_old = member("old", MemberState::Left, Some(EndedWhy::StoppedRunning));
+        let mut cleaned = member("cleaned", MemberState::Gone, Some(EndedWhy::Silent));
+        cleaned.cleaned_at = Some(T - MIN);
+        let rows: Vec<_> = [&me, &declared, &succeeded, &left_young, &left_old, &cleaned]
+            .into_iter()
+            .map(|m| (m.clone(), None))
+            .collect();
+        let (_, mut waits) = hand_clock();
+        let acts = plan(
+            &Look {
+                me: &me.id,
+                members: &rows,
+                database_now: T,
+                judges: false,
+                times: times(),
+            },
+            &mut waits,
+        );
+        assert_eq!(
+            acts,
+            vec![
+                Act::Clean(declared.id.clone()),
+                Act::Clean(succeeded.id.clone()),
+                Act::Clean(left_old.id.clone()),
+            ]
+        );
+        // The second wait is counted for the rows gone silent and left
+        // running, and for no other.
+        let mut counted: Vec<_> = rows
+            .iter()
+            .map(|(m, _)| m)
+            .filter(|m| waits.counts(&m.id))
+            .map(|m| m.name.as_str())
+            .collect();
+        counted.sort_unstable();
+        assert_eq!(counted, ["cleaned", "declared", "old", "young"]);
+    }
+
+    /// [5.2a3] `after_wait` with the test's two clocks: false until the
+    /// wait has passed on both; a second janitor that takes the lease
+    /// after the declaration counts from its own first look; with the
+    /// database's time moved two minutes ahead after the declaration,
+    /// still false until the janitor's own clock has counted the wait.
+    #[test]
+    fn after_wait_needs_the_wait_on_both_clocks() {
+        let wait = Duration::from_secs(160);
+        let gone = member("gone", MemberState::Gone, Some(EndedWhy::Silent));
+        let last = gone.last_beat_at.unwrap();
+        let (clock, mut first) = hand_clock();
+        let tick = |s: u64| clock.fetch_add(s * 1000, Ordering::SeqCst);
+        // Not seen yet: false whatever the database says.
+        assert!(!after_wait(&gone, &first, last + 10 * MIN, wait));
+        first.start(&gone.id);
+        assert!(!after_wait(&gone, &first, last + 10 * MIN, wait));
+        tick(159);
+        assert!(!after_wait(&gone, &first, last + 10 * MIN, wait));
+        tick(1);
+        // Both clocks.
+        assert!(after_wait(&gone, &first, last + 10 * MIN, wait));
+        assert!(!after_wait(&gone, &first, last + 159_999, wait));
+        assert!(after_wait(&gone, &first, last + 160_000, wait));
+
+        // A second janitor took the lease after the declaration: it
+        // counts from its own first look, whatever the first counted.
+        let (second_clock, mut second) = hand_clock();
+        second_clock.fetch_add(500_000, Ordering::SeqCst);
+        second.start(&gone.id);
+        assert!(!after_wait(&gone, &second, last + 10 * MIN, wait));
+        second_clock.fetch_add(160_000, Ordering::SeqCst);
+        assert!(after_wait(&gone, &second, last + 10 * MIN, wait));
+
+        // The database's time moved two minutes ahead after the
+        // declaration: by it the wait is over 40 s after the last
+        // heartbeat; by the janitor's own clock it is not.
+        let (own, mut third) = hand_clock();
+        third.start(&gone.id);
+        own.fetch_add(40_000, Ordering::SeqCst);
+        let shifted = last + 40_000 + 2 * MIN;
+        assert!(!after_wait(&gone, &third, shifted, wait));
+        own.fetch_add(119_999, Ordering::SeqCst);
+        assert!(!after_wait(&gone, &third, shifted + 119_999, wait));
+        own.fetch_add(1, Ordering::SeqCst);
+        assert!(after_wait(&gone, &third, shifted + 120_000, wait));
+    }
+
+    #[test]
+    fn a_count_starts_again_after_a_reset_and_is_kept_only_for_the_rows_it_follows() {
+        let me = member("me", MemberState::Active, None);
+        let gone = member("gone", MemberState::Gone, Some(EndedWhy::Silent));
+        let rows = vec![(me.clone(), None), (gone.clone(), None)];
+        let (clock, mut waits) = hand_clock();
+        let look = Look {
+            me: &me.id,
+            members: &rows,
+            database_now: T + 10 * MIN,
+            judges: true,
+            times: times(),
+        };
+        plan(&look, &mut waits);
+        let first = waits.seen_at(&gone.id).unwrap();
+        clock.fetch_add(200_000, Ordering::SeqCst);
+        plan(&look, &mut waits);
+        assert_eq!(
+            waits.seen_at(&gone.id),
+            Some(first),
+            "the first look counts"
+        );
+        assert!(after_wait(&gone, &waits, T + 10 * MIN, times().wait()));
+        // The lease was lost: the count starts again at the next look.
+        waits.reset();
+        assert!(!after_wait(&gone, &waits, T + 10 * MIN, times().wait()));
+        plan(&look, &mut waits);
+        assert_eq!(waits.seen_for(&gone.id), Some(Duration::ZERO));
+        // A row that is gone from the table is forgotten.
+        let rows = vec![(me.clone(), None)];
+        plan(
+            &Look {
+                members: &rows,
+                ..look
+            },
+            &mut waits,
+        );
+        assert!(waits.is_empty());
+        // The ended rows of other kinds are not followed.
+        let left = member("left", MemberState::Left, Some(EndedWhy::Stopped));
+        assert!(!counted(&left));
+        assert!(!after_wait(&left, &waits, T + 100 * MIN, Duration::ZERO));
+    }
+
+    #[test]
+    fn ended_rows_are_removed_after_a_day_or_the_wait_and_never_while_their_wait_is_counted() {
+        let me = member("me", MemberState::Active, None);
+        let mut old = member("old", MemberState::Gone, Some(EndedWhy::Silent));
+        old.ended_at = Some(T - 2 * 1440 * MIN);
+        old.last_beat_at = old.ended_at;
+        old.cleaned_at = old.ended_at;
+        let mut young = member("young", MemberState::Left, Some(EndedWhy::Stopped));
+        young.ended_at = Some(T - 1439 * MIN);
+        let rows = vec![(me.clone(), None), (young.clone(), None)];
+        let (clock, mut waits) = hand_clock();
+        let mut look = Look {
+            me: &me.id,
+            members: &rows,
+            database_now: T,
+            judges: true,
+            times: times(),
+        };
+        // Nothing ended a day ago: no removal is asked.
+        assert_eq!(plan(&look, &mut waits), vec![]);
+
+        // A row two days old whose wait this holder has not counted yet
+        // is kept: the removal stops before it.
+        let rows = vec![(me.clone(), None), (old.clone(), None)];
+        look.members = &rows;
+        let acts = plan(&look, &mut waits);
+        assert_eq!(acts, vec![], "{acts:?}");
+        clock.fetch_add(160_000, Ordering::SeqCst);
+        assert_eq!(
+            plan(&look, &mut waits),
+            vec![Act::Remove {
+                before: T - 1440 * MIN
+            }]
+        );
+
+        // A grace near its bound: the wait and ten minutes are longer
+        // than a day.
+        let long = Times {
+            node_timeout: Duration::from_secs(30),
+            run_grace: Duration::from_secs(86_400),
+        };
+        let kept = millis(wait_of(long.run_grace) + KEPT_AFTER_THE_WAIT);
+        let mut ended = member("ended", MemberState::Left, Some(EndedWhy::Stopped));
+        ended.ended_at = Some(T - kept + 1);
+        let rows = vec![(me.clone(), None), (ended.clone(), None)];
+        let look = Look {
+            members: &rows,
+            times: long,
+            ..look
+        };
+        assert_eq!(plan(&look, &mut waits), vec![]);
+        ended.ended_at = Some(T - kept - 1);
+        let rows = vec![(me.clone(), None), (ended, None)];
+        assert_eq!(
+            plan(
+                &Look {
+                    members: &rows,
+                    ..look
+                },
+                &mut waits
+            ),
+            vec![Act::Remove { before: T - kept }]
+        );
+    }
+}

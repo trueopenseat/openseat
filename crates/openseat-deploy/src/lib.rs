@@ -18,6 +18,8 @@
 //! * [`outbox`]: mail about runs, and a space's mail settings.
 //! * [`follower`]: following a branch of a space's Git source.
 //! * [`retention`]: the hourly clean-up, and deleting a space.
+//! * [`janitor`]: ending the members of a cluster that went silent, and
+//!   cleaning after every ended member (stage 5).
 //! * [`rebuild`]: rebuilding spaces against the present platform (stage 4).
 //! * [`moving`]: moving spaces to another backend, as a rebuild (stage 4).
 //!
@@ -35,6 +37,7 @@ pub mod deployment;
 pub mod follower;
 pub mod foreign;
 pub mod images;
+pub mod janitor;
 pub mod moving;
 pub mod outbox;
 pub mod output;
