@@ -13,5 +13,6 @@ list is empty. Decision rows (C…) are in the specification repository,
 ## Reviews not yet made
 
 *   The second and third fix rounds of piece 4.3-H.
-*   The third fix round of pieces 4.3-K and 4.3-I, and the last round of 4.3-L.
+*   The third fix round of pieces 4.3-K and 4.3-I.
 *   The C62 round (the copy back marks its source before its rename).
+*   The C149 round (a refusal of the runtime ends only by a start that is seen).
