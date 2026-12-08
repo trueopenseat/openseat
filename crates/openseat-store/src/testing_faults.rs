@@ -29,7 +29,18 @@ struct Gate {
     left: usize,
     /// Calls held now.
     waiting: usize,
-    open: tokio::sync::watch::Sender<bool>,
+    open: tokio::sync::watch::Sender<Held>,
+}
+
+/// What the calls held at a gate are to do.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// Wait.
+    Wait,
+    /// Go on to the store.
+    Go,
+    /// Go on to the store, and answer `Unavailable` after it.
+    Lose,
 }
 
 fn take_one(map: &Mutex<HashMap<&'static str, usize>>, method: &'static str) -> bool {
@@ -74,7 +85,7 @@ impl Faulty {
             .or_insert_with(|| Gate {
                 left: 0,
                 waiting: 0,
-                open: tokio::sync::watch::channel(false).0,
+                open: tokio::sync::watch::channel(Held::Wait).0,
             })
             .left += times;
     }
@@ -90,18 +101,33 @@ impl Faulty {
 
     /// Lets the calls of `method` that are held go on, and holds no more.
     pub fn let_go(&self, method: &str) {
+        self.open(method, Held::Go);
+    }
+
+    /// As [`Faulty::let_go`], but each call that is held now answers
+    /// `Unavailable` once the store has answered it, as an armed call
+    /// does ([`Faulty::arm`]). The fault is for the calls held and for no
+    /// other: a call of the same method by another task, already on its
+    /// way or made a moment later, keeps its answer. [`Faulty::arm`]
+    /// cannot say that; it fails whichever call succeeds next.
+    pub fn let_go_and_lose(&self, method: &str) {
+        self.open(method, Held::Lose);
+    }
+
+    fn open(&self, method: &str, held: Held) {
         let gate = self
             .gates
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(method);
         if let Some(gate) = gate {
-            gate.open.send_replace(true);
+            gate.open.send_replace(held);
         }
     }
 
-    /// Waits while a call of `method` is to be held.
-    pub(crate) async fn gate(&self, method: &'static str) {
+    /// Waits while a call of `method` is to be held. Returns whether the
+    /// call's answer is to be lost ([`Faulty::let_go_and_lose`]).
+    pub(crate) async fn gate(&self, method: &'static str) -> bool {
         let mut open = {
             let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
             match gates.get_mut(method) {
@@ -110,10 +136,12 @@ impl Faulty {
                     gate.waiting += 1;
                     gate.open.subscribe()
                 }
-                _ => return,
+                _ => return false,
             }
         };
-        let _ = open.wait_for(|open| *open).await;
+        open.wait_for(|held| *held != Held::Wait)
+            .await
+            .is_ok_and(|held| *held == Held::Lose)
     }
 
     /// The next `times` successful calls of `method` answer `Unavailable`.
@@ -159,10 +187,15 @@ impl Faulty {
             .unwrap_or(0)
     }
 
-    pub(crate) fn after<T>(&self, method: &'static str, answer: StoreResult<T>) -> StoreResult<T> {
+    pub(crate) fn after<T>(
+        &self,
+        method: &'static str,
+        answer: StoreResult<T>,
+        lose: bool,
+    ) -> StoreResult<T> {
         add_one(&self.calls, method);
         let value = answer?;
-        if take_one(&self.armed, method) {
+        if lose || take_one(&self.armed, method) {
             add_one(&self.fired, method);
             return Err(StoreError::Unavailable(format!(
                 "injected after `{method}` committed: the answer was lost"

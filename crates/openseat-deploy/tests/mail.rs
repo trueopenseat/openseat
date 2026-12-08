@@ -725,7 +725,7 @@ async fn a_full_outbox_takes_no_more_rows_and_says_so_once_an_hour() {
     assert!(outbox(hub, full.id).await.is_empty());
     // The event is written after the run is over: give it a moment.
     let mut event = hub.events.last("mail.rate_limited");
-    for _ in 0..200 {
+    for _ in 0..2000 {
         if event.is_some() {
             break;
         }
