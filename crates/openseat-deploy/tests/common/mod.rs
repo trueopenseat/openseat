@@ -1150,6 +1150,26 @@ impl Hub {
         panic!("run {id} did not end");
     }
 
+    /// Waits for a deletion of `space` that runs in a task of its own.
+    /// Time passes, half a second of the clock for each short pause (the
+    /// runner's looks, which end the space's runs), only while the space
+    /// is still stored. Once its store step is done the deletion has ten
+    /// seconds of the clock for its removals, and leaves what it has not
+    /// begun by then to the housekeeping: a clock that went on used those
+    /// ten seconds up in a tenth of a second of real time, which a slow
+    /// machine can take before a removal begins.
+    pub async fn deletion_over<T>(&self, space: SpaceId, deleting: &tokio::task::JoinHandle<T>) {
+        for _ in 0..4000 {
+            if deleting.is_finished() {
+                return;
+            }
+            if self.store.space(space).await.unwrap().is_some() {
+                self.clock.advance(Duration::from_millis(500));
+            }
+            self.breathe().await;
+        }
+    }
+
     pub async fn deployment(&self, id: DeploymentId) -> Deployment {
         self.store.deployment(id).await.unwrap().unwrap()
     }

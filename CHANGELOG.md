@@ -9098,3 +9098,26 @@ Test code and CI only. No behaviour of the Hub changes.
   whose removal failed is removed by the next sweep; a rebuild test
   with the store failing at the second read, in place and for a move.
   The fake backend has a start that fails with its record kept.
+
+### A test fault: a deletion's ten seconds, used up by the test's clock
+
+- Seen on a hosted run (PostgreSQL 19):
+  `a_store_error_at_each_read_leaves_the_space_with_its_run_and_its_deployment`
+  found one thing "not tried yet" after a deletion where it expected
+  none. The product was not at fault. A deletion has ten seconds of the
+  clock for its removals once its store step is done, and leaves what it
+  has not begun by then to the housekeeping (C131(7)). The tests moved
+  their clock by half a second for each pause of 5 ms until the deletion
+  had answered, so the ten seconds were over after a tenth of a second
+  of real time. A machine that kept the deletion's thread waiting that
+  long made it give the data to the housekeeping.
+- Three places waited so: the helper `delete_busy` of the `remains`
+  suite, `an_environment_stored_while_a_deletion_waits_has_its_row`
+  there, and one test of the `jobs` suite. They now share
+  `Hub::deletion_over`, which lets time pass only while the space is
+  still stored: the runner's looks that end the space's runs need it,
+  the removals do not.
+- Evidence, with the database server and the tests on one processor
+  beside two busy loops: before, the `remains` suite failed in 3 of 25
+  runs, with the hosted run's message; with the helper alone changed, in
+  2 of 40, both in the second place; with all three changed, in 0 of 40.
