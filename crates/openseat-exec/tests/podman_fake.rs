@@ -233,6 +233,9 @@ struct Knobs {
     /// once its entry, as `start <name>`, is taken away, and is answered
     /// only once its entry `after start <name>` is (C151(9)).
     ops_held: Vec<String>,
+    /// The making of a container of one of these names is never
+    /// answered: its start is held while it prepares (C153(7)).
+    creates_held: Vec<String>,
     /// A run's container has ended already when its start answers, and
     /// its inspect, as Podman's of an ended container, names no conmon pid
     /// and no cgroup.
@@ -309,6 +312,7 @@ impl Default for Knobs {
             untag_delay: None,
             inspect_reply_delay: None,
             ops_held: Vec::new(),
+            creates_held: Vec::new(),
             run_inspect_fails_at: 0,
             running_run_inspects: 0,
             no_proofs_for: Vec::new(),
@@ -941,6 +945,20 @@ impl Fake {
                     };
                     let not_found = (404, br#"{"message":"no such container"}"#.to_vec());
                     let mut held_after: Option<String> = None;
+                    if path == "/containers/create"
+                        && let Ok(asked) = serde_json::from_slice::<Value>(&body)
+                        && let Some(name) = asked["name"].as_str()
+                    {
+                        while knobs
+                            .lock()
+                            .unwrap()
+                            .creates_held
+                            .iter()
+                            .any(|held| held == name)
+                        {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    }
                     if let Some(op) = ["start", "stop", "kill"]
                         .into_iter()
                         .find(|op| path.ends_with(&format!("/{op}")))
@@ -1825,6 +1843,14 @@ impl Fake {
         let c = world.alive.get_mut(&id).unwrap();
         c.status = "exited".into();
         c.exit_code = code;
+    }
+
+    /// Podman's state of the container is lost, as after a restart of
+    /// the host: a container that ran is reported `created` again.
+    fn forget_state(&self, name: &str) {
+        let mut world = self.world.lock().unwrap();
+        let id = world.find(name).unwrap();
+        world.alive.get_mut(&id).unwrap().status = "created".into();
     }
 
     fn id_of(&self, name: &str) -> Option<String> {
@@ -4270,9 +4296,10 @@ async fn a_start_that_waited_past_the_bound_is_refused_and_leaves_nothing() {
     assert!(runs(&place, &instance_name));
 }
 
-/// [C152(1)] A Hub that stops while a run's start waits at the gate
-/// leaves the run's note and a container that was made and never
-/// started. The next Hub's kind says that nothing of the run was
+/// [C152(1), C153] A Hub that stops while a run's start waits at the gate
+/// leaves the run's note, without the mark of the start, and a container
+/// that was made and never started. The next Hub's kind says that
+/// nothing of the run was
 /// started; the run's removal deletes the container and the note; and
 /// the run starts again under a new instance id. A start that comes
 /// before the removal removes them first, by itself. Mutations caught:
@@ -4313,9 +4340,9 @@ async fn a_hub_stopped_at_the_gate_leaves_a_run_that_was_never_started() {
             run_id: spec.run_id,
             instance_id: spec.instance_id.clone(),
         };
-        // While its start is under way, the kind does not say that the
-        // run was never started.
-        assert_eq!(backend.run_was_started(&run).await, Some(true));
+        // The mark of the start is not written before the gate is
+        // passed: nothing of the run was started yet (C153(1)).
+        assert_eq!(backend.run_was_started(&run).await, Some(false));
 
         // The Hub stops: both starts end where they are.
         waiting.abort();
@@ -4360,6 +4387,182 @@ async fn a_hub_stopped_at_the_gate_leaves_a_run_that_was_never_started() {
             openseat_types::spec::RunStatus::Running
         );
     }
+}
+
+/// [C153(3)] A Hub that stops while a run's start is still preparing
+/// (the note written, the directories made, no container yet) leaves a
+/// note without the mark of the start. The next Hub's kind says that
+/// nothing of the run was started, and that the run is gone, at once:
+/// it does not wait for the run's time limit. The run's removal takes
+/// what was made, and the run starts again under a new instance id; a
+/// start that comes before the removal removes it first. Mutation
+/// caught: the run left undecided for want of a scope (it then holds its
+/// job until its time limit, and is lost).
+#[tokio::test]
+async fn a_hub_stopped_while_a_run_was_prepared_leaves_a_run_that_was_never_started() {
+    if as_root() {
+        return;
+    }
+    for removed_first in [true, false] {
+        let place = patient();
+        let (backend, last) = untested_with_record(&place).await;
+        let backend = Arc::new(backend);
+        place.fake.set(|k| k.run_exits = None);
+        let spec = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+        let name = container_name(&spec.instance_id);
+        place.fake.set(|k| k.creates_held = vec![name.clone()]);
+        let made = |place: &Place| {
+            place
+                .fake
+                .calls()
+                .iter()
+                .filter(|call| *call == "POST /containers/create")
+                .count()
+        };
+        let before = made(&place);
+        let preparing = {
+            let (backend, spec) = (Arc::clone(&backend), spec.clone());
+            tokio::spawn(async move { backend.start_run(spec).await })
+        };
+        until("the start to ask for its container", || {
+            made(&place) > before
+        })
+        .await;
+        let run = openseat_exec::RunRef {
+            run_id: spec.run_id,
+            instance_id: spec.instance_id.clone(),
+        };
+        // The Hub stops.
+        preparing.abort();
+        let _ = preparing.await;
+        drop(backend);
+        assert!(place.fake.id_of(&name).is_none(), "no container was made");
+
+        let backend = from_record(&place, &last).await;
+        assert_eq!(backend.run_was_started(&run).await, Some(false));
+        assert_eq!(
+            backend.run_status(&run).await.unwrap(),
+            openseat_types::spec::RunStatus::Lost
+        );
+        if removed_first {
+            backend.remove_run(&run).await.unwrap();
+            assert_eq!(backend.run_was_started(&run).await, Some(false));
+        }
+        let mut again = spec;
+        again.instance_id = openseat_types::id::InstanceId::new();
+        backend
+            .start_run(again.clone())
+            .await
+            .expect("the run starts");
+        assert!(runs(&place, &container_name(&again.instance_id)));
+        let now = openseat_exec::RunRef {
+            run_id: again.run_id,
+            instance_id: again.instance_id.clone(),
+        };
+        assert_eq!(backend.run_was_started(&now).await, Some(true));
+    }
+}
+
+/// [C153(2)] Whether a run was started is read from the kind's mark,
+/// not from Podman's state. A run that ran, whose container Podman
+/// reports `created` again after the host restarted, was started: the
+/// next Hub's kind says so, and answers that the run is lost, not that
+/// its container was never started. So it is not run a second time with
+/// its attempt unused. Mutation caught: the answer taken from Podman's
+/// state (a job that must not run twice then does).
+#[tokio::test]
+async fn a_run_that_ran_is_started_also_when_podman_shows_it_as_created() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let (backend, last) = untested_with_record(&place).await;
+    place.fake.set(|k| k.run_exits = None);
+    let spec = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    let name = container_name(&spec.instance_id);
+    let run = openseat_exec::RunRef {
+        run_id: spec.run_id,
+        instance_id: spec.instance_id.clone(),
+    };
+    backend.start_run(spec).await.expect("the run starts");
+    assert_eq!(backend.run_was_started(&run).await, Some(true));
+    // The host restarts: the Hub is gone, and Podman has lost its state.
+    drop(backend);
+    place.fake.forget_state(&name);
+    let backend = from_record(&place, &last).await;
+    assert_eq!(backend.run_was_started(&run).await, Some(true));
+    assert_eq!(
+        backend.run_status(&run).await.unwrap(),
+        openseat_types::spec::RunStatus::Lost
+    );
+    assert_eq!(backend.run_was_started(&run).await, Some(true));
+}
+
+/// [C153(2)] A note of an earlier build does not say that the mark of
+/// the start is written. A run with such a note counts as started,
+/// with or without a mark, and the rules before the mark hold: a
+/// container that was made and never started is a run whose setup
+/// failed, and the run is not queued again. Mutation caught: the field
+/// read as set when it is absent (a run of an earlier build that ran is
+/// then run again).
+#[tokio::test]
+async fn a_run_with_a_note_of_an_earlier_build_counts_as_started() {
+    if as_root() {
+        return;
+    }
+    let place = holding();
+    let (backend, last) = untested_with_record(&place).await;
+    let backend = Arc::new(backend);
+    place.fake.set(|k| k.run_exits = None);
+    let first_spec = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    let first_name = container_name(&first_spec.instance_id);
+    place
+        .fake
+        .set(|k| k.no_proofs_for = vec![first_name.clone()]);
+    let first = {
+        let backend = Arc::clone(&backend);
+        tokio::spawn(async move { backend.start_run(first_spec).await })
+    };
+    until("the first container to run", || runs(&place, &first_name)).await;
+    let spec = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    let name = container_name(&spec.instance_id);
+    let waiting = {
+        let (backend, spec) = (Arc::clone(&backend), spec.clone());
+        tokio::spawn(async move { backend.start_run(spec).await })
+    };
+    until("the second container to be made", || {
+        asked_to(&place, &name, "init")
+    })
+    .await;
+    waiting.abort();
+    first.abort();
+    let _ = waiting.await;
+    let _ = first.await;
+    drop(backend);
+    // The note as an earlier build wrote it: without the field.
+    let note = place
+        .settings
+        .layout
+        .data_dir()
+        .join(kind::runs::RUNS_DIR)
+        .join(spec.run_id.to_string())
+        .join("run.json");
+    let mut old: Value = serde_json::from_slice(&std::fs::read(&note).unwrap()).unwrap();
+    assert_eq!(old["marks_start"], true);
+    old.as_object_mut().unwrap().remove("marks_start");
+    std::fs::write(&note, serde_json::to_vec(&old).unwrap()).unwrap();
+
+    place.fake.set(|k| k.no_proofs_for.clear());
+    let backend = from_record(&place, &last).await;
+    let run = openseat_exec::RunRef {
+        run_id: spec.run_id,
+        instance_id: spec.instance_id.clone(),
+    };
+    assert_eq!(backend.run_was_started(&run).await, Some(true));
+    assert!(matches!(
+        backend.run_status(&run).await.unwrap(),
+        openseat_types::spec::RunStatus::SetupFailed { .. }
+    ));
 }
 
 /// [C151(4)] A test start that gave its verdict does not hand the test

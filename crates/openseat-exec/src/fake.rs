@@ -304,9 +304,9 @@ struct Inner {
     /// Counts [`FakeBackend::leave_gate`].
     gate_left: u64,
     /// Runs whose start waits at the gate, or was left there by a Hub
-    /// that stopped (`true`): as the `podman` kind's, the record of the
-    /// start and a unit that was made and never started, each under the
-    /// instance id of that start (C152(1)).
+    /// that stopped (`true`): as the `podman` kind's, a note without the
+    /// mark of the start, and a unit that was made and never started,
+    /// each under the instance id of that start (C152(1), C153).
     made: HashMap<RunId, (InstanceId, bool)>,
     /// How many starts of runs wait in [`FakeBackend::hold_run_starts`].
     held_waiting: usize,
@@ -1912,14 +1912,10 @@ impl Backend for FakeBackend {
     }
 
     async fn run_was_started(&self, run: &RunRef) -> Option<bool> {
-        let inner = self.lock();
-        if inner.runs.contains_key(&run.run_id) {
-            return Some(true);
-        }
-        // A unit that was made and never started, left by a Hub that
-        // stopped: nothing of the run ran. One whose start is still
-        // under way may yet run.
-        Some(matches!(inner.made.get(&run.run_id), Some((_, false))))
+        // As the `podman` kind's mark (C153): a run counts as started
+        // from the moment its start passed the gate, and not before,
+        // whatever was made for it by then.
+        Some(self.lock().runs.contains_key(&run.run_id))
     }
 
     fn runtime_refusal(&self) -> Option<String> {

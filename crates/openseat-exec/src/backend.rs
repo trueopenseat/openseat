@@ -1186,22 +1186,24 @@ pub trait Backend: Send + Sync + 'static {
     /// Whether anything of the run was ever started here, from the
     /// backend's own record of the start: `Some(true)` when the record is
     /// there, `Some(false)` when there is none, `None` when the backend
-    /// keeps no such record or cannot read it. A kind that can show that
-    /// the run's unit was made and never started, as the `podman` kind
-    /// can of a container that was only created, answers `Some(false)`
-    /// for it too, though the record is there (C152(1)). The Hub asks it
-    /// of a run it found gone or never started, to say whether a Hub
-    /// stopped before anything of the run ran.
+    /// keeps no such record or cannot read it. A kind whose record says
+    /// when it asked its runtime to start the run's unit, as the `podman`
+    /// kind's does by a mark written just before that call, answers
+    /// `Some(false)` also while the record is there and the mark is not,
+    /// whatever was made by then (C153). It does not read the runtime's
+    /// state for this. The Hub asks it of a run it found gone or never
+    /// started, to say whether a Hub stopped before anything of the run
+    /// ran.
     fn run_was_started(&self, run: &RunRef) -> impl Future<Output = Option<bool>> + Send;
 
     /// Whether the record [`Self::run_was_started`] reads is written
     /// before anything of the run is made, outlasts the Hub and a restart
     /// of the host, and goes only when the run is removed, which the Hub
     /// asks for after it stored the run's end. Of a run that the Hub
-    /// stored as running, and of which such a backend has neither the
-    /// record nor a unit, nothing was started and nothing runs: the next
-    /// Hub queues it again with its attempt, and does not end it as lost
-    /// (C151(3)). `false` from a kind whose record a restart of the host
+    /// stored as running, and of which such a backend answers
+    /// `Some(false)`, nothing was started and nothing runs: the next
+    /// Hub removes what was made, queues the run again with its attempt,
+    /// and does not end it as lost (C151(3), C153). `false` from a kind whose record a restart of the host
     /// removes, or that keeps none. The record is in the Hub's data
     /// directory: a Hub started on another or a restored data directory
     /// finds none, and queues such a run again.

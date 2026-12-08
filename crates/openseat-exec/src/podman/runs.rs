@@ -18,7 +18,12 @@
 //!     the run's space, instance id and time limit. It is the kind's
 //!     record of the start ([`Backend::run_was_started`]), and it names the
 //!     run for the space's removal and its second look (C138(9)). It is
-//!     removed last, by `remove_run`.
+//!     removed last, by `remove_run`. Beside it the kind writes the mark
+//!     `started`, synced, immediately before it asks Podman to start the
+//!     run's container, after the gate; the note says that this build
+//!     writes it. A note that says so, without the mark, is a run of
+//!     which nothing ran, whatever was made; nothing else is read for
+//!     that question (C153).
 //! 2.  **The working copy** is made by the Hub in its own scratch
 //!     (`runs::prepare_scratch`: the copy of the bundle and the values of
 //!     the parameters), crossed into `data/runs/<run>/work`, given to the
@@ -127,10 +132,16 @@ const LIMIT: &str = "limit";
 const END: &str = "end.json";
 /// The run's scope as Podman reported it, noted at its start (C139(5)).
 const SCOPE: &str = "scope";
-/// Written only when the start failed before any container of the run was
-/// made: the one note from which a run Podman does not know is lost
-/// without a scope to look at (R5).
+/// Written by an earlier build when a start failed before any container
+/// of the run was made, and still read in a note of such a build: a run
+/// Podman does not know is then lost without a scope to look at (R5).
+/// This build says the same by the absence of [`STARTED`].
 const NOT_MADE: &str = "not-made";
+/// The mark that Podman was asked to start the run's container: an empty
+/// file, written and synced immediately before that call, after the
+/// gate (C153(1)). A note that says the mark is written, without it, is
+/// a run of which nothing ran.
+const STARTED: &str = "started";
 /// The kills for memory the Hub read in the run's scope (C139(6)).
 const OOM: &str = "oom";
 const FINISHED: &str = "finished.json";
@@ -146,6 +157,39 @@ pub struct RunNote {
     pub timeout_ms: u64,
     /// The run has its own read-only copy of the bundle (no working copy).
     pub bundle_copy: bool,
+    /// The kind that wrote this note writes the mark [`STARTED`] just
+    /// before it asks Podman to start the run's container (C153(1)).
+    /// `false` in a note of an earlier build, which says nothing so.
+    #[serde(default)]
+    pub marks_start: bool,
+}
+
+/// What the kind's own record says of whether anything of a run ran
+/// (C153(2)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Started {
+    /// No note: nothing was made for the run.
+    NoNote,
+    /// The note says the mark is written, and the mark is absent:
+    /// Podman was never asked to start the run's container, whatever
+    /// was made by then.
+    Never,
+    /// The mark is there, or the note is of a build that wrote none:
+    /// the run counts as started.
+    Maybe,
+}
+
+/// Reads [`Started`] from the run's note directory, and from nothing
+/// else: not from Podman's state, which shows `created` again for a
+/// container that ran once the runtime's own state was lost.
+fn started_of(data_dir: &Path, run: RunId) -> std::io::Result<Started> {
+    let Some(note) = read_json::<RunNote>(data_dir, run, NOTE)? else {
+        return Ok(Started::NoNote);
+    };
+    if note.marks_start && read_file(data_dir, run, STARTED)?.is_none() {
+        return Ok(Started::Never);
+    }
+    Ok(Started::Maybe)
 }
 
 /// Of a run whose container Podman does not know.
@@ -1047,6 +1091,7 @@ impl PodmanBackend {
             space: spec.space_id,
             timeout_ms: u64::try_from(spec.timeout.as_std().as_millis()).unwrap_or(u64::MAX),
             bundle_copy: spec.work_path.is_none(),
+            marks_start: true,
         };
         let bytes = serde_json::to_vec(&note).expect("a note is JSON");
         self.note_file(spec.run_id, NOTE, bytes).await?;
@@ -1119,11 +1164,6 @@ impl PodmanBackend {
                 }
             }
             Err((e, container)) => {
-                if container.is_none() {
-                    // Nothing was made: a note left by a removal that
-                    // fails below says so (R5).
-                    let _ = self.note_file(spec.run_id, NOT_MADE, Vec::new()).await;
-                }
                 if let Err(left) = self
                     .remove_run_parts(live, &note, container.as_deref())
                     .await
@@ -1359,6 +1399,9 @@ impl PodmanBackend {
             *test = self.test_turn(test.take()).await?;
             // The wait may have been long: asked again (C152).
             self.not_removing(spec.space_id)?;
+            // From here on the run counts as started, whatever Podman
+            // answers or a later Hub finds (C153(1)).
+            self.note_file(spec.run_id, STARTED, Vec::new()).await?;
             let test = test.as_ref();
             live.client
                 .start(&created.id)
@@ -1506,6 +1549,14 @@ impl PodmanBackend {
         if matches!(status, Some("created" | "configured" | "initialized")) {
             if starting {
                 return Err(crate::error::busy("run", "the run is being started"));
+            }
+            // Podman shows these states also of a container that ran,
+            // once its own state was lost (a restart of the host): the
+            // kind's mark says which it is, not Podman (C153(2)).
+            if note.as_ref().is_some_and(|note| note.marks_start)
+                && self.started(run.run_id).await? == Started::Maybe
+            {
+                return Ok(RunStatus::Lost);
             }
             let ended = RunStatus::SetupFailed {
                 message: "the run's container was made and never started".to_owned(),
@@ -1673,7 +1724,9 @@ impl PodmanBackend {
         .await
         .map_err(|e| self.maint_error("the run's note", e))?
         .map_err(|e| self.note_unreadable(run.run_id, SCOPE, &e))?;
-        if not_made {
+        // Podman was never asked to start the run's container: nothing
+        // of it runs, and no scope is looked for (C153(2)).
+        if not_made || self.started(run.run_id).await? == Started::Never {
             return Ok(Gone::Lost);
         }
         let Some(scope) = scope else {
@@ -1781,39 +1834,27 @@ impl PodmanBackend {
         Ok(RunStatus::Running)
     }
 
-    /// Whether anything of the run was started. `false` with no note:
-    /// nothing was made. `false` too of a run whose note names this
-    /// start and whose container, the run's own by its label, was made
-    /// and never started, with no start of it under way in this process
-    /// (C152(1)): a Hub that stopped while the start waited before its
-    /// container's start left exactly that, and nothing of the run ran.
-    /// The caller removes what is left and may start the run again.
-    /// `None` where that cannot be told.
+    /// [`started_of`], for this backend's data directory.
+    async fn started(&self, run: RunId) -> Result<Started> {
+        let data = self.data_dir();
+        maint::blocking(move || started_of(&data, run))
+            .await
+            .map_err(|e| self.maint_error("the run's note", e))?
+            .map_err(|e| self.note_unreadable(run, NOTE, &e))
+    }
+
+    /// Whether anything of the run was started, from the kind's own
+    /// record and nothing else (C153(2)). `false` with no note: nothing
+    /// was made. `false` with a note that says the mark of the start is
+    /// written, and no mark: Podman was never asked to start the run's
+    /// container, whatever was made by then (nothing, the working copy,
+    /// a container). The caller removes what is left and may start the
+    /// run again. `true` with the mark, and with a note of an earlier
+    /// build. `None` where the note cannot be read.
     pub(super) async fn run_was_started_kind(&self, run: &RunRef) -> Option<bool> {
-        let note = self.note_of(run.run_id).await.ok()?;
-        let Some(note) = note else {
-            return Some(false);
-        };
-        if note.instance != run.instance_id {
-            return Some(true);
-        }
-        let Ok(live) = self.live() else {
-            return Some(true);
-        };
-        let name = container_name(&run.instance_id);
-        if lock(&self.lifetimes).starting.contains_key(&name) {
-            return Some(true);
-        }
-        match live.client.inspect(&name).await {
-            Ok(found) => {
-                let ours = found.config.labels.get(RUN_LABEL) == Some(&run.run_id.to_string());
-                let never = matches!(
-                    found.state.status.as_deref(),
-                    Some("created" | "configured" | "initialized")
-                );
-                Some(!(ours && never))
-            }
-            Err(_) => Some(true),
+        match self.started(run.run_id).await.ok()? {
+            Started::NoNote | Started::Never => Some(false),
+            Started::Maybe => Some(true),
         }
     }
 
@@ -2415,6 +2456,7 @@ mod tests {
             space: SpaceId::new(),
             timeout_ms: 2000,
             bundle_copy: false,
+            marks_start: true,
         };
         assert_eq!(read_json::<RunNote>(dir.path(), run, NOTE).unwrap(), None);
         write_file(dir.path(), run, NOTE, &serde_json::to_vec(&note).unwrap()).unwrap();
@@ -2425,6 +2467,54 @@ mod tests {
         assert_eq!(noted_runs(dir.path()).unwrap(), vec![run]);
         std::fs::write(note_dir(dir.path(), run).join(NOTE), b"{").unwrap();
         assert!(read_json::<RunNote>(dir.path(), run, NOTE).is_err());
+    }
+
+    /// C153(2): whether a run was started is read from its note and its
+    /// mark alone. No note: nothing was made. A note that says the mark
+    /// is written, without the mark: never started. With the mark:
+    /// started. A note of an earlier build, which does not say that the
+    /// mark is written, counts as started with or without one.
+    #[test]
+    fn a_run_was_started_exactly_as_its_note_and_its_mark_say() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = RunId::new();
+        assert_eq!(started_of(dir.path(), run).unwrap(), Started::NoNote);
+        let note = RunNote {
+            run,
+            instance: InstanceId::new(),
+            space: SpaceId::new(),
+            timeout_ms: 2000,
+            bundle_copy: false,
+            marks_start: true,
+        };
+        write_file(dir.path(), run, NOTE, &serde_json::to_vec(&note).unwrap()).unwrap();
+        assert_eq!(started_of(dir.path(), run).unwrap(), Started::Never);
+        write_file(dir.path(), run, STARTED, &[]).unwrap();
+        assert_eq!(started_of(dir.path(), run).unwrap(), Started::Maybe);
+
+        // A note of an earlier build has no such field.
+        let earlier = RunId::new();
+        let mut old = serde_json::to_value(RunNote {
+            run: earlier,
+            ..note.clone()
+        })
+        .unwrap();
+        old.as_object_mut().unwrap().remove("marks_start");
+        write_file(
+            dir.path(),
+            earlier,
+            NOTE,
+            &serde_json::to_vec(&old).unwrap(),
+        )
+        .unwrap();
+        let read = read_json::<RunNote>(dir.path(), earlier, NOTE)
+            .unwrap()
+            .unwrap();
+        assert!(!read.marks_start);
+        assert_eq!(started_of(dir.path(), earlier).unwrap(), Started::Maybe);
+        // A note that cannot be read decides nothing.
+        std::fs::write(note_dir(dir.path(), run).join(NOTE), b"{").unwrap();
+        assert!(started_of(dir.path(), run).is_err());
     }
 
     /// C139(5): each note file that cannot be read is named with its path
@@ -2441,6 +2531,7 @@ mod tests {
                 space: SpaceId::new(),
                 timeout_ms: 2000,
                 bundle_copy: false,
+                marks_start: true,
             };
             write_file(dir.path(), run, NOTE, &serde_json::to_vec(&note).unwrap()).unwrap();
             write_file(dir.path(), run, OOM, b"0").unwrap();
