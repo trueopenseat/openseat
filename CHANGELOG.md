@@ -8000,6 +8000,13 @@ point; these are the ones of the lease and the work gate.
   no conmon pid and no cgroup when asked to, and can name them late;
   `the_sources_are_tested_only_on_a_container_that_runs` covers both.
 
+### Stage 4, piece 4.3-L: what the `podman` job being required means (C148(5))
+
+- `platforms.yml` says when it runs (after a push to `main`, and when it
+  is asked for) and no longer that its jobs do not gate a change; the
+  `podman` job's failure fails the workflow run, once a change is
+  merged. `docs/platforms.md` says the same.
+
 ### Stage 4, piece 4.3-L: a move note that cannot be read is told to the owner without its path (C148(4))
 
 - A start, run or build the `podman` kind refuses because the note of
