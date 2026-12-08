@@ -18,6 +18,11 @@
 //!   the read of the lease row. Its writing statements are sent nowhere
 //!   else.
 //!
+//! A handle "as" a member (stage 5, piece 5.2a1; C81, C96) is fenced by
+//! the member's row in place of the lease's, and by a local deadline that
+//! only a heartbeat of the member's hold moves on. The last test here
+//! reads that from the source too.
+//!
 //! What it cannot see (C58(4), C59(9)): a statement that only locks rows
 //! (`SELECT … FOR UPDATE`, `FOR SHARE`) is not counted as a write here.
 //! Sent outside a `BEGIN READ WRITE` transaction, the server refuses it on
@@ -321,4 +326,103 @@ fn the_copy_writes_through_its_own_fenced_transaction_only() {
     let import = function(copy, "import");
     assert!(import.contains("insert_unnest"));
     assert!(!import.contains("BEGIN") && !import.contains("COMMIT"));
+}
+
+/// Every source file of the store, by its path under `src`.
+fn all_sources() -> BTreeMap<String, String> {
+    fn walk(dir: &Path, root: &Path, files: &mut BTreeMap<String, String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, root, files);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let name = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                files.insert(name, std::fs::read_to_string(&path).unwrap());
+            }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = BTreeMap::new();
+    walk(&root, &root, &mut files);
+    files
+}
+
+/// The local check of a member's handles is moved by a heartbeat of its
+/// hold that succeeded, and by nothing else (C96): no public function of
+/// the store moves it. And a member's transaction commits only after the
+/// member's row was read, with the member's lock taken last.
+#[test]
+fn a_member_s_local_check_is_moved_by_its_hold_s_heartbeat_alone() {
+    let files = all_sources();
+    // The one function that moves the deadline is not public, and is
+    // called once.
+    let mut uses = Vec::new();
+    for (file, text) in &files {
+        for (at, _) in text.match_indices("member_beat_until(") {
+            let line_start = text[..at].rfind('\n').map_or(0, |n| n + 1);
+            uses.push((file.as_str(), text[line_start..at].trim().to_owned()));
+        }
+    }
+    assert_eq!(
+        uses,
+        vec![
+            ("postgres/leases.rs", "pub(crate) fn".to_owned()),
+            ("postgres/members.rs", ".".to_owned()),
+        ],
+        "who moves a member's local deadline"
+    );
+    let members = &files["postgres/members.rs"];
+    let hold = &members[at(members, "impl PgMemberHold {")..];
+    let beat = function(hold, "beat");
+    let moved = at(beat, "member_beat_until(");
+    // Only for an answer that names the member as not ended, and counted
+    // from the clock read before the heartbeat was sent.
+    assert!(at(beat, "let sent_ms = self.store.clock_ms();") < at(beat, "beat_on("));
+    assert!(at(beat, "Some(row) => {") < moved);
+    assert!(at(beat, "None => {") > moved);
+    assert!(beat[at(beat, "None => {")..].contains("self.fence.shut()"));
+    // A fence is made for a member in two places: the hold's, with a
+    // deadline, and `as_member`'s, without one.
+    let made: Vec<&str> = files
+        .iter()
+        .filter(|(_, text)| text.contains("Fence::of_member("))
+        .map(|(file, _)| file.as_str())
+        .collect();
+    assert_eq!(made, ["postgres/members.rs", "postgres/mod.rs"]);
+    let leases = &files["postgres/leases.rs"];
+    let fence = &leases[at(leases, "pub(crate) struct Fence {")..];
+    let fence = &fence[..at(fence, "\n}\n")];
+    assert!(!fence.contains("pub "), "a field of the fence is public");
+    for private in [
+        "fn open_until(",
+        "pub(crate) fn shut(",
+        "pub(crate) fn of_member(",
+    ] {
+        assert!(leases.contains(&format!("    {private}")), "{private}");
+    }
+    assert!(!leases.contains("pub fn member_beat_until"));
+    // Once shut, a fence is not opened by a heartbeat.
+    let until = function(leases, "member_beat_until");
+    assert!(until.contains("(now != 0).then_some("));
+
+    // The end of a writing transaction: the local check, the leases the
+    // handle writes under, then the member's lock and row, then only the
+    // commit.
+    let tx = &files["postgres/tx.rs"];
+    let end = &tx[at(tx, "pub(crate) async fn end<T>(")..];
+    let commit = at(end, "tx.commit().await?");
+    let local = at(end, "self.store.fence_for(self.method)");
+    let under = at(end, "self.lease_held(lease)");
+    let server = at(end, "check_for_commit(&fence, &mut self.tx)");
+    assert!(local < under && under < server && server < commit);
+    let check = function(leases, "check_for_commit");
+    assert!(at(check, "sql(MEMBER_GATE_SHARED)") < at(check, "sql(MEMBER_CHECK)"));
+    assert!(at(check, "sql(STALLED_WRITER)") < at(check, "sql(MEMBER_GATE_SHARED)"));
+    // And its beginning: no transaction begins past the local check.
+    let begin = &tx[at(tx, "pub(crate) async fn begin(")..];
+    assert!(at(begin, "store.fence_for(method)?") < at(begin, "BEGIN_WRITING"));
 }

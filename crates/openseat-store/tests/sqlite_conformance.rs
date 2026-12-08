@@ -19,6 +19,7 @@ async fn sqlite_keeps_the_storage_contract() {
     let expect = conformance::Expectations {
         nul_in_text: conformance::Outcome::Kept,
         long_indexed_text: conformance::Outcome::Kept,
+        several_members: false,
     };
     conformance::run(
         || {
@@ -33,6 +34,128 @@ async fn sqlite_keeps_the_storage_contract() {
         expect,
     )
     .await;
+}
+
+/// Stage 5, piece 5.2a1: on SQLite a join removes the ended rows that
+/// ended more than a day ago, and no younger one.
+#[tokio::test]
+async fn a_join_removes_ended_rows_older_than_a_day_and_no_younger_one() {
+    use openseat_store::conformance::members::{joined, new_member, rule};
+    use openseat_store::model::{JoinRule, Joined, MemberState};
+    use openseat_store::repo::MemberRepo;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("hub.db");
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    let old = joined(&store, "hub").await;
+    // Each start succeeds, or finds, the row before.
+    let young = joined(&store, "hub").await;
+    let now = joined(&store, "hub").await;
+    for ended in [&old, &young] {
+        let row = store.member(&ended.id).await.unwrap().unwrap();
+        assert_eq!(row.state, MemberState::Gone);
+        assert!(row.cleaned_at.is_some());
+    }
+    assert_eq!(store.members().await.unwrap().len(), 3);
+    store.close().await;
+    drop(store);
+    // One ended a day and a second ago, the other a second less than a
+    // day ago.
+    let pool = one_connection(&path).await.unwrap();
+    for (id, ago) in [(&old.id, 86_401_000_i64), (&young.id, 86_399_000)] {
+        sqlx::query(
+            "UPDATE nodes SET ended_at = ended_at - ?, cleaned_at = cleaned_at - ? WHERE id = ?",
+        )
+        .bind(ago)
+        .bind(ago)
+        .bind(id.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    pool.close().await;
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    assert_eq!(
+        store.members().await.unwrap().len(),
+        3,
+        "an open removes none"
+    );
+    let next = new_member("hub");
+    let succeeding = JoinRule {
+        succeeds: Some(now.id.clone()),
+        ..rule()
+    };
+    assert!(matches!(
+        store.join_member(&next, &succeeding).await.unwrap(),
+        Joined::Member(_)
+    ));
+    assert_eq!(
+        store.member(&old.id).await.unwrap(),
+        None,
+        "older than a day"
+    );
+    assert!(store.member(&young.id).await.unwrap().is_some());
+    assert!(store.member(&now.id).await.unwrap().is_some());
+    assert_eq!(store.members().await.unwrap().len(), 3);
+    // On SQLite a join writes no heartbeat, and a hold's beat none.
+    assert!(
+        store
+            .members()
+            .await
+            .unwrap()
+            .iter()
+            .all(|(_, beat)| beat.is_none())
+    );
+    let hub: openseat_store::HubStore = store.clone().into();
+    let openseat_store::HeldMember::Held(hold) = hub
+        .hold_member(
+            &new_member("hub"),
+            &JoinRule {
+                alone: true,
+                ..rule()
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("a join on SQLite is never refused");
+    };
+    assert_eq!(
+        store.member(&next.id).await.unwrap().unwrap().state,
+        MemberState::Gone
+    );
+    let before = hold.beat_sent_at();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    assert!(matches!(
+        hold.beat(Some("published")).await.unwrap(),
+        openseat_store::model::Beaten::Is(MemberState::Joining, _)
+    ));
+    assert!(hold.beat_sent_at() > before);
+    assert!(
+        store
+            .members()
+            .await
+            .unwrap()
+            .iter()
+            .all(|(_, beat)| beat.is_none())
+    );
+    assert_eq!(hold.member().name, "hub");
+    assert_eq!(
+        hold.activate().await.unwrap(),
+        openseat_store::model::MemberActivated::Yes
+    );
+    // The hold's handle, and the store's own, write: the file's lock is
+    // the fence here.
+    hold.store()
+        .insert_user(&conformance::user("ada"))
+        .await
+        .unwrap();
+    store.insert_user(&conformance::user("bob")).await.unwrap();
+    let id = hold.id().clone();
+    assert!(hold.leave(false).await.unwrap());
+    assert_eq!(
+        store.member(&id).await.unwrap().unwrap().state,
+        MemberState::Left
+    );
 }
 
 /// `check` reads the safeguards' facts from the file, read-only; the Hub's
@@ -408,8 +531,16 @@ const UNDO_17: [&str; 12] = [
     "DELETE FROM schema_migrations WHERE number = 17",
 ];
 
-/// Undoes the twentieth migration (5.1-C2): the installation's id goes.
-const UNDO_20: [&str; 2] = [
+/// Undoes the twenty-first migration (5.2a1), which every database has
+/// after the twentieth: the members' tables go. Then the twentieth
+/// (5.1-C2): the installation's id goes.
+const UNDO_20: [&str; 8] = [
+    "DROP TABLE space_placement",
+    "DROP TABLE node_beats",
+    "DROP INDEX nodes_state",
+    "DROP INDEX nodes_name_not_ended",
+    "DROP TABLE nodes",
+    "DELETE FROM schema_migrations WHERE number = 21",
     "DROP TABLE installation",
     "DELETE FROM schema_migrations WHERE number = 20",
 ];
@@ -564,7 +695,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
     stage_1_database(&path).await;
 
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 20);
+    assert_eq!(SqliteStore::schema_version(), 21);
 
     // Every row is as it was.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
@@ -743,7 +874,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
     assert_eq!(
         applied,
         [
-            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21
         ]
     );
     let broken = sqlx::query("PRAGMA foreign_key_check")
@@ -1138,7 +1269,7 @@ async fn a_database_of_stage_2b_takes_the_schedules_after_the_ninth_migration() 
     }
     pool.close().await;
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 20);
+    assert_eq!(SqliteStore::schema_version(), 21);
     let sales = store.space_by_name("sales").await.unwrap().unwrap();
     // No space has a schedule, and every run has no firing.
     assert!(store.list_schedules().await.unwrap().is_empty());
@@ -1202,7 +1333,7 @@ async fn a_database_of_milestone_3a1_takes_mail_after_the_tenth_migration() {
     }
     pool.close().await;
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 20);
+    assert_eq!(SqliteStore::schema_version(), 21);
     // Every user gets mail, and no space has settings.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
     assert!(!ada.mail_off);
@@ -1508,7 +1639,7 @@ async fn a_database_before_the_sixteenth_migration_keeps_its_output_schedule_and
     pool.close().await;
 
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 20);
+    assert_eq!(SqliteStore::schema_version(), 21);
     let sales = store.space_by_name("sales").await.unwrap().unwrap();
     let kept = store.run(run).await.unwrap().expect("the run");
     assert_eq!(kept.variant, "");
@@ -1577,14 +1708,15 @@ async fn the_schema_is_described_and_compared() {
     let path = dir.path().join("hub.db");
     let store = SqliteStore::open(&path, NOW).await.unwrap();
     let schema = store.schema().await.unwrap();
-    // The tables of the twenty migrations and their record. A
+    // The tables of the twenty-one migrations and their record. A
     // migration that adds or drops a table changes this number: set it to
     // the new count, and describe the new table below if it holds a flag.
-    // (`container_uids` and `images`, of the eighteenth, and `remains`, of
-    // the nineteenth, hold none.)
+    // (`container_uids` and `images`, of the eighteenth, `remains`, of
+    // the nineteenth, and `nodes`, `node_beats` and `space_placement`,
+    // of the twenty-first, hold none.)
     assert_eq!(
         schema.tables.len(),
-        52,
+        55,
         "the number of tables changed; update it here after a migration: {:?}",
         schema.tables.keys()
     );
