@@ -83,17 +83,41 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::UnixStream;
 
+/// The keep tag of one image id (C148(3)).
+#[derive(Default)]
+struct ImageKeep {
+    /// Held for reading by each start from its decision until what it
+    /// starts exists, and for writing by the pass while it removes the
+    /// tag.
+    held: Arc<tokio::sync::RwLock<()>>,
+    /// At most one tag call for the image at a time (C147(2)).
+    tagging: tokio::sync::Mutex<()>,
+    /// When a start last chose the image, in the order of `keep_order`.
+    chosen: std::sync::atomic::AtomicU64,
+}
+
+impl ImageKeep {
+    /// A start chose the image, at `number` in the order of
+    /// `keep_order`. The order only grows: a start that drew an earlier
+    /// number, and comes here after a later one, does not put it back
+    /// (C149(5)).
+    fn choose(&self, number: u64) {
+        self.chosen
+            .fetch_max(number, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// The refusal that stands while no source of liveness sees the runtime
-/// user's containers, until the backend is established again (C134(1),
-/// C146(4)).
+/// user's containers, until one sees a container of the Hub's that runs
+/// (C134(1), C146(4), C149).
 pub(super) const SOURCES_NONE: &str = "the Hub cannot see the runtime user's containers through \
-     any source of liveness, and starts nothing on this backend until it is established again: \
-     `openseat-hub check` says which setting of its unit hides them";
+     any source of liveness, and starts nothing on this backend until one sees a container it \
+     starts as a test: `openseat-hub check` says which setting of its unit hides them";
 
 /// How long a start waits for Podman to name the conmon pid and the cgroup
 /// of a container it reports running, before the sources of liveness are
 /// tested on what it shows (C134(1)), and how often it asks.
-const PROOFS_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const PROOFS_WAIT: Duration = Duration::from_secs(5);
 const PROOFS_STEP: Duration = Duration::from_millis(100);
 
 /// Whether Podman reports the container running, by its status and its
@@ -308,9 +332,86 @@ struct State {
     /// The sources of liveness that saw a live container (C134(1)):
     /// `None` until one was tested.
     sources: Option<lifetime::Sources>,
+    /// Whether one start may go through while no source sees (C149(1)),
+    /// and whether a start tests the sources while they are untried
+    /// (C150(3)).
+    test: TestStart,
     /// Containers of the runtime user that carry the Hub's labels with
     /// another installation id (C134(2)), with the space each names.
     foreign: Vec<(String, Option<SpaceId>)>,
+}
+
+/// The one start that tests the sources of liveness: the one let through
+/// while the kind refuses its runtime (C149(1)), and the one that goes
+/// first while the sources are untried (C150(3)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TestStart {
+    /// Under a refusal: no start goes through. With the sources untried:
+    /// no start tests them now, and the next one does.
+    Closed,
+    /// The refusal was tried with nothing running: the next start is the
+    /// test.
+    Offered,
+    /// A start is the test now. Under a refusal, every other start is
+    /// refused; with the sources untried, every other start waits for it.
+    Taken,
+}
+
+/// Held by the start that is the test of the sources of liveness
+/// (C149(1), C150(3)). When the test ends without a verdict, nothing was
+/// learned and nothing runs. Under a refusal, a container that ended
+/// before it was tested gives the test to the next start; a start that
+/// failed before its container ran does not, and the test is offered
+/// again only by the next try of the refusal (C150(4)). With the sources
+/// untried, the next start tests them. The starts that waited are woken
+/// either way.
+///
+/// A guard that gave its verdict changes nothing more (C151(4)): the
+/// test it finds taken when it is dropped is then another start's, let
+/// through by a try of the refusal while this one still stopped its
+/// container.
+#[derive(Debug)]
+struct TestGuard<'a> {
+    state: &'a Mutex<State>,
+    done: &'a tokio::sync::Notify,
+    /// Whether the start's container was started.
+    ran: std::sync::atomic::AtomicBool,
+    /// Whether the test gave its verdict.
+    decided: std::sync::atomic::AtomicBool,
+}
+
+impl TestGuard<'_> {
+    /// The start's container was started.
+    fn ran(&self) {
+        self.ran.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The test gave its verdict, and the state holds it.
+    fn decided(&self) {
+        self.decided
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // The starts that wait go on by the verdict now, not only when
+        // this start is over (C152).
+        self.done.notify_waiters();
+    }
+}
+
+impl Drop for TestGuard<'_> {
+    fn drop(&mut self) {
+        if !self.decided.load(std::sync::atomic::Ordering::SeqCst) {
+            let mut state = lock(self.state);
+            if state.test == TestStart::Taken {
+                let refused = state.sources.is_some_and(|s| s.none());
+                let ran = self.ran.load(std::sync::atomic::Ordering::SeqCst);
+                state.test = if refused && ran {
+                    TestStart::Offered
+                } else {
+                    TestStart::Closed
+                };
+            }
+        }
+        self.done.notify_waiters();
+    }
 }
 
 /// The containers C97 is deciding about.
@@ -364,14 +465,18 @@ pub struct PodmanBackend {
     lifetimes: Mutex<Lifetimes>,
     establishing: tokio::sync::Mutex<()>,
     housekeeping: tokio::sync::Mutex<()>,
-    /// Held for writing by the pass of the keep tags, and for reading by
-    /// each keep tag added when an id is chosen (C141(1)), so that the pass
-    /// never removes a tag added after it read the ids needed; starts do
-    /// not wait for each other on it (C147(2)).
-    keeping: tokio::sync::RwLock<()>,
-    /// One lock for each image id whose keep tag a start adds: at most one
-    /// tag call for an image runs at a time (C147(2)).
-    tagging: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// What keeps the keep tag of each image id a start chose or the pass
+    /// removes (C148(3)): no lock of the whole backend is held across a
+    /// runtime call (C147(2)). An image that is gone loses its entry.
+    keeps: Mutex<BTreeMap<String, Arc<ImageKeep>>>,
+    /// Counts the choices of image ids by starts and the passes of the
+    /// keep tags, in one order: a pass removes no tag of an id a start
+    /// chose after the pass began to read the ids needed (I13).
+    keep_order: std::sync::atomic::AtomicU64,
+    /// How many keep tags of this installation the pass began to remove:
+    /// a start whose look at its image came before one looks again
+    /// (C148(3)).
+    untags: std::sync::atomic::AtomicU64,
     /// Held while the images are examined (IF5).
     examining: tokio::sync::Mutex<()>,
     /// Whether the keep tags this installation did not add were named in
@@ -380,6 +485,9 @@ pub struct PodmanBackend {
     /// Whether an empty list of the ids needed was said in the log (once).
     empty_said: std::sync::atomic::AtomicBool,
     watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Wakes the starts that wait while another start tests the untried
+    /// sources of liveness (C150(3)).
+    test_done: tokio::sync::Notify,
     /// The probe containers counted (C134(6)).
     probes: Mutex<establish::ProbeBook>,
     /// The identity this object's probe containers carry.
@@ -516,18 +624,21 @@ impl PodmanBackend {
                 peer: None,
                 peer_changed: None,
                 sources: None,
+                test: TestStart::Closed,
                 foreign: Vec::new(),
             }),
             live: Mutex::new(None),
             lifetimes: Mutex::new(Lifetimes::default()),
             establishing: tokio::sync::Mutex::new(()),
             housekeeping: tokio::sync::Mutex::new(()),
-            keeping: tokio::sync::RwLock::new(()),
-            tagging: Mutex::new(BTreeMap::new()),
+            keeps: Mutex::new(BTreeMap::new()),
+            keep_order: std::sync::atomic::AtomicU64::new(0),
+            untags: std::sync::atomic::AtomicU64::new(0),
             examining: tokio::sync::Mutex::new(()),
             foreign_tags_said: std::sync::atomic::AtomicBool::new(false),
             empty_said: std::sync::atomic::AtomicBool::new(false),
             watcher: Mutex::new(None),
+            test_done: tokio::sync::Notify::new(),
             probes: Mutex::new(establish::ProbeBook::default()),
             maker: maint::new_maker(),
             builds: Arc::new(build::Builds::default()),
@@ -607,46 +718,77 @@ impl PodmanBackend {
         }
     }
 
+    /// What a start reads before it looks at its image, for
+    /// [`Self::keep_now`]: whether a keep tag was removed since.
+    pub(super) fn keep_seen(&self) -> u64 {
+        self.untags.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The entry of the image id `image` (C148(3)).
+    fn image_keep(&self, image: &str) -> Arc<ImageKeep> {
+        Arc::clone(lock(&self.keeps).entry(image.to_owned()).or_default())
+    }
+
     /// Adds this installation's keep tag of the image `found` now when it
     /// is missing (C141(1), C144(2), C147(2)): when an environment is
     /// built on it, and at each start of an instance or a run on it, so
     /// that `podman image prune` leaves it from the moment it is chosen.
-    /// The look at the image that every start makes decides: its tags
-    /// name the installation's tag, or the tag is added, also one the
-    /// runtime lost (an `untag` behind the Hub's back, C145(2)). An image
-    /// that is gone is `backend.image_missing`. A tag that cannot be added
-    /// fails the start, the run or the build with
+    /// `seen` is [`Self::keep_seen`] from before the look `found`.
+    ///
+    /// The decision is made under the image's own lock, for reading, which
+    /// the pass takes for writing to remove the image's tag (C148(3)): the
+    /// look decides when no tag was removed since it, and otherwise the
+    /// image is looked at again under the lock; a tag missing is added,
+    /// also one the runtime lost (an `untag` behind the Hub's back,
+    /// C145(2)), at most one tag call for an image at a time. The lock is
+    /// returned, and the caller holds it until what it starts exists: a
+    /// tag cannot go between the look and the start. Starts share it; the
+    /// pass does not wait for it, and leaves the tag of an image a start
+    /// holds. An image that is gone is `backend.image_missing`. A tag that
+    /// cannot be added fails the start, the run or the build with
     /// `backend.runtime_unavailable` before anything was made, which the
     /// caller may repeat: an id that is not kept could be pruned under a
-    /// version (C141(1)). No lock of the whole backend is held across the
-    /// call: one per image, and the pass's for reading. `check` adds
-    /// nothing.
-    async fn keep_now(&self, live: &Live, found: &api::ImageInspect) -> Result<()> {
+    /// version (C141(1)). `check` adds nothing.
+    async fn keep_now(
+        &self,
+        live: &Live,
+        found: &api::ImageInspect,
+        seen: u64,
+    ) -> Result<Option<tokio::sync::OwnedRwLockReadGuard<()>>> {
         use super::images as img;
+        use std::sync::atomic::Ordering;
         let image = found.id.as_str();
         if self.settings.observe || !img::is_image_id(image) {
-            return Ok(());
+            return Ok(None);
         }
         let wanted = img::keep_tag(&live.hub_label, image);
-        if found.repo_tags.contains(&wanted) {
-            return Ok(());
+        let keep = self.image_keep(image);
+        let held = Arc::clone(&keep.held).read_owned().await;
+        // Chosen now: a pass that began to read the ids needed before
+        // this removes no tag of it (I13).
+        keep.choose(self.keep_order.fetch_add(1, Ordering::SeqCst) + 1);
+        let tagged = if self.keep_seen() == seen {
+            found.repo_tags.contains(&wanted)
+        } else {
+            // A tag was removed since the look: the image is looked at
+            // again, under the lock.
+            match live.client.image_inspect(image).await {
+                Ok(again) => again.repo_tags.contains(&wanted),
+                Err(ApiError::Status { code: 404, .. }) => return Err(self.image_gone(image)),
+                // Not known: asked for.
+                Err(_) => false,
+            }
+        };
+        if tagged {
+            return Ok(Some(held));
         }
-        // Under the pass's lock, for reading: a tag added here is never
-        // removed by a pass that read the ids needed before this id was
-        // stored (I13). Starts share it.
-        let _keeping = self.keeping.read().await;
-        let one = Arc::clone(
-            lock(&self.tagging)
-                .entry(image.to_owned())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        );
-        let _tagging = one.lock().await;
+        let _tagging = keep.tagging.lock().await;
         match live
             .client
             .tag(image, &img::keep_repo(&live.hub_label), image)
             .await
         {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(Some(held)),
             Err(ApiError::Status { code: 404, .. }) => Err(self.image_gone(image)),
             // Before anything is made: marked so, a run is tried again
             // and an instance's start is no crash (C147(1)).
@@ -1382,6 +1524,7 @@ impl PodmanBackend {
                         &hub_label,
                         runtime_uid,
                         manager_cgroup.as_deref(),
+                        false,
                     )
                     .await?;
                 (last.capabilities.protections, None, None, sources)
@@ -1469,7 +1612,16 @@ impl PodmanBackend {
             state.allow_refused = allow_refused;
             state.refused = None;
             state.peer_changed = None;
-            state.sources = sources;
+            // A refusal of the runtime ends only by a container that a
+            // source sees (C149): an establishment that found nothing
+            // running to test leaves it, and its test, as they are.
+            // A start that tests the sources now goes on as the test.
+            if sources.is_some() || !state.sources.is_some_and(|s| s.none()) {
+                state.sources = sources;
+                if state.test != TestStart::Taken {
+                    state.test = TestStart::Closed;
+                }
+            }
             state.foreign = foreign;
         }
         *lock(&self.live) = Some(live);
@@ -1482,19 +1634,26 @@ impl PodmanBackend {
     /// With the record taken: the sources tested on a running instance of
     /// this Hub's (C134(1)); `None` when none runs (then the next start
     /// tests them). One that no source sees refuses the establishment.
+    ///
+    /// With `retry`, for a refusal that is tried again (C149(1)): a
+    /// running run of this Hub's is tested like an instance, and the
+    /// verdict counts only if the container still runs after the test
+    /// (C146(3)).
     async fn sources_from_running(
         &self,
         client: &Client,
         hub_label: &str,
         runtime_uid: u32,
         manager: Option<&str>,
+        retry: bool,
     ) -> Result<Option<lifetime::Sources>> {
         let listed = client
             .list(HUB_LABEL, hub_label)
             .await
             .map_err(|e| self.api_error("the instances cannot be listed", &e))?;
         for c in listed.iter().filter(|c| {
-            c.labels.get(ROLE_LABEL).map(String::as_str) == Some("instance")
+            let role = c.labels.get(ROLE_LABEL).map(String::as_str);
+            (role == Some("instance") || (retry && role == Some("run")))
                 && c.state.as_deref() == Some("running")
         }) {
             let Ok(found) = client.inspect(&c.id).await else {
@@ -1504,6 +1663,9 @@ impl PodmanBackend {
                 continue;
             }
             let (sources, why) = self.sources_on(&found, runtime_uid, manager);
+            if retry && !matches!(client.inspect(&c.id).await, Ok(again) if runs_now(&again)) {
+                continue;
+            }
             if sources.none() {
                 return Err(Refusal::Refused(lifetime::unseen_text(&sources, &why))
                     .to_error(&self.settings.name));
@@ -1511,6 +1673,138 @@ impl PodmanBackend {
             return Ok(Some(sources));
         }
         Ok(None)
+    }
+
+    /// Tries again the sources of liveness while none sees (C148(2),
+    /// C149(1)), and nothing else: no probe, no maintenance, nothing that
+    /// runs is touched. On a running instance or run of this Hub's, the
+    /// sources are tested: one that a source sees ends the refusal, one
+    /// that none sees leaves it and is the error. With nothing running,
+    /// the refusal stands, and one start is let through as the test
+    /// ([`Self::refusal_gate`]); every other start stays refused. While a
+    /// test start is under way, it decides, and nothing is done here. A
+    /// look that fails leaves the refusal.
+    async fn retry_sources(&self) -> Result<()> {
+        {
+            let state = lock(&self.state);
+            if !state.sources.is_some_and(|s| s.none()) || state.test == TestStart::Taken {
+                return Ok(());
+            }
+        }
+        let live = self.live()?;
+        let found = self
+            .sources_from_running(
+                &live.client,
+                &live.hub_label,
+                live.runtime.0,
+                live.manager_cgroup.as_deref(),
+                true,
+            )
+            .await?;
+        let mut state = lock(&self.state);
+        // Only a refusal that still stands is changed.
+        if !state.sources.is_some_and(|s| s.none()) {
+            return Ok(());
+        }
+        match found {
+            Some(sources) => {
+                state.sources = Some(sources);
+                state.test = TestStart::Closed;
+            }
+            None if state.test == TestStart::Closed => state.test = TestStart::Offered,
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// What a start is under, decided before it makes anything (C149(1)):
+    /// `None` while the kind does not refuse its runtime; the guard of
+    /// the test for the one start that is let through while it does; the
+    /// refusal, marked as one that left nothing started, for every other
+    /// start meanwhile.
+    fn refusal_gate(&self) -> Result<Option<TestGuard<'_>>> {
+        let mut state = lock(&self.state);
+        if !state.sources.is_some_and(|s| s.none()) {
+            return Ok(None);
+        }
+        if state.test == TestStart::Offered {
+            state.test = TestStart::Taken;
+            return Ok(Some(self.test_guard()));
+        }
+        Err(crate::error::mark_runtime_refused(Error::new(
+            ErrorCode::BackendRuntimeRefused,
+            SOURCES_NONE,
+        )))
+    }
+
+    fn test_guard(&self) -> TestGuard<'_> {
+        TestGuard {
+            state: &self.state,
+            done: &self.test_done,
+            ran: std::sync::atomic::AtomicBool::new(false),
+            decided: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// The gate a start passes just before its container is started
+    /// (C150(3), C151(1), C151(2)). What comes before, the directories,
+    /// the image and the working copy, is made beside other starts.
+    ///
+    /// `held` is the guard of a start that is the test of a refusal
+    /// already ([`Self::refusal_gate`]): it goes through. Once a source
+    /// of liveness has seen a container, every start does. While the
+    /// sources are untried, one start at a time goes through and tests
+    /// them on its container, and the others wait here, for the time
+    /// from that container's start to the verdict on it, and at most
+    /// [`Host::gate_wait`]. They go on by what the first found: like any
+    /// other start when it was seen, and one of them as the next test
+    /// when it decided nothing. When it was not seen, or the wait ran
+    /// out, the start is refused, marked as one that left nothing
+    /// started: its container was made and never started, and the caller
+    /// deletes it. A start beside the first is so never stopped because
+    /// the first was not seen, and never waits long enough to meet a
+    /// time limit of its own.
+    async fn test_turn<'a>(&'a self, held: Option<TestGuard<'a>>) -> Result<Option<TestGuard<'a>>> {
+        if held.is_some() {
+            return Ok(held);
+        }
+        let until = tokio::time::Instant::now() + self.host.gate_wait;
+        loop {
+            // Asked for before the state is read, so that a test that
+            // ends in between is not missed.
+            let done = self.test_done.notified();
+            tokio::pin!(done);
+            done.as_mut().enable();
+            {
+                let mut state = lock(&self.state);
+                match state.sources {
+                    Some(sources) if !sources.none() => return Ok(None),
+                    Some(_) => {
+                        return Err(crate::error::mark_runtime_refused(Error::new(
+                            ErrorCode::BackendRuntimeRefused,
+                            SOURCES_NONE,
+                        )));
+                    }
+                    None if state.test != TestStart::Taken => {
+                        state.test = TestStart::Taken;
+                        return Ok(Some(self.test_guard()));
+                    }
+                    None => {}
+                }
+            }
+            if tokio::time::timeout_at(until, done).await.is_err() {
+                return Err(crate::error::mark_waited_at_gate(Error::new(
+                    ErrorCode::BackendRuntimeRefused,
+                    format!(
+                        "the Hub is still finding out, on another container it started, \
+                         whether it sees the runtime user's containers; this start waited {} \
+                         seconds for that and was not made: nothing was started, and it can \
+                         be asked for again",
+                        self.host.gate_wait.as_secs()
+                    ),
+                )));
+            }
+        }
     }
 
     /// The log watcher (C96), started once.
@@ -1626,9 +1920,9 @@ impl PodmanBackend {
 
     async fn start_inner(&self, live: &Live, spec: &InstanceSpec) -> Result<InstanceRef> {
         let instance = InstanceRef::new(spec.instance_id.clone());
-        if lock(&self.state).sources.is_some_and(|s| s.none()) {
-            return Err(Error::new(ErrorCode::BackendRuntimeRefused, SOURCES_NONE));
-        }
+        // Made before anything, so no crash of the application
+        // (C148(1)); one start is the test of the refusal (C149(1)).
+        let mut test = self.refusal_gate()?;
         self.may_start(live, spec.space_id).await?;
         self.id_unused(live, spec).await?;
         if spec.command.is_empty() {
@@ -1665,6 +1959,8 @@ impl PodmanBackend {
                     )
                 })?;
         }
+        // Whether a keep tag was removed after the look (C148(3)).
+        let seen = self.keep_seen();
         let found_image = live
             .client
             .image_inspect(&image)
@@ -1676,7 +1972,8 @@ impl PodmanBackend {
         self.image_here(&found_image.id);
         api::check_image(&found_image).map_err(|e| self.api_error("the instance's image", &e))?;
         // Kept from now on, whatever the hourly pass last saw (C141(1)).
-        self.keep_now(live, &found_image).await?;
+        // Held until what is started exists (C148(3)).
+        let _kept = self.keep_now(live, &found_image, seen).await?;
         let (uid, host) = self.space_ids(live, spec.space_id).await?;
         trees::prepare_space(&live.maint, spec.space_id, uid)
             .await
@@ -1800,6 +2097,7 @@ impl PodmanBackend {
                     .await);
             }
         };
+        let mut refused_after = false;
         let compared = async {
             live.client
                 .init(&created.id)
@@ -1833,17 +2131,53 @@ impl PodmanBackend {
                 ));
             }
             self.not_removing(spec.space_id)?;
+            // While the sources are untried, one container at a time is
+            // started and tested (C150(3), C151(1)).
+            test = self.test_turn(test.take()).await?;
+            // The wait may have been long: asked again (C152).
+            self.not_removing(spec.space_id)?;
             live.client
                 .start(&created.id)
                 .await
                 .map_err(|e| self.api_error("the instance's container was not started", &e))?;
-            match self.after_start(live, &plan.name, &created.id).await? {
+            if let Some(test) = &test {
+                test.ran();
+            }
+            match self
+                .after_start(live, &plan.name, &created.id, test.as_ref())
+                .await?
+            {
                 None => Ok(()),
-                Some(refusal) => Err(refusal),
+                Some(refusal) => {
+                    refused_after = true;
+                    Err(refusal)
+                }
             }
         }
         .await;
         if let Err(e) = compared {
+            if refused_after {
+                // The container ran under a refused runtime: it is
+                // stopped and removed, and the start then counts as not
+                // made, so it is no crash of the application (C149(1),
+                // C149(3)). One that cannot be removed is answered
+                // without the mark.
+                let gone = matches!(
+                    live.client.delete(&created.id).await,
+                    Ok(()) | Err(ApiError::Status { code: 404, .. })
+                );
+                self.undo_start(live, spec, (!gone).then_some(created.id.as_str()))
+                    .await;
+                if !gone {
+                    return Err(e);
+                }
+                let mut removed = crate::error::mark_runtime_refused(e);
+                removed.message = format!(
+                    "{}; the instance's container had started, and was stopped and removed",
+                    removed.message
+                );
+                return Err(removed);
+            }
             self.undo_start(live, spec, Some(&created.id)).await;
             return Err(e);
         }
@@ -1922,14 +2256,42 @@ impl PodmanBackend {
     /// (C146(4)). What the test cannot decide, a container Podman cannot
     /// be asked about while it is tested, is never a refusal: the sources
     /// stay untested, and the next start tests them.
-    async fn after_start(&self, live: &Live, name: &str, id: &str) -> Result<Option<Error>> {
+    ///
+    /// A start that finds the verdict "none" stored, by a start that
+    /// tested while this one was made, is under the refusal too (C149(3)):
+    /// its container, if it still runs, is refused like the one tested.
+    /// Since C150(3) that is only a start that was past the gate when
+    /// the sources were tried anew: while they are untried, one start at
+    /// a time is let through, and it holds `test`.
+    /// `test` is held by the one start let through as the test: of a
+    /// refusal that stands (C149(1)), or of the untried sources
+    /// (C150(3)). The sources are tested on its container whatever is
+    /// stored; one that a source sees ends the refusal, one that none
+    /// sees leaves it or begins it, and a test that decides nothing
+    /// leaves the test to a later start ([`TestGuard`]).
+    async fn after_start(
+        &self,
+        live: &Live,
+        name: &str,
+        id: &str,
+        test: Option<&TestGuard<'_>>,
+    ) -> Result<Option<Error>> {
         let mut found = match live.client.inspect(id).await {
             Ok(found) => found,
             Err(e) => return Err(self.api_error("the started container cannot be inspected", &e)),
         };
         self.note_cgroup(live, name, &found);
-        if lock(&self.state).sources.is_some() {
-            return Ok(None);
+        if test.is_none() {
+            match lock(&self.state).sources {
+                None => {}
+                Some(stored) if stored.none() && runs_now(&found) => {
+                    return Ok(Some(Error::new(
+                        ErrorCode::BackendRuntimeRefused,
+                        format!("{SOURCES_NONE}. Another start found this while this one was made"),
+                    )));
+                }
+                Some(_) => return Ok(None),
+            }
         }
         let undecided = |e: &ApiError| -> Result<Option<Error>> {
             tracing::warn!(
@@ -1940,7 +2302,7 @@ impl PodmanBackend {
             );
             Ok(None)
         };
-        let deadline = tokio::time::Instant::now() + PROOFS_WAIT;
+        let deadline = tokio::time::Instant::now() + self.host.proofs_wait;
         loop {
             if !runs_now(&found) {
                 tracing::info!(
@@ -1981,8 +2343,27 @@ impl PodmanBackend {
         // replaced by this one (C147(5)).
         let kept = {
             let mut state = lock(&self.state);
+            if test.is_some() {
+                // The test's verdict: it replaces only a refusal, which
+                // one that sees ends and one that does not leaves.
+                if let Some(test) = test {
+                    test.decided();
+                }
+                state.test = TestStart::Closed;
+                if state.sources.is_none_or(|s| s.none()) {
+                    state.sources = Some(sources);
+                }
+            }
             *state.sources.get_or_insert(sources)
         };
+        if test.is_some() && !kept.none() {
+            tracing::info!(
+                backend = %self.name(),
+                container = name,
+                "a source of liveness sees the container started as the test: the backend no \
+                 longer refuses its runtime"
+            );
+        }
         if kept != sources {
             tracing::info!(
                 backend = %self.name(),
@@ -2591,10 +2972,12 @@ impl PodmanBackend {
     /// image. What the pass found absent, and present, is told to the
     /// records (`platform_changed` with `image_missing`).
     ///
-    /// The runtime's list is read first; the ids needed are read after it,
-    /// under the lock [`Self::keep_now`] takes, which the pass holds until
-    /// its last tag is removed: a tag added while the pass runs is never
-    /// removed by it (I13). An unsure read removes nothing: records that
+    /// The runtime's list is read first; the ids needed are read after it.
+    /// A tag of this installation's is removed only under its image's own
+    /// lock, taken for writing without waiting ([`Self::keep_now`] holds
+    /// it for reading), and never for an image a start chose after the
+    /// pass began to read the ids needed: a tag added while the pass runs
+    /// is never removed by it (I13, C148(3)). An unsure read removes nothing: records that
     /// cannot tell (`Unsupported`, which the Hub's records also answer for
     /// an empty list while versions exist), an empty list (a Hub opened on
     /// an empty or another database, IF4), an error, an unreadable record,
@@ -2614,7 +2997,12 @@ impl PodmanBackend {
                 ));
             }
         };
-        let _keeping = self.keeping.write().await;
+        // Read before the ids needed: a start that chooses an id after it
+        // keeps that id's tag (I13).
+        let from = self
+            .keep_order
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
         let mut first = None;
         let needed = match self.records.images_needed().await {
             Ok(needed) => Some(needed),
@@ -2730,7 +3118,33 @@ impl PodmanBackend {
         }
         let mut old_gone = BTreeSet::new();
         for gone in &untag {
-            match live.client.untag(&gone.image, &gone.repo, &gone.tag).await {
+            // This installation's tag is removed under the image's lock,
+            // never while a start holds it, nor once a start chose the
+            // image after the ids needed were read (C148(3)). An old-form
+            // tag is not what a start looks for.
+            let keep = (gone.repo != KEEP_REPO).then(|| self.image_keep(&gone.image));
+            let removing = match &keep {
+                None => None,
+                Some(keep) => match Arc::clone(&keep.held).try_write_owned() {
+                    Ok(removing)
+                        if keep.chosen.load(std::sync::atomic::Ordering::SeqCst) <= from =>
+                    {
+                        Some(removing)
+                    }
+                    // Left for the next pass.
+                    _ => continue,
+                },
+            };
+            let untagged = live.client.untag(&gone.image, &gone.repo, &gone.tag).await;
+            // Counted once the removal has returned, whatever it answered,
+            // and before the image's lock is given up (C149(5)): a start
+            // that read the count before this looks again under the lock,
+            // and one that reads it after this looked after the removal.
+            if removing.is_some() {
+                self.untags
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            match untagged {
                 Ok(()) | Err(ApiError::Status { code: 404, .. }) => {
                     if gone.repo == KEEP_REPO {
                         old_gone.insert(gone.tag.clone());
@@ -2774,6 +3188,14 @@ impl PodmanBackend {
                 absent.join(", ")
             );
         }
+        // The entries of images that are gone are dropped, unless a start
+        // holds one now (C148(3)): the entry itself, or, once its decision
+        // is made, only the image's lock (C149(5)).
+        lock(&self.keeps).retain(|id, keep| {
+            Arc::strong_count(keep) > 1
+                || Arc::strong_count(&keep.held) > 1
+                || listed.iter().any(|image| image.id == *id)
+        });
         self.records
             .note_images(&self.settings.name, &absent, &present);
         first
@@ -3422,6 +3844,24 @@ impl Backend for PodmanBackend {
             .then(|| SOURCES_NONE.to_owned())
     }
 
+    // The run's note: written before anything of the run is made, in the
+    // Hub's data directory, and removed last of what the run made. The
+    // kind itself removes it only after a start that failed before its
+    // mark, of which nothing ran; after the mark the note stays until
+    // the Hub asks for the run's removal (C154(1)).
+    fn start_record_lasts(&self) -> bool {
+        true
+    }
+
+    fn runtime_test(&self) -> bool {
+        let state = lock(&self.state);
+        state.sources.is_some_and(|s| s.none()) && state.test == TestStart::Offered
+    }
+
+    async fn retry_runtime(&self) -> Result<()> {
+        self.retry_sources().await
+    }
+
     async fn stop_run(&self, run: &RunRef, grace: Duration) -> Result<()> {
         self.stop_run_kind(run, grace).await
     }
@@ -3950,6 +4390,24 @@ impl crate::backend::Environments for PodmanBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [C149(5), C150(7)] The order in which an image was last chosen
+    /// only grows: a start that drew an earlier number and stores it
+    /// after a later one does not put the order back. Mutation caught:
+    /// the number stored as it comes (a pass that began between the two
+    /// then removes the tag of an image a start chose after it).
+    #[test]
+    fn the_order_of_an_images_choices_only_grows() {
+        use std::sync::atomic::Ordering;
+        let keep = ImageKeep::default();
+        keep.choose(3);
+        assert_eq!(keep.chosen.load(Ordering::SeqCst), 3);
+        // The start that drew 2 comes after the one that drew 3.
+        keep.choose(2);
+        assert_eq!(keep.chosen.load(Ordering::SeqCst), 3);
+        keep.choose(4);
+        assert_eq!(keep.chosen.load(Ordering::SeqCst), 4);
+    }
 
     /// [C137(2), F4 of the second review of 4.3-F] The removal's second
     /// look: an access-control list that is missing, or a path that is

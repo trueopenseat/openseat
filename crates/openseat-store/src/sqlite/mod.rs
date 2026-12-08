@@ -164,6 +164,17 @@ impl SqliteStore {
         now: Millis,
         adopt: Option<&str>,
     ) -> StoreResult<SqliteStore> {
+        Self::open_with_pools(path, now, adopt, SqlitePoolOptions::new).await
+    }
+
+    /// As [`SqliteStore::open_adopting`], with the options both pools
+    /// start from: a test makes the return of a connection slow.
+    async fn open_with_pools(
+        path: &Path,
+        now: Millis,
+        adopt: Option<&str>,
+        pool: impl Fn() -> SqlitePoolOptions,
+    ) -> StoreResult<SqliteStore> {
         let process_lock = lock_for_this_process(path)?;
         let options = SqliteConnectOptions::new()
             .filename(path)
@@ -171,20 +182,29 @@ impl SqliteStore {
             .synchronous(SqliteSynchronous::Normal)
             .foreign_keys(true)
             .busy_timeout(Duration::from_secs(5));
-        let writer = SqlitePoolOptions::new()
+        let writer = pool()
             .max_connections(1)
             .connect_with(options.clone().create_if_missing(true))
             .await
             .map_err(map_error)?;
         if let Err(e) = migrate(&writer, now, adopt).await {
-            writer.close().await;
+            close_pool(&writer).await;
             return Err(e);
         }
-        let readers = SqlitePoolOptions::new()
+        let readers = match pool()
             .max_connections(8)
             .connect_with(options.read_only(true))
             .await
-            .map_err(map_error)?;
+        {
+            Ok(readers) => readers,
+            // The writer is closed here, not left to be closed when it is
+            // dropped, after the lock on the database is given up
+            // (C67(4)).
+            Err(e) => {
+                close_pool(&writer).await;
+                return Err(map_error(e));
+            }
+        };
         Ok(SqliteStore {
             writer,
             readers,
@@ -255,7 +275,7 @@ impl SqliteStore {
             .execute(&pool)
             .await
             .map_err(map_error);
-        pool.close().await;
+        close_pool(&pool).await;
         done.map(|_| ())
     }
 
@@ -266,10 +286,11 @@ impl SqliteStore {
 
     /// Closes the connections and gives the lock on the database up, so
     /// that it can be opened again at once. Outstanding clones stop
-    /// working.
+    /// working. No connection is open once this has answered
+    /// ([`close_pool`]): nothing of this store changes the files after.
     pub async fn close(&self) {
-        self.writer.close().await;
-        self.readers.close().await;
+        close_pool(&self.writer).await;
+        close_pool(&self.readers).await;
         let file = self
             .process_lock
             .lock()
@@ -279,6 +300,66 @@ impl SqliteStore {
             let _ = file.unlock();
         }
     }
+}
+
+/// How long [`close_pool`] waits for connections that are in use.
+const CLOSE_WAIT: Duration = Duration::from_secs(10);
+
+/// Closes `pool`, and answers only once each of its connections is
+/// closed.
+///
+/// The pool's own `close` can answer while a connection is still open: one
+/// that was on its way back to the pool when the pool was closed is put
+/// among the idle ones after `close` looked there for the last time. It is
+/// then closed only when the pool is dropped, on a thread of its own, at
+/// no known time. For the writer that is too late: the last connection
+/// that can write moves the write-ahead log into the database file as it
+/// closes, and the lock on the database is given up before. So every
+/// connection is taken out and closed here first; one on its way back is
+/// waited for.
+///
+/// That holds for a pool nobody else uses meanwhile. When a connection is
+/// still in use once [`CLOSE_WAIT`] has passed, the pool's own `close` is
+/// all that is left, with the hole described above for that connection:
+/// this is logged (C67(4)).
+pub(crate) async fn close_pool(pool: &SqlitePool) {
+    let left = close_pool_within(pool, CLOSE_WAIT).await;
+    if left > 0 {
+        tracing::warn!(
+            "the SQLite database {} was closed while {left} of its connections were still in \
+             use after {} s: each is closed when its user gives it back, which can be after \
+             the lock on the database is given up",
+            pool.connect_options().get_filename().display(),
+            CLOSE_WAIT.as_secs()
+        );
+    }
+}
+
+/// For a test that opens a pool of its own on a database file and then
+/// reads the file, or opens a store on it: the pool is closed as the
+/// store's own are, so that no connection of it is closed later, under
+/// what the test does next (C67(4)).
+#[cfg(any(test, feature = "testing"))]
+pub async fn close_test_pool(pool: &SqlitePool) {
+    close_pool(pool).await;
+}
+
+/// [`close_pool`] with its wait. Answers how many connections were still
+/// open when the wait ran out and the pool's own `close` took over.
+async fn close_pool_within(pool: &SqlitePool, wait: Duration) -> u32 {
+    // Measured on the clock the pause sleeps on.
+    let started = tokio::time::Instant::now();
+    while pool.size() > 0 && started.elapsed() < wait {
+        match pool.try_acquire() {
+            Some(conn) => {
+                let _ = conn.close().await;
+            }
+            None => tokio::time::sleep(Duration::from_millis(1)).await,
+        }
+    }
+    let left = pool.size();
+    pool.close().await;
+    left
 }
 
 /// Gives `file`, just opened at `path`, to the owner of the directory it
@@ -702,5 +783,109 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(recorded, 0);
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+
+    /// A store that was closed has no connection left, also when a
+    /// connection was on its way back to its pool while the store was
+    /// closed: the writer would otherwise be closed later, by nobody's
+    /// call, and as the last connection it would then move the write-ahead
+    /// log into the database file, under a `db copy` that holds the lock
+    /// and has read the files already.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_closed_store_has_no_connection_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        // The return of a connection to its pool takes a while, as on a
+        // busy machine.
+        let slow = || {
+            SqlitePoolOptions::new().after_release(|_, _| {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Ok(true)
+                })
+            })
+        };
+        let store = SqliteStore::open_with_pools(&path, 1, None, slow)
+            .await
+            .unwrap();
+        // Each pool gets a connection back just before the close. (No
+        // statement of its own here: the SQL of this file is pinned.)
+        drop(store.writer.acquire().await.unwrap());
+        assert!(store.ping().await);
+        store.close().await;
+        assert_eq!(store.writer.size(), 0, "the writer is still open");
+        assert_eq!(store.readers.size(), 0, "a reader is still open");
+        // Nothing changes the files once the store is closed and dropped.
+        let before = copy::file_hashes(&path).unwrap();
+        drop(store);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(copy::file_hashes(&path).unwrap(), before);
+    }
+
+    /// C67(4): a close that cannot take every connection out in its time
+    /// says how many it left to the pool's own close, which is what the
+    /// warning is written from.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_close_that_falls_back_says_how_many_connections_it_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("hub.db"), 1)
+            .await
+            .unwrap();
+        let held = store.readers.acquire().await.unwrap();
+        let closing = {
+            let readers = store.readers.clone();
+            tokio::spawn(
+                async move { close_pool_within(&readers, Duration::from_millis(50)).await },
+            )
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!closing.is_finished(), "the pool's close waits for it");
+        drop(held);
+        assert_eq!(closing.await.unwrap(), 1);
+        // A pool nobody uses leaves none.
+        assert_eq!(close_pool_within(&store.writer, CLOSE_WAIT).await, 0);
+        store.close().await;
+    }
+
+    /// C67(4): a store whose readers cannot be opened closes its writer
+    /// before it answers. Left to be closed when dropped, the writer would
+    /// move the write-ahead log into the database file later, after the
+    /// lock on the database was given up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_store_that_cannot_open_its_readers_closes_its_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        let pools = std::sync::atomic::AtomicUsize::new(0);
+        // The second pool is the readers': its connections fail.
+        let failing_readers = || {
+            let options = SqlitePoolOptions::new();
+            if pools.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return options;
+            }
+            options
+                .acquire_timeout(Duration::from_millis(500))
+                .after_connect(|_, _| {
+                    Box::pin(async { Err(sqlx::Error::Protocol("a test refused it".into())) })
+                })
+        };
+        let refused = SqliteStore::open_with_pools(&path, 1, None, failing_readers).await;
+        assert!(refused.is_err());
+        assert_eq!(pools.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // The last connection that could write is closed: the write-ahead
+        // log is gone, and nothing changes the files afterwards.
+        let mut wal = path.clone().into_os_string();
+        wal.push("-wal");
+        assert!(
+            !Path::new(&wal).exists(),
+            "the writer was not closed: its write-ahead log is there"
+        );
+        let before = copy::file_hashes(&path).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(copy::file_hashes(&path).unwrap(), before);
     }
 }

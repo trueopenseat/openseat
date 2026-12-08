@@ -101,6 +101,12 @@ pub struct Host {
     /// Opens the allowed network's probe's listener on an address of the
     /// host (C137(1)).
     pub listen: crate::podman::establish::Listen,
+    /// How long a start waits, while the sources of liveness are
+    /// untried, for the start that tests them (C151(2)).
+    pub gate_wait: std::time::Duration,
+    /// How long a container whose conmon process or cgroup Podman does
+    /// not name yet is asked again before its test decides nothing.
+    pub proofs_wait: std::time::Duration,
 }
 
 impl std::fmt::Debug for Host {
@@ -141,6 +147,8 @@ impl Host {
             show: netrules::systemctl(),
             signal: crate::podman::lifetime::kill_zero(),
             addresses: Arc::new(host::host_addresses),
+            gate_wait: crate::podman::GATE_WAIT,
+            proofs_wait: crate::podman::kind::PROOFS_WAIT,
             listen: Arc::new(|a| std::net::TcpListener::bind(std::net::SocketAddr::new(a, 0))),
         }
     }

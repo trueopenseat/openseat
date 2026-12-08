@@ -1057,6 +1057,7 @@ impl Backends {
         self.check_starting(named).await?;
         require(named, Work::Runs)?;
         let id = spec.instance_id.clone();
+        let run_id = spec.run_id;
         self.node().decide(&id, &named.name);
         let started = match named.backend.start_run(spec).await {
             Ok(started) => started,
@@ -1065,7 +1066,18 @@ impl Backends {
             // still knows where it is.
             Err(e) if crate::error::started_and_refused(&e) => return Err(e),
             Err(e) => {
-                self.node().forget(&id);
+                // A start that failed with its record kept by the kind
+                // (C154(1)) is not forgotten either: the caller's stop
+                // and removal must reach the backend that holds the
+                // record, which for the render of a move's deployment
+                // the store does not name yet (C156(2)).
+                let kept = RunRef {
+                    run_id,
+                    instance_id: id.clone(),
+                };
+                if named.backend.run_was_started(&kept).await != Some(true) {
+                    self.node().forget(&id);
+                }
                 return Err(e);
             }
         };
@@ -1430,6 +1442,13 @@ impl Backends {
         Ok(self.of_run(run).await?.backend.run_was_started(run).await)
     }
 
+    /// Whether the record of the run's start on its backend lasts
+    /// ([`crate::backend::Backend::start_record_lasts`]). Refused as the
+    /// other operations on a run are.
+    pub async fn start_record_lasts(&self, run: &RunRef) -> Result<bool> {
+        Ok(self.of_run(run).await?.backend.start_record_lasts())
+    }
+
     /// Finishes a run that ended: its output taken over or removed, and
     /// its trees removed. It changes what the backend holds, so it is a
     /// step the work gate is asked about: a Hub that may not work takes no
@@ -1772,11 +1791,26 @@ impl Backends {
         all
     }
 
-    /// Why the backend `name` refuses the runtime of every run until it is
-    /// established again ([`crate::Backend::runtime_refusal`]). Refused
-    /// for a backend that is not configured.
+    /// Why the backend `name` refuses the runtime of every start until its
+    /// check sees one ([`crate::Backend::runtime_refusal`]). Refused for a
+    /// backend that is not configured.
     pub fn runtime_refusal(&self, name: &str) -> Result<Option<String>> {
         Ok(self.named(name)?.backend.runtime_refusal())
+    }
+
+    /// Has the backend `name` try again a refusal of its runtime that
+    /// stands ([`crate::Backend::retry_runtime`], C148(2)). Refused for a
+    /// backend that is not configured.
+    pub async fn retry_runtime(&self, name: &str) -> Result<()> {
+        self.named(name)?.backend.retry_runtime().await
+    }
+
+    /// Whether the backend `name`, while it refuses its runtime, lets the
+    /// next start through as the test of the refusal
+    /// ([`crate::Backend::runtime_test`], C149(1)). Refused for a backend
+    /// that is not configured.
+    pub fn runtime_test(&self, name: &str) -> Result<bool> {
+        Ok(self.named(name)?.backend.runtime_test())
     }
 
     /// Has every backend establish its protections.

@@ -549,6 +549,32 @@ impl PodmanBackend {
             })
     }
 
+    /// The space's note of a move, for a step whose answer the space's
+    /// owner reads (`what`: the removal of the space, the look at its
+    /// data): one that cannot be read is told without its path, which is
+    /// the Hub's and goes to its log (C147(3), C149(6)).
+    async fn move_note_for_owner(&self, space: SpaceId, what: &str) -> Result<Option<Noted>> {
+        self.move_note(space).await.map_err(|e| {
+            if e.code != ErrorCode::BackendRuntimeRefused {
+                return e;
+            }
+            tracing::warn!(
+                backend = %self.settings.name,
+                space = %space,
+                "{what} is refused: {}",
+                e.message
+            );
+            Error::new(
+                e.code,
+                format!(
+                    "{what} is refused: the note of the move of space `{space}` cannot be read; \
+                     nothing of the space's move goes on here until the operator has made it \
+                     readable"
+                ),
+            )
+        })
+    }
+
     /// Refuses a step on the space (`what`: a start, a run, a build, its
     /// preparation or its removal) while a move of the space runs here or
     /// is noted here, across a restart of the Hub (C142(7)). A note that
@@ -560,7 +586,29 @@ impl PodmanBackend {
                 format!("{what} waits: an operation of the space's move runs on this backend"),
             ));
         }
-        match self.move_note(space).await? {
+        // A note that cannot be read refuses before anything was made
+        // (C148(4)): its path is the Hub's, for its log; the owner is told
+        // the space and the state.
+        let noted = self.move_note(space).await.map_err(|e| {
+            if e.code != ErrorCode::BackendRuntimeRefused {
+                return e;
+            }
+            tracing::warn!(
+                backend = %self.settings.name,
+                space = %space,
+                "{what} is refused: {}",
+                e.message
+            );
+            crate::error::mark_not_started(Error::new(
+                e.code,
+                format!(
+                    "{what} is refused, and nothing was started: the note of the move of space \
+                     `{space}` cannot be read; nothing of the space's move goes on here until \
+                     the operator has made it readable"
+                ),
+            ))
+        })?;
+        match noted {
             None => {
                 // The neutral form counts as the helper counts it: the
                 // space's data is not simply here while it exists
@@ -639,16 +687,26 @@ impl PodmanBackend {
                 "an operation of the space's move runs on this backend",
             ));
         }
-        let Some(noted) = self.move_note(space).await? else {
+        let Some(noted) = self
+            .move_note_for_owner(space, "the removal of the space")
+            .await?
+        else {
             return Ok(false);
         };
         if self.records.space(space).await?.is_some() {
+            // The path is the Hub's, for its log (C149(6)).
+            tracing::info!(
+                backend = %self.settings.name,
+                space = %space,
+                "the removal of the space waits: its note of a move {} says `{}`",
+                note_path(&self.moves_data_dir(), space).display(),
+                noted.word()
+            );
             return Err(crate::error::busy(
                 "space",
                 format!(
-                    "a move of the space is not settled on this backend (its note {} says \
-                     `{}`); the removal waits for the move's next step",
-                    note_path(&self.moves_data_dir(), space).display(),
+                    "a move of the space is not settled on this backend (its note says `{}`); \
+                     the removal waits for the move's next step",
                     noted.word()
                 ),
             ));
@@ -947,7 +1005,10 @@ impl PodmanBackend {
     pub(super) async fn space_data_empty_kind(&self, space: SpaceId) -> Result<bool> {
         let live = self.live()?;
         let _hold = self.hold_move(space)?;
-        if let Some(noted) = self.move_note(space).await? {
+        if let Some(noted) = self
+            .move_note_for_owner(space, "the look at the space's data")
+            .await?
+        {
             return Err(crate::error::refused(
                 "the space's data",
                 format!(

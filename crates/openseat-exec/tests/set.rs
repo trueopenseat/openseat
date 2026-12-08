@@ -876,6 +876,12 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
         "discard_resolution" => answer(set.discard_resolution(route.space, BuildId::new()).await),
         // Asked by the backend's name, of the backend of a retry (C146(4)).
         "runtime_refusal" => answer(set.runtime_refusal(route.named)),
+        // Asked by the backend's name, of a backend that refuses (C148(2)).
+        "retry_runtime" => answer(set.retry_runtime(route.named).await),
+        // Asked by the backend's name, of a backend that refuses (C149(1)).
+        "runtime_test" => answer(set.runtime_test(route.named)),
+        // Asked of the backend of a run found gone (C151(3)).
+        "start_record_lasts" => answer(set.start_record_lasts(&run).await),
         other => panic!(
             "the operation `{other}` of the backend interface is not driven through `Backends`: \
              route it in `set.rs` and add it here"
@@ -985,7 +991,7 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
             }
             // A move names its backend, not a record.
             "hand_over_space" | "take_space" | "refused_on_image" | "space_data_size"
-            | "room_for_move" | "runtime_refusal" => assert_eq!(
+            | "room_for_move" | "runtime_refusal" | "retry_runtime" | "runtime_test" => assert_eq!(
                 got,
                 Answer::Refused(BackendError::Missing("gone".into())),
                 "{op}"
@@ -1994,6 +2000,65 @@ async fn a_stopped_backend_makes_no_hub_socket_directory() {
     let refused = set.hub_socket_dir(version, space, &InstanceId::new()).await;
     assert_eq!(refusal(refused), BackendError::Stopped("b".into()));
     assert!(Backend::hub_socket_dirs(&two.b).await.unwrap().is_empty());
+}
+
+/// C156(2): a start of a run that failed with its record kept by the
+/// backend (C154(1)) is not forgotten by the set. The stop and the
+/// removal that follow reach the backend that holds the record, also
+/// for the render of a move's deployment, which runs on the target
+/// while the store names the space's source, and however many other
+/// starts failed since. A start that failed with nothing kept is
+/// forgotten as before: it is found for a while, and then by the store.
+/// Mutation caught: the instance forgotten at every failed start (the
+/// removal is then asked of the source once the set's memory of
+/// forgotten instances has turned over, and the record stays on the
+/// target).
+#[tokio::test]
+async fn a_start_that_failed_with_its_record_kept_is_still_found_on_its_backend() {
+    let two = Two::new();
+    let set = two.set();
+    let (space, _) = two.space_on("a");
+    let unstored = VersionId::new();
+    let failed = || Error::new(ErrorCode::BackendRuntimeUnavailable, "the start failed");
+    two.b
+        .set_run_behaviour(openseat_exec::fake::RunBehaviour::StartFailsKept(failed()));
+    let spec = run_spec(space, unstored);
+    let kept = openseat_exec::RunRef {
+        run_id: spec.run_id,
+        instance_id: spec.instance_id.clone(),
+    };
+    set.start_run_on("b", spec).await.unwrap_err();
+    // More starts fail, with nothing kept, than the set remembers of
+    // forgotten instances.
+    two.b
+        .set_run_behaviour(openseat_exec::fake::RunBehaviour::StartFails(failed()));
+    let mut first = None;
+    for _ in 0..4200 {
+        let spec = run_spec(space, unstored);
+        first.get_or_insert(openseat_exec::RunRef {
+            run_id: spec.run_id,
+            instance_id: spec.instance_id.clone(),
+        });
+        set.start_run_on("b", spec).await.unwrap_err();
+    }
+    two.clear();
+    set.stop_run(&kept, std::time::Duration::ZERO)
+        .await
+        .unwrap();
+    set.remove_run(&kept).await.unwrap();
+    assert!(two.a.calls().is_empty(), "{:?}", two.a.calls());
+    assert!(
+        two.b
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::RemoveRun { run } if *run == kept.run_id)),
+        "{:?}",
+        two.b.calls()
+    );
+    // The oldest of those with nothing kept is no longer found on `b`.
+    two.clear();
+    let _ = set.remove_run(&first.unwrap()).await;
+    assert!(two.b.calls().is_empty(), "{:?}", two.b.calls());
 }
 
 #[tokio::test]

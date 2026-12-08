@@ -1,8 +1,11 @@
 name: platforms
 
 # The platforms the specification names beside Ubuntu 24.04 on x86_64:
-# aarch64, Debian 13 and RHEL 9 (as Rocky Linux 9). Kept apart from ci.yml:
-# these say how far the other platforms get, and do not gate a change.
+# aarch64, Debian 13 and RHEL 9 (as Rocky Linux 9). Kept apart from ci.yml,
+# which runs on each change: this workflow runs after a push to `main`, and
+# when it is asked for, and so checks a change once it is merged, not
+# before. A failure of a job that is not allowed to fail, such as `podman`,
+# fails the workflow run (C148(5)).
 on:
   push:
     branches: [main]
@@ -26,8 +29,9 @@ jobs:
   # tests/research/podman-43f.sh, the neutral suite with
   # OPENSEAT_TEST_BACKEND=podman and CUJ-C3 through a running Hub (piece
   # 4.3-L), on a normally booted Ubuntu 24.04 on both architectures. The
-  # job is required (C145(6)): a failure on either architecture fails the
-  # workflow.
+  # job is not allowed to fail (C145(6), C148(5)): a failure on either
+  # architecture fails the workflow run, after a push to `main` or when it
+  # is asked for; it is not a check run before a merge.
   podman:
     strategy:
       fail-fast: false

@@ -80,6 +80,8 @@ openseat-store = { workspace = true, features = ["testing"] }
 tar.workspace = true
 tempfile.workspace = true
 tokio-tungstenite.workspace = true
+# The test clock, for tests of timers.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

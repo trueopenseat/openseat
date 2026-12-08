@@ -928,7 +928,16 @@ asked for the run to be started: the next Hub finds nothing of the run,
 and the message says that no record of its start was found. The `process`
 backend's record is gone after a restart of the host too, so there the
 message cannot tell the two apart. A run with `retries` set is tried
-again; otherwise start it again with `openseat run <space>`.
+again; otherwise start it again with `openseat run <space>`. On a
+`podman` backend the second case loses no run. The kind keeps a note of
+each run it made anything for, and writes a mark beside it just before
+it asks Podman to start the run's container. A run with no note, or
+with a note and no mark, was not started, whatever was made for it by
+then: nothing, the working copy, or a container never started. The next
+Hub removes what was made and queues such a run again with no attempt
+used. A run with the mark counts as started: when the host restarted
+while it was going it ends as `run.lost`, also when Podman shows its
+container as only created afterwards.
 
 The message "the run was stopped by a signal, and the Hub did not stop
 it" means that the run's unit was ended by a terminating signal that
@@ -1245,7 +1254,11 @@ names too (`copy_id`, `sqlite_sha256`):
     database's `hub.db` in place here before any start
     ([postgres.md](./postgres.md#back-to-sqlite));
 *   not marked, and no file at the place: the installation stays on
-    PostgreSQL, and the file says so again;
+    PostgreSQL, and the file says so again. When what the copy left at
+    `hub.db.copying` cannot be read or removed, a Hub on PostgreSQL starts
+    all the same, leaves it and the pending file, and says so in its log
+    at each start; `check` and the commands name it. The operator removes
+    `hub.db.copying` and its side files, and the next start settles;
 *   marked by this copy, and no file at the place: the copy's file beside
     the place (`hub.db.copying`) is put in place when its SHA-256 is the
     one the file names, and the file is removed. When the copy's file is
@@ -1265,7 +1278,8 @@ names too (`copy_id`, `sqlite_sha256`):
     This code is returned with the system's error. "Operation not
     permitted" can mean that the file system makes no hard links, or that
     the host does not let this user link the file: then the operator
-    settles as the file's owner or as root. Otherwise the operator moves
+    settles as the file's owner or as root, after clearing an immutable
+    or append-only mark on the file. Otherwise the operator moves
     the data directory, with `database_moved` and `hub.db.copying`, to a
     file system that makes such a rename, keeps no second copy of it,
     makes `server.data_dir` in both configurations name the new place,
@@ -1275,7 +1289,8 @@ names too (`copy_id`, `sqlite_sha256`):
     when the database is marked by this copy, the copy back committed:
     the copy's own file at `hub.db.copying`, if a rename by a hard link
     left that name, is removed, then `database_moved`; another file at
-    that name is left. When it is not marked, this code is returned,
+    that name is left by the settling (a rerun that makes a new copy
+    removes whatever is there first). When it is not marked, this code is returned,
     since the database may have been written to after the copy read it,
     and the operator moves the SQLite file aside and runs the copy back
     again;
@@ -2175,6 +2190,16 @@ counted lost for that alone. If the runtime user's manager
 restarted, Podman's state may need repair: run the commands that
 `openseat-hub containers recover --print` prints, as root.
 
+A run shown as `queued` with this code waits because the backend cannot
+yet remove what an earlier start of the same run left: a stopped
+container, or the run's directories. The message has the backend's
+words. Nothing of the run runs, no attempt is used, and other runs of
+the job start meanwhile; under `concurrency = "skip"` later requests
+are skipped while it waits, as behind any unfinished run. The Hub asks again by itself, after 30 seconds
+and then at most every 10 minutes, and its log has a warning at each
+try. Look there for what holds the removal; cancel the run if it is no
+longer wanted.
+
 ### `backend.runtime_refused`
 
 HTTP none. Fault: operator.
@@ -2195,6 +2220,33 @@ the message names `ProtectProc=`, `PrivatePIDs=` and
 packaged unit hides `/proc`, the signal and the cgroup scope alike;
 remove it, or give the unit back the packaged settings. `openseat-hub containers setup --print` prints what the
 set-up should be.
+
+When the Hub finds that it sees no source of liveness only after it
+started, at the first container it starts, the backend refuses its
+runtime from then on. A run shown as `queued` with this code waits for
+that: nothing is wrong with the run, and it starts, with no attempt
+used, when the refusal has ended. A deployment or a rollback of a
+document fails with this code at once while the refusal stands; deploy again when the refusal
+has ended. The refusal ends when a source sees a container of the Hub's:
+the Hub tries again by itself, at once and then at most every 5 minutes,
+and lets one start through as the test each time. A run that is the
+test has the beginning of its script run each time, and is then stopped.
+Correct the unit's settings first, then restart the Hub. A restart
+before the unit is corrected changes nothing: the first start after it
+is the test again, is not seen, and the runs wait as before.
+
+Just after a Hub's start, the same code can answer a start though no
+refusal stands: the message says that the start waited for the test of
+the sources of liveness on another start, and was not made. Such a
+start waited 15 seconds for a container that was being tested. Nothing
+was started and nothing is wrong: a run waits again with no attempt
+used and is asked again 15 seconds later; an instance's start is no
+crash. A deployment asks for its new instance, or for a document's
+render, once more, and fails with this code only when that start waited
+as long too; deploy again then. Those who wait for a page keep waiting
+meanwhile.
+`docs/podman.md` says more under "A refusal of the runtime after the
+start".
 
 At the start of an instance with an allowed network, the same code
 refuses the start when the address rules in force miss an address of the

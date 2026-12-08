@@ -15,7 +15,7 @@ use openseat_store::model;
 use openseat_store::repo::{DeploymentRepo, RunRepo};
 use openseat_types::api::deployments::{DeploymentLogQuery, LineEvent};
 use openseat_types::api::runs::{
-    CreateRun, Output, OutputsQuery, Run, RunLogEvent, RunResultEvent, RunTrigger,
+    CreateRun, Output, OutputsQuery, Run, RunLogEvent, RunResultEvent, RunState, RunTrigger,
 };
 use openseat_types::api::tokens::Needed;
 use openseat_types::api::{LogStream, Page, PageQuery, Timestamp, page_limit};
@@ -55,6 +55,34 @@ pub async fn run_out(app: &App, run: model::Run, space: &SpaceName) -> ApiResult
         Some(user) => Some(user_name(app, user).await).filter(|name| !name.is_empty()),
         None => None,
     };
+    // A run that waits because its backend refuses its runtime is shown
+    // as waiting, with the refusal as its reason (C149(4)). Nothing of it
+    // is stored: the reason goes when the run starts.
+    let held = (run.state == RunState::Queued && run.reason.is_none())
+        .then(|| app.deployer.held_by_refusal(run.id))
+        .flatten();
+    // So is one that waits because what an earlier start of it left on
+    // its backend cannot be removed yet (C152(3)).
+    let earlier = (run.state == RunState::Queued && run.reason.is_none())
+        .then(|| app.deployer.held_by_earlier_try(run.id))
+        .flatten();
+    let (reason, message) = match (held, earlier) {
+        (Some(why), _) => (
+            Some(ErrorCode::BackendRuntimeRefused),
+            Some(format!(
+                "the run waits, queued: its backend refuses its runtime, and the run starts \
+                 when the refusal has ended. {why}"
+            )),
+        ),
+        (None, Some(why)) => (
+            Some(ErrorCode::BackendRuntimeUnavailable),
+            Some(format!(
+                "the run waits, queued: its backend cannot yet remove what an earlier start of \
+                 the run left, and the Hub asks again by itself. {why}"
+            )),
+        ),
+        (None, None) => (run.reason, run.message),
+    };
     Ok(Run {
         id: run.id,
         space: space.clone(),
@@ -65,8 +93,8 @@ pub async fn run_out(app: &App, run: model::Run, space: &SpaceName) -> ApiResult
         requested_by,
         state: run.state,
         exit_code: run.exit_code,
-        reason: run.reason,
-        message: run.message,
+        reason,
+        message,
         output_id,
         created_at: Timestamp::from_millis(run.created_at),
         started_at: run.started_at.map(Timestamp::from_millis),

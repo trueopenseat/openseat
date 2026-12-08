@@ -270,13 +270,19 @@ async fn open_postgres(
                 refuse_on_postgres(data_dir, &config.database, peek.id.as_deref(), settles)
             });
             if let Err(why) = compared {
-                let copying = store
-                    .hub_holder()
-                    .await
-                    .ok()
-                    .flatten()
+                let holder = store.hub_holder().await.ok().flatten();
+                let copying = holder
+                    .as_deref()
                     .is_some_and(|holder| holder.starts_with(crate::db_copy::HOLDER));
                 if !copying {
+                    // A Hub that runs with the marker pending settles it
+                    // only at a start: the command says so (C67(2)).
+                    if let Some(holder) = holder.filter(|_| !settles)
+                        && matches!(moved(data_dir), Ok(Moved::Pending(to))
+                            if to.way == Way::ToSqlite && to.names_table(&config.database))
+                    {
+                        return Err(pending_under_a_hub(data_dir, &holder));
+                    }
                     return Err(why);
                 }
             }
@@ -322,6 +328,7 @@ async fn open_postgres(
         // marker (C51), under the lock at the SQLite database's place too:
         // never while that copy still runs (C61(1)). Only a Hub settles;
         // a command refuses (C61(8)).
+        let mut left_pending = false;
         if settles
             && let Ok(Moved::Pending(to)) = moved(data_dir)
             && to.names(&settings)
@@ -348,7 +355,9 @@ async fn open_postgres(
                     let settled =
                         settle_back(data_dir, &to, &sqlite, &store, &config.database).await;
                     sqlite.release();
-                    settled?;
+                    // The marker of a copy that did not commit, left
+                    // pending with what is beside the place (C65(1)).
+                    left_pending = matches!(settled?, Moved::Pending(_));
                 }
             }
         }
@@ -359,7 +368,7 @@ async fn open_postgres(
             data_dir,
             &config.database,
         )?;
-        refuse_on_postgres(data_dir, &config.database, peek.id.as_deref(), false)?;
+        refuse_on_postgres(data_dir, &config.database, peek.id.as_deref(), left_pending)?;
         let adopt = compare_installation(kept.as_deref(), &peek, data_dir)?;
         store
             .migrate(now, adopt.as_deref())
@@ -814,7 +823,6 @@ pub fn refuse_left_for(
 }
 
 /// Where a copy back makes its file before it is put at `place`.
-#[cfg(feature = "postgres")]
 fn beside_place(place: &Path) -> std::path::PathBuf {
     let mut name = place.as_os_str().to_owned();
     name.push(".copying");
@@ -894,7 +902,10 @@ pub(crate) fn left_by_another_copy(
 ///     ([`marked_without_file`]). The mark is never taken back;
 /// *   no database at the place and no mark: the copy back did not commit,
 ///     and the marker says again that the installation is on the
-///     PostgreSQL database it names.
+///     PostgreSQL database it names. When what is beside the place cannot
+///     be read or removed, it and the marker are left, this is logged, and
+///     the answer is the pending marker: the caller goes on, on
+///     PostgreSQL (C65(1)).
 ///
 /// What the marker says now.
 #[cfg(feature = "postgres")]
@@ -918,51 +929,53 @@ pub async fn settle_back(
     // What the copy left beside the place goes before the marker does, and
     // only when it is the copy's file, by its digest (C64(4)): a process
     // killed between the two finds the marker again.
-    let remove_copy_beside = |when: &str| -> Result<(), String> {
-        use openseat_store::sqlite::copy::Leftover;
-        match sqlite.remove_copy_beside(&to.file_sha256) {
-            Ok(Leftover::None | Leftover::Removed) => Ok(()),
-            Ok(Leftover::OtherKept) => {
-                tracing::warn!(
-                    "{} is not the file the copy back made, and is left as it is",
-                    sqlite.beside().display()
-                );
-                Ok(())
-            }
-            Err(e) => Err(with_code(
+    let other_kept = |left: openseat_store::sqlite::copy::Leftover| {
+        if left == openseat_store::sqlite::copy::Leftover::OtherKept {
+            tracing::warn!(
+                "{} is not the file the copy back made, and is left as it is",
+                sqlite.beside().display()
+            );
+        }
+    };
+    let committed =
+        || -> Result<Moved, String> {
+            // A second name of the database in place, left by a rename made
+            // with a hard link (C63(4)). Here a name that cannot be removed
+            // stops the settling: it is a name of the live database. A side
+            // file is not: one that cannot be removed is left and named, and
+            // the settling goes on (C67(1)).
+            let left = sqlite.remove_copy_beside_leaving(&to.file_sha256).map_err(|e| {
+            with_code(
                 format!(
-                    "{when}, and the copy's file beside the place could not be removed: {}. {} \
-                     stays pending. Remove what keeps {} from being removed, then run the same \
-                     `db copy` again, or start the Hub with the PostgreSQL configuration: \
-                     either settles it",
-                    match e {
-                        openseat_store::copy::CopyError::Store(e) => e.to_string(),
-                        other => other.to_string(),
-                    },
+                    "the copy back's SQLite database is in place, and the copy's file beside \
+                     the place could not be removed: {}. {} stays pending. Remove what keeps \
+                     {} from being removed, then run the same `db copy` again, or start the \
+                     Hub with the PostgreSQL configuration: either settles it",
+                    copy_cause(e),
                     marker.display(),
                     sqlite.beside().display()
                 ),
                 ErrorCode::StorageDatabaseUnavailable,
-            )),
-        }
-    };
-    let committed = || -> Result<Moved, String> {
-        // A second name of the database in place, left by a rename made
-        // with a hard link (C63(4)).
-        remove_copy_beside("the copy back's SQLite database is in place")?;
-        match std::fs::remove_file(&marker) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{} cannot be removed: {e}", marker.display())),
-        }
-        sync_dir(data_dir);
-        tracing::warn!(
-            "{} was pending, and the PostgreSQL database is marked as left by its copy back, \
+            )
+        })?;
+            let (left, sides) = left;
+            other_kept(left);
+            for side in &sides {
+                tracing::warn!("{}", side_file_left(side));
+            }
+            match std::fs::remove_file(&marker) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("{} cannot be removed: {e}", marker.display())),
+            }
+            sync_dir(data_dir);
+            tracing::warn!(
+                "{} was pending, and the PostgreSQL database is marked as left by its copy back, \
              with that copy's SQLite database in place: it committed, and the marker is removed",
-            marker.display()
-        );
-        Ok(Moved::No)
-    };
+                marker.display()
+            );
+            Ok(Moved::No)
+        };
     match (std::fs::symlink_metadata(place), &mark) {
         (Err(e), Some(mark)) if e.kind() == std::io::ErrorKind::NotFound => {
             match sqlite.put_in_place_from_beside(&to.file_sha256) {
@@ -984,8 +997,17 @@ pub async fn settle_back(
                 ..to.clone()
             };
             // The file of the copy that did not commit, before the marker
-            // says something else (C64(4)).
-            remove_copy_beside("the copy back put nothing in place")?;
+            // says something else (C64(4)). When it cannot be read or
+            // removed, it and the marker are left, and the caller goes
+            // on (C65(1)): the installation is whole on PostgreSQL, and
+            // the file is one of a copy that did not commit.
+            match sqlite.remove_copy_beside(&to.file_sha256) {
+                Ok(left) => other_kept(left),
+                Err(e) => {
+                    tracing::warn!("{}", left_beside(&marker, &sqlite.beside(), &copy_cause(e)));
+                    return Ok(Moved::Pending(to.clone()));
+                }
+            }
             write_private(
                 &marker,
                 &on_postgres.marker("final", SqliteStore::schema_version()),
@@ -1088,6 +1110,71 @@ fn marked_without_file(
     )
 }
 
+/// The store's own words for a file that could not be read or removed.
+#[cfg(feature = "postgres")]
+fn copy_cause(e: openseat_store::copy::CopyError) -> String {
+    match e {
+        openseat_store::copy::CopyError::Store(e) => e.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// The refusal of a command while a Hub runs on the PostgreSQL database
+/// with the marker of a copy back pending (C65(1), C67(2)). The Hub
+/// started because the copy did not commit, and left the marker because
+/// of what is beside the place. It settles the marker only at a start, so
+/// removing the file is not enough: the Hub must be restarted.
+#[cfg(feature = "postgres")]
+fn pending_under_a_hub(data_dir: &Path, holder: &str) -> String {
+    let beside = beside_place(&data_dir.join("hub.db"));
+    with_code(
+        format!(
+            "{} says that a `db copy` back from this database to SQLite was under way, and a \
+             Hub runs on this database with that marker pending ({holder}). That copy did not \
+             commit; the Hub left the marker because it could not read or remove what the \
+             copy left at {}, and its log says why. The Hub settles the marker only when it \
+             starts. Remove {} and its side files (-journal, -wal, -shm), or what keeps them \
+             from being removed, and then restart the Hub: removing them is not enough while \
+             the Hub runs",
+            data_dir.join(MOVED_MARKER).display(),
+            beside.display(),
+            beside.display()
+        ),
+        ErrorCode::StorageDatabaseMoved,
+    )
+}
+
+/// What is logged for a side file beside the place that a copy back
+/// which committed could not remove (C67(1)).
+#[cfg(feature = "postgres")]
+pub(crate) fn side_file_left(side: &openseat_store::sqlite::copy::SideFileLeft) -> String {
+    format!(
+        "the copy back's SQLite database is in place. A side file an earlier copy left \
+         beside it could not be removed: {}. It is left: it is no part of the database in \
+         place, and nothing reads it. Remove {} when you can",
+        side.why,
+        side.path.display()
+    )
+}
+
+/// What a Hub on PostgreSQL says at each start while the marker of a copy
+/// back that did not commit stays pending because of what is beside the
+/// place (C65(1)).
+#[cfg(feature = "postgres")]
+fn left_beside(marker: &Path, beside: &Path, why: &str) -> String {
+    format!(
+        "{} says that a `db copy` back to SQLite was under way. The PostgreSQL database is \
+         not marked as left and no SQLite database is in place: that copy did not commit, and \
+         the installation is on PostgreSQL. What the copy left at {} could not be read or \
+         removed: {why}. It is left, and the marker stays pending: the Hub goes on. Remove {} \
+         and its side files (-journal, -wal, -shm), or what keeps them from being removed; \
+         the next start then settles the marker",
+        marker.display(),
+        beside.display(),
+        beside.display()
+    )
+}
+
 /// The refusal of a pending copy back whose source carries this copy's
 /// mark and whose file is beside its place, where it cannot be put there
 /// without the risk of replacing a file (C63(4), C64(3), (5)). `why` is
@@ -1106,9 +1193,10 @@ pub(crate) fn no_safe_rename(
              is marked as left by that copy, but its SQLite database cannot be put in place: \
              {why}. The mark says: {}. Every settling here fails the same way until that \
              changes. If the host refuses the link, settle as the owner of the file, or as \
-             root. If the file system makes no such rename, move the data directory, with {} \
-             and {MOVED_MARKER} in it, to a file system that does (any local Linux file system \
-             does): keep no second copy of the directory, and make server.data_dir in both \
+             root; if the file is marked immutable or append-only, clear that mark first \
+             (`chattr -i -a`). If the file system makes no such rename, move the data \
+             directory, with {} and {MOVED_MARKER} in it, to a file system that does (any \
+             local Linux file system does): keep no second copy of the directory, and make server.data_dir in both \
              configurations name the new place, or mount the new file system at the old one. \
              Then run the same `db copy` again, or start the Hub with the PostgreSQL \
              configuration: either puts the file in place. If the file is lost on the way, \
@@ -1166,12 +1254,34 @@ pub fn refuse_on_postgres(
             this()
         )),
         Ok(Moved::Pending(_)) if pending_passes => Ok(()),
-        Ok(Moved::Pending(to)) if to.way == Way::ToSqlite => refusal(format!(
-            "{} says that a `db copy` back from this database to SQLite was under way and may \
-             have committed. Run the same `db copy` again, or start the Hub with this \
-             configuration: either settles it",
-            marker.display()
-        )),
+        Ok(Moved::Pending(to)) if to.way == Way::ToSqlite => {
+            // What a Hub that started left with the marker (C65(1)).
+            let beside = beside_place(&sqlite);
+            let left = std::iter::once(beside.clone())
+                .chain(["-journal", "-wal", "-shm"].iter().map(|suffix| {
+                    let mut name = beside.as_os_str().to_owned();
+                    name.push(suffix);
+                    std::path::PathBuf::from(name)
+                }))
+                .any(|path| std::fs::symlink_metadata(path).is_ok());
+            let beside_said = if left {
+                format!(
+                    ". A Hub that finds that the copy did not commit starts on PostgreSQL and \
+                     leaves this marker for as long as it cannot read or remove what is at {}: \
+                     when a start left the marker, its log says why; remove that file and its \
+                     side files (-journal, -wal, -shm), or what keeps them from being removed",
+                    beside.display()
+                )
+            } else {
+                String::new()
+            };
+            refusal(format!(
+                "{} says that a `db copy` back from this database to SQLite was under way and \
+                 may have committed. Run the same `db copy` again, or start the Hub with this \
+                 configuration: either settles it{beside_said}",
+                marker.display()
+            ))
+        }
         Ok(Moved::Pending(_)) => refusal(format!(
             "{} says that a `db copy` into this database was under way and may have committed. \
              Run the same `db copy` again, or start the Hub with this configuration: either \
@@ -1662,7 +1772,7 @@ mod tests {
         ] {
             sqlx::query(undo).execute(&pool).await.unwrap();
         }
-        pool.close().await;
+        openseat_store::sqlite::close_test_pool(&pool).await;
         let again = opened(&config).await.unwrap();
         assert_eq!(again.store.installation_id().await.unwrap(), id);
         again.finish().await;

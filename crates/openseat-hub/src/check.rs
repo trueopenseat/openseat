@@ -2059,7 +2059,7 @@ mod tests {
             .execute(&last)
             .await
             .unwrap();
-        last.close().await;
+        openseat_store::sqlite::close_test_pool(&last).await;
         let closed = files();
         assert!(
             !closed

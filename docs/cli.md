@@ -1023,7 +1023,8 @@ into place without replacing anything. The mark names the copy by a
 random id and by the SHA-256 of its file. From then on a Hub, `backup` and `rotate-keys` with
 a configuration that names that database are refused with
 `storage.database_moved`, from any data directory. Run again after it
-stopped half way, it settles what it left and says so; `init-admin` and
+stopped half way, it settles what it left and says so; when it then makes
+a new copy, it first removes whatever is at `hub.db.copying`; `init-admin` and
 the other commands refuse what it left rather than settle it, and name
 what settles it. It settles only by the mark of its own copy: when
 another copy back, from another data directory, left the database

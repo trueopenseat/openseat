@@ -8000,6 +8000,63 @@ point; these are the ones of the lease and the work gate.
   no conmon pid and no cgroup when asked to, and can name them late;
   `the_sources_are_tested_only_on_a_container_that_runs` covers both.
 
+### Stage 4, piece 4.3-L: what the `podman` job being required means (C148(5))
+
+- `platforms.yml` says when it runs (after a push to `main`, and when it
+  is asked for) and no longer that its jobs do not gate a change; the
+  `podman` job's failure fails the workflow run, once a change is
+  merged. `docs/platforms.md` says the same.
+
+### Stage 4, piece 4.3-L: a move note that cannot be read is told to the owner without its path (C148(4))
+
+- A start, run or build the `podman` kind refuses because the note of
+  the space's move cannot be read tells the owner the space, that the
+  note cannot be read and that nothing was started; the path and the
+  reason are in the Hub's log. The refusal is marked as made before
+  anything, so a run is tried again under the job's retries, with an
+  attempt used, and an instance's start is no crash. The operator's
+  move commands still name the path.
+
+### Stage 4, piece 4.3-L: the keep tag is decided under the image's lock (C148(3))
+
+- A start decides whether its image has the installation's keep tag
+  under a lock of that image, which the housekeeping takes to remove the
+  image's tag, and holds it until what it starts exists. A tag the
+  housekeeping removed after the start's look is seen, and added again;
+  the housekeeping leaves the tag of an image a start holds, or chose
+  after it read the ids needed, for its next pass. Before, a start that
+  saw the tag in its look did not wait for the housekeeping, which
+  could remove the tag between the look and the start.
+- No lock of the whole backend is left: the housekeeping no longer holds
+  one while it removes tags. The lock of an image that is gone is
+  dropped.
+- The fake runtime of the tests can answer a look at an image late;
+  `a_tag_the_pass_removes_after_a_starts_look_is_there_when_it_starts`
+  uses it.
+
+### Stage 4, piece 4.3-L: a refusal of the runtime that stands made nothing, and is tried again (C148(1), C148(2))
+
+- While the `podman` kind refuses its runtime (no source of liveness
+  sees the runtime user's containers), the start of a run or of an
+  instance it refuses on that ground says that nothing was started.
+  Before, a run's first attempt so refused was recorded `run.lost`,
+  given up and counted as a unit of unknown state of its space, and an
+  instance's start counted as the application ending at its start.
+- The Hub holds every waiting run on a backend that refuses its
+  runtime, the first attempt as much as a retry, while the refusal
+  stands; the log names each run so held once, with the refusal, at the
+  level an operator reads. (C149 changed when the refusal ends, and
+  which runs are held; see its section.)
+- The Hub looks every 30 seconds whether a backend refuses its runtime,
+  and while it does, has the kind try the refusal again at once, and
+  then after 10 seconds, doubled each time up to 5 minutes
+  (`Backend::retry_runtime`, a new operation of the backend interface):
+  the `podman` kind tests its sources of liveness on a running instance
+  of the Hub's, and starts no probe and touches nothing that runs.
+  Before, the refusal stood until the Hub restarted. With nothing
+  running, this round left the sources untried for the next start, so a
+  try withdrew the refusal without a test; C149 changed that.
+
 ### Stage 4, piece 4.3-L: the `podman` job is required (C145(6))
 
 - The `podman` job of `platforms.yml` is required on both hosted
@@ -8410,3 +8467,565 @@ point; these are the ones of the lease and the work gate.
   the copy's, left by both settlings; a copy in place with its other name
   left, settled by a rerun and by a Hub; in the store, the id in the mark,
   the two causes of a link not made, and the removal by digest.
+
+### Stage 4, piece 4.3-L: a refusal of the runtime ends only by a start that is seen (C149)
+
+After the review of the C148 round.
+
+- A refusal of the runtime of a `podman` backend now ends only when a
+  source of liveness sees a container of this Hub's that runs, or when
+  the Hub is started again. Before, a try of the refusal with nothing
+  running withdrew it without a test: every held run was then started,
+  stopped when its container was not seen, ended with
+  `backend.runtime_refused` and charged an attempt, at each try. A job
+  with no retries failed at the first try.
+- A try with nothing running leaves the refusal and lets exactly one
+  start through as the test (`Backend::runtime_test`, a new operation of
+  the backend interface, says that the kind offers it). A test start
+  that a source sees ends the refusal. One that no source sees is
+  stopped; the refusal stands until the next try; a run waits again with
+  its attempt unused, and an instance's container is removed and its
+  start is no crash. A test whose container ended before it could be
+  tested decides nothing, and the next start is the test. A new
+  establishment that finds nothing running to test leaves the refusal
+  too.
+- A try with a run of the Hub's running tests the sources on it, as it
+  did on a running instance.
+- A run whose start the kind refuses as not started, though the Hub had
+  chosen it before it knew of the refusal, goes back to `queued` and
+  uses no attempt. Before, it ended with the refusal, and a job with no
+  retries had failed.
+- A start whose container starts after another start stored that no
+  source sees is stopped too. Before, its container was left running
+  under the refused runtime, and each later try tested on it and failed.
+- An instance's start that the check after the start refuses has its
+  container removed and is answered as a refusal that left nothing
+  started. Before, the dispatcher counted it as the application ending
+  at its start.
+- A render of a deployment or of a rollback is no longer held while its
+  backend refuses its runtime (this takes back a part of the C148
+  round): it is refused at once, and the deployment or rollback fails
+  with `backend.runtime_refused`. Held, it gave its owner no sign, had
+  no bound and kept the space's other changes waiting.
+- A run that is held is shown as waiting: the run of the API is `queued`
+  with the reason `backend.runtime_refused` and a sentence that names
+  the refusal. Nothing of it is stored; the reason goes when the run
+  starts. A job's queue keeps its usual bound during the wait.
+- The keep tag: the count of removals is raised when the runtime has
+  answered the removal, under the image's lock, not before the removal
+  is asked for; a start that looked at its image while the removal was
+  under way now looks again. The order in which starts chose an image
+  only grows. The lock's entry of an image is kept while a start holds
+  the lock, also when the runtime's list did not name the image.
+- The removal of a space and the look whether its data is empty no
+  longer tell the path of a move note that cannot be read, nor the path
+  of a readable note; the path is in the Hub's log.
+- The Hub's timer asks through `Backends::retry_runtime`. Its test runs
+  on the test clock (`tokio`'s `test-util`, for the Hub's tests only).
+- Tests changed because what they stated is no longer true: the fake
+  backend's refusal no longer ends at `establish` or at `retry_runtime`,
+  so the tests of the runner and of the dispatcher end it by a test
+  start that is seen; `an_unreadable_note_is_named_and_never_read_as_nothing_changed`
+  no longer expects the note's path from the look whether a space's
+  data is empty. New tests: the hold over several tries with a job of
+  no retries, the test start that is not seen (a run, an instance, a
+  render), the first attempt refused after it was chosen, the start that
+  finds the refusal stored, the try on what runs, one test start at a
+  time, the three cases of the keep tag, and the held run as the API
+  shows it.
+
+### Stage 4, piece 4.3-L: what an unseen test start leaves; untried sources are gated (C150)
+
+What the review of the C149 round left. It found no fault of high
+severity.
+
+- What a test start that no source saw left does not cost its run. A
+  start of a run on a `podman` backend first removes what an earlier
+  start of the same run left: its stopped container and the kind's note
+  of it. Before, a removal that failed, or a Hub that stopped before the
+  removal, left the note; the run's next start was answered that its id
+  was in use, and the run was recorded `run.lost` and given up. While
+  the leftover cannot be removed, the start is answered busy and asked
+  again.
+- The task of an earlier try touches nothing of a later start of the
+  same run. It stores that the run waits again and gives the run up in
+  one step with the scheduler; it then removes what its own start left
+  in one try, with no further tries in the background; and the run is
+  not started again before that try has answered.
+- A run is shown as held by the refusal only while its backend refuses.
+  Before, a run that still waited for another reason kept the reason
+  `backend.runtime_refused` after the refusal had ended.
+- While the sources of liveness are untried (a Hub started from its
+  record, with no instance running), the kind lets one start through at
+  a time as their test, and a start beside it waits inside the kind for
+  it. Before, every start went through; when the first was not seen,
+  those beside it were stopped, and each of their runs had used an
+  attempt, at each restart of a Hub whose unit was not corrected. The
+  starts that waited are now refused with nothing started, and their
+  runs wait. The first start itself is treated as the test of a
+  refusal: its run waits again with its attempt unused. A start that
+  was already past the gate when the sources were tried anew is still
+  stopped when it finds the refusal stored (C149(3)).
+- A test start of a refusal that fails before its container ran no
+  longer gives the test to the next start: the test is offered again at
+  the next try. Before, a passing fault of the host could fail each
+  held run in turn, one for each pass of the scheduler.
+- The test of a refusal is not the same run each time when another
+  waits: the Hub passes over the space and variant that were the test
+  last. Runs of one variant keep their order.
+- Not changed, and now said in the documents: a build is not under the
+  refusal; a container can still be found running under a refused
+  runtime after a stop or an inspect that failed; only runs the
+  scheduler reached show the reason; `run.started` repeats for a run
+  that was the test; a test start runs the beginning of a run's script;
+  restart the Hub only after the unit is corrected.
+- Tests changed because what they stated is no longer true: the first
+  start at untried sources that is not seen is now marked as the test
+  (`a_run_whose_runtime_is_refused_after_its_start_is_stopped_and_kept`);
+  the two tests of a start beside another at untried sources
+  (`a_start_that_finds_the_refusal_stored_by_another_is_stopped`,
+  `a_verdict_stored_first_is_not_replaced_by_a_concurrent_start`) now
+  make their second start one that was past the gate before the sources
+  were tried anew, because two starts no longer test at once. The
+  keep-tag test holds the pass at a gate instead of a delay, and no
+  longer claims the order of choices, which a test of the kind's own
+  now pins. New tests: the removal that fails and the Hub that stops
+  (the kind and the runner), the reason that goes with the refusal (the
+  runner and the API), two starts at untried sources (the kind, and the
+  runner with jobs of no retries), the start that waited as the next
+  test, the test start that fails before its container ran, and the
+  runner against test starts that decide nothing.
+
+### Stage 5, piece 5.1-D2: what the review of the C64 round left (C65)
+
+- A Hub on PostgreSQL that settles a copy back which did not get as far
+  as its mark now starts when what that copy left at `hub.db.copying`
+  cannot be read or removed. Before, the start was refused, although
+  the installation was whole on PostgreSQL. The Hub leaves the file and
+  the pending marker and says so in its log at each start. `check` and
+  the commands that refuse a pending marker name the file. A rerun of
+  `db copy` in this state goes on to its new copy. A name of the
+  database in place that cannot be removed still stops the settling
+  (C65(1)).
+- The documents say that a rerun of `db copy` which makes a new copy
+  removes whatever is at `hub.db.copying` before it begins. Only the
+  settling looks at the file first (C65(2)).
+- Side files at `hub.db.copying` without their database are removed
+  with the copy's file. The side files of another file there are left
+  with it (C65(3)).
+- The lock at the SQLite database's place is given up when the copy's
+  hold on it is dropped, not only when its file is closed.
+- The advice for a link the host refuses names an immutable or
+  append-only file.
+- Tests: the copy stopped as a killed process now closes its database
+  connections, as the end of a process does, and the killed-copy test
+  names its turn in every assertion. That test failed once, in one run
+  as root, and the cause was not found (C65(4)). New tests: a Hub that
+  starts with a side file beside the place that cannot be removed, and
+  with a file there that cannot be read (not as root); side files
+  without their database; the lock given up on a drop.
+
+### Stage 4, piece 4.3-L: the wait for the test start is short and costs nothing (C151)
+
+What the review of the C150 round left. It found no fault of high
+severity, and found the waking of the starts that wait correct.
+
+- The gate of untried sources is narrow. While the sources of liveness
+  are untried, the `podman` kind takes the gate just before a container
+  is started and gives it back at the verdict on it. The working copy,
+  the image, the directories and the making of the container are done
+  beside other starts. Before, a start waited at the top of the kind
+  for the whole of another start.
+- The wait at the gate is at most 15 seconds. A start that waited that
+  long is refused with `backend.runtime_refused`, marked as one that
+  made nothing; the container it had made, never started, is deleted.
+  A run so refused waits again with its attempt unused. An instance's
+  start so refused is no crash. Before, the wait had no bound: an
+  instance that waited met its `startup_timeout` and was counted a
+  crash. The wait still counts against `startup_timeout`, so a limit of
+  less than about 15 seconds can still end such a start.
+- On `podman`, a run stored as `running` of which the next Hub finds
+  neither the kind's note nor a container is queued again with its
+  attempt unused, and is not ended as `run.lost`: it was not started.
+  The kind removes a run's note only at the run's removal, which the
+  Hub asks for after the run's end is stored. The other kinds keep the
+  loss. A start that failed after its container had run for a moment,
+  with the Hub stopped before the failure was stored, is now run again
+  where it was lost before.
+- A test start that gave its verdict no longer hands the test on when
+  it ends. Before, the end of a first test start, slow to be stopped,
+  could offer the test again while a second start held it, and a third
+  start went through beside the second.
+- A run whose start cannot remove what an earlier start of it left, for
+  the whole 10 minutes a busy start is asked again, is queued again
+  with its attempt unused, and its start is asked again. Before, it was
+  ended as `run.lost`. The cause is logged as a warning at each try.
+- The removal of what a run's test start left has a time limit of 60
+  seconds, and the run's entry goes when the removal answered, failed,
+  ran out of time, or its task ended in any other way. Before, a
+  removal that never answered kept the run from being chosen for good.
+- The test of a refusal goes to each waiting space and variant in turn:
+  the one whose turn was longest ago is taken. Before, the Hub passed
+  over only the one tested last, so two of them took the tests by turns
+  and a third was never tried. The turn is counted only for a run whose
+  start was asked. A pass of the scheduler reads once whether a backend
+  offers the test: an offer that came while a pass looked at the runs
+  was seen by the later runs only, and the turn went to one of those.
+- Not changed: a start that was past the gate when the sources were
+  tried anew, and whose container starts after another start found the
+  refusal, is still stopped, and its run has used an attempt (C149(3)).
+  So the sentence of the C150 section that two starts no longer test at
+  once holds for the starts that come to the gate while the sources are
+  untried, and is to be read with this.
+- The fake backend can hold a start at the gate (`hold_gate`,
+  `leave_gate`), refuse it there (`refuse_at_gate`), and say that its
+  record of a start lasts (`set_start_record_lasts`). The fake Podman
+  of the kind's tests can hold a `start`, a `stop` or a `kill` of a
+  container, before it is done or before it is answered.
+- Tests changed because what they stated is no longer true:
+  `a_start_beside_the_test_of_untried_sources_waits_for_it` now states
+  that the second start makes its container beside the first and waits
+  before it starts it. Tests changed to stand on a gate and not on a
+  race of an 1800 ms delay against a 2 s limit:
+  `a_start_that_finds_the_refusal_stored_by_another_is_stopped`,
+  `a_verdict_stored_first_is_not_replaced_by_a_concurrent_start`,
+  `a_start_that_waited_is_the_next_test_of_untried_sources`; the
+  keep-tag test of the pass has 30 seconds for its held call. New
+  tests: a run and an instance that wait past the bound (the kind, the
+  runner, the dispatcher), a Hub stopped while a run waited at the
+  gate, on a backend whose record lasts and on one whose record does
+  not, the guard of a test that gave its verdict, the earlier try that
+  stays unremovable, the removal that never answers, and the test start
+  over three waiting runs.
+- A test fault of the C150 round, found by a hosted run:
+  `a_run_is_shown_as_held_only_while_its_backend_refuses` said how its
+  second run goes only after the first had ended, and the Hub starts
+  the second as soon as the first is over. A second run started in
+  between hung, and the test waited for its end in vain. The test now
+  says it before the first run ends. The product was not at fault.
+
+### Stage 5, piece 5.1-D1: a closed SQLite store has no connection left
+
+- `SqliteStore::close` could answer while its writing connection was
+  still open. The pool of the database driver looks for idle connections
+  when it is closed; a connection that was on its way back to the pool
+  at that moment was put among the idle ones afterwards and stayed
+  open. It was closed only when the last clone of the store was
+  dropped, on a thread of its own. As the last connection that can
+  write, it then moved the write-ahead log into the database file,
+  after the lock on the database had been given up.
+- Seen as: `db copy` from SQLite to PostgreSQL, started in the same
+  process right after a store on the file was closed, refused with "the
+  SQLite files changed while they were copied". The copy read the files,
+  the late close changed them, and the copy's comparison found it. This
+  happened in the Hub's tests on a busy machine. The comparison did what
+  it is for: nothing was committed. An operator's `db copy` runs in a
+  process of its own and opens the file only to read, so it does not
+  meet this by itself; a Hub that gave its lock up and had not yet
+  ended could in principle have caused it.
+- Now every connection of a pool is taken out and closed before the
+  pool is closed, and a connection on its way back is waited for, for
+  up to 10 s. This holds for the store's two pools and for every other
+  place that opens a SQLite file through a pool for a short time (the
+  export's catalogue, the copy back's new file, the peek at the
+  installation, `backup`, and the three checks before a start). What a
+  stopped Hub leaves is as before: the database file and its
+  write-ahead log.
+- The export is not changed. It still compares the database file and
+  the write-ahead log before and at the end, and does not compare
+  `-shm`, which reading rewrites.
+- Test: `a_closed_store_has_no_connection_left` makes the return of a
+  connection slow and asks that no connection is open after the close,
+  and that the files stay as they are once the store is dropped. It
+  fails without the change each time.
+
+### Stage 4, piece 4.3-L: what the review of the C151 round left (C152)
+
+The review found no fault of high severity.
+
+- A run whose Hub stopped while its start waited at the gate is no
+  longer lost. The gate comes after the run's note and container are
+  made, so such a run has both; the C151 round queued again only a run
+  with neither, and its test showed that on the fake backend only,
+  whose gate left nothing. The `podman` kind now says of a run whose
+  container was made and never started (Podman's state `created`,
+  `configured` or `initialized`, the run's label, the note naming it,
+  no start under way) that nothing of it was started. The next Hub
+  queues the run again with its attempt unused and removes the
+  container and the note before the run is chosen. A test of the kind
+  stops a Hub at the gate; the fake backend's gate now leaves a record
+  and a unit that was made and never started. Not covered: a Hub that
+  stopped while a start was still preparing, before its container was
+  made. That run is lost once its time limit has passed, as before.
+- The removal of what a run's start left is no longer cut off after 60
+  seconds. A maintenance operation must run to its own limit: one cut
+  off half-way left its directory busy until the hourly housekeeping,
+  and counted against the backend's limit of operations left over. The
+  removal now runs to the kind's own limits. The run is not chosen
+  while it goes on, and other runs are.
+- A run whose start cannot remove what an earlier start of it left
+  waits `queued`, not `running`. Before, it was `running` for 10
+  minutes at a time without end, held its job's place and a slot, and
+  `run.started` was written every 10 minutes. Now the start is asked
+  again after 30 seconds, then after twice as long each time, up to 10
+  minutes; other runs of the job start meanwhile; the run is shown with
+  the reason `backend.runtime_unavailable` and the backend's words; and
+  `run.started` is written once.
+- A run refused at the gate because its wait ran out is chosen again
+  after 15 seconds, not at once. Before, its working copy and container
+  were made and deleted in a loop while another start was tested. The
+  starts that wait at the gate are now woken at the verdict, not only
+  when the test start is over.
+- A deployment's candidate that waited the bound at the gate is asked
+  for once more before the deployment fails. No refusal stands in that
+  case, and nothing is wrong with the backend. The answer has a mark of
+  its own (`waited_at_gate`).
+- The turns of the test are forgotten when a backend no longer refuses.
+  A space's removal is asked about again after a wait at the gate.
+- Tests: the test start goes to each of three variants of one space in
+  turn (the test over three spaces did not need the fix it named). The
+  kind's tests that hold a first start by withholding its proofs no
+  longer depend on the kind's fixed wait of 5 seconds for them: the
+  wait is a setting of the test.
+  `a_run_cancelled_before_its_unit_exists_is_stopped_once_it_does` now
+  waits until the held start is reached before it cancels; the one
+  failure seen was the test's order, and the product is right in both
+  orders.
+- Tests changed because what they stated is no longer true:
+  `a_removal_that_never_answers_does_not_keep_the_run_from_starting`
+  is now
+  `a_run_whose_removal_is_under_way_is_not_chosen_and_others_are`;
+  `a_run_that_waited_at_the_gate_when_the_hub_stopped_is_queued_again`
+  is now
+  `a_run_that_was_never_started_when_the_hub_stopped_is_queued_again`,
+  with the record and the unit that the gate leaves;
+  the test of the unremovable earlier try states the wait, the reason
+  and the one event; the two tests of a start that waited too long
+  state the pause and the second asking.
+- Corrected in the C151 section's claims: "a Hub stopped while a run
+  waited at the gate" was shown there for the fake backend only, and
+  the removal's limit of 60 seconds is gone.
+
+### Stage 4, piece 4.3-L: a mark says that a run was started (C153)
+
+- On `podman`, whether anything of a run ran is now read from one
+  place. The kind writes a mark (the empty file `started`) in the run's
+  note directory, synced, immediately before it asks Podman to start
+  the run's container, after the gate. The run's note says that the
+  mark is written. A run was not started exactly when it has no note,
+  or when its note says so and the mark is absent. The next Hub then
+  removes what was made (nothing, the working copy, or a container
+  never started), and queues the run again with its attempt unused.
+  With the mark, or with a note of an earlier build, the run counts as
+  started.
+- Podman's state is no longer read for this question. Before, a
+  container shown as `created` counted as never started. Podman shows
+  `created` again for a container that ran, after a restart of the host
+  or the loss of the runtime user's run directory, so a run that ran
+  could be run a second time without its attempt. Such a run is now
+  `run.lost`, as a run whose container is gone is.
+- A Hub stopped while a run's start was still preparing (the note
+  written, no container yet) no longer loses the run. The C152 round
+  left this case as lost.
+- Removed: the reading of Podman's state, of the run's label and of
+  the starts under way in `run_was_started`; the writing of the note
+  file `not-made` (a note of an earlier build that has it is still
+  read). The fake backend answers the question from its record of
+  started runs alone.
+- A deployment's or rollback's render whose start waited the bound at
+  the gate, with no refusal standing, is asked once more before its
+  deployment fails, as a service's candidate is.
+- Those who wait for a page are no longer refused while a deployment's
+  candidate is asked for once more. Before, they were told
+  `backend.runtime_refused` for a start that then succeeded.
+- A run that waited behind an earlier try and is then queued again for
+  another cause is no longer shown with the earlier try's reason.
+- Documents: under `concurrency = "skip"` a run that waits behind an
+  earlier try holds its variant, and later requests are skipped. The
+  documents said that it holds no place, which is so under `queue` and
+  `allow` only. C152(4) is read as built: a fixed pause of 15 seconds.
+- Tests: the kind's tests stop a Hub while a run is prepared (before
+  and after the removal is asked), stop it at the gate, show a run that
+  ran with Podman's state back at `created`, and a note without the
+  field. A unit test states the rule on the note and the mark alone.
+  The runner has a test of the render's second asking, the dispatcher
+  one of the waiters.
+- Test changed because what it stated is no longer true: in
+  `a_hub_stopped_at_the_gate_leaves_a_run_that_was_never_started`, a
+  start that waits at the gate is now answered as not started also
+  while it is under way, since the mark is written after the gate.
+  `run_status` still answers it as busy, and the Hub asks the question
+  only of a run its backend shows as gone or never started.
+- Not closed: a start that failed after its container had run for a
+  moment, where the Hub stopped before it stored the failure, is still
+  run again. The kind had deleted the container and the note, so no
+  mark is left.
+
+### Tests on slow machines, and a rebuild that met a deployment that had just ended
+
+- Product fault, found through a test that failed on a hosted machine: a
+  rebuild read which version of a space is active, and made its own
+  deployment of that version's bundle a moment later. A person's
+  deployment of the space that ended in between was not seen: the
+  rebuild's deployment was no longer refused, because nothing was in
+  progress any more, and it put the older bundle over the person's new
+  version. Now the rebuild reads the space again once its own deployment
+  exists, when no other deployment of the space can begin. If the active
+  version is another one, it asks its deployment to stop. A rebuild in
+  place then looks at the space again, as it does after it waited for a
+  deployment: the space is skipped, or the new version is rebuilt. A
+  move takes the end of its cancelled deployment as it takes any other.
+  The cancelled deployment stays in the space's list of deployments.
+- Test: `a_deployment_that_ends_between_the_rebuild_s_look_and_its_deployment_is_kept`
+  holds the rebuild between its look and its deployment, lets a person
+  deploy, and asks that the space is skipped and the person's version
+  stays active. It fails without the change each time.
+- The deployer has two additions that only tests use: `run_in_hand`
+  says whether a task of the runner still works on a run, and
+  `runs_in_hand` counts the runs a task of the runner works on.
+- Test faults, none of them a fault of the product:
+  - The helpers that wait for the end of a run returned when the run's
+    end was stored. The runner removes the run from its backend after
+    that. A test that then set how the fake backend answers, cleared or
+    counted its calls, or put files in place could meet that removal.
+    The helpers of all suites are now one, `Hub::run_ended`, which also
+    waits until the run's task has finished. Seen once with the
+    processor throttled, as a removal counted too early in
+    `a_run_whose_removal_is_under_way_is_not_chosen_and_others_are`.
+  - The wait of the tests about runs that are held back moved the clock
+    and waited a fixed number of short pauses. On a slow machine a
+    start was asked for and its refusal not yet stored, and the run was
+    read as `running` where `queued` was expected (seen twice with the
+    processor throttled). The wait now also lasts until the runner has
+    no run in hand that the backend does not run.
+  - A test's hook that waits at an event was called with a lock of the
+    test's event list held, on a thread of the runtime. Another event
+    recorded meanwhile waited for the lock on the runtime's second
+    thread. With both threads held nothing read the database
+    connections, and the test's next read failed after 30 s with "no
+    database connection became free or could be made in time". The hook
+    is now called without the lock, and the one hook that waits tells
+    the runtime so. Test:
+    `a_hook_that_waits_at_an_event_does_not_hold_other_events_or_the_store`
+    fails without the change each time.
+  - The count of the tries of a move that cannot end moved the clock
+    twelve times with a few short pauses each. It now waits for the try
+    that follows each pause.
+  - `each_mail_sent_is_recorded_at_once_so_a_stop_mails_nobody_twice`
+    stopped the look at the outbox after 300 ms of real time, and
+    expected the first mail to be sent by then. With the processor
+    throttled it was not (seen once). The test now stops the look once
+    the second mail is under way.
+
+### Stage 4, piece 4.3-L: the kind keeps its record of a start that failed after the mark (C154)
+
+- On `podman`, a start that fails after the mark of the start was
+  written keeps its note directory. Before, the kind removed the note
+  and the mark itself. A Hub that stopped, or let go of its runs,
+  before it stored the failure then left a run that may have run and
+  that the next Hub ran again with its attempt unused. Now the kind
+  removes the container and the run's directories, keeps the note and
+  the mark, and stores the run's end there as lost once the container's
+  deletion answered. The Hub removes the rest after it stored the end.
+  The same holds when the note cannot be read at that moment, and for a
+  start whose scope could not be noted. This closes the case the C153
+  section named as not closed.
+- A note directory is removed in one step: it is renamed to a name
+  that is no run id, and then removed. A removal that was cut off no
+  longer leaves a mark or an end without its note for a later start of
+  the run to take over.
+- The removal of a run is refused as busy while a start of the same
+  run under the same instance id is under way in this process.
+- A render that is asked once more after a wait at the gate is asked
+  under a new instance id, stored in the run's row first.
+- `docs/upgrade.md` says that an earlier release cannot read the notes
+  of this one, so a way back is taken with no run going.
+- Tests: a Hub stopped between the mark and Podman's answer to the
+  start (the start is held in the fake Podman) reads started and lost;
+  a start that Podman refuses after the mark keeps the note, the mark
+  and the end, and the Hub's removal takes them; a unit test of the
+  one-step removal; the render's test states the new instance id.
+
+### Stage 5, piece 5.1-D2: what the review of the C65 round left (C67)
+
+- A side file beside the place of a copy back's database
+  (`hub.db.copying-journal`, `-wal`, `-shm`) that cannot be removed no
+  longer stops the settling of a copy back that committed. Since C65 it
+  did: the marker stayed pending, and no Hub started on SQLite until an
+  operator removed the file. A side file is no name of the database in
+  place. It is now left, and the log names it; the marker is removed. The
+  copy itself does the same when it removes its file's other name. The
+  copy's file itself, the second name of the database a rename by a hard
+  link leaves, still stops the settling when it cannot be removed. For a
+  copy that did not commit nothing changes: the Hub on PostgreSQL starts
+  and leaves the marker (C65).
+- While a Hub runs on PostgreSQL with the marker of a copy back pending,
+  `rotate-keys` and the backend commands now say that this Hub runs, that
+  it settles the marker only when it starts, and that it must be
+  restarted after `hub.db.copying` and its side files are removed. Before,
+  they said "start the Hub with this configuration", also after the file
+  was gone, while a Hub was running. `docs/postgres.md` says the same.
+- A close of a SQLite database that could not take every connection out
+  within its 10 s, because something still uses one, is now logged with
+  the number of connections it left to the driver's own close. The wait
+  is measured on the clock it sleeps on.
+- A SQLite store that opened its writer and cannot open its readers
+  closes the writer before it answers, as it does after a failed
+  migration. Before, the writer was closed later, after the lock on the
+  database had been given up.
+- Tests:
+  - `a_side_file_that_cannot_be_removed_does_not_stop_the_settling_of_a_committed_copy`
+    (by a rerun and by a Hub) and
+    `a_hub_that_runs_with_the_marker_pending_is_to_be_restarted_and_keeps_the_copy_out`,
+    which also reruns the copy against a Hub that holds the lease: the
+    rerun answers `storage.database_in_use` and changes nothing. Both
+    fail without the change.
+  - `a_store_that_cannot_open_its_readers_closes_its_writer` fails
+    without the change most times (the late close is a race), and
+    `a_close_that_falls_back_says_how_many_connections_it_left`.
+  - The tests' own pools on a SQLite file (ten places in the Hub's
+    tests) are closed as the store's pools are, through
+    `close_test_pool`, before the file is read or a store opens it.
+- A comment that had lost its first line in C65 has it again.
+- The PostgreSQL store is not changed: its advisory locks end with their
+  transactions, and the `hub` lease has a connection of its own that is
+  closed by name.
+
+### Stage 4, piece 4.3-L: a kept record can be found again; a rebuild that cannot take its second look cancels (C156)
+
+- On `podman`, the kind that keeps its note of a start that failed
+  after the mark (C154) now keeps the run's scratch directory too. The
+  sweep of left runs finds runs by that directory. Before, a kept note
+  had none: when the Hub stopped, let go of its runs, or ran out of
+  tries before the removal was done, the note stayed until the space
+  was removed, and a move of the space was refused as busy.
+- No note at all is no record to keep: the failure arm then keeps
+  nothing and stores no end. Before, it could store an end without a
+  note.
+- The removal of a run that has no note also removes what a removal of
+  the note that was cut off left under its other name.
+- The set of backends does not forget the instance of a run's start
+  that failed with its record kept. The runner's stop and removal then
+  reach the backend that holds the note, also for the render of a
+  move's deployment, for which the store still names the source.
+- A rebuild whose read of the space fails after its own deployment was
+  made (C155) treats that as "cannot tell". It cancels the deployment
+  on the same path as for another active version. A rebuild in place
+  waits for it and looks at the space anew; a move records it and is
+  undone by its usual ending. Before, the failed read left the turn
+  with the deployment running, not cancelled and recorded nowhere, and
+  a move begun and not undone.
+- The rebuild's cancellation is written to the Hub's log, and a cancel
+  that fails is logged as a warning.
+- The message of a start whose scope could not be noted says that the
+  run was stopped and removed, not that it was not started.
+- `docs/podman.md` says what an operator sees and does if a note is
+  left. `docs/upgrade.md` says to go back only when `podman-runs` is
+  empty.
+- Tests: the kept record's test states that the scratch directory is
+  there and that the sweep's listing finds the run; a set test that a
+  start failed with its record kept is still found on its backend
+  after many other failed starts; a runner test that a kept record
+  whose removal failed is removed by the next sweep; a rebuild test
+  with the store failing at the second read, in place and for a move.
+  The fake backend has a start that fails with its record kept.

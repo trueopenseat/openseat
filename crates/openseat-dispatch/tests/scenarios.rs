@@ -202,6 +202,156 @@ async fn a_start_a_kind_refused_before_it_made_anything_is_no_crash() {
     assert!(h.live(app.space).is_empty());
 }
 
+/// C148(1), C149(1): while the backend's kind refuses its runtime, a
+/// start it refuses on that ground made nothing: no crash at start, no
+/// crash-loop count, and the candidate fails with the refusal's own code.
+/// So does the start let through as the test of the refusal when it is not
+/// seen: its container was stopped and removed. Once a test start is
+/// seen, the same space starts. Mutation caught: the refusal unmarked
+/// (each start then counts as `instance.exited_at_start`).
+#[tokio::test]
+async fn a_start_refused_while_the_runtime_is_refused_is_no_crash() {
+    let h = Hub::new();
+    let app = App::request();
+    h.fake
+        .set_runtime_refusal(Some("no source of liveness sees the containers"));
+    for (bundle, test) in [("h1", false), ("h2", true)] {
+        if test {
+            openseat_exec::Backend::retry_runtime(&h.fake)
+                .await
+                .unwrap();
+        }
+        let change = h.d.set_spec(app.space, app.spec(bundle), Gate::Deploy);
+        h.settle().await;
+        let failure = change.wait().await.unwrap_err();
+        assert_eq!(
+            failure.code,
+            ErrorCode::BackendRuntimeRefused,
+            "{failure:?}"
+        );
+        assert_ne!(failure.reason, Some(ErrorCode::InstanceExitedAtStart));
+        assert!(h.events.of("instance.crashed").is_empty());
+        assert!(h.events.of("space.crash_loop").is_empty());
+        assert!(h.live(app.space).is_empty());
+        assert!(openseat_exec::Backend::runtime_refusal(&h.fake).is_some());
+    }
+
+    // An establishment does not end the refusal; a test start that is
+    // seen does.
+    openseat_exec::Backend::establish(&h.fake).await.unwrap();
+    assert!(openseat_exec::Backend::runtime_refusal(&h.fake).is_some());
+    h.fake.set_runtime_sees(true);
+    openseat_exec::Backend::retry_runtime(&h.fake)
+        .await
+        .unwrap();
+    let change = h.d.set_spec(app.space, app.spec("h3"), Gate::Deploy);
+    h.settle().await;
+    change.wait().await.unwrap();
+    assert_eq!(h.in_state(app.space, InstanceState::Ready).len(), 1);
+    assert!(openseat_exec::Backend::runtime_refusal(&h.fake).is_none());
+}
+
+/// C151(2), C152(5): a start of an instance that waited at the kind's
+/// gate, beside the test of untried sources, and was refused there when
+/// its wait ran out, made nothing: no crash at start, no crash-loop
+/// count. No refusal stands and nothing is wrong with the backend, so a
+/// deployment's candidate so refused is asked for once more, and the
+/// deployment goes on when that start is made. A candidate refused so
+/// twice fails with the refusal's own code. The same space starts
+/// afterwards. Mutations caught: the answer of the gate unmarked (the
+/// start then counts as `instance.exited_at_start`); the deployment
+/// failed at the first such answer; the candidate asked for without end.
+#[tokio::test]
+async fn a_start_that_waited_too_long_at_the_gate_is_no_crash() {
+    let h = Hub::new();
+    let app = App::request();
+    h.fake.hold_gate(true);
+    h.fake.refuse_at_gate(1);
+    let change = h.d.set_spec(app.space, app.spec("h1"), Gate::Deploy);
+    for _ in 0..100_000 {
+        if h.fake.gate_waiting() == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(h.fake.gate_waiting(), 1, "the start waits at the gate");
+    assert_eq!(h.in_state(app.space, InstanceState::Starting).len(), 1);
+    assert!(h.events.of("instance.crashed").is_empty());
+    // The wait runs out. The candidate is asked for once more, and
+    // starts.
+    h.fake.hold_gate(false);
+    h.settle().await;
+    change.wait().await.expect("asked once more");
+    assert_eq!(h.events.of("instance.start_failed").len(), 1);
+    assert!(h.events.of("instance.crashed").is_empty());
+    assert!(h.events.of("space.crash_loop").is_empty());
+    assert_eq!(h.in_state(app.space, InstanceState::Ready).len(), 1);
+
+    // Refused so twice: the deployment fails, and what ran still runs.
+    h.fake.refuse_at_gate(5);
+    let change = h.d.set_spec(app.space, app.spec("h2"), Gate::Deploy);
+    h.settle().await;
+    let failure = change.wait().await.unwrap_err();
+    assert_eq!(
+        failure.code,
+        ErrorCode::BackendRuntimeRefused,
+        "{failure:?}"
+    );
+    assert_ne!(failure.reason, Some(ErrorCode::InstanceExitedAtStart));
+    assert_eq!(h.events.of("instance.start_failed").len(), 3);
+    assert!(h.events.of("instance.crashed").is_empty());
+    assert!(h.events.of("space.crash_loop").is_empty());
+    assert_eq!(h.in_state(app.space, InstanceState::Ready).len(), 1);
+    assert!(openseat_exec::Backend::runtime_refusal(&h.fake).is_none());
+
+    h.fake.refuse_at_gate(0);
+    let change = h.d.set_spec(app.space, app.spec("h3"), Gate::Deploy);
+    h.settle().await;
+    change.wait().await.unwrap();
+}
+
+/// C153: while a change's instance is asked for once more after a wait
+/// at the gate that ran out, those who wait for the space keep waiting,
+/// and are served by the instance that then starts. Mutation caught:
+/// the waiters refused at the first answer, with a refusal for a start
+/// that then succeeds.
+#[tokio::test]
+async fn those_who_wait_are_not_refused_while_the_candidate_is_asked_again() {
+    let h = Hub::new();
+    let app = App::request();
+    h.d.set_spec(app.space, app.spec("h1"), Gate::Deploy)
+        .wait()
+        .await
+        .unwrap();
+    // A forced change: what ran is stopped, and the space waits for the
+    // change's instance.
+    h.fake.hold_gate(true);
+    h.fake.refuse_at_gate(1);
+    let change = h.d.set_spec(app.space, app.spec("h2"), Gate::Force);
+    for _ in 0..100_000 {
+        if h.fake.gate_waiting() == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(h.fake.gate_waiting(), 1, "the start waits at the gate");
+    let d = h.d.clone();
+    let space = app.space;
+    let held = tokio::spawn(async move { d.acquire(space, Request::held()).await });
+    // The gate is held by yields, so the dispatcher does not settle.
+    for _ in 0..1000 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!held.is_finished(), "the request waits for the instance");
+    h.fake.hold_gate(false);
+    h.settle().await;
+    change.wait().await.expect("asked once more");
+    assert_eq!(h.events.of("instance.start_failed").len(), 1);
+    let answer = held.await.unwrap();
+    let lease = answer.lease().expect("the one who waited is served");
+    h.d.release(lease);
+}
+
 #[tokio::test]
 async fn a_ready_instance_drains_when_its_spec_is_no_longer_wanted() {
     let h = Hub::new();

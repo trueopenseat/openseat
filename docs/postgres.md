@@ -457,6 +457,22 @@ Either reads the mark, and looks at the SQLite database's place:
     again that the installation is on PostgreSQL, and the new file beside
     the place (`hub.db.copying`), if any, is removed; the command then
     makes the copy back, and the Hub starts.
+
+    When that file or one of its side files cannot be read or removed, the
+    Hub starts all the same: the installation is whole on PostgreSQL, and
+    the file belongs to a copy that did not commit. The Hub leaves the
+    file and the pending marker, and says so in its log at each start.
+    `check` and the commands that refuse a pending marker name the file.
+    Remove `hub.db.copying` and its side files (`-journal`, `-wal`,
+    `-shm`), or what keeps them from being removed; the next start then
+    settles the marker. Until then a Hub with the SQLite configuration
+    still refuses.
+
+    A Hub that runs with the marker pending settles it only when it
+    starts. Removing the file while the Hub runs is therefore not enough:
+    restart the Hub afterwards. Until the marker is settled, `rotate-keys`
+    and the backend commands refuse, and while such a Hub runs their
+    refusal says that it must be restarted.
 *   **The database is marked by this copy, and there is no file at the
     place**: the copy back stopped between its mark and its rename, or was
     told that its mark failed although it was written. When the new file
@@ -492,7 +508,12 @@ Either reads the mark, and looks at the SQLite database's place:
     at what is at `hub.db.copying` before it removes it, here and in the
     first unmarked case above: it removes only the file its copy made
     (the SHA-256 is the marker's), and leaves any other file there, with a
-    line in the log. When the database is not marked, it is
+    line in the log. Side files there without a database
+    (`hub.db.copying-journal`, `-wal`, `-shm`) are removed too. This holds
+    for the settling only. A rerun of `db copy` that goes on to make a new
+    copy removes whatever is at `hub.db.copying`, with its side files,
+    before it begins, without looking at it: move a file you want to keep
+    away from there before you run it again. When the database is not marked, it is
     refused: a copy back marks its source before its file is put in place,
     so the source may have been written to since. Move the file aside and
     run the copy back again, which copies what the database holds now.
@@ -506,6 +527,11 @@ a file system without one, with a hard link, whose other name
 copy says that its database is in place and leaves the marker pending;
 the settling removes the name, then the marker.
 
+A side file beside the place (`hub.db.copying-journal`, `-wal`, `-shm`)
+that cannot be removed does not stop a copy back that committed, nor its
+settling: it is no name of the database. It is left, and the log names
+it. Remove it when you can.
+
 Some network and FUSE file systems make neither the rename nor a hard
 link. There the copy back fails after its mark, and so does every
 settling; the marker stays pending with the file beside its place. The
@@ -515,7 +541,8 @@ file system makes no hard links, or the host does not let this user link
 the file (a file of another owner, or one marked immutable).
 
 *   If the host refuses the link: run the same `db copy` again as the
-    owner of the file, or as root.
+    owner of the file, or as root. A file marked immutable or append-only
+    can be linked by no one: clear the mark first (`chattr -i -a`).
 *   If the file system makes no such rename: move the data directory,
     with `database_moved` and `hub.db.copying` in it, to a file system
     that does (any local Linux file system does). Move it, and keep no

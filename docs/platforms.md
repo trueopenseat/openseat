@@ -92,8 +92,11 @@ sections keep the Alpine test image, which also has bash for the
 scripts. The same job runs CUJ-C3 through a running Hub (the test
 `e2e_images`, section `CUJ`): the images are built in the job from the
 test image, and the operator's Podman commands are the script's. The
-job is required on both architectures (C145(6)): it passed its hosted
-run with the neutral suite, the images journey and the moves.
+job is not allowed to fail on either architecture (C145(6), C148(5)):
+a failure fails the workflow run. The workflow runs after a push to
+`main` and when it is asked for, so it shows a fault once the change is
+merged, not before. The job passed its hosted run with the neutral
+suite, the images journey and the moves.
 The `check` job's step that shows that an unknown test backend fails the
 suite uses the name `nonesuch`.
 

@@ -227,8 +227,75 @@ pub fn mark_not_started(mut error: CodedError) -> CodedError {
 pub fn refused_before_start(error: &CodedError) -> bool {
     matches!(
         backend_error(error).as_deref(),
-        Some("stopped" | "missing" | "unassigned" | "mismatch" | PROTECTION | NOT_STARTED)
+        Some(
+            "stopped"
+                | "missing"
+                | "unassigned"
+                | "mismatch"
+                | PROTECTION
+                | NOT_STARTED
+                | RUNTIME_REFUSED
+                | GATE_WAITED
+        )
     )
+}
+
+/// The mark of a start that a kind refused because it refuses its runtime
+/// (C149): the refusal stood before the start, or the start was the one
+/// let through as the test of the refusal, no source of liveness saw it,
+/// and what it made is stopped and removed. Nothing of it is left, and it
+/// counts as not started: a run waits for the backend and uses no attempt,
+/// an instance's start is no crash.
+const RUNTIME_REFUSED: &str = "runtime_refused";
+
+/// Marks `error` as a kind's refusal of its runtime that left nothing
+/// started (for the kinds, and for the fakes of tests).
+pub fn mark_runtime_refused(mut error: CodedError) -> CodedError {
+    error.internal = serde_json::to_value(Detail {
+        backend_error: RUNTIME_REFUSED.to_owned(),
+        backend: None,
+        chosen: None,
+    })
+    .ok();
+    error
+}
+
+/// Whether `error` is a kind's refusal of its runtime that left nothing
+/// started ([`mark_runtime_refused`]). It is also a refusal made before
+/// the start ([`refused_before_start`]).
+pub fn refused_for_runtime(error: &CodedError) -> bool {
+    matches!(
+        backend_error(error).as_deref(),
+        Some(RUNTIME_REFUSED | GATE_WAITED)
+    )
+}
+
+/// The mark of a start that waited, while the sources of liveness were
+/// untried, for the start that tested them, and was not made when its
+/// wait ran out (C151(2)). It is a refusal of the runtime that left
+/// nothing started ([`refused_for_runtime`]), though no refusal stands:
+/// nothing is wrong with the backend, and the same start can go on a
+/// moment later.
+const GATE_WAITED: &str = "runtime_refused_waited";
+
+/// Marks `error` as the answer of a start whose wait for the test of
+/// untried sources ran out (for the kinds, and for the fakes of tests).
+pub fn mark_waited_at_gate(mut error: CodedError) -> CodedError {
+    error.internal = serde_json::to_value(Detail {
+        backend_error: GATE_WAITED.to_owned(),
+        backend: None,
+        chosen: None,
+    })
+    .ok();
+    error
+}
+
+/// Whether `error` is the answer of a start whose wait for the test of
+/// untried sources ran out ([`mark_waited_at_gate`]). A deployment's
+/// candidate so answered is asked once more, and a run so answered is
+/// not chosen again at once (C152(4), C152(5)).
+pub fn waited_at_gate(error: &CodedError) -> bool {
+    backend_error(error).as_deref() == Some(GATE_WAITED)
 }
 
 /// Whether `error` is a refusal a kind made before it made anything for
@@ -238,7 +305,10 @@ pub fn refused_before_start(error: &CodedError) -> bool {
 /// configuration: a run so refused is tried again under its job's
 /// retries.
 pub fn refused_by_kind_before_start(error: &CodedError) -> bool {
-    backend_error(error).as_deref() == Some(NOT_STARTED)
+    matches!(
+        backend_error(error).as_deref(),
+        Some(NOT_STARTED | RUNTIME_REFUSED | GATE_WAITED)
+    )
 }
 
 /// The mark `error` carries, if any.
@@ -295,15 +365,40 @@ pub fn mark_started_refused(mut error: CodedError, backend: &str) -> CodedError 
     error
 }
 
+/// The mark of a run that was let through as the test of a refusal of
+/// the runtime (C149(1)), or that tested sources that were untried
+/// (C150(3)), that no source of liveness saw, and that its kind stopped:
+/// as [`STARTED_REFUSED`], nothing of it runs and nothing of it was
+/// removed; but the run was the kind's test, so it uses no attempt and
+/// waits again once what it made is removed.
+const TEST_REFUSED: &str = "started_refused_test";
+
+/// Marks `error` as the answer of a run that was the test of a refusal of
+/// the runtime, was not seen, and that the kind stopped.
+pub fn mark_test_refused(mut error: CodedError, backend: &str) -> CodedError {
+    error.internal = serde_json::to_value(Detail {
+        backend_error: TEST_REFUSED.to_owned(),
+        backend: Some(backend.to_owned()),
+        chosen: None,
+    })
+    .ok();
+    error
+}
+
 /// Whether `error` is the answer of a run that started, whose runtime its
 /// kind then refused, and that the kind stopped
-/// ([`mark_started_refused`]).
+/// ([`mark_started_refused`], [`mark_test_refused`]).
 pub fn started_and_refused(error: &CodedError) -> bool {
-    let Some(internal) = error.internal.clone() else {
-        return false;
-    };
-    serde_json::from_value::<Detail>(internal)
-        .is_ok_and(|detail| detail.backend_error == STARTED_REFUSED)
+    matches!(
+        backend_error(error).as_deref(),
+        Some(STARTED_REFUSED | TEST_REFUSED)
+    )
+}
+
+/// Whether `error` is the answer of a run that was the test of a refusal
+/// of the runtime and was stopped unseen ([`mark_test_refused`]).
+pub fn test_start_refused(error: &CodedError) -> bool {
+    backend_error(error).as_deref() == Some(TEST_REFUSED)
 }
 
 /// `error` without a mark: what the caller is told when the kind could
@@ -327,6 +422,18 @@ pub fn unsupported_here(message: impl Into<String>) -> CodedError {
 /// later can succeed ([`Error::retryable`]).
 pub fn busy(what: impl Into<String>, message: impl Into<String>) -> CodedError {
     Error::Busy(what.into()).coded(message.into())
+}
+
+/// What is busy when a run's start could not yet remove what an earlier
+/// start of the same run left (C150(1)).
+pub const EARLIER_TRY: &str = "what an earlier start of the run left";
+
+/// Whether `error` is a run's start answered busy because what an
+/// earlier start of the run left cannot be removed yet. Nothing was
+/// made; a run so answered for the Hub's whole busy time waits again and
+/// is not lost (C151(5)).
+pub fn busy_with_earlier_try(error: &CodedError) -> bool {
+    matches!(Error::of(error), Some(Error::Busy(what)) if what == EARLIER_TRY)
 }
 
 /// The error of an operation of a move that a rule of the kind refused

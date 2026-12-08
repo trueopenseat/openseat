@@ -114,7 +114,7 @@ impl SqliteStore {
             Ok(facts)
         }
         .await;
-        pool.close().await;
+        super::close_pool(&pool).await;
         read
     }
 }

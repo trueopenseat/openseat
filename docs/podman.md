@@ -502,14 +502,219 @@ conmon process or cgroup Podman does not name yet is asked again for up
 to 5 seconds; a look at it that fails then decides nothing, and the
 start after it tries them. A source that does not see the probe is not used. With no source left the kind is
 refused, and the note names the unit settings that hide them
-(`ProtectProc=`, `PrivatePIDs=`, `ProtectControlGroups=`). The refusal
-stands until the backend is established again, at the next start of the
-Hub or a probe after it (C146(4)). A run whose container had started
-before the refusal has run: the kind stops it and keeps what it made,
-and the Hub records the run with `backend.runtime_refused`, not lost,
-removes it, and tries it again under the job's `retries`, but not on
-that backend while the refusal stands: the retry waits, queued, until
-the backend is established again. The packaged
+(`ProtectProc=`, `PrivatePIDs=`, `ProtectControlGroups=`).
+
+**A refusal of the runtime after the start (C146(4), C148, C149, C150, C151, C152, C153).**
+A refusal that a start found stands until a source of liveness sees a
+container of this Hub's that runs, or until the Hub is started again.
+Nothing else ends it: not an establishment that tested nothing (one from
+the record, with no instance running), and not a try that found nothing
+to test.
+
+The sources are **untried** when a Hub starts from its record with no
+instance running. They stay untried while only runs are started whose
+containers end before they can be tested. While they are untried, the
+kind starts one container at a time, and tests the sources on it. The
+gate is narrow: it is taken just before a container is started, and
+given back at the verdict on it. What comes before (the working copy,
+the image, the directories, the making of the container) is done beside
+other starts. A start that comes to the gate while another is being
+tested waits there, and then goes on by what the first found. When a
+source saw the first, every start is like any other from then on. When
+none saw it, the refusal begins: the first start's container is
+stopped, and the starts that waited are refused with nothing started.
+When the first decided nothing (its container ended before it could be
+tested), the sources stay untried and the next start tests them. So
+while only containers that end at once are started, their containers
+are started one after the other; the rest of each start is not held.
+The first start is treated as the test of a refusal: its run waits
+again with its attempt unused, and an instance's container is removed
+and its start is no crash.
+
+The wait at the gate is at most 15 seconds. A start that waited that
+long is refused with `backend.runtime_refused`, as a start under a
+standing refusal is: the container it had made, which never started,
+is deleted, and nothing is left. No refusal stands for it. A run so
+refused waits again with its attempt unused. It is chosen again after
+15 seconds, not at once, so that its working copy and its container
+are not made anew in a loop while the other start is tested. An
+instance's start so refused is no crash. The candidate of a deployment
+is asked for once more; when that start waits out the bound too, the
+deployment fails with this code, and can be made again. Those who wait
+for a page keep waiting while the candidate is asked for once more;
+when the second start is refused too they are told the code, and the
+next start is asked a moment later. The render of a job's deployment or
+rollback is asked once more in the same way, under a new instance id, and its deployment fails
+with this code when the second start waits out the bound too. The
+wait counts against the instance's `startup_timeout` like the rest of
+its start: with the default of 2 minutes the wait never reaches it, and
+a `startup_timeout` of less than about 15 seconds can still end such a
+start as `instance.readiness_timeout`. While a run's start waits, the
+run is shown as `running`, since the Hub stores that before it asks the
+backend. A stop of the backend waits for the starts under way, and so
+for at most this wait more.
+
+A run stored as `running` of which nothing ran is not lost with the
+Hub. The kind writes a note of a run before it makes anything for it,
+and removes the note only when the Hub asks for the run's removal,
+which it does after the run's end is stored. Immediately before it asks
+Podman to start the run's container, after the gate, it writes a mark
+beside the note (the empty file `started`), synced to the disk; the
+note says that the mark is written. A run was not started exactly when
+there is no note of it, or when its note says that the mark is written
+and the mark is absent. That holds whatever the Hub that stopped had
+made by then: nothing, the working copy, or a container that was never
+started, as when the start waited at the gate. The next Hub removes
+what was made, queues the run again with its attempt unused, and does
+not end it as `run.lost`. The run is not chosen while that removal goes
+on.
+
+With the mark present the run counts as started, and is not run again
+without its attempt. The one exception is the start let through as the
+test of a refusal, described above: it has its mark, and waits again
+with its attempt unused. Podman's state of the container is not read for
+this question: after a restart of the host, or the loss of the runtime
+user's run directory, Podman shows `created` again for a container that
+ran. Such a run is given up as `run.lost`, as a run whose container is
+gone is. A note written by an earlier build does not say that the mark
+is written; its run counts as started too.
+
+All this is so on `podman` only; on the other kinds such a run is lost
+as before, because a unit that ran and was cleaned away cannot be told
+from none. The note is in the Hub's data directory: a Hub started on
+another data directory finds no note, and queues such a run again.
+
+A start that fails after the mark was written may have run for a
+moment: Podman answered the start with an error, or the first look at
+the container failed. The kind then removes the container and the
+run's directories, and keeps the note and the mark, with the run's end
+stored beside them as lost. It also keeps the run's directory under
+`runs` in the Hub's data directory. The Hub removes all of it after it
+stored the run's end. When that removal is not done, because the Hub
+stopped or Podman did not answer, the Hub's sweep of left runs finds
+the run by that directory, at its start and from time to time, and
+removes the note through the backend. So a Hub that stopped before it
+stored the failure leaves a run that the next Hub reads as started and
+lost; it is not run again with its attempt unused. A start that failed
+before the mark ran nothing, and the kind removes its note itself. A
+note directory is removed in one step: it is renamed away and then
+removed, so a removal that was cut off leaves no mark without its
+note.
+
+If a note is left all the same, the space's move to another backend is
+refused as busy, and the message says how many of the space's runs are
+still noted on this backend. The Hub's log names each removal the sweep
+could not do, with the backend's reason. Correct what the reason names
+(most often Podman does not answer) and wait for the next sweep, or
+restart the Hub, which sweeps at its start. Remove a run's directory
+under `podman-runs` by hand only when the run is over and no container
+of it is left; remove its directory under `runs` with it.
+
+A start that was already past this gate when the sources were tried
+anew, and whose container starts after another start found the refusal,
+is under the refusal too. Its container is stopped. A run so stopped
+has run: the kind keeps what it made, and the Hub records the run with
+`backend.runtime_refused`, not lost, removes it, and tries it again
+under the job's `retries`, with one attempt used.
+
+A container of the Hub's can still be found running under a refused
+runtime in three cases, all rare. A stop that failed leaves the
+container, and the start is then answered as one whose outcome is not
+known. A test start whose container could not be inspected while it was
+tested decides nothing, and its container runs on. A container found
+running at a try and seen by no source is left as it is. The next try
+tests the sources on what runs.
+
+The Hub looks every 30 seconds whether a backend refuses its runtime.
+While it does, it has the kind try the refusal again at once, then after
+10 seconds, doubled each time up to 5 minutes. A try starts no probe and
+touches nothing that runs. When an instance or a run of this Hub's runs,
+the kind tests the sources on it: the refusal ends if one sees it, and
+stands if none does. When nothing of the Hub's runs, the try proves
+nothing, and the refusal stands; the kind then lets exactly one start
+through as the test, and refuses every other start meanwhile. If a
+source sees the test start, the refusal ends and the start goes on. If
+none sees it, its container is stopped, the refusal stands until the
+next try, and the start counts as not started: a run waits again with
+its attempt unused, and an instance's container is removed and its start
+is no crash. A test start whose container ended before it could be
+tested decides nothing, and the next start is the test. A test start
+that failed before its container ran (a keep tag that could not be
+added, say) ends as it would without the refusal, and the test is
+offered again only at the next try: such a fault costs at most one
+start for each try, not every waiting start in turn. The Hub's log says
+when a backend begins to refuse, with the reason, and when it no longer
+does.
+
+A test start runs the beginning of what it starts. A run that is the
+test has its command started, and is stopped after at most a few
+seconds when no source sees it. What its script did until then is done:
+a file written to the space's data, a request sent. The Hub does not
+take the same run as the test at each try when another waits: each
+waiting space and variant has its turn, and the test goes to the one
+whose turn was longest ago. Runs of one
+variant keep their order, so one job with one variant has its oldest
+waiting run as the test each time. The event `run.started` is written
+at each start, so it repeats for a run that was the test and waited
+again; the run's `attempt` in it stays the same.
+
+What a test start left does not cost its run. The Hub stores that the
+run waits again, and then removes what the start made, in one try. The
+run is not chosen again before that try has answered or failed; other
+runs are chosen meanwhile. The Hub sets no time limit of its own on the
+removal and never cuts it off: each step of it has the kind's own limit
+(a call of Podman's API has `api_timeout`; the removal of the run's
+directories, which holds its working copy, has 10 minutes), and a
+removal cut off half-way would leave its directory busy until the
+hourly housekeeping. When the removal
+failed, or the Hub stopped before it, the run's next start removes the
+stopped container and the kind's note of it first, and then starts as
+the run's first start would. While that removal fails, the start is
+answered as busy, and the run is not answered that its id is in use.
+Such a run is not lost. It waits, `queued`, with its attempt unused,
+and its start is asked again after 30 seconds, then after twice as long
+each time, up to 10 minutes. While it waits, other runs of its job
+start under `concurrency = "queue"` and `"allow"`. Under
+`concurrency = "skip"` it holds its variant, as every unfinished run
+does: later requests and firings of the schedule are skipped with
+`run.already_active` until it has run or is cancelled. Where the run is shown, it is `queued` with the
+reason `backend.runtime_unavailable` and the backend's words; the
+reason is known to the Hub that was answered so, and after a restart
+only once the run's next start was answered. The event `run.started`
+is written for the first of these starts only. The Hub's log names the
+cause at each try, as a warning. A run that waits so is ended by
+`openseat runs cancel`.
+
+A build is not under this refusal. The step that started a build's
+container waits for it through Podman's API and under a time limit, and
+what a Hub that is gone left of a build is found by that Hub's own
+process, not by a source of liveness of the container. So a build
+starts while the backend refuses its runtime.
+
+While the refusal stands, what the kind refuses on that ground left
+nothing started, and says so. A run by a schedule, by the API, or a
+retry waits, queued, the first attempt as much as a retry, and uses no
+attempt, also when the kind refused it just after the Hub had chosen it.
+The Hub's log names each run that waits, once, with the refusal. Where
+the run is shown (`openseat runs show`, the run of the API), it is `queued`
+with the reason `backend.runtime_refused` and a sentence that names the
+refusal. The reason is shown only while the backend refuses: it goes
+when the refusal ends, also for a run that then waits for something
+else. Only a run that the scheduler reached and found held has the
+reason. A run behind another waiting run of its variant, or one that a
+pass did not come to because `limits.concurrent` was reached, is a plain
+`queued` run; so is every run just after a Hub's start, until the first
+pass. `openseat run` that waits for its run, and `runs log --follow`,
+give no sign of the hold. A job's queue keeps its
+usual bound during the wait: with `concurrency = "queue"` or `"allow"`,
+requests beyond `limits.run_queue` are refused with `run.queue_full`
+until the refusal has ended, and all the runs that waited start then. A
+render of a deployment or of a rollback is not held: it is refused at
+once, and the deployment or the rollback fails with
+`backend.runtime_refused`, as the candidate of a service does; it is
+not tried again. Such a render may be the test start, and fails the
+same way when no source sees it. A refused start of an instance does
+not count as the application ending at its start. The packaged
 unit keeps `ProtectProc=invisible`: the signal and the cgroup scope
 still see. It also gives the Hub write access to the kind's two roots
 (`ReadWritePaths=-/run/openseat-ctr -/var/lib/openseat-podman`, each
@@ -723,9 +928,18 @@ from the reference.
     instance or a run on that id. Each time, the look at the image that
     the start makes anyway decides: when its tags do not name the
     installation's tag, as after a tag removed behind the Hub's back,
-    the tag is added (C145(2), C147(2)). At most one tag call for an
-    image runs at a time, and a start of another image does not wait for
-    it. A tag that cannot be added fails the start, the run or the build
+    the tag is added (C145(2), C147(2)). The decision is made under a
+    lock of that image which the housekeeping takes to remove the
+    image's tag, and the start holds it until what it starts exists: a
+    tag removed after the start's look is seen, and added again, and the
+    housekeeping leaves the tag of an image a start holds, or chose after
+    the housekeeping read the ids needed, for its next pass (C148(3)).
+    A removal counts once the runtime has answered it, so a start whose
+    look was answered while the removal was under way looks again
+    (C149(5)). Starts share the lock; the lock of an image that is gone
+    is dropped once no start holds it.
+    At most one tag call for an image runs at a time, and a start of
+    another image does not wait for it. A tag that cannot be added fails the start, the run or the build
     with `backend.runtime_unavailable` before anything is made, which the
     Hub repeats (C147(1)); nothing is used without its tag. So `podman image prune` is safe at
     every step. The backend's housekeeping, at the Hub's start and then
@@ -1237,10 +1451,16 @@ and before the Hub takes the move up again. While the neutral form
 helper does, saying that the space's data is in the middle of a move:
 the space's data is not simply here then. What the owner is told names
 the space and the state; the path of the note or of the neutral form
-is in the Hub's log (C147(3)). These refusals, and a keep tag that
+is in the Hub's log (C147(3)). So it is for a note that cannot be
+read: the owner is told that the note of the space's move cannot be
+read and that nothing was started; the path and the reason are in the
+Hub's log (C148(4)). The removal of a space, and the look whether its
+data is empty that a deletion makes, are refused in the same words,
+without a path (C149(6)); the steps of a move, which the operator asks
+for, name the note's path. These refusals, and a keep tag that
 cannot be added (C141(1)), come before anything is made, and say so
 (C147(1)): the Hub tries such a run again under the job's `retries`,
-with no unit of unknown state, and a refused start of an instance does
+with one attempt used and no unit of unknown state, and a refused start of an instance does
 not count as the application ending at its start (no crash loop, and a
 deployment's candidate fails with the refusal's own code). A start, a run, a build or a preparation is registered
 before it looks, under the lock a move's operation takes its hold with,

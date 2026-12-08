@@ -57,12 +57,21 @@ pub enum RunBehaviour {
     Lost,
     /// `start_run` fails with this error.
     StartFails(Error),
+    /// `start_run` fails with this error after the run was started, and
+    /// the backend keeps its record of the start, with the run's end as
+    /// lost, until the run is removed: as the `podman` kind does of a
+    /// start that failed after its mark (C154(1)).
+    StartFailsKept(Error),
     /// The run's unit starts, the kind's check after the start refuses the
     /// runtime with this reason, and the kind stops the unit (C146(4)):
     /// `start_run` answers the refusal marked as such, the run is held
-    /// ended by the stop, and the refusal stands until the next `establish`
-    /// that succeeds.
+    /// ended by the stop, and the refusal stands until a test start is
+    /// seen (C149).
     StartedThenRefused(String),
+    /// The kind refuses its runtime with this reason from now on, and
+    /// refuses this start for it before anything is made (C149(2)): a
+    /// start the Hub chose before it knew of the refusal.
+    RefusedNotStarted(String),
 }
 
 impl RunBehaviour {
@@ -149,6 +158,8 @@ pub enum Call {
     StartRun {
         run: RunId,
     },
+    /// `retry_runtime` (C148(2), C149(1)).
+    RetryRuntime,
     StopRun {
         run: RunId,
     },
@@ -239,9 +250,19 @@ struct Inner {
     capabilities: Capabilities,
     /// Set: `establish` fails with it, leaving every protection pending.
     establish_error: Option<Error>,
-    /// A refusal of the runtime that stands until the next successful
-    /// `establish` ([`Backend::runtime_refusal`]).
+    /// A refusal of the runtime that stands until a test start is seen
+    /// ([`Backend::runtime_refusal`], C149).
     runtime_refusal: Option<String>,
+    /// The next start is let through as the test of the refusal
+    /// ([`Backend::runtime_test`]).
+    runtime_test: bool,
+    /// Whether the check sees a test start.
+    runtime_sees: bool,
+    /// The sources of liveness are untried: the next start tests them,
+    /// and this refusal stands from then on if it is not seen (C150(3)).
+    runtime_untried: Option<String>,
+    /// How many test starts of a run decide nothing (C150(4), (5)).
+    runtime_undecided: usize,
     /// Declarations that replace the current ones once this many more
     /// reads have answered with the current ones.
     flip: Option<(usize, Capabilities)>,
@@ -280,6 +301,30 @@ struct Inner {
     stuck_stops: std::collections::HashSet<RunId>,
     /// `start_run` waits while this is set, as a slow start of a unit does.
     held_starts: bool,
+    /// Starts wait while this is set, as at the `podman` kind's gate
+    /// before a container's start (C151).
+    gate_held: bool,
+    /// How many starts are waiting at the gate now.
+    gate_waiting: usize,
+    /// Counts [`FakeBackend::leave_gate`].
+    gate_left: u64,
+    /// Runs whose start waits at the gate, or was left there by a Hub
+    /// that stopped (`true`): as the `podman` kind's, a note without the
+    /// mark of the start, and a unit that was made and never started,
+    /// each under the instance id of that start (C152(1), C153).
+    made: HashMap<RunId, (InstanceId, bool)>,
+    /// How many starts of runs wait in [`FakeBackend::hold_run_starts`].
+    held_waiting: usize,
+    /// Counts [`FakeBackend::leave_run_starts`].
+    starts_left: u64,
+    /// How many starts the gate refuses after their wait, as one whose
+    /// wait ran out (C151(2)).
+    gate_refuses: usize,
+    /// The instance id of each start of a run that was asked for.
+    started_as: Vec<(RunId, InstanceId)>,
+    /// Whether a run with no record of its start was surely not started
+    /// ([`Backend::start_record_lasts`]).
+    start_record_lasts: bool,
     /// `stop_run` waits, once it is recorded, while this is set.
     held_stops: bool,
     /// `prepare` waits while this is set, as a long build does.
@@ -425,6 +470,15 @@ impl FakeBackend {
                 stuck_removals: std::collections::HashSet::new(),
                 stuck_stops: std::collections::HashSet::new(),
                 held_starts: false,
+                gate_held: false,
+                gate_waiting: 0,
+                gate_left: 0,
+                made: HashMap::new(),
+                held_waiting: 0,
+                starts_left: 0,
+                gate_refuses: 0,
+                started_as: Vec::new(),
+                start_record_lasts: false,
                 held_stops: false,
                 held_prepares: false,
                 held_finishes: false,
@@ -452,6 +506,10 @@ impl FakeBackend {
                 environments: None,
                 establish_error: None,
                 runtime_refusal: None,
+                runtime_test: false,
+                runtime_sees: false,
+                runtime_untried: None,
+                runtime_undecided: 0,
                 flip: None,
             })),
         }
@@ -532,10 +590,39 @@ impl FakeBackend {
     }
 
     /// The refusal of the runtime the backend answers from now on, as a
-    /// kind whose check after a start refused it (C146(4)): it stands
-    /// until the next `establish` that succeeds.
+    /// kind whose check after a start refused it (C146(4)). As the
+    /// `podman` kind's, it stands until a start let through as its test
+    /// is seen (C149): `retry_runtime` lets one start through, and
+    /// [`Self::set_runtime_sees`] says whether the check sees it.
     pub fn set_runtime_refusal(&self, refusal: Option<&str>) {
-        self.lock().runtime_refusal = refusal.map(str::to_owned);
+        let mut inner = self.lock();
+        inner.runtime_refusal = refusal.map(str::to_owned);
+        inner.runtime_test = false;
+    }
+
+    /// Whether the check sees a start let through as the test of a
+    /// refusal of the runtime (it does not, by default).
+    pub fn set_runtime_sees(&self, sees: bool) {
+        self.lock().runtime_sees = sees;
+    }
+
+    /// The sources of liveness are untried, as at a Hub's start
+    /// (C150(3)): the backend refuses nothing yet, and the next start
+    /// tests them. When the check does not see it
+    /// ([`Self::set_runtime_sees`]), the start is answered as the test
+    /// that was not seen, and `why` is the refusal from then on.
+    pub fn set_runtime_untried(&self, why: &str) {
+        self.lock().runtime_untried = Some(why.to_owned());
+    }
+
+    /// The next `count` test starts of a run decide nothing, as a
+    /// container that ended before it was tested: the run goes as its
+    /// behaviour says, the refusal stands, and the test stays offered to
+    /// the next start. A test start that fails before anything ran
+    /// ([`RunBehaviour::StartFails`]) is not offered again until the
+    /// next `retry_runtime` (C150(4)).
+    pub fn set_runtime_undecided(&self, count: usize) {
+        self.lock().runtime_undecided = count;
     }
 
     /// Whether the three operations of a move are implemented (they are
@@ -1024,6 +1111,120 @@ impl FakeBackend {
         self.lock().held_starts = hold;
     }
 
+    /// Holds every start of an instance or of a run at the gate, as the
+    /// `podman` kind holds a start whose container is not started while
+    /// another start tests the sources of liveness (C151): the start was
+    /// asked for and nothing of it is started. Released, the starts go
+    /// on.
+    pub fn hold_gate(&self, hold: bool) {
+        self.lock().gate_held = hold;
+    }
+
+    /// Ends [`Self::hold_run_starts`] for the starts asked from now on.
+    /// Those that wait in it never go on, and nothing of them was made:
+    /// they are the starts of a Hub that stopped.
+    pub fn leave_run_starts(&self) {
+        let mut inner = self.lock();
+        inner.starts_left += 1;
+        inner.held_starts = false;
+    }
+
+    /// How many starts of runs wait now in [`Self::hold_run_starts`]:
+    /// each was asked of the backend, and has done nothing yet.
+    pub fn run_starts_held(&self) -> usize {
+        self.lock().held_waiting
+    }
+
+    /// Opens the gate for the starts asked from now on. The starts that
+    /// wait at it never go on: they are those of a Hub that stopped
+    /// while they waited. What each had made stays, as the `podman`
+    /// kind's does: the record of a run's start, and its unit that was
+    /// made and never started.
+    pub fn leave_gate(&self) {
+        let mut inner = self.lock();
+        inner.gate_left += 1;
+        inner.gate_held = false;
+    }
+
+    /// How many starts wait at the gate now.
+    pub fn gate_waiting(&self) -> usize {
+        self.lock().gate_waiting
+    }
+
+    /// The next `count` starts are refused at the gate, as starts whose
+    /// wait there ran out (C151(2)): with the kind's refusal of its
+    /// runtime, marked as one that left nothing started. The backend
+    /// refuses nothing else for it.
+    pub fn refuse_at_gate(&self, count: usize) {
+        self.lock().gate_refuses = count;
+    }
+
+    /// The instance ids under which the starts of a run were asked for,
+    /// in their order.
+    pub fn started_as(&self, run: RunId) -> Vec<InstanceId> {
+        self.lock()
+            .started_as
+            .iter()
+            .filter(|(id, _)| *id == run)
+            .map(|(_, instance)| instance.clone())
+            .collect()
+    }
+
+    /// Whether the backend's record of a run's start lasts
+    /// ([`Backend::start_record_lasts`]), as the `podman` kind's does
+    /// (it does not, by default).
+    pub fn set_start_record_lasts(&self, lasts: bool) {
+        self.lock().start_record_lasts = lasts;
+    }
+
+    /// The gate of [`Self::hold_gate`] and [`Self::refuse_at_gate`].
+    async fn gate(&self, run: Option<(RunId, &InstanceId)>) -> Result<()> {
+        let left = self.lock().gate_left;
+        if self.lock().gate_held {
+            {
+                let mut inner = self.lock();
+                inner.gate_waiting += 1;
+                if let Some((run, instance)) = run {
+                    inner.made.insert(run, (instance.clone(), false));
+                }
+            }
+            while self.lock().gate_held {
+                tokio::task::yield_now().await;
+            }
+            let stopped = {
+                let mut inner = self.lock();
+                inner.gate_waiting -= 1;
+                let stopped = inner.gate_left != left;
+                if let Some((run, _)) = run {
+                    if stopped {
+                        if let Some(made) = inner.made.get_mut(&run) {
+                            made.1 = true;
+                        }
+                    } else {
+                        // It goes on, or is refused and what was made
+                        // is deleted.
+                        inner.made.remove(&run);
+                    }
+                }
+                stopped
+            };
+            if stopped {
+                // The Hub that asked stopped: its start never goes on.
+                std::future::pending::<()>().await;
+            }
+        }
+        let mut inner = self.lock();
+        if inner.gate_refuses > 0 {
+            inner.gate_refuses -= 1;
+            return Err(crate::error::mark_waited_at_gate(Error::new(
+                ErrorCode::BackendRuntimeRefused,
+                "the test of the sources of liveness is under way on another start; this \
+                 start waited for it and was not made",
+            )));
+        }
+        Ok(())
+    }
+
     /// Putting the key right fails with `error` from now on, at a `heal`
     /// of it and in `heal_all`, as when the earlier environment cannot be
     /// put back; `None` ends it.
@@ -1266,10 +1467,38 @@ impl Backend for FakeBackend {
     }
 
     async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
-        let mut inner = self.lock();
-        inner.calls.push(Call::Start {
+        self.lock().calls.push(Call::Start {
             instance: spec.instance_id.clone(),
         });
+        self.gate(None).await?;
+        let mut inner = self.lock();
+        // As the `podman` kind's: a refusal of its runtime that stands is
+        // made before anything was started (C148(1)), but for the one
+        // start let through as its test (C149(1)), whose container is
+        // removed when it is not seen.
+        if let Some(why) = inner.runtime_untried.take() {
+            inner.runtime_refusal = Some(why);
+            inner.runtime_test = true;
+        }
+        if let Some(why) = inner.runtime_refusal.clone() {
+            let test = std::mem::take(&mut inner.runtime_test);
+            if test && inner.runtime_sees {
+                inner.runtime_refusal = None;
+            } else {
+                let what = if test {
+                    format!(
+                        "{why}; the instance's container had started, and was stopped and \
+                         removed"
+                    )
+                } else {
+                    why
+                };
+                return Err(crate::error::mark_runtime_refused(Error::new(
+                    ErrorCode::BackendRuntimeRefused,
+                    what,
+                )));
+            }
+        }
         if inner.instances.contains_key(&spec.instance_id) {
             return Err(Error::new(
                 ErrorCode::InstanceLost,
@@ -1510,13 +1739,94 @@ impl Backend for FakeBackend {
     }
 
     async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
-        while self.lock().held_starts {
-            tokio::task::yield_now().await;
+        let left = self.lock().starts_left;
+        if self.lock().held_starts {
+            self.lock().held_waiting += 1;
+            while self.lock().held_starts {
+                tokio::task::yield_now().await;
+            }
+            self.lock().held_waiting -= 1;
+            if self.lock().starts_left != left {
+                // The Hub that asked stopped: its start never goes on.
+                std::future::pending::<()>().await;
+            }
         }
+        {
+            let mut inner = self.lock();
+            inner.calls.push(Call::StartRun { run: spec.run_id });
+            inner
+                .started_as
+                .push((spec.run_id, spec.instance_id.clone()));
+            // As the `podman` kind's: a unit of an earlier start of the
+            // run that was made and never started goes first.
+            if inner
+                .made
+                .get(&spec.run_id)
+                .is_some_and(|(instance, left)| *left && *instance != spec.instance_id)
+            {
+                inner.made.remove(&spec.run_id);
+            }
+        }
+        self.gate(Some((spec.run_id, &spec.instance_id))).await?;
         let mut inner = self.lock();
-        inner.calls.push(Call::StartRun { run: spec.run_id });
-        if let Some(why) = &inner.runtime_refusal {
-            return Err(Error::new(ErrorCode::BackendRuntimeRefused, why.clone()));
+        // As the `podman` kind's: what an earlier try of the run left,
+        // its stopped unit, is removed first (C150(1)).
+        if inner.runs.get(&spec.run_id).is_some_and(|held| {
+            held.spec.instance_id != spec.instance_id && held.status != RunStatus::Running
+        }) && let Some(held) = inner.runs.remove(&spec.run_id)
+        {
+            let _ = crate::hub_dir::remove(&inner.hub_root.0, held.spec.instance_id.as_str());
+        }
+        // The untried sources are tested by this start (C150(3)).
+        let untried = inner.runtime_untried.take();
+        if let Some(why) = &untried {
+            inner.runtime_refusal = Some(why.clone());
+            inner.runtime_test = true;
+        }
+        // Whether this start is a test that decides nothing.
+        let mut undecided = false;
+        if let Some(why) = inner.runtime_refusal.clone() {
+            let test = std::mem::take(&mut inner.runtime_test);
+            if test && inner.runtime_undecided > 0 {
+                inner.runtime_undecided -= 1;
+                undecided = true;
+                if untried.is_some() {
+                    inner.runtime_refusal = None;
+                    inner.runtime_untried = untried;
+                } else {
+                    inner.runtime_test = true;
+                }
+            } else if test && inner.runtime_sees {
+                inner.runtime_refusal = None;
+            } else if test {
+                // The test start that is not seen: started, and stopped
+                // by the kind (C149(1)).
+                inner.started_runs.push(spec.clone());
+                inner.runs.insert(
+                    spec.run_id,
+                    FakeRun {
+                        spec,
+                        status: RunStatus::Ended {
+                            end: RunEnd::Stopped,
+                            exit_code: None,
+                        },
+                        output: FakeOutput::Files(Vec::new()),
+                        finished: None,
+                    },
+                );
+                return Err(crate::error::mark_test_refused(
+                    Error::new(
+                        ErrorCode::BackendRuntimeRefused,
+                        format!("{why}; the run had started, and was stopped"),
+                    ),
+                    "fake",
+                ));
+            } else {
+                return Err(crate::error::mark_runtime_refused(Error::new(
+                    ErrorCode::BackendRuntimeRefused,
+                    why,
+                )));
+            }
         }
         if inner.runs.contains_key(&spec.run_id) {
             return Err(Error::new(
@@ -1529,7 +1839,35 @@ impl Backend for FakeBackend {
             .pop_front()
             .unwrap_or_else(|| inner.run_behaviour.clone());
         let (status, output) = match behaviour {
-            RunBehaviour::StartFails(error) => return Err(error),
+            RunBehaviour::StartFails(error) => {
+                // A test start that failed before anything ran: the test
+                // is offered again only by the next try (C150(4)).
+                if undecided {
+                    inner.runtime_test = false;
+                }
+                return Err(error);
+            }
+            RunBehaviour::RefusedNotStarted(why) => {
+                inner.runtime_refusal = Some(why.clone());
+                inner.runtime_test = false;
+                return Err(crate::error::mark_runtime_refused(Error::new(
+                    ErrorCode::BackendRuntimeRefused,
+                    why,
+                )));
+            }
+            RunBehaviour::StartFailsKept(error) => {
+                inner.started_runs.push(spec.clone());
+                inner.runs.insert(
+                    spec.run_id,
+                    FakeRun {
+                        spec,
+                        status: RunStatus::Lost,
+                        output: FakeOutput::Files(Vec::new()),
+                        finished: None,
+                    },
+                );
+                return Err(error);
+            }
             RunBehaviour::StartedThenRefused(why) => {
                 inner.runtime_refusal = Some(why.clone());
                 inner.started_runs.push(spec.clone());
@@ -1594,18 +1932,49 @@ impl Backend for FakeBackend {
         if let Some(error) = &inner.failing_status {
             return Err(error.clone());
         }
-        Ok(inner
-            .runs
-            .get(&run.run_id)
-            .map_or(RunStatus::Lost, |held| held.status.clone()))
+        if let Some(held) = inner.runs.get(&run.run_id) {
+            return Ok(held.status.clone());
+        }
+        // As the `podman` kind's of a unit that was made and never
+        // started (C152(1)).
+        match inner.made.get(&run.run_id) {
+            Some((_, false)) => Err(crate::error::busy("run", "the run is being started")),
+            Some((_, true)) => Ok(RunStatus::SetupFailed {
+                message: "the run's unit was made and never started".to_owned(),
+            }),
+            None => Ok(RunStatus::Lost),
+        }
     }
 
     async fn run_was_started(&self, run: &RunRef) -> Option<bool> {
+        // As the `podman` kind's mark (C153): a run counts as started
+        // from the moment its start passed the gate, and not before,
+        // whatever was made for it by then.
         Some(self.lock().runs.contains_key(&run.run_id))
     }
 
     fn runtime_refusal(&self) -> Option<String> {
         self.lock().runtime_refusal.clone()
+    }
+
+    /// As the `podman` kind's with nothing running: the refusal stands,
+    /// and the next start is let through as its test (C149(1)).
+    async fn retry_runtime(&self) -> Result<()> {
+        let mut inner = self.lock();
+        inner.calls.push(Call::RetryRuntime);
+        if inner.runtime_refusal.is_some() {
+            inner.runtime_test = true;
+        }
+        Ok(())
+    }
+
+    fn start_record_lasts(&self) -> bool {
+        self.lock().start_record_lasts
+    }
+
+    fn runtime_test(&self) -> bool {
+        let inner = self.lock();
+        inner.runtime_refusal.is_some() && inner.runtime_test
     }
 
     async fn stop_run(&self, run: &RunRef, _grace: Duration) -> Result<()> {
@@ -1739,6 +2108,9 @@ impl Backend for FakeBackend {
                 ErrorCode::RunLost,
                 "another request is working on this run; ask again when it is done",
             ));
+        }
+        if inner.made.remove(&run.run_id).is_some() {
+            inner.removed_runs.push(run.run_id);
         }
         if let Some(held) = inner.runs.remove(&run.run_id) {
             // As the kinds: the run's own trees go with it, the output
@@ -1949,7 +2321,6 @@ impl Backend for FakeBackend {
             inner.capabilities = caps;
             return Err(error);
         }
-        inner.runtime_refusal = None;
         Ok(inner.capabilities.clone())
     }
 

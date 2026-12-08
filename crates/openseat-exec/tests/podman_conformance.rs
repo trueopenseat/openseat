@@ -100,6 +100,15 @@ impl Backend for WithImage {
     fn runtime_refusal(&self) -> Option<String> {
         self.inner.runtime_refusal()
     }
+    async fn retry_runtime(&self) -> Result<()> {
+        self.inner.retry_runtime().await
+    }
+    fn runtime_test(&self) -> bool {
+        self.inner.runtime_test()
+    }
+    fn start_record_lasts(&self) -> bool {
+        self.inner.start_record_lasts()
+    }
     async fn stop_run(&self, run: &RunRef, grace: Duration) -> Result<()> {
         self.inner.stop_run(run, grace).await
     }

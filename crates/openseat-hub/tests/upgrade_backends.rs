@@ -311,7 +311,7 @@ fn as_stage_3d(dir: &Path) -> Vec<String> {
         .await
         .unwrap();
         let kept: Vec<String> = sqlx::query_scalar(KEPT).fetch_all(&pool).await.unwrap();
-        pool.close().await;
+        openseat_store::sqlite::close_test_pool(&pool).await;
         kept
     })
 }
@@ -330,7 +330,7 @@ fn kept(dir: &Path) -> Vec<String> {
             .await
             .unwrap();
         let kept: Vec<String> = sqlx::query_scalar(KEPT).fetch_all(&pool).await.unwrap();
-        pool.close().await;
+        openseat_store::sqlite::close_test_pool(&pool).await;
         kept
     })
 }
@@ -722,7 +722,7 @@ fn sql(dir: &Path, statements: &str, select: Option<&str>) -> Vec<i64> {
             Some(select) => sqlx::query_scalar(select).fetch_all(&pool).await.unwrap(),
             None => Vec::new(),
         };
-        pool.close().await;
+        openseat_store::sqlite::close_test_pool(&pool).await;
         found
     })
 }
@@ -989,7 +989,7 @@ fn sql_text(dir: &Path, select: &str) -> Vec<String> {
             .await
             .unwrap();
         let rows: Vec<String> = sqlx::query_scalar(select).fetch_all(&pool).await.unwrap();
-        pool.close().await;
+        openseat_store::sqlite::close_test_pool(&pool).await;
         rows
     })
 }
