@@ -440,6 +440,8 @@ jobs:
           # `db copy` and the backup on PostgreSQL (5.1-D1); the restore
           # needs the client programs above, and fails without them.
           OPENSEAT_REQUIRE_CLIENTS=1 cargo test --locked -p openseat-hub --test db_copy
+          # The copy back's own tests (C61 to C63), with a real dump and restore.
+          OPENSEAT_REQUIRE_CLIENTS=1 cargo test --locked -p openseat-hub --lib db_copy::tests
           cargo test --locked -p openseat-deploy -p openseat-auth
       - name: The server's log
         if: failure()
