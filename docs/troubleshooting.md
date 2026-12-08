@@ -1199,8 +1199,8 @@ the installation back with `db copy` ([postgres.md](./postgres.md#back-to-sqlite
 The Hub is configured for PostgreSQL, and the database says that its
 installation left it: a copy back to SQLite marked it (a row
 `database-left` in its `leases` table; the message says where the
-installation went, and when, and the SHA-256 of the SQLite file that copy
-made). This holds whatever host or data directory asks. The operator uses
+installation went, and when, and the id of that copy and the SHA-256 of
+the SQLite file it made). This holds whatever host or data directory asks. The operator uses
 the configuration of the SQLite database; to move the installation to
 PostgreSQL again, the operator copies it into a new schema with `db copy`.
 When the data directory also holds a pending `database_moved` of the copy
@@ -1227,17 +1227,23 @@ settle it, and `check` reports it. The operator runs the same `db copy`
 again, or starts the Hub with the PostgreSQL configuration. Either does
 it under the lock at the SQLite database's place, and reads whether the
 PostgreSQL database is marked as left; the copy back marks it before it
-puts its file in place, and the mark names its copy by the SHA-256 of the
-SQLite file that copy made, the one `database_moved` names too:
+puts its file in place, and the mark names its copy by a random id and by
+the SHA-256 of the SQLite file that copy made, the two `database_moved`
+names too (`copy_id`, `sqlite_sha256`):
 
-*   marked by another copy (the mark names another SHA-256, or none):
-    this code is returned, whatever is at the place. Another copy back,
-    from another data directory, left the database. The message prints
-    what the mark says. This data directory does not hold the
-    installation's database, and its `hub.db.copying` is stale. Nothing is
-    renamed or removed, and no dump is offered. The operator uses the
-    SQLite database the mark names, with its own data directory, and
-    starts no Hub from this one;
+*   marked by another copy (the mark names another id or another SHA-256,
+    or the mark or the file names no id): this code is returned, whatever
+    is at the place. Another copy back, from another data directory, left
+    the database. The message prints what the mark says. This data
+    directory does not hold the installation's database, and its
+    `hub.db.copying` is stale. Nothing is renamed or removed, and no dump
+    is offered. The operator uses the SQLite database the mark names, with
+    its own data directory, and starts no Hub from this one as it is. To
+    use this data directory again, the operator first sees that the
+    installation's database is where the mark says, stops the Hub on it,
+    removes `database_moved` and `hub.db.copying` here, and puts that
+    database's `hub.db` in place here before any start
+    ([postgres.md](./postgres.md#back-to-sqlite));
 *   not marked, and no file at the place: the installation stays on
     PostgreSQL, and the file says so again;
 *   marked by this copy, and no file at the place: the copy's file beside
@@ -1253,15 +1259,23 @@ SQLite file that copy made, the one `database_moved` names too:
     the Hub. Then the operator runs the same `db copy` again; it removes
     any file at `hub.db.copying` first
     ([postgres.md](./postgres.md#back-to-sqlite));
-*   marked by this copy, and the file system of the data directory makes
-    neither a rename that replaces nothing nor a hard link: this code is
-    returned, and the message names it. The operator moves the data
-    directory, with `database_moved` and `hub.db.copying`, to a file
-    system that does, and settles again; or, when the file was lost,
-    takes the two steps above with the data directory there;
+*   marked by this copy, and the copy's file cannot be put in place
+    without the risk of replacing a file: the file system makes no rename
+    that replaces nothing, and the hard link in its stead was not made.
+    This code is returned with the system's error. "Operation not
+    permitted" can mean that the file system makes no hard links, or that
+    the host does not let this user link the file: then the operator
+    settles as the file's owner or as root. Otherwise the operator moves
+    the data directory, with `database_moved` and `hub.db.copying`, to a
+    file system that makes such a rename, keeps no second copy of it,
+    makes `server.data_dir` in both configurations name the new place,
+    and settles again; or, when the file was lost, takes the two steps
+    above with the data directory there;
 *   the copy's file at the place (its SHA-256 is the one the file names):
-    when the database is marked by this copy, the copy back committed
-    and the file is removed; when it is not marked, this code is returned,
+    when the database is marked by this copy, the copy back committed:
+    the copy's own file at `hub.db.copying`, if a rename by a hard link
+    left that name, is removed, then `database_moved`; another file at
+    that name is left. When it is not marked, this code is returned,
     since the database may have been written to after the copy read it,
     and the operator moves the SQLite file aside and runs the copy back
     again;

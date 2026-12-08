@@ -405,25 +405,39 @@ fn make_private_file(path: &Path) -> Result<(), CopyError> {
 enum NotRenamed {
     /// Something is at the place. Nothing changed.
     Exists,
-    /// The file system makes neither a rename that replaces nothing nor a
-    /// hard link (C63(4)). Nothing changed.
-    NoSafeRename(std::io::Error),
+    /// The file system makes no rename that replaces nothing, and the hard
+    /// link in its stead could not be made, for the reason
+    /// [`NoLink`] (C63(4), C64(3)). Nothing changed.
+    NoSafeRename(NoLink, std::io::Error),
     /// The file is at the place by a hard link, and its earlier name could
     /// not be removed: the place and that name are one file (C63(4)).
-    OldNameLeft(std::io::Error),
+    OldNameLeft,
     /// Another failure. Nothing changed.
     Failed(std::io::Error),
 }
 
-/// Whether a hard link failed because the file system, or the host, makes
-/// none: then there is no way to put a file at a place only when the place
-/// is free.
-fn makes_no_link(e: &std::io::Error) -> bool {
+/// Why a hard link was not made, as far as the system's error tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoLink {
+    /// The file system makes no hard links.
+    Unsupported,
+    /// `EPERM`: the file system makes none, or the host refuses this link
+    /// to this user (a file of another owner under
+    /// `fs.protected_hardlinks`, an immutable or append-only file). The
+    /// error does not tell which (C64(3)).
+    NotPermitted,
+}
+
+/// Whether a hard link failed for a reason that another try does not
+/// change: then there is no way here to put a file at a place only when
+/// the place is free.
+fn no_link(e: &std::io::Error) -> Option<NoLink> {
     use rustix::io::Errno;
-    matches!(
-        e.raw_os_error().map(Errno::from_raw_os_error),
-        Some(Errno::PERM | Errno::OPNOTSUPP | Errno::NOSYS | Errno::MLINK)
-    )
+    match e.raw_os_error().map(Errno::from_raw_os_error) {
+        Some(Errno::OPNOTSUPP | Errno::NOSYS) => Some(NoLink::Unsupported),
+        Some(Errno::PERM) => Some(NoLink::NotPermitted),
+        _ => None,
+    }
 }
 
 /// Renames `from` to `to` only when nothing is at `to`. On a file system
@@ -445,21 +459,34 @@ fn link_then_unlink(from: &Path, to: &Path) -> Result<(), NotRenamed> {
     match std::fs::hard_link(from, to) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(NotRenamed::Exists),
-        Err(e) if makes_no_link(&e) => return Err(NotRenamed::NoSafeRename(e)),
-        Err(e) => return Err(NotRenamed::Failed(e)),
+        Err(e) => {
+            return Err(match no_link(&e) {
+                Some(why) => NotRenamed::NoSafeRename(why, e),
+                None => NotRenamed::Failed(e),
+            });
+        }
     }
-    std::fs::remove_file(from).map_err(NotRenamed::OldNameLeft)
+    std::fs::remove_file(from).map_err(|_| NotRenamed::OldNameLeft)
 }
 
-/// How the refusal of a file system without a safe rename begins.
-const NO_SAFE_RENAME: &str = "the file system makes neither a rename that replaces nothing nor \
-                              a hard link";
-
-/// Whether `e` says that the file system of the database's place can put
-/// no file there without replacing what is there (C63(4)): the copy's file
-/// stays beside the place.
-pub fn is_no_safe_rename(e: &CopyError) -> bool {
-    matches!(e, CopyError::Refused(why) if why.starts_with(NO_SAFE_RENAME))
+/// What [`CopyError::NoSafeRename`] says for a link not made: the
+/// system's error, and what it can mean.
+fn no_safe_rename(why: NoLink, e: &std::io::Error, from: &Path, to: &Path) -> CopyError {
+    let cause = match why {
+        NoLink::Unsupported => "the file system makes no hard links either".to_owned(),
+        NoLink::NotPermitted => format!(
+            "either the file system makes no hard links, or the host does not let this user \
+             link {} (a file of another owner, or one marked immutable)",
+            from.display()
+        ),
+    };
+    CopyError::NoSafeRename(format!(
+        "the file system makes no rename that replaces nothing, and the hard link in its stead \
+         was not made ({e}): {cause}. So {} cannot be put at {} without the risk of replacing a \
+         file there; it stays where it is",
+        from.display(),
+        to.display()
+    ))
 }
 
 /// The SHA-256 of a whole file, in hex: what names the database a copy
@@ -492,6 +519,18 @@ pub enum Beside {
     Missing,
     /// A file that is not the copy's is there; it is left as it is.
     Other,
+}
+
+/// What was beside the place of a copy back's database when its copy's
+/// file was to be removed from there (C64(4)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leftover {
+    /// Nothing was there.
+    None,
+    /// The copy's file was there, and is removed.
+    Removed,
+    /// Something that is not the copy's file is there; it is left.
+    OtherKept,
 }
 
 /// The place of a new SQLite database that a copy back fills (stage 5,
@@ -677,16 +716,29 @@ impl SqliteTarget {
         self.no_safe_rename = true;
     }
 
-    /// Removes what a copy back left beside the path: the file of one that
-    /// did not commit, or the second name of the database in place that
-    /// the rename by a hard link left (C63(4)).
-    pub fn remove_beside(&self) {
+    /// Removes the file beside the path when it is the copy's: a plain
+    /// file whose SHA-256 is `sha256`, the one the copy's marker names
+    /// (C64(4)). That is the file of a copy that did not commit, or the
+    /// second name of the database in place that a rename by a hard link
+    /// left (C63(4)). Any other file there is looked at and left.
+    pub fn remove_copy_beside(&self, sha256: &str) -> Result<Leftover, CopyError> {
         let building = self.beside();
-        let _ = remove_if_there(&building);
+        match std::fs::symlink_metadata(&building) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Leftover::None),
+            Err(e) => return Err(unavailable(&building, e)),
+            Ok(meta) if !meta.file_type().is_file() => return Ok(Leftover::OtherKept),
+            Ok(_) => {}
+        }
+        let sha = file_sha256(&building).map_err(|e| unavailable(&building, e))?;
+        if sha != sha256 {
+            return Ok(Leftover::OtherKept);
+        }
+        remove_if_there(&building)?;
         for suffix in SIDE_FILES {
-            let _ = remove_if_there(&beside(&building, suffix));
+            remove_if_there(&beside(&building, suffix))?;
         }
         sync_dir(&building);
+        Ok(Leftover::Removed)
     }
 
     /// Renames the committed file `from` to the path, which must still be
@@ -706,9 +758,10 @@ impl SqliteTarget {
         // followed by a rename (C61(7)).
         #[cfg(any(test, feature = "testing"))]
         let renamed = if self.no_safe_rename {
-            Err(NotRenamed::NoSafeRename(std::io::Error::other(
-                "a test asked for it",
-            )))
+            Err(NotRenamed::NoSafeRename(
+                NoLink::Unsupported,
+                std::io::Error::other("a test asked for it"),
+            ))
         } else {
             rename_no_replace(from, &self.path)
         };
@@ -717,22 +770,13 @@ impl SqliteTarget {
         match renamed {
             Ok(()) => {}
             Err(NotRenamed::Exists) => return Err(appeared(&self.path)),
-            Err(NotRenamed::NoSafeRename(e)) => {
-                return Err(CopyError::Refused(format!(
-                    "{NO_SAFE_RENAME} ({e}), so {} cannot be put at {} without the risk of \
-                     replacing a file there; it stays where it is",
-                    from.display(),
-                    self.path.display()
-                )));
+            Err(NotRenamed::NoSafeRename(why, e)) => {
+                return Err(no_safe_rename(why, &e, from, &self.path));
             }
-            Err(NotRenamed::OldNameLeft(e)) => {
-                sync_dir(&self.path);
-                return Err(CopyError::Store(StoreError::Unavailable(format!(
-                    "the copy is in place at {}, and its other name {} could not be removed: {e}",
-                    self.path.display(),
-                    from.display()
-                ))));
-            }
+            // In place, by a hard link. Its other name is the caller's to
+            // remove, with [`SqliteTarget::remove_copy_beside`], which
+            // says so when it cannot (C64(5)).
+            Err(NotRenamed::OldNameLeft) => {}
             Err(NotRenamed::Failed(e)) => {
                 return Err(CopyError::Store(StoreError::Unavailable(format!(
                     "the copy could not be put in place at {}: {e}",
@@ -930,31 +974,83 @@ mod tests {
         assert_eq!(std::fs::metadata(&to).unwrap().nlink(), 1);
     }
 
-    /// C63(4): a link the file system or the host refuses to make is told
-    /// from other failures, and the place that cannot take a file safely
-    /// says so and keeps the file beside it.
+    /// C63(4), C64(3): a link the file system does not make is told from
+    /// one that is not permitted, and both from other failures; `EPERM`
+    /// is not taken for a file system without hard links, and its message
+    /// names both causes with the system's error. The place that cannot
+    /// take a file safely answers with an error of its own kind and keeps
+    /// the file beside it.
     #[test]
     fn a_file_system_without_a_safe_rename_is_named_and_keeps_the_file_beside() {
         use rustix::io::Errno;
-        for errno in [Errno::PERM, Errno::OPNOTSUPP, Errno::NOSYS, Errno::MLINK] {
-            assert!(makes_no_link(&errno.into()), "{errno:?}");
+        for errno in [Errno::OPNOTSUPP, Errno::NOSYS] {
+            assert_eq!(no_link(&errno.into()), Some(NoLink::Unsupported));
         }
-        for errno in [Errno::NOENT, Errno::IO, Errno::NOSPC, Errno::ACCESS] {
-            assert!(!makes_no_link(&errno.into()), "{errno:?}");
+        assert_eq!(no_link(&Errno::PERM.into()), Some(NoLink::NotPermitted));
+        for errno in [
+            Errno::NOENT,
+            Errno::IO,
+            Errno::NOSPC,
+            Errno::ACCESS,
+            Errno::MLINK,
+        ] {
+            assert_eq!(no_link(&errno.into()), None, "{errno:?}");
         }
+        let (from, to) = (Path::new("/d/hub.db.copying"), Path::new("/d/hub.db"));
+        let e: std::io::Error = Errno::PERM.into();
+        let said = no_safe_rename(NoLink::NotPermitted, &e, from, to).to_string();
+        assert!(said.contains(&e.to_string()), "{said}");
+        assert!(said.contains("makes no hard links, or the host"), "{said}");
+        assert!(said.contains("another owner"), "{said}");
+        let e: std::io::Error = Errno::OPNOTSUPP.into();
+        let said = no_safe_rename(NoLink::Unsupported, &e, from, to).to_string();
+        assert!(said.contains(&e.to_string()), "{said}");
+        assert!(!said.contains("another owner"), "{said}");
+
         let dir = tempfile::tempdir().unwrap();
         let mut target = SqliteStore::lock_target(&dir.path().join("hub.db")).unwrap();
         target.without_safe_rename();
         std::fs::write(target.beside(), b"the copy's file").unwrap();
         let sha = file_sha256(&target.beside()).unwrap();
         let e = target.put_in_place_from_beside(&sha).unwrap_err();
-        assert!(is_no_safe_rename(&e), "{e}");
-        assert!(e.to_string().contains("neither a rename"), "{e}");
+        assert!(matches!(e, CopyError::NoSafeRename(_)), "{e}");
         assert!(!target.path().exists());
         assert_eq!(std::fs::read(target.beside()).unwrap(), b"the copy's file");
-        assert!(!is_no_safe_rename(&CopyError::Refused(
-            "another refusal".to_owned()
-        )));
+        target.release();
+    }
+
+    /// C64(4): the file beside the place is removed only when it is the
+    /// copy's, by its digest, with its side files; another file, or
+    /// something that is not a file, is left. A second name of the
+    /// database in place is the copy's file.
+    #[test]
+    fn only_the_copy_s_file_beside_the_place_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = SqliteStore::lock_target(&dir.path().join("hub.db")).unwrap();
+        std::fs::write(target.path(), b"the copy's file").unwrap();
+        let sha = file_sha256(target.path()).unwrap();
+        assert_eq!(target.remove_copy_beside(&sha).unwrap(), Leftover::None);
+        std::fs::write(target.beside(), b"another file").unwrap();
+        assert_eq!(
+            target.remove_copy_beside(&sha).unwrap(),
+            Leftover::OtherKept
+        );
+        assert_eq!(std::fs::read(target.beside()).unwrap(), b"another file");
+        std::fs::remove_file(target.beside()).unwrap();
+        std::fs::create_dir(target.beside()).unwrap();
+        assert_eq!(
+            target.remove_copy_beside(&sha).unwrap(),
+            Leftover::OtherKept
+        );
+        std::fs::remove_dir(target.beside()).unwrap();
+        // The second name a rename by a hard link left.
+        std::fs::hard_link(target.path(), target.beside()).unwrap();
+        std::fs::write(beside(&target.beside(), "-journal"), b"").unwrap();
+        assert_eq!(target.remove_copy_beside(&sha).unwrap(), Leftover::Removed);
+        assert!(!target.beside().exists());
+        assert!(!beside(&target.beside(), "-journal").exists());
+        assert_eq!(std::fs::read(target.path()).unwrap(), b"the copy's file");
+        assert_eq!(std::fs::metadata(target.path()).unwrap().nlink(), 1);
         target.release();
     }
 

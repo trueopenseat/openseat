@@ -1698,7 +1698,7 @@ async fn call(store: &PgStore, method: &str) {
         "release_lease" => store.release_lease(&random_hex(), "me", NOW).await.unwrap(),
         "mark_left" => ignore(
             store
-                .mark_left("left by a test", &"0".repeat(64))
+                .mark_left("left by a test", &"0".repeat(32), &"0".repeat(64))
                 .await
                 .unwrap(),
         ),
@@ -2776,44 +2776,64 @@ async fn a_paused_holder_commits_nothing_after_the_take_over() {
     );
 }
 
-/// Stage 5, C63(1): the mark names its copy by the digest of the copy's
-/// file, and is written once: a second mark is not written, and the answer
-/// is the mark the database has, so that a copy does not take another
-/// copy's mark for its own. A mark of a build that named no copy reads as
-/// no copy's.
+/// Stage 5, C63(1), C64(1): the mark names its copy by a random id and by
+/// the digest of the copy's file, and is written once: a second mark is
+/// not written, and the answer is the mark the database has, so that a
+/// copy does not take another copy's mark for its own. Two copies whose
+/// files are equal are two copies: the id tells them apart. A mark of a
+/// build that wrote no id, with a digest or without, is no copy's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_mark_names_its_copy_and_is_written_once() {
     let Some(case) = case().await else { return };
     let store = case.open().await;
     assert_eq!(store.left().await.unwrap(), None);
-    let (first, second) = ("a".repeat(64), "b".repeat(64));
-    let mark = store.mark_left("left by the first", &first).await.unwrap();
+    let (first, second) = ("1".repeat(32), "2".repeat(32));
+    let (file, other_file) = ("a".repeat(64), "b".repeat(64));
+    let mark = store
+        .mark_left("left by the first", &first, &file)
+        .await
+        .unwrap();
     assert_eq!(mark.said, "left by the first");
-    assert!(mark.names(&first) && !mark.names(&second));
+    assert!(mark.names(&first, &file));
+    // Another copy with an equal file; this copy with another file.
+    assert!(!mark.names(&second, &file));
+    assert!(!mark.names(&first, &other_file));
+    assert!(!mark.names("", &file));
     assert_eq!(store.left().await.unwrap(), Some(mark.clone()));
     let kept = store
-        .mark_left("left by the second", &second)
+        .mark_left("left by the second", &second, &file)
         .await
         .unwrap();
     assert_eq!(kept, mark);
+    assert!(!kept.names(&second, &file));
     assert_eq!(store.left().await.unwrap(), Some(mark));
-    // Not a digest: nothing is written.
-    assert!(matches!(
-        store.mark_left("left", "not a digest").await,
-        Err(StoreError::Invalid(_))
-    ));
-    // The mark of a build that named no copy.
+    // Not an id, not a digest: nothing is written.
+    for (copy, sha256) in [("not an id", &*file), (&*first, "not a digest")] {
+        assert!(matches!(
+            store.mark_left("left", copy, sha256).await,
+            Err(StoreError::Invalid(_))
+        ));
+    }
+    // The marks of earlier builds: a digest and no id, and neither.
     let mut admin = case.admin().await;
-    sqlx::query("UPDATE leases SET holder = 'left, said an earlier build' WHERE name = $1")
-        .bind("database-left")
-        .execute(&mut admin)
-        .await
-        .unwrap();
-    let old = store.left().await.unwrap().unwrap();
-    assert_eq!(old.said, "left, said an earlier build");
-    assert_eq!(old.sha256, None);
-    assert!(!old.names(&first));
-    assert!(old.described().contains("names no copy"), "{old:?}");
+    for (stored, sha256) in [
+        (
+            format!("left, said an earlier build [sqlite_sha256 {file}]"),
+            Some(file.clone()),
+        ),
+        ("left, said an earlier build".to_owned(), None),
+    ] {
+        sqlx::query("UPDATE leases SET holder = $1 WHERE name = 'database-left'")
+            .bind(&stored)
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        let old = store.left().await.unwrap().unwrap();
+        assert_eq!(old.said, "left, said an earlier build");
+        assert_eq!((old.copy.clone(), old.sha256.clone()), (None, sha256));
+        assert!(!old.names(&first, &file) && !old.names("", &file));
+        assert!(old.described().contains("names no copy"), "{old:?}");
+    }
 }
 
 /// Stage 5, C62(1), C63(7): the mark is refused by the server's own check
@@ -2836,7 +2856,9 @@ async fn the_mark_is_refused_by_the_server_s_lease_check_once_another_holds_the_
         .await
         .unwrap();
     store.record(true);
-    let refused = store.mark_left("left by a test", &"c".repeat(64)).await;
+    let refused = store
+        .mark_left("left by a test", &"d".repeat(32), &"c".repeat(64))
+        .await;
     match refused {
         Err(StoreError::Unavailable(why)) => {
             assert!(why.contains("the server no longer gives"), "{why}");

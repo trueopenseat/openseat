@@ -1123,6 +1123,12 @@ pub enum CopyError {
     /// The commit was sent and its answer was lost (stage 5, C59(2)): the
     /// copy may have committed, or not. Only a read of the target tells.
     Unknown(String),
+    /// A copy back's file cannot be put at its place without the risk of
+    /// replacing a file there (stage 5, C63(4), C64(3)): the file system
+    /// makes no rename that replaces nothing, and the hard link in its
+    /// stead could not be made. The file stays beside its place. The text
+    /// gives the system's error and what it can mean.
+    NoSafeRename(String),
 }
 
 impl From<StoreError> for CopyError {
@@ -1134,9 +1140,10 @@ impl From<StoreError> for CopyError {
 impl fmt::Display for CopyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            CopyError::Refused(why) | CopyError::InUse(why) | CopyError::Unknown(why) => {
-                f.write_str(why)
-            }
+            CopyError::Refused(why)
+            | CopyError::InUse(why)
+            | CopyError::Unknown(why)
+            | CopyError::NoSafeRename(why) => f.write_str(why),
             CopyError::Store(e) => e.fmt(f),
         }
     }

@@ -8425,3 +8425,43 @@ point; these are the ones of the lease and the work gate.
   rename by a hard link; a lock file that exists. Changed statement:
   `init-admin`'s refusal of a pending marker is now tested with a backend
   of the kind `test`, so it is no longer skipped as root.
+
+### Stage 5, piece 5.1-D2: a copy's id in its mark and marker (C64)
+
+- The pending marker of a copy back and the `database-left` mark also
+  carry a random id of the copy (`copy_id` in the marker; 32 hex digits).
+  Settling asks for both the id and the SHA-256 (C64(1)). The digest
+  alone told two copies apart only because the new file holds the time of
+  its making; two copies of the same content must not be taken for one. A
+  marker or a mark without an id, as the builds before wrote them, is
+  another copy's: a pending copy back of such a build is finished with
+  that build. The refusal says so when the mark has no id.
+- The refusal of a data directory as stale says how the directory is
+  cleared for use again: remove its pending marker and the file beside the
+  place, once the installation's database is seen to be elsewhere, and put
+  that database's `hub.db` in place before a start (C64(2)).
+- "Operation not permitted" from making a hard link is no longer taken
+  for a file system without hard links. The message gives the system's
+  error and names both causes: no hard links, or a link the host does not
+  let this user make. The link limit of a file is an ordinary failure. The
+  case is told by a kind of error of its own, `CopyError::NoSafeRename`,
+  not by how a message begins; `sqlite::copy::is_no_safe_rename` is gone
+  (C64(3)).
+- Settling looks at what is beside the place before it removes it. It
+  removes only the file its copy made, by its digest, and leaves any other
+  file with a line in the log; it does so before the marker is removed or
+  rewritten (C64(4)). `SqliteTarget::remove_copy_beside` replaces
+  `remove_beside`.
+- A copy whose file is in place by a hard link, with the file's other name
+  not removed, says that its database is in place; it said that it could
+  not be put in place. The advice to move the data directory names
+  `server.data_dir` and says to keep no second copy of the directory
+  (C64(5)).
+- Store: `PgStore::mark_left` takes the copy's id; `LeftMark` has `copy`;
+  `LeftMark::names` asks for both; `postgres::new_copy_id` is new.
+- Tests (C64(6)): two copies made equal, with and without an id in the
+  marker; a mark with a digest and no id; the settling's own path on a
+  file system without a safe rename; a file beside the place that is not
+  the copy's, left by both settlings; a copy in place with its other name
+  left, settled by a rerun and by a Hub; in the store, the id in the mark,
+  the two causes of a link not made, and the removal by digest.
