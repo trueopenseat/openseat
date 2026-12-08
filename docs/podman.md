@@ -504,7 +504,7 @@ start after it tries them. A source that does not see the probe is not used. Wit
 refused, and the note names the unit settings that hide them
 (`ProtectProc=`, `PrivatePIDs=`, `ProtectControlGroups=`).
 
-**A refusal of the runtime after the start (C146(4), C148, C149, C150, C151, C152).**
+**A refusal of the runtime after the start (C146(4), C148, C149, C150, C151, C152, C153).**
 A refusal that a start found stands until a source of liveness sees a
 container of this Hub's that runs, or until the Hub is started again.
 Nothing else ends it: not an establishment that tested nothing (one from
@@ -541,8 +541,11 @@ are not made anew in a loop while the other start is tested. An
 instance's start so refused is no crash. The candidate of a deployment
 is asked for once more; when that start waits out the bound too, the
 deployment fails with this code, and can be made again. Those who wait
-for a page are told the code, and the next start is asked a moment
-later. The
+for a page keep waiting while the candidate is asked for once more;
+when the second start is refused too they are told the code, and the
+next start is asked a moment later. The render of a job's deployment or
+rollback is asked once more in the same way, and its deployment fails
+with this code when the second start waits out the bound too. The
 wait counts against the instance's `startup_timeout` like the rest of
 its start: with the default of 2 minutes the wait never reaches it, and
 a `startup_timeout` of less than about 15 seconds can still end such a
@@ -552,25 +555,27 @@ backend. A stop of the backend waits for the starts under way, and so
 for at most this wait more.
 
 A run stored as `running` of which nothing ran is not lost with the
-Hub, in two cases. The kind writes a note of a run before it makes
-anything for it, and removes the note only when the Hub asks for the
-run's removal, which it does after the run's end is stored. First, a
-run of which the next Hub finds neither a note nor a container was not
-started. Second, a run whose container was made and never started was
-not started either: this is what a Hub leaves that stopped while the
-run's start waited at the gate, since the gate comes after the note and
-the container are made. The kind tells it by Podman's state of the
-container (`created`, `configured` or `initialized`), the run's label
-on it, and the note that names it. In both cases the next Hub queues
-the run again with its attempt unused, removes what was made for it,
-and does not end it as `run.lost`. The run is not chosen while that
-removal goes on.
+Hub. The kind writes a note of a run before it makes anything for it,
+and removes the note only when the Hub asks for the run's removal,
+which it does after the run's end is stored. Immediately before it asks
+Podman to start the run's container, after the gate, it writes a mark
+beside the note (the empty file `started`), synced to the disk; the
+note says that the mark is written. A run was not started exactly when
+there is no note of it, or when its note says that the mark is written
+and the mark is absent. That holds whatever the Hub that stopped had
+made by then: nothing, the working copy, or a container that was never
+started, as when the start waited at the gate. The next Hub removes
+what was made, queues the run again with its attempt unused, and does
+not end it as `run.lost`. The run is not chosen while that removal goes
+on.
 
-A third case is not covered. A Hub that stopped while a run's start was
-still preparing (the note written, the working copy being made, no
-container yet) leaves a note and no container. The kind cannot tell
-this from a container that ran and is gone, so the run is given up as
-`run.lost` once its time limit has passed, as before.
+With the mark present the run counts as started, and is never run again
+without its attempt. Podman's state of the container is not read for
+this question: after a restart of the host, or the loss of the runtime
+user's run directory, Podman shows `created` again for a container that
+ran. Such a run is given up as `run.lost`, as a run whose container is
+gone is. A note written by an earlier build does not say that the mark
+is written; its run counts as started too.
 
 All this is so on `podman` only; on the other kinds such a run is lost
 as before, because a unit that ran and was cleaned away cannot be told
@@ -644,8 +649,11 @@ the run's first start would. While that removal fails, the start is
 answered as busy, and the run is not answered that its id is in use.
 Such a run is not lost. It waits, `queued`, with its attempt unused,
 and its start is asked again after 30 seconds, then after twice as long
-each time, up to 10 minutes. While it waits it holds no place: other
-runs of its job start. Where the run is shown, it is `queued` with the
+each time, up to 10 minutes. While it waits, other runs of its job
+start under `concurrency = "queue"` and `"allow"`. Under
+`concurrency = "skip"` it holds its variant, as every unfinished run
+does: later requests and firings of the schedule are skipped with
+`run.already_active` until it has run or is cancelled. Where the run is shown, it is `queued` with the
 reason `backend.runtime_unavailable` and the backend's words; the
 reason is known to the Hub that was answered so, and after a restart
 only once the run's next start was answered. The event `run.started`

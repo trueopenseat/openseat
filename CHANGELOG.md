@@ -8805,3 +8805,58 @@ The review found no fault of high severity.
 - Corrected in the C151 section's claims: "a Hub stopped while a run
   waited at the gate" was shown there for the fake backend only, and
   the removal's limit of 60 seconds is gone.
+
+### Stage 4, piece 4.3-L: a mark says that a run was started (C153)
+
+- On `podman`, whether anything of a run ran is now read from one
+  place. The kind writes a mark (the empty file `started`) in the run's
+  note directory, synced, immediately before it asks Podman to start
+  the run's container, after the gate. The run's note says that the
+  mark is written. A run was not started exactly when it has no note,
+  or when its note says so and the mark is absent. The next Hub then
+  removes what was made (nothing, the working copy, or a container
+  never started), and queues the run again with its attempt unused.
+  With the mark, or with a note of an earlier build, the run counts as
+  started.
+- Podman's state is no longer read for this question. Before, a
+  container shown as `created` counted as never started. Podman shows
+  `created` again for a container that ran, after a restart of the host
+  or the loss of the runtime user's run directory, so a run that ran
+  could be run a second time without its attempt. Such a run is now
+  `run.lost`, as a run whose container is gone is.
+- A Hub stopped while a run's start was still preparing (the note
+  written, no container yet) no longer loses the run. The C152 round
+  left this case as lost.
+- Removed: the reading of Podman's state, of the run's label and of
+  the starts under way in `run_was_started`; the writing of the note
+  file `not-made` (a note of an earlier build that has it is still
+  read). The fake backend answers the question from its record of
+  started runs alone.
+- A deployment's or rollback's render whose start waited the bound at
+  the gate, with no refusal standing, is asked once more before its
+  deployment fails, as a service's candidate is.
+- Those who wait for a page are no longer refused while a deployment's
+  candidate is asked for once more. Before, they were told
+  `backend.runtime_refused` for a start that then succeeded.
+- A run that waited behind an earlier try and is then queued again for
+  another cause is no longer shown with the earlier try's reason.
+- Documents: under `concurrency = "skip"` a run that waits behind an
+  earlier try holds its variant, and later requests are skipped. The
+  documents said that it holds no place, which is so under `queue` and
+  `allow` only. C152(4) is read as built: a fixed pause of 15 seconds.
+- Tests: the kind's tests stop a Hub while a run is prepared (before
+  and after the removal is asked), stop it at the gate, show a run that
+  ran with Podman's state back at `created`, and a note without the
+  field. A unit test states the rule on the note and the mark alone.
+  The runner has a test of the render's second asking, the dispatcher
+  one of the waiters.
+- Test changed because what it stated is no longer true: in
+  `a_hub_stopped_at_the_gate_leaves_a_run_that_was_never_started`, a
+  start that waits at the gate is now answered as not started also
+  while it is under way, since the mark is written after the gate.
+  `run_status` still answers it as busy, and the Hub asks the question
+  only of a run its backend shows as gone or never started.
+- Not closed: a start that failed after its container had run for a
+  moment, where the Hub stopped before it stored the failure, is still
+  run again. The kind had deleted the container and the note, so no
+  mark is left.
