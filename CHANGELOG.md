@@ -8595,3 +8595,82 @@ severity.
   runner with jobs of no retries), the start that waited as the next
   test, the test start that fails before its container ran, and the
   runner against test starts that decide nothing.
+
+### Stage 4, piece 4.3-L: the wait for the test start is short and costs nothing (C151)
+
+What the review of the C150 round left. It found no fault of high
+severity, and found the waking of the starts that wait correct.
+
+- The gate of untried sources is narrow. While the sources of liveness
+  are untried, the `podman` kind takes the gate just before a container
+  is started and gives it back at the verdict on it. The working copy,
+  the image, the directories and the making of the container are done
+  beside other starts. Before, a start waited at the top of the kind
+  for the whole of another start.
+- The wait at the gate is at most 15 seconds. A start that waited that
+  long is refused with `backend.runtime_refused`, marked as one that
+  made nothing; the container it had made, never started, is deleted.
+  A run so refused waits again with its attempt unused. An instance's
+  start so refused is no crash. Before, the wait had no bound: an
+  instance that waited met its `startup_timeout` and was counted a
+  crash. The wait still counts against `startup_timeout`, so a limit of
+  less than about 15 seconds can still end such a start.
+- On `podman`, a run stored as `running` of which the next Hub finds
+  neither the kind's note nor a container is queued again with its
+  attempt unused, and is not ended as `run.lost`: it was not started.
+  The kind removes a run's note only at the run's removal, which the
+  Hub asks for after the run's end is stored. The other kinds keep the
+  loss. A start that failed after its container had run for a moment,
+  with the Hub stopped before the failure was stored, is now run again
+  where it was lost before.
+- A test start that gave its verdict no longer hands the test on when
+  it ends. Before, the end of a first test start, slow to be stopped,
+  could offer the test again while a second start held it, and a third
+  start went through beside the second.
+- A run whose start cannot remove what an earlier start of it left, for
+  the whole 10 minutes a busy start is asked again, is queued again
+  with its attempt unused, and its start is asked again. Before, it was
+  ended as `run.lost`. The cause is logged as a warning at each try.
+- The removal of what a run's test start left has a time limit of 60
+  seconds, and the run's entry goes when the removal answered, failed,
+  ran out of time, or its task ended in any other way. Before, a
+  removal that never answered kept the run from being chosen for good.
+- The test of a refusal goes to each waiting space and variant in turn:
+  the one whose turn was longest ago is taken. Before, the Hub passed
+  over only the one tested last, so two of them took the tests by turns
+  and a third was never tried. The turn is counted only for a run whose
+  start was asked. A pass of the scheduler reads once whether a backend
+  offers the test: an offer that came while a pass looked at the runs
+  was seen by the later runs only, and the turn went to one of those.
+- Not changed: a start that was past the gate when the sources were
+  tried anew, and whose container starts after another start found the
+  refusal, is still stopped, and its run has used an attempt (C149(3)).
+  So the sentence of the C150 section that two starts no longer test at
+  once holds for the starts that come to the gate while the sources are
+  untried, and is to be read with this.
+- The fake backend can hold a start at the gate (`hold_gate`,
+  `leave_gate`), refuse it there (`refuse_at_gate`), and say that its
+  record of a start lasts (`set_start_record_lasts`). The fake Podman
+  of the kind's tests can hold a `start`, a `stop` or a `kill` of a
+  container, before it is done or before it is answered.
+- Tests changed because what they stated is no longer true:
+  `a_start_beside_the_test_of_untried_sources_waits_for_it` now states
+  that the second start makes its container beside the first and waits
+  before it starts it. Tests changed to stand on a gate and not on a
+  race of an 1800 ms delay against a 2 s limit:
+  `a_start_that_finds_the_refusal_stored_by_another_is_stopped`,
+  `a_verdict_stored_first_is_not_replaced_by_a_concurrent_start`,
+  `a_start_that_waited_is_the_next_test_of_untried_sources`; the
+  keep-tag test of the pass has 30 seconds for its held call. New
+  tests: a run and an instance that wait past the bound (the kind, the
+  runner, the dispatcher), a Hub stopped while a run waited at the
+  gate, on a backend whose record lasts and on one whose record does
+  not, the guard of a test that gave its verdict, the earlier try that
+  stays unremovable, the removal that never answers, and the test start
+  over three waiting runs.
+- A test fault of the C150 round, found by a hosted run:
+  `a_run_is_shown_as_held_only_while_its_backend_refuses` said how its
+  second run goes only after the first had ended, and the Hub starts
+  the second as soon as the first is over. A second run started in
+  between hung, and the test waited for its end in vain. The test now
+  says it before the first run ends. The product was not at fault.

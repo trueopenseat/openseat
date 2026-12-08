@@ -928,7 +928,11 @@ asked for the run to be started: the next Hub finds nothing of the run,
 and the message says that no record of its start was found. The `process`
 backend's record is gone after a restart of the host too, so there the
 message cannot tell the two apart. A run with `retries` set is tried
-again; otherwise start it again with `openseat run <space>`.
+again; otherwise start it again with `openseat run <space>`. On a
+`podman` backend the second case loses no run: the kind keeps a note of
+each run it made anything for, so a run with neither a note nor a
+container was not started, and the next Hub queues it again with no
+attempt used.
 
 The message "the run was stopped by a signal, and the Hub did not stop
 it" means that the run's unit was ended by a terminating signal that
@@ -2209,6 +2213,14 @@ test has the beginning of its script run each time, and is then stopped.
 Correct the unit's settings first, then restart the Hub. A restart
 before the unit is corrected changes nothing: the first start after it
 is the test again, is not seen, and the runs wait as before.
+
+Just after a Hub's start, the same code can answer a start though no
+refusal stands: the message says that the start waited for the test of
+the sources of liveness on another start, and was not made. Such a
+start waited 15 seconds for a container that was being tested. Nothing
+was started and nothing is wrong: a run waits again with no attempt
+used and is asked again at once; an instance's start is no crash, and
+a deployment that failed with it can be deployed again.
 `docs/podman.md` says more under "A refusal of the runtime after the
 start".
 

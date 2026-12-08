@@ -504,7 +504,7 @@ start after it tries them. A source that does not see the probe is not used. Wit
 refused, and the note names the unit settings that hide them
 (`ProtectProc=`, `PrivatePIDs=`, `ProtectControlGroups=`).
 
-**A refusal of the runtime after the start (C146(4), C148, C149, C150).**
+**A refusal of the runtime after the start (C146(4), C148, C149, C150, C151).**
 A refusal that a start found stands until a source of liveness sees a
 container of this Hub's that runs, or until the Hub is started again.
 Nothing else ends it: not an establishment that tested nothing (one from
@@ -512,19 +512,55 @@ the record, with no instance running), and not a try that found nothing
 to test.
 
 The sources are **untried** when a Hub starts from its record with no
-instance running. While they are untried, the kind lets one start
-through at a time, and that start tests them. A start beside it waits
-inside the kind for as long as the first start takes, and then goes on
-by what the first found. When a source saw the first, every start is
-like any other from then on. When none saw it, the refusal begins: the
-first start's container is stopped, and the starts that waited are
-refused with nothing started. When the first decided nothing (its
-container ended before it could be tested), the sources stay untried
-and the next start tests them. So while only containers that end at
-once are started, the starts of the backend go one after the other.
+instance running. They stay untried while only runs are started whose
+containers end before they can be tested. While they are untried, the
+kind starts one container at a time, and tests the sources on it. The
+gate is narrow: it is taken just before a container is started, and
+given back at the verdict on it. What comes before (the working copy,
+the image, the directories, the making of the container) is done beside
+other starts. A start that comes to the gate while another is being
+tested waits there, and then goes on by what the first found. When a
+source saw the first, every start is like any other from then on. When
+none saw it, the refusal begins: the first start's container is
+stopped, and the starts that waited are refused with nothing started.
+When the first decided nothing (its container ended before it could be
+tested), the sources stay untried and the next start tests them. So
+while only containers that end at once are started, their containers
+are started one after the other; the rest of each start is not held.
 The first start is treated as the test of a refusal: its run waits
 again with its attempt unused, and an instance's container is removed
 and its start is no crash.
+
+The wait at the gate is at most 15 seconds. A start that waited that
+long is refused with `backend.runtime_refused`, as a start under a
+standing refusal is: the container it had made, which never started,
+is deleted, and nothing is left. No refusal stands for it. A run so
+refused waits again with its attempt unused, and the Hub asks for its
+start again at once. An instance's start so refused is no crash: it is
+treated like a start a backend refused before it made anything, so the
+candidate of a deployment fails with this code, and those who wait for
+a page are told it and the next start is asked a moment later. The
+wait counts against the instance's `startup_timeout` like the rest of
+its start: with the default of 2 minutes the wait never reaches it, and
+a `startup_timeout` of less than about 15 seconds can still end such a
+start as `instance.readiness_timeout`. While a run's start waits, the
+run is shown as `running`, since the Hub stores that before it asks the
+backend. A stop of the backend waits for the starts under way, and so
+for at most this wait more.
+
+A run stored as `running` whose start had not come as far as its
+container is not lost with the Hub. The kind writes a note of a run
+before it makes anything for it, and removes the note only when the Hub
+asks for the run's removal, which it does after the run's end is
+stored. So a run of which the next Hub finds neither a note nor a
+container was not started: the Hub queues it again with its attempt
+unused, and does not end it as `run.lost`. This is so on `podman` only;
+on the other kinds such a run is lost as before, because a unit that
+ran and was cleaned away cannot be told from none. One case is run
+again that was lost before: a start that failed after its container
+had run for a moment, where the Hub stopped before it stored the
+failure. The kind had deleted the container and then the note, so
+nothing of the run was left.
 
 A start that was already past this gate when the sources were tried
 anew, and whose container starts after another start found the refusal,
@@ -566,9 +602,9 @@ A test start runs the beginning of what it starts. A run that is the
 test has its command started, and is stopped after at most a few
 seconds when no source sees it. What its script did until then is done:
 a file written to the space's data, a request sent. The Hub does not
-take the same run as the test at each try when another waits: the test
-goes to a run of another space, or of another variant of the space,
-and comes back to the first only when no other waits. Runs of one
+take the same run as the test at each try when another waits: each
+waiting space and variant has its turn, and the test goes to the one
+whose turn was longest ago. Runs of one
 variant keep their order, so one job with one variant has its oldest
 waiting run as the test each time. The event `run.started` is written
 at each start, so it repeats for a run that was the test and waited
@@ -576,14 +612,17 @@ again; the run's `attempt` in it stays the same.
 
 What a test start left does not cost its run. The Hub stores that the
 run waits again, and then removes what the start made, in one try. The
-run is not started again before that try has answered. When the removal
+run is not started again before that try has answered, failed, or run
+out of its time of 60 seconds; a removal that never answers does not
+keep the run from starting. When the removal
 failed, or the Hub stopped before it, the run's next start removes the
 stopped container and the kind's note of it first, and then starts as
 the run's first start would. While that removal fails, the start is
 answered as busy and asked again, for up to 10 minutes; the run is not
 answered that its id is in use. A removal that still fails after that
-ends the run as any start that stays busy ends: `run.lost`, tried again
-under the job's `retries`.
+does not lose the run: it is queued again with its attempt unused, and
+its start is asked again in the same way. The Hub's log names the cause
+at each try, as a warning.
 
 A build is not under this refusal. The step that started a build's
 container waits for it through Podman's API and under a time limit, and
