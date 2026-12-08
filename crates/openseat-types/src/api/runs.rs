@@ -274,7 +274,9 @@ pub struct Run {
     pub requested_by: Option<String>,
     pub state: RunState,
     pub exit_code: Option<i32>,
-    /// Why it did not succeed: a `run.*` code.
+    /// Why it did not succeed: a `run.*` code, or the code of what kept
+    /// it from starting. On a run that is `queued`, why it waits: only
+    /// `backend.runtime_refused`, while its backend refuses its runtime.
     pub reason: Option<ErrorCode>,
     /// One sentence for a person, when there is a reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -84,8 +84,13 @@ pub(crate) struct Jobs {
     /// reads the state again, and `admin status` names them meanwhile.
     unknown: Mutex<BTreeMap<RunId, Uncancelled>>,
     /// Waiting runs held because their backend refuses its runtime, each
-    /// said once in the log (C148(2)).
-    held_on_refusal: Mutex<HashSet<RunId>>,
+    /// with the refusal: said once in the log (C148(2)), and shown as the
+    /// reason of the wait where the run is shown (C149(4)).
+    held_on_refusal: Mutex<HashMap<RunId, String>>,
+    /// Runs let through as the test of a refusal of the runtime, each with
+    /// its backend, until this process no longer carries them (C149(1)):
+    /// one per backend at a time.
+    testing: Mutex<HashMap<RunId, String>>,
     pub index: OutputIndex,
     /// Held from reading what a space serves to remembering it, so that
     /// of two refreshes the one that read last also writes last.
@@ -111,7 +116,8 @@ impl Jobs {
             swept_to: Mutex::new(None),
             uncancelled: Mutex::new(BTreeMap::new()),
             unknown: Mutex::new(BTreeMap::new()),
-            held_on_refusal: Mutex::new(HashSet::new()),
+            held_on_refusal: Mutex::new(HashMap::new()),
+            testing: Mutex::new(HashMap::new()),
             index: OutputIndex::default(),
             refresh: tokio::sync::Mutex::new(()),
         }
@@ -285,10 +291,12 @@ struct Ending {
     /// not start while the first may still go.
     given_up: bool,
     /// The run ends with a refusal's code and is tried again under the
-    /// job's retries all the same: its backend's kind refused its runtime
-    /// after it started and stopped it (C146(4)), tried again once the
-    /// backend is established again, or the kind refused it before it made
-    /// anything, for a passing state of the host (C147(1)).
+    /// job's retries all the same, with an attempt used: its backend's
+    /// kind refused its runtime after it started and stopped it (C146(4)),
+    /// tried again once the refusal has ended, or the kind refused it
+    /// before it made anything, for a passing state of the host (C147(1)).
+    /// A run refused because a refusal of the runtime stands does not end
+    /// at all: it waits again (C149(1), C149(2)).
     retried_on_refusal: bool,
 }
 
@@ -308,6 +316,16 @@ impl Ending {
             retried_on_refusal: false,
         }
     }
+}
+
+/// How the task that carried a run left it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Carried {
+    /// The run is over, or left to the next Hub.
+    Over,
+    /// The run is `queued` again: its start left nothing started
+    /// (C149(1), C149(2)).
+    WaitsAgain,
 }
 
 /// Whether a run that ended as `run` is tried again: it failed or was
@@ -1473,6 +1491,13 @@ impl<S: Store + 'static> Deployer<S> {
         }
     }
 
+    /// Why the waiting run `id` is held, when it is held because its
+    /// backend refuses its runtime (C149(4)): the refusal, for those who
+    /// are shown the run. `None` for a run that is not so held.
+    pub fn held_by_refusal(&self, id: RunId) -> Option<String> {
+        locked(&self.inner.jobs.held_on_refusal).get(&id).cloned()
+    }
+
     /// The runs going on a stopped backend that could not be cancelled
     /// yet, one sentence each, for `admin status`.
     pub fn uncancelled_runs(&self) -> Vec<String> {
@@ -1543,8 +1568,14 @@ impl<S: Store + 'static> Deployer<S> {
             .filter(|run| run.state == RunState::Queued)
             .filter(|run| run.not_before.is_none_or(|at| at <= now))
             .collect();
-        // A run said held that no longer waits is forgotten.
-        locked(&inner.jobs.held_on_refusal).retain(|id| waiting.iter().any(|run| run.id == *id));
+        // A run said held that no longer waits is forgotten, unless it
+        // is the test of the refusal now and may wait again (C149(1)).
+        {
+            let testing = locked(&inner.jobs.testing);
+            locked(&inner.jobs.held_on_refusal).retain(|id, _| {
+                testing.contains_key(id) || waiting.iter().any(|run| run.id == *id)
+            });
+        }
         // A refresh waits while a deployment of its space is under way:
         // the owner's token is withheld meanwhile, and the refresh of the
         // deployment that queued it would render without it. The
@@ -1580,6 +1611,9 @@ impl<S: Store + 'static> Deployer<S> {
         // starts before it, so that small runs cannot starve a large one.
         // Runs on another budget are not held up by it.
         let mut full: HashSet<Budget> = HashSet::new();
+        // The backends that refuse their runtime and for which this pass
+        // chose the one run that is the test (C149(1)).
+        let mut tested: HashSet<String> = HashSet::new();
         loop {
             if total >= usize::try_from(limits.concurrent).unwrap_or(usize::MAX) {
                 return;
@@ -1600,6 +1634,7 @@ impl<S: Store + 'static> Deployer<S> {
                 // The oldest waiting run of the space that has room: a run
                 // of one variant does not hold up another's (C6).
                 let mut chosen = None;
+                let mut test_of: Option<String> = None;
                 let mut held: HashSet<String> = HashSet::new();
                 let mut gone = false;
                 for at in 0..waiting.len() {
@@ -1684,26 +1719,42 @@ impl<S: Store + 'static> Deployer<S> {
                         continue;
                     }
                     // A run waits, queued, while the backend of its
-                    // version refuses the runtime of every run, the first
-                    // attempt as much as a retry: it is not started there
-                    // until the backend is established again (C146(4),
-                    // C148(1)). Later runs of its variant wait behind it.
-                    // Each run so held is said once (C148(2)).
-                    if let Ok(Some(why)) =
-                        inner.backends.runtime_refusal(budget_of(&context.version))
-                    {
-                        if locked(&inner.jobs.held_on_refusal).insert(run.id) {
-                            tracing::warn!(
-                                run = %run.id,
-                                space = %run.space_id,
-                                "a run waits, queued, while its backend refuses its runtime; it \
-                                 starts once the backend is established again: {why}"
-                            );
+                    // version refuses its runtime, the first attempt as
+                    // much as a retry (C146(4), C148(1)). Later runs of
+                    // its variant wait behind it. Each run so held is said
+                    // once (C148(2)). One run at a time is let through
+                    // when the backend's kind offers a start as the test
+                    // of the refusal (C149(1)). A render of a deployment
+                    // or of a rollback is not held: the kind refuses it,
+                    // and its deployment fails at once (C149(4)).
+                    let on = budget_of(&context.version);
+                    let render = matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback);
+                    let mut as_test = false;
+                    if !render && let Ok(Some(why)) = inner.backends.runtime_refusal(on) {
+                        as_test = room
+                            && !tested.contains(on)
+                            && !locked(&inner.jobs.testing).values().any(|b| b == on)
+                            && inner.backends.runtime_test(on).unwrap_or(false);
+                        if !as_test {
+                            if locked(&inner.jobs.held_on_refusal)
+                                .insert(run.id, why.clone())
+                                .is_none()
+                            {
+                                tracing::warn!(
+                                    run = %run.id,
+                                    space = %run.space_id,
+                                    "a run waits, queued, while its backend refuses its \
+                                     runtime; it starts once the refusal has ended: {why}"
+                                );
+                            }
+                            held.insert(run.variant.clone());
+                            continue;
                         }
-                        held.insert(run.variant.clone());
-                        continue;
                     }
                     if room {
+                        if as_test {
+                            test_of = Some(on.to_owned());
+                        }
                         chosen = Some((at, context));
                         break;
                     }
@@ -1726,6 +1777,9 @@ impl<S: Store + 'static> Deployer<S> {
                 if full.contains(&budget) {
                     continue;
                 }
+                if let Some(on) = &test_of {
+                    tested.insert(on.clone());
+                }
                 let Some(reservation) = inner.dispatcher.reserve_run(
                     budget_of(&context.version),
                     context.settings.memory.as_bytes(),
@@ -1742,6 +1796,15 @@ impl<S: Store + 'static> Deployer<S> {
                 next.time_limit = Some(millis(context.settings.run_timeout.as_std()));
                 match inner.store.update_run(&next, RunState::Queued).await {
                     Ok(stored) => {
+                        if let Some(on) = test_of {
+                            tracing::info!(
+                                run = %stored.id,
+                                backend = %on,
+                                "the run is started as the test of its backend's refusal of \
+                                 its runtime; the other runs of the backend wait"
+                            );
+                            locked(&inner.jobs.testing).insert(stored.id, on);
+                        }
                         total += 1;
                         *going.entry(space).or_default() += 1;
                         *going_of.entry((space, stored.variant.clone())).or_default() += 1;
@@ -1777,7 +1840,17 @@ impl<S: Store + 'static> Deployer<S> {
                 let deployer = deployer.clone();
                 tokio::spawn(async move { deployer.carry(run, fresh).await })
             };
-            if worker.await.is_err() {
+            let carried = worker.await;
+            locked(&deployer.inner.jobs.testing).remove(&id);
+            // The run waits again (C149(1), C149(2)): it is not over, and
+            // those who wait for its end go on waiting.
+            if matches!(carried, Ok(Carried::WaitsAgain)) {
+                drop(reservation);
+                locked(&deployer.inner.jobs.watched).remove(&id);
+                deployer.inner.jobs.wake.notify_one();
+                return;
+            }
+            if carried.is_err() {
                 // The task broke off. The run must still end, or its
                 // space could wait for it for ever.
                 let _ = deployer
@@ -1803,8 +1876,44 @@ impl<S: Store + 'static> Deployer<S> {
             .is_ok_and(|row| row.reason == Some(ErrorCode::RunCancelled))
     }
 
+    /// Puts a run back to `queued` whose start its backend's kind refused
+    /// because it refuses its runtime, and that left nothing started
+    /// (C149(1), C149(2)): the run keeps its attempt, and waits like the
+    /// other runs of the backend. `false` when the run was cancelled or
+    /// ended meanwhile, or the store did not take the change: the caller
+    /// then ends it.
+    async fn wait_again(&self, run: &Run) -> bool {
+        let inner = &self.inner;
+        for _ in 0..CAS_ATTEMPTS {
+            let Ok(row) = self.run(run.id).await else {
+                return false;
+            };
+            if row.state != RunState::Running || row.reason == Some(ErrorCode::RunCancelled) {
+                return false;
+            }
+            let mut back = row;
+            back.state = RunState::Queued;
+            back.updated_at = self.now();
+            back.started_at = None;
+            back.instance_id = None;
+            back.time_limit = None;
+            match inner.store.update_run(&back, RunState::Running).await {
+                Ok(_) => return true,
+                Err(StoreError::Conflict) => {}
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
     /// Starts a run, if it is fresh, waits for it to end and records how.
-    async fn carry(&self, run: Run, fresh: bool) {
+    async fn carry(&self, run: Run, fresh: bool) -> Carried {
+        self.carry_inner(run, fresh).await.unwrap_or(Carried::Over)
+    }
+
+    /// As [`Deployer::carry`]; `None` where the run is over, or left to
+    /// the next Hub.
+    async fn carry_inner(&self, run: Run, fresh: bool) -> Option<Carried> {
         let inner = &self.inner;
         let Some(instance_id) = run.instance_id.clone() else {
             let _ = self
@@ -1813,7 +1922,7 @@ impl<S: Store + 'static> Deployer<S> {
                     Ending::failed(ErrorCode::RunLost, "the run has no unit to look for"),
                 )
                 .await;
-            return;
+            return None;
         };
         let target = RunRef {
             run_id: run.id,
@@ -1829,7 +1938,7 @@ impl<S: Store + 'static> Deployer<S> {
                 Ok(context) => break Ok(context),
                 // A store that closes as the Hub stops is no reason to end
                 // the run: the next Hub takes it up (C136(2)).
-                Err(_) if inner.jobs.released() => return,
+                Err(_) if inner.jobs.released() => return None,
                 Err(ContextError::Unread(error)) => {
                     if !said {
                         said = true;
@@ -1842,7 +1951,7 @@ impl<S: Store + 'static> Deployer<S> {
                     }
                     inner.clock.sleep(inner.config.runs.poll).await;
                     if inner.jobs.released() {
-                        return;
+                        return None;
                     }
                 }
                 Err(ContextError::Definite(error)) => break Err(error),
@@ -1867,7 +1976,7 @@ impl<S: Store + 'static> Deployer<S> {
                 {
                     self.remove_run(&target).await;
                 }
-                return;
+                return None;
             }
         };
         // A run cancelled before its start is not started.
@@ -1879,7 +1988,7 @@ impl<S: Store + 'static> Deployer<S> {
             if self.conclude(&run, &context, ending, None).await {
                 self.remove_run(&target).await;
             }
-            return;
+            return None;
         }
         let started = if fresh {
             match self.launch(&run, &target, &context).await {
@@ -1905,7 +2014,7 @@ impl<S: Store + 'static> Deployer<S> {
             // nothing, whatever the start answered (C136(2)): the run is
             // `running` in the store, and the next Hub takes it up.
             if inner.jobs.released() {
-                return;
+                return None;
             }
             // The run started, and was stopped because its backend was
             // stopped meanwhile (C59): nothing of it runs. Its end is
@@ -1918,7 +2027,7 @@ impl<S: Store + 'static> Deployer<S> {
                 if self.conclude(&run, &context, ending, None).await {
                     self.remove_run(&target).await;
                 }
-                return;
+                return None;
             }
             // The run started, and its backend's kind then refused its
             // runtime and stopped it (C146(4)): it has run, so it is
@@ -1926,6 +2035,31 @@ impl<S: Store + 'static> Deployer<S> {
             // refusal's own code, and only then is it removed; it is tried
             // again under the job's retries, which wait while the refusal
             // stands.
+            // A refusal of the runtime that stands left nothing started,
+            // and the run of a schedule, of the API or of a retry waits
+            // for the backend with its attempt unused: one the scheduler
+            // chose before it knew of the refusal (C149(2)), and the one
+            // let through as the test of the refusal that no source of
+            // liveness saw (C149(1)), which is removed first. A render of
+            // a deployment or of a rollback ends with the refusal
+            // (C149(4)), below.
+            let render = matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback);
+            let test = openseat_exec::error::test_start_refused(&error);
+            if !render
+                && (test || openseat_exec::error::refused_for_runtime(&error))
+                && self.wait_again(&run).await
+            {
+                tracing::info!(
+                    run = %run.id,
+                    "the run's start was refused and left nothing started; the run waits \
+                     again, with its attempt unused: {}",
+                    error.message
+                );
+                if test {
+                    self.remove_run(&target).await;
+                }
+                return Some(Carried::WaitsAgain);
+            }
             if openseat_exec::error::started_and_refused(&error) {
                 let ending = Ending {
                     retried_on_refusal: true,
@@ -1937,7 +2071,7 @@ impl<S: Store + 'static> Deployer<S> {
                 if self.conclude(&run, &context, ending, None).await {
                     self.remove_run(&target).await;
                 }
-                return;
+                return None;
             }
             // The unit may exist though the start reported an error, as
             // when the helper made it but its answer did not arrive in
@@ -1993,7 +2127,7 @@ impl<S: Store + 'static> Deployer<S> {
             if self.conclude(&run, &context, ending, None).await && !refused {
                 self.remove_run(&target).await;
             }
-            return;
+            return None;
         }
 
         // The unit ends the run at its time limit; this only looks, and
@@ -2033,7 +2167,7 @@ impl<S: Store + 'static> Deployer<S> {
                             error.message
                         );
                         self.give_up(&run, &target, &context, why).await;
-                        return;
+                        return None;
                     }
                 }
                 // The backend was reached and could not find out, long
@@ -2057,7 +2191,7 @@ impl<S: Store + 'static> Deployer<S> {
                             error.message
                         );
                         self.give_up(&run, &target, &context, why).await;
-                        return;
+                        return None;
                     }
                 }
                 // The backend could not find out, or cannot be asked
@@ -2068,7 +2202,7 @@ impl<S: Store + 'static> Deployer<S> {
             }
             // A Hub that let go of its runs stops none (C136(2)).
             if inner.jobs.released() {
-                return;
+                return None;
             }
             // A cancellation that arrived before the unit existed found
             // nothing to stop (M3 of the second review): the row says
@@ -2079,7 +2213,7 @@ impl<S: Store + 'static> Deployer<S> {
                 // read can find a cancel recorded after the Hub let go of
                 // its runs, which the next Hub carries out (C136(2)).
                 if inner.jobs.released() {
-                    return;
+                    return None;
                 }
                 let _ = inner
                     .backends
@@ -2091,7 +2225,7 @@ impl<S: Store + 'static> Deployer<S> {
                 // The Hub may have let go of its runs while the cancel
                 // was read or the unit stopped.
                 if inner.jobs.released() {
-                    return;
+                    return None;
                 }
                 // Again at each look until the run is no longer going.
                 let _ = inner
@@ -2101,13 +2235,13 @@ impl<S: Store + 'static> Deployer<S> {
             }
             inner.clock.sleep(inner.config.runs.poll).await;
             if inner.jobs.released.load(Ordering::SeqCst) {
-                return;
+                return None;
             }
         };
         // A Hub that let go of its runs records and removes nothing: the
         // next Hub reads the same end (C136(2)).
         if inner.jobs.released() {
-            return;
+            return None;
         }
         // Nothing writes to the log any more. A run that ended by itself
         // with a log over the limit keeps its end; its log is cut too.
@@ -2135,7 +2269,7 @@ impl<S: Store + 'static> Deployer<S> {
             // A fault of finishing is the Hub's, and is tried again (R3).
             match self.finish_kept(&run, &target, &log).await {
                 Kept::Finished(finished) => Ok(finished),
-                Kept::Released => return,
+                Kept::Released => return None,
                 Kept::Cancelled => {
                     cancelled = true;
                     keep = false;
@@ -2218,6 +2352,7 @@ impl<S: Store + 'static> Deployer<S> {
         if self.conclude(&run, &context, ending, output).await {
             self.remove_run(&target).await;
         }
+        None
     }
 
     /// Finishes a run whose output is to be kept (R3). An error of the

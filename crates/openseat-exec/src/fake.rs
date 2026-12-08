@@ -60,9 +60,13 @@ pub enum RunBehaviour {
     /// The run's unit starts, the kind's check after the start refuses the
     /// runtime with this reason, and the kind stops the unit (C146(4)):
     /// `start_run` answers the refusal marked as such, the run is held
-    /// ended by the stop, and the refusal stands until the next `establish`
-    /// that succeeds.
+    /// ended by the stop, and the refusal stands until a test start is
+    /// seen (C149).
     StartedThenRefused(String),
+    /// The kind refuses its runtime with this reason from now on, and
+    /// refuses this start for it before anything is made (C149(2)): a
+    /// start the Hub chose before it knew of the refusal.
+    RefusedNotStarted(String),
 }
 
 impl RunBehaviour {
@@ -149,7 +153,7 @@ pub enum Call {
     StartRun {
         run: RunId,
     },
-    /// `retry_runtime` (C148(2)).
+    /// `retry_runtime` (C148(2), C149(1)).
     RetryRuntime,
     StopRun {
         run: RunId,
@@ -241,9 +245,14 @@ struct Inner {
     capabilities: Capabilities,
     /// Set: `establish` fails with it, leaving every protection pending.
     establish_error: Option<Error>,
-    /// A refusal of the runtime that stands until the next successful
-    /// `establish` ([`Backend::runtime_refusal`]).
+    /// A refusal of the runtime that stands until a test start is seen
+    /// ([`Backend::runtime_refusal`], C149).
     runtime_refusal: Option<String>,
+    /// The next start is let through as the test of the refusal
+    /// ([`Backend::runtime_test`]).
+    runtime_test: bool,
+    /// Whether the check sees a test start.
+    runtime_sees: bool,
     /// Declarations that replace the current ones once this many more
     /// reads have answered with the current ones.
     flip: Option<(usize, Capabilities)>,
@@ -454,6 +463,8 @@ impl FakeBackend {
                 environments: None,
                 establish_error: None,
                 runtime_refusal: None,
+                runtime_test: false,
+                runtime_sees: false,
                 flip: None,
             })),
         }
@@ -534,10 +545,20 @@ impl FakeBackend {
     }
 
     /// The refusal of the runtime the backend answers from now on, as a
-    /// kind whose check after a start refused it (C146(4)): it stands
-    /// until the next `establish` that succeeds.
+    /// kind whose check after a start refused it (C146(4)). As the
+    /// `podman` kind's, it stands until a start let through as its test
+    /// is seen (C149): `retry_runtime` lets one start through, and
+    /// [`Self::set_runtime_sees`] says whether the check sees it.
     pub fn set_runtime_refusal(&self, refusal: Option<&str>) {
-        self.lock().runtime_refusal = refusal.map(str::to_owned);
+        let mut inner = self.lock();
+        inner.runtime_refusal = refusal.map(str::to_owned);
+        inner.runtime_test = false;
+    }
+
+    /// Whether the check sees a start let through as the test of a
+    /// refusal of the runtime (it does not, by default).
+    pub fn set_runtime_sees(&self, sees: bool) {
+        self.lock().runtime_sees = sees;
     }
 
     /// Whether the three operations of a move are implemented (they are
@@ -1273,12 +1294,27 @@ impl Backend for FakeBackend {
             instance: spec.instance_id.clone(),
         });
         // As the `podman` kind's: a refusal of its runtime that stands is
-        // made before anything was started (C148(1)).
-        if let Some(why) = &inner.runtime_refusal {
-            return Err(crate::error::mark_not_started(Error::new(
-                ErrorCode::BackendRuntimeRefused,
-                why.clone(),
-            )));
+        // made before anything was started (C148(1)), but for the one
+        // start let through as its test (C149(1)), whose container is
+        // removed when it is not seen.
+        if let Some(why) = inner.runtime_refusal.clone() {
+            let test = std::mem::take(&mut inner.runtime_test);
+            if test && inner.runtime_sees {
+                inner.runtime_refusal = None;
+            } else {
+                let what = if test {
+                    format!(
+                        "{why}; the instance's container had started, and was stopped and \
+                         removed"
+                    )
+                } else {
+                    why
+                };
+                return Err(crate::error::mark_runtime_refused(Error::new(
+                    ErrorCode::BackendRuntimeRefused,
+                    what,
+                )));
+            }
         }
         if inner.instances.contains_key(&spec.instance_id) {
             return Err(Error::new(
@@ -1525,11 +1561,39 @@ impl Backend for FakeBackend {
         }
         let mut inner = self.lock();
         inner.calls.push(Call::StartRun { run: spec.run_id });
-        if let Some(why) = &inner.runtime_refusal {
-            return Err(crate::error::mark_not_started(Error::new(
-                ErrorCode::BackendRuntimeRefused,
-                why.clone(),
-            )));
+        if let Some(why) = inner.runtime_refusal.clone() {
+            let test = std::mem::take(&mut inner.runtime_test);
+            if test && inner.runtime_sees {
+                inner.runtime_refusal = None;
+            } else if test {
+                // The test start that is not seen: started, and stopped
+                // by the kind (C149(1)).
+                inner.started_runs.push(spec.clone());
+                inner.runs.insert(
+                    spec.run_id,
+                    FakeRun {
+                        spec,
+                        status: RunStatus::Ended {
+                            end: RunEnd::Stopped,
+                            exit_code: None,
+                        },
+                        output: FakeOutput::Files(Vec::new()),
+                        finished: None,
+                    },
+                );
+                return Err(crate::error::mark_test_refused(
+                    Error::new(
+                        ErrorCode::BackendRuntimeRefused,
+                        format!("{why}; the run had started, and was stopped"),
+                    ),
+                    "fake",
+                ));
+            } else {
+                return Err(crate::error::mark_runtime_refused(Error::new(
+                    ErrorCode::BackendRuntimeRefused,
+                    why,
+                )));
+            }
         }
         if inner.runs.contains_key(&spec.run_id) {
             return Err(Error::new(
@@ -1543,6 +1607,14 @@ impl Backend for FakeBackend {
             .unwrap_or_else(|| inner.run_behaviour.clone());
         let (status, output) = match behaviour {
             RunBehaviour::StartFails(error) => return Err(error),
+            RunBehaviour::RefusedNotStarted(why) => {
+                inner.runtime_refusal = Some(why.clone());
+                inner.runtime_test = false;
+                return Err(crate::error::mark_runtime_refused(Error::new(
+                    ErrorCode::BackendRuntimeRefused,
+                    why,
+                )));
+            }
             RunBehaviour::StartedThenRefused(why) => {
                 inner.runtime_refusal = Some(why.clone());
                 inner.started_runs.push(spec.clone());
@@ -1621,13 +1693,20 @@ impl Backend for FakeBackend {
         self.lock().runtime_refusal.clone()
     }
 
-    /// The check is made again, and sees: the refusal ends, as with
-    /// `establish`.
+    /// As the `podman` kind's with nothing running: the refusal stands,
+    /// and the next start is let through as its test (C149(1)).
     async fn retry_runtime(&self) -> Result<()> {
         let mut inner = self.lock();
         inner.calls.push(Call::RetryRuntime);
-        inner.runtime_refusal = None;
+        if inner.runtime_refusal.is_some() {
+            inner.runtime_test = true;
+        }
         Ok(())
+    }
+
+    fn runtime_test(&self) -> bool {
+        let inner = self.lock();
+        inner.runtime_refusal.is_some() && inner.runtime_test
     }
 
     async fn stop_run(&self, run: &RunRef, _grace: Duration) -> Result<()> {
@@ -1971,7 +2050,6 @@ impl Backend for FakeBackend {
             inner.capabilities = caps;
             return Err(error);
         }
-        inner.runtime_refusal = None;
         Ok(inner.capabilities.clone())
     }
 

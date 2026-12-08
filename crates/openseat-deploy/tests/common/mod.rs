@@ -311,6 +311,9 @@ impl Backend for Scripted {
     async fn retry_runtime(&self) -> Result<()> {
         Backend::retry_runtime(&self.fake).await
     }
+    fn runtime_test(&self) -> bool {
+        Backend::runtime_test(&self.fake)
+    }
     async fn stop_run(&self, run: &RunRef, grace: Duration) -> Result<()> {
         Backend::stop_run(&self.fake, run, grace).await
     }

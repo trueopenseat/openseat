@@ -202,36 +202,53 @@ async fn a_start_a_kind_refused_before_it_made_anything_is_no_crash() {
     assert!(h.live(app.space).is_empty());
 }
 
-/// C148(1): while the backend's kind refuses its runtime, a start it
-/// refuses on that ground made nothing: no crash at start, no crash-loop
-/// count, and the candidate fails with the refusal's own code. Once the
-/// backend is established again, the same space starts. Mutation caught:
-/// the standing refusal unmarked (each start then counts as
-/// `instance.exited_at_start`).
+/// C148(1), C149(1): while the backend's kind refuses its runtime, a
+/// start it refuses on that ground made nothing: no crash at start, no
+/// crash-loop count, and the candidate fails with the refusal's own code.
+/// So does the start let through as the test of the refusal when it is not
+/// seen: its container was stopped and removed. Once a test start is
+/// seen, the same space starts. Mutation caught: the refusal unmarked
+/// (each start then counts as `instance.exited_at_start`).
 #[tokio::test]
 async fn a_start_refused_while_the_runtime_is_refused_is_no_crash() {
     let h = Hub::new();
     let app = App::request();
     h.fake
         .set_runtime_refusal(Some("no source of liveness sees the containers"));
-    let change = h.d.set_spec(app.space, app.spec("h1"), Gate::Deploy);
-    h.settle().await;
-    let failure = change.wait().await.unwrap_err();
-    assert_eq!(
-        failure.code,
-        ErrorCode::BackendRuntimeRefused,
-        "{failure:?}"
-    );
-    assert_ne!(failure.reason, Some(ErrorCode::InstanceExitedAtStart));
-    assert!(h.events.of("instance.crashed").is_empty());
-    assert!(h.events.of("space.crash_loop").is_empty());
-    assert!(h.live(app.space).is_empty());
+    for (bundle, test) in [("h1", false), ("h2", true)] {
+        if test {
+            openseat_exec::Backend::retry_runtime(&h.fake)
+                .await
+                .unwrap();
+        }
+        let change = h.d.set_spec(app.space, app.spec(bundle), Gate::Deploy);
+        h.settle().await;
+        let failure = change.wait().await.unwrap_err();
+        assert_eq!(
+            failure.code,
+            ErrorCode::BackendRuntimeRefused,
+            "{failure:?}"
+        );
+        assert_ne!(failure.reason, Some(ErrorCode::InstanceExitedAtStart));
+        assert!(h.events.of("instance.crashed").is_empty());
+        assert!(h.events.of("space.crash_loop").is_empty());
+        assert!(h.live(app.space).is_empty());
+        assert!(openseat_exec::Backend::runtime_refusal(&h.fake).is_some());
+    }
 
+    // An establishment does not end the refusal; a test start that is
+    // seen does.
     openseat_exec::Backend::establish(&h.fake).await.unwrap();
-    let change = h.d.set_spec(app.space, app.spec("h2"), Gate::Deploy);
+    assert!(openseat_exec::Backend::runtime_refusal(&h.fake).is_some());
+    h.fake.set_runtime_sees(true);
+    openseat_exec::Backend::retry_runtime(&h.fake)
+        .await
+        .unwrap();
+    let change = h.d.set_spec(app.space, app.spec("h3"), Gate::Deploy);
     h.settle().await;
     change.wait().await.unwrap();
     assert_eq!(h.in_state(app.space, InstanceState::Ready).len(), 1);
+    assert!(openseat_exec::Backend::runtime_refusal(&h.fake).is_none());
 }
 
 #[tokio::test]

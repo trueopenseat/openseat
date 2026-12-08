@@ -1187,21 +1187,37 @@ pub trait Backend: Send + Sync + 'static {
     /// gone, to say whether a Hub stopped before it asked for the start.
     fn run_was_started(&self, run: &RunRef) -> impl Future<Output = Option<bool>> + Send;
 
-    /// Why this backend refuses the runtime of every run from now on,
-    /// until it is established again: a refusal its own check made after
-    /// it was established, such as one made on a container it had started
-    /// (C146(4)). `None` while no such refusal stands, and from a kind
-    /// whose checks refuse nothing once it is established. The Hub starts
-    /// no retry on the backend while it is `Some`.
+    /// Why this backend refuses the runtime of every start from now on:
+    /// a refusal its own check made after it was established, such as one
+    /// made on a container it had started (C146(4)). It stands until the
+    /// check sees a start (C149). `None` while no such refusal stands, and
+    /// from a kind whose checks refuse nothing once it is established.
+    /// While it is `Some`, the Hub holds the runs of the backend that
+    /// wait, except the one it lets through as the test
+    /// ([`Self::runtime_test`]).
     fn runtime_refusal(&self) -> Option<String>;
 
-    /// Tries again the refusal [`Self::runtime_refusal`] names (C148(2)):
-    /// the check that made it is made again, or left for the next start,
-    /// without stopping, removing or changing anything that runs; the Hub
-    /// asks it at the times it would establish the backend again. An
-    /// error says why the refusal still stands. A kind whose checks refuse
-    /// nothing once it is established answers at once.
+    /// Tries again the refusal [`Self::runtime_refusal`] names (C148(2),
+    /// C149(1)), without stopping, removing or changing anything that
+    /// runs; the Hub asks it at the times it would establish the backend
+    /// again. With something of the Hub's running, the check that made the
+    /// refusal is made on it, and ends the refusal when it passes. With
+    /// nothing running, the refusal stands, and the kind lets one start
+    /// through as the test ([`Self::runtime_test`]). An error says why the
+    /// refusal still stands. A kind whose checks refuse nothing once it is
+    /// established answers at once.
     fn retry_runtime(&self) -> impl Future<Output = Result<()>> + Send;
+
+    /// Whether the kind, while it refuses its runtime, lets the next start
+    /// through as the test of the refusal (C149(1)). Only that one start
+    /// is made; every other is refused, marked as one that left nothing
+    /// started ([`crate::error::refused_for_runtime`]). A test start that
+    /// the check sees ends the refusal. One it does not see is stopped,
+    /// and answered as not started (an instance, whose container is
+    /// removed) or with the mark of a test that was stopped (a run,
+    /// [`crate::error::test_start_refused`]). `false` while no refusal
+    /// stands.
+    fn runtime_test(&self) -> bool;
 
     /// Ends a run that is still going: asks, then ends it by force after
     /// the grace period. A run that has ended already is left as it is.
@@ -1354,6 +1370,7 @@ pub trait DynBackend: Send + Sync + 'static {
     fn run_was_started<'a>(&'a self, run: &'a RunRef) -> BoxFuture<'a, Option<bool>>;
     fn runtime_refusal(&self) -> Option<String>;
     fn retry_runtime(&self) -> BoxFuture<'_, Result<()>>;
+    fn runtime_test(&self) -> bool;
     fn stop_run<'a>(&'a self, run: &'a RunRef, grace: Duration) -> BoxFuture<'a, Result<()>>;
     fn finish_run<'a>(
         &'a self,
@@ -1448,6 +1465,9 @@ impl<T: Backend> DynBackend for T {
     }
     fn retry_runtime(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(Backend::retry_runtime(self))
+    }
+    fn runtime_test(&self) -> bool {
+        Backend::runtime_test(self)
     }
     fn stop_run<'a>(&'a self, run: &'a RunRef, grace: Duration) -> BoxFuture<'a, Result<()>> {
         Box::pin(Backend::stop_run(self, run, grace))

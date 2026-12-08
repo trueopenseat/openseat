@@ -506,16 +506,20 @@ async fn probe_until_decided<F, Fut>(
 }
 
 /// Has a backend's kind try again a refusal of its runtime while it
-/// stands (C146(4), C148(2)): a refusal found after the start, such as
-/// sources of liveness a run's container could not show, is not kept
-/// until the Hub restarts. Whether it refuses is looked at every
+/// stands (C146(4), C148(2), C149(1)): a refusal found after the start,
+/// such as sources of liveness a run's container could not show, is not
+/// kept until the Hub restarts. Whether it refuses is looked at every
 /// `delays.unreachable`, as a helper that does not answer is; while it
 /// refuses, the kind tries again at once, then after `delays.undecided`,
 /// doubled each time up to `delays.undecided_max`, as an undecided probe
 /// is. The try stops, removes and changes nothing that runs
 /// ([`openseat_exec::Backend::retry_runtime`]), which a new establishment
-/// of a backend that serves would. The refusal is said once, when it is
-/// first seen, and its end once.
+/// of a backend that serves would. A try does not end the refusal by
+/// itself when nothing of the Hub runs: the kind then lets one start
+/// through as the test, and the refusal ends when that start is seen. The
+/// refusal is said once, when it is first seen, and its end once. One
+/// task per configured backend, started once, for as long as the Hub
+/// runs.
 async fn retry_while_refused<R, F, Fut>(name: String, refusal: R, mut retry: F, delays: ProbeDelays)
 where
     R: Fn() -> Option<String>,
@@ -544,7 +548,8 @@ where
             tracing::warn!(
                 backend = %name,
                 "the backend refuses its runtime and starts nothing: {why}. Its runs wait, \
-                 queued; the refusal is tried again now, and then less often while it stands"
+                 queued; the refusal is tried again now, and then less often while it stands: \
+                 at each try one start is let through as the test"
             );
             refused = true;
         }
@@ -567,7 +572,7 @@ where
 /// protection, so deployments that require it are refused; but it is no
 /// sign of a missing protection either, so the Hub does not stay that way
 /// until it is restarted: the backend is tried again.
-async fn establish_at_start(backends: &Backends, observer: &Arc<crate::safeguards::Observer>) {
+async fn establish_at_start(backends: &Arc<Backends>, observer: &Arc<crate::safeguards::Observer>) {
     // Each backend starts from what its last recorded check decided, so a
     // probe that fails now keeps a protection found missing before.
     for name in backends.names() {
@@ -590,13 +595,14 @@ async fn establish_at_start(backends: &Backends, observer: &Arc<crate::safeguard
             continue;
         };
         {
-            let (seen, backend) = (Arc::clone(&named.backend), Arc::clone(&named.backend));
+            let (seen, asked) = (Arc::clone(backends), Arc::clone(backends));
+            let (of, on) = (name.clone(), name.clone());
             tokio::spawn(retry_while_refused(
                 name.clone(),
-                move || seen.runtime_refusal(),
+                move || seen.runtime_refusal(&of).ok().flatten(),
                 move || {
-                    let backend = Arc::clone(&backend);
-                    async move { backend.retry_runtime().await.map_err(|e| e.message) }
+                    let (asked, on) = (Arc::clone(&asked), on.clone());
+                    async move { asked.retry_runtime(&on).await.map_err(|e| e.message) }
                 },
                 PROBE_DELAYS,
             ));
@@ -1996,20 +2002,23 @@ mod tests {
         assert!(ms(times[4] - times[3]) >= 15, "{times:?}");
     }
 
-    /// [C148(2)] A backend whose kind refuses its runtime has it try the
-    /// refusal again while it stands, at once and then less often, and
-    /// not while it does not. Mutation caught: no try after the start (the
-    /// refusal stayed until a restart).
-    #[tokio::test]
+    /// [C148(2), C149(7)] A backend whose kind refuses its runtime has it
+    /// try the refusal again while it stands, at once and then less often
+    /// up to the longest wait, whatever a try answers, and not while it
+    /// does not refuse. On the test clock: the times are exact. Mutations
+    /// caught: no try after the start (the refusal stayed until a
+    /// restart); the tries stopped at the first that answered without an
+    /// error though the refusal stood.
+    #[tokio::test(start_paused = true)]
     async fn a_refusal_of_the_runtime_is_tried_again_until_it_ends() {
         let refusal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let times = Arc::new(Mutex::new(Vec::new()));
         let delays = ProbeDelays {
-            unreachable: Duration::from_millis(15),
-            undecided: Duration::from_millis(30),
-            undecided_max: Duration::from_millis(60),
+            unreachable: Duration::from_secs(30),
+            undecided: Duration::from_secs(10),
+            undecided_max: Duration::from_secs(40),
         };
-        let begun = Instant::now();
+        let begun = tokio::time::Instant::now();
         let watching = {
             let (seen, cleared, times) = (
                 Arc::clone(&refusal),
@@ -2021,8 +2030,10 @@ mod tests {
                 move || seen.lock().unwrap().clone(),
                 move || {
                     let mut times = times.lock().unwrap();
-                    times.push(begun.elapsed());
-                    // The fourth try finds the sources again.
+                    times.push(begun.elapsed().as_secs());
+                    // The first three tries leave the refusal, as a kind
+                    // with nothing running does; at the fourth, a start
+                    // was seen.
                     if times.len() == 4 {
                         *cleared.lock().unwrap() = None;
                     }
@@ -2031,27 +2042,15 @@ mod tests {
                 delays,
             ))
         };
-        // Not refused: looked at, never tried.
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Not refused: looked at after 30 and 60 seconds, never tried.
+        tokio::time::sleep(Duration::from_secs(80)).await;
         assert!(times.lock().unwrap().is_empty());
-        let refused_at = begun.elapsed();
         *refusal.lock().unwrap() = Some("no source of liveness".to_owned());
-        let waited = Instant::now();
-        while times.lock().unwrap().len() < 4 {
-            assert!(waited.elapsed() < Duration::from_secs(10));
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        // No longer refused: nothing more is asked.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Long after the fourth try: nothing more is asked.
+        tokio::time::sleep(Duration::from_secs(1000)).await;
         watching.abort();
-        let times = times.lock().unwrap().clone();
-        assert_eq!(times.len(), 4, "{times:?}");
-        let ms = |d: Duration| d.as_millis();
-        // The first within a look of the refusal; then 30, 60 and 60.
-        assert!(ms(times[0] - refused_at) < 40, "{times:?}");
-        assert!(ms(times[1] - times[0]) >= 30, "{times:?}");
-        assert!(ms(times[2] - times[1]) >= 60, "{times:?}");
-        assert!(ms(times[3] - times[2]) >= 60, "{times:?}");
+        // At the next look, at 90 seconds; then after 10, 20 and 40.
+        assert_eq!(*times.lock().unwrap(), [90, 100, 120, 160]);
     }
 
     #[tokio::test]

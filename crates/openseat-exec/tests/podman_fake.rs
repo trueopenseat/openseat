@@ -223,6 +223,9 @@ struct Knobs {
     /// A `tag` of this image id answers only after so many milliseconds
     /// (C147(2)).
     tag_delay: Option<(String, u64)>,
+    /// An `untag` of this image id is done and answered only after so
+    /// many milliseconds (C149(5)).
+    untag_delay: Option<(String, u64)>,
     /// A look at this image reference answers what it found only after so
     /// many milliseconds (C148(3)).
     inspect_reply_delay: Option<(String, u64)>,
@@ -299,6 +302,7 @@ impl Default for Knobs {
             create_404_role: None,
             tag_fails: false,
             tag_delay: None,
+            untag_delay: None,
             inspect_reply_delay: None,
             run_inspect_fails_at: 0,
             running_run_inspects: 0,
@@ -934,6 +938,14 @@ impl Fake {
                     if let Some((slow, ms)) = &knobs_now.tag_delay
                         && path.ends_with("/tag")
                         && percent_decode(path.trim_start_matches("/images/")).strip_suffix("/tag")
+                            == Some(slow.as_str())
+                    {
+                        tokio::time::sleep(Duration::from_millis(*ms)).await;
+                    }
+                    if let Some((slow, ms)) = &knobs_now.untag_delay
+                        && path.ends_with("/untag")
+                        && percent_decode(path.trim_start_matches("/images/"))
+                            .strip_suffix("/untag")
                             == Some(slow.as_str())
                     {
                         tokio::time::sleep(Duration::from_millis(*ms)).await;
@@ -3447,24 +3459,8 @@ async fn untested(place: &Place) -> PodmanBackend {
     backend
 }
 
-/// [C146(4)] A run whose container was started before the kind refused
-/// its runtime has run: the kind stops it and keeps what it made for the
-/// Hub, and answers the refusal's own code marked as a run that started
-/// and was stopped. While the refusal stands nothing more starts, refused
-/// before anything is made and marked so (C148(1)); once the kind tried
-/// the refusal again with a source that sees (C148(2)), or the backend is
-/// established again, runs start. Mutations caught: the container deleted
-/// at the refusal (the Hub could then not store the end before the
-/// removal), the mark missing (the Hub records the run lost and gives it
-/// up), the refusal not standing, the standing refusal unmarked.
-#[tokio::test]
-async fn a_run_whose_runtime_is_refused_after_its_start_is_stopped_and_kept() {
-    if as_root() {
-        return;
-    }
-    let place = Place::new();
-    let backend = untested(&place).await;
-    // No source sees the run's container, which runs on.
+/// No source of liveness sees a container from now on.
+fn hide_sources(place: &Place) {
     place.fake.set(|k| {
         k.scopes_hidden = true;
         k.run_exits = None;
@@ -3474,6 +3470,61 @@ async fn a_run_whose_runtime_is_refused_after_its_start_is_stopped_and_kept() {
         .lock()
         .unwrap()
         .insert(i32::try_from(CONMON).unwrap(), Presence::NoSuch);
+}
+
+/// A backend that refuses its runtime: its record taken with nothing
+/// running, and a first run that no source saw, stopped and removed.
+async fn refusing(place: &Place) -> PodmanBackend {
+    let backend = untested(place).await;
+    hide_sources(place);
+    let spec = run_spec(place, &["/bin/sh", "-c", "sleep 600"]);
+    let run = openseat_exec::RunRef {
+        run_id: spec.run_id,
+        instance_id: spec.instance_id.clone(),
+    };
+    let e = backend.start_run(spec).await.unwrap_err();
+    assert!(openseat_exec::error::started_and_refused(&e), "{e}");
+    backend.remove_run(&run).await.unwrap();
+    assert!(backend.runtime_refusal().is_some());
+    assert!(!backend.runtime_test());
+    backend
+}
+
+/// The containers of instances and runs that Podman reports running.
+fn running_of(place: &Place) -> Vec<String> {
+    place
+        .fake
+        .alive_names()
+        .into_iter()
+        .filter(|name| {
+            place
+                .fake
+                .id_of(name)
+                .and_then(|id| place.fake.status_of(&id))
+                .as_deref()
+                == Some("running")
+        })
+        .collect()
+}
+
+/// [C146(4), C148(1)] A run whose container was started before the kind
+/// refused its runtime has run: the kind stops it and keeps what it made
+/// for the Hub, and answers the refusal's own code marked as a run that
+/// started and was stopped. While the refusal stands nothing more starts,
+/// refused before anything is made and marked so. Mutations caught: the
+/// container deleted at the refusal (the Hub could then not store the end
+/// before the removal), the mark missing (the Hub records the run lost
+/// and gives it up), the refusal not standing, the standing refusal
+/// unmarked.
+#[tokio::test]
+async fn a_run_whose_runtime_is_refused_after_its_start_is_stopped_and_kept() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = untested(&place).await;
+    // No source sees the run's container, which runs on.
+    hide_sources(&place);
     let spec = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
     let run = openseat_exec::RunRef {
         run_id: spec.run_id,
@@ -3483,6 +3534,8 @@ async fn a_run_whose_runtime_is_refused_after_its_start_is_stopped_and_kept() {
     let e = backend.start_run(spec).await.unwrap_err();
     assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
     assert!(openseat_exec::error::started_and_refused(&e), "{e}");
+    // The first refusal is not the test of one that stood (C149(1)).
+    assert!(!openseat_exec::error::test_start_refused(&e), "{e}");
     assert!(!openseat_exec::error::refused_before_start(&e), "{e}");
     assert!(e.message.contains("had started, and was stopped"), "{e}");
     // Stopped, not deleted: the Hub stores the end, then removes it.
@@ -3497,7 +3550,7 @@ async fn a_run_whose_runtime_is_refused_after_its_start_is_stopped_and_kept() {
     ));
     // The refusal stands: nothing more starts, and nothing is made.
     let why = backend.runtime_refusal().expect("the refusal stands");
-    assert!(why.contains("established again"), "{why}");
+    assert!(why.contains("starts as a test"), "{why}");
     let containers = place.fake.alive_names().len();
     let other = backend
         .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
@@ -3514,6 +3567,7 @@ async fn a_run_whose_runtime_is_refused_after_its_start_is_stopped_and_kept() {
         openseat_exec::error::refused_before_start(&other),
         "{other}"
     );
+    assert!(openseat_exec::error::refused_for_runtime(&other), "{other}");
     let instance = backend.start(place.spec(Network::Deny)).await.unwrap_err();
     assert_eq!(
         instance.code,
@@ -3528,33 +3582,289 @@ async fn a_run_whose_runtime_is_refused_after_its_start_is_stopped_and_kept() {
     // The Hub removes the stopped run.
     backend.remove_run(&run).await.unwrap();
     assert!(place.fake.id_of(&name).is_none());
-    // Tried again with nothing running (C148(2)): left for the next
-    // start, which tries them on its container; while no source sees, that
-    // run is stopped too, and the refusal stands again.
-    backend.retry_runtime().await.unwrap();
-    assert!(backend.runtime_refusal().is_none());
-    let again = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
-    let again_run = openseat_exec::RunRef {
-        run_id: again.run_id,
-        instance_id: again.instance_id.clone(),
+}
+
+/// [C149(1)] A refusal of the runtime that is tried again with nothing
+/// running stands, however often it is tried: each try starts nothing and
+/// lets exactly one start through as the test. A test run that no source
+/// sees is stopped and kept for the Hub, marked as the test, and the
+/// refusal stands with no further start let through until the next try. A
+/// test run that a source sees ends the refusal. Mutations caught: the
+/// try withdrawing the refusal (every held start then goes through); a
+/// second start let through beside the test; the refusal ended by a test
+/// that was not seen.
+#[tokio::test]
+async fn a_refusal_tried_with_nothing_running_lets_one_start_through_as_the_test() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = refusing(&place).await;
+    let containers = place.fake.alive_names().len();
+    // Several tries with nothing running: the refusal stands, nothing is
+    // started, and one start is offered.
+    for _ in 0..3 {
+        backend.retry_runtime().await.unwrap();
+        assert!(backend.runtime_refusal().is_some());
+        assert!(backend.runtime_test());
+        assert_eq!(place.fake.alive_names().len(), containers);
+    }
+    // The test start, which no source sees.
+    let test = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    let test_run = openseat_exec::RunRef {
+        run_id: test.run_id,
+        instance_id: test.instance_id.clone(),
     };
-    let e = backend.start_run(again).await.unwrap_err();
+    let test_name = container_name(&test.instance_id);
+    let e = backend.start_run(test).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    assert!(openseat_exec::error::test_start_refused(&e), "{e}");
     assert!(openseat_exec::error::started_and_refused(&e), "{e}");
+    let id = place.fake.id_of(&test_name).expect("kept for the Hub");
+    assert_ne!(place.fake.status_of(&id).as_deref(), Some("running"));
+    // The refusal stands, and no second start goes through after the
+    // three tries: there was one test, not three.
     assert!(backend.runtime_refusal().is_some());
-    backend.remove_run(&again_run).await.unwrap();
-    // Tried again once a source sees: runs start, with no new
-    // establishment, and the refusal is gone.
+    assert!(!backend.runtime_test());
+    let made = place.fake.alive_names().len();
+    let held = backend
+        .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
+        .await
+        .unwrap_err();
+    assert!(openseat_exec::error::refused_for_runtime(&held), "{held}");
+    assert_eq!(place.fake.alive_names().len(), made);
+    backend.remove_run(&test_run).await.unwrap();
+    assert!(running_of(&place).is_empty(), "{:?}", running_of(&place));
+
+    // A source sees again. The refusal still stands until a start is
+    // seen: a try with nothing running proves nothing.
     place.fake.set(|k| k.scopes_hidden = false);
     backend.retry_runtime().await.unwrap();
+    assert!(backend.runtime_refusal().is_some());
+    assert!(backend.runtime_test());
+    backend
+        .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
+        .await
+        .expect("the test start is seen");
     assert!(backend.runtime_refusal().is_none());
+    assert!(!backend.runtime_test());
+    // Runs start again, with no new establishment.
     backend
         .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
         .await
         .unwrap();
     assert!(backend.runtime_refusal().is_none());
-    // Established again: the same.
-    backend.establish().await.unwrap();
+}
+
+/// [C149(1)] While one start is the test of the refusal, every other
+/// start is refused before anything is made; a test that ends without a
+/// verdict (the run's container ended before it was tested) leaves the
+/// refusal and gives the test to the next start. Mutations caught: two
+/// starts let through at once; the test lost when it decided nothing (no
+/// start could then end the refusal before the next try).
+#[tokio::test]
+async fn one_start_at_a_time_is_the_test_of_a_refusal() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = Arc::new(refusing(&place).await);
+    backend.retry_runtime().await.unwrap();
+    // The test start waits for its image's look; another start meanwhile
+    // is refused, and makes nothing.
+    place
+        .fake
+        .set(|k| k.inspect_reply_delay = Some((IMAGE_REF.to_owned(), 1200)));
+    let test = {
+        let (backend, spec) = (
+            Arc::clone(&backend),
+            run_spec(&place, &["/bin/sh", "-c", "sleep 600"]),
+        );
+        tokio::spawn(async move { backend.start_run(spec).await })
+    };
+    let asked = std::time::Instant::now();
+    while backend.runtime_test() {
+        assert!(asked.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    place.fake.set(|k| k.inspect_reply_delay = None);
+    let other = backend
+        .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
+        .await
+        .unwrap_err();
+    assert!(openseat_exec::error::refused_for_runtime(&other), "{other}");
+    // A try while the test is under way changes nothing.
+    backend.retry_runtime().await.unwrap();
+    assert!(!backend.runtime_test());
+    // The test's container has ended when its start answers: nothing is
+    // decided, the run started, and the next start is the test.
+    place.fake.set(|k| {
+        k.run_ended_at_start = true;
+        k.run_exits = Some(0);
+    });
+    test.await
+        .unwrap()
+        .expect("a run that ended at once is not refused");
+    assert!(backend.runtime_refusal().is_some());
+    assert!(backend.runtime_test());
+}
+
+/// [C149(1)] An instance's start that is the test of the refusal and that
+/// no source sees is stopped and its container removed; its error says
+/// that nothing is left started, so it is no crash of the application. One
+/// that a source sees ends the refusal and runs. Mutations caught: the
+/// container left running under the refused runtime; the error unmarked
+/// (the dispatcher then counts a crash).
+#[tokio::test]
+async fn an_instance_that_is_the_test_of_a_refusal_is_no_crash_when_unseen() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = refusing(&place).await;
+    backend.retry_runtime().await.unwrap();
+    let spec = place.spec(Network::Deny);
+    let name = container_name(&spec.instance_id);
+    let e = backend.start(spec).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    assert!(openseat_exec::error::refused_for_runtime(&e), "{e}");
+    assert!(openseat_exec::error::refused_before_start(&e), "{e}");
+    assert!(e.message.contains("was stopped and removed"), "{e}");
+    assert!(place.fake.id_of(&name).is_none(), "the container is gone");
+    assert!(backend.runtime_refusal().is_some());
+    assert!(!backend.runtime_test());
+
+    place.fake.set(|k| k.scopes_hidden = false);
+    backend.retry_runtime().await.unwrap();
+    let spec = place.spec(Network::Deny);
+    let name = container_name(&spec.instance_id);
+    backend.start(spec).await.expect("the test start is seen");
     assert!(backend.runtime_refusal().is_none());
+    let id = place.fake.id_of(&name).unwrap();
+    assert_eq!(place.fake.status_of(&id).as_deref(), Some("running"));
+}
+
+/// [C149(1), C149(3)] With an instance or a run of this Hub running when
+/// the refusal is tried, the sources are tested on it and no start is let
+/// through as a test: while none sees it, the try fails and the refusal
+/// stands; once one sees it, the refusal ends at the try. Mutations
+/// caught: a run that runs not tested (the refusal then stood until a new
+/// start); the refusal withdrawn though no source saw what runs.
+#[tokio::test]
+async fn a_refusal_is_tried_on_what_runs() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = untested(&place).await;
+    // No source sees a container. A run whose look fails while it is
+    // tested runs on, untested.
+    hide_sources(&place);
+    place.fake.set(|k| {
+        k.proofs_late = 1;
+        k.running_run_inspects = 0;
+        k.run_inspect_fails_at = 2;
+    });
+    let kept = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    let kept_name = container_name(&kept.instance_id);
+    backend.start_run(kept).await.unwrap();
+    assert!(backend.runtime_refusal().is_none());
+    place.fake.set(|k| k.run_inspect_fails_at = 0);
+    // The next run is tested, and no source sees it: the refusal.
+    let spec = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    let run = openseat_exec::RunRef {
+        run_id: spec.run_id,
+        instance_id: spec.instance_id.clone(),
+    };
+    let e = backend.start_run(spec).await.unwrap_err();
+    assert!(openseat_exec::error::started_and_refused(&e), "{e}");
+    backend.remove_run(&run).await.unwrap();
+    assert_eq!(running_of(&place), std::slice::from_ref(&kept_name));
+    // Tried on the run that runs: not seen, so the refusal stands, and no
+    // start is offered as a test.
+    let e = backend.retry_runtime().await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    assert!(backend.runtime_refusal().is_some());
+    assert!(!backend.runtime_test());
+    // Its conmon is seen: the refusal ends at the try, on the run that
+    // runs.
+    place
+        .signals
+        .lock()
+        .unwrap()
+        .insert(i32::try_from(CONMON).unwrap(), Presence::There);
+    backend.retry_runtime().await.unwrap();
+    assert!(backend.runtime_refusal().is_none());
+    let note = backend.capabilities().note.unwrap_or_default();
+    assert!(note.contains("decided from: "), "{note}");
+    assert_eq!(running_of(&place), [kept_name]);
+}
+
+/// [C149(3)] A start that passed while the sources were untried, and
+/// whose container starts after another start stored that no source sees,
+/// is under the refusal too: its container is stopped, and the run is
+/// answered as one that started and was stopped (C146(4)). Nothing is
+/// left running under the refused runtime. Mutation caught: the start
+/// answered without a look at the stored verdict (its container ran on,
+/// and its loss could not be seen).
+#[tokio::test]
+async fn a_start_that_finds_the_refusal_stored_by_another_is_stopped() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = Arc::new(untested(&place).await);
+    hide_sources(&place);
+    // The late start passes the check before its start, and waits for
+    // the look at its image.
+    place
+        .fake
+        .set(|k| k.inspect_reply_delay = Some((IMAGE_REF.to_owned(), 1200)));
+    let looks = |place: &Place| {
+        place
+            .fake
+            .calls()
+            .iter()
+            .filter(|c| {
+                c.starts_with("GET /images/") && c.ends_with("/json") && *c != "GET /images/json"
+            })
+            .count()
+    };
+    let before = looks(&place);
+    let late = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    let (late_name, late_run) = (
+        container_name(&late.instance_id),
+        openseat_exec::RunRef {
+            run_id: late.run_id,
+            instance_id: late.instance_id.clone(),
+        },
+    );
+    let starting = {
+        let backend = Arc::clone(&backend);
+        tokio::spawn(async move { backend.start_run(late).await })
+    };
+    let asked = std::time::Instant::now();
+    while looks(&place) == before {
+        assert!(asked.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    place.fake.set(|k| k.inspect_reply_delay = None);
+    // Meanwhile a start is tested, and stores that no source sees.
+    let first = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    let e = backend.start_run(first).await.unwrap_err();
+    assert!(openseat_exec::error::started_and_refused(&e), "{e}");
+    assert!(backend.runtime_refusal().is_some());
+    assert!(!starting.is_finished(), "the late start still waits");
+    let e = starting.await.unwrap().unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    assert!(openseat_exec::error::started_and_refused(&e), "{e}");
+    assert!(!openseat_exec::error::test_start_refused(&e), "{e}");
+    assert!(e.message.contains("had started, and was stopped"), "{e}");
+    // Stopped and kept for the Hub; nothing runs.
+    let id = place.fake.id_of(&late_name).expect("kept for the Hub");
+    assert_ne!(place.fake.status_of(&id).as_deref(), Some("running"));
+    assert!(running_of(&place).is_empty(), "{:?}", running_of(&place));
+    backend.remove_run(&late_run).await.unwrap();
 }
 
 /// [C146(4), C147(5)] What the kind's own check cannot decide is never a
@@ -7731,7 +8041,10 @@ async fn a_crossing_that_cleaned_up_after_itself_is_a_typed_refusal() {
 /// naming its path, never a refusal read as "nothing changed", and
 /// `unreadable_notes` names it; so is a notes' directory open to others.
 /// A start it refuses names the space to its owner, not the path, and is
-/// marked as made before anything (C148(4)).
+/// marked as made before anything (C148(4)); the removal of the space and
+/// the look whether its data is empty, which its owner's deletion asks,
+/// are refused without the path too (C149(6)). The operator's steps of a
+/// move keep the path.
 #[tokio::test]
 async fn an_unreadable_note_is_named_and_never_read_as_nothing_changed() {
     if as_root() {
@@ -7747,7 +8060,6 @@ async fn an_unreadable_note_is_named_and_never_read_as_nothing_changed() {
     for e in [
         backend.hand_over_space(space).await.unwrap_err(),
         backend.take_space(space).await.map(drop).unwrap_err(),
-        backend.space_data_empty(space).await.map(drop).unwrap_err(),
         backend.space_data_size(space).await.map(drop).unwrap_err(),
     ] {
         assert!(
@@ -7764,6 +8076,28 @@ async fn an_unreadable_note_is_named_and_never_read_as_nothing_changed() {
     }
     let named = backend.unreadable_notes().await;
     assert!(named.iter().any(|n| n.contains(&path)), "{named:?}");
+    // What the owner's deletion of the space asks: refused, never read as
+    // "nothing changed", and without the path (C149(6)).
+    for e in [
+        backend.space_data_empty(space).await.map(drop).unwrap_err(),
+        backend.remove_space(space).await.unwrap_err(),
+    ] {
+        assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+        assert!(
+            !matches!(
+                backend_error(&e),
+                Some(
+                    openseat_exec::error::Error::Refused(_)
+                        | openseat_exec::error::Error::NotFound(_)
+                )
+            ),
+            "{e}"
+        );
+        assert!(!e.message.contains(&path), "{e}");
+        assert!(!e.message.contains("moves"), "{e}");
+        assert!(e.message.contains(&space.to_string()), "{e}");
+        assert!(e.message.contains("cannot be read"), "{e}");
+    }
     // A run of the space is refused before anything is made, and its
     // owner is told the space and the state, not the path (C148(4)).
     let mut run = run_spec(&place, &["true"]);
@@ -8403,9 +8737,9 @@ async fn the_keep_tag_is_asked_for_only_when_missing_and_one_image_waits_for_no_
 
 /// [C148(3)] The pass removes an image's keep tag between a start's look
 /// at the image, which named the tag, and its start: the start ends with
-/// the tag there, added again under the image's lock. While a start holds
-/// that lock, the pass leaves the tag. Mutation caught: the decision taken
-/// from the look alone (the start then runs on an image with no tag).
+/// the tag there, added again under the image's lock. Mutation caught: the
+/// decision taken from the look alone (the start then runs on an image
+/// with no tag).
 #[tokio::test]
 async fn a_tag_the_pass_removes_after_a_starts_look_is_there_when_it_starts() {
     if as_root() {
@@ -8474,6 +8808,237 @@ async fn a_tag_the_pass_removes_after_a_starts_look_is_there_when_it_starts() {
             .is_some_and(|tags| tags.contains(&keep)),
         "the start ends with its image's tag there"
     );
+}
+
+/// [C149(5)] A start that looks at its image while the pass's removal of
+/// the image's tag is under way, and is answered with the tag still
+/// named, ends with the tag there: the removal is counted when it has
+/// returned, so the start looks again under the image's lock. Mutation
+/// caught: the removal counted before it was asked for (the start read
+/// the count after that, trusted its look, and ran on an image with no
+/// tag).
+#[tokio::test]
+async fn a_look_answered_while_the_pass_removes_the_tag_is_made_again() {
+    if as_root() {
+        return;
+    }
+    let id = fixture_image_id();
+    let other = "e".repeat(64);
+    let place = Place::new();
+    place.fake.set(|k| {
+        k.extra_images = vec![other.clone()];
+        k.run_exits = None;
+    });
+    let backend = Arc::new(established(&place).await);
+    let keep = keep_of(place.settings.layout.data_dir(), &id);
+    backend
+        .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
+        .await
+        .unwrap();
+    assert!(place.fake.tags()[&id].contains(&keep));
+    // Nothing needs the fixture's image, as far as the pass reads, and
+    // the runtime removes its tag slowly.
+    place.records.set_images_needed(&[&other]);
+    place.fake.set(|k| k.untag_delay = Some((id.clone(), 1200)));
+    let untags = |place: &Place| {
+        place
+            .fake
+            .calls()
+            .iter()
+            .filter(|c| c.ends_with("/untag"))
+            .count()
+    };
+    let passing = {
+        let backend = Arc::clone(&backend);
+        tokio::spawn(async move { backend.housekeeping().await })
+    };
+    let asked = std::time::Instant::now();
+    while untags(&place) == 0 {
+        assert!(asked.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The removal is asked for and not done: a look still names the tag.
+    assert!(place.fake.tags()[&id].contains(&keep));
+    let tags_before = place
+        .fake
+        .calls()
+        .iter()
+        .filter(|c| c.ends_with("/tag"))
+        .count();
+    backend
+        .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
+        .await
+        .unwrap();
+    passing.await.unwrap().unwrap();
+    assert_eq!(untags(&place), 1);
+    assert!(
+        place
+            .fake
+            .tags()
+            .get(&id)
+            .is_some_and(|tags| tags.contains(&keep)),
+        "the start ends with its image's tag there"
+    );
+    assert_eq!(
+        place
+            .fake
+            .calls()
+            .iter()
+            .filter(|c| c.ends_with("/tag"))
+            .count(),
+        tags_before + 1,
+        "the tag was added again by the start"
+    );
+}
+
+/// [C148(3), C149(5)] While a start holds its image's lock, the pass
+/// leaves the image's tag, also when the runtime's list did not name the
+/// image at a pass in between (the lock's entry is then kept, not made
+/// anew). Once the start has ended, a pass removes the tag nothing needs.
+/// Mutations caught: the tag removed without the lock (a start then goes
+/// on with an image that has no tag); the entry dropped while only the
+/// lock was held (the next pass took a new lock and removed the tag).
+#[tokio::test]
+async fn the_pass_leaves_the_tag_of_an_image_while_a_start_holds_its_lock() {
+    if as_root() {
+        return;
+    }
+    let id = fixture_image_id();
+    let other = "e".repeat(64);
+    let place = Place::new();
+    place.fake.set(|k| {
+        k.extra_images = vec![other.clone()];
+        k.run_exits = None;
+    });
+    let backend = Arc::new(established(&place).await);
+    let keep = keep_of(place.settings.layout.data_dir(), &id);
+    let has_tag = |place: &Place| {
+        place
+            .fake
+            .tags()
+            .get(&id)
+            .is_some_and(|tags| tags.contains(&keep))
+    };
+    backend
+        .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
+        .await
+        .unwrap();
+    assert!(has_tag(&place));
+    place.records.set_images_needed(&[&other]);
+    // A start waits in its maintenance, after its decision on the tag.
+    let unpacks = |place: &Place| {
+        place
+            .fake
+            .world
+            .lock()
+            .unwrap()
+            .maint_started
+            .iter()
+            .filter(|c| c.split(' ').nth(1) == Some("unpack"))
+            .count()
+    };
+    let before = unpacks(&place);
+    place
+        .fake
+        .set(|k| k.maint_delay = Some(("unpack".into(), 600_000)));
+    let starting = {
+        let (backend, spec) = (
+            Arc::clone(&backend),
+            run_spec(&place, &["/bin/sh", "-c", "sleep 600"]),
+        );
+        tokio::spawn(async move { backend.start_run(spec).await })
+    };
+    let asked = std::time::Instant::now();
+    while unpacks(&place) == before {
+        assert!(asked.elapsed() < Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    backend.housekeeping().await.unwrap();
+    assert!(has_tag(&place), "left while a start holds the lock");
+    // A pass whose list does not name the image, then one whose list
+    // names it again: the lock is still the one the start holds.
+    place.fake.set(|k| k.removed_images = vec![id.clone()]);
+    let _ = backend.housekeeping().await;
+    place.fake.set(|k| k.removed_images = Vec::new());
+    backend.housekeeping().await.unwrap();
+    assert!(has_tag(&place), "left while a start holds the lock");
+    assert!(!starting.is_finished());
+    place.fake.set(|k| k.maint_delay = None);
+    starting.await.unwrap().unwrap();
+    assert!(has_tag(&place));
+    // No start holds it now, and none chose it since: the pass removes
+    // the tag that nothing needs.
+    backend.housekeeping().await.unwrap();
+    assert!(!has_tag(&place), "removed once no start holds the lock");
+}
+
+/// [C149(5), I13] The pass leaves the tag of an image that a start chose
+/// after the pass began to read the ids needed, though the start has
+/// ended and holds no lock when the pass comes to the tag; the next pass,
+/// begun after the start, removes it. Mutations caught: the tag removed
+/// whenever the lock was free; the order of the choices put back by a
+/// start that drew an earlier number.
+#[tokio::test]
+async fn the_pass_leaves_the_tag_of_an_image_chosen_after_its_read() {
+    if as_root() {
+        return;
+    }
+    let id = fixture_image_id();
+    let other = "e".repeat(64);
+    let place = Place::new();
+    place.fake.set(|k| {
+        k.extra_images = vec![other.clone()];
+        k.run_exits = None;
+    });
+    let backend = Arc::new(established(&place).await);
+    let keep = keep_of(place.settings.layout.data_dir(), &id);
+    let has_tag = |place: &Place| {
+        place
+            .fake
+            .tags()
+            .get(&id)
+            .is_some_and(|tags| tags.contains(&keep))
+    };
+    backend
+        .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
+        .await
+        .unwrap();
+    assert!(has_tag(&place));
+    // The pass reads that only the other image is needed, and adds that
+    // image's tag slowly, before it comes to the tags it removes.
+    place.records.set_images_needed(&[&other]);
+    place
+        .fake
+        .set(|k| k.tag_delay = Some((other.clone(), 1500)));
+    let tags_asked = |place: &Place| {
+        place
+            .fake
+            .calls()
+            .iter()
+            .filter(|c| c.ends_with("/tag"))
+            .count()
+    };
+    let before = tags_asked(&place);
+    let passing = {
+        let backend = Arc::clone(&backend);
+        tokio::spawn(async move { backend.housekeeping().await })
+    };
+    let asked = std::time::Instant::now();
+    while tags_asked(&place) == before {
+        assert!(asked.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // A start chooses the fixture's image now, and ends.
+    backend
+        .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
+        .await
+        .unwrap();
+    assert!(!passing.is_finished(), "the pass still adds the other tag");
+    passing.await.unwrap().unwrap();
+    assert!(has_tag(&place), "chosen after the pass's read: left");
+    place.fake.set(|k| k.tag_delay = None);
+    backend.housekeeping().await.unwrap();
+    assert!(!has_tag(&place), "the next pass removes it");
 }
 
 /// [4.3-I, C141(2), C144(2)] Two installations on one runtime user, with

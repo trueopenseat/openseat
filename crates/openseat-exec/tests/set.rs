@@ -878,6 +878,8 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
         "runtime_refusal" => answer(set.runtime_refusal(route.named)),
         // Asked by the backend's name, of a backend that refuses (C148(2)).
         "retry_runtime" => answer(set.retry_runtime(route.named).await),
+        // Asked by the backend's name, of a backend that refuses (C149(1)).
+        "runtime_test" => answer(set.runtime_test(route.named)),
         other => panic!(
             "the operation `{other}` of the backend interface is not driven through `Backends`: \
              route it in `set.rs` and add it here"
@@ -987,7 +989,7 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
             }
             // A move names its backend, not a record.
             "hand_over_space" | "take_space" | "refused_on_image" | "space_data_size"
-            | "room_for_move" | "runtime_refusal" | "retry_runtime" => assert_eq!(
+            | "room_for_move" | "runtime_refusal" | "retry_runtime" | "runtime_test" => assert_eq!(
                 got,
                 Answer::Refused(BackendError::Missing("gone".into())),
                 "{op}"
