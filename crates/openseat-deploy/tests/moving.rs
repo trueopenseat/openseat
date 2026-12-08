@@ -2312,12 +2312,17 @@ async fn delete_as_time_passes(
     space: SpaceId,
     by: UserId,
 ) -> openseat_types::error::Result<openseat_deploy::Deleted> {
+    // Time passes only once the deletion has made its first try: on a slow
+    // database the clock would otherwise run past the deletion's whole time
+    // before it.
     let deleting = {
         let deployer = hub.deployer.clone();
         tokio::spawn(async move { deployer.delete_space(space, Some(by)).await })
     };
     hub.until("the deletion to end", || async {
-        hub.clock.advance(Duration::from_secs(2));
+        if removals(&hub.fake, space) > 0 {
+            hub.clock.advance(Duration::from_secs(2));
+        }
         deleting.is_finished()
     })
     .await;
