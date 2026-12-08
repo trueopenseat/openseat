@@ -389,6 +389,10 @@ The tests need:
     only (`ghcr.io/dexidp/dex`); CI runs that image. Without the variable
     the tests are skipped and say so.
 
+*   **PostgreSQL**, for the tests of a cluster
+    (`crates/openseat-hub/tests/cluster_harness.rs`). See "The cluster
+    harness" below.
+
 `OPENSEAT_SKIP_HOST_TESTS` exists for the host tests: the tests that need
 systemd as the service manager and a running `openseat-helper`. They are
 `tests/host_systemd.rs` of the helper, `tests/systemd_conformance.rs` and
@@ -425,6 +429,71 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```bash
 cargo fmt --all --check
 ```
+
+### The cluster harness
+
+Stage 5.2 lets several Hub nodes serve one database and one data
+directory. Its tests use a harness in `crates/openseat-hub/tests/common/`:
+`cluster.rs` and the files it includes (`cluster_db.rs`, `cluster_net.rs`,
+`cluster_ns.rs`, `balancer.rs`). A test includes `cluster.rs` beside
+`mod common;`. The harness's own tests are in `tests/cluster_harness.rs`.
+
+A cluster of the harness is, on one machine:
+
+*   node processes started from the built `openseat-hub` binary, each
+    with a name, a port, a configuration file and a log of its own, all
+    with one data directory at one path;
+*   one PostgreSQL database, which every node reaches through a relay of
+    its own, so that a test can cut one node off, slow it, or stop the
+    database for every node;
+*   a small balancer that keeps a browser on its node with a cookie,
+    checks every node's readiness address, and can be tried without a
+    Hub against stand-in nodes.
+
+A test can stop a node cleanly, kill its Hub alone, kill the Hub with
+everything it started, freeze and wake it, and start it in a process-id
+namespace of its own. It can stop and start the database, and start it
+again on the same data with a clock that is ahead.
+
+What the tests need:
+
+*   The tests of the balancer need nothing.
+*   The tests of a node's way to the database use the server that
+    `OPENSEAT_TEST_POSTGRES` names, as the other tests of a Hub on
+    PostgreSQL do. The variable names a file with the keys `host`, `port`,
+    `admin_user`, `admin_password_file`, `tls` and `tls_ca_file`.
+*   The tests that stop the database or shift its clock run a server of
+    their own. They need the server programs `postgres` and `initdb`,
+    version 15 or newer. The harness looks in
+    `/usr/lib/postgresql/<version>/bin` and on the `PATH`;
+    `OPENSEAT_TEST_POSTGRES_PROGRAMS` names another directory. The shifted
+    clock needs the library `libfaketime.so.1` (the package `libfaketime`
+    on Debian and Ubuntu); `OPENSEAT_TEST_SHIFT_LIBRARY` names it where it
+    is not under `/usr/lib`.
+*   The test of a node in a namespace of its own needs root, the programs
+    `unshare` and `setpriv`, and `OPENSEAT_TEST_CLUSTER_USER` naming an
+    unprivileged user. The Hub and the database server run as that user.
+    `OPENSEAT_TEST_PYTHON` names the Python of the node's configuration
+    where it is not at `/usr/local/bin/python3`.
+
+A test that lacks what it needs writes one line that begins with
+`skipped:` and passes. `OPENSEAT_REQUIRE_CLUSTER=1` makes a missing
+database, missing programs or a missing library a failure, and
+`OPENSEAT_REQUIRE_CLUSTER_ROOT=1` does the same for root. CI sets the
+first in its `cluster` job and the second in one step of its `host` job.
+`OPENSEAT_SKIP_POSTGRES=1` skips the tests with a database on purpose.
+Without it, and without a server and the programs, one test fails and
+says what is missing.
+
+What the harness shows today is limited by the Hub. Until the pieces of
+stage 5.2 that follow, one node at a time serves a database: a second Hub
+waits 35 seconds and stops with `storage.database_in_use`. So each fault
+is tested with one node, the balancer with stand-in nodes, and three
+nodes one after another. All nodes also share one runtime directory,
+`run` below the data directory, because a Hub on the testing backend has
+no key to put it elsewhere. Only a node in a namespace of its own gets a
+runtime directory of its own. The harness runs nodes on the testing
+backend (`process`) only.
 
 ## The dependency rule
 

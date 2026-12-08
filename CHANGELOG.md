@@ -8860,3 +8860,72 @@ The review found no fault of high severity.
   moment, where the Hub stopped before it stored the failure, is still
   run again. The kind had deleted the container and the note, so no
   mark is left.
+
+### Stage 5, piece 5.2-H: the cluster harness
+
+Test code and CI only. No behaviour of the Hub changes.
+
+- New: a harness for the tests of several nodes, in
+  `crates/openseat-hub/tests/common/`. `cluster.rs` holds `Cluster`,
+  `Node`, `NodeOptions` and `ClusterOptions`: node processes started
+  from the built `openseat-hub` binary, each with a name, a port, a
+  configuration file and a log of its own, all with one data directory
+  at one path and one PostgreSQL database. A test includes `cluster.rs`
+  beside `mod common;`.
+- A node can be started, stopped cleanly, have its Hub alone killed, be
+  "powered off" (the Hub and everything it started are killed), and be
+  frozen and woken with the stop and continue signals: the Hub alone,
+  or the Hub with every process it started.
+- `cluster_net.rs`: one TCP relay per node between the node and the
+  database. It passes, holds every byte (a network that drops
+  packets), delays what the node sends, or refuses (a stopped server).
+  One switch sets all relays at once. A relay counts the bytes it saw,
+  so a test can show that a node sent nothing, or that what it sent got
+  no answer.
+- `cluster_db.rs`: `Database`. For the tests that fault the server, the
+  harness runs a PostgreSQL server of its own from the server programs
+  on the machine, with a certificate it makes, and owns the process
+  (C112). `stop` and `start` stop and start it. `restart_shifted` starts
+  it again on the same data with a clock that is ahead, by the library
+  `libfaketime`; it reads the server's time afterwards and fails when
+  the shift does not show within 2 s. The other tests use the server
+  `OPENSEAT_TEST_POSTGRES` names; there "stopped" is the relays'
+  switch. `sql` runs a statement beside the nodes and gives rows as
+  JSON; `sql_through` sends one through a node's relay.
+- `cluster_ns.rs`: a node whose Hub is process 1 of a process-id
+  namespace of its own, with `/proc` of that namespace alone and a
+  runtime directory of its own, or another node's, mounted for it. It
+  needs root; the Hub runs as the user `OPENSEAT_TEST_CLUSTER_USER`
+  names.
+- `balancer.rs`: a small reverse proxy with a cookie that names the
+  node. It carries WebSockets, asks every node's readiness address
+  every two seconds, takes a node out after two failed checks, keeps a
+  node's browsers and sends it no new ones after a `404`, and leaves
+  alone a cookie of its name that the node set. Stand-in nodes are in
+  the same file.
+- `tests/cluster_harness.rs`: the harness's own tests. Each fault is
+  shown with one node. The balancer is shown with stand-in nodes. Three
+  real nodes are shown one after another on one database and one data
+  directory behind the balancer, with a second node beside the first
+  that waits and stops with `storage.database_in_use`.
+- The Hub's `Cargo.toml` has a feature `cluster-preview` that changes
+  nothing (C112). Piece 5.2a2 gives it its meaning.
+- CI: a job `cluster` with PostgreSQL 19 in a container, the server
+  programs of PostgreSQL 19 and `libfaketime` from packages. It sets
+  `OPENSEAT_REQUIRE_CLUSTER=1`, so a test that lacks its database fails.
+  The `host` job runs the test of a node in a namespace as root, before
+  the host tests, with `OPENSEAT_REQUIRE_CLUSTER_ROOT=1`.
+- The README describes the harness and what its tests need.
+- Not yet possible, and said in the harness and the README:
+  - Two nodes that serve at the same time. Until piece 5.2a2 a Hub
+    takes the `hub` lease of its database.
+  - A runtime directory per node outside a namespace. A Hub on the
+    testing backend keeps its runtime files in `run` below the data
+    directory and has no key for another place. The nodes share it.
+  - Nodes on the systemd backend, with a helper per node. The harness
+    runs nodes on the testing backend only. The lines of the plan that
+    need a helper bring it.
+  - `[node] name` in a node's configuration. The Hub refuses a table it
+    does not know; one constant in `cluster.rs` turns it on.
+- Not run: the two CI jobs have not run on a hosted runner. The server
+  of the harness's own was run with PostgreSQL 16 only.
