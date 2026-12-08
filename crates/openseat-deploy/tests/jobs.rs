@@ -2341,6 +2341,59 @@ async fn a_render_fails_at_once_while_its_backend_refuses_its_runtime() {
     }
 }
 
+/// C156(1), C154(1): a start that failed after the backend had started
+/// the run leaves the backend's record of it, kept until the Hub removes
+/// it. When that removal fails, and its tries in the background run out,
+/// the record is not left for ever: the next sweep of left runs finds
+/// the run by its directory and removes the record through the backend.
+/// The run ends lost, with its attempt used. Mutation caught: the sweep
+/// not asking the backend for a run that is over (the record then stays,
+/// and holds the space's move).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_record_whose_removal_failed_is_removed_by_the_next_sweep() {
+    let hub = Hub::with(with_runs(RunLimits {
+        remove_retries: 0,
+        ..RunLimits::default()
+    }))
+    .await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake
+        .set_run_behaviour(RunBehaviour::StartFailsKept(Error::new(
+            ErrorCode::BackendRuntimeUnavailable,
+            "the run's container was not started",
+        )));
+    hub.fake.fail_run_removals(1);
+    let run = request(&hub, space.id).await;
+    let lost = ended(&hub, run.id).await;
+    assert_eq!(lost.state, RunState::Lost, "{lost:?}");
+    assert_eq!(lost.attempt, 1, "{lost:?}");
+    hub.until("the runner's removal to have failed", || async {
+        removals_of(&hub, run.id) == 1 && !hub.deployer.run_in_hand(run.id)
+    })
+    .await;
+    let target = openseat_exec::RunRef {
+        run_id: run.id,
+        instance_id: lost.instance_id.clone().unwrap(),
+    };
+    assert_eq!(
+        openseat_exec::Backend::run_was_started(&hub.fake, &target).await,
+        Some(true),
+        "the backend still holds its record"
+    );
+    // The `podman` kind keeps the run's directory beside its record
+    // (its own test states that); the fake backend makes none, so the
+    // test puts it there.
+    std::fs::create_dir_all(hub.layout.run_scratch(run.id)).unwrap();
+    let swept = hub.deployer.sweep_runs().await.unwrap();
+    assert_eq!(swept.removed, [run.id], "{swept:?}");
+    assert_eq!(
+        openseat_exec::Backend::run_was_started(&hub.fake, &target).await,
+        Some(false),
+        "the record is removed"
+    );
+    assert!(!hub.layout.run_scratch(run.id).exists());
+}
+
 /// C153(6): a deployment's render whose start waited too long at the
 /// kind's gate, beside the test of untried sources, with no refusal
 /// standing, is asked once more, as a service's candidate is: the

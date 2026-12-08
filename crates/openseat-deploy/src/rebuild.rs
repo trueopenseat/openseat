@@ -1133,14 +1133,40 @@ impl<S: Store + 'static> Deployer<S> {
             // place then looks at the space again, as after a wait for a
             // deployment; a move takes the end of its cancelled deployment
             // as it takes any other.
+            //
+            // A read that fails cannot tell, and is taken as another
+            // active version: the deployment is asked to stop on the same
+            // path. Nothing here leaves this function before the
+            // deployment is recorded below, or waited for (C156(3)).
             if let Ok(deployment) = &created {
-                let active_now = inner
-                    .store
-                    .space(space.id)
-                    .await?
-                    .and_then(|space| space.active_version_id);
-                if active_now != Some(active.id) {
-                    let _ = self.cancel_deployment(deployment.id).await;
+                let same = match inner.store.space(space.id).await {
+                    Ok(now) => now.and_then(|space| space.active_version_id) == Some(active.id),
+                    Err(e) => {
+                        tracing::warn!(
+                            rebuild = %rebuild.id,
+                            space = %space.name,
+                            "the space could not be read again once the rebuild's deployment \
+                             was made: {e}"
+                        );
+                        false
+                    }
+                };
+                if !same {
+                    tracing::info!(
+                        rebuild = %rebuild.id,
+                        space = %space.name,
+                        deployment = %deployment.id,
+                        "the rebuild cancels its deployment: another version of the space \
+                         became active meanwhile, or the space could not be read again"
+                    );
+                    if let Err(e) = self.cancel_deployment(deployment.id).await {
+                        tracing::warn!(
+                            rebuild = %rebuild.id,
+                            deployment = %deployment.id,
+                            "the rebuild's deployment could not be asked to stop: {}",
+                            e.message
+                        );
+                    }
                     if !self.is_moving(space.id) {
                         drop(step);
                         match self.wait_deployment(deployment.id).await {

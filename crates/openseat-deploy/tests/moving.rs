@@ -519,6 +519,71 @@ async fn a_move_whose_data_cannot_be_taken_back_yet_tries_again() {
     assert_back(&hub, &b, space.id, &["notes.txt"]).await;
 }
 
+/// C156(3), C155: a move's second look at the space, once its own
+/// deployment exists, can fail at the store. The move then cannot tell
+/// whether another version became active: its deployment is cancelled
+/// and recorded through the move, and the move is undone by its usual
+/// ending. The space is back on `a` with its data. Before, the failed
+/// read left the turn with the move begun and its deployment running
+/// and recorded nowhere. The read is held and then failed while the move
+/// waits in an operation on the target. Mutation caught: the read's
+/// failure returned from the turn (the move then goes on to `b`).
+#[tokio::test(flavor = "current_thread")]
+async fn a_move_that_cannot_take_its_second_look_is_cancelled_and_undone() {
+    let Moving {
+        hub,
+        b,
+        admin,
+        space,
+    } = moving().await;
+    hub.fake.write_space_file(space.id, "notes.txt", "kept");
+    b.fake.pause_move_operation("take_space", space.id, true);
+    let once = std::sync::atomic::AtomicBool::new(false);
+    let store = hub.store.clone();
+    hub.events.on_event(Some(Box::new(move |event| {
+        if event.kind == "deployment.queued"
+            && !once.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            store.hold("space", 1);
+        }
+    })));
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, to_b(&["sales"]))
+        .await
+        .unwrap();
+    hub.until(
+        "the move to wait in `take`, and its second look",
+        || async { b.fake.waits_in("take_space", space.id) && hub.store.held("space") == 1 },
+    )
+    .await;
+    // The read fails.
+    hub.store.arm("space", 1);
+    hub.store.let_go("space");
+    hub.until("the move's deployment to be recorded", || async {
+        let (_, rows) = hub.store.rebuild(rebuild.id).await.unwrap().unwrap();
+        rows[0].deployment_id.is_some()
+    })
+    .await;
+    hub.events.on_event(None);
+    b.fake.pause_move_operation("take_space", space.id, false);
+    let done = ended(&hub, rebuild.id).await;
+    assert_eq!(done.spaces[0].state, RebuildSpaceState::Failed, "{done:?}");
+    let (_, rows) = hub.store.rebuild(rebuild.id).await.unwrap().unwrap();
+    let deployment = hub
+        .store
+        .deployment(rows[0].deployment_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        deployment.state,
+        DeploymentState::Cancelled,
+        "{deployment:?}"
+    );
+    assert_back(&hub, &b, space.id, &["notes.txt"]).await;
+}
+
 /// [4.1-E] A cancel of the rebuild during a move lets the move end as it
 /// would have; a cancel of the move's deployment undoes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
