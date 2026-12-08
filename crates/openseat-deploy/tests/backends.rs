@@ -556,14 +556,7 @@ async fn a_stopped_backend_runs_nothing_until_it_is_opened() {
     assert!(b.fake.calls().iter().any(stopped), "{:?}", b.fake.calls());
     assert!(hub.dispatcher.status(service.id).is_none());
     // The runner looks at a run as the clock moves.
-    for _ in 0..4000 {
-        if hub.deployer.run(run.id).await.unwrap().state.is_terminal() {
-            break;
-        }
-        hub.clock.advance(std::time::Duration::from_millis(500));
-        hub.breathe().await;
-    }
-    let cancelled = hub.deployer.run(run.id).await.unwrap();
+    let cancelled = hub.run_ended(run.id).await;
     assert_eq!(
         cancelled.state,
         openseat_types::api::runs::RunState::Cancelled

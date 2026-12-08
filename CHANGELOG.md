@@ -8860,3 +8860,59 @@ The review found no fault of high severity.
   moment, where the Hub stopped before it stored the failure, is still
   run again. The kind had deleted the container and the note, so no
   mark is left.
+
+### Tests on slow machines, and a rebuild that met a deployment that had just ended
+
+- Product fault, found through a test that failed on a hosted machine: a
+  rebuild read which version of a space is active, and made its own
+  deployment of that version's bundle a moment later. A person's
+  deployment of the space that ended in between was not seen: the
+  rebuild's deployment was no longer refused, because nothing was in
+  progress any more, and it put the older bundle over the person's new
+  version. Now the rebuild reads the space again once its own deployment
+  exists, when no other deployment of the space can begin. If the active
+  version is another one, it asks its deployment to stop. A rebuild in
+  place then looks at the space again, as it does after it waited for a
+  deployment: the space is skipped, or the new version is rebuilt. A
+  move takes the end of its cancelled deployment as it takes any other.
+  The cancelled deployment stays in the space's list of deployments.
+- Test: `a_deployment_that_ends_between_the_rebuild_s_look_and_its_deployment_is_kept`
+  holds the rebuild between its look and its deployment, lets a person
+  deploy, and asks that the space is skipped and the person's version
+  stays active. It fails without the change each time.
+- The deployer has two additions that only tests use: `run_in_hand`
+  says whether a task of the runner still works on a run, and
+  `runs_in_hand` counts the runs a task of the runner works on.
+- Test faults, none of them a fault of the product:
+  - The helpers that wait for the end of a run returned when the run's
+    end was stored. The runner removes the run from its backend after
+    that. A test that then set how the fake backend answers, cleared or
+    counted its calls, or put files in place could meet that removal.
+    The helpers of all suites are now one, `Hub::run_ended`, which also
+    waits until the run's task has finished. Seen once with the
+    processor throttled, as a removal counted too early in
+    `a_run_whose_removal_is_under_way_is_not_chosen_and_others_are`.
+  - The wait of the tests about runs that are held back moved the clock
+    and waited a fixed number of short pauses. On a slow machine a
+    start was asked for and its refusal not yet stored, and the run was
+    read as `running` where `queued` was expected (seen twice with the
+    processor throttled). The wait now also lasts until the runner has
+    no run in hand that the backend does not run.
+  - A test's hook that waits at an event was called with a lock of the
+    test's event list held, on a thread of the runtime. Another event
+    recorded meanwhile waited for the lock on the runtime's second
+    thread. With both threads held nothing read the database
+    connections, and the test's next read failed after 30 s with "no
+    database connection became free or could be made in time". The hook
+    is now called without the lock, and the one hook that waits tells
+    the runtime so. Test:
+    `a_hook_that_waits_at_an_event_does_not_hold_other_events_or_the_store`
+    fails without the change each time.
+  - The count of the tries of a move that cannot end moved the clock
+    twelve times with a few short pauses each. It now waits for the try
+    that follows each pause.
+  - `each_mail_sent_is_recorded_at_once_so_a_stop_mails_nobody_twice`
+    stopped the look at the outbox after 300 ms of real time, and
+    expected the first mail to be sent by then. With the processor
+    throttled it was not (seen once). The test now stops the look once
+    the second mail is under way.

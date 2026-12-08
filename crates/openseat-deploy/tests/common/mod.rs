@@ -490,12 +490,18 @@ pub type OnEvent = Box<dyn Fn(&Event) + Send + Sync>;
 #[derive(Default)]
 pub struct EventLog {
     events: Mutex<Vec<Event>>,
-    on_event: Mutex<Option<OnEvent>>,
+    on_event: Mutex<Option<Arc<OnEvent>>>,
 }
 
 impl EventSink for EventLog {
     fn record(&self, event: Event) {
-        if let Some(on_event) = &*self.on_event.lock().unwrap() {
+        // Called without the lock held: a hook may wait (a test stops a
+        // task of the Hub at an event), and every other event recorded
+        // meanwhile would wait with it, each on a thread of the runtime.
+        // With both threads of a test's runtime held so, nothing reads
+        // the database connections any more.
+        let on_event = self.on_event.lock().unwrap().clone();
+        if let Some(on_event) = on_event {
             on_event(&event);
         }
         self.events.lock().unwrap().push(event);
@@ -506,7 +512,7 @@ impl EventLog {
     /// Calls `on_event` with each event as it is recorded, before it is
     /// kept.
     pub fn on_event(&self, on_event: Option<OnEvent>) {
-        *self.on_event.lock().unwrap() = on_event;
+        *self.on_event.lock().unwrap() = on_event.map(Arc::new);
     }
 
     pub fn all(&self) -> Vec<Event> {
@@ -1101,6 +1107,47 @@ impl Hub {
             self.breathe().await;
         }
         panic!("timed out waiting for {what}");
+    }
+
+    /// Waits, in real time, until the Hub's task for a run that is over
+    /// has finished: the run's row says that it is over before the task
+    /// has asked the backend to remove the run. A test that then sets what
+    /// the backend does next, clears or counts its calls, or leaves files
+    /// where the run had its own, would race with that removal.
+    pub async fn run_task_over(&self, id: openseat_types::id::RunId) {
+        for _ in 0..24000 {
+            if !self.deployer.run_in_hand(id) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the task of run {id} did not finish");
+    }
+
+    /// Waits, while time passes half a second of the clock at a time (a
+    /// look of the runner), until the run is over and the Hub's task for
+    /// it has finished ([`Hub::run_task_over`]).
+    pub async fn run_ended(&self, id: openseat_types::id::RunId) -> openseat_store::model::Run {
+        let run = self.run_end_stored(id).await;
+        self.run_task_over(id).await;
+        run
+    }
+
+    /// As [`Hub::run_ended`], but returns as soon as the run's row says
+    /// that it is over: for a test that holds the removal which follows.
+    pub async fn run_end_stored(
+        &self,
+        id: openseat_types::id::RunId,
+    ) -> openseat_store::model::Run {
+        for _ in 0..4000 {
+            let run = self.deployer.run(id).await.unwrap();
+            if run.state.is_terminal() {
+                return run;
+            }
+            self.clock.advance(Duration::from_millis(500));
+            self.breathe().await;
+        }
+        panic!("run {id} did not end");
     }
 
     pub async fn deployment(&self, id: DeploymentId) -> Deployment {

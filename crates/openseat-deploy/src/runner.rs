@@ -997,6 +997,29 @@ impl<S: Store + 'static> Deployer<S> {
         }
     }
 
+    /// How many runs this process has in hand now: those a task of it
+    /// carries, and those whose unseen test start it is still removing.
+    /// A test waits for this to go down before it reads what a start
+    /// that was refused left: the start is asked before its answer is
+    /// stored.
+    pub fn runs_in_hand(&self) -> usize {
+        let jobs = &self.inner.jobs;
+        let watched = locked(&jobs.watched).clone();
+        let clearing = locked(&jobs.clearing);
+        watched.len() + clearing.iter().filter(|id| !watched.contains(*id)).count()
+    }
+
+    /// Whether a task of this process still works on the run: one that
+    /// carries it, or one that removes what its unseen test start left.
+    /// The task of a run that is over stores the run's end first, and
+    /// then asks the backend once to remove what it holds of the run. A
+    /// test waits for this to be false before it changes what the
+    /// backend does next, or counts what it was asked.
+    pub fn run_in_hand(&self, id: RunId) -> bool {
+        let jobs = &self.inner.jobs;
+        locked(&jobs.watched).contains(&id) || locked(&jobs.clearing).contains(&id)
+    }
+
     /// Cancels a run. One that waits is cancelled at once. One that is
     /// going is recorded as cancelled first and stopped then; it becomes
     /// `cancelled` when its processes are gone. One whose unit does not
