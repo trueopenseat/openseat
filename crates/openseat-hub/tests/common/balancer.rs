@@ -14,9 +14,39 @@
 //! balancer's name that the node behind it sets is passed on as it is, so
 //! a node can send a browser to another node.
 //!
-//! One request per connection: the balancer asks the node to close, and
-//! closes after the answer. An upgraded connection, such as a WebSocket,
-//! is carried until one side closes, for as long as it is idle.
+//! **The idle limit.** A connection on which nothing passes in either
+//! direction for [`BalancerOptions::idle_limit`] is closed, as a real
+//! balancer closes it: an upgraded connection, such as a WebSocket, and
+//! as well a request whose answer does not come (the browser gets `504`).
+//! The limit is 75 s unless the options say otherwise. Many balancers
+//! close after 60 s unless the operator sets more; a test of what a Hub
+//! does about that sets the limit it means.
+//!
+//! **The forwarded headers.** The balancer is the first proxy: it removes
+//! `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`, `Forwarded`
+//! and `X-Real-IP` from what the browser sent, and sends the node
+//! `X-Forwarded-For` with the browser's address, `X-Forwarded-Proto: http`
+//! and `X-Forwarded-Host` with the host the browser asked for. A Hub
+//! counts them only from a peer in `server.trusted_proxies`; the nodes of
+//! a cluster with a balancer list this machine there.
+//!
+//! **What this balancer does not do that a real one does.** Tests behind
+//! it are no evidence for these:
+//!
+//! *   **It keeps no connection to a node.** One request per connection:
+//!     it asks the node to close, and closes after the answer. A real
+//!     balancer keeps connections and sends requests down them after the
+//!     node began to drain or froze.
+//! *   It does not try another node when one gives no answer: the browser
+//!     gets `502` until the checks have taken the node out.
+//! *   One good check brings a node back, and a node with one failed
+//!     check still gets new browsers.
+//! *   The checks are made one node after another, each with a limit of
+//!     1 s, so a node that does not answer stretches the round.
+//! *   A [`Browser`] names the balancer's own host only, and its cookies
+//!     are not kept apart by host. A space's host cannot be asked through
+//!     it.
+//! *   It speaks no TLS.
 
 #![allow(dead_code)]
 
@@ -47,7 +77,12 @@ pub struct BalancerOptions {
     pub ready_path: String,
     /// The time between two rounds of checks.
     pub check_every: Duration,
+    /// A connection on which nothing passes for this long is closed.
+    pub idle_limit: Duration,
 }
+
+/// The idle limit unless the options say otherwise.
+pub const IDLE_LIMIT: Duration = Duration::from_secs(75);
 
 impl Default for BalancerOptions {
     fn default() -> Self {
@@ -55,6 +90,7 @@ impl Default for BalancerOptions {
             cookie: COOKIE.to_owned(),
             ready_path: READY_PATH.to_owned(),
             check_every: Duration::from_secs(2),
+            idle_limit: IDLE_LIMIT,
         }
     }
 }
@@ -208,6 +244,10 @@ impl Balancer {
 
     pub fn cookie(&self) -> &str {
         &self.inner.options.cookie
+    }
+
+    pub fn idle_limit(&self) -> Duration {
+        self.inner.options.idle_limit
     }
 
     /// A browser with no cookie yet.
@@ -446,6 +486,7 @@ fn answer(mut client: TcpStream, status: u16, text: &str) {
     let reason = match status {
         502 => "Bad Gateway",
         503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Bad Request",
     };
     let _ = client.write_all(
@@ -480,6 +521,98 @@ fn choose(inner: &Inner, named: Option<&str>) -> Option<(usize, bool)> {
     None
 }
 
+/// The headers by which a proxy reports a client. What a browser sent of
+/// them is not passed on.
+const FORWARDING: [&str; 5] = [
+    "x-forwarded-for",
+    "x-forwarded-proto",
+    "x-forwarded-host",
+    "forwarded",
+    "x-real-ip",
+];
+
+/// How often a thread that carries bytes looks at the idle limit.
+const LOOK: Duration = Duration::from_millis(100);
+
+fn waits(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
+/// When something last passed on a connection, in either direction.
+struct Passed(Mutex<Instant>);
+
+impl Passed {
+    fn now(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    fn idle_for(&self) -> Duration {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).elapsed()
+    }
+}
+
+/// Copies `from` to `to` until one side closes, or until nothing has
+/// passed on the connection for `limit`. Whether the idle limit ended it.
+/// `from` has a short limit for reading, so that the thread looks.
+fn carry(from: &mut TcpStream, to: &mut TcpStream, passed: &Passed, limit: Duration) -> bool {
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        match from.read(&mut buffer) {
+            Ok(0) => return false,
+            Ok(n) => {
+                passed.now();
+                if to.write_all(&buffer[..n]).is_err() {
+                    return false;
+                }
+            }
+            Err(e) if waits(&e) => {
+                if passed.idle_for() >= limit {
+                    return true;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+/// The head of a node's answer, read with a short limit per read.
+enum Answered {
+    Head(Vec<u8>, Vec<u8>),
+    Closed,
+    /// Nothing passed for the idle limit.
+    Idle,
+}
+
+fn read_answer(server: &mut TcpStream, passed: &Passed, limit: Duration) -> Answered {
+    let mut raw = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            let rest = raw.split_off(end + 4);
+            return Answered::Head(raw, rest);
+        }
+        if raw.len() > HEAD_LIMIT {
+            return Answered::Closed;
+        }
+        match server.read(&mut buffer) {
+            Ok(0) => return Answered::Closed,
+            Ok(n) => {
+                passed.now();
+                raw.extend_from_slice(&buffer[..n]);
+            }
+            Err(e) if waits(&e) => {
+                if passed.idle_for() >= limit {
+                    return Answered::Idle;
+                }
+            }
+            Err(_) => return Answered::Closed,
+        }
+    }
+}
+
 fn serve(mut client: TcpStream, inner: &Inner) {
     let _ = client.set_nodelay(true);
     let Some((head, body_start)) = read_head(&mut client) else {
@@ -509,22 +642,51 @@ fn serve(mut client: TcpStream, inner: &Inner) {
         headers.retain(|(n, _)| !n.eq_ignore_ascii_case("connection"));
         headers.push(("Connection".to_owned(), "close".to_owned()));
     }
+    // As the first proxy: what the browser said of itself is dropped, and
+    // the balancer says what it saw.
+    let asked_host = header(&headers, "host").map(str::to_owned);
+    headers.retain(|(n, _)| !FORWARDING.iter().any(|f| n.eq_ignore_ascii_case(f)));
+    if let Ok(peer) = client.peer_addr() {
+        headers.push(("X-Forwarded-For".to_owned(), peer.ip().to_string()));
+    }
+    headers.push(("X-Forwarded-Proto".to_owned(), "http".to_owned()));
+    if let Some(host) = asked_host {
+        headers.push(("X-Forwarded-Host".to_owned(), host));
+    }
     if server.write_all(&head_bytes(&first, &headers)).is_err()
         || server.write_all(&body_start).is_err()
     {
         return answer(client, 502, "the balancer cannot reach the node\n");
+    }
+    let limit = inner.options.idle_limit;
+    let passed = Arc::new(Passed(Mutex::new(Instant::now())));
+    for stream in [&client, &server] {
+        let _ = stream.set_read_timeout(Some(LOOK));
     }
     // The rest of the request, and after an upgrade everything the
     // browser sends, beside the answer.
     let (Ok(mut client_up), Ok(mut server_up)) = (client.try_clone(), server.try_clone()) else {
         return;
     };
+    let passed_up = Arc::clone(&passed);
     std::thread::spawn(move || {
-        let _ = std::io::copy(&mut client_up, &mut server_up);
-        let _ = server_up.shutdown(Shutdown::Write);
+        // At the idle limit the other thread closes the connection, both
+        // ways, after it has said so where it can.
+        if !carry(&mut client_up, &mut server_up, &passed_up, limit) {
+            let _ = server_up.shutdown(Shutdown::Write);
+        }
     });
-    let Some((head, rest)) = read_head(&mut server) else {
-        return answer(client, 502, "the node gave the balancer no answer\n");
+    let (head, rest) = match read_answer(&mut server, &passed, limit) {
+        Answered::Head(head, rest) => (head, rest),
+        Answered::Closed => return answer(client, 502, "the node gave the balancer no answer\n"),
+        Answered::Idle => {
+            let _ = server.shutdown(Shutdown::Both);
+            return answer(
+                client,
+                504,
+                "the node gave no answer within the balancer's idle limit\n",
+            );
+        }
     };
     let Some((first, mut headers)) = head_lines(&head) else {
         return answer(client, 502, "the balancer cannot read the node's answer\n");
@@ -549,7 +711,8 @@ fn serve(mut client: TcpStream, inner: &Inner) {
         ));
     }
     if client.write_all(&head_bytes(&first, &headers)).is_ok() && client.write_all(&rest).is_ok() {
-        let _ = std::io::copy(&mut server, &mut client);
+        passed.now();
+        carry(&mut server, &mut client, &passed, limit);
     }
     let _ = client.shutdown(Shutdown::Both);
     let _ = server.shutdown(Shutdown::Both);
@@ -646,6 +809,29 @@ impl Socket {
             }
         }
     }
+
+    /// Whether the WebSocket is closed within `limit`, in order or cut:
+    /// `false` when it is still open then. Messages that arrive are read
+    /// and dropped.
+    pub fn closed_within(&mut self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            self.0
+                .get_ref()
+                .set_read_timeout(Some(left))
+                .expect("a limit for reading is set");
+            match self.0.read() {
+                Ok(tungstenite::Message::Close(_)) => return true,
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(e)) if waits(&e) => return false,
+                Err(_) => return true,
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -666,6 +852,9 @@ struct StandInState {
 ///
 /// *   the readiness address answers the status of [`StandIn::set_ready`];
 /// *   `/who` answers the node's name;
+/// *   `/head` answers the head of the request as it arrived, line by
+///     line;
+/// *   `/late/<milliseconds>` answers the node's name after that time;
 /// *   `/move/<name>` answers the node's name and sets the balancer's
 ///     cookie to `<name>`;
 /// *   `/ws` is a WebSocket that sends every text message back with the
@@ -762,6 +951,11 @@ fn stand_in_serve(mut client: TcpStream, state: &StandInState) {
     } else {
         state.requests.fetch_add(1, Ordering::SeqCst);
         if path == "/who" {
+            plain(200, "", name)
+        } else if path == "/head" {
+            plain(200, "", &String::from_utf8_lossy(&head))
+        } else if let Some(wait) = path.strip_prefix("/late/") {
+            std::thread::sleep(Duration::from_millis(wait.parse().unwrap_or(0)));
             plain(200, "", name)
         } else if let Some(to) = path.strip_prefix("/move/") {
             let cookie = format!("Set-Cookie: {}={to}; Path=/\r\n", state.cookie);

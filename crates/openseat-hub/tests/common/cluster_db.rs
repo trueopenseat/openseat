@@ -17,17 +17,28 @@
 //! (`cluster_net.rs`), and the test reads the database beside the nodes:
 //! directly ([`Database::sql`]) or through a node's relay
 //! ([`Database::sql_through`]).
+//!
+//! **One fault at a time.** [`Database::stop`], [`Database::slow_pieces`]
+//! and [`Database::restart_shifted`] fail the test while a node's own way
+//! to the database is cut or slowed, and a node's way is not changed while
+//! the database as a whole is slowed or stopped. [`Database::start`] undoes
+//! a stop and nothing else: a slowdown that was set stays.
+//!
+//! **What a server of the harness's own leaves.** Nothing: it is stopped
+//! in order, and [`Database::close`] names every shared-memory segment and
+//! every file under `/dev/shm` of the server that is still there
+//! afterwards. A cluster fails its test for any.
 
 #![allow(dead_code)]
 
-use super::net::{Mode, Relay, Switch};
+use super::net::{Mode, Relay, Switch, Whole};
 use super::ns::RunAs;
 use openseat_store::testing_postgres::{self as pg, TestDatabase};
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgSslMode};
 use sqlx::{Connection, Row};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -196,6 +207,95 @@ struct OwnServer {
     child: Option<Child>,
     /// How far ahead the running server's clock is.
     shift: Duration,
+    /// Every shared-memory segment and file under `/dev/shm` that a
+    /// process of this server was seen with.
+    shared_memory: BTreeSet<String>,
+}
+
+/// The shared memory of the processes `pids`, as the system shows it:
+/// the files under `/dev/shm` that one of them has mapped or that carry
+/// its number in their name, by path, and the System V segments that one
+/// of them made, as `sysv:<id>`.
+fn shared_memory_of(pids: &[u32]) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    for pid in pids {
+        let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default();
+        for line in maps.lines() {
+            if let Some(at) = line.find("/dev/shm/") {
+                found.insert(line[at..].trim_end_matches(" (deleted)").to_owned());
+            }
+        }
+    }
+    // The time-shifting library names its files after the process.
+    for entry in std::fs::read_dir("/dev/shm")
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let number = name.rsplit('_').next().and_then(|n| n.parse::<u32>().ok());
+        if name.contains("faketime") && number.is_some_and(|n| pids.contains(&n)) {
+            found.insert(entry.path().display().to_string());
+        }
+    }
+    let segments = std::fs::read_to_string("/proc/sysvipc/shm").unwrap_or_default();
+    for line in segments.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // key, id, permissions, size, the process that made it, ...
+        let (Some(id), Some(maker)) = (fields.get(1), fields.get(4)) else {
+            continue;
+        };
+        if maker
+            .parse::<u32>()
+            .is_ok_and(|maker| pids.contains(&maker))
+        {
+            found.insert(format!("sysv:{id}"));
+        }
+    }
+    found
+}
+
+/// Whether the segment or file that [`Database::shared_memory`] named is
+/// there.
+pub fn shared_memory_exists(name: &str) -> bool {
+    match name.strip_prefix("sysv:") {
+        None => Path::new(name).exists(),
+        Some(id) => std::fs::read_to_string("/proc/sysvipc/shm")
+            .unwrap_or_default()
+            .lines()
+            .skip(1)
+            .any(|line| line.split_whitespace().nth(1) == Some(id)),
+    }
+}
+
+/// The processes below `root`, with `root`.
+fn with_children(root: u32) -> Vec<u32> {
+    let mut parents: BTreeMap<u32, u32> = BTreeMap::new();
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let stat = std::fs::read_to_string(entry.path().join("stat")).unwrap_or_default();
+        let parent = stat
+            .rfind(')')
+            .and_then(|end| stat[end + 1..].split_whitespace().nth(1))
+            .and_then(|parent| parent.parse::<u32>().ok());
+        if let Some(parent) = parent {
+            parents.insert(pid, parent);
+        }
+    }
+    let mut found = vec![root];
+    let mut next = 0;
+    while next < found.len() {
+        let parent = found[next];
+        next += 1;
+        for (pid, of) in &parents {
+            if *of == parent && !found.contains(pid) {
+                found.push(*pid);
+            }
+        }
+    }
+    found
 }
 
 impl OwnServer {
@@ -253,7 +353,9 @@ impl OwnServer {
                 // Waits inside the server count real time.
                 .env("DONT_FAKE_MONOTONIC", "1");
         }
-        let mut child = command.spawn().expect("the database server starts");
+        // Kept from the first moment, so that a start that fails leaves no
+        // server behind.
+        self.child = Some(command.spawn().expect("the database server starts"));
         let options = self.admin_options("postgres");
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
@@ -269,25 +371,48 @@ impl OwnServer {
             if connected {
                 break;
             }
+            let child = self.child.as_mut().expect("the server was started");
             if let Some(status) = child.try_wait().expect("the server's state is read") {
+                self.child = None;
                 panic!(
                     "the database server ended at start ({status}):\n{}",
                     self.log()
                 );
             }
-            assert!(
-                Instant::now() < deadline,
-                "the database server took no connection within 120 s:\n{}",
-                self.log()
-            );
+            if Instant::now() >= deadline {
+                self.stop();
+                panic!(
+                    "the database server took no connection within 120 s:\n{}",
+                    self.log()
+                );
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
-        self.child = Some(child);
         self.shift = shift;
+        self.look_at_shared_memory();
+    }
+
+    /// Notes the shared memory of the server's processes that run now.
+    fn look_at_shared_memory(&mut self) {
+        if let Some(child) = &self.child {
+            let found = shared_memory_of(&with_children(child.id()));
+            self.shared_memory.extend(found);
+        }
+    }
+
+    /// What is still there of the shared memory that the server's
+    /// processes were seen with.
+    fn shared_memory_left(&self) -> Vec<String> {
+        self.shared_memory
+            .iter()
+            .filter(|name| shared_memory_exists(name))
+            .cloned()
+            .collect()
     }
 
     /// Stops the server as its "fast" shutdown does, and waits for it.
     fn stop(&mut self) {
+        self.look_at_shared_memory();
         let Some(mut child) = self.child.take() else {
             return;
         };
@@ -357,9 +482,20 @@ impl Database {
             run_as: run_as.cloned(),
             child: None,
             shift: Duration::ZERO,
+            shared_memory: BTreeSet::new(),
         };
+        // The directory holds the superuser's password for a moment and
+        // the server's key for good: its owner alone enters it.
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .expect("the server's directory is closed to others");
         let password_file = dir.join("admin-password");
-        std::fs::write(&password_file, &server.admin_password).expect("the password is written");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&password_file)
+            .and_then(|mut file| file.write_all(server.admin_password.as_bytes()))
+            .expect("the password is written");
         make_certificate(dir);
         if let Some(user) = run_as {
             user.own(dir);
@@ -373,6 +509,8 @@ impl Database {
             .arg(format!("--pwfile={}", password_file.display()))
             .output()
             .expect("initdb runs");
+        // The server has the password now; the file is of no more use.
+        std::fs::remove_file(&password_file).expect("the password's file is removed");
         assert!(
             made.status.success(),
             "initdb failed:\n{}\n{}",
@@ -403,12 +541,8 @@ impl Database {
             match started {
                 Ok(()) => break,
                 Err(why) if attempt >= 2 => std::panic::resume_unwind(why),
-                Err(_) => {
-                    if let Some(mut child) = server.child.take() {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                    }
-                }
+                // The start itself left no server behind.
+                Err(_) => {}
             }
         }
         let options = server.admin_options("postgres");
@@ -512,45 +646,84 @@ impl Database {
     // -----------------------------------------------------------------
     // Faults.
 
-    /// The database stops for every node. A server of the harness's own
-    /// is stopped; with a server that somebody else runs, every relay
-    /// closes its connections and refuses new ones.
-    pub fn stop(&self) {
-        match &mut self.inner().kind {
-            Kind::Own(server) => server.stop(),
-            Kind::Given(_) => self.all.set(Mode::Refuse),
+    /// Fails the test while a node's own way to the database is cut or
+    /// slowed: the two kinds of fault are not in force together.
+    fn no_node_is_cut_or_slowed(&self, what: &str) {
+        let relays = self.relays.lock().unwrap_or_else(|e| e.into_inner());
+        for relay in relays.iter() {
+            let own = relay.own_mode();
+            assert!(
+                own == Mode::Pass,
+                "{what} was not done: the relay at port {} is set to {own:?} for its node alone, \
+                 and the two kinds of fault are not built to be in force together; reconnect \
+                 that node first",
+                relay.port()
+            );
         }
     }
 
-    /// The database is back, as it was before [`Database::stop`]: a
-    /// server of the harness's own with the clock it had.
-    pub fn start(&self) {
+    /// The database as a whole, as the nodes find it.
+    pub fn whole(&self) -> Whole {
+        self.all.whole()
+    }
+
+    /// The database stops for every node. A server of the harness's own
+    /// is stopped; with a server that somebody else runs, every relay
+    /// closes its connections and refuses new ones. Fails the test while a
+    /// node's own way is cut or slowed.
+    pub fn stop(&self) {
+        self.no_node_is_cut_or_slowed("stopping the database");
         match &mut self.inner().kind {
             Kind::Own(server) => {
-                if server.child.is_none() {
-                    let shift = server.shift;
-                    server.start(shift);
-                }
+                server.stop();
+                self.all.stop(false);
             }
-            Kind::Given(_) => self.all.set(Mode::Pass),
+            Kind::Given(_) => self.all.stop(true),
         }
+    }
+
+    /// Undoes [`Database::stop`], and nothing else: a server of the
+    /// harness's own runs again with the clock it had, and a slowdown
+    /// that was set before the stop is in force again.
+    pub fn start(&self) {
+        if let Kind::Own(server) = &mut self.inner().kind
+            && server.child.is_none()
+        {
+            let shift = server.shift;
+            server.start(shift);
+        }
+        self.all.start();
     }
 
     /// Every piece that any node sends waits `by` on its way to the
-    /// server. Zero ends it.
-    pub fn slow(&self, by: Duration) {
-        self.all.set(if by.is_zero() {
-            Mode::Pass
-        } else {
-            Mode::Delay(by)
-        });
+    /// server, one piece of a connection after another. Zero ends it.
+    /// Not a delay per statement: a simple query waits once, the first
+    /// use of a prepared statement twice, a new connection once for each
+    /// piece of its handshake ([`Database::new_connection`] measures it).
+    /// Fails the test while the database is stopped or a node's own way
+    /// is cut or slowed.
+    pub fn slow_pieces(&self, by: Duration) {
+        self.no_node_is_cut_or_slowed("slowing the database");
+        assert!(
+            self.all.whole() != Whole::Stopped,
+            "slowing the database was not done: the database is stopped, so it would have no \
+             effect; start it first"
+        );
+        self.all.slow(by);
     }
 
     /// Stops the server and serves the same data from a server process
     /// whose clock is `by` ahead. Fails the test when the server's own
-    /// time does not show the shift within 2 s, and for a server that the
-    /// harness does not run. Zero gives the machine's clock again.
+    /// time does not show the shift within 2 s, for a server that the
+    /// harness does not run, while the database is stopped, and while a
+    /// node's own way is cut or slowed. Zero gives the machine's clock
+    /// again.
     pub fn restart_shifted(&self, by: Duration) {
+        self.no_node_is_cut_or_slowed("restarting the database");
+        assert!(
+            self.all.whole() != Whole::Stopped,
+            "restarting the database was not done: the test stopped it; start it first"
+        );
         {
             let mut inner = self.inner();
             let Kind::Own(server) = &mut inner.kind else {
@@ -588,9 +761,12 @@ impl Database {
     // Reading and writing beside the nodes.
 
     /// Runs `sql` on the Hubs' schema as an administrative role, on a
-    /// connection that passes no relay. A `SELECT`, `WITH`, `VALUES` or
-    /// `SHOW` gives its rows, each as a JSON object by column name; any
-    /// other statement gives no row.
+    /// connection that passes no relay. A `SELECT`, `WITH`, `VALUES`,
+    /// `TABLE` or `SHOW`, and an `INSERT`, `UPDATE` or `DELETE` with
+    /// `RETURNING`, gives its rows, each as a JSON object by column name.
+    /// The statements that are known to give no row give none. Any other
+    /// text fails the test: one that begins with a bracket or a comment,
+    /// or with a word this file does not know.
     pub fn sql(&self, sql: &str) -> Vec<serde_json::Value> {
         let sql = sql.to_owned();
         let inner = self.inner();
@@ -692,6 +868,76 @@ impl Database {
         }
     }
 
+    /// How a new connection travels through a relay that delays each
+    /// piece by `by`: the number of pieces the node's side sent until the
+    /// connection could be used, and the time that took. The time is the
+    /// pieces times `by`, and what the machine adds. The connection is
+    /// made as a Hub's store makes one: by name, with TLS where the server
+    /// asks for it, as the Hubs' role with its password.
+    ///
+    /// The relay is one of its own that no node uses, so nothing else is
+    /// counted. A later test states its bound for "slow" from this number,
+    /// not from a guess. Fails the test while the database as a whole is
+    /// slowed or stopped.
+    pub fn new_connection(&self, by: Duration) -> (u64, Duration) {
+        let relay = self.relay();
+        relay.set(Mode::DelayPieces(by));
+        let before = relay.counts().pieces_from_node;
+        let started = Instant::now();
+        let limit = by * 40 + Duration::from_secs(30);
+        let made = self
+            .connect_through(&relay, limit)
+            .unwrap_or_else(|| panic!("no connection through a slowed relay within {limit:?}"))
+            .unwrap_or_else(|why| panic!("no connection through a slowed relay: {why}"));
+        let took = started.elapsed();
+        let pieces = relay.counts().pieces_from_node - before;
+        drop(made);
+        relay.set(Mode::Pass);
+        self.relays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|other| !Arc::ptr_eq(other, &relay));
+        (pieces, took)
+    }
+
+    /// The shared-memory segments and the files under `/dev/shm` of a
+    /// server of the harness's own that are there now: files by path,
+    /// System V segments as `sysv:<id>`. Empty for a server that somebody
+    /// else runs.
+    pub fn shared_memory(&self) -> Vec<String> {
+        match &mut self.inner().kind {
+            Kind::Own(server) => {
+                server.look_at_shared_memory();
+                server.shared_memory_left()
+            }
+            Kind::Given(_) => Vec::new(),
+        }
+    }
+
+    /// For the end of a cluster: a server of the harness's own is stopped
+    /// in order. What it left of its shared memory, which is removed here
+    /// and named to the caller: a server that was stopped in order leaves
+    /// none.
+    pub fn close(&self) -> Vec<String> {
+        let mut inner = self.inner();
+        let Kind::Own(server) = &mut inner.kind else {
+            return Vec::new();
+        };
+        server.stop();
+        let left = server.shared_memory_left();
+        for name in &left {
+            match name.strip_prefix("sysv:") {
+                None => {
+                    let _ = std::fs::remove_file(name);
+                }
+                Some(id) => {
+                    let _ = Command::new("ipcrm").args(["-m", id]).status();
+                }
+            }
+        }
+        left
+    }
+
     /// Every table of the Hubs' schema with the number of its rows and a
     /// digest of them.
     pub fn tables(&self) -> BTreeMap<String, (i64, String)> {
@@ -739,37 +985,66 @@ impl Drop for Database {
     }
 }
 
-/// Whether `sql` gives rows.
-fn gives_rows(sql: &str) -> bool {
-    let first = sql
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    matches!(first.as_str(), "select" | "with" | "values" | "show")
+/// What kind of statement `sql` is, by its first word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gives {
+    /// Rows that can be read as a sub-query.
+    Rows,
+    /// The one value of `SHOW`.
+    Shown,
+    /// The rows of a `RETURNING`.
+    Returned,
+    Nothing,
+}
+
+/// The statements that give no row.
+const NO_ROWS: [&str; 22] = [
+    "alter", "analyze", "begin", "call", "comment", "commit", "create", "delete", "do", "drop",
+    "grant", "insert", "lock", "notify", "reset", "revoke", "rollback", "set", "truncate",
+    "update", "vacuum", "reindex",
+];
+
+/// Whether `sql` gives rows, or why this file cannot tell.
+fn gives(sql: &str) -> Result<Gives, String> {
+    let lowered = sql.to_ascii_lowercase();
+    let mut words = lowered.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+    let first = words.next().unwrap_or("");
+    match first {
+        "select" | "with" | "values" | "table" => Ok(Gives::Rows),
+        "show" => Ok(Gives::Shown),
+        "insert" | "update" | "delete" if words.any(|word| word == "returning") => {
+            Ok(Gives::Returned)
+        }
+        word if NO_ROWS.contains(&word) => Ok(Gives::Nothing),
+        _ => Err(format!(
+            "the harness cannot tell whether this statement gives rows, and would not return \
+             \"no rows\" for one that has some: begin it with its own first word, without a \
+             bracket or a comment before it:\n{sql}"
+        )),
+    }
 }
 
 async fn try_run(
     conn: &mut PgConnection,
     sql: &str,
 ) -> Result<Vec<serde_json::Value>, sqlx::Error> {
-    if !gives_rows(sql) {
-        sqlx::raw_sql(sql).execute(conn).await?;
-        return Ok(Vec::new());
-    }
-    let first = sql
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if first == "show" {
-        let rows = sqlx::raw_sql(sql).fetch_all(conn).await?;
-        return Ok(rows
-            .iter()
-            .map(|row| serde_json::json!({ "value": row.try_get::<String, _>(0).unwrap_or_default() }))
-            .collect());
-    }
-    let wrapped = format!("SELECT row_to_json(q)::text FROM ({sql}) q");
+    let wrapped = match gives(sql).unwrap_or_else(|why| panic!("{why}")) {
+        Gives::Nothing => {
+            sqlx::raw_sql(sql).execute(conn).await?;
+            return Ok(Vec::new());
+        }
+        Gives::Shown => {
+            let rows = sqlx::raw_sql(sql).fetch_all(conn).await?;
+            return Ok(rows
+                .iter()
+                .map(|row| serde_json::json!({ "value": row.try_get::<String, _>(0).unwrap_or_default() }))
+                .collect());
+        }
+        Gives::Rows => format!("SELECT row_to_json(q)::text FROM ({sql}) q"),
+        Gives::Returned => {
+            format!("WITH q AS ({sql}) SELECT row_to_json(q)::text FROM q")
+        }
+    };
     let rows = sqlx::raw_sql(&wrapped).fetch_all(conn).await?;
     Ok(rows
         .iter()
@@ -805,6 +1080,24 @@ impl Through {
             match tokio::time::timeout(limit, try_run(&mut conn, sql)).await {
                 Ok(done) => Some((done, conn)),
                 // Dropped in the middle of an exchange: closed, not used again.
+                Err(_) => None,
+            }
+        });
+        let (done, conn) = done?;
+        self.conn = Some(conn);
+        Some(done.map_err(|why| why.to_string()))
+    }
+
+    /// Runs a query as a prepared statement that the connection keeps, as
+    /// most of a Hub's statements travel: prepared at its first use on
+    /// this connection, which is two pieces, and one piece afterwards.
+    /// The number of rows; `None` when no answer came within `limit`.
+    pub fn prepared(&mut self, sql: &str, limit: Duration) -> Option<Result<usize, String>> {
+        let mut conn = self.conn.take().expect("the connection is still usable");
+        let done = self.runtime.block_on(async {
+            let asked = sqlx::query(sql).persistent(true).fetch_all(&mut conn);
+            match tokio::time::timeout(limit, asked).await {
+                Ok(done) => Some((done.map(|rows| rows.len()), conn)),
                 Err(_) => None,
             }
         });
