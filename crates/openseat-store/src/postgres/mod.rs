@@ -46,7 +46,7 @@ mod spaces;
 mod variants;
 
 pub use copy::PgImport;
-pub use leases::HubLease;
+pub use leases::{HubLease, LeftMark};
 pub use report::ServerReport;
 #[cfg(feature = "race-hooks")]
 pub use tx::{Fault, Pause, Point, Statement};

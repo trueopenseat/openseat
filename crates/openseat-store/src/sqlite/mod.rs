@@ -316,9 +316,31 @@ fn lock_for_this_process(path: &Path) -> StoreResult<File> {
                 Path::new(&lock_path).display()
             ))
         })?;
+    // Private also when an earlier build made it with another mode: the
+    // mode given above applies only to a file that is made (C63(6)).
+    let private = file.metadata().and_then(|meta| {
+        use std::os::unix::fs::PermissionsExt as _;
+        if meta.permissions().mode() & 0o7777 == 0o600 {
+            return Ok(());
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+    });
+    if let Err(e) = private {
+        tracing::warn!(
+            "the mode of the lock file {} could not be set to 0600: {e}",
+            Path::new(&lock_path).display()
+        );
+    }
     // A lock file a command run as root makes stays the Hub's to open
-    // (C62(4)). Best effort: a user who is not root keeps its own.
-    let _ = give_to_directory_owner(&file, Path::new(&lock_path));
+    // (C62(4)). A user who is neither root nor the owner keeps its own,
+    // and that is logged: the owner cannot open such a file (C63(6)).
+    if let Err(e) = give_to_directory_owner(&file, Path::new(&lock_path)) {
+        tracing::warn!(
+            "the lock file {} could not be given to the owner of its directory: {e}. The owner \
+             of the directory cannot open it: remove it, or give it to that owner",
+            Path::new(&lock_path).display()
+        );
+    }
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => Err(StoreError::Unavailable(format!(

@@ -8370,3 +8370,58 @@ point; these are the ones of the lease and the work gate.
   rename, now ends with the copy committed (its source is marked by then);
   a lease found lost after the marker now leaves the marker as it was and
   the source unmarked, rather than the marker pending.
+
+### Stage 5, piece 5.1-D2: the mark names its copy (C63)
+
+- The `database-left` mark carries the SHA-256 of the SQLite file its copy
+  back made, the same digest as `sqlite_sha256` in that copy's pending
+  marker (C63(1)). The mark said only that the database was left. So a
+  pending marker in one data directory was settled by the mark of a copy
+  back from another data directory: its stale file was renamed into
+  place, and one installation had two SQLite databases, one without the
+  later writes.
+- Settling takes the database as marked by this copy only when the mark's
+  digest is the marker's (C63(2)). A mark with another digest, or with
+  none (an earlier build wrote such marks), is refused with
+  `storage.database_moved`, whatever is at the place: the message says
+  that another copy left the database, prints what the mark says, and
+  says that this data directory does not hold the installation's database
+  and that its file beside the place is stale. Nothing is renamed or
+  removed, and no dump is offered. The copy back itself refuses the same
+  way when the mark it finds after writing is not its own.
+- The way out for a mark of this copy whose file is lost is given as two
+  steps, dump and restore (C63(3)): check the dump with `pg_restore -l`
+  before the schema is dropped; steps 1 and 2 of "Backup and restore"
+  only, no Hub started. The message prints what the mark says, and warns
+  that the rerun removes any file at `hub.db.copying`.
+- A file system that makes neither a rename that replaces nothing nor a
+  hard link is named in the message when the copy back fails on it after
+  its mark, with the way out: move the data directory to a file system
+  that does and settle again, or the two steps there (C63(4)). A settling
+  that finds the copy's file in place removes a second name of it at
+  `hub.db.copying`, which a rename by a hard link can leave; a hard link
+  whose old name cannot be removed is reported, and settled the same way.
+- On a marked database with a pending marker of the copy that marked it,
+  the refusal of `backup`, `rotate-keys`, `init-admin` and the `backend`
+  commands, and the line of `check`, name what settles it: `db copy` or a
+  starting Hub (C63(5)). They said to use the SQLite configuration.
+- The lock file `hub.db.lock` is set to mode 0600 also when it exists; a
+  mode that cannot be set and a hand-over to the directory's owner that
+  fails are logged (C63(6)).
+- Store: `PgStore::mark_left` takes the digest and answers the mark the
+  database has now; `PgStore::left` answers a `LeftMark` (what it says,
+  and the digest, `None` for a mark that names no copy).
+  `sqlite::copy::is_no_safe_rename` is new.
+- Tests (C63(7)): the two data directories of this row, with the other
+  copy in full and stopped after its mark; a mark that names no copy; a
+  failed mark keeps the file beside its place; a mark written although the
+  copy was told it failed, settled by a rerun and by a Hub; the mark
+  refused by the server's lease check with the renewal held (in the Hub's
+  test, and in the store with the local deadline open); a Hub on the same
+  data directory that takes the lease before the mark; a file and a side
+  file that appear at the place between the mark and the rename; a file
+  system without a safe rename; the way out with a real `pg_dump` and
+  `pg_restore`, skipped with a line where they are not installed; the
+  rename by a hard link; a lock file that exists. Changed statement:
+  `init-admin`'s refusal of a pending marker is now tested with a backend
+  of the kind `test`, so it is no longer skipped as root.

@@ -1696,7 +1696,12 @@ async fn call(store: &PgStore, method: &str) {
                 .unwrap(),
         ),
         "release_lease" => store.release_lease(&random_hex(), "me", NOW).await.unwrap(),
-        "mark_left" => store.mark_left("left by a test").await.unwrap(),
+        "mark_left" => ignore(
+            store
+                .mark_left("left by a test", &"0".repeat(64))
+                .await
+                .unwrap(),
+        ),
         "insert_events" => store.insert_events(&[event()]).await.unwrap(),
         "delete_events_before" => ignore(store.delete_events_before(NOW).await.unwrap()),
         "insert_environment" => store
@@ -2769,6 +2774,84 @@ async fn a_paused_holder_commits_nothing_after_the_take_over() {
         a.recorded().is_empty(),
         "a write was sent after the deadline"
     );
+}
+
+/// Stage 5, C63(1): the mark names its copy by the digest of the copy's
+/// file, and is written once: a second mark is not written, and the answer
+/// is the mark the database has, so that a copy does not take another
+/// copy's mark for its own. A mark of a build that named no copy reads as
+/// no copy's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_mark_names_its_copy_and_is_written_once() {
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    assert_eq!(store.left().await.unwrap(), None);
+    let (first, second) = ("a".repeat(64), "b".repeat(64));
+    let mark = store.mark_left("left by the first", &first).await.unwrap();
+    assert_eq!(mark.said, "left by the first");
+    assert!(mark.names(&first) && !mark.names(&second));
+    assert_eq!(store.left().await.unwrap(), Some(mark.clone()));
+    let kept = store
+        .mark_left("left by the second", &second)
+        .await
+        .unwrap();
+    assert_eq!(kept, mark);
+    assert_eq!(store.left().await.unwrap(), Some(mark));
+    // Not a digest: nothing is written.
+    assert!(matches!(
+        store.mark_left("left", "not a digest").await,
+        Err(StoreError::Invalid(_))
+    ));
+    // The mark of a build that named no copy.
+    let mut admin = case.admin().await;
+    sqlx::query("UPDATE leases SET holder = 'left, said an earlier build' WHERE name = $1")
+        .bind("database-left")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let old = store.left().await.unwrap().unwrap();
+    assert_eq!(old.said, "left, said an earlier build");
+    assert_eq!(old.sha256, None);
+    assert!(!old.names(&first));
+    assert!(old.described().contains("names no copy"), "{old:?}");
+}
+
+/// Stage 5, C62(1), C63(7): the mark is refused by the server's own check
+/// of the lease, not by the local deadline. The holder's local deadline is
+/// far away and nothing renews; the lease row names another holder, as
+/// after a take by a Hub while this process stalled. The mark's
+/// transaction is begun and its statement sent, and the check before the
+/// commit refuses it: no mark is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_mark_is_refused_by_the_server_s_lease_check_once_another_holds_the_lease() {
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    let _held = store
+        .hold_hub("db-copy", timing(60_000, 50_000, 5_000))
+        .await
+        .unwrap();
+    let mut admin = case.admin().await;
+    sqlx::query("UPDATE leases SET holder = 'another', fencing = fencing + 1 WHERE name = 'hub'")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    store.record(true);
+    let refused = store.mark_left("left by a test", &"c".repeat(64)).await;
+    match refused {
+        Err(StoreError::Unavailable(why)) => {
+            assert!(why.contains("the server no longer gives"), "{why}");
+        }
+        other => panic!("the mark was not refused by the server's check: {other:?}"),
+    }
+    // The local fence let the transaction begin: the refusal is the
+    // server's.
+    assert!(
+        !store.recorded().is_empty(),
+        "no statement was sent: the local fence refused the mark"
+    );
+    store.record(false);
+    assert_eq!(written(&mut admin, "database-left").await, 0);
+    assert_eq!(store.left().await.unwrap(), None);
 }
 
 /// Moves the server's expiry of the `hub` lease to `ms` from the server's
