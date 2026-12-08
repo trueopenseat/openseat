@@ -373,17 +373,7 @@ async fn a_run_whose_image_has_no_record_is_image_missing() {
         .request_run(space.id, Some(hub.user))
         .await
         .unwrap();
-    let mut ended = None;
-    for _ in 0..4000 {
-        let now = hub.deployer.run(run.id).await.unwrap();
-        if now.state.is_terminal() {
-            ended = Some(now);
-            break;
-        }
-        hub.clock.advance(std::time::Duration::from_millis(500));
-        hub.breathe().await;
-    }
-    let ended = ended.expect("the run ended");
+    let ended = hub.run_ended(run.id).await;
     assert_eq!(
         ended.reason,
         Some(ErrorCode::BackendImageMissing),
@@ -596,6 +586,51 @@ async fn a_space_moved_onto_the_current_id_before_its_turn_is_skipped() {
     let reason = ended.spaces[0].reason.clone().unwrap_or_default();
     assert!(reason.contains("no longer runs on an older id"), "{reason}");
     assert_eq!(hub.active_version(space.id).await.number, 2);
+}
+
+/// A person's deployment that ends between the rebuild's look at the
+/// space and the rebuild's own deployment is not put under an older
+/// bundle: the rebuild reads the space again once its deployment exists,
+/// cancels it, and looks again. Before, the rebuild deployed the bundle of
+/// the version it had read, over the person's new version. The look and
+/// the deployment are held apart here at the read between them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_that_ends_between_the_rebuild_s_look_and_its_deployment_is_kept() {
+    use openseat_types::api::rebuilds::RebuildSpaceState;
+    let hub = Hub::new().await;
+    let admin = admin(&hub).await;
+    hub.fake.set_images(vec![image("default", 'a', &["3.12"])]);
+    let space = hub.space("old").await;
+    hub.deploy(space.id, &files_with(&project("old", ""))).await;
+    hub.fake.set_images(vec![image("default", 'c', &["3.12"])]);
+    // The rebuild has looked at the space, and found it on the older id.
+    hub.store.hold("version_source", 1);
+    let started = hub
+        .deployer
+        .start_rebuild(admin, by_image("default"))
+        .await
+        .unwrap();
+    hub.until("the rebuild's look at the space", || async {
+        hub.store.held("version_source") == 1
+    })
+    .await;
+    // A person deploys meanwhile, onto the current id.
+    let mine = hub.deploy(space.id, &files_with(&project("old", ""))).await;
+    let active = hub.active_version(space.id).await;
+    assert_eq!(Some(active.id), mine.version_id);
+    assert_eq!(active.image_id, Some(id('c')));
+    hub.store.let_go("version_source");
+    let ended = rebuilt(&hub, started.id).await;
+    assert_eq!(
+        ended.spaces[0].state,
+        RebuildSpaceState::Skipped,
+        "{ended:?}"
+    );
+    let reason = ended.spaces[0].reason.clone().unwrap_or_default();
+    assert!(reason.contains("no longer runs on an older id"), "{reason}");
+    let after = hub.active_version(space.id).await;
+    assert_eq!(after.id, active.id, "the person's version stays active");
+    assert_eq!(after.number, 2);
 }
 
 /// [4.3-I, §5] A start refused with `backend.image_missing` says the

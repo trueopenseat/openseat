@@ -1123,6 +1123,39 @@ impl<S: Store + 'static> Deployer<S> {
                     true,
                 )
                 .await;
+            // The space was looked at before the deployment was made, and
+            // a person's deployment may have ended in between: the space
+            // then has another active version than the one read above,
+            // and this deployment would put the older bundle over it.
+            // From here on no other deployment of the space can begin, so
+            // the space is read once more. When its active version is
+            // another one, this deployment is asked to stop. A rebuild in
+            // place then looks at the space again, as after a wait for a
+            // deployment; a move takes the end of its cancelled deployment
+            // as it takes any other.
+            if let Ok(deployment) = &created {
+                let active_now = inner
+                    .store
+                    .space(space.id)
+                    .await?
+                    .and_then(|space| space.active_version_id);
+                if active_now != Some(active.id) {
+                    let _ = self.cancel_deployment(deployment.id).await;
+                    if !self.is_moving(space.id) {
+                        drop(step);
+                        match self.wait_deployment(deployment.id).await {
+                            // Asked too late: the deployment is the
+                            // space's, and the row says so.
+                            Ok(ended) if ended.state == DeploymentState::Succeeded => {
+                                next.deployment_id = Some(deployment.id);
+                                next.state = RebuildSpaceState::Succeeded;
+                                return self.store_rebuild_space(next).await;
+                            }
+                            _ => continue,
+                        }
+                    }
+                }
+            }
             match created {
                 Ok(deployment) => {
                     next.deployment_id = Some(deployment.id);

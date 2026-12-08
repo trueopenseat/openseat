@@ -8861,6 +8861,62 @@ The review found no fault of high severity.
   run again. The kind had deleted the container and the note, so no
   mark is left.
 
+### Tests on slow machines, and a rebuild that met a deployment that had just ended
+
+- Product fault, found through a test that failed on a hosted machine: a
+  rebuild read which version of a space is active, and made its own
+  deployment of that version's bundle a moment later. A person's
+  deployment of the space that ended in between was not seen: the
+  rebuild's deployment was no longer refused, because nothing was in
+  progress any more, and it put the older bundle over the person's new
+  version. Now the rebuild reads the space again once its own deployment
+  exists, when no other deployment of the space can begin. If the active
+  version is another one, it asks its deployment to stop. A rebuild in
+  place then looks at the space again, as it does after it waited for a
+  deployment: the space is skipped, or the new version is rebuilt. A
+  move takes the end of its cancelled deployment as it takes any other.
+  The cancelled deployment stays in the space's list of deployments.
+- Test: `a_deployment_that_ends_between_the_rebuild_s_look_and_its_deployment_is_kept`
+  holds the rebuild between its look and its deployment, lets a person
+  deploy, and asks that the space is skipped and the person's version
+  stays active. It fails without the change each time.
+- The deployer has two additions that only tests use: `run_in_hand`
+  says whether a task of the runner still works on a run, and
+  `runs_in_hand` counts the runs a task of the runner works on.
+- Test faults, none of them a fault of the product:
+  - The helpers that wait for the end of a run returned when the run's
+    end was stored. The runner removes the run from its backend after
+    that. A test that then set how the fake backend answers, cleared or
+    counted its calls, or put files in place could meet that removal.
+    The helpers of all suites are now one, `Hub::run_ended`, which also
+    waits until the run's task has finished. Seen once with the
+    processor throttled, as a removal counted too early in
+    `a_run_whose_removal_is_under_way_is_not_chosen_and_others_are`.
+  - The wait of the tests about runs that are held back moved the clock
+    and waited a fixed number of short pauses. On a slow machine a
+    start was asked for and its refusal not yet stored, and the run was
+    read as `running` where `queued` was expected (seen twice with the
+    processor throttled). The wait now also lasts until the runner has
+    no run in hand that the backend does not run.
+  - A test's hook that waits at an event was called with a lock of the
+    test's event list held, on a thread of the runtime. Another event
+    recorded meanwhile waited for the lock on the runtime's second
+    thread. With both threads held nothing read the database
+    connections, and the test's next read failed after 30 s with "no
+    database connection became free or could be made in time". The hook
+    is now called without the lock, and the one hook that waits tells
+    the runtime so. Test:
+    `a_hook_that_waits_at_an_event_does_not_hold_other_events_or_the_store`
+    fails without the change each time.
+  - The count of the tries of a move that cannot end moved the clock
+    twelve times with a few short pauses each. It now waits for the try
+    that follows each pause.
+  - `each_mail_sent_is_recorded_at_once_so_a_stop_mails_nobody_twice`
+    stopped the look at the outbox after 300 ms of real time, and
+    expected the first mail to be sent by then. With the processor
+    throttled it was not (seen once). The test now stops the look once
+    the second mail is under way.
+
 ### Stage 4, piece 4.3-L: the kind keeps its record of a start that failed after the mark (C154)
 
 - On `podman`, a start that fails after the mark of the start was
@@ -8889,3 +8945,72 @@ The review found no fault of high severity.
   a start that Podman refuses after the mark keeps the note, the mark
   and the end, and the Hub's removal takes them; a unit test of the
   one-step removal; the render's test states the new instance id.
+
+### Stage 5, piece 5.2-H: the cluster harness
+
+Test code and CI only. No behaviour of the Hub changes.
+
+- New: a harness for the tests of several nodes, in
+  `crates/openseat-hub/tests/common/`. `cluster.rs` holds `Cluster`,
+  `Node`, `NodeOptions` and `ClusterOptions`: node processes started
+  from the built `openseat-hub` binary, each with a name, a port, a
+  configuration file and a log of its own, all with one data directory
+  at one path and one PostgreSQL database. A test includes `cluster.rs`
+  beside `mod common;`.
+- A node can be started, stopped cleanly, have its Hub alone killed, be
+  "powered off" (the Hub and everything it started are killed), and be
+  frozen and woken with the stop and continue signals: the Hub alone,
+  or the Hub with every process it started.
+- `cluster_net.rs`: one TCP relay per node between the node and the
+  database. It passes, holds every byte (a network that drops
+  packets), delays what the node sends, or refuses (a stopped server).
+  One switch sets all relays at once. A relay counts the bytes it saw,
+  so a test can show that a node sent nothing, or that what it sent got
+  no answer.
+- `cluster_db.rs`: `Database`. For the tests that fault the server, the
+  harness runs a PostgreSQL server of its own from the server programs
+  on the machine, with a certificate it makes, and owns the process
+  (C112). `stop` and `start` stop and start it. `restart_shifted` starts
+  it again on the same data with a clock that is ahead, by the library
+  `libfaketime`; it reads the server's time afterwards and fails when
+  the shift does not show within 2 s. The other tests use the server
+  `OPENSEAT_TEST_POSTGRES` names; there "stopped" is the relays'
+  switch. `sql` runs a statement beside the nodes and gives rows as
+  JSON; `sql_through` sends one through a node's relay.
+- `cluster_ns.rs`: a node whose Hub is process 1 of a process-id
+  namespace of its own, with `/proc` of that namespace alone and a
+  runtime directory of its own, or another node's, mounted for it. It
+  needs root; the Hub runs as the user `OPENSEAT_TEST_CLUSTER_USER`
+  names.
+- `balancer.rs`: a small reverse proxy with a cookie that names the
+  node. It carries WebSockets, asks every node's readiness address
+  every two seconds, takes a node out after two failed checks, keeps a
+  node's browsers and sends it no new ones after a `404`, and leaves
+  alone a cookie of its name that the node set. Stand-in nodes are in
+  the same file.
+- `tests/cluster_harness.rs`: the harness's own tests. Each fault is
+  shown with one node. The balancer is shown with stand-in nodes. Three
+  real nodes are shown one after another on one database and one data
+  directory behind the balancer, with a second node beside the first
+  that waits and stops with `storage.database_in_use`.
+- The Hub's `Cargo.toml` has a feature `cluster-preview` that changes
+  nothing (C112). Piece 5.2a2 gives it its meaning.
+- CI: a job `cluster` with PostgreSQL 19 in a container, the server
+  programs of PostgreSQL 19 and `libfaketime` from packages. It sets
+  `OPENSEAT_REQUIRE_CLUSTER=1`, so a test that lacks its database fails.
+  The `host` job runs the test of a node in a namespace as root, before
+  the host tests, with `OPENSEAT_REQUIRE_CLUSTER_ROOT=1`.
+- The README describes the harness and what its tests need.
+- Not yet possible, and said in the harness and the README:
+  - Two nodes that serve at the same time. Until piece 5.2a2 a Hub
+    takes the `hub` lease of its database.
+  - A runtime directory per node outside a namespace. A Hub on the
+    testing backend keeps its runtime files in `run` below the data
+    directory and has no key for another place. The nodes share it.
+  - Nodes on the systemd backend, with a helper per node. The harness
+    runs nodes on the testing backend only. The lines of the plan that
+    need a helper bring it.
+  - `[node] name` in a node's configuration. The Hub refuses a table it
+    does not know; one constant in `cluster.rs` turns it on.
+- Not run: the two CI jobs have not run on a hosted runner. The server
+  of the harness's own was run with PostgreSQL 16 only.

@@ -17,6 +17,10 @@ connect = ["dep:openseat-ext-connect"]
 # PostgreSQL as the Hub's database (stage 5, C21). Without it a Hub
 # refuses `[database] kind = "postgres"` at start and uses SQLite alone.
 postgres = ["openseat-store/postgres"]
+# Several nodes before the last piece of stage 5.2 has landed (C90). It
+# changes nothing yet: the cluster harness builds with it from the start
+# (C112), and piece 5.2a2 gives it its meaning. No release is built with it.
+cluster-preview = []
 
 [dependencies]
 openseat-types.workspace = true

@@ -696,10 +696,17 @@ async fn an_undo_that_cannot_finish_is_tried_again_without_end_and_holds_up_noth
             .filter(|c| matches!(c, Call::TakeSpace { space: s } if *s == space.id))
             .count()
     };
+    // Each pause that passes is followed by a try, which is waited for:
+    // on a slow host a try takes longer than a few breaths, and time that
+    // passes while it is under way shortens no pause.
     for _ in 0..12 {
+        let before = tries();
         hub.clock.advance(Duration::from_secs(61));
-        for _ in 0..5 {
+        for _ in 0..400 {
             hub.breathe().await;
+            if tries() > before {
+                break;
+            }
         }
     }
     assert!(tries() > 6, "tried {} times", tries());
