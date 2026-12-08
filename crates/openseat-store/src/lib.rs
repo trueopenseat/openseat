@@ -21,6 +21,6 @@ pub mod testing_faults;
 #[cfg(feature = "testing")]
 pub mod testing_postgres;
 
-pub use any::{DatabaseKind, HubHold, HubStore};
-pub use hold::{LeaseTiming, lease_clock, process_identity};
+pub use any::{DatabaseKind, HeldMember, HubHold, HubStore, MemberHold};
+pub use hold::{LeaseTiming, MEMBER_WRITES_FOR, lease_clock, process_identity};
 pub use repo::{StoreError, StoreResult};

@@ -9098,3 +9098,68 @@ Test code and CI only. No behaviour of the Hub changes.
   whose removal failed is removed by the next sweep; a rebuild test
   with the store failing at the second read, in place and for a move.
   The fake backend has a start that fails with its record kept.
+
+### Stage 5, piece 5.2a1: members in the store
+
+- The store knows the members of a cluster. Migration 21, with the same
+  number on SQLite and on PostgreSQL, adds three tables: `nodes` (one
+  row for each time a node started), `node_beats` (the heartbeat of a
+  member that is not ended) and `space_placement` (one row per space,
+  made when first needed). Nothing reads them in a running Hub yet: a
+  Hub on SQLite or on PostgreSQL behaves as before. Piece 5.2a2 makes
+  the Hub a member.
+- New in the store's interface: `MemberRepo` (join, activate, witness,
+  heartbeat, drain, declare gone, clean, leave, list, remove ended
+  rows, the database's time), and on `LeaseRepo` the leases of members,
+  `hold_lease` and `drop_lease`. On PostgreSQL every time of a member
+  and of such a lease is the server's.
+- A handle of the PostgreSQL store can write "as" a member
+  (`as_member`, and the handle of a `MemberHold`). Each of its writing
+  transactions ends with a read of the member's row, under the
+  member's own advisory lock, and commits only while the member is not
+  ended. Whoever ends a member takes that lock alone, so it waits for
+  the member's transactions that are committing, and every later one
+  commits nothing. A handle "under" a lease (`under`) also reads the
+  lease's row first.
+- `hold_member` joins and holds the member: on PostgreSQL the hold has
+  a connection of its own for the heartbeat, and its handle sends
+  writes only until 20 seconds after the last heartbeat that succeeded
+  was sent. Once a store holds a member, the store's own handle sends
+  no write but a join.
+- A member is ended in one place, whatever ends it: its heartbeat row
+  is deleted and the heartbeat's time is kept in `last_beat_at`. A
+  successor (`join_member` with `succeeds`) takes over the running
+  runs of the earlier member and ends its unfinished deployments in
+  the same transaction. A deployment whose version is already the
+  space's active version is recorded as succeeded; the others fail
+  with `deploy.interrupted`. `clean_member` does the same for a member
+  that was declared gone, and records the event `node.gone` once.
+- A command's take of the `hub` lease (`hold_hub`) now looks at the
+  members. It is refused while a member is not ended and its
+  heartbeat is fresh, naming the nodes. Members with a stale heartbeat
+  it ends itself, and it is then refused, with the time left, until
+  the wait has passed since their last heartbeat. A member that was
+  stopped on purpose does not hold it up; the lease says which runs
+  such a member left. A join is refused while a command holds the
+  lease. With no members the take is as before. `hold_hub_among`
+  takes the node timeout and the wait; `hold_hub` uses 30 seconds and
+  340 seconds.
+- On SQLite the lock on the database file is the fence. A join there
+  ends every other row that is not ended, whatever its name, cleans
+  it, and removes ended rows older than a day. It is never refused.
+- `db copy` leaves out `nodes`, `node_beats` and `space_placement`, as
+  it leaves out leases. An import refuses a target that has a member
+  that is not ended.
+- Tests: the conformance suite has the cases of members, run on both
+  databases; the PostgreSQL tests show the fence, the hold, the
+  leases, the succession and a command's take with the store's race
+  hooks; the kinds table lists every new write method; the pins of
+  SQLite's earlier SQL are unchanged, with new pins for the migration
+  and for `src/sqlite/members.rs`.
+- Tests changed because what they stated is no longer true: the
+  schema's version is 21, and it has 55 tables. The tests that undo
+  migration 20 (SQLite) or 18 (PostgreSQL) to make an older database
+  now undo migration 21 first, and expect 21 in the list of applied
+  migrations.
+- Not in this piece: any change to the Hub, the deployer or the
+  commands. No error code is new.

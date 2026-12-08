@@ -12,6 +12,7 @@ pub mod host_accounts;
 pub mod images;
 pub mod integrations;
 pub mod mail;
+pub mod members;
 pub mod races;
 pub mod remains;
 pub mod runs;
@@ -57,6 +58,10 @@ pub struct Expectations {
     /// compress ([`types::ABOVE_THE_CAP`] bytes). A text at the cap is
     /// kept by every store.
     pub long_indexed_text: Outcome,
+    /// Whether several members can be not ended at once (stage 5, piece
+    /// 5.2a1): on a database that several Hubs use. On a database of one
+    /// Hub a join ends every other row.
+    pub several_members: bool,
 }
 
 /// Runs every case, each on a store of its own.
@@ -337,6 +342,20 @@ where
         &open().await,
     ))
     .await;
+    Box::pin(members::one_member_from_join_to_leave(&open().await)).await;
+    Box::pin(members::a_host_mark_above_the_signed_range(&open().await)).await;
+    Box::pin(members::draining_and_leaving(&open().await)).await;
+    Box::pin(members::the_succession(&open().await)).await;
+    Box::pin(members::leases_of_members(&open().await)).await;
+    if expect.several_members {
+        Box::pin(members::a_member_is_seen_declared_gone_and_cleaned(
+            &open().await,
+        ))
+        .await;
+        Box::pin(members::joining_beside_other_members(&open().await)).await;
+    } else {
+        Box::pin(members::one_hub_on_its_database(&open().await)).await;
+    }
 }
 
 pub(crate) const T0: i64 = 1_800_000_000_000;

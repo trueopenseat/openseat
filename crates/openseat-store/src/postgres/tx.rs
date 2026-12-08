@@ -22,6 +22,8 @@
 //! answered as any error of the transaction. Only database work happens
 //! in the body.
 
+use super::leases::MEMBER_GATE_ALONE;
+use super::members::{LOCK_PLACEMENT, PLACE_PLACEMENT};
 use super::{Failure, PgStore, Query, classify};
 use crate::repo::{StoreError, StoreResult};
 use sha2::{Digest, Sha256};
@@ -160,6 +162,8 @@ impl<'s> Attempt<'s> {
             Ok(Ok(value)) => ControlFlow::Break(Ok(value)),
             Ok(Err(TxError::Store(e))) => ControlFlow::Break(Err(e)),
             Ok(Err(TxError::Retry(code))) => {
+                #[cfg(feature = "race-hooks")]
+                self.store.inner.hooks.note_retry(code);
                 if self.tries >= MAX_TRIES {
                     return ControlFlow::Break(Err(StoreError::Unavailable(format!(
                         "`{}` failed {MAX_TRIES} times on SQLSTATE {code}",
@@ -251,6 +255,10 @@ pub(crate) struct Tx<'c> {
     method: &'static str,
     /// The statements run so far that are not guards.
     done: usize,
+    /// Set by the transaction in which a member ends its own row, holding
+    /// its own lock alone: the read of that row at the end, which would
+    /// find it ended, is left out.
+    ends_itself: bool,
 }
 
 impl<'c> Tx<'c> {
@@ -259,9 +267,11 @@ impl<'c> Tx<'c> {
         store: &'c PgStore,
         method: &'static str,
     ) -> TxResult<Tx<'c>> {
-        // No transaction is begun once the `hub` lease's local deadline
-        // has passed (C56).
-        store.fence()?;
+        // No transaction is begun once the local deadline of what the
+        // handle writes under has passed: the `hub` lease's (C56), or the
+        // member's (C81). Nor through a store's own handle once the store
+        // holds a member, but for a join (C108).
+        store.fence_for(method)?;
         // Sessions are read-only by default (C58(4)): this transaction,
         // fenced as above, is the one that asks to write.
         let tx = sqlx::Connection::begin_with(conn, BEGIN_WRITING).await?;
@@ -270,6 +280,7 @@ impl<'c> Tx<'c> {
             store,
             method,
             done: 0,
+            ends_itself: false,
         };
         tx.note("BEGIN");
         tx.fault_at_begin().await?;
@@ -278,7 +289,7 @@ impl<'c> Tx<'c> {
 
     /// Records the statement, when recording.
     #[allow(unused_variables)]
-    fn note(&self, sql: &str) {
+    pub(crate) fn note(&self, sql: &str) {
         #[cfg(feature = "race-hooks")]
         self.store.inner.hooks.note(self.method, sql);
     }
@@ -393,6 +404,94 @@ impl<'c> Tx<'c> {
         Ok(())
     }
 
+    /// The transaction's connection, for the steps that the store also
+    /// runs outside the wrapper (ending a member). What is sent on it is
+    /// neither recorded nor counted.
+    pub(crate) fn conn(&mut self) -> &mut PgConnection {
+        &mut self.tx
+    }
+
+    /// Takes the schema's lock alone, as a guard (kind K): the lease gate
+    /// of 5.1, which a take of the `hub` lease holds alone too, so that a
+    /// join and a command's take never miss one another (C81), and two
+    /// first members never both find nobody to ask (C104).
+    pub(crate) async fn guard_schema(&mut self) -> TxResult<()> {
+        if !self.unguarded() {
+            self.note(ADVISORY_LOCK);
+            sqlx::query(ADVISORY_LOCK)
+                .bind(super::leases::gate_key(&self.store.inner.schema))
+                .execute(&mut *self.tx)
+                .await?;
+        }
+        self.reached(Point::AfterGuard).await;
+        Ok(())
+    }
+
+    /// Takes the lock of the member `id` alone, as a guard (kind K):
+    /// whoever changes a member's state waits here for the member's
+    /// writers that are committing, and every later one waits for it
+    /// (C82).
+    pub(crate) async fn guard_member_alone(&mut self, id: &str) -> TxResult<()> {
+        if !self.unguarded() {
+            self.lock_member_alone(id).await?;
+        }
+        self.reached(Point::AfterGuard).await;
+        Ok(())
+    }
+
+    /// Takes the lock of the member `id` alone, after the transaction's
+    /// guard.
+    pub(crate) async fn lock_member_alone(&mut self, id: &str) -> TxResult<()> {
+        self.note(MEMBER_GATE_ALONE);
+        sqlx::query(MEMBER_GATE_ALONE)
+            .bind(super::leases::member_key(&self.store.inner.schema, id))
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
+    /// Locks the placement row of `space`, as a guard (kind C, C84, C99):
+    /// the row is inserted if absent, then locked. A transaction that
+    /// also takes the space's own guard takes that one first.
+    // No method of piece 5.2a1 decides under it: pieces 5.2c1 and 5.2d1
+    // bring them. A test runs it.
+    #[cfg_attr(not(feature = "race-hooks"), allow(dead_code))]
+    pub(crate) async fn guard_placement(&mut self, space: &str) -> TxResult<()> {
+        if !self.unguarded() {
+            self.note(PLACE_PLACEMENT);
+            sqlx::query(PLACE_PLACEMENT)
+                .bind(space)
+                .execute(&mut *self.tx)
+                .await?;
+            self.note(LOCK_PLACEMENT);
+            sqlx::query(LOCK_PLACEMENT)
+                .bind(space)
+                .execute(&mut *self.tx)
+                .await?;
+        }
+        self.reached(Point::AfterGuard).await;
+        Ok(())
+    }
+
+    /// Whether `lease` is held now, by the server's clock: the lease's
+    /// row is read and locked for sharing ([`NAMED_LEASE_CHECK`]), so that
+    /// it cannot pass to another holder before this transaction ends.
+    ///
+    /// [`NAMED_LEASE_CHECK`]: super::leases::NAMED_LEASE_CHECK
+    pub(crate) async fn lease_held(&mut self, lease: &crate::model::LeaseHeld) -> TxResult<bool> {
+        self.note(super::leases::NAMED_LEASE_CHECK);
+        Ok(super::leases::read_named_lease(lease, &mut self.tx).await?)
+    }
+
+    /// Says that this transaction ended the member `id` while holding its
+    /// lock alone. When the handle writes as that member, its row is not
+    /// read again at the end: it would be found ended.
+    pub(crate) fn ended_member(&mut self, id: &str) {
+        if self.store.fence.member().is_some_and(|(own, _)| own == id) {
+            self.ends_itself = true;
+        }
+    }
+
     /// Ends the transaction as the body says.
     pub(crate) async fn end<T>(
         mut self,
@@ -405,32 +504,62 @@ impl<'c> Tx<'c> {
                 self.fault_before_commit().await?;
                 // Nor is a commit sent then: the transaction is rolled
                 // back (C56).
-                if let Err(e) = self.store.fence() {
+                if let Err(e) = self.store.fence_for(self.method) {
                     self.note("ROLLBACK");
                     let _ = self.tx.rollback().await;
                     return Err(TxError::Store(e));
                 }
-                // The server's own check (C57(1)): the lease row, locked
-                // for sharing, still names this holder, so that a take
-                // waits until this transaction has ended. Only the commit
-                // follows: the row stays locked for as short a time as
-                // can be. Before it, the lease gate is taken shared, whose
-                // fair queue keeps a renewal from waiting without end
+                // A handle "under" a lease (C5): each lease's row, locked
+                // for sharing, is still this holder's by the server's
+                // clock. Before the member's own check: a member's lock
+                // is taken last (C94).
+                let under = std::sync::Arc::clone(&self.store.under);
+                for lease in under.iter() {
+                    if !self.lease_held(lease).await? {
+                        self.note("ROLLBACK");
+                        let _ = self.tx.rollback().await;
+                        return Err(TxError::Store(super::leases::named_lease_lost(&lease.name)));
+                    }
+                }
+                // The server's own check (C57(1), C81): the `hub` lease's
+                // row, or the member's row, locked for sharing, still
+                // names this holder or a member that is not ended, so
+                // that a take, or whoever ends the member, waits until
+                // this transaction has ended. Only the commit follows:
+                // the row stays locked for as short a time as can be.
+                // Before it, the gate is taken shared, whose fair queue
+                // keeps a renewal or an ending from waiting without end
                 // behind a stream of such reads (see `GATE_SHARED`). A
                 // SQLite store needs none of this: one process at a time
                 // has its file, by the lock on it.
-                if self.store.inner.fence.server_check().is_some() {
-                    self.note(super::leases::GATE_SHARED);
-                    self.note(super::leases::LEASE_CHECK);
-                }
-                match super::leases::read_lease_for_commit(&self.store.inner.fence, &mut self.tx)
-                    .await?
-                {
-                    Some(true) => self.reached(Point::AfterLeaseCheck).await,
-                    Some(false) => {
+                let fence = std::sync::Arc::clone(&self.store.fence);
+                let checked = if self.ends_itself {
+                    None
+                } else {
+                    if fence.member().is_some() {
+                        self.note(super::leases::MEMBER_GATE_SHARED);
+                        self.note(super::leases::MEMBER_CHECK);
+                    } else if fence.server_check().is_some() {
+                        self.note(super::leases::GATE_SHARED);
+                        self.note(super::leases::LEASE_CHECK);
+                    }
+                    super::leases::check_for_commit(&fence, &mut self.tx).await?
+                };
+                match checked {
+                    Some(Some(super::leases::Checked::Lease)) => {
+                        self.reached(Point::AfterLeaseCheck).await;
+                    }
+                    Some(Some(super::leases::Checked::Member)) => {
+                        self.reached(Point::AfterMemberCheck).await;
+                    }
+                    Some(None) => {
                         self.note("ROLLBACK");
                         let _ = self.tx.rollback().await;
-                        return Err(TxError::Store(super::leases::not_held_on_the_server()));
+                        return Err(TxError::Store(if fence.member().is_some() {
+                            super::leases::member_ended_on_the_server()
+                        } else {
+                            super::leases::not_held_on_the_server()
+                        }));
                     }
                     None => {}
                 }
@@ -485,6 +614,9 @@ pub enum Point {
     /// After the read of the `hub` lease that ends a transaction while the
     /// lease is held (C57(1)), right before `COMMIT`.
     AfterLeaseCheck,
+    /// After the read of the member's row that ends a transaction of a
+    /// handle "as" a member (C81), right before `COMMIT`.
+    AfterMemberCheck,
     /// After the `n`th statement that is not a guard, counted from 1;
     /// the same whether the guard is taken or not.
     AfterStatement(usize),
@@ -545,6 +677,9 @@ mod hooks {
         faults: Vec<(&'static str, Fault)>,
         recording: bool,
         recorded: Vec<Statement>,
+        /// The SQLSTATE of every transaction the server made the wrapper
+        /// run again.
+        retried: Vec<&'static str>,
     }
 
     #[derive(Default)]
@@ -567,6 +702,10 @@ mod hooks {
                     sql: sql.to_owned(),
                 });
             }
+        }
+
+        pub(crate) fn note_retry(&self, code: &'static str) {
+            self.state().retried.push(code);
         }
 
         fn take_fault(&self, method: &'static str, fault: Fault) -> bool {
@@ -659,6 +798,12 @@ mod hooks {
         /// What was recorded, and forgets it.
         pub fn recorded(&self) -> Vec<Statement> {
             std::mem::take(&mut self.inner.hooks.state().recorded)
+        }
+
+        /// The SQLSTATE of every transaction the server made this store
+        /// run again since the last call: `40P01` is a deadlock.
+        pub fn retried(&self) -> Vec<&'static str> {
+            std::mem::take(&mut self.inner.hooks.state().retried)
         }
     }
 
