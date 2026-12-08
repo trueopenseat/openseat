@@ -42,9 +42,19 @@
 //! On SQLite there is no janitor: the one Hub's join cleans every other
 //! row (C106).
 
-use openseat_store::model::{Beat, EndedWhy, Member, MemberState, Millis, NodeId};
+use crate::Deployer;
+use openseat_store::model::{
+    Beat, DeploymentState, EndedWhy, GoneReport, LeaseHeld, Leased, Member, MemberState, Millis,
+    NodeId,
+};
+use openseat_store::repo::Store;
+use openseat_types::api::ErrorBody;
+use openseat_types::api::deployments::DeploymentState as ApiState;
+use openseat_types::error::{Error, ErrorCode};
+use openseat_types::id::DeploymentId;
+use serde_json::json;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 /// The lease the janitor works under.
@@ -357,6 +367,288 @@ pub fn plan(look: &Look<'_>, waits: &mut Waits) -> Vec<Act> {
         acts.push(Act::Remove { before });
     }
     acts
+}
+
+/// What one pass did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PassReport {
+    /// Whether this process held the lease for the pass.
+    pub held: bool,
+    /// Whether it judged other nodes (C118(1)).
+    pub judged: bool,
+    /// The members it declared gone.
+    pub declared: Vec<NodeId>,
+    /// The members it cleaned, with what the cleaning changed.
+    pub cleaned: Vec<(NodeId, GoneReport)>,
+    /// How many ended rows it removed.
+    pub removed: u64,
+    /// Whether the pass stopped before its end: a write failed, or its
+    /// own clock said that the lease may have been lost.
+    pub stopped: bool,
+}
+
+/// The janitor of one process: its lease, its counts of the second wait,
+/// and what it asks of the member the process is.
+pub struct Janitor<S> {
+    deployer: Deployer<S>,
+    view: Weak<dyn MemberView>,
+    times: Times,
+    waits: Waits,
+    /// The lease, and when the renewal that last succeeded was sent, on
+    /// the clock of [`Waits`].
+    held: Option<(LeaseHeld, Duration)>,
+}
+
+impl<S: Store + 'static> Janitor<S> {
+    /// A janitor that counts on [`openseat_store::lease_clock`]. It keeps
+    /// `view` weakly: once the member's last other holder lets it go, the
+    /// janitor does nothing more.
+    pub fn new(deployer: &Deployer<S>, view: &Arc<dyn MemberView>, times: Times) -> Self {
+        Self::with_clock(deployer, view, times, Arc::new(openseat_store::lease_clock))
+    }
+
+    /// As [`Janitor::new`], counting on `clock`.
+    pub fn with_clock(
+        deployer: &Deployer<S>,
+        view: &Arc<dyn MemberView>,
+        times: Times,
+        clock: OwnClock,
+    ) -> Self {
+        Janitor {
+            deployer: deployer.clone(),
+            view: Arc::downgrade(view),
+            times,
+            waits: Waits::with_clock(clock),
+            held: None,
+        }
+    }
+
+    /// The counts of the second wait.
+    pub fn waits(&self) -> &Waits {
+        &self.waits
+    }
+
+    /// The lease as this janitor last held it.
+    pub fn lease(&self) -> Option<&LeaseHeld> {
+        self.held.as_ref().map(|(lease, _)| lease)
+    }
+
+    /// The lease is not this process's (any more): every count starts
+    /// again at the next look.
+    fn let_go(&mut self) {
+        self.held = None;
+        self.waits.reset();
+    }
+
+    /// Whether the renewal that last succeeded was sent less than
+    /// [`STOP_AFTER`] ago on the janitor's own clock.
+    fn in_time(&self) -> bool {
+        self.held
+            .as_ref()
+            .is_some_and(|(_, at)| self.waits.now().saturating_sub(*at) < STOP_AFTER)
+    }
+
+    /// Takes or renews the lease. A renewal that comes after the lease
+    /// moved, under another id of this process, or later than
+    /// [`STOP_AFTER`] after the last one, starts every count again
+    /// (C118(2)). A renewal that fails keeps what was held: the next one
+    /// decides.
+    async fn hold(&mut self, me: &NodeId) -> Option<LeaseHeld> {
+        let sent = self.waits.now();
+        match self
+            .deployer
+            .inner
+            .store
+            .hold_lease(LEASE, me, LEASE_TTL)
+            .await
+        {
+            Ok(Leased::Held(lease)) => {
+                let same = self.held.as_ref().is_some_and(|(before, at)| {
+                    before.holder == lease.holder
+                        && before.fencing == lease.fencing
+                        && sent.saturating_sub(*at) < STOP_AFTER
+                });
+                if !same {
+                    self.waits.reset();
+                }
+                self.held = Some((lease.clone(), sent));
+                Some(lease)
+            }
+            Ok(Leased::Other(_) | Leased::NotAMember) => {
+                self.let_go();
+                None
+            }
+            Err(e) => {
+                tracing::warn!("the lease `{LEASE}` could not be taken: {e}");
+                None
+            }
+        }
+    }
+
+    /// One pass: the lease, then what [`plan`] decides, each step under
+    /// the lease and only while the janitor's own clock says it may still
+    /// hold it.
+    pub async fn pass(&mut self) -> PassReport {
+        let mut report = PassReport::default();
+        let Some(view) = self.view.upgrade() else {
+            self.let_go();
+            return report;
+        };
+        // A node that may not work holds no lease: another takes it.
+        if !view.can_work() {
+            self.let_go();
+            return report;
+        }
+        let me = view.id();
+        let Some(lease) = self.hold(&me).await else {
+            return report;
+        };
+        report.held = true;
+        let store = &self.deployer.inner.store;
+        let members = match store.members().await {
+            Ok(members) => members,
+            Err(e) => {
+                tracing::warn!("the janitor could not read the members: {e}");
+                return report;
+            }
+        };
+        // Read after the members: a heartbeat can only look younger.
+        let database_now = match store.database_now().await {
+            Ok(now) => now,
+            Err(e) => {
+                tracing::warn!("the janitor could not read the database's time: {e}");
+                return report;
+            }
+        };
+        report.judged = view.can_work() && view.beats_on_time();
+        drop(view);
+        let acts = plan(
+            &Look {
+                me: &me,
+                members: &members,
+                database_now,
+                judges: report.judged,
+                times: self.times,
+            },
+            &mut self.waits,
+        );
+        for act in acts {
+            if !self.in_time() {
+                report.stopped = true;
+                break;
+            }
+            let store = &self.deployer.inner.store;
+            let done = match act {
+                Act::Declare { id, seen_beat_at } => {
+                    match store.declare_gone(&id, seen_beat_at, &lease).await {
+                        Ok(declared) => {
+                            if declared {
+                                tracing::warn!(
+                                    member = %id.as_str(),
+                                    "a member whose heartbeat stopped was declared gone"
+                                );
+                                self.waits.start(&id);
+                                report.declared.push(id);
+                            }
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                Act::Clean(id) => match store.clean_member(&id, &lease).await {
+                    Ok(Some(gone)) => {
+                        self.finish_failed(&id, &gone.deployments, &lease).await;
+                        report.cleaned.push((id, gone));
+                        Ok(())
+                    }
+                    Ok(None) => Ok(()),
+                    Err(e) => Err(e),
+                },
+                Act::Remove { before } => match store.delete_ended_members(before, &lease).await {
+                    Ok(removed) => {
+                        report.removed += removed;
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                },
+            };
+            if let Err(e) = done {
+                // A lost lease committed nothing; the next renewal says
+                // whether it is held.
+                tracing::warn!("the janitor stopped its pass: {e}");
+                report.stopped = true;
+                break;
+            }
+        }
+        report
+    }
+
+    /// Writes for each deployment that a cleaning failed what any other
+    /// interrupted deployment gets (C118(4)): the last line of its log,
+    /// the event `deployment.failed`, and the failed try of a followed
+    /// source. Best-effort: the deployment is failed already.
+    async fn finish_failed(&self, member: &NodeId, failed: &[DeploymentId], lease: &LeaseHeld) {
+        let deployer = &self.deployer;
+        let inner = &deployer.inner;
+        let error = Error::new(
+            ErrorCode::DeployInterrupted,
+            "the node that ran the deployment stopped answering and was declared gone. Nothing \
+             was activated; deploy again",
+        );
+        openseat_store::under_lease(lease, async {
+            for id in failed {
+                let row = match inner.store.deployment(*id).await {
+                    Ok(Some(row)) => row,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        tracing::warn!(deployment = %id, "an interrupted deployment could not be read: {e}");
+                        continue;
+                    }
+                };
+                if row.state != DeploymentState::Failed
+                    || row.error_code != Some(ErrorCode::DeployInterrupted)
+                {
+                    continue;
+                }
+                if inner.logs.result(*id).is_none()
+                    && let Ok(log) = inner.logs.open(*id).await
+                {
+                    log.result(ApiState::Failed, Some(ErrorBody::from(error.clone())));
+                }
+                inner.logs.close(*id);
+                deployer.event(
+                    "deployment.failed",
+                    row.space_id,
+                    None,
+                    Some(ErrorCode::DeployInterrupted),
+                    json!({ "deployment": id.to_string(), "node": member.as_str() }),
+                );
+                deployer.source_deployment_failed(&row, &error).await;
+            }
+        })
+        .await;
+    }
+}
+
+/// Starts the janitor of this process: one task that makes a pass every
+/// [`PASS_EVERY`] while it holds the lease `janitor` (C4, C94). `view`
+/// is the member this process is; the task keeps it weakly, and ends
+/// once nothing else holds it or the runs are let go of at a stop. The
+/// Hub calls it once, on PostgreSQL alone: on SQLite there is no janitor
+/// (C106).
+pub fn start<S: Store + 'static>(deployer: &Deployer<S>, view: Arc<dyn MemberView>, times: Times) {
+    let mut janitor = Janitor::new(deployer, &view, times);
+    drop(view);
+    let deployer = deployer.clone();
+    tokio::spawn(async move {
+        loop {
+            if deployer.inner.jobs.released() || janitor.view.strong_count() == 0 {
+                return;
+            }
+            janitor.pass().await;
+            deployer.inner.clock.sleep(PASS_EVERY).await;
+        }
+    });
 }
 
 #[cfg(test)]

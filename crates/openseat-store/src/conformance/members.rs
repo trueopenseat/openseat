@@ -151,6 +151,57 @@ async fn deployment_of<S: Store>(store: &S, w: &World, node: &NodeId) -> crate::
 // ---------------------------------------------------------------------
 // On every database.
 
+/// [5.2a3, C118(4)] A cleaning answers the deployments it failed with
+/// `deploy.interrupted`, in the order of their ids, so that the Hub can
+/// write what else an interrupted deployment gets; a deployment whose
+/// version it found active is not among them. A cleaning that finds
+/// nothing to clean answers `None`.
+pub async fn a_cleaning_names_the_deployments_it_failed<S: Store>(store: &S) {
+    a_cleaning_names_the_deployments_it_failed_with(store, async |_| {}).await;
+}
+
+/// As [`a_cleaning_names_the_deployments_it_failed`]. `revive` makes the
+/// member it is given not ended again, on a database where a join ends
+/// every other member (SQLite); elsewhere it does nothing.
+pub async fn a_cleaning_names_the_deployments_it_failed_with<S: Store>(
+    store: &S,
+    revive: impl AsyncFnOnce(&NodeId),
+) {
+    let alpha = joined(store, "alpha").await;
+    store.activate_member(&alpha.id).await.unwrap();
+    let beta = joined(store, "beta").await;
+    let first = world(store, "first").await;
+    let second = world(store, "second").await;
+    let mut failed = vec![
+        deployment_of(store, &second, &beta.id).await.id,
+        deployment_of(store, &first, &beta.id).await.id,
+    ];
+    failed.sort();
+    // Left while its deployments were under way: to be cleaned once its
+    // last heartbeat is older than the node timeout.
+    assert!(store.leave_member(&beta.id, true).await.unwrap());
+    revive(&alpha.id).await;
+    let janitor = lease(store, "janitor", &alpha.id).await;
+    a_moment().await;
+    assert_eq!(
+        store.uncleaned_members(Duration::ZERO).await.unwrap(),
+        vec![beta.id.clone()]
+    );
+    let report = store
+        .clean_member(&beta.id, &janitor)
+        .await
+        .unwrap()
+        .expect("the member is cleaned");
+    assert_eq!(report.deployments, failed);
+    assert_eq!(report.deployments_failed, 2);
+    for id in &failed {
+        let row = store.deployment(*id).await.unwrap().unwrap();
+        assert_eq!(row.state, DeploymentState::Failed);
+        assert_eq!(row.error_code, Some(ErrorCode::DeployInterrupted));
+    }
+    assert_eq!(store.clean_member(&beta.id, &janitor).await.unwrap(), None);
+}
+
 /// One member, from its join to its orderly stop.
 pub async fn one_member_from_join_to_leave<S: Store>(store: &S) {
     assert!(store.members().await.unwrap().is_empty());
@@ -747,6 +798,7 @@ pub async fn a_member_is_seen_declared_gone_and_cleaned<S: Store>(store: &S) {
         .unwrap()
         .expect("the member is cleaned");
     assert_eq!(report.deployments_failed, 1);
+    assert_eq!(report.deployments, vec![interrupted.id]);
     let cleaned = stored(store, &beta.id).await;
     assert!(cleaned.cleaned_at.is_some());
     assert_eq!(cleaned.last_beat_at, Some(beat_at));

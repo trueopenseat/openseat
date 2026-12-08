@@ -419,6 +419,8 @@ cases! {
     members_a_member_is_seen_declared_gone_and_cleaned =>
         conformance::members::a_member_is_seen_declared_gone_and_cleaned,
     members_joining_beside_other_members => conformance::members::joining_beside_other_members,
+    members_a_cleaning_names_the_deployments_it_failed =>
+        conformance::members::a_cleaning_names_the_deployments_it_failed,
     integrations_integrations_and_connections =>
         conformance::integrations::integrations_and_connections,
     integrations_sources_and_removal => conformance::integrations::sources_and_removal,

@@ -7,14 +7,16 @@
 //! has (C108(5)). There is no janitor here, so the join that ends such a
 //! row also cleans it. Times are the host's clock.
 
-use super::{Query, SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, map_error, word};
+use super::{
+    Query, SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, map_error, parsed, word,
+};
 use crate::model::{
     Beat, Beaten, EndedWhy, GoneReport, HostMark, JoinRefused, JoinRule, Joined, LeaseHeld, Leased,
     Member, MemberActivated, MemberState, Millis, NewMember, NodeId, RESERVED_LEASES, Release,
 };
 use crate::repo::{MemberRepo, StoreError, StoreResult};
 use openseat_types::ErrorCode;
-use openseat_types::id::EventId;
+use openseat_types::id::{DeploymentId, EventId};
 use sqlx::SqliteConnection;
 use sqlx::sqlite::SqliteRow;
 use std::collections::BTreeMap;
@@ -105,7 +107,8 @@ const SUCCEED_ACTIVATED: &str = "UPDATE deployments SET state = 'succeeded',
 const FAIL_UNFINISHED: &str = "UPDATE deployments SET state = 'failed',
         error_code = ?3, fault = ?4, finished_at = ?2, updated_at = ?2,
         revision = revision + 1
-    WHERE node_id = ?1 AND state NOT IN ('succeeded', 'failed', 'cancelled')";
+    WHERE node_id = ?1 AND state NOT IN ('succeeded', 'failed', 'cancelled')
+    RETURNING id";
 
 const UNFINISHED_OF: &str = "SELECT 1 AS named
     WHERE EXISTS (SELECT 1 FROM runs WHERE node_id = ?1 AND state IN ('queued', 'running'))
@@ -323,23 +326,29 @@ async fn end_on(
 }
 
 /// Ends the unfinished deployments of the member `node`, as on Postgres:
-/// how many were failed.
-async fn end_deployments(conn: &mut SqliteConnection, node: &str, now: Millis) -> StoreResult<u32> {
+/// the ids of those that were failed, in order.
+async fn end_deployments(
+    conn: &mut SqliteConnection,
+    node: &str,
+    now: Millis,
+) -> StoreResult<Vec<DeploymentId>> {
     execute(
         q(SUCCEED_ACTIVATED).bind(node.to_owned()).bind(now),
         &mut *conn,
     )
     .await?;
-    let failed = execute(
+    let mut failed = fetch_list(
         q(FAIL_UNFINISHED)
             .bind(node.to_owned())
             .bind(now)
             .bind(ErrorCode::DeployInterrupted.as_str())
             .bind(FAULT_HUB),
         &mut *conn,
+        |row| parsed(row, "id"),
     )
     .await?;
-    Ok(u32::try_from(failed).unwrap_or(u32::MAX))
+    failed.sort();
+    Ok(failed)
 }
 
 /// Cleans the ended member `id`, named `name`: its deployments are ended,
@@ -350,7 +359,8 @@ async fn clean_on(
     name: &str,
     now: Millis,
 ) -> StoreResult<GoneReport> {
-    let failed = end_deployments(conn, id, now).await?;
+    let deployments = end_deployments(conn, id, now).await?;
+    let failed = u32::try_from(deployments.len()).unwrap_or(u32::MAX);
     execute(q(SET_CLEANED).bind(id.to_owned()).bind(now), &mut *conn).await?;
     let detail = serde_json::json!({
         "node": id,
@@ -367,6 +377,7 @@ async fn clean_on(
     .await?;
     Ok(GoneReport {
         deployments_failed: failed,
+        deployments,
     })
 }
 
