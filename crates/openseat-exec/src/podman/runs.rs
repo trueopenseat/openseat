@@ -985,10 +985,16 @@ impl PodmanBackend {
     }
 
     async fn start_run_inner(&self, live: &Live, spec: &RunSpec, image: &str) -> Result<()> {
+        // What an earlier try of the run left is removed first (C150(1)),
+        // whatever the start is then answered.
+        if let Some(left) = self.note_of(spec.run_id).await? {
+            self.remove_earlier_try(live, spec, &left).await?;
+        }
         // A refusal that stands is one made before anything was started
         // (C148(1)): the run waits for the backend, and is not lost.
-        // One start is the test of the refusal (C149(1)).
-        let test = self.start_gate()?;
+        // One start is the test of the refusal (C149(1)); while the
+        // sources are untried, one start at a time (C150(3)).
+        let test = self.start_gate().await?;
         self.may_start(live, spec.space_id).await?;
         let name = container_name(&spec.instance_id);
         match live.client.inspect(&name).await {
@@ -997,8 +1003,7 @@ impl PodmanBackend {
             Err(e) => return Err(self.api_error("the run's id cannot be looked up", &e)),
         }
         let run_dir = self.host.trees.run_i.join(spec.instance_id.as_str());
-        if std::fs::symlink_metadata(&run_dir).is_ok() || self.note_of(spec.run_id).await?.is_some()
-        {
+        if std::fs::symlink_metadata(&run_dir).is_ok() {
             return Err(super::id_in_use(&spec.instance_id));
         }
         if spec.network == Network::Allow {
@@ -1139,6 +1144,62 @@ impl PodmanBackend {
     /// Makes what the run needs and starts its container. On a failure,
     /// the error and the container's id if one was made: the caller
     /// removes everything.
+    /// Removes what an earlier try of the run left (C150(1)): the run's
+    /// note names another start than this one, as after a test start
+    /// that no source of liveness saw and whose removal failed, or was
+    /// cut off by a Hub that stopped. Its container is stopped by then,
+    /// and goes with its directories and the note; the start then goes
+    /// on as the run's first.
+    ///
+    /// A container of the earlier start that still runs, or that is not
+    /// the run's, is never touched: the id is in use, as before. A
+    /// removal that fails is answered as busy, before this start made
+    /// anything: the Hub asks again, and the run is not lost for it.
+    async fn remove_earlier_try(&self, live: &Live, spec: &RunSpec, left: &RunNote) -> Result<()> {
+        if left.instance == spec.instance_id {
+            return Err(super::id_in_use(&spec.instance_id));
+        }
+        match live.client.inspect(&container_name(&left.instance)).await {
+            Err(ApiError::Status { code: 404, .. }) => {}
+            Ok(found) => {
+                let ours = found.config.labels.get(RUN_LABEL) == Some(&spec.run_id.to_string());
+                if !ours || !not_running(found.state.status.as_deref()) {
+                    return Err(super::id_in_use(&spec.instance_id));
+                }
+            }
+            Err(e) => {
+                return Err(crate::error::busy(
+                    "run",
+                    format!(
+                        "what an earlier start of the run left cannot be looked up yet: {}",
+                        self.api_error("the container", &e).message
+                    ),
+                ));
+            }
+        }
+        let earlier = RunRef {
+            run_id: spec.run_id,
+            instance_id: left.instance.clone(),
+        };
+        match self.remove_run_kind(&earlier).await {
+            Ok(()) => {
+                tracing::info!(
+                    backend = %self.name(),
+                    run = %spec.run_id,
+                    "what an earlier start of the run left was removed before this start"
+                );
+                Ok(())
+            }
+            Err(e) => Err(crate::error::busy(
+                "run",
+                format!(
+                    "what an earlier start of the run left cannot be removed yet: {}",
+                    e.message
+                ),
+            )),
+        }
+    }
+
     async fn make_run(
         &self,
         live: &Live,
@@ -1294,6 +1355,9 @@ impl PodmanBackend {
                 .start(&created.id)
                 .await
                 .map_err(|e| self.api_error("the run's container was not started", &e))?;
+            if let Some(test) = test {
+                test.ran();
+            }
             match self
                 .after_start(live, &plan.name, &created.id, test)
                 .await?

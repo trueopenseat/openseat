@@ -253,6 +253,11 @@ struct Inner {
     runtime_test: bool,
     /// Whether the check sees a test start.
     runtime_sees: bool,
+    /// The sources of liveness are untried: the next start tests them,
+    /// and this refusal stands from then on if it is not seen (C150(3)).
+    runtime_untried: Option<String>,
+    /// How many test starts of a run decide nothing (C150(4), (5)).
+    runtime_undecided: usize,
     /// Declarations that replace the current ones once this many more
     /// reads have answered with the current ones.
     flip: Option<(usize, Capabilities)>,
@@ -465,6 +470,8 @@ impl FakeBackend {
                 runtime_refusal: None,
                 runtime_test: false,
                 runtime_sees: false,
+                runtime_untried: None,
+                runtime_undecided: 0,
                 flip: None,
             })),
         }
@@ -559,6 +566,25 @@ impl FakeBackend {
     /// refusal of the runtime (it does not, by default).
     pub fn set_runtime_sees(&self, sees: bool) {
         self.lock().runtime_sees = sees;
+    }
+
+    /// The sources of liveness are untried, as at a Hub's start
+    /// (C150(3)): the backend refuses nothing yet, and the next start
+    /// tests them. When the check does not see it
+    /// ([`Self::set_runtime_sees`]), the start is answered as the test
+    /// that was not seen, and `why` is the refusal from then on.
+    pub fn set_runtime_untried(&self, why: &str) {
+        self.lock().runtime_untried = Some(why.to_owned());
+    }
+
+    /// The next `count` test starts of a run decide nothing, as a
+    /// container that ended before it was tested: the run goes as its
+    /// behaviour says, the refusal stands, and the test stays offered to
+    /// the next start. A test start that fails before anything ran
+    /// ([`RunBehaviour::StartFails`]) is not offered again until the
+    /// next `retry_runtime` (C150(4)).
+    pub fn set_runtime_undecided(&self, count: usize) {
+        self.lock().runtime_undecided = count;
     }
 
     /// Whether the three operations of a move are implemented (they are
@@ -1297,6 +1323,10 @@ impl Backend for FakeBackend {
         // made before anything was started (C148(1)), but for the one
         // start let through as its test (C149(1)), whose container is
         // removed when it is not seen.
+        if let Some(why) = inner.runtime_untried.take() {
+            inner.runtime_refusal = Some(why);
+            inner.runtime_test = true;
+        }
         if let Some(why) = inner.runtime_refusal.clone() {
             let test = std::mem::take(&mut inner.runtime_test);
             if test && inner.runtime_sees {
@@ -1561,9 +1591,34 @@ impl Backend for FakeBackend {
         }
         let mut inner = self.lock();
         inner.calls.push(Call::StartRun { run: spec.run_id });
+        // As the `podman` kind's: what an earlier try of the run left,
+        // its stopped unit, is removed first (C150(1)).
+        if inner.runs.get(&spec.run_id).is_some_and(|held| {
+            held.spec.instance_id != spec.instance_id && held.status != RunStatus::Running
+        }) && let Some(held) = inner.runs.remove(&spec.run_id)
+        {
+            let _ = crate::hub_dir::remove(&inner.hub_root.0, held.spec.instance_id.as_str());
+        }
+        // The untried sources are tested by this start (C150(3)).
+        let untried = inner.runtime_untried.take();
+        if let Some(why) = &untried {
+            inner.runtime_refusal = Some(why.clone());
+            inner.runtime_test = true;
+        }
+        // Whether this start is a test that decides nothing.
+        let mut undecided = false;
         if let Some(why) = inner.runtime_refusal.clone() {
             let test = std::mem::take(&mut inner.runtime_test);
-            if test && inner.runtime_sees {
+            if test && inner.runtime_undecided > 0 {
+                inner.runtime_undecided -= 1;
+                undecided = true;
+                if untried.is_some() {
+                    inner.runtime_refusal = None;
+                    inner.runtime_untried = untried;
+                } else {
+                    inner.runtime_test = true;
+                }
+            } else if test && inner.runtime_sees {
                 inner.runtime_refusal = None;
             } else if test {
                 // The test start that is not seen: started, and stopped
@@ -1606,7 +1661,14 @@ impl Backend for FakeBackend {
             .pop_front()
             .unwrap_or_else(|| inner.run_behaviour.clone());
         let (status, output) = match behaviour {
-            RunBehaviour::StartFails(error) => return Err(error),
+            RunBehaviour::StartFails(error) => {
+                // A test start that failed before anything ran: the test
+                // is offered again only by the next try (C150(4)).
+                if undecided {
+                    inner.runtime_test = false;
+                }
+                return Err(error);
+            }
             RunBehaviour::RefusedNotStarted(why) => {
                 inner.runtime_refusal = Some(why.clone());
                 inner.runtime_test = false;

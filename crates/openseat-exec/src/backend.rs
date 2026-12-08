@@ -1161,7 +1161,10 @@ pub trait Backend: Send + Sync + 'static {
 
     /// Starts one run of a job. The backend makes the run's directories,
     /// the working copy included, and gives the run its time limit. A run
-    /// is started once.
+    /// is started once: only a run whose start was answered as the test
+    /// of the runtime that was stopped ([`crate::error::test_start_refused`])
+    /// is started again, under a new instance id, and the kind then first
+    /// removes what that earlier start left, if the Hub has not (C150(1)).
     ///
     /// The error `run.failed` means that nothing was made, the run's
     /// program could not be started at all; any other error may come after
@@ -1194,7 +1197,11 @@ pub trait Backend: Send + Sync + 'static {
     /// from a kind whose checks refuse nothing once it is established.
     /// While it is `Some`, the Hub holds the runs of the backend that
     /// wait, except the one it lets through as the test
-    /// ([`Self::runtime_test`]).
+    /// ([`Self::runtime_test`]). A render of a deployment or of a
+    /// rollback is not held: the kind refuses it, and its deployment
+    /// fails at once (C149(4)). While the kind's check is untried, as at
+    /// a Hub's start, this is `None`: the kind itself lets one start
+    /// through at a time and has the others wait for it (C150(3)).
     fn runtime_refusal(&self) -> Option<String>;
 
     /// Tries again the refusal [`Self::runtime_refusal`] names (C148(2),

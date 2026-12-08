@@ -334,8 +334,8 @@ pub fn mark_started_refused(mut error: CodedError, backend: &str) -> CodedError 
 }
 
 /// The mark of a run that was let through as the test of a refusal of
-/// the runtime (C149(1)), that no source of liveness saw, and that its
-/// kind stopped: as [`STARTED_REFUSED`], nothing of it runs and nothing
+/// the runtime (C149(1)), or that tested sources that were untried
+/// (C150(3)), that no source of liveness saw, and that its kind stopped: as [`STARTED_REFUSED`], nothing of it runs and nothing
 /// of it was removed; but the run was the kind's test, so it uses no
 /// attempt and waits again once what it made is removed.
 const TEST_REFUSED: &str = "started_refused_test";

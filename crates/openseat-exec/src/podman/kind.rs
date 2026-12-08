@@ -96,9 +96,20 @@ struct ImageKeep {
     chosen: std::sync::atomic::AtomicU64,
 }
 
+impl ImageKeep {
+    /// A start chose the image, at `number` in the order of
+    /// `keep_order`. The order only grows: a start that drew an earlier
+    /// number, and comes here after a later one, does not put it back
+    /// (C149(5)).
+    fn choose(&self, number: u64) {
+        self.chosen
+            .fetch_max(number, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// The refusal that stands while no source of liveness sees the runtime
-/// user's containers, until the backend is established again (C134(1),
-/// C146(4)).
+/// user's containers, until one sees a container of the Hub's that runs
+/// (C134(1), C146(4), C149).
 pub(super) const SOURCES_NONE: &str = "the Hub cannot see the runtime user's containers through \
      any source of liveness, and starts nothing on this backend until one sees a container it \
      starts as a test: `openseat-hub check` says which setting of its unit hides them";
@@ -321,42 +332,69 @@ struct State {
     /// The sources of liveness that saw a live container (C134(1)):
     /// `None` until one was tested.
     sources: Option<lifetime::Sources>,
-    /// Whether one start may go through while no source sees (C149(1)).
+    /// Whether one start may go through while no source sees (C149(1)),
+    /// and whether a start tests the sources while they are untried
+    /// (C150(3)).
     test: TestStart,
     /// Containers of the runtime user that carry the Hub's labels with
     /// another installation id (C134(2)), with the space each names.
     foreign: Vec<(String, Option<SpaceId>)>,
 }
 
-/// The one start that is let through while the kind refuses its runtime,
-/// as the test of the refusal (C149(1)).
+/// The one start that tests the sources of liveness: the one let through
+/// while the kind refuses its runtime (C149(1)), and the one that goes
+/// first while the sources are untried (C150(3)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TestStart {
-    /// No start goes through.
+    /// Under a refusal: no start goes through. With the sources untried:
+    /// no start tests them now, and the next one does.
     Closed,
     /// The refusal was tried with nothing running: the next start is the
     /// test.
     Offered,
-    /// A start is the test now; every other start is refused.
+    /// A start is the test now. Under a refusal, every other start is
+    /// refused; with the sources untried, every other start waits for it.
     Taken,
 }
 
-/// Held by the start that is the test of a refusal of the runtime
-/// (C149(1)). A test that ends without a verdict (the start failed before
-/// its container ran, or the container ended before it was tested) gives
-/// the test back to the next start: nothing was learned, and nothing
-/// runs.
+/// Held by the start that is the test of the sources of liveness
+/// (C149(1), C150(3)). When the test ends without a verdict, nothing was
+/// learned and nothing runs. Under a refusal, a container that ended
+/// before it was tested gives the test to the next start; a start that
+/// failed before its container ran does not, and the test is offered
+/// again only by the next try of the refusal (C150(4)). With the sources
+/// untried, the next start tests them. The starts that waited are woken
+/// either way.
 #[derive(Debug)]
 struct TestGuard<'a> {
     state: &'a Mutex<State>,
+    done: &'a tokio::sync::Notify,
+    /// Whether the start's container was started.
+    ran: std::sync::atomic::AtomicBool,
+}
+
+impl TestGuard<'_> {
+    /// The start's container was started.
+    fn ran(&self) {
+        self.ran.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Drop for TestGuard<'_> {
     fn drop(&mut self) {
-        let mut state = lock(self.state);
-        if state.test == TestStart::Taken {
-            state.test = TestStart::Offered;
+        {
+            let mut state = lock(self.state);
+            if state.test == TestStart::Taken {
+                let refused = state.sources.is_some_and(|s| s.none());
+                let ran = self.ran.load(std::sync::atomic::Ordering::SeqCst);
+                state.test = if refused && ran {
+                    TestStart::Offered
+                } else {
+                    TestStart::Closed
+                };
+            }
         }
+        self.done.notify_waiters();
     }
 }
 
@@ -431,6 +469,9 @@ pub struct PodmanBackend {
     /// Whether an empty list of the ids needed was said in the log (once).
     empty_said: std::sync::atomic::AtomicBool,
     watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Wakes the starts that wait while another start tests the untried
+    /// sources of liveness (C150(3)).
+    test_done: tokio::sync::Notify,
     /// The probe containers counted (C134(6)).
     probes: Mutex<establish::ProbeBook>,
     /// The identity this object's probe containers carry.
@@ -581,6 +622,7 @@ impl PodmanBackend {
             foreign_tags_said: std::sync::atomic::AtomicBool::new(false),
             empty_said: std::sync::atomic::AtomicBool::new(false),
             watcher: Mutex::new(None),
+            test_done: tokio::sync::Notify::new(),
             probes: Mutex::new(establish::ProbeBook::default()),
             maker: maint::new_maker(),
             builds: Arc::new(build::Builds::default()),
@@ -708,12 +750,7 @@ impl PodmanBackend {
         let held = Arc::clone(&keep.held).read_owned().await;
         // Chosen now: a pass that began to read the ids needed before
         // this removes no tag of it (I13).
-        // The count only grows: a start that drew an earlier number
-        // does not put it back (C149(5)).
-        keep.chosen.fetch_max(
-            self.keep_order.fetch_add(1, Ordering::SeqCst) + 1,
-            Ordering::SeqCst,
-        );
+        keep.choose(self.keep_order.fetch_add(1, Ordering::SeqCst) + 1);
         let tagged = if self.keep_seen() == seen {
             found.repo_tags.contains(&wanted)
         } else {
@@ -1562,9 +1599,12 @@ impl PodmanBackend {
             // A refusal of the runtime ends only by a container that a
             // source sees (C149): an establishment that found nothing
             // running to test leaves it, and its test, as they are.
+            // A start that tests the sources now goes on as the test.
             if sources.is_some() || !state.sources.is_some_and(|s| s.none()) {
                 state.sources = sources;
-                state.test = TestStart::Closed;
+                if state.test != TestStart::Taken {
+                    state.test = TestStart::Closed;
+                }
             }
             state.foreign = foreign;
         }
@@ -1661,24 +1701,56 @@ impl PodmanBackend {
         Ok(())
     }
 
-    /// What a start is under, decided before it makes anything (C149(1)):
-    /// `None` for a start like any other; the guard of the test for the
-    /// one start that is let through while the kind refuses its runtime;
-    /// the refusal, marked as one that left nothing started, for every
-    /// other start meanwhile.
-    fn start_gate(&self) -> Result<Option<TestGuard<'_>>> {
-        let mut state = lock(&self.state);
-        if !state.sources.is_some_and(|s| s.none()) {
-            return Ok(None);
+    /// What a start is under, decided before it makes anything (C149(1),
+    /// C150(3)): `None` for a start like any other, once a source of
+    /// liveness has seen a container; the guard of the test for the one
+    /// start that is let through while the kind refuses its runtime; the
+    /// refusal, marked as one that left nothing started, for every other
+    /// start meanwhile.
+    ///
+    /// While the sources are untried (at a Hub's start, with the record
+    /// taken and nothing running), one start at a time goes through and
+    /// tests them, and the others wait here for it: a start beside the
+    /// first is so never stopped because the first was not seen. They
+    /// wait as long as the first start takes, and go on by what it
+    /// found: like any other start when it was seen, refused with
+    /// nothing started when it was not, and one of them as the next test
+    /// when it decided nothing (a container that ended at once).
+    async fn start_gate(&self) -> Result<Option<TestGuard<'_>>> {
+        let guard = || TestGuard {
+            state: &self.state,
+            done: &self.test_done,
+            ran: std::sync::atomic::AtomicBool::new(false),
+        };
+        loop {
+            // Asked for before the state is read, so that a test that
+            // ends in between is not missed.
+            let done = self.test_done.notified();
+            tokio::pin!(done);
+            done.as_mut().enable();
+            {
+                let mut state = lock(&self.state);
+                match state.sources {
+                    Some(sources) if !sources.none() => return Ok(None),
+                    Some(_) if state.test == TestStart::Offered => {
+                        state.test = TestStart::Taken;
+                        return Ok(Some(guard()));
+                    }
+                    Some(_) => {
+                        return Err(crate::error::mark_runtime_refused(Error::new(
+                            ErrorCode::BackendRuntimeRefused,
+                            SOURCES_NONE,
+                        )));
+                    }
+                    None if state.test != TestStart::Taken => {
+                        state.test = TestStart::Taken;
+                        return Ok(Some(guard()));
+                    }
+                    None => {}
+                }
+            }
+            done.await;
         }
-        if state.test == TestStart::Offered {
-            state.test = TestStart::Taken;
-            return Ok(Some(TestGuard { state: &self.state }));
-        }
-        Err(crate::error::mark_runtime_refused(Error::new(
-            ErrorCode::BackendRuntimeRefused,
-            SOURCES_NONE,
-        )))
     }
 
     /// The log watcher (C96), started once.
@@ -1796,7 +1868,8 @@ impl PodmanBackend {
         let instance = InstanceRef::new(spec.instance_id.clone());
         // Made before anything, so no crash of the application
         // (C148(1)); one start is the test of the refusal (C149(1)).
-        let test = self.start_gate()?;
+        // While the sources are untried, one start at a time (C150(3)).
+        let test = self.start_gate().await?;
         self.may_start(live, spec.space_id).await?;
         self.id_unused(live, spec).await?;
         if spec.command.is_empty() {
@@ -2009,6 +2082,9 @@ impl PodmanBackend {
                 .start(&created.id)
                 .await
                 .map_err(|e| self.api_error("the instance's container was not started", &e))?;
+            if let Some(test) = &test {
+                test.ran();
+            }
             match self
                 .after_start(live, &plan.name, &created.id, test.as_ref())
                 .await?
@@ -2126,11 +2202,15 @@ impl PodmanBackend {
     /// A start that finds the verdict "none" stored, by a start that
     /// tested while this one was made, is under the refusal too (C149(3)):
     /// its container, if it still runs, is refused like the one tested.
-    /// `test` is held by the one start let through as the test of a
-    /// refusal that stands (C149(1)): the sources are tested on its
-    /// container whatever is stored; one that a source sees ends the
-    /// refusal, one that none sees leaves it, and a test that decides
-    /// nothing gives the test to the next start.
+    /// Since C150(3) that is only a start that was past the gate when
+    /// the sources were tried anew: while they are untried, one start at
+    /// a time is let through, and it holds `test`.
+    /// `test` is held by the one start let through as the test: of a
+    /// refusal that stands (C149(1)), or of the untried sources
+    /// (C150(3)). The sources are tested on its container whatever is
+    /// stored; one that a source sees ends the refusal, one that none
+    /// sees leaves it or begins it, and a test that decides nothing
+    /// leaves the test to a later start ([`TestGuard`]).
     async fn after_start(
         &self,
         live: &Live,
@@ -4240,6 +4320,24 @@ impl crate::backend::Environments for PodmanBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [C149(5), C150(7)] The order in which an image was last chosen
+    /// only grows: a start that drew an earlier number and stores it
+    /// after a later one does not put the order back. Mutation caught:
+    /// the number stored as it comes (a pass that began between the two
+    /// then removes the tag of an image a start chose after it).
+    #[test]
+    fn the_order_of_an_images_choices_only_grows() {
+        use std::sync::atomic::Ordering;
+        let keep = ImageKeep::default();
+        keep.choose(3);
+        assert_eq!(keep.chosen.load(Ordering::SeqCst), 3);
+        // The start that drew 2 comes after the one that drew 3.
+        keep.choose(2);
+        assert_eq!(keep.chosen.load(Ordering::SeqCst), 3);
+        keep.choose(4);
+        assert_eq!(keep.chosen.load(Ordering::SeqCst), 4);
+    }
 
     /// [C137(2), F4 of the second review of 4.3-F] The removal's second
     /// look: an access-control list that is missing, or a path that is
