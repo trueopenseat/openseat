@@ -21,11 +21,11 @@
 //! mod cluster;
 //! ```
 //!
-//! **What a cluster is today.** Until piece 5.2a2 a Hub takes the `hub`
-//! lease of its database, so one node at a time serves: a second node
-//! waits 35 seconds and stops with `storage.database_in_use`. A test that
-//! wants several nodes started asks for [`StartNodes::None`] or
-//! [`StartNodes::First`] and starts them one after another.
+//! **What a cluster is today.** Since piece 5.2a2 each Hub joins the
+//! database as a member. A build without the feature `cluster-preview`
+//! admits one member that is not ended: a second node of another name
+//! waits 35 seconds and stops with `storage.database_in_use`. A build
+//! with the feature admits several.
 //!
 //! **The runtime directory.** A Hub on the `process` backend keeps its
 //! runtime files in `run` below its data directory and has no key to put
@@ -34,6 +34,11 @@
 //! its own, which can have a directory of its own mounted there
 //! ([`RuntimeDir::Own`]). `Own` for a node outside a namespace is refused
 //! with that reason until a Hub can be given its runtime directory.
+//! Every Hub holds a lock on `member.lock` in its runtime directory for
+//! its life (piece 5.2a2), so two nodes that share the directory cannot
+//! run at one time: the second stops at once with `node.name_taken`.
+//! Several nodes at one time are nodes in namespaces, which needs root;
+//! a test without root starts its nodes one after another.
 //! [`Node::runtime_dir`] says where a node's files are.
 //!
 //! **A node's processes.** Each Hub is started as the leader of a session
@@ -433,10 +438,9 @@ pub enum Freeze {
 // ---------------------------------------------------------------------
 // The cluster.
 
-/// Whether a node's configuration has a `[node]` table with its name.
-/// The Hub refuses a table it does not know; piece 5.2a2, which brings
-/// the table, sets this.
-const WRITES_NODE_TABLE: bool = false;
+/// Whether a node's configuration has a `[node]` table with its name:
+/// since piece 5.2a2, which brought the table.
+const WRITES_NODE_TABLE: bool = true;
 
 /// One cluster at a time in a test program: the tests are timed against
 /// leases and heartbeats, and a server of the harness's own is restarted.

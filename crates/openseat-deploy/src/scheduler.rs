@@ -29,7 +29,9 @@
 
 use crate::Deployer;
 use crate::deploy_log::DeployLog;
-use openseat_store::model::{Firing, Millis, NEVER, ScheduleRow, Space, SpaceKind};
+use openseat_store::model::{
+    Firing, LeaseHeld, Leased, Millis, NEVER, NodeId, ScheduleRow, Space, SpaceKind,
+};
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::runs::RunTrigger;
 use openseat_types::api::schedules::{
@@ -212,8 +214,8 @@ impl<S: Store + 'static> Deployer<S> {
         }
         let deployer = self.clone();
         tokio::spawn(async move {
-            // When this process last took or renewed the lease.
-            let mut held_since: Option<Millis> = None;
+            // The lease, and when this process last took or renewed it.
+            let mut held_since: Option<(LeaseHeld, Millis)> = None;
             // A `next_at` stored by another release may be wrong for this
             // one's grammar or zone data: each is worked out again once.
             let mut forgotten = false;
@@ -222,24 +224,36 @@ impl<S: Store + 'static> Deployer<S> {
                     return;
                 }
                 let now = deployer.now();
-                let fresh =
-                    held_since.is_some_and(|at| (0..LEASE_RENEW_AFTER).contains(&(now - at)));
+                let fresh = held_since
+                    .as_ref()
+                    .is_some_and(|(_, at)| (0..LEASE_RENEW_AFTER).contains(&(now - at)));
                 if !fresh {
-                    held_since = deployer.hold_scheduler_lease().await.then_some(now);
+                    held_since = deployer
+                        .hold_scheduler_lease()
+                        .await
+                        .map(|lease| (lease, now));
                 }
-                if held_since.is_some() && !forgotten {
-                    match deployer.inner.store.forget_schedule_nexts().await {
-                        Ok(()) => forgotten = true,
-                        Err(e) => tracing::warn!("the schedules could not be read again: {e}"),
-                    }
-                }
-                // No firing while the Hub may not work (stage 5, C57(3)).
-                if held_since.is_some()
-                    && forgotten
-                    && deployer.may_start()
-                    && let Err(e) = deployer.tick_schedules().await
-                {
-                    tracing::warn!("the schedules could not be looked at: {e}");
+                // Every write of a look is made under the lease (C5).
+                if let Some((lease, _)) = &held_since {
+                    openseat_store::under_lease(lease, async {
+                        if !forgotten {
+                            match deployer.inner.store.forget_schedule_nexts().await {
+                                Ok(()) => forgotten = true,
+                                Err(e) => {
+                                    tracing::warn!("the schedules could not be read again: {e}");
+                                }
+                            }
+                        }
+                        // No firing while the Hub may not work (stage 5,
+                        // C57(3)).
+                        if forgotten
+                            && deployer.may_start()
+                            && let Err(e) = deployer.tick_schedules().await
+                        {
+                            tracing::warn!("the schedules could not be looked at: {e}");
+                        }
+                    })
+                    .await;
                 }
                 deployer.inner.clock.sleep(LOOK_EVERY).await;
             }
@@ -251,18 +265,26 @@ impl<S: Store + 'static> Deployer<S> {
     /// change nothing here. A second process on the same database that
     /// looks at the schedules anyway starts no firing twice: the mark
     /// decides.
-    pub(crate) async fn hold_scheduler_lease(&self) -> bool {
-        let holder = &self.inner.config.node_id;
-        match self
-            .inner
-            .store
-            .acquire_lease(LEASE, holder, LEASE_TTL, self.now())
-            .await
-        {
-            Ok(lease) => lease.is_some(),
+    ///
+    /// The holder is the member this process is (stage 5, C5): a process
+    /// that is no member, or an ended one, gets no lease. The lease is
+    /// timed by the database's clock; what is written under it goes
+    /// through [`openseat_store::under_lease`]. A holder whose renewal
+    /// fails stops its work at once, which is within 20 s of the renewal
+    /// that last succeeded.
+    pub(crate) async fn hold_scheduler_lease(&self) -> Option<LeaseHeld> {
+        let holder = NodeId(self.node_id());
+        let ttl = Duration::from_millis(u64::try_from(LEASE_TTL).unwrap_or(30_000));
+        match self.inner.store.hold_lease(LEASE, &holder, ttl).await {
+            Ok(Leased::Held(lease)) => Some(lease),
+            Ok(Leased::Other(_)) => None,
+            Ok(Leased::NotAMember) => {
+                tracing::debug!("the lease `{LEASE}` is not taken: this process is no member");
+                None
+            }
             Err(e) => {
                 tracing::warn!("the lease `{LEASE}` could not be taken: {e}");
-                false
+                None
             }
         }
     }

@@ -1,10 +1,11 @@
 //! The harness of stage 5.2 itself (piece 5.2-H): its lines of the
 //! Verification Plan, shown with what a Hub admits today.
 //!
-//! Until piece 5.2a2 one node at a time serves a database: a second Hub
-//! waits for the `hub` lease and stops. So each fault is shown with one
-//! node, the balancer with stand-in nodes, and three real nodes one after
-//! another on one database and one data directory.
+//! Nodes outside a namespace share one runtime directory, and every Hub
+//! holds a lock there for its life (piece 5.2a2): a second node beside a
+//! running one stops at once with `node.name_taken`. So each fault is
+//! shown with one node, the balancer with stand-in nodes, and three real
+//! nodes one after another on one database and one data directory.
 //!
 //! What the tests need, and what they do without it:
 //!
@@ -1872,12 +1873,11 @@ fn a_runtime_directory_of_its_own_outside_a_namespace_is_refused_with_a_reason()
 // Three nodes, as far as a Hub admits them today.
 
 /// Three nodes on one database and one data directory behind the
-/// balancer. Today one of them serves at a time: a second one beside it
-/// waits and stops with `storage.database_in_use` (5.1's lease; from
-/// piece 5.2a2 the rule "alone" of C90, which gives the same answer in a
-/// build without the feature `cluster-preview`). So the three take turns,
-/// and each serves what the others stored, in the database and in the
-/// directory. The balancer follows them.
+/// balancer. They share one runtime directory, and a Hub holds the lock
+/// `member.lock` there for its life (C93): a second one beside it stops
+/// at once with `node.name_taken`, whatever its name. So the three take
+/// turns, and each serves what the others stored, in the database and in
+/// the directory. The balancer follows them.
 #[test]
 fn three_nodes_take_turns_on_one_database_and_one_directory_behind_the_balancer() {
     let test = "three_nodes_take_turns_on_one_database_and_one_directory";
@@ -1907,9 +1907,8 @@ fn three_nodes_take_turns_on_one_database_and_one_directory_behind_the_balancer(
     };
     in_turn(0);
 
-    // A second node beside the first: it waits, and stops.
+    // A second node beside the first: it stops, for the lock.
     let second = cluster.node(1);
-    let launched = Instant::now();
     second.launch();
 
     // Meanwhile the first node stores something in the database and
@@ -1936,11 +1935,17 @@ fn three_nodes_take_turns_on_one_database_and_one_directory_behind_the_balancer(
     let status = second
         .ended_within(Duration::from_secs(90))
         .expect("the second node gives up");
-    let waited = launched.elapsed();
     assert!(!status.success());
-    assert!(waited >= Duration::from_secs(34), "{waited:?}");
     let log = second.log();
-    assert!(log.contains("storage.database_in_use"), "{log}");
+    assert!(log.contains("node.name_taken"), "{log}");
+    assert_eq!(
+        cluster
+            .database()
+            .sql("SELECT count(*) AS n FROM nodes WHERE name = 'n1'")[0]["n"]
+            .as_i64(),
+        Some(0),
+        "the second node wrote no row"
+    );
     assert_eq!(
         cluster
             .node(0)
@@ -2061,18 +2066,15 @@ fn a_node_in_a_namespace_of_its_own_sees_no_process_of_the_test() {
             );
         }
 
-        // What the node reports for itself: the holder of the `hub` lease
-        // names the number the Hub has for itself.
-        let holder = cluster
+        // What the node reports for itself: its row names the number
+        // the Hub has for itself.
+        let row = cluster
             .database()
-            .sql("SELECT holder FROM leases WHERE name = 'hub'");
-        let holder = holder[0]["holder"].as_str().unwrap().to_owned();
+            .sql("SELECT pid FROM nodes WHERE state = 'active'");
+        let holder = row[0]["pid"].to_string();
         let reported: u32 = holder
-            .split_whitespace()
-            .skip_while(|word| *word != "pid")
-            .nth(1)
-            .and_then(|number| number.parse().ok())
-            .unwrap_or_else(|| panic!("the holder names a process: {holder}"));
+            .parse()
+            .unwrap_or_else(|_| panic!("the row names a process: {holder}"));
         assert_eq!(reported, inside, "{holder}");
         assert_ne!(
             reported, outside,
@@ -2111,5 +2113,301 @@ fn a_node_in_a_namespace_of_its_own_sees_no_process_of_the_test() {
                 .status_within(READY_PATH, Duration::from_secs(5)),
             Some(200)
         );
+    }
+}
+
+// ---------------------------------------------------------------------
+// Two Hubs with one name on one kernel (piece 5.2a2, the `host` job).
+
+/// [5.2a2, C93] A second Hub with the name of a running one, in a
+/// process-id namespace of its own, where the first's process number
+/// names nothing. With the first's runtime directory it is refused at
+/// once with `node.name_taken`: the first holds the lock. With a
+/// runtime directory of its own it cannot have the proof: it waits, and
+/// is refused (`node.name_taken` after 45 s in a build with
+/// `cluster-preview`; `storage.database_in_use` after 35 s in a build
+/// without, by the rule "alone"). In neither case is the first's row
+/// ended or any run moved.
+#[test]
+fn a_second_hub_with_the_name_of_a_running_one_in_a_namespace_of_its_own_is_refused() {
+    let test = "a_second_hub_with_the_name_of_a_running_one_in_a_namespace";
+    if !cluster::can_run(
+        test,
+        Needs {
+            own_database: true,
+            root: true,
+            ..Needs::default()
+        },
+    ) {
+        return;
+    }
+    for runtime_dir in [RuntimeDir::Of(0), RuntimeDir::Own] {
+        let cluster = Cluster::start(ClusterOptions {
+            nodes: 2,
+            start: StartNodes::None,
+            own_database: true,
+            node_options: BTreeMap::from([(
+                1,
+                NodeOptions {
+                    pid_namespace: true,
+                    runtime_dir,
+                },
+            )]),
+            ..ClusterOptions::default()
+        });
+        let first = cluster.node(0);
+        let second = cluster.node(1);
+        // A job of the first, writing where the Hubs' user may write.
+        let token = cluster.first_admin(0);
+        let work = cluster.dir().join("work");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::set_permissions(&work, std::os::unix::fs::PermissionsExt::from_mode(0o777))
+            .unwrap();
+        let (ticks, gate) = (work.join("ticks"), work.join("gate"));
+        ticking_job(&cluster, "ticking", &ticks, &gate, None);
+        run_job(first, &token, "ticking");
+        eventually("the job's first line", Duration::from_secs(120), || {
+            lines(&ticks) > 0
+        });
+        // The second takes the first's name.
+        let config = std::fs::read_to_string(second.config_path()).unwrap();
+        assert!(config.contains("name = \"n1\""), "{config}");
+        std::fs::write(
+            second.config_path(),
+            config.replace("name = \"n1\"", "name = \"n0\""),
+        )
+        .unwrap();
+        let rows = || {
+            (
+                cluster
+                    .database()
+                    .sql("SELECT id, name, state, pid FROM nodes ORDER BY id"),
+                cluster
+                    .database()
+                    .sql("SELECT id, node_id, state FROM runs ORDER BY id"),
+            )
+        };
+        let before = rows();
+        assert_eq!(before.0.len(), 1, "{before:?}");
+        let launched = Instant::now();
+        second.launch();
+        let status = second
+            .ended_within(Duration::from_secs(90))
+            .expect("the second Hub gives up");
+        let waited = launched.elapsed();
+        assert!(!status.success());
+        let log = second.log();
+        match runtime_dir {
+            RuntimeDir::Of(_) | RuntimeDir::Shared => {
+                assert!(log.contains("node.name_taken"), "{log}");
+                assert!(waited < Duration::from_secs(20), "{waited:?}");
+            }
+            RuntimeDir::Own => {
+                assert!(waited >= Duration::from_secs(34), "{waited:?}");
+                let code = if cfg!(feature = "cluster-preview") {
+                    "node.name_taken"
+                } else {
+                    "storage.database_in_use"
+                };
+                assert!(log.contains(code), "{log}");
+            }
+        }
+        assert_eq!(rows(), before, "{runtime_dir:?}");
+        assert_eq!(
+            first
+                .api()
+                .status_within(READY_PATH, Duration::from_secs(5)),
+            Some(200),
+            "the first serves on"
+        );
+        assert!(grows(&ticks, Duration::from_secs(10)), "the job goes on");
+        std::fs::write(&gate, "").unwrap();
+    }
+}
+
+/// [5.2a2] Three nodes on one database and one data directory, each in
+/// a namespace of its own with a runtime directory of its own, all
+/// become `active`, and each lists the three. Each runs the job of a
+/// space that was deployed through the first. Needs a build with the
+/// feature `cluster-preview`: a build without admits one member (C90).
+#[test]
+fn three_nodes_at_once_are_all_active_and_each_runs_a_space_deployed_through_another() {
+    let test = "three_nodes_at_once_are_all_active";
+    if !cfg!(feature = "cluster-preview") {
+        eprintln!("skipped: {test}: this build admits one member (C90)");
+        return;
+    }
+    if !cluster::can_run(
+        test,
+        Needs {
+            own_database: true,
+            root: true,
+            ..Needs::default()
+        },
+    ) {
+        return;
+    }
+    let own = NodeOptions {
+        pid_namespace: true,
+        runtime_dir: RuntimeDir::Own,
+    };
+    let cluster = Cluster::start(ClusterOptions {
+        nodes: 3,
+        start: StartNodes::None,
+        own_database: true,
+        node_options: BTreeMap::from([(0, own), (1, own), (2, own)]),
+        ..ClusterOptions::default()
+    });
+    let token = cluster.first_admin(0);
+    cluster.node(1).start();
+    cluster.node(2).start();
+    let rows = cluster
+        .database()
+        .sql("SELECT name, state FROM nodes ORDER BY name");
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows.iter().all(|row| row["state"] == "active"), "{rows:?}");
+    for node in cluster.nodes() {
+        let listed = node.api().get("/api/v1/admin/nodes", Some(&token));
+        assert_eq!(listed.status, 200, "{}", listed.text());
+        let listed = listed.json()["nodes"].as_array().unwrap().clone();
+        let names: Vec<&str> = listed
+            .iter()
+            .map(|row| row["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["n0", "n1", "n2"], "{}", node.name());
+        assert!(
+            listed.iter().all(|row| row["state"] == "active"
+                && row["this"].as_bool().unwrap_or(false) == (row["name"] == node.name())),
+            "{listed:?}"
+        );
+    }
+    // A job deployed through the first node runs on each.
+    let work = cluster.dir().join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::set_permissions(&work, std::os::unix::fs::PermissionsExt::from_mode(0o777)).unwrap();
+    let (ticks, gate) = (work.join("ticks"), work.join("gate"));
+    // The gate exists: a run writes nothing and ends.
+    std::fs::write(&gate, "").unwrap();
+    ticking_job(&cluster, "ticking", &ticks, &gate, None);
+    for node in cluster.nodes() {
+        let run = run_job(node, &token, "ticking");
+        eventually(
+            "the run on a node the space was not deployed through",
+            Duration::from_secs(120),
+            || run_state(node, &token, &run) == "succeeded",
+        );
+    }
+}
+
+/// [5.2a2] The schedules fire once per firing across three nodes for
+/// ten minutes, with the holder of the `scheduler` lease stopped once
+/// between two firings: the next firing happens once, from another node.
+/// Needs a build with the feature `cluster-preview`.
+#[test]
+fn the_schedules_fire_once_per_firing_across_three_nodes_for_ten_minutes() {
+    let test = "the_schedules_fire_once_per_firing_across_three_nodes";
+    if !cfg!(feature = "cluster-preview") {
+        eprintln!("skipped: {test}: this build admits one member (C90)");
+        return;
+    }
+    if !cluster::can_run(
+        test,
+        Needs {
+            own_database: true,
+            root: true,
+            ..Needs::default()
+        },
+    ) {
+        return;
+    }
+    let own = NodeOptions {
+        pid_namespace: true,
+        runtime_dir: RuntimeDir::Own,
+    };
+    let cluster = Cluster::start(ClusterOptions {
+        nodes: 3,
+        start: StartNodes::None,
+        own_database: true,
+        node_options: BTreeMap::from([(0, own), (1, own), (2, own)]),
+        ..ClusterOptions::default()
+    });
+    // A schedule may fire every minute here.
+    for node in cluster.nodes() {
+        let config = std::fs::read_to_string(node.config_path()).unwrap();
+        std::fs::write(
+            node.config_path(),
+            format!("{config}\n[limits]\nschedule_firings_per_day = 1440\n"),
+        )
+        .unwrap();
+    }
+    let _token = cluster.first_admin(0);
+    cluster.node(1).start();
+    cluster.node(2).start();
+    // A job that ends at once, every minute.
+    let dir = cluster.dir().join("projects").join("minutely");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.sh"), "#!/bin/bash\necho done\n").unwrap();
+    std::fs::write(
+        dir.join("openseat.toml"),
+        "schema_version = 1\n\n[space]\nname = \"minutely\"\ntype = \"script-bash\"\n\n\
+         [job]\nschedule = \"* * * * *\"\n",
+    )
+    .unwrap();
+    let deployed = cluster.cli("admin", Some(&dir), &["deploy"], None);
+    assert_eq!(deployed.code, 0, "{}", deployed.all());
+    let firings = || {
+        cluster.database().sql(
+            "SELECT r.scheduled_for AS at, count(*) AS n, min(r.node_id) AS node \
+             FROM runs r JOIN spaces s ON s.id = r.space_id \
+             WHERE s.name = 'minutely' AND r.scheduled_for IS NOT NULL \
+             GROUP BY r.scheduled_for ORDER BY r.scheduled_for",
+        )
+    };
+    let started = Instant::now();
+    eventually("the third firing", Duration::from_secs(240), || {
+        firings().len() >= 3
+    });
+    // The holder of the lease is stopped, between two firings.
+    let holder = cluster.database().sql(
+        "SELECT n.name AS name FROM leases l JOIN nodes n ON n.id = l.holder \
+         WHERE l.name = 'scheduler'",
+    );
+    let holder = holder[0]["name"].as_str().unwrap().to_owned();
+    let stopped = cluster
+        .nodes()
+        .iter()
+        .find(|node| node.name() == holder)
+        .expect("the holder is a node");
+    let before_stop = firings().len();
+    stopped.stop_clean();
+    eventually(
+        "a firing after the holder stopped",
+        Duration::from_secs(150),
+        || firings().len() > before_stop,
+    );
+    let after = cluster.database().sql(
+        "SELECT n.name AS name FROM leases l JOIN nodes n ON n.id = l.holder \
+         WHERE l.name = 'scheduler'",
+    );
+    assert_ne!(
+        after[0]["name"],
+        holder.as_str(),
+        "another node holds the lease"
+    );
+    while started.elapsed() < Duration::from_secs(600) {
+        std::thread::sleep(Duration::from_secs(5));
+    }
+    let fired = firings();
+    assert!(
+        fired.len() >= 9,
+        "ten minutes of a minute's schedule: {fired:?}"
+    );
+    for firing in &fired {
+        assert_eq!(firing["n"], 1, "a firing happened twice: {fired:?}");
+    }
+    // No minute was left out.
+    let times: Vec<i64> = fired.iter().map(|f| f["at"].as_i64().unwrap()).collect();
+    for pair in times.windows(2) {
+        assert_eq!(pair[1] - pair[0], 60_000, "a firing is missing: {times:?}");
     }
 }

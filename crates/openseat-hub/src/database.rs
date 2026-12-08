@@ -166,6 +166,16 @@ pub(crate) async fn open_as(
 ) -> Result<Opened, String> {
     let now = crate::state::now_ms();
     let data_dir = layout.data_dir();
+    // A Hub is a member of its database's cluster (stage 5, piece 5.2a2).
+    // Before anything else it takes the lock in its runtime directory,
+    // which it holds for its life (C93). A command takes none (C112).
+    let joining = if settles {
+        let name = crate::membership::node_name(config)?;
+        let lock = crate::membership::RuntimeLock::take(layout).map_err(|e| e.message())?;
+        Some(Joining { name, lock, wait })
+    } else {
+        None
+    };
     let opened = match config.database.kind {
         config::DatabaseKind::Sqlite => {
             refuse_moved(data_dir)?;
@@ -190,21 +200,79 @@ pub(crate) async fn open_as(
                 store.close().await;
                 return Err(why);
             }
-            Opened {
-                store: HubStore::from(store),
-                holding: Holding::start(DatabaseKind::Sqlite, HubHold::File),
+            let store = HubStore::from(store);
+            match joining {
+                // The lock on the file lets one Hub in, and is the proof
+                // that every earlier process has ended: the Hub succeeds
+                // the row of its name that is not ended.
+                Some(joining) => match joining.join(&store, config).await {
+                    Ok(membership) => Opened {
+                        store: membership.following(),
+                        holding: Holding::of_member(membership),
+                    },
+                    Err(why) => {
+                        store.close().await;
+                        return Err(why);
+                    }
+                },
+                None => Opened {
+                    store,
+                    holding: Holding::start(DatabaseKind::Sqlite, HubHold::File),
+                },
             }
         }
         config::DatabaseKind::Postgres => {
-            open_postgres(config, layout, holder, wait, now, settles).await?
+            open_postgres(config, layout, holder, wait, now, joining).await?
         }
     };
     if let Err(why) = keep_installation(&opened.store, data_dir).await {
         opened.finish().await;
         return Err(why);
     }
+    // The checks of a start are over: the member is active.
+    if let Some(membership) = opened.holding.member()
+        && let Err(why) = membership.activate().await
+    {
+        opened.finish().await;
+        return Err(why);
+    }
     Ok(opened)
 }
+
+/// What a Hub joins with: its node's name, the lock it holds, and how
+/// long it waits for a command or, under the rule "alone", for another
+/// member (C90).
+struct Joining {
+    name: String,
+    lock: crate::membership::RuntimeLock,
+    wait: Duration,
+}
+
+impl Joining {
+    async fn join(
+        self,
+        store: &HubStore,
+        config: &HubConfig,
+    ) -> Result<Arc<crate::membership::Membership>, String> {
+        crate::membership::Membership::join(
+            store,
+            config,
+            crate::membership::Facts {
+                name: self.name,
+                platform: crate::api::admin::platform_text(),
+                lock: self.lock,
+                wait: self.wait,
+            },
+        )
+        .await
+    }
+}
+
+/// The first migration with the tables of members (piece 5.2a1). A
+/// schema older than it is one that a Hub of an earlier release may
+/// still hold by the `hub` lease.
+#[cfg(feature = "postgres")]
+const MEMBERS_SINCE: i64 = 21;
 
 #[cfg(feature = "postgres")]
 async fn open_postgres(
@@ -213,9 +281,11 @@ async fn open_postgres(
     holder: &str,
     wait: Duration,
     now: i64,
-    settles: bool,
+    joining: Option<Joining>,
 ) -> Result<Opened, String> {
     use openseat_store::postgres::{Migrations, PgStore};
+    // A Hub joins and settles; a command does neither.
+    let settles = joining.is_some();
     let settings =
         crate::environment::pg_settings(&config.database, rustix::process::geteuid().as_raw())?;
     tracing::info!("database: {}", settings.describe());
@@ -270,7 +340,12 @@ async fn open_postgres(
                 refuse_on_postgres(data_dir, &config.database, peek.id.as_deref(), settles)
             });
             if let Err(why) = compared {
-                let holder = store.hub_holder().await.ok().flatten();
+                let holder = match store.hub_holder().await.ok().flatten() {
+                    Some(holder) => Some(holder),
+                    // A Hub holds no `hub` lease since piece 5.2a2: it is
+                    // a member whose heartbeat is fresh.
+                    None => serving_member(&store).await,
+                };
                 let copying = holder
                     .as_deref()
                     .is_some_and(|holder| holder.starts_with(crate::db_copy::HOLDER));
@@ -306,28 +381,22 @@ async fn open_postgres(
         }
     };
     let hub_store = HubStore::from(store.clone());
-    let hold = match take(&hub_store, holder, wait).await {
-        Ok(hold) => hold,
-        Err(why) => {
-            store.close().await;
-            return Err(why);
-        }
-    };
-    // Renewed from now on, also while the schema is migrated (C56).
-    let holding = Holding::start(DatabaseKind::Postgres, hold);
-    // Under the lease: the installation is compared before anything is
-    // migrated, and no other Hub uses the schema while it changes.
-    let migrated = async {
-        let peek = store
+    // What is done once this process may write: the installation is
+    // compared before anything is migrated, and a copy that stopped
+    // half-way is settled. `work` is the handle that writes: the store's
+    // own under the `hub` lease, the member's for a Hub that joined.
+    let settle_and_migrate = async |work: &PgStore| -> Result<(), String> {
+        let peek = work
             .peek_installation()
             .await
             .map_err(|e| store_refusal(&e))?;
         // A copy into this schema that stopped between its commit and its
-        // final marker is settled here, under the lease (C59(1)); so is a
-        // copy back from it to SQLite that stopped before it removed its
-        // marker (C51), under the lock at the SQLite database's place too:
-        // never while that copy still runs (C61(1)). Only a Hub settles;
-        // a command refuses (C61(8)).
+        // final marker is settled here (C59(1)); so is a copy back from
+        // it to SQLite that stopped before it removed its marker (C51),
+        // under the lock at the SQLite database's place too: never while
+        // that copy still runs (C61(1)). A copy holds the `hub` lease,
+        // which no Hub joins beside and no command takes beside a member.
+        // Only a Hub settles; a command refuses (C61(8)).
         let mut left_pending = false;
         if settles
             && let Ok(Moved::Pending(to)) = moved(data_dir)
@@ -352,8 +421,7 @@ async fn open_postgres(
                         ),
                         other => copy_refusal(other),
                     })?;
-                    let settled =
-                        settle_back(data_dir, &to, &sqlite, &store, &config.database).await;
+                    let settled = settle_back(data_dir, &to, &sqlite, work, &config.database).await;
                     sqlite.release();
                     // The marker of a copy that did not commit, left
                     // pending with what is beside the place (C65(1)).
@@ -361,28 +429,96 @@ async fn open_postgres(
                 }
             }
         }
-        // The mark again, under the lease: a copy back may have written
-        // it, or the settling above (C61(2)).
+        // The mark again: a copy back may have written it, or the
+        // settling above (C61(2)).
         refuse_left_for(
-            store.left().await.map_err(|e| store_refusal(&e))?,
+            work.left().await.map_err(|e| store_refusal(&e))?,
             data_dir,
             &config.database,
         )?;
         refuse_on_postgres(data_dir, &config.database, peek.id.as_deref(), left_pending)?;
         let adopt = compare_installation(kept.as_deref(), &peek, data_dir)?;
-        store
-            .migrate(now, adopt.as_deref())
+        work.migrate(now, adopt.as_deref())
             .await
             .map_err(|e| store_refusal(&e))
-    }
-    .await;
-    if let Err(why) = migrated {
+    };
+    let Some(joining) = joining else {
+        // A command: the `hub` lease, as in 5.1 (C81).
+        let hold = match take(&hub_store, holder, wait).await {
+            Ok(hold) => hold,
+            Err(why) => {
+                store.close().await;
+                return Err(why);
+            }
+        };
+        // Renewed from now on, also while the schema is migrated (C56).
+        let holding = Holding::start(DatabaseKind::Postgres, hold);
+        if let Err(why) = settle_and_migrate(&store).await {
+            holding.release().await;
+            store.close().await;
+            return Err(why);
+        }
+        return Ok(Opened {
+            store: hub_store,
+            holding,
+        });
+    };
+    // A schema from before the members: a Hub of the release before may
+    // still serve by the `hub` lease, and nothing is migrated under it.
+    // This Hub takes that lease as the Hub of 5.1 did, migrates under it
+    // and gives it up; from then on the schema has the members, and a Hub
+    // of the earlier release refuses it.
+    let version = match store.schema_version_in_database().await {
+        Ok(version) => version,
+        Err(e) => {
+            store.close().await;
+            return Err(store_refusal(&e));
+        }
+    };
+    let before_members = version.is_some_and(|version| version < MEMBERS_SINCE);
+    if before_members {
+        let hold = match take(&hub_store, holder, joining.wait).await {
+            Ok(hold) => hold,
+            Err(why) => {
+                store.close().await;
+                return Err(why);
+            }
+        };
+        let holding = Holding::start(DatabaseKind::Postgres, hold);
+        let migrated = settle_and_migrate(&store).await;
         holding.release().await;
-        store.close().await;
-        return Err(why);
+        if let Err(why) = migrated {
+            store.close().await;
+            return Err(why);
+        }
+    }
+    // The Hub joins (C81): from here on it writes as its member, whose
+    // heartbeat runs also while the schema is migrated.
+    let membership = match joining.join(&hub_store, config).await {
+        Ok(membership) => membership,
+        Err(why) => {
+            store.close().await;
+            return Err(why);
+        }
+    };
+    let holding = Holding::of_member(Arc::clone(&membership));
+    if !before_members {
+        let work = membership.store().borrow().postgres();
+        let migrated = match work {
+            Some(work) => settle_and_migrate(&work).await,
+            None => Err(with_code(
+                "the member's handle is not one of the PostgreSQL store",
+                ErrorCode::StorageDatabaseUnavailable,
+            )),
+        };
+        if let Err(why) = migrated {
+            holding.release().await;
+            store.close().await;
+            return Err(why);
+        }
     }
     Ok(Opened {
-        store: hub_store,
+        store: membership.following(),
         holding,
     })
 }
@@ -408,7 +544,7 @@ async fn open_postgres(
     _holder: &str,
     _wait: Duration,
     _now: i64,
-    _settles: bool,
+    _joining: Option<Joining>,
 ) -> Result<Opened, String> {
     Err(with_code(
         "database.kind is \"postgres\", and this build of the Hub was made without \
@@ -1119,6 +1255,34 @@ fn copy_cause(e: openseat_store::copy::CopyError) -> String {
     }
 }
 
+/// A member that is not ended and whose heartbeat is fresh, as a message
+/// names it: a Hub that runs on the database. `None` as well when the
+/// database has no members yet or cannot be read.
+#[cfg(feature = "postgres")]
+async fn serving_member(store: &openseat_store::postgres::PgStore) -> Option<String> {
+    use openseat_store::repo::MemberRepo;
+    let now = store.database_now().await.ok()?;
+    store
+        .members()
+        .await
+        .ok()?
+        .into_iter()
+        .find(|(member, beat)| {
+            !member.state.is_ended()
+                && beat
+                    .as_ref()
+                    .is_some_and(|beat| now.saturating_sub(beat.beat_at) < 30_000)
+        })
+        .map(|(member, _)| {
+            format!(
+                "the node `{}`, member {}, pid {}",
+                member.name,
+                member.id.as_str(),
+                member.host.pid
+            )
+        })
+}
+
 /// The refusal of a command while a Hub runs on the PostgreSQL database
 /// with the marker of a copy back pending (C65(1), C67(2)). The Hub
 /// started because the copy did not commit, and left the marker because
@@ -1486,6 +1650,9 @@ pub struct Holding {
     failing: std::sync::atomic::AtomicBool,
     /// The renewer.
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    /// A serving Hub holds no lease: it is a member, and every question
+    /// is answered from its membership (C81).
+    member: Option<Arc<crate::membership::Membership>>,
 }
 
 impl Holding {
@@ -1501,6 +1668,7 @@ impl Holding {
             lost: tokio::sync::watch::channel(false).0,
             failing: std::sync::atomic::AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),
+            member: None,
         });
         if is_lease {
             let weak = Arc::downgrade(&holding);
@@ -1532,6 +1700,24 @@ impl Holding {
         holding
     }
 
+    /// The hold of a serving Hub: its membership (C81).
+    pub fn of_member(member: Arc<crate::membership::Membership>) -> Arc<Holding> {
+        Arc::new(Holding {
+            kind: member.kind(),
+            hold: tokio::sync::Mutex::new(None),
+            renewed_at: AtomicU64::new(0),
+            lost: tokio::sync::watch::channel(false).0,
+            failing: std::sync::atomic::AtomicBool::new(false),
+            tasks: Mutex::new(Vec::new()),
+            member: Some(member),
+        })
+    }
+
+    /// The membership, for a serving Hub; `None` for a command.
+    pub fn member(&self) -> Option<&Arc<crate::membership::Membership>> {
+        self.member.as_ref()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<tokio::task::AbortHandle>> {
         self.tasks.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1541,9 +1727,42 @@ impl Holding {
         self.kind
     }
 
+    /// Whether `/ready` may answer `200`: a serving Hub is an active
+    /// member, or rejoins and was one (C92); a command holds its lease.
+    pub fn serves(&self) -> bool {
+        match &self.member {
+            Some(member) => member.serves(),
+            None => !self.is_lost(),
+        }
+    }
+
+    /// Why the Hub left, once [`Holding::is_lost`].
+    pub fn left_text(&self) -> String {
+        match &self.member {
+            Some(member) => member.left_text(),
+            None => format!(
+                "the Hub left: another holds the database's lease now ({})",
+                ErrorCode::StorageDatabaseInUse.as_str()
+            ),
+        }
+    }
+
+    /// Ends the member at an orderly stop of a serving Hub (C111):
+    /// `running` says whether instances or runs go on. A command's lease
+    /// is given up.
+    pub async fn leave(&self, running: bool) {
+        match &self.member {
+            Some(member) => member.leave(running).await,
+            None => self.release().await,
+        }
+    }
+
     /// How long since the last renewal that succeeded was sent; zero on
     /// SQLite.
     pub fn age(&self) -> Duration {
+        if let Some(member) = &self.member {
+            return member.age();
+        }
         if self.kind == DatabaseKind::Sqlite {
             return Duration::ZERO;
         }
@@ -1555,17 +1774,28 @@ impl Holding {
     /// renewed within [`STOP_WORK_AFTER`]. The store itself refuses
     /// writes past then (C56).
     pub fn can_work(&self) -> bool {
+        if let Some(member) = &self.member {
+            return member.can_work();
+        }
         !self.is_lost() && self.age() <= STOP_WORK_AFTER
     }
 
-    /// Whether another holder has the lease.
+    /// Whether another holder has the lease; for a serving Hub, whether
+    /// it is no member and will not be one again. A member that was
+    /// declared gone rejoins, and is not lost meanwhile (C92).
     pub fn is_lost(&self) -> bool {
+        if let Some(member) = &self.member {
+            return member.is_lost();
+        }
         *self.lost.borrow()
     }
 
-    /// Ends with `true` once another holder has the lease.
+    /// Ends with `true` once [`Holding::is_lost`].
     pub fn lost(&self) -> tokio::sync::watch::Receiver<bool> {
-        self.lost.subscribe()
+        match &self.member {
+            Some(member) => member.lost(),
+            None => self.lost.subscribe(),
+        }
     }
 
     /// One renewal. Whether it succeeded.
@@ -1628,6 +1858,11 @@ impl Holding {
 
     /// Gives the hold up, on a clean stop: the next Hub starts at once.
     pub async fn release(&self) {
+        if let Some(member) = &self.member {
+            // A start that was refused, or a test's Hub: nothing runs.
+            member.leave(false).await;
+            return;
+        }
         for task in self.lock().drain(..) {
             task.abort();
         }

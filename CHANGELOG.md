@@ -9381,3 +9381,94 @@ Test code only.
   its locks taken while the other comes; in the test that meets no
   deadlock, a sixth kind of round races a cleaning with the
   successor's join.
+
+### Stage 5, piece 5.2a2: the Hub joins its database as a member
+
+- Every Hub joins its database as a member when it starts: a row in
+  `nodes` with the node's name, the release, the platform and a mark
+  of its host. A release admits one member that is not ended (C90). A
+  second Hub of another node waits 35 seconds and stops with
+  `storage.database_in_use`, naming the first, and leaves no row that
+  is not ended. Several members at once need the feature
+  `cluster-preview` of `openseat-hub`. No release is built with it:
+  the scripts that build the package and the image refuse a Hub that
+  has its marker.
+- New configuration: `[node] name` (default: the host's own name on
+  PostgreSQL, `local` on SQLite) and `[cluster]` with `node_timeout`,
+  `run_grace` and `poll_interval`. `[cluster]` is refused with SQLite.
+  A Hub with the configuration of 5.1 starts as before and is the one
+  member.
+- Every Hub holds an exclusive lock on `member.lock` in its runtime
+  directory for its life (C93). The lock, with the boot's identifier
+  and the file's device and inode numbers in the member's row, proves
+  to the next start that the earlier process has ended. A Hub that was
+  killed and is started again on the same host takes over at once: the
+  earlier row becomes `gone` with `succeeded`. Until now a Hub on
+  PostgreSQL waited up to 30 seconds for its old lease. A second Hub
+  with the runtime directory of a running one is refused at once with
+  `node.name_taken`, on SQLite as well.
+- A start with a name whose row is fresh and was written by another
+  boot, or with another lock file, waits. It joins once the row's
+  heartbeat is older than `cluster.node_timeout`, and declares the row
+  gone itself (C106). With `cluster-preview` it refuses with
+  `node.name_taken` after 45 seconds.
+- On PostgreSQL a member sends a heartbeat every 5 seconds. On SQLite
+  nothing periodic is written for the membership. From 20 seconds
+  after its last answered heartbeat a Hub starts no work and sends no
+  write, as 5.1's Hub did for its lease.
+- A Hub whose heartbeat is answered "gone" rejoins (C92): it cancels
+  the work of the earlier member, joins as a new member, keeps what it
+  runs and is `active` again. Its readiness does not change meanwhile.
+  A task of the earlier member commits nothing afterwards (C96): the
+  deployer's tasks keep the store handle of their first call.
+- A Hub stopped by the stop signal ends its row as `left`: `stopped`,
+  or `stopped_running` while instances or runs go on (C111). The next
+  start does not wait.
+- The Hub no longer holds the `hub` lease; the commands do, as before.
+  The scheduler, the follower and the outbox hold the lease
+  `scheduler` as a member (`hold_lease`), and write under it. A schema
+  from before the members is still migrated under the `hub` lease, and
+  the Hub joins after that.
+- `/.openseat-hub/ready` needs an active member, or one that rejoins.
+- `GET /api/v1/admin/nodes` and `openseat admin nodes` list the
+  members that are not ended and those that ended within a day.
+  `admin status` names the node.
+- `openseat-hub check` prints a `node:` section: the name, the runtime
+  directory, who last took the lock, and on PostgreSQL the members,
+  this host's clock beside the database's, and whether a Hub started
+  now could join. A runtime directory outside the data directory that
+  is not in memory is a problem. A unit that would remove the
+  directory at a stop, and a host that was suspended since it booted,
+  are warnings. `check` takes no lock.
+- New error codes: `node.name_taken`, `node.mismatch`,
+  `node.filesystem` and `node.session_elsewhere`. The last two are not
+  given by any Hub yet.
+- `openseat_types::release::SERIAL` is 1. A member whose release is
+  more than one before or after another's is refused with
+  `node.mismatch`.
+- In the store (a commit of its own): a handle that follows the
+  member (`HubStore::following`), and the task scopes `pin_task` and
+  `under_lease`.
+- New guide `docs/cluster.md`; `configuration.md`, `postgres.md`,
+  `cli.md` and `troubleshooting.md` are brought up to date.
+- Tests: `tests/members.rs` (one Hub as a member, on both databases),
+  `tests/e2e_postgres.rs` (several Hubs on one database, a Hub cut
+  off, a rejoin), `tests/cluster_harness.rs` (as root: two Hubs with
+  one name in namespaces, three nodes at once, the schedules across
+  three nodes), unit tests of `case_of`, of the lock and of `check`'s
+  findings, and store tests of the follow handle and the scopes.
+- Tests changed because what they stated is no longer true. A Hub
+  killed and started again no longer waits for a lease; the test now
+  states the succession within 10 seconds. A Hub cut off is no longer
+  displaced by a second Hub that takes its lease; the test now states
+  that it carries on as the same member. In the harness's test of
+  three nodes in turn, the second node beside the first now stops at
+  once with `node.name_taken`, because the two share a runtime
+  directory. The harness's test of a node in a namespace reads the
+  Hub's own process number from `nodes.pid`. The deployer's tests join
+  a member before they start, because the leases are held by members.
+  The route count is 92 and the error code count 144.
+- Not in this piece: the janitor (5.2a3), the checks of the shared
+  data directory, the take-back of runs and instances at a rejoin
+  beyond keeping them, and a way to give a Hub outside a namespace a
+  runtime directory of its own.

@@ -24,6 +24,7 @@ pub mod interpreters;
 pub mod logs;
 pub mod mail;
 pub mod meta;
+pub mod nodes;
 pub mod operator_types;
 pub mod rebuilds;
 pub mod runs;
@@ -764,6 +765,7 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&types::rebuilds::CREATE, rebuilds::create)
         .mount(&types::rebuilds::GET, rebuilds::get)
         .mount(&types::rebuilds::CANCEL, rebuilds::cancel)
+        .mount(&types::nodes::LIST, nodes::list)
         .mount(&types::images::LIST, images::list)
         .mount(&t_mail::GET, mail::get)
         .mount(&t_mail::PUT, mail::put)

@@ -159,6 +159,10 @@ pub(crate) struct Inner<S> {
     pub metrics: Option<Metrics>,
     pub layout: Layout,
     pub config: DeployConfig,
+    /// The member this process is now: what every row it writes is
+    /// stored with. `config.node_id` at first; another id after a rejoin
+    /// (stage 5, C92).
+    node: std::sync::RwLock<String>,
     pub bundles: Bundles<S>,
     pub logs: DeployLogs,
     pub counters: Counters,
@@ -272,7 +276,57 @@ pub(crate) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// What taking back the work of an earlier member of this node came to
+/// (stage 5, C92, C100): what could not be moved to the new member is
+/// stopped first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TakeBackReport {
+    pub kept: Vec<openseat_types::id::RunId>,
+    pub stopped: Vec<openseat_types::id::RunId>,
+}
+
 impl<S> Deployer<S> {
+    /// The id of the member this process is now.
+    pub fn node_id(&self) -> String {
+        self.inner
+            .node
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// From now on this process works as the member `node` (stage 5,
+    /// C92): a Hub that rejoined calls it with its new id. The tasks that
+    /// drive a deployment or a change keep the store handle they started
+    /// with ([`openseat_store::pin_task`]), so what the earlier member
+    /// began commits nothing as the new one.
+    pub fn set_member(&self, node: impl Into<String>) {
+        *self.inner.node.write().unwrap_or_else(|e| e.into_inner()) = node.into();
+    }
+
+    /// Cancels the deployments that tasks of this process drive: the
+    /// first step of a rejoin (C92). Their member is ended, so nothing
+    /// they still write is committed; the cancellation stops their work
+    /// on the backends.
+    pub fn cancel_member_work(&self) -> usize {
+        let running = locked(&self.inner.running);
+        for run in running.values() {
+            let _ = run.cancel.send(true);
+        }
+        running.len()
+    }
+
+    /// Takes back what the earlier member `from` of this node still runs
+    /// (C92, C100): each run is moved to this member on the condition
+    /// that its row still names `from` and is `running`, and a run that
+    /// cannot be moved is stopped at once. Piece 5.2d1 brings the
+    /// conditional move; until then nothing is moved and nothing stopped,
+    /// and the runs this process watches end as they did before.
+    pub async fn take_back_member(&self, from: &str) -> TakeBackReport {
+        tracing::debug!(from, "nothing is taken back yet: the runs stay as they are");
+        TakeBackReport::default()
+    }
+
     /// Sets what is asked before work starts: while it answers no, no
     /// waiting run is started, no schedule fires, no mail is sent, the
     /// dispatcher starts no instance and no step on a backend begins; what
@@ -311,6 +365,7 @@ impl<S: Store + 'static> Deployer<S> {
                 clock: parts.clock,
                 metrics: parts.metrics,
                 layout: parts.layout,
+                node: std::sync::RwLock::new(parts.config.node_id.clone()),
                 config: parts.config,
                 bundles,
                 logs,

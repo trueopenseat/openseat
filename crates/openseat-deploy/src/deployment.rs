@@ -316,7 +316,7 @@ impl<S: Store + 'static> Deployer<S> {
                 settings: Default::default(),
                 active_version_id: None,
                 secrets_revision: 0,
-                node_id: self.inner.config.node_id.clone(),
+                node_id: self.node_id(),
                 backend: None,
             };
             match store.insert_space(&space).await {
@@ -510,7 +510,7 @@ impl<S: Store + 'static> Deployer<S> {
                 fault: None,
                 version_id: None,
                 finished_at: None,
-                node_id: inner.config.node_id.clone(),
+                node_id: self.node_id(),
                 run_id: None,
                 source: source.clone(),
                 trigger,
@@ -629,9 +629,13 @@ impl<S: Store + 'static> Deployer<S> {
         let deployer = self.clone();
         tokio::spawn(async move {
             let id = run.row.id;
+            // The deployment is the work of the member that began it: its
+            // task keeps that member's store handle (stage 5, C96).
             let worker = {
                 let deployer = deployer.clone();
-                tokio::spawn(async move { deployer.run_deployment(run).await })
+                tokio::spawn(openseat_store::pin_task(async move {
+                    deployer.run_deployment(run).await
+                }))
             };
             if worker.await.is_err() {
                 // The task broke off. The deployment must still end, or
@@ -2819,11 +2823,20 @@ impl<S: Store + 'static> Deployer<S> {
     /// `deploy.interrupted`, environments whose build was interrupted are
     /// marked failed and their files removed, and temporary directories
     /// of uploads and builds are removed.
+    ///
+    /// Among several nodes (stage 5, milestone 5.2) a start touches only
+    /// what no other member that is not ended holds: the deployments of
+    /// the members this node succeeded, which the succession has failed
+    /// already, and rows that name no member at all, as a release before
+    /// the members wrote them. While another member lives, what is shared
+    /// by every node is left alone: unfinished changes, builds in
+    /// progress and temporary directories may be another node's.
     pub async fn recover(&self) -> Result<RecoveryReport> {
         let inner = &self.inner;
         let mut report = RecoveryReport::default();
+        let others = self.other_members().await?;
         for row in inner.store.list_unfinished_deployments().await? {
-            if locked(&inner.running).contains_key(&row.id) {
+            if locked(&inner.running).contains_key(&row.id) || others.contains(&row.node_id) {
                 continue;
             }
             let id = row.id;
@@ -2844,6 +2857,9 @@ impl<S: Store + 'static> Deployer<S> {
         // by the deployment, is still there then.
         for (id, space) in self.leftover_resolutions().await {
             self.discard_resolution_of(id, space).await;
+        }
+        if !others.is_empty() {
+            return Ok(report);
         }
         for change in inner.store.list_unfinished_changes().await? {
             if locked(&inner.changes).contains_key(&change.id) {
@@ -2947,6 +2963,21 @@ impl<S: Store + 'static> Deployer<S> {
         // left by a crash.
         report.held_files = self.sweep_held(Duration::ZERO).await?;
         Ok(report)
+    }
+
+    /// The ids of the members that are not ended, other than this
+    /// process's own: what they hold is not this node's to put right.
+    pub(crate) async fn other_members(&self) -> Result<std::collections::HashSet<String>> {
+        let me = self.node_id();
+        Ok(self
+            .inner
+            .store
+            .members()
+            .await?
+            .into_iter()
+            .filter(|(member, _)| !member.state.is_ended() && member.id.as_str() != me)
+            .map(|(member, _)| member.id.as_str().to_owned())
+            .collect())
     }
 
     /// What every deployed space should run, made from its active version
@@ -3273,7 +3304,7 @@ impl<S: Store + 'static> Deployer<S> {
         let inner = &self.inner;
         let mut released = 0;
         for row in inner.store.list_unfinished_deployments().await? {
-            if row.node_id != inner.config.node_id
+            if row.node_id != self.node_id()
                 || locked(&inner.running).contains_key(&row.id)
                 || locked(&inner.locking).contains(&row.id)
             {

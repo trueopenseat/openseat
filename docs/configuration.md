@@ -130,6 +130,34 @@ password_file = "/etc/openseat/database.password"
 tls_ca_file = "/etc/openseat/tls/database-ca.pem"
 ```
 
+## `[node]`
+
+The node's name among the Hubs that share one PostgreSQL database. See
+[cluster.md](./cluster.md).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `name` | the host's own name on PostgreSQL; `local` on SQLite | 1 to 40 lower-case letters, digits and `-`. A name belongs to one host. On PostgreSQL a host name that does not fit this rule is refused at the start, naming this key: set it. |
+
+This release serves a database with one node. The name is what
+`openseat admin nodes`, `openseat admin status` and the messages show.
+
+## `[cluster]`
+
+How the nodes of one PostgreSQL database watch each other. The table is
+refused with SQLite, naming the key: an installation on SQLite has one
+node. Every key must be equal on every node.
+
+| Key | Default | Bounds | Meaning |
+| --- | --- | --- | --- |
+| `node_timeout` | `30s` | `25s` to `1h` | Silence after which a node may be declared gone. |
+| `run_grace` | `5m` | `2m` to `24h` | How long a run goes on without its Hub confirming it. |
+| `poll_interval` | `2s` | `500ms` to `1m` | How often a node looks for changes and queued runs. |
+
+With one node only `node_timeout` has an effect: a Hub that starts with a
+name whose row was written in another boot of the host waits until that
+row's heartbeat is this old.
+
 ## `[content]`
 
 | Key | Type | Default | Meaning |
