@@ -2071,6 +2071,28 @@ impl<S: Store + 'static> Deployer<S> {
         false
     }
 
+    /// Gives a run that is `running` and not cancelled a new instance id
+    /// in the store, for a second asking of its start (C154(3)). `None`
+    /// when it is not such a run any more, or the store did not answer:
+    /// the start is then not asked again.
+    async fn under_new_instance(&self, run: &Run) -> Option<Run> {
+        for _ in 0..CAS_ATTEMPTS {
+            let row = self.run(run.id).await.ok()?;
+            if row.state != RunState::Running || row.reason == Some(ErrorCode::RunCancelled) {
+                return None;
+            }
+            let mut next = row;
+            next.updated_at = self.now();
+            next.instance_id = Some(InstanceId::new());
+            match self.inner.store.update_run(&next, RunState::Running).await {
+                Ok(stored) => return Some(stored),
+                Err(StoreError::Conflict) => {}
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
     /// [`Self::wait_again`], and this task's giving the run up, in one
     /// step with the scheduler's passes: once the run is `queued` a pass
     /// may start it again, and this task must then hold nothing of it.
@@ -2138,7 +2160,7 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// As [`Deployer::carry`]; `None` where the run is over, or left to
     /// the next Hub.
-    async fn carry_inner(&self, run: Run, fresh: bool) -> Option<Carried> {
+    async fn carry_inner(&self, mut run: Run, fresh: bool) -> Option<Carried> {
         let inner = &self.inner;
         let Some(instance_id) = run.instance_id.clone() else {
             let _ = self
@@ -2149,7 +2171,7 @@ impl<S: Store + 'static> Deployer<S> {
                 .await;
             return None;
         };
-        let target = RunRef {
+        let mut target = RunRef {
             run_id: run.id,
             instance_id,
         };
@@ -2244,10 +2266,18 @@ impl<S: Store + 'static> Deployer<S> {
                         if !asked_again
                             && matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
                             && openseat_exec::error::waited_at_gate(error)
-                            && !inner.jobs.released()
-                            && !self.is_cancelled(run.id).await =>
+                            && !inner.jobs.released() =>
                     {
                         asked_again = true;
+                        // Under a new instance id, as a run that waits
+                        // again has: what the first start left, if its
+                        // removal was not complete, is then an earlier
+                        // try and not an id in use (C154(3)).
+                        let Some(again) = self.under_new_instance(&run).await else {
+                            break started;
+                        };
+                        target.instance_id = again.instance_id.clone()?;
+                        run = again;
                         tracing::info!(
                             run = %run.id,
                             "the render's start waited too long for another start's test and \

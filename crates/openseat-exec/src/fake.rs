@@ -315,6 +315,8 @@ struct Inner {
     /// How many starts the gate refuses after their wait, as one whose
     /// wait ran out (C151(2)).
     gate_refuses: usize,
+    /// The instance id of each start of a run that was asked for.
+    started_as: Vec<(RunId, InstanceId)>,
     /// Whether a run with no record of its start was surely not started
     /// ([`Backend::start_record_lasts`]).
     start_record_lasts: bool,
@@ -470,6 +472,7 @@ impl FakeBackend {
                 held_waiting: 0,
                 starts_left: 0,
                 gate_refuses: 0,
+                started_as: Vec::new(),
                 start_record_lasts: false,
                 held_stops: false,
                 held_prepares: false,
@@ -1151,6 +1154,17 @@ impl FakeBackend {
         self.lock().gate_refuses = count;
     }
 
+    /// The instance ids under which the starts of a run were asked for,
+    /// in their order.
+    pub fn started_as(&self, run: RunId) -> Vec<InstanceId> {
+        self.lock()
+            .started_as
+            .iter()
+            .filter(|(id, _)| *id == run)
+            .map(|(_, instance)| instance.clone())
+            .collect()
+    }
+
     /// Whether the backend's record of a run's start lasts
     /// ([`Backend::start_record_lasts`]), as the `podman` kind's does
     /// (it does not, by default).
@@ -1735,6 +1749,9 @@ impl Backend for FakeBackend {
         {
             let mut inner = self.lock();
             inner.calls.push(Call::StartRun { run: spec.run_id });
+            inner
+                .started_as
+                .push((spec.run_id, spec.instance_id.clone()));
             // As the `podman` kind's: a unit of an earlier start of the
             // run that was made and never started goes first.
             if inner

@@ -8916,3 +8916,32 @@ The review found no fault of high severity.
     expected the first mail to be sent by then. With the processor
     throttled it was not (seen once). The test now stops the look once
     the second mail is under way.
+
+### Stage 4, piece 4.3-L: the kind keeps its record of a start that failed after the mark (C154)
+
+- On `podman`, a start that fails after the mark of the start was
+  written keeps its note directory. Before, the kind removed the note
+  and the mark itself. A Hub that stopped, or let go of its runs,
+  before it stored the failure then left a run that may have run and
+  that the next Hub ran again with its attempt unused. Now the kind
+  removes the container and the run's directories, keeps the note and
+  the mark, and stores the run's end there as lost once the container's
+  deletion answered. The Hub removes the rest after it stored the end.
+  The same holds when the note cannot be read at that moment, and for a
+  start whose scope could not be noted. This closes the case the C153
+  section named as not closed.
+- A note directory is removed in one step: it is renamed to a name
+  that is no run id, and then removed. A removal that was cut off no
+  longer leaves a mark or an end without its note for a later start of
+  the run to take over.
+- The removal of a run is refused as busy while a start of the same
+  run under the same instance id is under way in this process.
+- A render that is asked once more after a wait at the gate is asked
+  under a new instance id, stored in the run's row first.
+- `docs/upgrade.md` says that an earlier release cannot read the notes
+  of this one, so a way back is taken with no run going.
+- Tests: a Hub stopped between the mark and Podman's answer to the
+  start (the start is held in the fake Podman) reads started and lost;
+  a start that Podman refuses after the mark keeps the note, the mark
+  and the end, and the Hub's removal takes them; a unit test of the
+  one-step removal; the render's test states the new instance id.
