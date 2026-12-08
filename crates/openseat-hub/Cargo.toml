@@ -17,9 +17,13 @@ connect = ["dep:openseat-ext-connect"]
 # PostgreSQL as the Hub's database (stage 5, C21). Without it a Hub
 # refuses `[database] kind = "postgres"` at start and uses SQLite alone.
 postgres = ["openseat-store/postgres"]
-# Several nodes before the last piece of stage 5.2 has landed (C90). It
-# changes nothing yet: the cluster harness builds with it from the start
-# (C112), and piece 5.2a2 gives it its meaning. No release is built with it.
+# Several nodes before the last piece of stage 5.2 has landed (C90). A Hub
+# built without it joins its database by the rule "alone": it admits one
+# member that is not ended, and a second node waits 35 seconds and stops
+# with `storage.database_in_use`. A Hub built with it admits several
+# members and says so at each start. No release is built with it: the
+# scripts that build the package and the image refuse a Hub that has its
+# marker. The `cluster` job of CI builds with it.
 cluster-preview = []
 
 [dependencies]

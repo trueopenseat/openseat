@@ -58,6 +58,8 @@ The lock is what proves, at the next start, that the earlier Hub of this
 node has ended. A process number proves nothing: the number of a process
 that ended is given to another one.
 
+*   A Hub that cannot make the directory or open the file refuses to
+    start, and names the directory.
 *   The runtime directory must be local storage in memory (`tmpfs`), as
     `/run` is. `openseat-hub check` fails a runtime directory on a disk
     or a network file system.

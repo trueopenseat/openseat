@@ -1148,7 +1148,7 @@ impl Node {
             command.arg("serve").arg("--config").arg(self.config_path());
             command
         };
-        let mut child = command
+        let child = command
             .stdin(Stdio::null())
             .stdout(log.try_clone().expect("the log is shared"))
             .stderr(log)

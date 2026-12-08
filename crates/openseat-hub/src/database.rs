@@ -340,7 +340,12 @@ async fn open_postgres(
                 refuse_on_postgres(data_dir, &config.database, peek.id.as_deref(), settles)
             });
             if let Err(why) = compared {
-                let holder = store.hub_holder().await.ok().flatten();
+                let holder = match store.hub_holder().await.ok().flatten() {
+                    Some(holder) => Some(holder),
+                    // A Hub holds no `hub` lease since piece 5.2a2: it is
+                    // a member whose heartbeat is fresh.
+                    None => serving_member(&store).await,
+                };
                 let copying = holder
                     .as_deref()
                     .is_some_and(|holder| holder.starts_with(crate::db_copy::HOLDER));
@@ -1248,6 +1253,34 @@ fn copy_cause(e: openseat_store::copy::CopyError) -> String {
         openseat_store::copy::CopyError::Store(e) => e.to_string(),
         other => other.to_string(),
     }
+}
+
+/// A member that is not ended and whose heartbeat is fresh, as a message
+/// names it: a Hub that runs on the database. `None` as well when the
+/// database has no members yet or cannot be read.
+#[cfg(feature = "postgres")]
+async fn serving_member(store: &openseat_store::postgres::PgStore) -> Option<String> {
+    use openseat_store::repo::MemberRepo;
+    let now = store.database_now().await.ok()?;
+    store
+        .members()
+        .await
+        .ok()?
+        .into_iter()
+        .find(|(member, beat)| {
+            !member.state.is_ended()
+                && beat
+                    .as_ref()
+                    .is_some_and(|beat| now.saturating_sub(beat.beat_at) < 30_000)
+        })
+        .map(|(member, _)| {
+            format!(
+                "the node `{}`, member {}, pid {}",
+                member.name,
+                member.id.as_str(),
+                member.host.pid
+            )
+        })
 }
 
 /// The refusal of a command while a Hub runs on the PostgreSQL database

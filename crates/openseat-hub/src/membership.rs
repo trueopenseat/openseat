@@ -210,6 +210,17 @@ impl RuntimeLock {
 
     /// Writes who holds the lock into the file, for the message of a
     /// process that finds it held. Nothing reads it for a decision.
+    /// Gives the lock up before the process ends: at an orderly stop,
+    /// once the member's row is ended and nothing more is written as
+    /// that member. A Hub that is built again in the same process, as
+    /// the tests build it, then takes the lock anew.
+    pub fn unlock(&self) {
+        let file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = rustix::fs::flock(&*file, rustix::fs::FlockOperation::Unlock) {
+            tracing::debug!("the lock on {} was not given up: {e}", self.path.display());
+        }
+    }
+
     pub fn note(&self, id: Option<&NodeId>) {
         let text = format!(
             "pid = {}\nmember = {}\n",
@@ -542,6 +553,15 @@ impl Membership {
         if let Some(warning) = suspended_warning() {
             tracing::warn!("{warning}");
         }
+        // The marker is in the message so that it is in the binary of
+        // such a build, and of no other: `scripts/build-release.sh` and
+        // `scripts/build-image.sh` refuse a Hub that has it.
+        #[cfg(feature = "cluster-preview")]
+        tracing::warn!(
+            "OPENSEAT-CLUSTER-PREVIEW-BUILD: this Hub was built with the feature \
+             `cluster-preview`, which no release has. Several nodes may serve one database, and \
+             that is not finished: NOT FOR PRODUCTION"
+        );
         let node_timeout = config.cluster.node_timeout.as_std();
         let wait = wait_of(config.cluster.run_grace.as_std());
         let (hold, case) = join_as(
@@ -993,6 +1013,7 @@ impl Membership {
             task.abort();
         }
         let Some(hold) = self.hold.lock().await.take() else {
+            self.lock.unlock();
             return;
         };
         let id = hold.id().clone();
@@ -1017,6 +1038,7 @@ impl Membership {
             ),
         }
         self.state.send_replace(MemberState::Left);
+        self.lock.unlock();
     }
 }
 
@@ -1532,7 +1554,18 @@ mod tests {
         drop(lock);
         // The child lives on; were the file open in it, the lock would
         // still be held.
-        let again = RuntimeLock::take_at(&path);
+        // Another test's child may be between its fork and its exec at
+        // this moment, with every file of this process still open in it:
+        // such a child holds the lock for an instant, so the take is
+        // tried for a while.
+        let mut again = RuntimeLock::take_at(&path);
+        for _ in 0..100 {
+            if again.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            again = RuntimeLock::take_at(&path);
+        }
         let _ = child.kill();
         let _ = child.wait();
         assert!(again.is_ok(), "a child held the lock");

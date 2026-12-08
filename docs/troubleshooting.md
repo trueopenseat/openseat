@@ -1159,24 +1159,28 @@ command; none is an answer to a request.
 
 HTTP none. Fault: operator.
 
-Another Hub uses the same PostgreSQL database, and its lease on it is
-still valid; the message names the holder (`hub pid … on …`) and how long
-it holds the lease still. One Hub uses a database at a time. A starting
-Hub waits up to 35 seconds for the lease to be given up or to run out, by
-the database's clock; this code means it was still held after that wait.
-The operator stops the other Hub, or points this one at a database of its
-own. A Hub stopped cleanly gives the lease up at once; one that was killed
-keeps it for up to 30 seconds.
+Another Hub uses the same PostgreSQL database: another node is a member
+of it, and its heartbeat is fresh. The message names the node, its
+member and its process. This release serves a database with one node. A
+starting Hub waits up to 35 seconds for the other to end; this code
+means it was still there after that wait. The operator stops the other
+Hub, or points this one at a database of its own. A Hub stopped cleanly
+ends its member at once. One that was killed is taken over at once by
+the next start on the same host; from another host, the start waits
+until the heartbeat is 30 seconds old (`cluster.node_timeout`).
 
-The same code ends a running Hub that finds another Hub holding its lease:
-it leaves at once, and leaves its runs and instances as they are for the
-Hub that holds the database now. A Hub that only cannot renew its lease
-does not leave: 20 seconds after its last renewal it starts no run, fires
+The same code is given when a command holds the `hub` lease while a Hub
+starts: the Hub waits up to 35 seconds for the command to end.
+
+A Hub that only cannot reach its database does not leave: 20 seconds
+after its last answered heartbeat it starts no run, fires
 no schedule, starts no instance, and answers writes with
 `storage.database_unavailable`, while its apps and jobs keep running and
-are served. Every write is also checked against the lease on the server
-before it commits, so a Hub whose lease another took commits nothing; it keeps asking, and carries on once the database
-answers and the lease is still its own, also after it ran out. The
+are served. Every write is also checked against the member's row on the
+server before it commits, so a Hub whose member was ended commits
+nothing; it keeps asking, and carries on once the database answers. If
+its member was declared gone meanwhile, it joins again as a new member
+(see [cluster.md](./cluster.md#rejoining)). The
 operator looks for the reason the database could not be reached (the
 log's warnings say).
 
@@ -1190,6 +1194,56 @@ back to SQLite refuses with this code, and says that the copy still runs,
 while a process holds the lock at the SQLite database's place: the copy
 back has not ended, or its process is still there. The operator waits for
 it to end, then starts the Hub again.
+
+### `node.name_taken`
+
+HTTP none. Fault: operator.
+
+A Hub refused to start because its node's name is in use by a Hub that
+it cannot take over from. There are two cases, and the message says
+which.
+
+*   *Another process holds the lock `member.lock` in this Hub's runtime
+    directory.* A Hub already runs on this host with this runtime
+    directory; the message names its process. Stop it first, or do not
+    start a second one. A process that cannot end, because it waits on a
+    mount that does not answer, holds the lock until the host restarts.
+*   *A member of this name sends heartbeats from another host, or from
+    another boot of this host.* The Hub waited 45 seconds for that
+    heartbeat to stop. A name belongs to one host: give this node
+    another `node.name`, or stop the other Hub. After a restart of the
+    host the earlier row's heartbeat is stale within 30 seconds, and the
+    start goes on by itself.
+
+`openseat-hub check` says, under `node:`, which process last took the
+lock and whether a Hub started now could join. See
+[cluster.md](./cluster.md#what-a-start-does).
+
+### `node.mismatch`
+
+HTTP none. Fault: operator.
+
+A Hub refused to join because a member that is not ended runs a release
+more than one before or after this one. The message gives both serial
+numbers. Upgrade the nodes one release at a time; on a node that is
+behind, install a newer release.
+
+### `node.filesystem`
+
+HTTP none. Fault: operator.
+
+The code for a node whose shared data directory is not what the other
+nodes see. It belongs to serving one database from several nodes, which
+is not in this release: no Hub of this release gives it.
+
+### `node.session_elsewhere`
+
+HTTP 503. Fault: operator.
+
+The code for a request whose session is with an instance on another
+node that cannot be reached. It belongs to serving one database from
+several nodes, which is not in this release: no Hub of this release
+answers it.
 
 ### `storage.database_moved`
 

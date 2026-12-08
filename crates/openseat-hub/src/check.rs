@@ -949,6 +949,8 @@ fn memory_backed(path: &Path) -> Option<bool> {
         .into_iter()
         .flatten()
         .find_map(|at| rustix::fs::statfs(at).ok())?;
+    // The field's type differs between platforms.
+    #[allow(clippy::useless_conversion)]
     let kind = i64::from(found.f_type);
     Some(kind == TMPFS || kind == RAMFS)
 }
@@ -2135,6 +2137,64 @@ fn writable_by(path: &Path, who: &HubUser, directory: bool) -> Result<bool, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [5.2a2, C112] `check` fails a runtime directory on a disk, and
+    /// warns for a unit that would remove the directory at a stop.
+    #[test]
+    fn a_runtime_directory_on_a_disk_is_a_problem_and_a_unit_that_removes_it_a_warning() {
+        let system = Layout::new("/var/lib/openseat", "/run/openseat");
+        assert_eq!(
+            run_dir_finding(&system, Some(true), true),
+            RunDirFinding::Good
+        );
+        assert_eq!(
+            run_dir_finding(&system, Some(true), false),
+            RunDirFinding::Good
+        );
+        for shared in [false, true] {
+            let RunDirFinding::Problem(text) = run_dir_finding(&system, Some(false), shared) else {
+                panic!("a runtime directory on a disk is a problem");
+            };
+            assert!(
+                text.contains("/run/openseat") && text.contains("tmpfs"),
+                "{text}"
+            );
+        }
+        assert!(matches!(
+            run_dir_finding(&system, None, true),
+            RunDirFinding::Warning(_)
+        ));
+        // An unprivileged Hub keeps it inside its data directory: on a
+        // disk by its nature, and said only where nodes could share it.
+        let inside = Layout::new("/srv/openseat", "/srv/openseat/run");
+        assert_eq!(
+            run_dir_finding(&inside, Some(false), false),
+            RunDirFinding::Good
+        );
+        assert!(matches!(
+            run_dir_finding(&inside, Some(false), true),
+            RunDirFinding::Warning(_)
+        ));
+        // What this machine says of two places.
+        assert_eq!(memory_backed(Path::new("/proc/self")), Some(false));
+        if let Some(found) = memory_backed(Path::new("/dev/shm")) {
+            assert!(found, "/dev/shm is in memory");
+        }
+
+        assert_eq!(unit_removes_run_dir("yes\n"), None);
+        assert_eq!(unit_removes_run_dir("restart"), None);
+        for value in ["no\n", ""] {
+            let warning = unit_removes_run_dir(value).expect("a warning");
+            assert!(
+                warning.contains("RuntimeDirectoryPreserve=no")
+                    && warning.contains("RuntimeDirectoryPreserve=yes"),
+                "{warning}"
+            );
+        }
+        // The packaged unit keeps the directory.
+        let unit = include_str!("../../../packaging/openseat-hub.service");
+        assert!(unit.contains("\nRuntimeDirectoryPreserve=yes\n"), "{unit}");
+    }
     use openseat_exec::set::KindBackend;
     use std::sync::Arc;
 

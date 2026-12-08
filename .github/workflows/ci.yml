@@ -456,8 +456,12 @@ jobs:
   # installed here with the time-shifting library (C112).
   # OPENSEAT_REQUIRE_CLUSTER makes a test fail, not skip, when its database,
   # the programs or the library are missing. The Hub is built with the
-  # feature `cluster-preview`, which changes nothing until piece 5.2a2.
-  # The tests that need root run in the `host` job.
+  # feature `cluster-preview` (piece 5.2a2): such a Hub admits several
+  # members on one database, and the tests of several Hubs on one database
+  # (`e2e_postgres.rs`) run here with it. No release is built with it: the
+  # scripts that build the package and the image refuse its marker.
+  # The tests that need root, which are those of several nodes with one
+  # data directory, run in the `host` job.
   cluster:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -542,7 +546,7 @@ jobs:
       - name: Build the tests
         run: |
           cargo build --locked -p openseat-cli
-          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_harness --no-run
+          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_harness --test e2e_postgres --test members --no-run
       - name: Wait for the server
         run: |
           for _ in $(seq 60); do
@@ -555,6 +559,12 @@ jobs:
       - name: Test the cluster harness
         run: >-
           cargo test --locked -p openseat-hub --features cluster-preview --test cluster_harness
+          -- --test-threads=1
+      # Several Hubs on one database, each with a data directory of its
+      # own, and one Hub as a member (piece 5.2a2).
+      - name: Test the members
+        run: >-
+          cargo test --locked -p openseat-hub --features cluster-preview --test e2e_postgres --test members
           -- --test-threads=1
       - name: The server's log
         if: failure()
@@ -682,9 +692,10 @@ jobs:
       # test starts from the server programs on the machine.
       # OPENSEAT_REQUIRE_CLUSTER_ROOT makes the test fail, not skip, when it
       # is not root. Built without the feature `cluster-preview`, as the
-      # host tests build the Hub: the test starts one node at a time.
-      # The one test of the harness that needs root, named exactly: the
-      # step fails unless that test ran and passed. The server programs
+      # host tests build the Hub, and then with it for the tests of
+      # several nodes at once (piece 5.2a2), which need a namespace for
+      # each node. The tests of the harness that need root are named
+      # exactly: the step fails unless each ran and passed. The server programs
       # are those of the runner's image, or the distribution's, installed
       # without a cluster of the system's own; the `cluster` job runs the
       # version under test.
@@ -697,22 +708,36 @@ jobs:
               /etc/postgresql-common/createcluster.conf
             sudo apt-get install -y --no-install-recommends postgresql
           fi
-          bin=$(cargo test --locked -p openseat-hub --test cluster_harness \
-            --no-run --message-format=json \
-            | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' \
-            | grep '/cluster_harness-' | head -n 1)
-          [ -n "$bin" ] || { echo "the test program cluster_harness was not built"; exit 1; }
-          test=a_node_in_a_namespace_of_its_own_sees_no_process_of_the_test
-          log="$RUNNER_TEMP/cluster-harness-root.log"
-          status=0
-          sudo env "PATH=$PATH" OPENSEAT_TEST_CLUSTER_USER="$(id -un)" \
-            OPENSEAT_REQUIRE_CLUSTER_ROOT=1 OPENSEAT_REQUIRE_CLUSTER=1 \
-            OPENSEAT_TEST_PYTHON=/opt/openseat-python/cpython-3.13-linux-x86_64-gnu/bin/python3.13 \
-            "$bin" --test-threads=1 --nocapture --exact "$test" > "$log" 2>&1 || status=$?
-          cat "$log"
-          [ "$status" -eq 0 ] || exit "$status"
-          grep -q '^test result: ok\. 1 passed; 0 failed' "$log" \
-            || { echo "the test $test did not run: no test has that name"; exit 1; }
+          run_as_root() {
+            features="$1"; shift
+            # shellcheck disable=SC2086
+            bin=$(cargo test --locked -p openseat-hub $features --test cluster_harness \
+              --no-run --message-format=json \
+              | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' \
+              | grep '/cluster_harness-' | head -n 1)
+            [ -n "$bin" ] || { echo "the test program cluster_harness was not built"; exit 1; }
+            for test in "$@"; do
+              log="$RUNNER_TEMP/cluster-harness-root.log"
+              status=0
+              sudo env "PATH=$PATH" OPENSEAT_TEST_CLUSTER_USER="$(id -un)" \
+                OPENSEAT_REQUIRE_CLUSTER_ROOT=1 OPENSEAT_REQUIRE_CLUSTER=1 \
+                OPENSEAT_CLI_BINARY="$PWD/target/debug/openseat" \
+                OPENSEAT_TEST_PYTHON=/opt/openseat-python/cpython-3.13-linux-x86_64-gnu/bin/python3.13 \
+                "$bin" --test-threads=1 --nocapture --exact "$test" > "$log" 2>&1 || status=$?
+              cat "$log"
+              [ "$status" -eq 0 ] || exit "$status"
+              grep -q '^test result: ok\. 1 passed; 0 failed' "$log" \
+                || { echo "the test $test did not run: no test has that name"; exit 1; }
+            done
+          }
+          cargo build --locked -p openseat-cli
+          run_as_root "" \
+            a_node_in_a_namespace_of_its_own_sees_no_process_of_the_test \
+            a_second_hub_with_the_name_of_a_running_one_in_a_namespace_of_its_own_is_refused
+          run_as_root "--features cluster-preview" \
+            a_second_hub_with_the_name_of_a_running_one_in_a_namespace_of_its_own_is_refused \
+            three_nodes_at_once_are_all_active_and_each_runs_a_space_deployed_through_another \
+            the_schedules_fire_once_per_firing_across_three_nodes_for_ten_minutes
       # OPENSEAT_TEST_SHADOW_MODE: one test of openseat-pam makes
       # /etc/shadow mode 0000 for one attempt, as on Rocky; the script puts
       # the mode back on any exit. On this throwaway machine only.

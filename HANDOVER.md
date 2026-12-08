@@ -16,8 +16,15 @@ list is empty. Decision rows (C…) are in the specification repository,
     yet made.
 *   Piece 5.2a1 (members in the store): the C113 round is built; its review
     is not yet made.
-*   The Hub does not use the members yet: it joins nothing and holds the
-    `hub` lease as in 5.1. Piece 5.2a2 brings that.
+*   Piece 5.2a2 (the Hub joins as a member) is built; its review is not yet made.
+*   The Hub joins its database as a member, holds the lock in its runtime
+    directory, sends a heartbeat on PostgreSQL and rejoins after it was
+    declared gone. It admits one member: several at once need the feature
+    `cluster-preview`, which no release has. Not built yet: the janitor
+    (5.2a3), the checks of the shared directory, placement, and moving a
+    lost run. A node outside a process-id namespace cannot be given a
+    runtime directory of its own, so the tests of several nodes at once
+    need root (the `host` job).
 
 ## Reviews not yet made
 

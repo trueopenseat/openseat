@@ -2164,7 +2164,7 @@ fn a_second_hub_with_the_name_of_a_running_one_in_a_namespace_of_its_own_is_refu
         std::fs::set_permissions(&work, std::os::unix::fs::PermissionsExt::from_mode(0o777))
             .unwrap();
         let (ticks, gate) = (work.join("ticks"), work.join("gate"));
-        ticking_job(&cluster, "ticking", &ticks, &gate);
+        ticking_job(&cluster, "ticking", &ticks, &gate, None);
         run_job(first, &token, "ticking");
         eventually("the job's first line", Duration::from_secs(120), || {
             lines(&ticks) > 0
@@ -2198,7 +2198,7 @@ fn a_second_hub_with_the_name_of_a_running_one_in_a_namespace_of_its_own_is_refu
         assert!(!status.success());
         let log = second.log();
         match runtime_dir {
-            RuntimeDir::Of(_) => {
+            RuntimeDir::Of(_) | RuntimeDir::Shared => {
                 assert!(log.contains("node.name_taken"), "{log}");
                 assert!(waited < Duration::from_secs(20), "{waited:?}");
             }
@@ -2288,7 +2288,7 @@ fn three_nodes_at_once_are_all_active_and_each_runs_a_space_deployed_through_ano
     let (ticks, gate) = (work.join("ticks"), work.join("gate"));
     // The gate exists: a run writes nothing and ends.
     std::fs::write(&gate, "").unwrap();
-    ticking_job(&cluster, "ticking", &ticks, &gate);
+    ticking_job(&cluster, "ticking", &ticks, &gate, None);
     for node in cluster.nodes() {
         let run = run_job(node, &token, "ticking");
         eventually(

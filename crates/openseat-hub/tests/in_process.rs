@@ -1167,6 +1167,36 @@ async fn roles_scopes_revisions_and_limits_are_enforced() {
 async fn a_backend_without_a_required_protection_serves_the_api_and_deploys_nothing() {
     // The `systemd` backend on a host where nothing established its
     // protections: no helper answers here.
+    //
+    // Since piece 5.2a2 a Hub holds a lock in its runtime directory
+    // (C93), which for this backend is `/run/openseat`. Where this user
+    // cannot make that directory, the Hub refuses to start and says so:
+    // that is what is true there, and the rest of the test needs a host
+    // that has the directory.
+    let run = std::path::Path::new("/run/openseat");
+    let usable = std::fs::create_dir_all(run).is_ok()
+        && std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(run.join("member.lock"))
+            .is_ok();
+    if !usable {
+        let dir = tempfile::Builder::new()
+            .prefix("osh")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let extra = "allow_insecure_cookies = true\n[isolation]\nrequire = [\"fs_isolation\"]";
+        let refused = match startup::build(config(dir.path(), extra), None).await {
+            Ok(_) => panic!("a Hub started without its runtime directory"),
+            Err(why) => why.to_string(),
+        };
+        assert!(
+            refused.contains("the runtime directory /run/openseat cannot be made"),
+            "{refused}"
+        );
+        eprintln!("skipped: the rest needs /run/openseat, which this user cannot make");
+        return;
+    }
     let fixture =
         fixture_with("allow_insecure_cookies = true\n[isolation]\nrequire = [\"fs_isolation\", \"resource_limits\"]")
             .await;
