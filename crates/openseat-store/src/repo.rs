@@ -996,6 +996,38 @@ pub trait EnvironmentRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<()>> + Send;
 }
 
+/// The longest wait the store counts with, in ms: a longer one is taken
+/// as this one, so that a time plus a wait stays a number the database
+/// holds (about 73 million years).
+pub const LONGEST_WAIT_MS: Millis = i64::MAX / 4;
+
+/// A wait in ms, no longer than [`LONGEST_WAIT_MS`].
+pub fn wait_ms(wait: Duration) -> Millis {
+    i64::try_from(wait.as_millis())
+        .unwrap_or(LONGEST_WAIT_MS)
+        .min(LONGEST_WAIT_MS)
+}
+
+/// Refuses a member's id, a member's name or a lease's name that the two
+/// databases would not treat alike (C113(4)): an empty one, one that
+/// holds U+0000, and one longer than
+/// [`openseat_types::text::MAX_INDEXED_BYTES`], which PostgreSQL's
+/// indexes refuse and SQLite stores.
+pub fn check_name(name: &str) -> StoreResult<()> {
+    if name.is_empty() {
+        return Err(StoreError::Invalid("a name is empty"));
+    }
+    if name.contains('\0') {
+        return Err(StoreError::Invalid("a name holds the character U+0000"));
+    }
+    if name.len() > openseat_types::text::MAX_INDEXED_BYTES {
+        return Err(StoreError::Invalid(
+            "a name is longer than 1024 bytes, the most the store takes in a name",
+        ));
+    }
+    Ok(())
+}
+
 /// Leases.
 pub trait LeaseRepo: Send + Sync {
     /// Takes or renews the lease `name` for `holder` until `now + ttl`.
@@ -1024,6 +1056,10 @@ pub trait LeaseRepo: Send + Sync {
     /// [`Leased::NotAMember`] for an ended member. A lease whose holder is
     /// ended is free at once. The `hub` lease and the mark of a database
     /// that was left are not a member's: [`StoreError::Invalid`].
+    /// So is a name that [`check_name`] refuses. A `ttl` longer than
+    /// [`LONGEST_WAIT_MS`] is taken as that. On Postgres no row of `nodes`
+    /// is locked (C113(2)): the member's lock, shared, keeps the member
+    /// from being ended before the lease is its own.
     fn hold_lease(
         &self,
         name: &str,
@@ -1059,7 +1095,17 @@ pub trait MemberRepo: Send + Sync {
     /// Makes `member` a member, `joining`, in one transaction, in this
     /// order:
     ///
-    /// 1. a command holds the `hub` lease: [`JoinRefused::CommandHolds`];
+    /// 0. a row with `member.id` exists: a join sent again after its
+    ///    answer was lost. A row that is not ended is answered as the
+    ///    member, and nothing is written; an ended one gives
+    ///    [`JoinRefused::Changed`]. So a caller whose join failed without
+    ///    an answer joins again with the same id, not with a new one,
+    ///    which the row it may have left would refuse as
+    ///    [`JoinRefused::NameHeld`];
+    /// 1. a command holds the `hub` lease: [`JoinRefused::CommandHolds`].
+    ///    A `hub` lease that has run out does not refuse, and the join
+    ///    raises its fencing number, so that the command that held it
+    ///    cannot renew it beside the member (C113(1));
     /// 2. `rule.succeeds` names a row that cannot be succeeded:
     ///    [`JoinRefused::Changed`]. A row can be succeeded when it is not
     ///    ended, or left as `stopped_running` and is not cleaned;
@@ -1074,6 +1120,9 @@ pub trait MemberRepo: Send + Sync {
     /// 6. a member that is not ended is of a release more than one away:
     ///    [`JoinRefused::Behind`] or [`JoinRefused::Ahead`];
     /// 7. the row is inserted, on Postgres with its heartbeat row.
+    ///
+    /// An id or a name that [`check_name`] refuses is
+    /// [`StoreError::Invalid`].
     ///
     /// A refusal writes nothing. On SQLite every other row that is not
     /// ended is stale, whatever its name and its heartbeat: the lock on

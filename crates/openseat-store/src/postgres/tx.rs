@@ -22,7 +22,7 @@
 //! answered as any error of the transaction. Only database work happens
 //! in the body.
 
-use super::leases::MEMBER_GATE_ALONE;
+use super::leases::{MEMBER_GATE_ALONE, MEMBER_GATE_SHARED};
 use super::members::{LOCK_PLACEMENT, PLACE_PLACEMENT};
 use super::{Failure, PgStore, Query, classify};
 use crate::repo::{StoreError, StoreResult};
@@ -444,6 +444,17 @@ impl<'c> Tx<'c> {
     pub(crate) async fn lock_member_alone(&mut self, id: &str) -> TxResult<()> {
         self.note(MEMBER_GATE_ALONE);
         sqlx::query(MEMBER_GATE_ALONE)
+            .bind(super::leases::member_key(&self.store.inner.schema, id))
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
+    /// Takes the lock of the member `id` shared, to the transaction's
+    /// end: no ending of that member comes before it (C113(2)).
+    pub(crate) async fn lock_member_shared(&mut self, id: &str) -> TxResult<()> {
+        self.note(MEMBER_GATE_SHARED);
+        sqlx::query(MEMBER_GATE_SHARED)
             .bind(super::leases::member_key(&self.store.inner.schema, id))
             .execute(&mut *self.tx)
             .await?;

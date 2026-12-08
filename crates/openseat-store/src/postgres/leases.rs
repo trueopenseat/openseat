@@ -238,10 +238,14 @@ const LOCK_LEASE: &str = "SELECT l.holder, l.fencing,
     FROM leases l WHERE l.name = $1
     FOR UPDATE OF l";
 
-/// Whether `$1` is a member that is not ended; its row is locked for
-/// sharing, so that it is not ended before the lease is its own.
+/// Whether `$1` is a member that is not ended. The row is not locked
+/// (C113(2)): every ending of a member takes the member's lock first and
+/// its row after, and a lock on the row here would be the reverse order.
+/// What keeps the member from being ended before the lease is its own is
+/// the member's lock, shared: taken before this read for another node,
+/// and by the check at the commit for the handle's own member.
 const LIVE_MEMBER: &str = "SELECT 1 AS member FROM nodes
-    WHERE id = $1 AND ended_at IS NULL FOR SHARE";
+    WHERE id = $1 AND ended_at IS NULL";
 
 /// Gives a lease to the holder `$2` for `$3` ms by the server's clock,
 /// with the fencing number `$4` (`$1` its name).
@@ -345,6 +349,7 @@ impl LeaseRepo for PgStore {
                 "this lease is not a member's to hold: it belongs to commands",
             ));
         }
+        crate::repo::check_name(name)?;
         let ttl = super::members::ms(ttl);
         with_retry!(self, "hold_lease", |tx| {
             tx.guard_row(sql(PLACE_LEASE).bind(EventId::new().to_string()).bind(name))
@@ -359,6 +364,18 @@ impl LeaseRepo for PgStore {
                     ))
                 })
                 .await?;
+            // For the handle's own member the check at the commit takes
+            // the member's lock, last, as for every write of a member
+            // (C94). For another node the lock is taken here, shared,
+            // after the lease's row as a writer "under" a lease takes
+            // them, and held to the end.
+            let own = self
+                .fence
+                .member()
+                .is_some_and(|(id, _)| id == node.as_str());
+            if !own {
+                tx.lock_member_shared(node.as_str()).await?;
+            }
             if tx
                 .optional(sql(LIVE_MEMBER).bind(node.as_str()), |_| Ok(()))
                 .await?

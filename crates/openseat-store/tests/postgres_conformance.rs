@@ -261,6 +261,11 @@ fn uuid_hex(text: &str) -> String {
 async fn case_shaped(shape: Shape) -> Option<Case> {
     let server = server()?;
     prepared(server).await;
+    Some(case_on(server, shape).await)
+}
+
+/// A case on `server`, whose test database exists.
+async fn case_on(server: &'static Server, shape: Shape) -> Case {
     let id = random_hex();
     let case = Case {
         server,
@@ -287,7 +292,7 @@ async fn case_shaped(shape: Shape) -> Option<Case> {
         .await
         .unwrap();
     let _ = conn.close().await;
-    Some(case)
+    case
 }
 
 async fn case() -> Option<Case> {
@@ -407,6 +412,7 @@ cases! {
     members_one_member_from_join_to_leave => conformance::members::one_member_from_join_to_leave,
     members_a_host_mark_above_the_signed_range =>
         conformance::members::a_host_mark_above_the_signed_range,
+    members_names_have_a_bound => conformance::members::names_have_a_bound,
     members_draining_and_leaving => conformance::members::draining_and_leaving,
     members_the_succession => conformance::members::the_succession,
     members_leases_of_members => conformance::members::leases_of_members,

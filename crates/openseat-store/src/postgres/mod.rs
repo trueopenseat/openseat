@@ -749,15 +749,6 @@ impl PgStore {
         );
     }
 
-    /// For tests: moves that clock back by `by`.
-    #[cfg(feature = "race-hooks")]
-    pub fn move_clock_back(&self, by: Duration) {
-        self.inner.clock_ahead.fetch_sub(
-            i64::try_from(by.as_millis()).unwrap_or(i64::MAX),
-            std::sync::atomic::Ordering::SeqCst,
-        );
-    }
-
     /// Whether the database answers a query now.
     pub async fn ping(&self) -> bool {
         self.fetch_one(sql("SELECT 1 AS one"), |row| get::<i32, _>(row, "one"))

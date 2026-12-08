@@ -275,6 +275,57 @@ pub async fn a_host_mark_above_the_signed_range<S: Store>(store: &S) {
     assert_eq!(listed.host, new.host);
 }
 
+/// C113(4): a member's name and a lease's name have a bound, the same on
+/// both databases; a wait longer than the store counts with is taken as
+/// the longest.
+pub async fn names_have_a_bound<S: Store>(store: &S) {
+    let longest = "n".repeat(openseat_types::text::MAX_INDEXED_BYTES);
+    let alpha = joined(store, &longest).await;
+    assert_eq!(stored(store, &alpha.id).await.name, longest);
+    for name in [String::new(), "a\0b".to_owned(), format!("{longest}n")] {
+        assert!(
+            matches!(
+                store.join_member(&new_member(&name), &rule()).await,
+                Err(StoreError::Invalid(_))
+            ),
+            "a name of {} bytes",
+            name.len()
+        );
+        assert!(
+            matches!(
+                store
+                    .hold_lease(&name, &alpha.id, Duration::from_secs(60))
+                    .await,
+                Err(StoreError::Invalid(_))
+            ),
+            "a lease's name of {} bytes",
+            name.len()
+        );
+    }
+    let mut no_id = new_member("beta");
+    no_id.id = NodeId(String::new());
+    assert!(matches!(
+        store.join_member(&no_id, &rule()).await,
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!(store.members().await.unwrap().len(), 1);
+    let Leased::Held(lease) = store
+        .hold_lease(&longest, &alpha.id, Duration::from_millis(u64::MAX))
+        .await
+        .unwrap()
+    else {
+        panic!("the lease is free");
+    };
+    assert_eq!(lease.name, longest);
+    assert_eq!(
+        store
+            .hold_lease(&longest, &alpha.id, Duration::from_secs(60))
+            .await
+            .unwrap(),
+        Leased::Held(lease)
+    );
+}
+
 /// `drain_member`, and `leave_member` in its two forms.
 pub async fn draining_and_leaving<S: Store>(store: &S) {
     let alpha = joined(store, "alpha").await;

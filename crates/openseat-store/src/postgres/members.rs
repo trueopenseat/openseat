@@ -77,6 +77,18 @@ const COMMAND_HOLDS: &str = "SELECT holder FROM leases
     WHERE name = $1
       AND expires_at > (extract(epoch FROM clock_timestamp()) * 1000)::bigint";
 
+/// Makes a `hub` lease that has run out unrenewable (C113(1)): its
+/// fencing number rises, as at a take by another holder, so that the
+/// renewal of a command that stalled past its lease's time matches no row
+/// once a member has joined (`$1` the lease's name). A lease that has not
+/// run out is not touched.
+pub(crate) const END_RUN_OUT_COMMAND: &str = "UPDATE leases
+    SET fencing = fencing + 1,
+        updated_at = (extract(epoch FROM clock_timestamp()) * 1000)::bigint,
+        revision = revision + 1
+    WHERE name = $1
+      AND expires_at <= (extract(epoch FROM clock_timestamp()) * 1000)::bigint";
+
 /// The serials of the members that are not ended.
 const SERIALS: &str = "SELECT release_serial FROM nodes WHERE ended_at IS NULL";
 
@@ -133,6 +145,21 @@ const MOVE_RUNNING_RUNS: &str = "UPDATE runs SET node_id = $2,
         updated_at = (extract(epoch FROM clock_timestamp()) * 1000)::bigint,
         revision = revision + 1
     WHERE node_id = $1 AND state = 'running'";
+
+/// Locks the running runs of the member `$1`, in the order of their ids:
+/// the rows the succession changes, locked before the member's lock is
+/// taken alone. A writer of the member locks its rows first and the
+/// member's lock last (C94); the succession, which goes on to other
+/// tables, must take them in that order too, or the two wait for each
+/// other.
+const LOCK_RUNNING_RUNS: &str = "SELECT id FROM runs
+    WHERE node_id = $1 AND state = 'running' ORDER BY id FOR UPDATE";
+
+/// As [`LOCK_RUNNING_RUNS`], the unfinished deployments of the member
+/// `$1`.
+const LOCK_UNFINISHED: &str = "SELECT id FROM deployments
+    WHERE node_id = $1 AND state NOT IN ('succeeded', 'failed', 'cancelled')
+    ORDER BY id FOR UPDATE";
 
 /// Records as succeeded the unfinished deployments of the member `$1`
 /// whose version is their space's active version: such a deployment did
@@ -226,7 +253,7 @@ pub const LOCK_PLACEMENT: &str = "SELECT space_id FROM space_placement
 
 /// A node timeout, or another wait, in ms.
 pub(crate) fn ms(wait: Duration) -> Millis {
-    i64::try_from(wait.as_millis()).unwrap_or(i64::MAX)
+    crate::repo::wait_ms(wait)
 }
 
 fn number(row: &PgRow, column: &str) -> StoreResult<u64> {
@@ -440,7 +467,12 @@ async fn join_in(tx: &mut Tx<'_>, new: &NewMember, rule: &JoinRule) -> TxResult<
             Ok(End::Rollback(Joined::Member(Box::new(existing))))
         };
     }
-    // 1. A command has the database alone.
+    // 1. A command has the database alone. One whose lease ran out has it
+    // no longer, and cannot renew it from here on (C113(1)): the join
+    // holds the gate alone, so a renewal comes wholly before this
+    // statement, and the lease is valid below, or wholly after the join.
+    // A join that is refused rolls this back with the rest.
+    tx.execute(sql(END_RUN_OUT_COMMAND).bind(HUB_LEASE)).await?;
     let holder: Option<String> = tx
         .optional(sql(COMMAND_HOLDS).bind(HUB_LEASE), |row| get(row, "holder"))
         .await?;
@@ -450,6 +482,14 @@ async fn join_in(tx: &mut Tx<'_>, new: &NewMember, rule: &JoinRule) -> TxResult<
     // 2 and 3. The succession: the one ending that goes on to other
     // tables under the member's lock (C108).
     if let Some(earlier) = &rule.succeeds {
+        // The rows of other tables first, the member's lock after, as a
+        // writer of the member takes them. A row that a writer makes the
+        // member's after this look is not committed before the member is
+        // ended, and so never.
+        tx.all(sql(LOCK_RUNNING_RUNS).bind(earlier.as_str()), |_| Ok(()))
+            .await?;
+        tx.all(sql(LOCK_UNFINISHED).bind(earlier.as_str()), |_| Ok(()))
+            .await?;
         tx.lock_member_alone(earlier.as_str()).await?;
         if !end_on(
             tx.conn(),
@@ -633,6 +673,8 @@ impl MemberRepo for PgStore {
     }
 
     async fn join_member(&self, member: &NewMember, rule: &JoinRule) -> StoreResult<Joined> {
+        crate::repo::check_name(member.id.as_str())?;
+        crate::repo::check_name(&member.name)?;
         with_retry!(self, "join_member", |tx| {
             join_in(tx, member, rule).await
         })
@@ -826,6 +868,12 @@ impl PgStore {
     /// store's own handle, and its clones, send no writing transaction
     /// but a join, for the life of the process (C108). The refusals are
     /// those of [`MemberRepo::join_member`].
+    ///
+    /// When the join committed and the hold's connection then failed,
+    /// the member's row stays and nobody holds it. Call again with the
+    /// same `member`, id included: the join then answers that row. A new
+    /// id would be refused as `NameHeld` until the row's heartbeat is
+    /// stale.
     pub async fn hold_member(
         &self,
         member: &NewMember,

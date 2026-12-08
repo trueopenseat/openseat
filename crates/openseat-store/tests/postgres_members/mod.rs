@@ -395,36 +395,60 @@ async fn a_handle_is_for_one_member_for_ever() {
     }
 }
 
+/// Fails the test: `what` took more than 5 s in `round`.
+fn late<T>(round: usize, what: &str) -> T {
+    panic!("round {round}: {what} took more than 5 s")
+}
+
 /// A declaration is not held up by writers, and meets no deadlock: with
 /// 16 tasks of the member writing without pause, among them writers of
-/// the rows that `clean_member` changes, `declare_gone` returns within
-/// 5 s and `clean_member` within 5 s more, round after round.
+/// the rows that `clean_member` changes and takers of leases for the
+/// member (C113(2)), `declare_gone` through the janitor's own handle
+/// returns within 5 s and `clean_member` within 5 s more, round after
+/// round. So does every other ending of a member: its leave, a join over
+/// its stale row, the succession, and a command's take.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_declaration_is_not_held_up_by_writers_and_meets_no_deadlock() {
     let Some(case) = case().await else { return };
     let store = case.open_as("a8000000000000000000000000000001").await;
     let other = case.open_as("b8000000000000000000000000000002").await;
-    let janitor = joined(&other, "janitor").await;
-    let lease = held(&other, "janitor", &janitor.id).await;
+    // The janitor is a member, and declares through its own handle under
+    // its lease, as a Hub does.
+    let mut janitor = joined(&other, "janitor").await;
+    let mut as_janitor = other.as_member(&janitor.id);
+    let mut lease = held(&as_janitor, "janitor", &janitor.id).await;
     let owner = fx::user("ada");
     other.insert_user(&owner).await.unwrap();
-    let mut space = fx::space("report", &owner);
-    space.kind = SpaceKind::Job;
-    other.insert_space(&space).await.unwrap();
-    let files = fx::bundle(&space, "sha256:aaaa");
-    other.insert_bundle(&files).await.unwrap();
+    let stale = JoinRule {
+        node_timeout: Duration::ZERO,
+        ..rule()
+    };
+    let mut commands = Vec::new();
 
     for round in 0..300 {
-        let member = joined(&store, &format!("node-{round}")).await;
+        let name = format!("node-{round}");
+        let member = joined(&store, &name).await;
+        // A space of the round's own: only the declaration's cleaning and
+        // the succession end its deployment.
+        let mut space = fx::space(&format!("report-{round}"), &owner);
+        space.kind = SpaceKind::Job;
+        other.insert_space(&space).await.unwrap();
+        let files = fx::bundle(&space, "sha256:aaaa");
+        other.insert_bundle(&files).await.unwrap();
         let mut deployment = fx::deployment(&files, &owner);
         deployment.node_id = member.id.as_str().to_owned();
         other.lock_space(&deployment).await.unwrap();
         let handle = store.as_member(&member.id);
         let stop = Arc::new(AtomicBool::new(false));
         let wrote = Arc::new(AtomicU64::new(0));
+        let leased = Arc::new(AtomicU64::new(0));
         let mut writers = Vec::new();
         for task in 0..16 {
             let (handle, stop, wrote) = (handle.clone(), Arc::clone(&stop), Arc::clone(&wrote));
+            let leased = Arc::clone(&leased);
+            // Leases are also taken for the member by another handle.
+            let base = other.clone();
+            let node = member.id.clone();
             let deployment = deployment.clone();
             writers.push(tokio::spawn(async move {
                 while !stop.load(Ordering::SeqCst) {
@@ -437,6 +461,27 @@ async fn a_declaration_is_not_held_up_by_writers_and_meets_no_deadlock() {
                                 handle.update_deployment(&row, state).await.map(|_| ())
                             }
                             Ok(None) => Ok(()),
+                            Err(e) => Err(e),
+                        }
+                    } else if task % 4 == 1 {
+                        // A lease of the member, renewed through its own
+                        // handle (tasks 1, 9) and through another's (5,
+                        // 13): two leases, so that both ways are taken.
+                        let (by, name) = if task % 8 == 1 {
+                            (&handle, format!("own-{round}"))
+                        } else {
+                            (&base, format!("for-{round}"))
+                        };
+                        match by.hold_lease(&name, &node, Duration::from_secs(60)).await {
+                            Ok(Leased::Held(_)) => {
+                                leased.fetch_add(1, Ordering::SeqCst);
+                                Ok(())
+                            }
+                            // The member is ended: this writer is done.
+                            Ok(Leased::NotAMember) => break,
+                            Ok(Leased::Other(holder)) => {
+                                panic!("round {round}: the lease is held by {holder:?}")
+                            }
                             Err(e) => Err(e),
                         }
                     } else {
@@ -454,36 +499,121 @@ async fn a_declaration_is_not_held_up_by_writers_and_meets_no_deadlock() {
                 }
             }));
         }
-        // The writers are under way.
+        // The writers are under way, the takers of leases among them.
         let started = Instant::now();
-        while wrote.load(Ordering::SeqCst) < 16 {
+        while wrote.load(Ordering::SeqCst) < 16 || leased.load(Ordering::SeqCst) < 4 {
             assert!(
                 started.elapsed() < Duration::from_secs(60),
                 "round {round}: the writers did not write"
             );
             tokio::task::yield_now().await;
         }
-        let beat_at = beat_of(&other, &member.id).await.unwrap();
-        let declared = tokio::time::timeout(
-            Duration::from_secs(5),
-            other.declare_gone(&member.id, beat_at, &lease),
-        )
-        .await
-        .unwrap_or_else(|_| panic!("round {round}: the declaration took more than 5 s"));
-        assert!(declared.unwrap(), "round {round}");
-        let cleaned = tokio::time::timeout(
-            Duration::from_secs(5),
-            other.clean_member(&member.id, &lease),
-        )
-        .await
-        .unwrap_or_else(|_| panic!("round {round}: the cleaning took more than 5 s"));
-        let report = cleaned.unwrap().expect("the member is cleaned");
-        assert_eq!(report.deployments_failed, 1, "round {round}");
+        let limit = Duration::from_secs(5);
+        match round % 5 {
+            // The janitor's declaration, and its cleaning.
+            0 => {
+                let beat_at = beat_of(&other, &member.id).await.unwrap();
+                let declared = tokio::time::timeout(
+                    limit,
+                    as_janitor.declare_gone(&member.id, beat_at, &lease),
+                )
+                .await
+                .unwrap_or_else(|_| late(round, "the declaration"));
+                assert!(declared.unwrap(), "round {round}");
+                let cleaned =
+                    tokio::time::timeout(limit, as_janitor.clean_member(&member.id, &lease))
+                        .await
+                        .unwrap_or_else(|_| late(round, "the cleaning"));
+                let report = cleaned.unwrap().expect("the member is cleaned");
+                assert_eq!(report.deployments_failed, 1, "round {round}");
+            }
+            // The member's own leave, at an ordinary stop.
+            1 => {
+                let left = tokio::time::timeout(limit, handle.leave_member(&member.id, true))
+                    .await
+                    .unwrap_or_else(|_| late(round, "the leave"));
+                assert!(left.unwrap(), "round {round}");
+            }
+            // A join of the same name over the row, as stale.
+            2 => {
+                a_moment().await;
+                let joined =
+                    tokio::time::timeout(limit, store.join_member(&new_member(&name), &stale))
+                        .await
+                        .unwrap_or_else(|_| late(round, "the join over a stale row"));
+                assert!(
+                    matches!(joined.unwrap(), Joined::Member(_)),
+                    "round {round}"
+                );
+                let ended = stored(&other, &member.id).await;
+                assert_eq!(ended.ended_why, Some(EndedWhy::Silent), "round {round}");
+            }
+            // The succession.
+            3 => {
+                let succeeding = JoinRule {
+                    succeeds: Some(member.id.clone()),
+                    ..rule()
+                };
+                let joined =
+                    tokio::time::timeout(limit, store.join_member(&new_member(&name), &succeeding))
+                        .await
+                        .unwrap_or_else(|_| late(round, "the succession"));
+                assert!(
+                    matches!(joined.unwrap(), Joined::Member(_)),
+                    "round {round}"
+                );
+                let ended = stored(&other, &member.id).await;
+                assert_eq!(ended.ended_why, Some(EndedWhy::Succeeded), "round {round}");
+            }
+            // A command's take, which ends every member as stale: the
+            // janitor too, and the members the joins above left.
+            _ => {
+                a_moment().await;
+                let command = case.open().await;
+                let taken = tokio::time::timeout(
+                    limit,
+                    command.hold_hub_among(
+                        "command",
+                        timing(60_000, 50_000, 30_000),
+                        MembersRule {
+                            node_timeout: Duration::ZERO,
+                            members_wait: Duration::ZERO,
+                        },
+                    ),
+                )
+                .await
+                .unwrap_or_else(|_| late(round, "the take"));
+                let taken = taken.unwrap_or_else(|e| panic!("round {round}: {e:?}"));
+                let ended = stored(&other, &member.id).await;
+                assert_eq!(ended.ended_why, Some(EndedWhy::Silent), "round {round}");
+                taken.release().await.unwrap();
+                commands.push(command);
+                a_moment().await;
+                janitor = joined(&other, &format!("janitor-{round}")).await;
+                as_janitor = other.as_member(&janitor.id);
+                lease = held(&as_janitor, "janitor", &janitor.id).await;
+            }
+        }
         stop.store(true, Ordering::SeqCst);
         for writer in writers {
             writer.await.unwrap();
         }
         unavailable(a_write(&handle, "after").await);
+        assert_eq!(
+            other
+                .hold_lease(&format!("own-{round}"), &member.id, Duration::from_secs(60))
+                .await
+                .unwrap(),
+            Leased::NotAMember,
+            "round {round}"
+        );
+    }
+    for command in &commands {
+        let retried = command.retried();
+        assert!(
+            !retried.contains(&"40P01"),
+            "a command met a deadlock: {retried:?}"
+        );
     }
     for (who, store) in [("the member's store", &store), ("the janitor's", &other)] {
         let retried = store.retried();
@@ -506,7 +636,7 @@ async fn a_declaration_is_not_held_up_by_writers_and_meets_no_deadlock() {
         .expect("the write read the member's row");
     let started = Instant::now();
     assert!(
-        other
+        as_janitor
             .declare_gone(&member.id, beat_at, &lease)
             .await
             .unwrap()
@@ -788,8 +918,9 @@ async fn a_heartbeat_through_a_hold_does_not_wait_for_the_member_s_writers() {
         .collect();
     let mut watcher = case.admin().await;
     until_waiting_for_a_lock(&mut watcher, &case, pooled).await;
-    // The same beats, counted; the median is the answer's time on a
-    // machine that does other work beside.
+    // Nine beats, and every one but the slowest answers within 100 ms
+    // (C113(3)): one may meet a pause of a machine that does other work
+    // beside; a beat that waited for a writer would wait every time.
     let mut took = Vec::new();
     for _ in 0..9 {
         let started = Instant::now();
@@ -798,8 +929,8 @@ async fn a_heartbeat_through_a_hold_does_not_wait_for_the_member_s_writers() {
     }
     took.sort();
     assert!(
-        took[4] < Duration::from_millis(100),
-        "a heartbeat waited: {took:?}"
+        took[7] < Duration::from_millis(100),
+        "more than one heartbeat of nine waited: {took:?}"
     );
     assert!(writers.iter().all(|writer| !writer.is_finished()));
     sqlx::query("ROLLBACK").execute(&mut admin).await.unwrap();
@@ -896,23 +1027,92 @@ async fn a_write_under_a_lease_commits_only_while_the_lease_is_held() {
     assert_eq!(again.fencing, next.fencing + 1);
 }
 
-/// Leases and heartbeats on Postgres are timed by the server: with the
-/// test's clock 60 s ahead in one store and 60 s behind in another, a
-/// lease is taken and runs out at the same server times.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn leases_and_heartbeats_are_timed_by_the_server() {
-    let Some(case) = case().await else { return };
-    let ahead = case.open().await;
-    let behind = case.open().await;
-    ahead.move_clock_ahead(Duration::from_secs(60));
-    behind.move_clock_back(Duration::from_secs(60));
+/// Names the file of a server whose clock is at least 30 s ahead of this
+/// machine's: a file as the one `OPENSEAT_TEST_POSTGRES` names.
+const AHEAD_VARIABLE: &str = "OPENSEAT_TEST_POSTGRES_AHEAD";
+/// As [`AHEAD_VARIABLE`], of a server whose clock is behind.
+const BEHIND_VARIABLE: &str = "OPENSEAT_TEST_POSTGRES_BEHIND";
+
+const CREATE_DATABASE_IF_ABSENT: &str = "CREATE DATABASE openseat_test";
+
+/// A case on the server that `variable` names, or `None` with a line
+/// when it names none.
+async fn case_on_the_server_of(variable: &str) -> Option<Case> {
+    let Some(path) = std::env::var_os(variable) else {
+        use std::io::Write;
+        let test = std::thread::current().name().unwrap_or("a test").to_owned();
+        let _ = writeln!(
+            std::io::stderr(),
+            "skipped: {test}: {variable} names no Postgres server with a shifted clock"
+        );
+        return None;
+    };
+    static AHEAD: std::sync::OnceLock<super::Server> = std::sync::OnceLock::new();
+    static BEHIND: std::sync::OnceLock<super::Server> = std::sync::OnceLock::new();
+    let kept = if variable == AHEAD_VARIABLE {
+        &AHEAD
+    } else {
+        &BEHIND
+    };
+    let server = kept.get_or_init(|| super::read_config(std::path::Path::new(&path)));
+    let mut conn = super::admin(server, &server.admin_database).await;
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)")
+            .bind(super::DATABASE)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    if !exists {
+        sqlx::raw_sql(CREATE_DATABASE_IF_ABSENT)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    Some(super::case_on(server, super::Shape::default()).await)
+}
+
+/// This machine's time, in ms.
+fn host_now() -> i64 {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    i64::try_from(since.as_millis()).unwrap()
+}
+
+/// What "timed by the server" means, on the server of `case`, whose clock
+/// is `shift` ms ahead of this machine's: the `hub` lease, a member's
+/// lease and a heartbeat carry the server's time; a lease is held until
+/// the server's clock is past its expiry, and for as long in this
+/// machine's time as its time to live says, whatever the shift.
+async fn timed_by_the_server(case: &Case, shift: i64) {
     let mut admin = case.admin().await;
-    let a = joined(&ahead, "a").await;
-    let b = joined(&behind, "b").await;
+    // The `hub` lease of a command.
+    let command = case.open_as("ce000000000000000000000000000009").await;
+    let before = server_now(&mut admin).await;
+    let lease = command
+        .hold_hub("command", timing(10_000, 1_000, 30_000))
+        .await
+        .unwrap();
+    let after = server_now(&mut admin).await;
+    let expires_at: i64 = sqlx::query_scalar("SELECT expires_at FROM leases WHERE name = 'hub'")
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    assert!(
+        (before + 10_000..=after + 10_000).contains(&expires_at),
+        "{before} {expires_at} {after}"
+    );
+    lease.release().await.unwrap();
+
+    let one = case.open().await;
+    let two = case.open().await;
+    let a = joined(&one, "a").await;
+    let b = joined(&two, "b").await;
     let ttl = Duration::from_secs(3);
-    for (store, node, other_store, other) in [(&ahead, &a, &behind, &b), (&behind, &b, &ahead, &a)]
-    {
+    for (store, node, other_store, other) in [(&one, &a, &two, &b), (&two, &b, &one, &a)] {
         let before = server_now(&mut admin).await;
+        let taken = Instant::now();
+        let taken_at_host = host_now();
         let Leased::Held(lease) = store.hold_lease("x", &node.id, ttl).await.unwrap() else {
             panic!("the lease is free");
         };
@@ -924,6 +1124,12 @@ async fn leases_and_heartbeats_are_timed_by_the_server() {
         assert!(
             (before + 3000..=after + 3000).contains(&expires_at),
             "{before} {expires_at} {after}"
+        );
+        // Not this machine's time: the expiry is off by the shift.
+        let off = expires_at - 3000 - taken_at_host;
+        assert!(
+            (off - shift).abs() < 10_000,
+            "the expiry is {off} ms from this machine's time; the server is {shift} ms ahead"
         );
         // Held, by the server's clock, whatever the asker's clock says.
         assert_eq!(
@@ -938,6 +1144,15 @@ async fn leases_and_heartbeats_are_timed_by_the_server() {
                 Leased::Held(next) => {
                     assert!(now.max(server_now(&mut admin).await) >= expires_at);
                     assert_eq!(next.fencing, lease.fencing + 1);
+                    // It was held for its time to live in this machine's
+                    // time too: a lease counted from a clock 60 s away
+                    // would be free at once, or for a minute more.
+                    let held_for = taken.elapsed();
+                    assert!(
+                        held_for >= Duration::from_millis(2_900)
+                            && held_for < Duration::from_secs(30),
+                        "a lease of 3 s was held for {held_for:?}"
+                    );
                     other_store.drop_lease(&next).await.unwrap();
                     break;
                 }
@@ -958,6 +1173,56 @@ async fn leases_and_heartbeats_are_timed_by_the_server() {
         let after = server_now(&mut admin).await;
         assert!((before..=after).contains(&beat_at));
     }
+}
+
+/// How far the server's clock of `case` is ahead of this machine's, in
+/// ms.
+async fn clock_ahead(case: &Case) -> i64 {
+    let mut admin = case.admin().await;
+    let before = host_now();
+    let server = server_now(&mut admin).await;
+    let after = host_now();
+    server - i64::midpoint(before, after)
+}
+
+/// Leases and heartbeats on Postgres are timed by the server: on the
+/// server of the suite, whose clock is this machine's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leases_and_heartbeats_are_timed_by_the_server() {
+    let Some(case) = case().await else { return };
+    let shift = clock_ahead(&case).await;
+    timed_by_the_server(&case, shift).await;
+}
+
+/// The same with the server's clock moved (C113(3)): on a server whose
+/// clock is ahead of this machine's by 30 s or more, a lease is taken and
+/// runs out at the server's times, and after its own time to live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leases_and_heartbeats_are_timed_by_a_server_whose_clock_is_ahead() {
+    let Some(case) = case_on_the_server_of(AHEAD_VARIABLE).await else {
+        return;
+    };
+    let shift = clock_ahead(&case).await;
+    assert!(
+        shift >= 30_000,
+        "{AHEAD_VARIABLE} names a server whose clock is {shift} ms ahead: 30 s or more is needed"
+    );
+    timed_by_the_server(&case, shift).await;
+}
+
+/// And on a server whose clock is behind by 30 s or more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leases_and_heartbeats_are_timed_by_a_server_whose_clock_is_behind() {
+    let Some(case) = case_on_the_server_of(BEHIND_VARIABLE).await else {
+        return;
+    };
+    let shift = clock_ahead(&case).await;
+    assert!(
+        shift <= -30_000,
+        "{BEHIND_VARIABLE} names a server whose clock is {shift} ms ahead: 30 s or more behind \
+         is needed"
+    );
+    timed_by_the_server(&case, shift).await;
 }
 
 // ---------------------------------------------------------------------
@@ -1295,4 +1560,359 @@ async fn without_members_a_take_is_as_before() {
     assert_eq!(lease.lease().fencing, 2);
     a_write(&store, "held again").await.unwrap();
     lease.release().await.unwrap();
+}
+
+// ---------------------------------------------------------------------
+// C113: what the review of the piece found.
+
+/// C113(1): a command that stalled past its lease's time cannot renew it
+/// beside a member that joined meanwhile. While the lease is valid the
+/// join is refused and the renewal keeps it. Once it has run out, a join
+/// held before its commit keeps the renewal waiting at the gate, and the
+/// renewal then finds the lease lost; so does the renewal that comes
+/// after a join. The member writes, the command does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_command_that_stalled_past_its_lease_cannot_renew_beside_a_member() {
+    for held_at_the_hook in [true, false] {
+        let Some(case) = case().await else { return };
+        let command = case
+            .open_patient_as("c1130000000000000000000000000001")
+            .await;
+        let node = case
+            .open_patient_as("a1130000000000000000000000000002")
+            .await;
+        let mut admin = case.admin().await;
+        let mut lease = command
+            .hold_hub("command", timing(600_000, 500_000, 60_000))
+            .await
+            .unwrap();
+        let fencing = lease.lease().fencing;
+        a_write(&command, "by the command").await.unwrap();
+        // Valid: the join is refused, nothing is written, and the lease
+        // is renewed with its number.
+        let refused = node
+            .join_member(&new_member("node-a"), &rule())
+            .await
+            .unwrap();
+        assert!(
+            matches!(&refused, Joined::Refused(JoinRefused::CommandHolds(holder))
+                if holder.starts_with("command")),
+            "{refused:?}"
+        );
+        assert_eq!(lease.renew().await.unwrap().fencing, fencing);
+        assert_eq!(hub_fencing(&mut admin).await, fencing);
+
+        // The command stalls, and its lease runs out on the server.
+        sqlx::query(
+            "UPDATE leases
+             SET expires_at = (extract(epoch FROM clock_timestamp()) * 1000)::bigint - 1
+             WHERE name = 'hub'",
+        )
+        .execute(&mut admin)
+        .await
+        .unwrap();
+        let new = new_member("node-a");
+        let (member, renewed, mut lease) = if held_at_the_hook {
+            // The join has raised the number and has not committed.
+            let mut pause = node.pause("join_member", Point::BeforeCommit);
+            let joining = {
+                let (node, new) = (node.clone(), new.clone());
+                tokio::spawn(async move { node.join_member(&new, &rule()).await })
+            };
+            tokio::time::timeout(Duration::from_secs(30), pause.reached())
+                .await
+                .expect("the join came to its commit");
+            // The command comes back: its renewal waits at the gate.
+            let renewing = tokio::spawn(async move {
+                let renewed = lease.renew().await.map(|lease| lease.fencing);
+                (renewed, lease)
+            });
+            let mut watcher = case.admin().await;
+            until_waiting_for_a_lock(&mut watcher, &case, 1).await;
+            assert!(!renewing.is_finished());
+            pause.release();
+            let member = joining.await.unwrap().unwrap();
+            let (renewed, lease) = renewing.await.unwrap();
+            (member, renewed, lease)
+        } else {
+            let member = node.join_member(&new, &rule()).await.unwrap();
+            let renewed = lease.renew().await.map(|lease| lease.fencing);
+            (member, renewed, lease)
+        };
+        let Joined::Member(member) = member else {
+            panic!("the join was refused beside a lease that ran out: {member:?}");
+        };
+        // The renewal answers that the lease is lost; its row has the
+        // next number and is not valid.
+        match renewed {
+            Err(StoreError::HeldElsewhere(_)) => {}
+            other => panic!(
+                "held at the hook: {held_at_the_hook}: the renewal answered {other:?} beside \
+                 the member"
+            ),
+        }
+        assert_eq!(hub_fencing(&mut admin).await, fencing + 1);
+        assert_eq!(command.hub_holder().await.unwrap(), None);
+        // The command writes nothing more; the member does.
+        assert!(a_write(&command, "after the join").await.is_err());
+        assert_eq!(written(&mut admin, "after the join").await, 0);
+        assert!(lease.renew().await.is_err());
+        a_write(&node.as_member(&member.id), "by the member")
+            .await
+            .unwrap();
+        assert_eq!(written(&mut admin, "by the member").await, 1);
+        assert_eq!(
+            node.activate_member(&member.id).await.unwrap(),
+            MemberActivated::Yes
+        );
+        // A take is refused as beside any member.
+        let again = case.open().await;
+        let refusal = held_elsewhere(
+            again
+                .hold_hub("command", timing(60_000, 50_000, 5_000))
+                .await,
+        );
+        assert!(refusal.contains("`node-a`"), "{refusal}");
+    }
+}
+
+/// The fencing number of the `hub` lease's row.
+async fn hub_fencing(admin: &mut PgConnection) -> i64 {
+    sqlx::query_scalar("SELECT fencing FROM leases WHERE name = 'hub'")
+        .fetch_one(&mut *admin)
+        .await
+        .unwrap()
+}
+
+/// C113(2): `hold_lease` locks no row of `nodes`. A lease taken for a
+/// member, by its own handle and by another's, held open before its
+/// commit, keeps an ending of the member waiting for the member's lock
+/// and for nothing else; the ending follows the commit, and neither
+/// meets a deadlock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lease_taken_for_a_member_and_its_ending_wait_in_one_order() {
+    let Some(case) = case().await else { return };
+    let store = case
+        .open_patient_as("a1130000000000000000000000000003")
+        .await;
+    let other = case
+        .open_patient_as("b1130000000000000000000000000004")
+        .await;
+    let mut watcher = case.admin().await;
+    for (round, own) in [true, false].into_iter().enumerate() {
+        let member = joined(&store, &format!("node-{round}")).await;
+        let handle = store.as_member(&member.id);
+        let by = if own { handle.clone() } else { other.clone() };
+        let pausing = if own { &store } else { &other };
+        pausing.record(true);
+        let mut pause = pausing.pause("hold_lease", Point::BeforeCommit);
+        let taking = {
+            let (by, node) = (by.clone(), member.id.clone());
+            let name = format!("lease-{round}");
+            tokio::spawn(async move { by.hold_lease(&name, &node, Duration::from_secs(60)).await })
+        };
+        tokio::time::timeout(Duration::from_secs(30), pause.reached())
+            .await
+            .expect("the lease's transaction came to its commit");
+        let sent: Vec<String> = pausing
+            .recorded()
+            .into_iter()
+            .filter(|s| s.method == "hold_lease")
+            .map(|s| s.sql)
+            .collect();
+        pausing.record(false);
+        // The one row lock is the lease's own (`FOR UPDATE OF l`).
+        let locking: Vec<&String> = sent
+            .iter()
+            .filter(|sql| sql.contains("FOR SHARE") || sql.contains("FOR UPDATE"))
+            .collect();
+        assert_eq!(locking.len(), 1, "{sent:?}");
+        assert!(locking[0].ends_with("FOR UPDATE OF l"), "{sent:?}");
+        assert!(
+            sent.iter()
+                .any(|sql| sql.contains("FROM nodes\n    WHERE id = $1")),
+            "the member's row is read: {sent:?}"
+        );
+        // For another node the member's lock is taken in the body, after
+        // the lease's row; for the handle's own member only at the commit.
+        assert_eq!(
+            sent.iter().any(|sql| sql == MEMBER_GATE_SHARED),
+            !own,
+            "{sent:?}"
+        );
+        // The member leaves meanwhile, through a third handle.
+        let leaving = {
+            let (other, id) = (other.clone(), member.id.clone());
+            tokio::spawn(async move { other.leave_member(&id, false).await })
+        };
+        if own {
+            // Nothing of the member is locked yet: the leave is not held
+            // up, and the lease's commit is then refused by the check.
+            assert!(leaving.await.unwrap().unwrap());
+            pause.release();
+            unavailable(taking.await.unwrap());
+        } else {
+            // The leave waits for the member's lock, and for it alone.
+            until_waiting_for_a_lock(&mut watcher, &case, 1).await;
+            let waits: Vec<String> = sqlx::query_scalar(
+                "SELECT l.locktype FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+                 WHERE a.usename = $1 AND NOT l.granted",
+            )
+            .bind(&case.role)
+            .fetch_all(&mut watcher)
+            .await
+            .unwrap();
+            assert_eq!(waits, ["advisory"], "the leave waits for {waits:?}");
+            pause.release();
+            assert!(matches!(taking.await.unwrap().unwrap(), Leased::Held(_)));
+            assert!(leaving.await.unwrap().unwrap());
+        }
+        assert_eq!(
+            stored(&store, &member.id).await.state,
+            MemberState::Left,
+            "own: {own}"
+        );
+        assert_eq!(
+            by.hold_lease(
+                &format!("lease-{round}"),
+                &member.id,
+                Duration::from_secs(60)
+            )
+            .await
+            .ok(),
+            if own { None } else { Some(Leased::NotAMember) },
+            "own: {own}"
+        );
+    }
+    for store in [&store, &other] {
+        let retried = store.retried();
+        assert!(!retried.contains(&"40P01"), "a deadlock: {retried:?}");
+    }
+}
+
+/// A commit under a lease against a take-over of that lease: a writer
+/// that has read the lease's row and holds it shared keeps the next
+/// holder's take waiting, though the lease has run out meanwhile; it
+/// commits, the take follows with the next number, and the next write
+/// under the old lease commits nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_under_a_lease_comes_before_the_take_that_follows_it() {
+    let Some(case) = case().await else { return };
+    let store = case
+        .open_patient_as("a1130000000000000000000000000005")
+        .await;
+    let other = case
+        .open_patient_as("b1130000000000000000000000000006")
+        .await;
+    let mut admin = case.admin().await;
+    let one = joined(&store, "one").await;
+    let two = joined(&store, "two").await;
+    let ttl = Duration::from_millis(1_500);
+    // A slow machine may let the lease run out before the writer has read
+    // its row; such a try shows nothing, and is made again.
+    for attempt in 0..20 {
+        let name = format!("scheduler-{attempt}");
+        let Leased::Held(lease) = store.hold_lease(&name, &one.id, ttl).await.unwrap() else {
+            panic!("the lease is free");
+        };
+        let under = store.as_member(&one.id).under(&lease);
+        let mut pause = store.pause("acquire_lease", Point::AfterMemberCheck);
+        let written_name = format!("under-{attempt}");
+        let writing = tokio::spawn(write(under.clone(), written_name.clone()));
+        let reached = tokio::select! {
+            () = pause.reached() => true,
+            () = tokio::time::sleep(Duration::from_secs(30)) => false,
+        };
+        if !reached {
+            // Refused before its check: the lease had run out.
+            drop(pause);
+            assert!(writing.await.unwrap().is_err());
+            continue;
+        }
+        // The lease runs out by the server's clock, and the next holder
+        // asks: its take waits for the row the writer holds.
+        loop {
+            let out: bool = sqlx::query_scalar(
+                "SELECT expires_at <= (extract(epoch FROM clock_timestamp()) * 1000)::bigint
+                 FROM leases WHERE name = $1",
+            )
+            .bind(&name)
+            .fetch_one(&mut admin)
+            .await
+            .unwrap();
+            if out {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let taking = {
+            let (other, node, name) = (other.clone(), two.id.clone(), name.clone());
+            tokio::spawn(async move {
+                other
+                    .hold_lease(&name, &node, Duration::from_secs(60))
+                    .await
+            })
+        };
+        let mut watcher = case.admin().await;
+        until_waiting_for_a_lock(&mut watcher, &case, 1).await;
+        assert!(!taking.is_finished());
+        assert_eq!(written(&mut admin, &written_name).await, 0);
+        pause.release();
+        writing.await.unwrap().unwrap();
+        assert_eq!(written(&mut admin, &written_name).await, 1);
+        let Leased::Held(next) = taking.await.unwrap().unwrap() else {
+            panic!("the lease ran out and its row is free");
+        };
+        assert_eq!(next.holder, two.id);
+        assert_eq!(next.fencing, lease.fencing + 1);
+        let why = unavailable(a_write(&under, "after the take").await);
+        assert!(why.contains(&name), "{why}");
+        assert_eq!(written(&mut admin, "after the take").await, 0);
+        return;
+    }
+    panic!("in 20 tries no writer read its lease's row before the lease ran out");
+}
+
+/// C113(4): a name that the two databases would not treat alike is
+/// refused before anything is sent; a wait near the largest number is
+/// taken as the longest the store counts with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn names_have_a_bound_and_waits_a_longest() {
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    let member = joined(&store, "node-a").await;
+    let forever = Duration::from_millis(u64::MAX);
+    assert!(matches!(
+        store
+            .hold_lease("for ever", &member.id, forever)
+            .await
+            .unwrap(),
+        Leased::Held(_)
+    ));
+    let command = case.open().await;
+    let refusal = held_elsewhere(
+        command
+            .hold_hub_among(
+                "command",
+                timing(60_000, 50_000, 5_000),
+                MembersRule {
+                    node_timeout: forever,
+                    members_wait: forever,
+                },
+            )
+            .await,
+    );
+    assert!(refusal.contains("`node-a`"), "{refusal}");
+    assert!(store.leave_member(&member.id, false).await.unwrap());
+    let stale = JoinRule {
+        node_timeout: forever,
+        ..rule()
+    };
+    assert!(matches!(
+        store
+            .join_member(&new_member("node-b"), &stale)
+            .await
+            .unwrap(),
+        Joined::Member(_)
+    ));
 }
