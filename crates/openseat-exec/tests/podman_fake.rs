@@ -236,6 +236,9 @@ struct Knobs {
     /// The making of a container of one of these names is never
     /// answered: its start is held while it prepares (C153(7)).
     creates_held: Vec<String>,
+    /// The start of a container of one of these names is answered with
+    /// an error, and the container is not started (C154(5)).
+    starts_refused: Vec<String>,
     /// A run's container has ended already when its start answers, and
     /// its inspect, as Podman's of an ended container, names no conmon pid
     /// and no cgroup.
@@ -313,6 +316,7 @@ impl Default for Knobs {
             inspect_reply_delay: None,
             ops_held: Vec::new(),
             creates_held: Vec::new(),
+            starts_refused: Vec::new(),
             run_inspect_fails_at: 0,
             running_run_inspects: 0,
             no_proofs_for: Vec::new(),
@@ -959,6 +963,7 @@ impl Fake {
                             tokio::time::sleep(Duration::from_millis(10)).await;
                         }
                     }
+                    let mut start_refused = false;
                     if let Some(op) = ["start", "stop", "kill"]
                         .into_iter()
                         .find(|op| path.ends_with(&format!("/{op}")))
@@ -975,6 +980,8 @@ impl Fake {
                                 tokio::time::sleep(Duration::from_millis(10)).await;
                             }
                             held_after = Some(format!("after {op} {name}"));
+                            start_refused = op == "start"
+                                && knobs.lock().unwrap().starts_refused.contains(&name);
                         }
                     }
                     if let Some((slow, ms)) = &knobs_now.tag_delay
@@ -999,7 +1006,13 @@ impl Fake {
                     {
                         tokio::time::sleep(Duration::from_millis(*ms)).await;
                     }
-                    let (status, out) = if path == "/_ping" {
+                    let (status, out) = if start_refused {
+                        (
+                            500,
+                            br#"{"cause":"the fake refuses","message":"the start is refused","response":500}"#
+                                .to_vec(),
+                        )
+                    } else if path == "/_ping" {
                         (200, b"OK".to_vec())
                     } else if path == "/info" {
                         let mut info = recorded("info");
@@ -4496,6 +4509,122 @@ async fn a_run_that_ran_is_started_also_when_podman_shows_it_as_created() {
         openseat_types::spec::RunStatus::Lost
     );
     assert_eq!(backend.run_was_started(&run).await, Some(true));
+}
+
+/// [C154(5), C153(1)] The mark is written before Podman is asked to
+/// start the run's container. A Hub that stops between the mark and
+/// Podman's answer to the start, with the call still under way, leaves
+/// a run that counts as started: the next Hub's kind says so and
+/// answers that the run is lost, so it is not run again with its
+/// attempt unused. The start is held at a gate of the fake runtime.
+/// Mutation caught: the mark written after Podman answered the start (a
+/// start that landed after the Hub stopped is then run a second time).
+#[tokio::test]
+async fn a_hub_stopped_while_podman_starts_a_run_leaves_a_run_that_was_started() {
+    if as_root() {
+        return;
+    }
+    let place = patient();
+    let (backend, last) = untested_with_record(&place).await;
+    let backend = Arc::new(backend);
+    place.fake.set(|k| k.run_exits = None);
+    let spec = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    let name = container_name(&spec.instance_id);
+    place
+        .fake
+        .set(|k| k.ops_held = vec![format!("start {name}")]);
+    let run = openseat_exec::RunRef {
+        run_id: spec.run_id,
+        instance_id: spec.instance_id.clone(),
+    };
+    let starting = {
+        let backend = Arc::clone(&backend);
+        tokio::spawn(async move { backend.start_run(spec).await })
+    };
+    until("Podman to be asked to start the container", || {
+        asked_to(&place, &name, "start")
+    })
+    .await;
+    assert!(!runs(&place, &name), "the start is held");
+    // The Hub stops.
+    starting.abort();
+    let _ = starting.await;
+    drop(backend);
+    let backend = from_record(&place, &last).await;
+    assert_eq!(backend.run_was_started(&run).await, Some(true));
+    assert_eq!(
+        backend.run_status(&run).await.unwrap(),
+        openseat_types::spec::RunStatus::Lost
+    );
+    assert_eq!(backend.run_was_started(&run).await, Some(true));
+    place.fake.set(|k| k.ops_held.clear());
+}
+
+/// [C154(1)] A start that fails after the mark was written may have
+/// run: Podman answered the start with an error. The kind removes what
+/// it made and keeps its record: the note, the mark and the run's end,
+/// stored as lost. So a Hub that stopped before it stored the failure
+/// leaves a run that the next Hub reads as started and lost, not as one
+/// never started. The Hub's removal, asked after it stored the end,
+/// takes the record. Mutation caught: the note removed by the kind
+/// itself (the run is then run again with its attempt unused).
+#[tokio::test]
+async fn a_start_refused_after_the_mark_keeps_the_kinds_record() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let (backend, last) = untested_with_record(&place).await;
+    place.fake.set(|k| k.run_exits = None);
+    let spec = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    let name = container_name(&spec.instance_id);
+    place.fake.set(|k| k.starts_refused = vec![name.clone()]);
+    let run = openseat_exec::RunRef {
+        run_id: spec.run_id,
+        instance_id: spec.instance_id.clone(),
+    };
+    let note = place
+        .settings
+        .layout
+        .data_dir()
+        .join(kind::runs::RUNS_DIR)
+        .join(spec.run_id.to_string());
+    let refused = backend.start_run(spec.clone()).await.unwrap_err();
+    assert!(
+        !openseat_exec::error::refused_before_start(&refused),
+        "{refused:?}"
+    );
+    assert!(
+        place.fake.id_of(&name).is_none(),
+        "the container is deleted"
+    );
+    assert!(note.join("run.json").exists(), "the note is kept");
+    assert!(note.join("started").exists(), "the mark is kept");
+    assert_eq!(backend.run_was_started(&run).await, Some(true));
+    assert_eq!(
+        backend.run_status(&run).await.unwrap(),
+        openseat_types::spec::RunStatus::Lost
+    );
+    // The next Hub reads the same.
+    drop(backend);
+    let backend = from_record(&place, &last).await;
+    assert_eq!(backend.run_was_started(&run).await, Some(true));
+    assert_eq!(
+        backend.run_status(&run).await.unwrap(),
+        openseat_types::spec::RunStatus::Lost
+    );
+    // The Hub stored the end, and asks for the removal.
+    backend
+        .remove_run(&run)
+        .await
+        .expect("the record is removed");
+    assert!(!note.exists(), "nothing is left of the note");
+    assert_eq!(backend.run_was_started(&run).await, Some(false));
+    // The run starts again, under another instance id.
+    place.fake.set(|k| k.starts_refused.clear());
+    let mut again = spec;
+    again.instance_id = openseat_types::id::InstanceId::new();
+    backend.start_run(again).await.expect("the run starts");
 }
 
 /// [C153(2)] A note of an earlier build does not say that the mark of

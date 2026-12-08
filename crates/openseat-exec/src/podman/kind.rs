@@ -3845,7 +3845,10 @@ impl Backend for PodmanBackend {
     }
 
     // The run's note: written before anything of the run is made, in the
-    // Hub's data directory, and removed last of what the run made.
+    // Hub's data directory, and removed last of what the run made. The
+    // kind itself removes it only after a start that failed before its
+    // mark, of which nothing ran; after the mark the note stays until
+    // the Hub asks for the run's removal (C154(1)).
     fn start_record_lasts(&self) -> bool {
         true
     }
