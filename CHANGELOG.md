@@ -8624,3 +8624,38 @@ severity.
   starts with a side file beside the place that cannot be removed, and
   with a file there that cannot be read (not as root); side files
   without their database; the lock given up on a drop.
+
+### Stage 5, piece 5.1-D1: a closed SQLite store has no connection left
+
+- `SqliteStore::close` could answer while its writing connection was
+  still open. The pool of the database driver looks for idle connections
+  when it is closed; a connection that was on its way back to the pool
+  at that moment was put among the idle ones afterwards and stayed
+  open. It was closed only when the last clone of the store was
+  dropped, on a thread of its own. As the last connection that can
+  write, it then moved the write-ahead log into the database file,
+  after the lock on the database had been given up.
+- Seen as: `db copy` from SQLite to PostgreSQL, started in the same
+  process right after a store on the file was closed, refused with "the
+  SQLite files changed while they were copied". The copy read the files,
+  the late close changed them, and the copy's comparison found it. This
+  happened in the Hub's tests on a busy machine. The comparison did what
+  it is for: nothing was committed. An operator's `db copy` runs in a
+  process of its own and opens the file only to read, so it does not
+  meet this by itself; a Hub that gave its lock up and had not yet
+  ended could in principle have caused it.
+- Now every connection of a pool is taken out and closed before the
+  pool is closed, and a connection on its way back is waited for, for
+  up to 10 s. This holds for the store's two pools and for every other
+  place that opens a SQLite file through a pool for a short time (the
+  export's catalogue, the copy back's new file, the peek at the
+  installation, `backup`, and the three checks before a start). What a
+  stopped Hub leaves is as before: the database file and its
+  write-ahead log.
+- The export is not changed. It still compares the database file and
+  the write-ahead log before and at the end, and does not compare
+  `-shm`, which reading rewrites.
+- Test: `a_closed_store_has_no_connection_left` makes the return of a
+  connection slow and asks that no connection is open after the close,
+  and that the files stay as they are once the store is dropped. It
+  fails without the change each time.
