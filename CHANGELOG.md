@@ -9347,3 +9347,37 @@ Test code only.
   needs root.
 - Not taken from the review: a time limit for a relay's write (B4),
   and reporting a stray process without killing it (B5).
+
+### Stage 5, piece 5.2a1, the C115 round: one reading, one lock order
+
+- A join reads the `hub` lease once. It raised a lease that had run
+  out in one statement and refused beside a valid lease in the next,
+  each with its own reading of the server's clock. A lease that ran
+  out between the two was neither raised nor a refusal, and the
+  stalled command could renew beside the member. The join now locks
+  the `hub` row and decides on one reading: a valid lease refuses the
+  join, any other is raised.
+- One lock order for every transaction that ends or cleans a member
+  and changes its work: the rows of runs and deployments first, by id,
+  then the member's row, then the member's lock. The succession and
+  `clean_member` are the two such transactions. The cleaning locked
+  the member's row first and the deployments after, the reverse of the
+  succession since the last round, and the two could deadlock. The
+  cleaning now locks the deployments first; the succession also locks
+  the member's row, where it is ended and not cleaned, before the
+  member's lock.
+- A renewal that finds its lease ended by a join says so: "the `hub`
+  lease ran out before it was renewed, and a node has joined this
+  database since". It named the command itself as "another Hub".
+- `hold_lease` refuses a node id that `check_name` refuses, on both
+  databases.
+- CI: the job `cluster` starts two PostgreSQL servers whose clocks are
+  a minute ahead and a minute behind, and runs the store's three
+  "timed by the server" tests against them. With
+  `OPENSEAT_REQUIRE_CLUSTER=1` the two tests that need those servers
+  fail without them, and no longer report a pass.
+- Tests: a join held right after it read the lease, with the lease
+  made to run out there; a cleaning and a succession, each held with
+  its locks taken while the other comes; in the test that meets no
+  deadlock, a sixth kind of round races a cleaning with the
+  successor's join.

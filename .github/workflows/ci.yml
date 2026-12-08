@@ -551,6 +551,74 @@ jobs:
           done
           docker logs pg
           exit 1
+      # "Timed by the server" (stage 5, C115(3)): two servers of the
+      # runner's own whose clocks are a minute ahead and a minute behind,
+      # for the store's tests that need them. OPENSEAT_REQUIRE_CLUSTER
+      # makes those tests fail, not skip, without their servers.
+      - name: Start two servers with moved clocks
+        run: |
+          bin="/usr/lib/postgresql/$PG_VERSION/bin"
+          lib=/usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1
+          dir="$RUNNER_TEMP/shifted"
+          mkdir -p "$dir/tls"
+          cd "$dir/tls"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=openseat test CA" \
+            -keyout ca.key -out ca.crt
+          openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout server.key -out server.csr
+          printf 'subjectAltName=DNS:localhost\n' > san.ext
+          openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 \
+            -extfile san.ext -out server.crt
+          rm ca.key server.csr
+          chmod 600 server.key
+          openssl rand -hex 24 > "$dir/password"
+          start() {
+            "$bin/initdb" -D "$dir/$1" -U postgres --pwfile="$dir/password" \
+              --auth=scram-sha-256 -E UTF8 --locale=C > /dev/null
+            {
+              echo "port = $2"
+              echo "listen_addresses = '127.0.0.1'"
+              echo "unix_socket_directories = ''"
+              echo "ssl = on"
+              echo "ssl_cert_file = '$dir/tls/server.crt'"
+              echo "ssl_key_file = '$dir/tls/server.key'"
+              echo "fsync = off"
+            } >> "$dir/$1/postgresql.conf"
+            LD_PRELOAD="$lib" FAKETIME="$3" DONT_FAKE_MONOTONIC=1 \
+              "$bin/pg_ctl" -D "$dir/$1" -l "$dir/$1.log" -w start
+            {
+              echo "host = localhost"
+              echo "port = $2"
+              echo "admin_user = postgres"
+              echo "admin_password_file = $dir/password"
+              echo "admin_database = postgres"
+              echo "tls = verify-full"
+              echo "tls_ca_file = $dir/tls/ca.crt"
+              echo "other_name = 127.0.0.1"
+            } > "$dir/$1.conf"
+          }
+          start ahead 5433 "+60s"
+          start behind 5434 "-60s"
+          echo "OPENSEAT_TEST_POSTGRES_AHEAD=$dir/ahead.conf" >> "$GITHUB_ENV"
+          echo "OPENSEAT_TEST_POSTGRES_BEHIND=$dir/behind.conf" >> "$GITHUB_ENV"
+      # Three tests: on the container's server, whose clock is the
+      # runner's, and on the two above. A name that matched none would
+      # pass with nothing run, so the count is looked for.
+      - name: Test the store against the moved clocks
+        run: |
+          cargo test --locked -p openseat-store --test postgres_conformance -- \
+            leases_and_heartbeats_are_timed_by 2>&1 | tee "$RUNNER_TEMP/timed.log"
+          grep -q "test result: ok. 3 passed" "$RUNNER_TEMP/timed.log"
+      - name: The logs of the servers with moved clocks
+        if: failure()
+        run: cat "$RUNNER_TEMP"/shifted/*.log || true
+      # Before the harness starts and counts servers of its own.
+      - name: Stop the servers with moved clocks
+        if: always()
+        run: |
+          for name in ahead behind; do
+            "/usr/lib/postgresql/$PG_VERSION/bin/pg_ctl" -D "$RUNNER_TEMP/shifted/$name" \
+              -m fast stop || true
+          done
       # Timed against leases and delays: one test at a time.
       - name: Test the cluster harness
         run: >-

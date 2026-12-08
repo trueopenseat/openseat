@@ -406,7 +406,8 @@ fn late<T>(round: usize, what: &str) -> T {
 /// member (C113(2)), `declare_gone` through the janitor's own handle
 /// returns within 5 s and `clean_member` within 5 s more, round after
 /// round. So does every other ending of a member: its leave, a join over
-/// its stale row, the succession, and a command's take.
+/// its stale row, the succession, a cleaning raced with its successor's
+/// join (C115(2)), and a command's take.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_declaration_is_not_held_up_by_writers_and_meets_no_deadlock() {
     let Some(case) = case().await else { return };
@@ -509,7 +510,7 @@ async fn a_declaration_is_not_held_up_by_writers_and_meets_no_deadlock() {
             tokio::task::yield_now().await;
         }
         let limit = Duration::from_secs(5);
-        match round % 5 {
+        match round % 6 {
             // The janitor's declaration, and its cleaning.
             0 => {
                 let beat_at = beat_of(&other, &member.id).await.unwrap();
@@ -564,6 +565,44 @@ async fn a_declaration_is_not_held_up_by_writers_and_meets_no_deadlock() {
                 );
                 let ended = stored(&other, &member.id).await;
                 assert_eq!(ended.ended_why, Some(EndedWhy::Succeeded), "round {round}");
+            }
+            // A cleaning raced with the succession (C115(2)): the member
+            // was stopped with its work left, and its successor joins
+            // while the janitor cleans it. One of the two goes first.
+            4 => {
+                assert!(
+                    handle.leave_member(&member.id, true).await.unwrap(),
+                    "round {round}"
+                );
+                let succeeding = JoinRule {
+                    succeeds: Some(member.id.clone()),
+                    ..rule()
+                };
+                let successor = new_member(&name);
+                let (cleaned, joined) = tokio::join!(
+                    tokio::time::timeout(limit, as_janitor.clean_member(&member.id, &lease)),
+                    tokio::time::timeout(limit, store.join_member(&successor, &succeeding)),
+                );
+                let cleaned = cleaned
+                    .unwrap_or_else(|_| late(round, "the cleaning beside a succession"))
+                    .unwrap();
+                let joined = joined
+                    .unwrap_or_else(|_| late(round, "the succession beside a cleaning"))
+                    .unwrap();
+                let ended = stored(&other, &member.id).await;
+                assert!(ended.cleaned_at.is_some(), "round {round}");
+                match (&cleaned, &joined) {
+                    // The succession went first.
+                    (None, Joined::Member(_)) => {
+                        assert_eq!(ended.ended_why, Some(EndedWhy::Succeeded));
+                    }
+                    // The cleaning went first: nothing is left to succeed.
+                    (Some(report), Joined::Refused(JoinRefused::Changed)) => {
+                        assert_eq!(report.deployments_failed, 1, "round {round}");
+                        assert_eq!(ended.ended_why, Some(EndedWhy::StoppedRunning));
+                    }
+                    other => panic!("round {round}: {other:?}"),
+                }
             }
             // A command's take, which ends every member as stale: the
             // janitor too, and the members the joins above left.
@@ -1033,6 +1072,10 @@ const AHEAD_VARIABLE: &str = "OPENSEAT_TEST_POSTGRES_AHEAD";
 /// As [`AHEAD_VARIABLE`], of a server whose clock is behind.
 const BEHIND_VARIABLE: &str = "OPENSEAT_TEST_POSTGRES_BEHIND";
 
+/// With the value 1, a test that needs a server with a shifted clock
+/// fails without one: the variable that requires the cluster tests.
+const REQUIRE_CLUSTER_VARIABLE: &str = "OPENSEAT_REQUIRE_CLUSTER";
+
 const CREATE_DATABASE_IF_ABSENT: &str = "CREATE DATABASE openseat_test";
 
 /// A case on the server that `variable` names, or `None` with a line
@@ -1040,6 +1083,13 @@ const CREATE_DATABASE_IF_ABSENT: &str = "CREATE DATABASE openseat_test";
 async fn case_on_the_server_of(variable: &str) -> Option<Case> {
     let Some(path) = std::env::var_os(variable) else {
         use std::io::Write;
+        // Where the cluster tests are required, a test without its
+        // server fails and does not report a pass (C115(3)).
+        assert!(
+            std::env::var(REQUIRE_CLUSTER_VARIABLE).as_deref() != Ok("1"),
+            "{REQUIRE_CLUSTER_VARIABLE}=1, and {variable} names no Postgres server with a \
+             shifted clock"
+        );
         let test = std::thread::current().name().unwrap_or("a test").to_owned();
         let _ = writeln!(
             std::io::stderr(),
@@ -1645,7 +1695,11 @@ async fn a_command_that_stalled_past_its_lease_cannot_renew_beside_a_member() {
         // The renewal answers that the lease is lost; its row has the
         // next number and is not valid.
         match renewed {
-            Err(StoreError::HeldElsewhere(_)) => {}
+            // In its words too: the lease ran out; no other Hub has it.
+            Err(StoreError::HeldElsewhere(why)) => {
+                assert!(why.contains("ran out"), "{why}");
+                assert!(!why.contains("held by"), "{why}");
+            }
             other => panic!(
                 "held at the hook: {held_at_the_hook}: the renewal answered {other:?} beside \
                  the member"
@@ -1915,4 +1969,156 @@ async fn names_have_a_bound_and_waits_a_longest() {
             .unwrap(),
         Joined::Member(_)
     ));
+}
+
+// ---------------------------------------------------------------------
+// C115: what the review of the C113 round found.
+
+/// C115(1): the join reads the `hub` lease once. A join is held right
+/// after it has read the lease, while the lease is valid; the lease runs
+/// out there. The join is then refused, as it read, and the command that
+/// comes back renews its lease and writes: there is no member beside it.
+/// Never a member and a renewed lease both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lease_that_runs_out_while_a_join_decides_is_not_missed() {
+    // A slow machine may let the lease run out before the join has read
+    // it; such a try shows the other, sound outcome, and is made again.
+    for attempt in 0..10 {
+        let Some(case) = case().await else { return };
+        let command = case
+            .open_patient_as("c1150000000000000000000000000001")
+            .await;
+        let node = case
+            .open_patient_as("a1150000000000000000000000000002")
+            .await;
+        let mut admin = case.admin().await;
+        let mut lease = command
+            .hold_hub("command", timing(3_000, 2_000, 60_000))
+            .await
+            .unwrap();
+        let fencing = lease.lease().fencing;
+        // The second statement of the join that is not a guard: the first
+        // looks for a row of the member's own id.
+        let mut pause = node.pause("join_member", Point::AfterStatement(2));
+        let joining = {
+            let (node, new) = (node.clone(), new_member("node-a"));
+            tokio::spawn(async move { node.join_member(&new, &rule()).await })
+        };
+        tokio::time::timeout(Duration::from_secs(30), pause.reached())
+            .await
+            .expect("the join read the lease");
+        // The lease runs out by the server's clock while the join stands
+        // between its statements.
+        super::until_the_lease_ran_out(&mut admin).await;
+        pause.release();
+        let joined = joining.await.unwrap().unwrap();
+        let renewed = lease.renew().await.map(|lease| lease.fencing);
+        match (&joined, &renewed) {
+            // The join read a valid lease: refused, and nothing is ended.
+            (Joined::Refused(JoinRefused::CommandHolds(_)), Ok(number)) => {
+                assert_eq!(*number, fencing);
+                assert_eq!(node.members().await.unwrap().len(), 0);
+                a_write(&command, "by the command").await.unwrap();
+                return;
+            }
+            // The join read a lease that had run out already: it ended
+            // it, and the renewal is lost.
+            (Joined::Member(_), Err(StoreError::HeldElsewhere(_))) => {
+                assert_eq!(hub_fencing(&mut admin).await, fencing + 1);
+                assert!(a_write(&command, "by the command").await.is_err());
+                eprintln!("attempt {attempt}: the lease ran out before the join read it");
+            }
+            other => panic!("a join and a renewal beside it: {other:?}"),
+        }
+    }
+    panic!("in 10 tries no join read the lease while it was valid");
+}
+
+/// C115(2): a cleaning and a succession of one member take their locks
+/// in one order, the rows of the member's work first. Whichever is held
+/// with its locks taken, the other waits for the first of them, and none
+/// meets a deadlock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cleaning_and_a_succession_wait_in_one_order() {
+    let Some(case) = case().await else { return };
+    let store = case
+        .open_patient_as("a1150000000000000000000000000003")
+        .await;
+    let other = case
+        .open_patient_as("b1150000000000000000000000000004")
+        .await;
+    let mut watcher = case.admin().await;
+    let janitor = joined(&other, "janitor").await;
+    let as_janitor = other.as_member(&janitor.id);
+    let lease = held(&as_janitor, "janitor", &janitor.id).await;
+    let owner = fx::user("ada");
+    other.insert_user(&owner).await.unwrap();
+    for (round, cleaning_first) in [true, false].into_iter().enumerate() {
+        // A member that was stopped with a deployment unfinished.
+        let name = format!("node-{round}");
+        let member = joined(&store, &name).await;
+        let mut space = fx::space(&format!("report-{round}"), &owner);
+        space.kind = SpaceKind::Job;
+        other.insert_space(&space).await.unwrap();
+        let files = fx::bundle(&space, "sha256:aaaa");
+        other.insert_bundle(&files).await.unwrap();
+        let mut deployment = fx::deployment(&files, &owner);
+        deployment.node_id = member.id.as_str().to_owned();
+        other.lock_space(&deployment).await.unwrap();
+        assert!(store.leave_member(&member.id, true).await.unwrap());
+        let succeeding = JoinRule {
+            succeeds: Some(member.id.clone()),
+            ..rule()
+        };
+        let successor = new_member(&name);
+        let cleaning = {
+            let (by, id, lease) = (as_janitor.clone(), member.id.clone(), lease.clone());
+            async move { by.clean_member(&id, &lease).await }
+        };
+        let joining = {
+            let store = store.clone();
+            async move { store.join_member(&successor, &succeeding).await }
+        };
+        let (cleaned, joined) = if cleaning_first {
+            // The cleaning holds its first lock, the deployment's row.
+            let mut pause = other.pause("clean_member", Point::AfterGuard);
+            let cleaning = tokio::spawn(cleaning);
+            tokio::time::timeout(Duration::from_secs(30), pause.reached())
+                .await
+                .expect("the cleaning took its first lock");
+            let joining = tokio::spawn(joining);
+            until_waiting_for_a_lock(&mut watcher, &case, 1).await;
+            assert!(!joining.is_finished());
+            pause.release();
+            (cleaning.await.unwrap(), joining.await.unwrap())
+        } else {
+            // The succession has done everything but its commit.
+            let mut pause = store.pause("join_member", Point::BeforeCommit);
+            let joining = tokio::spawn(joining);
+            tokio::time::timeout(Duration::from_secs(30), pause.reached())
+                .await
+                .expect("the succession came to its commit");
+            let cleaning = tokio::spawn(cleaning);
+            until_waiting_for_a_lock(&mut watcher, &case, 1).await;
+            assert!(!cleaning.is_finished());
+            pause.release();
+            (cleaning.await.unwrap(), joining.await.unwrap())
+        };
+        let (cleaned, joined) = (cleaned.unwrap(), joined.unwrap());
+        let ended = stored(&other, &member.id).await;
+        assert!(ended.cleaned_at.is_some());
+        if cleaning_first {
+            assert_eq!(cleaned.map(|report| report.deployments_failed), Some(1));
+            assert_eq!(joined, Joined::Refused(JoinRefused::Changed));
+            assert_eq!(ended.ended_why, Some(EndedWhy::StoppedRunning));
+        } else {
+            assert_eq!(cleaned.map(|report| report.deployments_failed), None);
+            assert!(matches!(joined, Joined::Member(_)), "{joined:?}");
+            assert_eq!(ended.ended_why, Some(EndedWhy::Succeeded));
+        }
+    }
+    for store in [&store, &other] {
+        let retried = store.retried();
+        assert!(!retried.contains(&"40P01"), "a deadlock: {retried:?}");
+    }
 }

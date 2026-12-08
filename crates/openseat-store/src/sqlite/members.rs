@@ -408,6 +408,7 @@ impl SqliteStore {
             ));
         }
         crate::repo::check_name(name)?;
+        crate::repo::check_name(node.as_str())?;
         let now = now_ms();
         let expires_at = now.saturating_add(ms(ttl));
         let mut tx = self.writer.begin().await.map_err(map_error)?;
