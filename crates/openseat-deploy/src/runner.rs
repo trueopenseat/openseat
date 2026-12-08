@@ -1002,6 +1002,7 @@ impl<S: Store + 'static> Deployer<S> {
     /// A test waits for this to go down before it reads what a start
     /// that was refused left: the start is asked before its answer is
     /// stored.
+    #[doc(hidden)]
     pub fn runs_in_hand(&self) -> usize {
         let jobs = &self.inner.jobs;
         let watched = locked(&jobs.watched).clone();
@@ -1015,6 +1016,7 @@ impl<S: Store + 'static> Deployer<S> {
     /// then asks the backend once to remove what it holds of the run. A
     /// test waits for this to be false before it changes what the
     /// backend does next, or counts what it was asked.
+    #[doc(hidden)]
     pub fn run_in_hand(&self, id: RunId) -> bool {
         let jobs = &self.inner.jobs;
         locked(&jobs.watched).contains(&id) || locked(&jobs.clearing).contains(&id)

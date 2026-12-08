@@ -633,6 +633,90 @@ async fn a_deployment_that_ends_between_the_rebuild_s_look_and_its_deployment_is
     assert_eq!(after.number, 2);
 }
 
+/// C156(3): the rebuild's second look at the space, once its own
+/// deployment exists (C155), can fail at the store. The rebuild then
+/// cannot tell whether another version became active, and cancels its
+/// deployment on the same path: it waits for the cancelled deployment
+/// and looks at the space anew. Here nothing else changed, so the space
+/// is then rebuilt by a second deployment. Before, the failed read left
+/// the turn with its deployment running, not cancelled and recorded
+/// nowhere. The read is held and then failed while the deployment waits
+/// in its preparation. Mutation caught: the read's failure returned
+/// from the turn (the first deployment is then never cancelled).
+#[tokio::test(flavor = "current_thread")]
+async fn a_rebuild_that_cannot_take_its_second_look_cancels_and_looks_again() {
+    use openseat_store::repo::DeploymentRepo;
+    use openseat_types::api::deployments::DeploymentTrigger;
+    use openseat_types::api::rebuilds::RebuildSpaceState;
+    let hub = Hub::new().await;
+    let admin = admin(&hub).await;
+    hub.fake.set_images(vec![image("default", 'a', &["3.12"])]);
+    let space = hub.space("old").await;
+    hub.deploy(space.id, &files_with(&project("old", ""))).await;
+    hub.fake.set_images(vec![image("default", 'c', &["3.12"])]);
+    // The first read of the space after the rebuild's deployment was
+    // queued is the rebuild's second look: it is held. The deployment
+    // itself waits in its preparation.
+    hub.backend.hold_prepare(true);
+    let once = std::sync::atomic::AtomicBool::new(false);
+    let store = hub.store.clone();
+    hub.events.on_event(Some(Box::new(move |event| {
+        if event.kind == "deployment.queued"
+            && !once.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            store.hold("space", 1);
+        }
+    })));
+    let started = hub
+        .deployer
+        .start_rebuild(admin, by_image("default"))
+        .await
+        .unwrap();
+    hub.until("the rebuild's second look", || async {
+        hub.store.held("space") == 1
+    })
+    .await;
+    let rebuilds = |hub: &Hub| {
+        let (store, space) = (hub.store.clone(), space.id);
+        async move {
+            store
+                .list_deployments(space, None, 10)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|d| d.trigger == DeploymentTrigger::Rebuild)
+                .collect::<Vec<_>>()
+        }
+    };
+    let first = rebuilds(&hub).await;
+    assert_eq!(first.len(), 1, "{first:?}");
+    // The read fails.
+    hub.store.arm("space", 1);
+    hub.store.let_go("space");
+    hub.until("the rebuild's deployment to be cancelled", || async {
+        hub.store
+            .deployment(first[0].id)
+            .await
+            .unwrap()
+            .is_some_and(|d| d.state == DeploymentState::Cancelled)
+    })
+    .await;
+    hub.events.on_event(None);
+    hub.backend.hold_prepare(false);
+    let ended = rebuilt(&hub, started.id).await;
+    assert_eq!(
+        ended.spaces[0].state,
+        RebuildSpaceState::Succeeded,
+        "{ended:?}"
+    );
+    let all = rebuilds(&hub).await;
+    assert_eq!(all.len(), 2, "{all:?}");
+    let second = all.iter().find(|d| d.id != first[0].id).unwrap();
+    assert_eq!(second.state, DeploymentState::Succeeded, "{all:?}");
+    assert_eq!(ended.spaces[0].deployment_id, Some(second.id), "{ended:?}");
+    assert_eq!(hub.active_version(space.id).await.image_id, Some(id('c')));
+}
+
 /// [4.3-I, §5] A start refused with `backend.image_missing` says the
 /// image absent: a space whose active version runs on it is
 /// `platform_changed` (`image_missing`); a space on another id is not.

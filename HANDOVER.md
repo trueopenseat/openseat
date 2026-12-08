@@ -19,4 +19,4 @@ list is empty. Decision rows (C…) are in the specification repository,
 *   The second and third fix rounds of piece 4.3-H.
 *   The third fix round of pieces 4.3-K and 4.3-I.
 *   The C67 round (what the review of the C65 round left).
-*   The C154 round (the kind keeps its record of a start that failed after the mark).
+*   The C156 round (a kept record can be found again; a rebuild that cannot take its second look cancels).

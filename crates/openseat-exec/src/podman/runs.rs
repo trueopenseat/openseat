@@ -1146,7 +1146,7 @@ impl PodmanBackend {
                         ErrorCode::BackendRuntimeUnavailable,
                         format!(
                             "the run's scope could not be noted ({why}), so a later Hub could \
-                             not tell how it ended: it was not started"
+                             not tell how it ended: it was stopped and removed"
                         ),
                     ));
                 }
@@ -1197,7 +1197,12 @@ impl PodmanBackend {
                 // and the Hub removes it after it stored the end
                 // (C154(1)). Before the mark nothing ran, and nothing
                 // is kept.
-                let keep = !matches!(self.started(spec.run_id).await, Ok(Started::Never));
+                // No note at all is no record to keep: an end stored
+                // then would be one without its note (C156).
+                let keep = !matches!(
+                    self.started(spec.run_id).await,
+                    Ok(Started::Never | Started::NoNote)
+                );
                 if let Err(left) = self
                     .remove_run_parts(live, &note, container.as_deref(), keep)
                     .await
@@ -1476,7 +1481,8 @@ impl PodmanBackend {
     ///
     /// With `keep_note`, the note directory stays, and the run's end is
     /// stored in it as lost once the container's deletion answered: the
-    /// record of a start that failed after its mark (C154(1)).
+    /// record of a start that failed after its mark (C154(1)). The run's
+    /// scratch directory in the Hub's data stays with it (C156(1)).
     async fn remove_run_parts(
         &self,
         live: &Live,
@@ -1538,14 +1544,18 @@ impl PodmanBackend {
                 .await
                 .map_err(|e| self.maint_error("the run's bundle", e))?;
         }
+        if keep_note {
+            // The run's scratch directory stays beside the kept note:
+            // the Hub's sweep of left runs finds runs by it, and so
+            // reaches the note when the removal the Hub asks for after
+            // it stored the end is not done (C156(1)).
+            return Ok(());
+        }
         let (layout, run) = (self.settings.layout.clone(), note.run);
         maint::blocking(move || runs::remove_scratch(&layout, run))
             .await
             .map_err(|e| self.maint_error("the run's scratch", e))?
             .map_err(|e| io_error("cannot remove the run's directory", &e))?;
-        if keep_note {
-            return Ok(());
-        }
         let (data, run) = (self.data_dir(), note.run);
         maint::blocking(move || remove_note_dir(&data, run))
             .await
@@ -2209,7 +2219,14 @@ impl PodmanBackend {
                         }
                     }
                 }
-                return Ok(());
+                // What a removal of the note that was cut off left
+                // under its other name, and files without a note under
+                // the run's id, go too (C156).
+                let (data, id) = (self.data_dir(), run.run_id);
+                return maint::blocking(move || remove_note_dir(&data, id))
+                    .await
+                    .map_err(|e| self.maint_error("the run's note", e))?
+                    .map_err(|e| io_error("cannot remove the run's note", &e));
             }
         };
         if found.is_none() && !self.has_note_file(run.run_id, END).await {
@@ -2537,6 +2554,8 @@ mod tests {
         let going = dir.path().join(RUNS_DIR).join(going_name(run));
         std::fs::create_dir(&going).unwrap();
         std::fs::write(going.join(STARTED), b"").unwrap();
+        // The other name is no run's: no reader takes it for a note.
+        assert_eq!(noted_runs(dir.path()).unwrap(), [run]);
         remove_note_dir(dir.path(), run).unwrap();
         assert!(!note_dir(dir.path(), run).exists());
         assert!(!going.exists());
