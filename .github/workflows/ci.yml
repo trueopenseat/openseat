@@ -447,6 +447,119 @@ jobs:
         if: failure()
         run: docker logs pg
 
+  # The harness of stage 5.2 (piece 5.2-H): three node processes, one
+  # database, one data directory and a small balancer on one machine, and
+  # the harness's own tests (`cluster_harness.rs`). The tests that need no
+  # fault of the server use PostgreSQL 19 in a container, as the `postgres`
+  # job does. The tests that stop the server or shift its clock run a
+  # server of their own from the server programs of the same version,
+  # installed here with the time-shifting library (C112).
+  # OPENSEAT_REQUIRE_CLUSTER makes a test fail, not skip, when its database,
+  # the programs or the library are missing. The Hub is built with the
+  # feature `cluster-preview`, which changes nothing until piece 5.2a2.
+  # The tests that need root run in the `host` job.
+  cluster:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      OPENSEAT_REQUIRE_CLUSTER: "1"
+      OPENSEAT_REQUIRE_POSTGRES: "1"
+      OPENSEAT_SKIP_HOST_TESTS: "1"
+      PG_VERSION: "19"
+      IMAGE: postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: cluster
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install Python 3.13
+        run: |
+          "$HOME/.local/bin/uv" python install 3.13
+          sudo ln -sf "$("$HOME/.local/bin/uv" python find 3.13)" /usr/local/bin/python3
+          /usr/local/bin/python3 --version
+      # As in the `postgres` job: a CA and a certificate for `localhost`
+      # alone; the key belongs to the image's postgres user (uid 70).
+      - name: Make the certificate and the password
+        run: |
+          dir="$RUNNER_TEMP/pg"
+          mkdir -p "$dir/tls"
+          cd "$dir/tls"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=openseat test CA" \
+            -keyout ca.key -out ca.crt
+          openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout server.key -out server.csr
+          printf 'subjectAltName=DNS:localhost\n' > san.ext
+          openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 \
+            -extfile san.ext -out server.crt
+          rm ca.key server.csr
+          sudo chown 70:70 server.key server.crt
+          sudo chmod 600 server.key
+          openssl rand -hex 24 > "$dir/password"
+          chmod 644 "$dir/password"
+          {
+            echo "host = localhost"
+            echo "port = 5432"
+            echo "admin_user = postgres"
+            echo "admin_password_file = $dir/password"
+            echo "admin_database = postgres"
+            echo "tls = verify-full"
+            echo "tls_ca_file = $dir/tls/ca.crt"
+            echo "other_name = 127.0.0.1"
+          } > "$dir/server.conf"
+          echo "OPENSEAT_TEST_POSTGRES=$dir/server.conf" >> "$GITHUB_ENV"
+      - name: Start PostgreSQL in a container
+        run: |
+          dir="$RUNNER_TEMP/pg"
+          docker run -d --name pg -p 127.0.0.1:5432:5432 \
+            -e POSTGRES_PASSWORD_FILE=/run/pg/password \
+            -v "$dir/password:/run/pg/password:ro" -v "$dir/tls:/run/pg/tls:ro" \
+            "$IMAGE" \
+            -c ssl=on -c ssl_cert_file=/run/pg/tls/server.crt -c ssl_key_file=/run/pg/tls/server.key \
+            -c max_connections=500
+      # The programs alone: the package makes no cluster of its own, which
+      # would take the port of the container. The tests are told where the
+      # programs of this version are, so that they do not take another
+      # version that the runner has.
+      - name: Install the server programs and the time-shifting library
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-common libfaketime
+          sudo mkdir -p /etc/postgresql-common/createcluster.d
+          echo "create_main_cluster = false" \
+            | sudo tee /etc/postgresql-common/createcluster.d/no-main-cluster.conf
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends "postgresql-$PG_VERSION"
+          bin="/usr/lib/postgresql/$PG_VERSION/bin"
+          "$bin/postgres" --version
+          ls /usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1
+          echo "OPENSEAT_TEST_POSTGRES_PROGRAMS=$bin" >> "$GITHUB_ENV"
+      # Built while the server starts.
+      - name: Build the tests
+        run: |
+          cargo build --locked -p openseat-cli
+          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_harness --no-run
+      - name: Wait for the server
+        run: |
+          for _ in $(seq 60); do
+            if docker exec pg pg_isready -h 127.0.0.1 -U postgres; then exit 0; fi
+            sleep 1
+          done
+          docker logs pg
+          exit 1
+      # Timed against leases and delays: one test at a time.
+      - name: Test the cluster harness
+        run: >-
+          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_harness
+          -- --test-threads=1
+      - name: The server's log
+        if: failure()
+        run: docker logs pg
+
   # Sign-in through a real SAML identity provider (stage 3c, 3c.1-C):
   # Keycloak's official image of 26.8.2, pinned by digest, with the realms
   # of tests/e2e/idp/keycloak/, and a real Chromium through it
@@ -562,6 +675,27 @@ jobs:
       # programs in the checkout.
       - name: Let other users into the checkout
         run: chmod o+rx "$HOME" "$HOME/work" "$HOME/work/openseat" "$GITHUB_WORKSPACE"
+      # The cluster harness's test that needs root (stage 5.2, piece 5.2-H):
+      # a node in a process-id namespace of its own. Before the host tests,
+      # while this machine has no helper: the node's Hub runs on the testing
+      # backend, as the runner's user, against a database server that the
+      # test starts from the server programs on the machine.
+      # OPENSEAT_REQUIRE_CLUSTER_ROOT makes the test fail, not skip, when it
+      # is not root. Built without the feature `cluster-preview`, as the
+      # host tests build the Hub: the test starts one node at a time.
+      - name: Cluster harness, as root
+        run: |
+          ls /usr/lib/postgresql/*/bin/initdb > /dev/null 2>&1 \
+            || sudo apt-get install -y --no-install-recommends postgresql
+          bin=$(cargo test --locked -p openseat-hub --test cluster_harness \
+            --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' \
+            | grep '/cluster_harness-' | head -n 1)
+          [ -n "$bin" ] || { echo "the test program cluster_harness was not built"; exit 1; }
+          sudo env "PATH=$PATH" OPENSEAT_TEST_CLUSTER_USER="$(id -un)" \
+            OPENSEAT_REQUIRE_CLUSTER_ROOT=1 OPENSEAT_REQUIRE_CLUSTER=1 \
+            OPENSEAT_TEST_PYTHON=/opt/openseat-python/cpython-3.13-linux-x86_64-gnu/bin/python3.13 \
+            "$bin" --test-threads=1 --nocapture a_node_in_a_namespace
       # OPENSEAT_TEST_SHADOW_MODE: one test of openseat-pam makes
       # /etc/shadow mode 0000 for one attempt, as on Rocky; the script puts
       # the mode back on any exit. On this throwaway machine only.

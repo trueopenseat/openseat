@@ -10,6 +10,10 @@ list is empty. Decision rows (C…) are in the specification repository,
     for a file in the test's directory; a gate the run can see on `podman`
     would let them run.
 
+## Stage 5: cluster (5.2)
+
+*   Piece 5.2-H (the harness) is built; its review is not yet made.
+
 ## Reviews not yet made
 
 *   The second and third fix rounds of piece 4.3-H.
