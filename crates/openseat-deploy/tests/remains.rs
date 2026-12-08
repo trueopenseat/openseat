@@ -49,12 +49,6 @@ fn script_files<'a>(project: &'a str, main: &'a str) -> Vec<(&'a str, &'a str)> 
     ]
 }
 
-/// Moves the clock by one look of the runner and lets the Hub work.
-async fn tick(hub: &Hub) {
-    hub.clock.advance(Duration::from_millis(500));
-    hub.breathe().await;
-}
-
 async fn run_of(hub: &Hub, id: RunId) -> Run {
     hub.store.run(id).await.unwrap().unwrap()
 }
@@ -112,6 +106,8 @@ async fn busy() -> Busy {
 /// Deletes the space of a [`busy`] Hub. The deletion waits for the
 /// deployment it cancels, which the fake's held build does not see until it
 /// is let go: it is let go once the deletion has asked for the cancel.
+/// Time passes only while the space is still stored
+/// ([`Hub::deletion_over`]).
 async fn delete_busy(
     hub: &Hub,
     space: SpaceId,
@@ -125,12 +121,7 @@ async fn delete_busy(
         hub.breathe().await;
     }
     hub.backend.hold_prepare(false);
-    for _ in 0..4000 {
-        if deleting.is_finished() {
-            break;
-        }
-        tick(hub).await;
-    }
+    hub.deletion_over(space, &deleting).await;
     deleting.await.unwrap()
 }
 
@@ -271,12 +262,7 @@ async fn an_environment_stored_while_a_deletion_waits_has_its_row() {
     hub.fake.allow_stops_of(run.id);
     hub.fake
         .end_run(run.id, openseat_types::spec::RunEnd::Failed, None);
-    for _ in 0..4000 {
-        if deleting.is_finished() {
-            break;
-        }
-        tick(&hub).await;
-    }
+    hub.deletion_over(space.id, &deleting).await;
     let deleted = deleting.await.unwrap().unwrap();
     assert!(hub.store.space(space.id).await.unwrap().is_none());
     assert_eq!(deleted.waiting, 1, "{deleted:?}");
