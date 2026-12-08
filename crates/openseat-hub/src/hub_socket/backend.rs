@@ -240,6 +240,10 @@ impl DynBackend for SocketBackend {
         self.inner.runtime_test()
     }
 
+    fn start_record_lasts(&self) -> bool {
+        self.inner.start_record_lasts()
+    }
+
     fn stop_run<'a>(&'a self, run: &'a RunRef, grace: Duration) -> BoxFuture<'a, Result<()>> {
         self.inner.stop_run(run, grace)
     }

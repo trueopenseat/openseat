@@ -992,9 +992,8 @@ impl PodmanBackend {
         }
         // A refusal that stands is one made before anything was started
         // (C148(1)): the run waits for the backend, and is not lost.
-        // One start is the test of the refusal (C149(1)); while the
-        // sources are untried, one start at a time (C150(3)).
-        let test = self.start_gate().await?;
+        // One start is the test of the refusal (C149(1)).
+        let mut test = self.refusal_gate()?;
         self.may_start(live, spec.space_id).await?;
         let name = container_name(&spec.instance_id);
         match live.client.inspect(&name).await {
@@ -1052,7 +1051,7 @@ impl PodmanBackend {
         let bytes = serde_json::to_vec(&note).expect("a note is JSON");
         self.note_file(spec.run_id, NOTE, bytes).await?;
         let made = self
-            .make_run(live, spec, uid, host, &found_image, test.as_ref())
+            .make_run(live, spec, uid, host, &found_image, &mut test)
             .await;
         match made {
             Ok(()) => {
@@ -1141,9 +1140,6 @@ impl PodmanBackend {
         }
     }
 
-    /// Makes what the run needs and starts its container. On a failure,
-    /// the error and the container's id if one was made: the caller
-    /// removes everything.
     /// Removes what an earlier try of the run left (C150(1)): the run's
     /// note names another start than this one, as after a test start
     /// that no source of liveness saw and whose removal failed, or was
@@ -1153,8 +1149,10 @@ impl PodmanBackend {
     ///
     /// A container of the earlier start that still runs, or that is not
     /// the run's, is never touched: the id is in use, as before. A
-    /// removal that fails is answered as busy, before this start made
-    /// anything: the Hub asks again, and the run is not lost for it.
+    /// removal that fails is answered as busy with what an earlier try
+    /// left ([`crate::error::busy_with_earlier_try`]), before this start
+    /// made anything: the Hub asks again, and when it has asked for its
+    /// whole busy time, the run waits again and is not lost (C151(5)).
     async fn remove_earlier_try(&self, live: &Live, spec: &RunSpec, left: &RunNote) -> Result<()> {
         if left.instance == spec.instance_id {
             return Err(super::id_in_use(&spec.instance_id));
@@ -1169,7 +1167,7 @@ impl PodmanBackend {
             }
             Err(e) => {
                 return Err(crate::error::busy(
-                    "run",
+                    crate::error::EARLIER_TRY,
                     format!(
                         "what an earlier start of the run left cannot be looked up yet: {}",
                         self.api_error("the container", &e).message
@@ -1191,7 +1189,7 @@ impl PodmanBackend {
                 Ok(())
             }
             Err(e) => Err(crate::error::busy(
-                "run",
+                crate::error::EARLIER_TRY,
                 format!(
                     "what an earlier start of the run left cannot be removed yet: {}",
                     e.message
@@ -1200,14 +1198,19 @@ impl PodmanBackend {
         }
     }
 
-    async fn make_run(
-        &self,
+    /// Makes what the run needs and starts its container. On a failure,
+    /// the error and the container's id if one was made: the caller
+    /// removes everything. `test` is the guard of a start that is the
+    /// test of a refusal; one taken at the gate before the container's
+    /// start is left in it, for as long as the caller's start lasts.
+    async fn make_run<'a>(
+        &'a self,
         live: &Live,
         spec: &RunSpec,
         uid: u32,
         host: u32,
         found_image: &api::ImageInspect,
-        test: Option<&super::TestGuard<'_>>,
+        test: &mut Option<super::TestGuard<'a>>,
     ) -> std::result::Result<(), (Error, Option<String>)> {
         let fail = |e: Error| (e, None);
         let run = spec.run_id.to_string();
@@ -1351,6 +1354,10 @@ impl PodmanBackend {
                 ));
             }
             self.not_removing(spec.space_id)?;
+            // While the sources are untried, one container at a time is
+            // started and tested (C150(3), C151(1)).
+            *test = self.test_turn(test.take()).await?;
+            let test = test.as_ref();
             live.client
                 .start(&created.id)
                 .await

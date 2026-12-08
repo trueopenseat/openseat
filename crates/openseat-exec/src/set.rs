@@ -1430,6 +1430,13 @@ impl Backends {
         Ok(self.of_run(run).await?.backend.run_was_started(run).await)
     }
 
+    /// Whether the record of the run's start on its backend lasts
+    /// ([`crate::backend::Backend::start_record_lasts`]). Refused as the
+    /// other operations on a run are.
+    pub async fn start_record_lasts(&self, run: &RunRef) -> Result<bool> {
+        Ok(self.of_run(run).await?.backend.start_record_lasts())
+    }
+
     /// Finishes a run that ended: its output taken over or removed, and
     /// its trees removed. It changes what the backend holds, so it is a
     /// step the work gate is asked about: a Hub that may not work takes no

@@ -880,6 +880,8 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
         "retry_runtime" => answer(set.retry_runtime(route.named).await),
         // Asked by the backend's name, of a backend that refuses (C149(1)).
         "runtime_test" => answer(set.runtime_test(route.named)),
+        // Asked of the backend of a run found gone (C151(3)).
+        "start_record_lasts" => answer(set.start_record_lasts(&run).await),
         other => panic!(
             "the operation `{other}` of the backend interface is not driven through `Backends`: \
              route it in `set.rs` and add it here"
