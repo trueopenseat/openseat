@@ -2196,6 +2196,18 @@ packaged unit hides `/proc`, the signal and the cgroup scope alike;
 remove it, or give the unit back the packaged settings. `openseat-hub containers setup --print` prints what the
 set-up should be.
 
+When the Hub finds that it sees no source of liveness only after it
+started, at the first container it starts, the backend refuses its
+runtime from then on. A run shown as `queued` with this code waits for
+that: nothing is wrong with the run, and it starts, with no attempt
+used, when the refusal has ended. A deployment or a rollback of a
+document fails with this code at once; deploy again when the refusal
+has ended. The refusal ends when a source sees a container of the Hub's:
+the Hub tries again by itself, at once and then at most every 5 minutes,
+and lets one start through as the test each time. Correct the unit's
+settings and restart the Hub; `docs/podman.md` says more under "A
+refusal of the runtime after the start".
+
 At the start of an instance with an allowed network, the same code
 refuses the start when the address rules in force miss an address of the
 host or a metadata address, when an allow list on the way opens what

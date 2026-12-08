@@ -632,6 +632,10 @@ impl Backend for ProcessBackend {
         Ok(())
     }
 
+    fn runtime_test(&self) -> bool {
+        false
+    }
+
     async fn stop_run(&self, run: &RunRef, grace: Duration) -> Result<()> {
         let dir = self.layout.run_run_dir(&run.instance_id);
         if let Some(state) = read_json::<RunStateFile>(&dir.join(RUN_STATE_FILE))

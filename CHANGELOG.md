@@ -8013,9 +8013,9 @@ point; these are the ones of the lease and the work gate.
   the space's move cannot be read tells the owner the space, that the
   note cannot be read and that nothing was started; the path and the
   reason are in the Hub's log. The refusal is marked as made before
-  anything, so a run is tried again under the job's retries and an
-  instance's start is no crash. The operator's move commands still name
-  the path.
+  anything, so a run is tried again under the job's retries, with an
+  attempt used, and an instance's start is no crash. The operator's
+  move commands still name the path.
 
 ### Stage 4, piece 4.3-L: the keep tag is decided under the image's lock (C148(3))
 
@@ -8043,17 +8043,19 @@ point; these are the ones of the lease and the work gate.
   given up and counted as a unit of unknown state of its space, and an
   instance's start counted as the application ending at its start.
 - The Hub holds every waiting run on a backend that refuses its
-  runtime, the first attempt as much as a retry, until the backend is
-  established again; the log names each run so held once, with the
-  refusal, at the level an operator reads.
+  runtime, the first attempt as much as a retry, while the refusal
+  stands; the log names each run so held once, with the refusal, at the
+  level an operator reads. (C149 changed when the refusal ends, and
+  which runs are held; see its section.)
 - The Hub looks every 30 seconds whether a backend refuses its runtime,
   and while it does, has the kind try the refusal again at once, and
   then after 10 seconds, doubled each time up to 5 minutes
   (`Backend::retry_runtime`, a new operation of the backend interface):
   the `podman` kind tests its sources of liveness on a running instance
-  of the Hub's, or leaves them untried for the next start, and starts
-  no probe and touches nothing that runs. Before, the refusal stood
-  until the Hub restarted.
+  of the Hub's, and starts no probe and touches nothing that runs.
+  Before, the refusal stood until the Hub restarted. With nothing
+  running, this round left the sources untried for the next start, so a
+  try withdrew the refusal without a test; C149 changed that.
 
 ### Stage 4, piece 4.3-L: the `podman` job is required (C145(6))
 
@@ -8465,3 +8467,69 @@ point; these are the ones of the lease and the work gate.
   the copy's, left by both settlings; a copy in place with its other name
   left, settled by a rerun and by a Hub; in the store, the id in the mark,
   the two causes of a link not made, and the removal by digest.
+
+### Stage 4, piece 4.3-L: a refusal of the runtime ends only by a start that is seen (C149)
+
+After the review of the C148 round.
+
+- A refusal of the runtime of a `podman` backend now ends only when a
+  source of liveness sees a container of this Hub's that runs, or when
+  the Hub is started again. Before, a try of the refusal with nothing
+  running withdrew it without a test: every held run was then started,
+  stopped when its container was not seen, ended with
+  `backend.runtime_refused` and charged an attempt, at each try. A job
+  with no retries failed at the first try.
+- A try with nothing running leaves the refusal and lets exactly one
+  start through as the test (`Backend::runtime_test`, a new operation of
+  the backend interface, says that the kind offers it). A test start
+  that a source sees ends the refusal. One that no source sees is
+  stopped; the refusal stands until the next try; a run waits again with
+  its attempt unused, and an instance's container is removed and its
+  start is no crash. A test whose container ended before it could be
+  tested decides nothing, and the next start is the test. A new
+  establishment that finds nothing running to test leaves the refusal
+  too.
+- A try with a run of the Hub's running tests the sources on it, as it
+  did on a running instance.
+- A run whose start the kind refuses as not started, though the Hub had
+  chosen it before it knew of the refusal, goes back to `queued` and
+  uses no attempt. Before, it ended with the refusal, and a job with no
+  retries had failed.
+- A start whose container starts after another start stored that no
+  source sees is stopped too. Before, its container was left running
+  under the refused runtime, and each later try tested on it and failed.
+- An instance's start that the check after the start refuses has its
+  container removed and is answered as a refusal that left nothing
+  started. Before, the dispatcher counted it as the application ending
+  at its start.
+- A render of a deployment or of a rollback is no longer held while its
+  backend refuses its runtime (this takes back a part of the C148
+  round): it is refused at once, and the deployment or rollback fails
+  with `backend.runtime_refused`. Held, it gave its owner no sign, had
+  no bound and kept the space's other changes waiting.
+- A run that is held is shown as waiting: the run of the API is `queued`
+  with the reason `backend.runtime_refused` and a sentence that names
+  the refusal. Nothing of it is stored; the reason goes when the run
+  starts. A job's queue keeps its usual bound during the wait.
+- The keep tag: the count of removals is raised when the runtime has
+  answered the removal, under the image's lock, not before the removal
+  is asked for; a start that looked at its image while the removal was
+  under way now looks again. The order in which starts chose an image
+  only grows. The lock's entry of an image is kept while a start holds
+  the lock, also when the runtime's list did not name the image.
+- The removal of a space and the look whether its data is empty no
+  longer tell the path of a move note that cannot be read, nor the path
+  of a readable note; the path is in the Hub's log.
+- The Hub's timer asks through `Backends::retry_runtime`. Its test runs
+  on the test clock (`tokio`'s `test-util`, for the Hub's tests only).
+- Tests changed because what they stated is no longer true: the fake
+  backend's refusal no longer ends at `establish` or at `retry_runtime`,
+  so the tests of the runner and of the dispatcher end it by a test
+  start that is seen; `an_unreadable_note_is_named_and_never_read_as_nothing_changed`
+  no longer expects the note's path from the look whether a space's
+  data is empty. New tests: the hold over several tries with a job of
+  no retries, the test start that is not seen (a run, an instance, a
+  render), the first attempt refused after it was chosen, the start that
+  finds the refusal stored, the try on what runs, one test start at a
+  time, the three cases of the keep tag, and the held run as the API
+  shows it.

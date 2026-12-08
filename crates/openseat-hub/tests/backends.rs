@@ -1579,3 +1579,55 @@ fn the_api_gates_each_work_by_its_own_column() {
         asked.body
     );
 }
+
+/// [C149(4)] A run that waits because its backend refuses its runtime is
+/// shown as waiting, with the refusal as the reason of its wait, where its
+/// owner sees the run: the run of the API is `queued` with the reason
+/// `backend.runtime_refused` and a sentence that names the refusal. The
+/// reason is not stored, and goes when the run starts: once a start let
+/// through as the test is seen, the run ends with no reason. Mutation
+/// caught: the held run shown as a plain `queued` run.
+#[test]
+fn a_run_held_by_a_refusal_of_the_runtime_is_shown_as_waiting_with_the_reason() {
+    let dir = temp();
+    let fakes = Fakes::new();
+    let hub = Hub::start(dir.path(), &fakes, false, "");
+    let token = hub.token();
+    let space = hub.space("job", "script-bash", None);
+    hub.deploy(space.id, &script(&project("job", "script-bash")))
+        .unwrap();
+    fakes
+        .a
+        .set_runtime_refusal(Some("no source of liveness sees the containers"));
+    let run = hub
+        .on(hub.app.deployer.request_run(space.id, Some(hub.user)))
+        .unwrap();
+    let path = format!("/api/v1/runs/{}", run.id);
+    hub.until("the held run to be shown as waiting", |hub| {
+        hub.api(&token, "GET", &path, None).body["reason"] == "backend.runtime_refused"
+    });
+    let shown = hub.api(&token, "GET", &path, None);
+    assert_eq!(shown.status, 200, "{}", shown.body);
+    assert_eq!(shown.body["state"], "queued", "{}", shown.body);
+    let message = shown.body["message"].as_str().unwrap_or_default();
+    assert!(message.contains("the run waits"), "{message}");
+    assert!(
+        message.contains("no source of liveness sees the containers"),
+        "{message}"
+    );
+    assert!(!has(&fakes.a, |c| matches!(c, Call::StartRun { .. })));
+    // Nothing of the wait is stored with the run.
+    let stored = hub.on(hub.app.deployer.run(run.id)).unwrap();
+    assert_eq!(stored.reason, None, "{stored:?}");
+
+    // The test start is seen: the run runs, and ends with no reason.
+    fakes.a.set_runtime_sees(true);
+    hub.on(openseat_exec::Backend::retry_runtime(&fakes.a))
+        .unwrap();
+    hub.until("the run to end", |hub| {
+        hub.api(&token, "GET", &path, None).body["state"] == "succeeded"
+    });
+    let ended = hub.api(&token, "GET", &path, None);
+    assert!(ended.body["reason"].is_null(), "{}", ended.body);
+    hub.stop();
+}

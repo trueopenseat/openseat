@@ -502,27 +502,54 @@ conmon process or cgroup Podman does not name yet is asked again for up
 to 5 seconds; a look at it that fails then decides nothing, and the
 start after it tries them. A source that does not see the probe is not used. With no source left the kind is
 refused, and the note names the unit settings that hide them
-(`ProtectProc=`, `PrivatePIDs=`, `ProtectControlGroups=`). The refusal
-stands until the backend is established again, at the next start of the
-Hub, or until the kind tries it again and its sources see: the Hub looks
-every 30 seconds whether a backend refuses its runtime, and while it
-does, has the kind try again at once, and after 10 seconds, doubled
-each time up to 5 minutes (C146(4), C148(2)). The kind tests the
-sources on a running instance of this Hub's, or, with none running,
-leaves them untried for the next start, whose container is stopped as
-above if they still see nothing; it starts no probe and touches nothing
-that runs. The Hub's log says when a backend begins to refuse, with the
-reason, and when it no longer does. A run whose container had started
-before the refusal has run: the kind stops it and keeps what it made,
-and the Hub records the run with `backend.runtime_refused`, not lost,
-removes it, and tries it again under the job's `retries`. While the
-refusal stands, nothing is started on that backend, and what the kind
-refuses on that ground was refused before anything was made, and says
-so (C148(1)): a run, the first attempt as much as a retry, waits,
-queued, until the backend is established again, and the Hub's log
-names each run that waits, once, with the refusal (C148(2)); a refused
-start of an instance does not count as the application ending at its
-start. The packaged
+(`ProtectProc=`, `PrivatePIDs=`, `ProtectControlGroups=`).
+
+**A refusal of the runtime after the start (C146(4), C148, C149).** A
+refusal that a start found stands until a source of liveness sees a
+container of this Hub's that runs, or until the Hub is started again.
+Nothing else ends it: not a new establishment, and not a try that found
+nothing to test. A run whose container had started when the refusal was
+found has run: the kind stops it and keeps what it made, and the Hub
+records the run with `backend.runtime_refused`, not lost, removes it,
+and tries it again under the job's `retries`, with one attempt used. A
+start whose container starts just after another start found the refusal
+is under it too: its container is stopped in the same way, so nothing is
+left running under a refused runtime.
+
+The Hub looks every 30 seconds whether a backend refuses its runtime.
+While it does, it has the kind try the refusal again at once, then after
+10 seconds, doubled each time up to 5 minutes. A try starts no probe and
+touches nothing that runs. When an instance or a run of this Hub's runs,
+the kind tests the sources on it: the refusal ends if one sees it, and
+stands if none does. When nothing of the Hub's runs, the try proves
+nothing, and the refusal stands; the kind then lets exactly one start
+through as the test, and refuses every other start meanwhile. If a
+source sees the test start, the refusal ends and the start goes on. If
+none sees it, its container is stopped, the refusal stands until the
+next try, and the start counts as not started: a run waits again with
+its attempt unused, and an instance's container is removed and its start
+is no crash. A test start whose container ended before it could be
+tested decides nothing, and the next start is the test. The Hub's log
+says when a backend begins to refuse, with the reason, and when it no
+longer does.
+
+While the refusal stands, what the kind refuses on that ground left
+nothing started, and says so. A run by a schedule, by the API, or a
+retry waits, queued, the first attempt as much as a retry, and uses no
+attempt, also when the kind refused it just after the Hub had chosen it.
+The Hub's log names each run that waits, once, with the refusal. Where
+the run is shown (`openseat runs show`, the run of the API), it is `queued`
+with the reason `backend.runtime_refused` and a sentence that names the
+refusal; the reason goes when the run starts. A job's queue keeps its
+usual bound during the wait: with `concurrency = "queue"` or `"allow"`,
+requests beyond `limits.run_queue` are refused with `run.queue_full`
+until the refusal has ended, and all the runs that waited start then. A
+render of a deployment or of a rollback is not held: it is refused at
+once, and the deployment or the rollback fails with
+`backend.runtime_refused`, as the candidate of a service does; it is
+not tried again. Such a render may be the test start, and fails the
+same way when no source sees it. A refused start of an instance does
+not count as the application ending at its start. The packaged
 unit keeps `ProtectProc=invisible`: the signal and the cgroup scope
 still see. It also gives the Hub write access to the kind's two roots
 (`ReadWritePaths=-/run/openseat-ctr -/var/lib/openseat-podman`, each
@@ -742,7 +769,10 @@ from the reference.
     tag removed after the start's look is seen, and added again, and the
     housekeeping leaves the tag of an image a start holds, or chose after
     the housekeeping read the ids needed, for its next pass (C148(3)).
-    Starts share the lock; the lock of an image that is gone is dropped.
+    A removal counts once the runtime has answered it, so a start whose
+    look was answered while the removal was under way looks again
+    (C149(5)). Starts share the lock; the lock of an image that is gone
+    is dropped once no start holds it.
     At most one tag call for an image runs at a time, and a start of
     another image does not wait for it. A tag that cannot be added fails the start, the run or the build
     with `backend.runtime_unavailable` before anything is made, which the
@@ -1259,10 +1289,13 @@ the space and the state; the path of the note or of the neutral form
 is in the Hub's log (C147(3)). So it is for a note that cannot be
 read: the owner is told that the note of the space's move cannot be
 read and that nothing was started; the path and the reason are in the
-Hub's log (C148(4)). These refusals, and a keep tag that
+Hub's log (C148(4)). The removal of a space, and the look whether its
+data is empty that a deletion makes, are refused in the same words,
+without a path (C149(6)); the steps of a move, which the operator asks
+for, name the note's path. These refusals, and a keep tag that
 cannot be added (C141(1)), come before anything is made, and say so
 (C147(1)): the Hub tries such a run again under the job's `retries`,
-with no unit of unknown state, and a refused start of an instance does
+with one attempt used and no unit of unknown state, and a refused start of an instance does
 not count as the application ending at its start (no crash loop, and a
 deployment's candidate fails with the refusal's own code). A start, a run, a build or a preparation is registered
 before it looks, under the lock a move's operation takes its hold with,

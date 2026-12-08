@@ -987,12 +987,8 @@ impl PodmanBackend {
     async fn start_run_inner(&self, live: &Live, spec: &RunSpec, image: &str) -> Result<()> {
         // A refusal that stands is one made before anything was started
         // (C148(1)): the run waits for the backend, and is not lost.
-        if lock(&self.state).sources.is_some_and(|s| s.none()) {
-            return Err(crate::error::mark_not_started(Error::new(
-                ErrorCode::BackendRuntimeRefused,
-                super::SOURCES_NONE,
-            )));
-        }
+        // One start is the test of the refusal (C149(1)).
+        let test = self.start_gate()?;
         self.may_start(live, spec.space_id).await?;
         let name = container_name(&spec.instance_id);
         match live.client.inspect(&name).await {
@@ -1050,7 +1046,9 @@ impl PodmanBackend {
         };
         let bytes = serde_json::to_vec(&note).expect("a note is JSON");
         self.note_file(spec.run_id, NOTE, bytes).await?;
-        let made = self.make_run(live, spec, uid, host, &found_image).await;
+        let made = self
+            .make_run(live, spec, uid, host, &found_image, test.as_ref())
+            .await;
         match made {
             Ok(()) => {
                 lock(&self.lifetimes)
@@ -1148,6 +1146,7 @@ impl PodmanBackend {
         uid: u32,
         host: u32,
         found_image: &api::ImageInspect,
+        test: Option<&super::TestGuard<'_>>,
     ) -> std::result::Result<(), (Error, Option<String>)> {
         let fail = |e: Error| (e, None);
         let run = spec.run_id.to_string();
@@ -1295,11 +1294,20 @@ impl PodmanBackend {
                 .start(&created.id)
                 .await
                 .map_err(|e| self.api_error("the run's container was not started", &e))?;
-            match self.after_start(live, &plan.name, &created.id).await? {
+            match self
+                .after_start(live, &plan.name, &created.id, test)
+                .await?
+            {
                 None => Ok(()),
                 // The container started, and the check after the start
                 // refused the runtime: marked here, it is stopped by the
                 // caller, which drops the mark if it cannot (C146(4)).
+                // The test of a refusal that stands has its own mark: it
+                // uses no attempt of its run (C149(1)).
+                Some(refusal) if test.is_some() => Err(crate::error::mark_test_refused(
+                    refusal,
+                    &self.settings.name,
+                )),
                 Some(refusal) => Err(crate::error::mark_started_refused(
                     refusal,
                     &self.settings.name,

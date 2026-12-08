@@ -1772,9 +1772,9 @@ impl Backends {
         all
     }
 
-    /// Why the backend `name` refuses the runtime of every run until it is
-    /// established again ([`crate::Backend::runtime_refusal`]). Refused
-    /// for a backend that is not configured.
+    /// Why the backend `name` refuses the runtime of every start until its
+    /// check sees one ([`crate::Backend::runtime_refusal`]). Refused for a
+    /// backend that is not configured.
     pub fn runtime_refusal(&self, name: &str) -> Result<Option<String>> {
         Ok(self.named(name)?.backend.runtime_refusal())
     }
@@ -1784,6 +1784,14 @@ impl Backends {
     /// backend that is not configured.
     pub async fn retry_runtime(&self, name: &str) -> Result<()> {
         self.named(name)?.backend.retry_runtime().await
+    }
+
+    /// Whether the backend `name`, while it refuses its runtime, lets the
+    /// next start through as the test of the refusal
+    /// ([`crate::Backend::runtime_test`], C149(1)). Refused for a backend
+    /// that is not configured.
+    pub fn runtime_test(&self, name: &str) -> Result<bool> {
+        Ok(self.named(name)?.backend.runtime_test())
     }
 
     /// Has every backend establish its protections.

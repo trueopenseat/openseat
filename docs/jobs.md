@@ -273,6 +273,13 @@ whose value is whole, such as `2.0`, may arrive as an integer.
     refused with `run.queue_full`.
 *   `allow`: runs overlap, up to `limits.runs_per_space`; further ones wait.
 
+A run can also wait because its backend refuses its runtime
+([podman.md](./podman.md)). It is then shown as `queued` with the reason
+`backend.runtime_refused`, uses no attempt, and starts when the refusal
+has ended. The bounds above hold meanwhile: with `queue` or `allow`,
+requests beyond `limits.run_queue` are refused with `run.queue_full`
+until then.
+
 The render of a deployment or of a rollback does not follow `concurrency`:
 it is not refused and does not wait behind the space's other runs. It does
 wait for one of the server's `limits.concurrent_runs` places.
