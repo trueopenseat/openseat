@@ -107,6 +107,10 @@ enum AdminCommand {
     /// configured reference resolves to now, and each older id stored
     /// versions still need, with how many versions and spaces are on it.
     Images,
+    /// The nodes of the cluster: each start of a node's Hub that is not
+    /// ended, and those that ended within a day. An installation with one
+    /// node lists that node.
+    Nodes,
     /// Show a rebuild, or cancel it after the deployment under way.
     Rebuilds {
         id: RebuildId,
@@ -1024,6 +1028,58 @@ fn images(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// `admin nodes` (stage 5, piece 5.2a2).
+fn nodes(ctx: &Ctx) -> Result<()> {
+    let client = ctx.client()?;
+    let answer = client.nodes()?;
+    ctx.out.emit(&answer, || {
+        let rows: Vec<Vec<String>> = answer
+            .nodes
+            .iter()
+            .map(|node| {
+                let state = match node.ended {
+                    Some(why) => format!("{} ({})", node.state.as_str(), why.as_str()),
+                    None => node.state.as_str().to_owned(),
+                };
+                let name = if node.this {
+                    format!("{} *", output::clean(&node.name))
+                } else {
+                    output::clean(&node.name)
+                };
+                vec![
+                    name,
+                    state,
+                    output::clean(&node.id),
+                    node.pid.to_string(),
+                    node.heartbeat_age_ms
+                        .map_or_else(|| "-".to_owned(), |ms| format!("{}s", ms / 1000)),
+                    output::clean(&node.release),
+                    output::clean(&node.platform),
+                    node.started_at.to_string(),
+                ]
+            })
+            .collect();
+        table(
+            &[
+                "NODE",
+                "STATE",
+                "ID",
+                "PID",
+                "HEARTBEAT",
+                "RELEASE",
+                "PLATFORM",
+                "STARTED",
+            ],
+            &rows,
+        );
+        println!(
+            "`*` marks the node that answered. HEARTBEAT is the age of the node's last \
+             heartbeat by the database's clock."
+        );
+    });
+    Ok(())
+}
+
 /// `admin rebuild`: starts a rebuild and follows it to its end, printing
 /// each space as it ends.
 fn rebuild(ctx: &Ctx, request: RebuildRequest, no_wait: bool) -> Result<()> {
@@ -1268,6 +1324,7 @@ pub fn run(ctx: &Ctx, args: AdminArgs) -> Result<()> {
             no_wait,
         ),
         AdminCommand::Images => images(ctx),
+        AdminCommand::Nodes => nodes(ctx),
         AdminCommand::Rebuilds { id, cancel } => show_rebuild(ctx, id, cancel),
         AdminCommand::Tokens { command } => {
             let client = ctx.client()?;

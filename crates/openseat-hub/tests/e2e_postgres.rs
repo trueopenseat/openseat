@@ -1,5 +1,6 @@
-//! A Hub on PostgreSQL (stage 5, piece 5.1-C2): the `hub` lease between
-//! two Hubs and the commands that write (C44), a Hub cut off from its
+//! A Hub on PostgreSQL (stage 5, piece 5.1-C2, and since piece 5.2a2 as
+//! a member of its database): two Hubs on one database, the `hub` lease
+//! of the commands that write (C44), a Hub cut off from its
 //! database, a database that stops for a while, and what an instance's
 //! environment holds.
 //!
@@ -17,6 +18,7 @@
 mod common;
 
 use common::*;
+use openseat_store::model::{EndedWhy, MemberState};
 use openseat_store::testing_postgres::{self as pg, TestDatabase, TestServer};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -229,20 +231,104 @@ fn pump(mut from: TcpStream, mut to: TcpStream, mode: &AtomicU8) {
 }
 
 // ---------------------------------------------------------------------
-// The lease (C44).
+// The members (piece 5.2a2), and the lease of the commands (C44).
 
-/// [5.1-C2] A second Hub waits while the first runs and refuses after
-/// 35 s with `storage.database_in_use`; one stopped cleanly and started
-/// again starts at once.
+/// Gives the Hub the node name `name`.
+fn named(hub: Hub, name: &str) -> Hub {
+    let path = hub.config_path();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("[node]\nname = \"{name}\"\n\n{text}")).unwrap();
+    hub
+}
+
+/// The members as the database has them, the oldest first.
+fn members(db: &TestDatabase) -> Vec<openseat_store::model::Member> {
+    use openseat_store::repo::MemberRepo;
+    on_database(db, async |store| {
+        let mut rows: Vec<_> = store
+            .members()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(member, _)| member)
+            .collect();
+        rows.sort_by_key(|member| member.created_at);
+        rows
+    })
+}
+
+/// The members that are not ended.
+fn live_members(db: &TestDatabase) -> Vec<openseat_store::model::Member> {
+    members(db)
+        .into_iter()
+        .filter(|member| !member.state.is_ended())
+        .collect()
+}
+
+/// Runs one statement on the database as its administrator, with `id`
+/// as its parameter.
+fn sql(db: &TestDatabase, statement: &str, id: &str) {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        use sqlx::Connection;
+                        let mut conn = db.admin().await;
+                        sqlx::query(statement)
+                            .bind(id)
+                            .execute(&mut conn)
+                            .await
+                            .unwrap();
+                        let _ = conn.close().await;
+                    })
+            })
+            .join()
+            .unwrap()
+    })
+}
+
+/// Ends the member `id` as the janitor of piece 5.2a3 ends a member
+/// whose heartbeat stopped.
+fn declare_gone(db: &TestDatabase, id: &str) {
+    sql(
+        db,
+        "UPDATE nodes SET state = 'gone', ended_why = 'silent', \
+         ended_at = (extract(epoch from clock_timestamp()) * 1000)::bigint, \
+         last_beat_at = (SELECT beat_at FROM node_beats WHERE node_id = $1) \
+         WHERE id = $1",
+        id,
+    );
+}
+
+/// [5.2a2, C90] In a build without `cluster-preview`: a second Hub of
+/// another name on the same database waits 35 s and stops with
+/// `storage.database_in_use` naming the first; no row of it is left that
+/// is not ended; the first serves throughout. After a clean stop of the
+/// first the second starts at once. In a build with the feature the
+/// second joins beside the first.
 #[test]
-fn a_second_hub_waits_for_the_lease_then_refuses_and_a_clean_stop_frees_it_at_once() {
-    let Some(server) = server("a_second_hub_waits_for_the_lease") else {
+fn a_second_hub_of_another_name_waits_then_refuses_and_a_clean_stop_lets_it_in_at_once() {
+    let Some(server) = server("a_second_hub_of_another_name_waits") else {
         return;
     };
     let db = fresh(server);
-    let mut first = hub_on(&db, server.port, "");
+    let mut first = named(hub_on(&db, server.port, ""), "a");
     first.start();
-    let mut second = hub_on(&db, server.port, "");
+    let mut second = named(hub_on(&db, server.port, ""), "b");
+    if cfg!(feature = "cluster-preview") {
+        second.start();
+        let live = live_members(&db);
+        assert_eq!(live.len(), 2, "{live:?}");
+        assert!(
+            live.iter().all(|m| m.state == MemberState::Active),
+            "{live:?}"
+        );
+        return;
+    }
     let started = Instant::now();
     second.launch();
     let status = second
@@ -255,39 +341,294 @@ fn a_second_hub_waits_for_the_lease_then_refuses_and_a_clean_stop_frees_it_at_on
     assert!(waited < Duration::from_secs(40), "{waited:?}");
     let log = second.log();
     assert!(log.contains("storage.database_in_use"), "{log}");
-    assert!(log.contains("hub pid"), "the holder is named: {log}");
+    assert!(log.contains("`a`"), "the first is named: {log}");
+    assert!(log.contains("pid"), "its process is named: {log}");
+    // No row of the second is left that is not ended.
+    let live = live_members(&db);
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert_eq!(live[0].name, "a");
+    assert_eq!(live[0].state, MemberState::Active);
     // The first went on serving throughout.
     assert_eq!(ready(&first), 200);
 
     first.stop();
+    let left = members(&db);
+    assert_eq!(left[0].state, MemberState::Left, "{left:?}");
+    assert_eq!(left[0].ended_why, Some(EndedWhy::Stopped), "{left:?}");
     let started = Instant::now();
     second.start();
-    // Well under the 30 s a lease that was not given up would hold.
     assert!(
         started.elapsed() < Duration::from_secs(20),
-        "after a clean stop the lease is free at once: {:?}",
+        "after a clean stop the database is free at once: {:?}",
         started.elapsed()
     );
 }
 
-/// [5.1-C2] A Hub killed with `SIGKILL` and started again within 30 s
-/// starts once the old lease has run out, and not before.
+/// After a start that succeeded an earlier Hub with the run `run` under
+/// way: the job's process was not stopped and writes on. Where the
+/// backend takes up the runs of an earlier Hub (`systemd`, `podman`), the
+/// run ends `succeeded`. The `process` backend, for tests only, cannot
+/// find a process of an earlier Hub and records the run `lost`, as it
+/// did before this piece; the job itself goes on until the gate.
+fn ends_well_where_a_start_takes_runs_up(
+    hub: &Hub,
+    token: &str,
+    run: &str,
+    ticks: &Path,
+    gate: &Path,
+) {
+    let at = lines(ticks);
+    assert!(
+        until(Duration::from_secs(10), || lines(ticks) > at).is_some(),
+        "the job was stopped by the start: {}",
+        hub.log()
+    );
+    std::fs::write(gate, "").unwrap();
+    if test_backend() == TestBackend::Process {
+        return;
+    }
+    assert!(
+        until(Duration::from_secs(60), || run_state(hub, token, run)
+            == "succeeded")
+        .is_some(),
+        "the run is {}: {}",
+        run_state(hub, token, run),
+        hub.log()
+    );
+}
+
+/// [5.2a2, C93] A Hub killed with `SIGKILL` and started again within the
+/// boot is `active` within 10 s, without waiting for anyone: the lock in
+/// its runtime directory proves that the earlier process has ended. The
+/// earlier row is `gone` with `succeeded`; the job that ran goes on
+/// writing lines throughout and ends `succeeded`. Killed, a Hub leaves
+/// its row as it was. (Until piece 5.2a2 the start waited for the old
+/// `hub` lease to run out.)
 #[test]
-fn a_hub_killed_and_started_again_waits_for_its_old_lease_to_run_out() {
+fn a_hub_killed_and_started_again_succeeds_its_earlier_row_within_ten_seconds() {
     let Some(server) = server("a_hub_killed_and_started_again") else {
         return;
     };
     let db = fresh(server);
     let mut hub = hub_on(&db, server.port, "");
-    hub.start();
+    let token = admin(&mut hub);
+    let ticks = hub.dir.path().join("ticks");
+    let gate = hub.dir.path().join("gate");
+    ticking_job(&hub, "ticking", &ticks, &gate);
+    let run = run_job(&hub, &token, "ticking");
+    assert!(
+        until(Duration::from_secs(60), || lines(&ticks) > 0).is_some(),
+        "the job runs"
+    );
+    let before = live_members(&db);
+    assert_eq!(before.len(), 1, "{before:?}");
     hub.kill();
+    // Killed, it leaves its row as it was.
+    assert_eq!(live_members(&db), before);
+    let at_kill = lines(&ticks);
     let started = Instant::now();
     hub.start();
     let waited = started.elapsed();
-    // Renewed at most 10 s before the kill, for 30 s.
-    assert!(waited >= Duration::from_secs(15), "{waited:?}");
-    // The rest of the 30 s, and the start itself (C58(5)).
-    assert!(waited < Duration::from_secs(40), "{waited:?}");
+    assert!(waited < Duration::from_secs(10), "{waited:?}");
+    let rows = members(&db);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].id, before[0].id);
+    assert_eq!(rows[0].state, MemberState::Gone, "{rows:?}");
+    assert_eq!(rows[0].ended_why, Some(EndedWhy::Succeeded), "{rows:?}");
+    assert_eq!(rows[1].state, MemberState::Active, "{rows:?}");
+    assert_eq!(rows[1].name, rows[0].name);
+    // The job wrote lines throughout.
+    assert!(lines(&ticks) > at_kill, "the job was stopped");
+    ends_well_where_a_start_takes_runs_up(&hub, &token, &run, &ticks, &gate);
+}
+
+/// [5.2a2, C111] A Hub stopped by the stop signal with a job running
+/// leaves its row `left` as `stopped_running`; with nothing running, as
+/// `stopped`. Started again after either stop, it succeeds the row at
+/// once and the job ends `succeeded`.
+#[test]
+fn a_stopped_hub_leaves_its_row_as_stopped_or_stopped_running_and_the_next_start_takes_over() {
+    let Some(server) = server("a_stopped_hub_leaves_its_row") else {
+        return;
+    };
+    let db = fresh(server);
+    let mut hub = hub_on(&db, server.port, "");
+    let token = admin(&mut hub);
+    // Nothing runs.
+    hub.stop();
+    let rows = members(&db);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].state, MemberState::Left, "{rows:?}");
+    assert_eq!(rows[0].ended_why, Some(EndedWhy::Stopped), "{rows:?}");
+    let started = Instant::now();
+    hub.start();
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    // A job runs.
+    let ticks = hub.dir.path().join("ticks");
+    let gate = hub.dir.path().join("gate");
+    ticking_job(&hub, "ticking", &ticks, &gate);
+    let run = run_job(&hub, &token, "ticking");
+    assert!(
+        until(Duration::from_secs(60), || lines(&ticks) > 0).is_some(),
+        "the job runs"
+    );
+    hub.stop();
+    let rows = members(&db);
+    let last = rows.last().unwrap().clone();
+    assert_eq!(last.state, MemberState::Left, "{rows:?}");
+    assert_eq!(last.ended_why, Some(EndedWhy::StoppedRunning), "{rows:?}");
+    let at_stop = lines(&ticks);
+    let started = Instant::now();
+    hub.start();
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_secs(10), "{waited:?}");
+    let rows = members(&db);
+    let earlier = rows.iter().find(|m| m.id == last.id).unwrap();
+    assert_eq!(earlier.state, MemberState::Gone, "{rows:?}");
+    assert_eq!(earlier.ended_why, Some(EndedWhy::Succeeded), "{rows:?}");
+    assert_eq!(live_members(&db).len(), 1, "{rows:?}");
+    assert!(lines(&ticks) > at_stop, "the job was stopped");
+    ends_well_where_a_start_takes_runs_up(&hub, &token, &run, &ticks, &gate);
+}
+
+/// Gives `hub` the keys directory of `of`, as the nodes of a cluster
+/// share one.
+fn with_keys_of(hub: Hub, of: &Hub) -> Hub {
+    let keys = |hub: &Hub| {
+        let text = std::fs::read_to_string(hub.config_path()).unwrap();
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("keys_dir = "))
+            .expect("the configuration names the keys")
+            .to_owned();
+        (text, line)
+    };
+    let (text, mine) = keys(&hub);
+    let (_, theirs) = keys(of);
+    std::fs::write(hub.config_path(), text.replace(&mine, &theirs)).unwrap();
+    hub
+}
+
+/// Whether the Hubs of this build admit several members; if not, one
+/// line says that `test` is skipped.
+fn several_members(test: &str) -> bool {
+    if !cfg!(feature = "cluster-preview") {
+        eprintln!(
+            "skipped: {test}: this build admits one member (C90); a build with the feature \
+             `cluster-preview` runs it"
+        );
+    }
+    cfg!(feature = "cluster-preview")
+}
+
+/// [5.2a2] Three nodes on one database all become `active`, and
+/// `openseat admin nodes` lists them from each. (The nodes here have a
+/// data directory each, so that each has a runtime directory of its own
+/// without root: what one deployed is not served by another here.)
+#[test]
+fn three_nodes_on_one_database_are_all_active_and_each_lists_the_three() {
+    let test = "three_nodes_on_one_database_are_all_active";
+    let Some(server) = server(test) else {
+        return;
+    };
+    if !several_members(test) {
+        return;
+    }
+    let db = fresh(server);
+    let mut a = named(hub_on(&db, server.port, ""), "a");
+    let token = admin(&mut a);
+    let mut b = with_keys_of(named(hub_on(&db, server.port, ""), "b"), &a);
+    let mut c = with_keys_of(named(hub_on(&db, server.port, ""), "c"), &a);
+    b.start();
+    c.start();
+    let live = live_members(&db);
+    assert_eq!(live.len(), 3, "{live:?}");
+    assert!(
+        live.iter().all(|m| m.state == MemberState::Active),
+        "{live:?}"
+    );
+    for (hub, name) in [(&a, "a"), (&b, "b"), (&c, "c")] {
+        let reply = hub.api("GET", "/api/v1/admin/nodes", Some(&token), None);
+        assert_eq!(reply.status, 200, "{name}: {}", reply.text());
+        let listed = reply.json()["nodes"].as_array().unwrap().clone();
+        let names: Vec<&str> = listed
+            .iter()
+            .map(|node| node["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["a", "b", "c"], "{name}");
+        for node in &listed {
+            assert_eq!(node["state"], "active", "{name}: {node}");
+            assert_eq!(
+                node["this"].as_bool().unwrap_or(false),
+                node["name"] == name,
+                "{name}: {node}"
+            );
+            assert!(node["heartbeat_age_ms"].as_u64().unwrap() < 15_000);
+        }
+        assert_eq!(ready(hub), 200);
+    }
+    let shown = a.cli("admin", None, &["admin", "nodes"], None).ok();
+    for line in ["a *", "b ", "c "] {
+        assert!(shown.stdout.contains(line), "{}", shown.all());
+    }
+    // One stops: the others go on, and list it as it left.
+    b.stop();
+    let live = live_members(&db);
+    assert_eq!(live.len(), 2, "{live:?}");
+    assert_eq!(ready(&a), 200);
+    assert_eq!(ready(&c), 200);
+}
+
+/// [5.2a2, C106] A Hub started with a name whose fresh row carries
+/// another boot identifier cannot know whether that process lives: it
+/// waits, and joins once the row is `gone`, which its own joining
+/// declares when the row's heartbeat is older than `cluster.node_timeout`.
+#[test]
+fn a_hub_whose_name_has_a_fresh_row_of_another_boot_waits_and_joins_once_the_row_is_gone() {
+    let test = "a_hub_whose_name_has_a_fresh_row_of_another_boot";
+    let Some(server) = server(test) else {
+        return;
+    };
+    if !several_members(test) {
+        return;
+    }
+    let db = fresh(server);
+    let mut first = named(hub_on(&db, server.port, ""), "x");
+    first.start();
+    let before = live_members(&db);
+    assert_eq!(before.len(), 1, "{before:?}");
+    // As if the first ran on a host of another boot.
+    sql(
+        &db,
+        "UPDATE nodes SET boot_id = 'another-boot' WHERE id = $1",
+        before[0].id.as_str(),
+    );
+    let mut second = named(hub_on(&db, server.port, ""), "x");
+    second.launch();
+    std::thread::sleep(Duration::from_secs(8));
+    assert!(
+        second.ended_within(Duration::from_millis(10)).is_none(),
+        "the second waits: {}",
+        second.log()
+    );
+    assert_eq!(live_members(&db).len(), 1, "the second has no row yet");
+    assert_ne!(ready(&second), 200);
+    // The first's heartbeat stops.
+    first.kill();
+    let killed = Instant::now();
+    let joined = until(Duration::from_secs(60), || ready(&second) == 200);
+    assert!(joined.is_some(), "{}", second.log());
+    assert!(
+        killed.elapsed() >= Duration::from_secs(20),
+        "it joined while the row's heartbeat was fresh: {:?}",
+        killed.elapsed()
+    );
+    let rows = members(&db);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].state, MemberState::Gone, "{rows:?}");
+    assert_eq!(rows[0].ended_why, Some(EndedWhy::Silent), "{rows:?}");
+    assert_eq!(rows[1].state, MemberState::Active, "{rows:?}");
 }
 
 /// [5.1-C2] `rotate-keys` and `init-admin` while a Hub runs on the same
@@ -406,16 +747,6 @@ fn on_database<T: Send>(
     })
 }
 
-/// The `hub` lease as the server has it: its holder, and how long it is
-/// still valid.
-fn lease_of(db: &TestDatabase) -> (String, Duration) {
-    on_database(db, async |store| {
-        let (holder, since, _) = store.server_report().await.unwrap().lease.unwrap();
-        let left = u64::try_from(30_000 - since).unwrap_or(0);
-        (holder, Duration::from_millis(left))
-    })
-}
-
 /// How many runs the space `space` has, read from the database.
 fn runs_of(db: &TestDatabase, space: &str) -> usize {
     use openseat_store::repo::{RunRepo, SpaceRepo};
@@ -426,14 +757,14 @@ fn runs_of(db: &TestDatabase, space: &str) -> usize {
     })
 }
 
-/// [5.1-C2, C56] A Hub cut off from its database (packets dropped) with a
+/// [5.2a2, C56] A Hub cut off from its database (packets dropped) with a
 /// job running: from 20 s it starts no work and sends no write, and keeps
-/// the job; `/live` and `/ready` stay `200`. A second Hub takes the lease
-/// once the first's has run out by the server's clock, never before, and
-/// the first leaves with `storage.database_in_use` when it next reaches
-/// the database.
+/// the job; `/live` and `/ready` stay `200`. Reconnected before it was
+/// declared gone, it carries on as the same member. (Until piece 5.2a2 a
+/// second Hub took the `hub` lease meanwhile and the first left; a member
+/// is ended by the janitor of piece 5.2a3 or by its successor.)
 #[test]
-fn a_hub_cut_off_keeps_its_job_writes_nothing_and_leaves_when_another_took_over() {
+fn a_hub_cut_off_keeps_its_job_writes_nothing_and_carries_on_as_the_same_member() {
     let Some(server) = server("a_hub_cut_off_keeps_its_job") else {
         return;
     };
@@ -449,14 +780,11 @@ fn a_hub_cut_off_keeps_its_job_writes_nothing_and_leaves_when_another_took_over(
         until(Duration::from_secs(60), || lines(&ticks) > 0).is_some(),
         "the job runs"
     );
-    let read = Instant::now();
-    let (holder, left) = lease_of(&db);
+    let before = live_members(&db);
+    assert_eq!(before.len(), 1, "{before:?}");
     proxy.set(HOLD);
-    let cut = Instant::now();
-    let mut second = hub_on(&db, server.port, "");
-    second.launch();
 
-    // From 20 s after the cut no write of the first's is sent, nor is any
+    // From 20 s after the cut no write of the Hub's is sent, nor is any
     // work started: a write and a run asked for now never land.
     std::thread::sleep(Duration::from_secs(21));
     let (late_user, took) = create_user(&first, &token, "late");
@@ -469,41 +797,26 @@ fn a_hub_cut_off_keeps_its_job_writes_nothing_and_leaves_when_another_took_over(
     assert_ne!(late_run.status, 202, "{}", late_run.text());
     assert_eq!(live(&first), 200);
     assert_eq!(ready(&first), 200);
-
-    // The second takes the lease once it ran out, never before.
-    let mut taken = None;
-    while cut.elapsed() < Duration::from_secs(80) {
-        let (now, _) = lease_of(&db);
-        if now != holder {
-            taken = Some(read.elapsed());
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    let taken = taken.expect("the second Hub takes the lease");
-    assert!(
-        taken + Duration::from_millis(500) >= left,
-        "taken {taken:?} after the lease was read valid for {left:?}"
-    );
     // The job kept running all along.
-    let before = lines(&ticks);
+    let at = lines(&ticks);
     std::thread::sleep(Duration::from_secs(1));
-    assert!(lines(&ticks) > before, "the job was stopped");
+    assert!(lines(&ticks) > at, "the job was stopped");
 
-    // Packets flow again: the first finds the other holder and leaves.
+    // Packets flow again: nobody declared it gone, so it is the same
+    // member, and it works again.
     proxy.set(PASS);
-    let status = first
-        .ended_within(Duration::from_secs(20))
-        .expect("the first Hub leaves");
-    assert!(!status.success());
-    let log = first.log();
-    assert!(log.contains("storage.database_in_use"), "{log}");
     assert!(
-        until(Duration::from_secs(40), || ready(&second) == 200).is_some(),
+        until(Duration::from_secs(30), || {
+            create_user(&first, &token, "after").0.status == 201
+        })
+        .is_some(),
         "{}",
-        second.log()
+        first.log()
     );
-    // Nothing the first was asked after its deadline was written.
+    assert_eq!(live_members(&db), before, "it is the same member");
+    assert_eq!(members(&db).len(), 1);
+    assert_eq!(ready(&first), 200);
+    // Nothing the Hub was asked after its deadline was written.
     let users = on_database(&db, async |store| {
         use openseat_store::repo::UserRepo;
         store.user_by_name("late").await.unwrap()
@@ -515,6 +828,54 @@ fn a_hub_cut_off_keeps_its_job_writes_nothing_and_leaves_when_another_took_over(
         "a run was started after the cut"
     );
     std::fs::write(&gate, "").unwrap();
+}
+
+/// [5.2a2, C92] A Hub cut off for 40 s, declared gone meanwhile, and
+/// reconnected: it rejoins as a new member, and `/ready` never answers
+/// `503` between the reconnection and its new row being `active`. (The
+/// janitor that declares a silent member gone comes with piece 5.2a3;
+/// the test ends the row as the janitor will.)
+#[test]
+fn a_hub_declared_gone_while_cut_off_rejoins_and_is_ready_throughout() {
+    let Some(server) = server("a_hub_declared_gone_while_cut_off") else {
+        return;
+    };
+    let db = fresh(server);
+    let proxy = Proxy::start(server);
+    let mut hub = hub_on(&db, proxy.port, "");
+    let token = admin(&mut hub);
+    let before = live_members(&db);
+    assert_eq!(before.len(), 1, "{before:?}");
+    proxy.set(HOLD);
+    std::thread::sleep(Duration::from_secs(40));
+    assert_eq!(ready(&hub), 200);
+    declare_gone(&db, before[0].id.as_str());
+    proxy.set(PASS);
+    let mut answers = Vec::new();
+    let rejoined = until(Duration::from_secs(60), || {
+        answers.push(ready(&hub));
+        live_members(&db)
+            .iter()
+            .any(|m| m.id != before[0].id && m.state == MemberState::Active)
+    });
+    assert!(rejoined.is_some(), "{}", hub.log());
+    assert!(
+        answers.iter().all(|status| *status == 200),
+        "the answers of /ready across the rejoin: {answers:?}"
+    );
+    let rows = members(&db);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].ended_why, Some(EndedWhy::Silent));
+    // The new member works.
+    assert!(
+        until(Duration::from_secs(30), || {
+            create_user(&hub, &token, "after").0.status == 201
+        })
+        .is_some(),
+        "{}",
+        hub.log()
+    );
+    assert_eq!(ready(&hub), 200);
 }
 
 /// What a 60-second loss of the database must leave as it was, under

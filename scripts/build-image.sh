@@ -93,6 +93,13 @@ context="$work/context"
 mkdir -p "$context" "$out"
 out="$(cd "$out" && pwd)"
 
+# No release is built with the feature `cluster-preview` of openseat-hub
+# (stage 5.2, C90): a Hub built with it admits several nodes on one
+# database, which is not finished. The feature compiles in this marker.
+if grep -qa 'OPENSEAT-CLUSTER-PREVIEW-BUILD' "$bin/openseat-hub"; then
+    die "$bin/openseat-hub was built with the feature cluster-preview (the marker OPENSEAT-CLUSTER-PREVIEW-BUILD); build it without"
+fi
+
 # --- 1. the build context: binaries, uv, configuration ---------------------
 install -m 0755 "$bin/openseat-hub" "$context/openseat-hub"
 install -m 0755 "$bin/openseat" "$context/openseat"

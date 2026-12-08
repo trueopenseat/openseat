@@ -128,6 +128,17 @@ impl Layout {
         self.data_dir.join("logs/deployments")
     }
 
+    /// The lock file that a Hub holds locked for its life, in the local
+    /// runtime directory (stage 5, C93). Never removed.
+    pub fn member_lock(&self) -> PathBuf {
+        self.run_dir.join("member.lock")
+    }
+
+    /// The runtime directory.
+    pub fn run_dir(&self) -> &Path {
+        &self.run_dir
+    }
+
     /// An instance's runtime directory: its metadata file, environment file
     /// and socket. Cleared at boot together with the instance's unit.
     pub fn instance_run_dir(&self, instance: &InstanceId) -> PathBuf {

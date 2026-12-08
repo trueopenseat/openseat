@@ -9,6 +9,7 @@ use openseat_exec::Capabilities;
 use openseat_exec::backend::{Established, REUSED_FOR_RUNS};
 use openseat_types::config::{BackendConfig, HubConfig, Interpreter, Protection};
 use openseat_types::helper_protocol::{ProbeCheck, ProbeOutcome};
+use openseat_types::paths::Layout;
 use std::fmt::Write;
 use std::path::Path;
 
@@ -930,6 +931,227 @@ async fn report_with(config: &HubConfig, made: &[startup::Made]) -> (String, boo
     (text, ok)
 }
 
+/// What `check` says of a runtime directory (C93, C112).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunDirFinding {
+    Good,
+    Warning(String),
+    Problem(String),
+}
+
+/// The file systems that keep their files in memory: `tmpfs` and `ramfs`.
+fn memory_backed(path: &Path) -> Option<bool> {
+    const TMPFS: i64 = 0x0102_1994;
+    const RAMFS: i64 = 0x8584_58f6_u32 as i64;
+    // The directory may not exist before the first start: its parent
+    // says where it will be.
+    let found = [Some(path), path.parent()]
+        .into_iter()
+        .flatten()
+        .find_map(|at| rustix::fs::statfs(at).ok())?;
+    // The field's type differs between platforms.
+    #[allow(clippy::useless_conversion)]
+    let kind = i64::from(found.f_type);
+    Some(kind == TMPFS || kind == RAMFS)
+}
+
+/// The finding for the runtime directory of `layout`. `in_memory` is
+/// whether its file system keeps its files in memory; `shared` is whether
+/// the database is one that several nodes can share.
+pub fn run_dir_finding(layout: &Layout, in_memory: Option<bool>, shared: bool) -> RunDirFinding {
+    let run = layout.run_dir();
+    if run.starts_with(layout.data_dir()) {
+        // An unprivileged Hub keeps it inside its data directory.
+        return if shared {
+            RunDirFinding::Warning(format!(
+                "the runtime directory {} is inside the data directory. Nodes that share the \
+                 data directory would share it, and one Hub at a time holds the lock \
+                 `member.lock` in it: only one node can run with this configuration",
+                run.display()
+            ))
+        } else {
+            RunDirFinding::Good
+        };
+    }
+    match in_memory {
+        Some(true) => RunDirFinding::Good,
+        Some(false) => RunDirFinding::Problem(format!(
+            "the runtime directory {} is on a disk or a network file system. It must be \
+             local storage in memory (tmpfs), as /run is: the lock `member.lock` in it is what \
+             proves that an earlier Hub of this node has ended",
+            run.display()
+        )),
+        None => RunDirFinding::Warning(format!(
+            "the file system of the runtime directory {} cannot be read",
+            run.display()
+        )),
+    }
+}
+
+/// The warning for a unit whose `RuntimeDirectoryPreserve` is `value`, as
+/// `systemctl show` prints it: anything but `yes` and `restart` removes
+/// the directory at a stop.
+pub fn unit_removes_run_dir(value: &str) -> Option<String> {
+    match value.trim() {
+        "yes" | "restart" => None,
+        other => Some(format!(
+            "the unit openseat-hub.service has RuntimeDirectoryPreserve={}: the service \
+             manager removes the runtime directory at a stop. The lock file then has other \
+             numbers at every start, and a start never takes over at once from the Hub before \
+             it. Set RuntimeDirectoryPreserve=yes, as the packaged unit does",
+            if other.is_empty() { "no" } else { other }
+        )),
+    }
+}
+
+/// The `node:` lines: the name, the runtime directory and its lock, and
+/// on PostgreSQL the members and this host's clock beside the
+/// database's. Reads only: `check` takes no lock (C112).
+async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems: &mut u32) {
+    use crate::membership;
+    let layout = config::layout(config);
+    let name = match membership::node_name(config) {
+        Ok(name) => name,
+        Err(why) => {
+            let _ = writeln!(out, "node: PROBLEM: {why}");
+            *problems += 1;
+            return;
+        }
+    };
+    let _ = writeln!(out, "node: `{name}`");
+    let run = layout.run_dir();
+    let shared = matches!(db, DbRead::Postgres(_));
+    let _ = writeln!(out, "  runtime directory: {}", run.display());
+    match run_dir_finding(&layout, memory_backed(run), shared) {
+        RunDirFinding::Good => {}
+        RunDirFinding::Warning(text) => {
+            let _ = writeln!(out, "  warning: {text}");
+        }
+        RunDirFinding::Problem(text) => {
+            *problems += 1;
+            let _ = writeln!(out, "  PROBLEM: {text}");
+        }
+    }
+    if !run.starts_with(layout.data_dir())
+        && let Ok(shown) = tokio::process::Command::new("systemctl")
+            .args([
+                "show",
+                "--property=RuntimeDirectoryPreserve",
+                "--value",
+                "openseat-hub.service",
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await
+        && shown.status.success()
+        && let Some(text) = unit_removes_run_dir(&String::from_utf8_lossy(&shown.stdout))
+    {
+        let _ = writeln!(out, "  warning: {text}");
+    }
+    if let Some(text) = crate::membership::suspended_warning() {
+        let _ = writeln!(out, "  warning: {text}");
+    }
+    // Who noted itself in the lock file. The file is read, not locked.
+    let lives = |pid: u32| Path::new(&format!("/proc/{pid}")).exists();
+    let holder = membership::lock_holder(&layout.member_lock());
+    let held_by = match &holder {
+        Some((_, Some(pid))) if lives(*pid) => Some(*pid),
+        _ => None,
+    };
+    match (&holder, held_by) {
+        (None, _) => {
+            let _ = writeln!(
+                out,
+                "  lock: no Hub has started with this runtime directory yet"
+            );
+        }
+        (Some(_), Some(pid)) => {
+            let _ = writeln!(out, "  lock: last taken by the process {pid}, which lives");
+        }
+        (Some((_, pid)), None) => {
+            let _ = writeln!(
+                out,
+                "  lock: last taken by {}, which is not seen here",
+                pid.map_or_else(
+                    || "a process".to_owned(),
+                    |pid| format!("the process {pid}")
+                )
+            );
+        }
+    }
+    let Ok(store) = db.store() else {
+        return;
+    };
+    use openseat_store::repo::MemberRepo;
+    let (Ok(rows), Ok(now)) = (store.members().await, store.database_now().await) else {
+        let _ = writeln!(
+            out,
+            "  members: none stored: the database is of an earlier release, or cannot be read"
+        );
+        return;
+    };
+    let local = crate::state::now_ms();
+    let apart = (local - now).abs();
+    let _ = writeln!(
+        out,
+        "  clock: this host is {} ms {} the database",
+        apart,
+        if local >= now { "ahead of" } else { "behind" }
+    );
+    if apart > 5_000 {
+        let _ = writeln!(
+            out,
+            "  warning: the clocks of this host and of the database are {} s apart. The \
+             cluster's waits are measured by the database's clock, so nothing goes wrong, but \
+             times in logs will not agree. Run a time service on both",
+            apart / 1000
+        );
+    }
+    let live: Vec<_> = rows
+        .iter()
+        .filter(|(member, _)| !member.state.is_ended())
+        .collect();
+    if live.is_empty() {
+        let _ = writeln!(out, "  members: none that is not ended");
+    }
+    for (member, beat) in &live {
+        let _ = writeln!(
+            out,
+            "  member `{}` ({}): {}, process {}, release {}{}",
+            member.name,
+            member.id.as_str(),
+            member.state.as_str(),
+            member.host.pid,
+            member.release.text,
+            beat.as_ref().map_or_else(String::new, |beat| format!(
+                ", heartbeat {} s ago",
+                (now - beat.beat_at).max(0) / 1000
+            ))
+        );
+    }
+    // Whether a Hub started here now could join.
+    let same_name = live.iter().any(|(member, _)| member.name == name);
+    let others = live.iter().any(|(member, _)| member.name != name);
+    let answer = if held_by.is_some() {
+        "no: a Hub runs with this runtime directory; a second one is refused with \
+         node.name_taken"
+            .to_owned()
+    } else if membership::ALONE && others {
+        "no: another node is a member, and this release admits one node at a time \
+         (storage.database_in_use)"
+            .to_owned()
+    } else if same_name {
+        format!(
+            "yes, if the member `{name}` above is an earlier Hub of this host: the start takes \
+             over from it. If it is a Hub on another host, the start waits for its heartbeat to \
+             stop and is refused with node.name_taken while it lives"
+        )
+    } else {
+        "yes".to_owned()
+    };
+    let _ = writeln!(out, "  a Hub started here now could join: {answer}");
+}
+
 /// [`report_with`], with the backends found missing `distinct_identity`.
 async fn report_and_identity(
     config: &HubConfig,
@@ -1193,6 +1415,7 @@ async fn report_and_identity(
     }
 
     let db = DbRead::open(&mut out, config, &mut problems).await;
+    check_node(&mut out, config, &db, &mut problems).await;
 
     let identity_missing = check_safeguards(
         &mut out,
@@ -1914,6 +2137,64 @@ fn writable_by(path: &Path, who: &HubUser, directory: bool) -> Result<bool, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [5.2a2, C112] `check` fails a runtime directory on a disk, and
+    /// warns for a unit that would remove the directory at a stop.
+    #[test]
+    fn a_runtime_directory_on_a_disk_is_a_problem_and_a_unit_that_removes_it_a_warning() {
+        let system = Layout::new("/var/lib/openseat", "/run/openseat");
+        assert_eq!(
+            run_dir_finding(&system, Some(true), true),
+            RunDirFinding::Good
+        );
+        assert_eq!(
+            run_dir_finding(&system, Some(true), false),
+            RunDirFinding::Good
+        );
+        for shared in [false, true] {
+            let RunDirFinding::Problem(text) = run_dir_finding(&system, Some(false), shared) else {
+                panic!("a runtime directory on a disk is a problem");
+            };
+            assert!(
+                text.contains("/run/openseat") && text.contains("tmpfs"),
+                "{text}"
+            );
+        }
+        assert!(matches!(
+            run_dir_finding(&system, None, true),
+            RunDirFinding::Warning(_)
+        ));
+        // An unprivileged Hub keeps it inside its data directory: on a
+        // disk by its nature, and said only where nodes could share it.
+        let inside = Layout::new("/srv/openseat", "/srv/openseat/run");
+        assert_eq!(
+            run_dir_finding(&inside, Some(false), false),
+            RunDirFinding::Good
+        );
+        assert!(matches!(
+            run_dir_finding(&inside, Some(false), true),
+            RunDirFinding::Warning(_)
+        ));
+        // What this machine says of two places.
+        assert_eq!(memory_backed(Path::new("/proc/self")), Some(false));
+        if let Some(found) = memory_backed(Path::new("/dev/shm")) {
+            assert!(found, "/dev/shm is in memory");
+        }
+
+        assert_eq!(unit_removes_run_dir("yes\n"), None);
+        assert_eq!(unit_removes_run_dir("restart"), None);
+        for value in ["no\n", ""] {
+            let warning = unit_removes_run_dir(value).expect("a warning");
+            assert!(
+                warning.contains("RuntimeDirectoryPreserve=no")
+                    && warning.contains("RuntimeDirectoryPreserve=yes"),
+                "{warning}"
+            );
+        }
+        // The packaged unit keeps the directory.
+        let unit = include_str!("../../../packaging/openseat-hub.service");
+        assert!(unit.contains("\nRuntimeDirectoryPreserve=yes\n"), "{unit}");
+    }
     use openseat_exec::set::KindBackend;
     use std::sync::Arc;
 

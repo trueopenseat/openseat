@@ -1377,10 +1377,10 @@ pub(crate) mod tests {
     }
 
     /// C59(4): a Hub whose data directory belongs to another installation
-    /// is refused by a read made before the lease is taken: it displaces
-    /// no holder, also one whose lease ran out by the server's clock.
-    /// Mutation caught: the comparison made only under the lease (the
-    /// wrong Hub takes the lease, and the holder's row names it).
+    /// is refused by a read made before it joins: it displaces no member,
+    /// also one whose heartbeat is old by the server's clock.
+    /// Mutation caught: the comparison made only after the join (the
+    /// wrong Hub declares the member gone, and joins).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_hub_of_another_installation_displaces_no_holder() {
         use sqlx::Row;
@@ -1398,7 +1398,10 @@ pub(crate) mod tests {
         .await
         .unwrap();
         let mut admin = case.db.admin().await;
-        sqlx::query("UPDATE leases SET expires_at = 0 WHERE name = 'hub'")
+        // Since piece 5.2a2 the Hub is a member and holds no `hub`
+        // lease: its heartbeat is made to look old, as its lease was.
+        let member = first.holding.member().expect("the Hub is a member").id();
+        sqlx::query("UPDATE node_beats SET beat_at = 0")
             .execute(&mut admin)
             .await
             .unwrap();
@@ -1429,12 +1432,15 @@ pub(crate) mod tests {
             refused.contains("storage.installation_mismatch"),
             "{refused}"
         );
-        let holder: String = sqlx::query("SELECT holder FROM leases WHERE name = 'hub'")
-            .fetch_one(&mut admin)
-            .await
-            .unwrap()
-            .get("holder");
-        assert!(holder.starts_with("hub-a"), "{holder}");
+        let live: Vec<String> =
+            sqlx::query("SELECT id FROM nodes WHERE state NOT IN ('gone', 'left')")
+                .fetch_all(&mut admin)
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.get("id"))
+                .collect();
+        assert_eq!(live, [member.as_str().to_owned()], "no member was ended");
         first.finish().await;
     }
 

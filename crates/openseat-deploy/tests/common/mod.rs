@@ -532,6 +532,44 @@ impl EventLog {
     }
 }
 
+/// Makes the node of [`config`] a member of the database, as a Hub's
+/// start does (stage 5, piece 5.2a2): the leases are held by members.
+pub async fn join_node(store: &openseat_store::HubStore) {
+    use openseat_store::model::{HostMark, JoinRule, Joined, NewMember, NodeId, Release};
+    use openseat_store::repo::MemberRepo;
+    let id = NodeId(config().node_id);
+    let joined = store
+        .join_member(
+            &NewMember {
+                id: id.clone(),
+                name: "node-1".to_owned(),
+                release: Release {
+                    text: "test".to_owned(),
+                    serial: openseat_types::release::SERIAL,
+                },
+                platform: "test".to_owned(),
+                fingerprints: BTreeMap::new(),
+                host: HostMark {
+                    boot_id: "test".to_owned(),
+                    lock_dev: 0,
+                    lock_ino: 0,
+                    pid: std::process::id(),
+                    process_started: 0,
+                },
+                proof: "test".to_owned(),
+            },
+            &JoinRule {
+                node_timeout: Duration::from_secs(30),
+                alone: true,
+                succeeds: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(joined, Joined::Member(_)), "{joined:?}");
+    store.activate_member(&id).await.unwrap();
+}
+
 pub fn config() -> DeployConfig {
     DeployConfig {
         node_id: "node-1".into(),
@@ -726,7 +764,9 @@ impl Hub {
         std::fs::create_dir_all(layout.data_dir()).unwrap();
         let clock = FakeClock::new();
         let at = Arc::new(StoreAt::new(&layout.database()).await);
-        let store = Arc::new(Faulty::new(at.open(clock.wall_ms()).await.unwrap()));
+        let opened = at.open(clock.wall_ms()).await.unwrap();
+        join_node(&opened).await;
+        let store = Arc::new(Faulty::new(opened));
         let user = User {
             id: UserId::new(),
             created_at: clock.wall_ms(),

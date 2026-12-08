@@ -220,6 +220,12 @@ codes! {
     BackendUidsExhausted => "backend.uids_exhausted", Some(409), Operator;
     // A route of this API that a later piece builds (C125(8)).
     RequestNotBuilt => "request.not_built", Some(501), Hub;
+    // Stage 5, milestone 5.2: the nodes of a cluster. The first three are
+    // refusals at joining.
+    NodeNameTaken => "node.name_taken", None, Operator;
+    NodeMismatch => "node.mismatch", None, Operator;
+    NodeFilesystem => "node.filesystem", None, Operator;
+    NodeSessionElsewhere => "node.session_elsewhere", Some(503), Operator;
 }
 
 /// A text that is not one of the known codes.
@@ -356,7 +362,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 140);
+        assert_eq!(seen.len(), 144);
     }
 
     #[test]
@@ -401,6 +407,12 @@ mod tests {
             assert_eq!(code.http_status(), None);
             assert_eq!(code.fault(), Fault::Operator);
         }
+        for code in [NodeNameTaken, NodeMismatch, NodeFilesystem] {
+            assert_eq!(code.http_status(), None);
+            assert_eq!(code.fault(), Fault::Operator);
+        }
+        assert_eq!(NodeSessionElsewhere.http_status(), Some(503));
+        assert_eq!(NodeSessionElsewhere.fault(), Fault::Operator);
         assert_eq!(BackendUnknown.http_status(), Some(400));
         assert_eq!(BackendUnknown.fault(), Fault::Bundle);
         assert_eq!(BackendNotAllowed.http_status(), Some(403));

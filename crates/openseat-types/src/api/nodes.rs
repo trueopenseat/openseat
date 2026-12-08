@@ -1,0 +1,101 @@
+//! `GET /admin/nodes`: the members of the cluster (stage 5, milestone
+//! 5.2). An installation with one node lists that node.
+
+use super::{Method, Route, Timestamp};
+use serde::{Deserialize, Serialize};
+
+/// `GET /admin/nodes`. `admin`, scope `admin`. Answers `200` with
+/// [`NodesResponse`]: each member that is not ended, and those that
+/// ended within a day.
+pub const LIST: Route = Route::new(Method::Get, "/api/v1/admin/nodes");
+
+/// The state of a member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeState {
+    /// It started and its checks are not over.
+    Joining,
+    Active,
+    /// It serves what it has and takes no new work.
+    Draining,
+    /// It was declared gone, or a later start on its host took over.
+    Gone,
+    /// Its Hub was stopped on purpose.
+    Left,
+}
+
+impl NodeState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            NodeState::Joining => "joining",
+            NodeState::Active => "active",
+            NodeState::Draining => "draining",
+            NodeState::Gone => "gone",
+            NodeState::Left => "left",
+        }
+    }
+
+    /// Whether the member is ended.
+    pub const fn is_ended(self) -> bool {
+        matches!(self, NodeState::Gone | NodeState::Left)
+    }
+}
+
+/// Why a member is ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeEnded {
+    /// Its heartbeat stopped.
+    Silent,
+    /// A later start on the same host took over.
+    Succeeded,
+    /// An orderly stop with nothing left running.
+    Stopped,
+    /// An orderly stop while instances or runs went on.
+    StoppedRunning,
+}
+
+impl NodeEnded {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            NodeEnded::Silent => "silent",
+            NodeEnded::Succeeded => "succeeded",
+            NodeEnded::Stopped => "stopped",
+            NodeEnded::StoppedRunning => "stopped_running",
+        }
+    }
+}
+
+/// One start of a node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeStatus {
+    /// The member's id: new at every start of the node's Hub.
+    pub id: String,
+    /// The node's name, from `node.name`.
+    pub name: String,
+    pub state: NodeState,
+    /// The release its Hub runs.
+    pub release: String,
+    /// For example `ubuntu 24.04 x86_64`.
+    pub platform: String,
+    /// The number of its Hub's process, for the operator's reading.
+    pub pid: u32,
+    pub started_at: Timestamp,
+    /// How old its last heartbeat is, by the database's clock. Absent on
+    /// SQLite, where no heartbeat is written, and for an ended member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_age_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<NodeEnded>,
+    /// Whether this is the node that answered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub this: bool,
+}
+
+/// The answer of [`LIST`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodesResponse {
+    pub nodes: Vec<NodeStatus>,
+}
