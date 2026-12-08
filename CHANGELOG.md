@@ -9472,3 +9472,16 @@ Test code only.
   data directory, the take-back of runs and instances at a rejoin
   beyond keeping them, and a way to give a Hub outside a namespace a
   runtime directory of its own.
+
+### Stage 5, piece 5.2a1: an ending stores one time
+
+- On PostgreSQL a member that is cleaned with its ending (an orderly
+  leave with nothing running, the succession) could get `cleaned_at`
+  one millisecond after `ended_at`: the statement read the server's
+  clock twice. It now reads it once. The same for the other statements
+  of the members that used the time in two places: the two that end a
+  member's deployments (`finished_at`, `updated_at`), the two of a
+  member's lease, and the read of how long a silent member still keeps
+  a command out. SQLite always took one time.
+- Tests: each of these statements reads the clock once (read from the
+  source); 300 leaves and 300 successions each store one time.

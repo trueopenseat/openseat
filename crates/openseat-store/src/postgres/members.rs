@@ -121,23 +121,24 @@ const DELETE_STALE_BEAT: &str = "DELETE FROM node_beats
 const HAS_BEAT: &str = "SELECT 1 AS beats FROM node_beats WHERE node_id = $1";
 
 /// Ends a member that is not ended: `$2` the state, `$3` why, `$4` its
-/// last heartbeat, `$5` whether it is cleaned with this.
+/// last heartbeat, `$5` whether it is cleaned with this. The server's
+/// clock is read once: a member that is cleaned with its ending has one
+/// time in `ended_at` and `cleaned_at`, not two readings a millisecond
+/// apart.
 const END_MEMBER: &str = "UPDATE nodes SET state = $2, ended_why = $3,
-        ended_at = (extract(epoch FROM clock_timestamp()) * 1000)::bigint,
+        ended_at = now.t,
         last_beat_at = COALESCE($4, last_beat_at),
-        cleaned_at = CASE WHEN $5
-            THEN (extract(epoch FROM clock_timestamp()) * 1000)::bigint
-            ELSE cleaned_at END
+        cleaned_at = CASE WHEN $5 THEN now.t ELSE cleaned_at END
+    FROM (SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS t) AS now
     WHERE id = $1 AND ended_at IS NULL";
 
 /// As [`END_MEMBER`], for the succession: also a member that left as
 /// `stopped_running` and is not cleaned yet can be succeeded (C111).
 const END_SUCCEEDED: &str = "UPDATE nodes SET state = $2, ended_why = $3,
-        ended_at = (extract(epoch FROM clock_timestamp()) * 1000)::bigint,
+        ended_at = now.t,
         last_beat_at = COALESCE($4, last_beat_at),
-        cleaned_at = CASE WHEN $5
-            THEN (extract(epoch FROM clock_timestamp()) * 1000)::bigint
-            ELSE cleaned_at END
+        cleaned_at = CASE WHEN $5 THEN now.t ELSE cleaned_at END
+    FROM (SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS t) AS now
     WHERE id = $1
       AND (ended_at IS NULL
            OR (state = 'left' AND ended_why = 'stopped_running' AND cleaned_at IS NULL))";
@@ -169,9 +170,10 @@ pub(crate) const LOCK_UNFINISHED: &str = "SELECT id FROM deployments
 /// activate it, and is never recorded as failed (C57(4)).
 const SUCCEED_ACTIVATED: &str = "UPDATE deployments d SET state = 'succeeded',
         error_code = NULL, fault = NULL,
-        finished_at = (extract(epoch FROM clock_timestamp()) * 1000)::bigint,
-        updated_at = (extract(epoch FROM clock_timestamp()) * 1000)::bigint,
+        finished_at = now.t,
+        updated_at = now.t,
         revision = revision + 1
+    FROM (SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS t) AS now
     WHERE d.node_id = $1 AND d.state NOT IN ('succeeded', 'failed', 'cancelled')
       AND d.version_id IS NOT NULL
       AND EXISTS (SELECT 1 FROM spaces s
@@ -181,9 +183,10 @@ const SUCCEED_ACTIVATED: &str = "UPDATE deployments d SET state = 'succeeded',
 /// code, `$3` whose fault.
 const FAIL_UNFINISHED: &str = "UPDATE deployments SET state = 'failed',
         error_code = $2, fault = $3,
-        finished_at = (extract(epoch FROM clock_timestamp()) * 1000)::bigint,
-        updated_at = (extract(epoch FROM clock_timestamp()) * 1000)::bigint,
+        finished_at = now.t,
+        updated_at = now.t,
         revision = revision + 1
+    FROM (SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS t) AS now
     WHERE node_id = $1 AND state NOT IN ('succeeded', 'failed', 'cancelled')";
 
 /// Whether an unfinished run or deployment names the member `$1`.
@@ -1044,5 +1047,36 @@ impl Drop for PgMemberHold {
     /// member's row. Its connection closes with it.
     fn drop(&mut self) {
         self.fence.shut();
+    }
+}
+
+#[cfg(test)]
+mod one_reading {
+    //! A statement that stores or compares the server's time in more than
+    //! one place reads the clock once. Two readings can lie a
+    //! millisecond apart, and then a row holds two times where one is
+    //! meant: a member cleaned with its ending had `cleaned_at` one
+    //! millisecond after `ended_at`.
+
+    use super::{END_MEMBER, END_SUCCEEDED, FAIL_UNFINISHED, SUCCEED_ACTIVATED};
+
+    #[test]
+    fn a_statement_that_uses_the_time_twice_reads_the_clock_once() {
+        for (name, text) in [
+            ("END_MEMBER", END_MEMBER),
+            ("END_SUCCEEDED", END_SUCCEEDED),
+            ("SUCCEED_ACTIVATED", SUCCEED_ACTIVATED),
+            ("FAIL_UNFINISHED", FAIL_UNFINISHED),
+            ("GIVE_LEASE", crate::postgres::leases::GIVE_LEASE),
+            ("DROP_LEASE", crate::postgres::leases::DROP_LEASE),
+            ("SILENT_WAITS", crate::postgres::leases::SILENT_WAITS),
+        ] {
+            assert_eq!(
+                text.matches("clock_timestamp()").count(),
+                1,
+                "{name} reads the server's clock more than once"
+            );
+            assert!(text.matches("now.t").count() >= 2, "{name}");
+        }
     }
 }
