@@ -464,6 +464,93 @@ async fn concurrency_applies_to_each_variant_and_the_limits_to_the_space() {
     }
 }
 
+/// Lets two minutes pass, a look of the runner at a time.
+async fn a_while(hub: &Hub) {
+    hub.clock.advance(Duration::from_secs(120));
+    for _ in 0..20 {
+        tick(hub).await;
+    }
+}
+
+/// C151(7), C152(6): the test start of a standing refusal goes to each
+/// waiting variant of one space in turn, not to two of them. With a run
+/// of each of three variants held and every test start unseen, three
+/// tries start each run once, and six start each twice; every run keeps
+/// its attempt. The runs are of one space, so the turn of the spaces
+/// does not order them. Mutation caught: the pass over the variant that
+/// was the test last only (two variants then take the tests by turns,
+/// and the third is never tried).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_test_start_goes_to_each_of_three_variants_of_a_space_in_turn() {
+    let hub = Hub::with(with_runs(RunLimits {
+        per_space: 4,
+        ..config().runs
+    }))
+    .await;
+    let space = report(&hub).await;
+    let project = report_project(&variants(&["a", "b", "c"]));
+    deploy(&hub, space.id, &project, "default").await;
+    settle(&hub, space.id).await;
+    hub.fake
+        .set_run_behaviour(RunBehaviour::succeeds(&[("index.html", FAKE)]));
+    hub.fake
+        .set_runtime_refusal(Some("no source of liveness sees the containers"));
+    let mut runs = Vec::new();
+    for name in ["a", "b", "c"] {
+        runs.push(run_variant(&hub, space.id, name).await.unwrap().id);
+    }
+    let starts = |hub: &Hub| {
+        runs.iter()
+            .map(|id| {
+                hub.fake
+                    .calls()
+                    .iter()
+                    .filter(|call| matches!(call, openseat_exec::fake::Call::StartRun { run } if run == id))
+                    .count()
+            })
+            .collect::<Vec<_>>()
+    };
+    a_while(&hub).await;
+    assert_eq!(starts(&hub), [0, 0, 0]);
+    for tries in 1..=6 {
+        openseat_exec::Backend::retry_runtime(&hub.fake)
+            .await
+            .unwrap();
+        hub.until(
+            "the test start to be asked and its run to wait again",
+            || async {
+                tick(&hub).await;
+                let mut waiting = 0;
+                for id in &runs {
+                    if hub.deployer.run(*id).await.unwrap().state == RunState::Queued {
+                        waiting += 1;
+                    }
+                }
+                starts(&hub).iter().sum::<usize>() == tries && waiting == 3
+            },
+        )
+        .await;
+        a_while(&hub).await;
+        assert_eq!(starts(&hub).iter().sum::<usize>(), tries, "one start a try");
+        if tries % 3 == 0 {
+            assert_eq!(starts(&hub), [tries / 3; 3], "each variant had its turn");
+        }
+    }
+    for id in &runs {
+        let run = hub.deployer.run(*id).await.unwrap();
+        assert_eq!(run.attempt, 1, "{run:?}");
+    }
+    hub.fake.set_runtime_sees(true);
+    openseat_exec::Backend::retry_runtime(&hub.fake)
+        .await
+        .unwrap();
+    for id in &runs {
+        let ran = ended(&hub, *id).await;
+        assert_eq!(ran.state, RunState::Succeeded, "{ran:?}");
+        assert_eq!(ran.attempt, 1, "{ran:?}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_that_ends_after_its_variant_changed_does_not_publish() {
     let hub = Hub::new().await;

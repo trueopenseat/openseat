@@ -61,15 +61,27 @@ pub async fn run_out(app: &App, run: model::Run, space: &SpaceName) -> ApiResult
     let held = (run.state == RunState::Queued && run.reason.is_none())
         .then(|| app.deployer.held_by_refusal(run.id))
         .flatten();
-    let (reason, message) = match held {
-        Some(why) => (
+    // So is one that waits because what an earlier start of it left on
+    // its backend cannot be removed yet (C152(3)).
+    let earlier = (run.state == RunState::Queued && run.reason.is_none())
+        .then(|| app.deployer.held_by_earlier_try(run.id))
+        .flatten();
+    let (reason, message) = match (held, earlier) {
+        (Some(why), _) => (
             Some(ErrorCode::BackendRuntimeRefused),
             Some(format!(
                 "the run waits, queued: its backend refuses its runtime, and the run starts \
                  when the refusal has ended. {why}"
             )),
         ),
-        None => (run.reason, run.message),
+        (None, Some(why)) => (
+            Some(ErrorCode::BackendRuntimeUnavailable),
+            Some(format!(
+                "the run waits, queued: its backend cannot yet remove what an earlier start of \
+                 the run left, and the Hub asks again by itself. {why}"
+            )),
+        ),
+        (None, None) => (run.reason, run.message),
     };
     Ok(Run {
         id: run.id,
