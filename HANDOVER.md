@@ -10,6 +10,12 @@ list is empty. Decision rows (C…) are in the specification repository,
     for a file in the test's directory; a gate the run can see on `podman`
     would let them run.
 
+## Stage 5: cluster (5.2)
+
+*   Piece 5.2a1 (members in the store) is built; its review is not yet made.
+*   The Hub does not use the members yet: it joins nothing and holds the
+    `hub` lease as in 5.1. Piece 5.2a2 brings that.
+
 ## Reviews not yet made
 
 *   The second and third fix rounds of piece 4.3-H.

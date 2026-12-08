@@ -1703,7 +1703,7 @@ pub(crate) mod tests {
         };
         database::write_private(
             &case.data_dir().join(database::MOVED_MARKER),
-            &back.marker("pending", 20),
+            &back.marker("pending", 21),
         )
         .unwrap();
         assert_eq!(case.postgres_starts().await.unwrap(), case.source_id);
@@ -1884,14 +1884,14 @@ pub(crate) mod tests {
             database: "renamed".to_owned(),
             ..to.clone()
         };
-        case.write_marker(&moved.marker("final", 20));
+        case.write_marker(&moved.marker("final", 21));
         assert_eq!(case.postgres_starts().await.unwrap(), case.source_id);
         // Another installation.
         let other = MovedTo {
             installation: "another-installation".to_owned(),
             ..to.clone()
         };
-        case.write_marker(&other.marker("final", 20));
+        case.write_marker(&other.marker("final", 21));
         let why = case.postgres_starts().await.unwrap_err();
         assert!(why.contains("storage.database_moved"), "{why}");
         assert!(why.contains("another-installation"), "{why}");
@@ -2682,7 +2682,7 @@ pub(crate) mod tests {
                 },
                 ..a.clone()
             };
-            case.write_marker(&equal.marker("pending", 20));
+            case.write_marker(&equal.marker("pending", 21));
             assert_eq!(case.marker_sha256(), b_sha256);
             let again = run(&case.to, &case.from).await.unwrap_err();
             let hub = case.postgres_starts().await.unwrap_err();

@@ -1716,6 +1716,10 @@ mod tests {
             .await
             .unwrap();
         for undo in [
+            "DROP TABLE space_placement",
+            "DROP TABLE node_beats",
+            "DROP TABLE nodes",
+            "DELETE FROM schema_migrations WHERE number = 21",
             "DROP TABLE installation",
             "DELETE FROM schema_migrations WHERE number = 20",
         ] {
