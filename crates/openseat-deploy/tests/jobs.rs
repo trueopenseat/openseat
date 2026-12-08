@@ -2334,8 +2334,10 @@ async fn a_render_fails_at_once_while_its_backend_refuses_its_runtime() {
 /// standing, is asked once more, as a service's candidate is: the
 /// deployment goes on when that start is made. A render answered so
 /// twice fails its deployment with the refusal's own code, and is not
-/// asked a third time. Mutations caught: the render failed at the first
-/// such answer; the render asked without end.
+/// asked a third time. The second asking is under a new instance id,
+/// which the run's row then names (C154(3)). Mutations caught: the
+/// render failed at the first such answer; the render asked without end;
+/// the second asking under the first one's id.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_render_that_waited_too_long_at_the_gate_is_asked_once_more() {
     let hub = Hub::new().await;
@@ -2355,6 +2357,9 @@ async fn a_render_that_waited_too_long_at_the_gate_is_asked_once_more() {
     assert_eq!(run.state, RunState::Succeeded, "{run:?}");
     assert_eq!(run.attempt, 1, "{run:?}");
     assert_eq!(starts_of(&hub, run.id), 2, "asked once more");
+    let asked_as = hub.fake.started_as(run.id);
+    assert_ne!(asked_as[0], asked_as[1], "under a new instance id");
+    assert_eq!(run.instance_id.as_ref(), Some(&asked_as[1]), "{run:?}");
     assert_eq!(
         hub.store.list_runs(space.id, None, 10).await.unwrap().len(),
         1
