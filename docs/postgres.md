@@ -348,28 +348,37 @@ installation's: move it aside with its side files (`hub.db-wal`,
     and given to the owner of the data directory, whoever runs the
     command; a user who can do neither (not root, and not that owner) is
     refused. The lock file at the place (`hub.db.lock`) and the marker are
-    made with mode 0600 and given to that owner too;
+    made with mode 0600 and given to that owner too. A lock file that is
+    there already is set to mode 0600; when it cannot be given to the
+    owner, the log says so;
 6.  looks once more for a file at the SQLite database's place; writes
     `database_moved` with `state = "pending"` and `to = "sqlite"`, naming
     the PostgreSQL database and the SHA-256 of the new file
     (`sqlite_sha256`); looks at its lease again; writes a mark into the
-    PostgreSQL database (below), in a transaction its lease fences; renames
-    the new file to `hub.db` with a rename that fails when a file is
-    there; and removes the marker. Only then does it give up the lock and
-    the lease. When its lease was not renewed in time before the mark, it
-    stops, puts nothing in place, and the marker says again what it said.
-    When the mark is refused (the lease passed to another holder, a Hub
-    with any data directory) or cannot be written, it stops with nothing
-    in place, leaves the new file beside its place, and leaves the marker
-    pending, for the settling below.
+    PostgreSQL database (below), in a transaction its lease fences, with
+    the same SHA-256; renames the new file to `hub.db` with a rename that
+    fails when a file is there; and removes the marker. Only then does it
+    give up the lock and the lease. When its lease was not renewed in time
+    before the mark, it stops, puts nothing in place, and the marker says
+    again what it said. When the mark is refused (the lease passed to
+    another holder, a Hub with any data directory) or cannot be written,
+    it stops with nothing in place, leaves the new file beside its place,
+    and leaves the marker pending, for the settling below. So does a copy
+    that finds a file at the place after its mark: it replaces nothing.
 
 **The mark.** Before the new file is put in place, the copy back writes
 a row named `database-left` into the schema's `leases` table, which never
 runs out and says which installation went, to the SQLite database of which
-data directory on which host, and when. The write is refused unless the
-copy still holds the schema's lease, so a Hub that took the lease (one
-with another data directory too, which finds no marker) has its writes
-kept: the copy then puts nothing in place. Once the mark is written, a
+data directory on which host, and when. The mark also names its copy: it
+carries the SHA-256 of the SQLite file that copy made, the same digest as
+`sqlite_sha256` in the copy's pending marker. A pending marker is settled
+by a mark only when both name the same digest. The write is refused
+unless the copy still holds the schema's lease, so a Hub that took the
+lease (one with another data directory too, which finds no marker) has
+its writes kept: the copy then puts nothing in place. The lease is
+checked by the server in the mark's own transaction, so a copy that
+stalled and did not notice that its lease ran out is refused too. Once
+the mark is written, a
 Hub, `backup` and `rotate-keys` with any configuration that names this
 PostgreSQL database refuse with `storage.database_moved`, and `check`
 reports it as MOVED, from any host and any data directory; so nothing is
@@ -398,9 +407,11 @@ PostgreSQL. A pending marker with `to = "sqlite"` is left when the
 command stopped between the marker and its end. Until it is settled,
 both configurations refuse to start; `check` says so, and `backup`,
 `rotate-keys`, `init-admin` and the `backend` commands refuse it rather
-than settle it. Only two things settle it, each under the schema's lease
-and the lock at the SQLite database's place, so never while the copy that
-wrote it still runs:
+than settle it. Their message, and the line of `check`, name the two
+things that settle it, also when the database is marked already. Only
+these two settle it, each under the schema's lease and the lock at the
+SQLite database's place, so never while the copy that wrote it still
+runs:
 
 *   run the same command again;
 *   or start the Hub with the PostgreSQL configuration. While a process
@@ -409,34 +420,75 @@ wrote it still runs:
 
 Either reads the mark, and looks at the SQLite database's place:
 
+*   **The database is marked by another copy**: the mark's SHA-256 is not
+    the marker's, or the mark names no copy (an earlier build wrote such
+    marks). A copy back from another data directory left this database
+    after the copy of this data directory stopped. Refused with
+    `storage.database_moved`, whatever is at the place. The message
+    prints what the mark says: the data directory and host the
+    installation went to. This data directory does not hold the
+    installation's database, and its file beside the place
+    (`hub.db.copying`) is stale: it lacks what was written to PostgreSQL
+    after it was made. Nothing is renamed and nothing is removed, and no
+    dump is offered: the PostgreSQL database is no longer the
+    installation's. Use the SQLite database the mark names, with its own
+    data directory, and do not start a Hub from this one.
 *   **The PostgreSQL database is not marked, and there is no file at the
     place**: the copy back did not get as far as its mark. The marker says
     again that the installation is on PostgreSQL, and the new file beside
     the place (`hub.db.copying`), if any, is removed; the command then
     makes the copy back, and the Hub starts.
-*   **The database is marked, and there is no file at the place**: the
-    copy back stopped between its mark and its rename. When the new file
+*   **The database is marked by this copy, and there is no file at the
+    place**: the copy back stopped between its mark and its rename, or was
+    told that its mark failed although it was written. When the new file
     beside the place is the one the copy made (its SHA-256 is the
     marker's), it is renamed into place and the marker removed: the copy
     back committed, the command copies nothing again, and the Hub refuses.
-*   **The database is marked, and the copy's file is neither in place nor
-    beside it** (it was lost, or another file is there): refused with
-    `storage.database_moved`, and the marker stays pending. The database
-    still holds the installation as the copy read it, since nothing was
-    written to it after its mark. Make the copy again from it: take a dump
-    with the `pg_dump` command the message prints (the one `backup`
-    prints, which leaves out the rows of `leases`, and so the mark), make
-    the schema again and restore the dump into it as in [Backup and
-    restore](#backup-and-restore), then run the same `db copy` again: it
-    finds no mark and no file, and copies.
+    A side file at the place (`hub.db-wal`, `hub.db-shm`, `hub.db-journal`)
+    stops the rename: move it away, and settle again.
+*   **The database is marked by this copy, and the copy's file is neither
+    in place nor beside it** (it was lost, or another file is there):
+    refused with `storage.database_moved`, and the marker stays pending.
+    The message prints what the mark says. The database still holds the
+    installation as the copy read it, since nothing was written to it
+    after its mark. Make the copy again from it, in two steps:
+
+    1.  **Dump.** Run the `pg_dump` command the message prints. It is the
+        one `backup` prints: it writes `backup.dump` into the current
+        directory and leaves out the rows of `leases`, and so the mark.
+        Check the dump before anything is dropped: `pg_restore -l
+        ./backup.dump` must list the tables and their data.
+    2.  **Restore.** With no Hub running, do steps 1 and 2 of [Backup and
+        restore](#backup-and-restore): drop the schema and make it again,
+        then restore the dump into it. Do not do step 3, and do not start
+        the Hub.
+
+    Then run the same `db copy` again: it finds no mark and no file, and
+    copies. It first removes any file at `hub.db.copying`: move a file you
+    want to keep away from there before.
 *   **The copy's file is at the place** (its SHA-256 is the marker's): the
-    copy back committed when the database is marked, and the marker is
-    removed. When it is not marked, it is refused: a copy back marks its
-    source before its file is put in place, so the source may have been
-    written to since. Move the file aside and run the copy back again,
-    which copies what the database holds now.
+    copy back committed when the database is marked by this copy, and the
+    marker is removed, with a second name of the database that a rename by
+    a hard link left at `hub.db.copying`. When it is not marked, it is
+    refused: a copy back marks its source before its file is put in place,
+    so the source may have been written to since. Move the file aside and
+    run the copy back again, which copies what the database holds now.
 *   **Any other file at the place** is refused: move it aside, and run the
     copy back again.
+
+**A file system without a safe rename.** The copy back puts its file in
+place only where nothing is: with a rename that replaces nothing, or, on
+a file system without one, with a hard link, whose other name
+(`hub.db.copying`) it then removes. Some network and FUSE file systems
+make neither. On such a file system the copy back fails after its mark,
+and so does every settling; the message names this, and the marker stays
+pending with the file beside its place. Move the data directory, with
+`database_moved` and `hub.db.copying` in it, to a file system that makes
+such a rename (any local Linux file system does), and run the same `db
+copy` again or start the Hub with the PostgreSQL configuration: either
+puts the file in place. If the file was lost on the way, make the copy
+again with the two steps above, with the data directory on such a file
+system.
 
 To move to PostgreSQL again later, copy into a new schema with `db
 copy`, as the first time.
