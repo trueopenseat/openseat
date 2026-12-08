@@ -544,7 +544,7 @@ deployment fails with this code, and can be made again. Those who wait
 for a page keep waiting while the candidate is asked for once more;
 when the second start is refused too they are told the code, and the
 next start is asked a moment later. The render of a job's deployment or
-rollback is asked once more in the same way, and its deployment fails
+rollback is asked once more in the same way, under a new instance id, and its deployment fails
 with this code when the second start waits out the bound too. The
 wait counts against the instance's `startup_timeout` like the rest of
 its start: with the default of 2 minutes the wait never reaches it, and
@@ -569,8 +569,10 @@ what was made, queues the run again with its attempt unused, and does
 not end it as `run.lost`. The run is not chosen while that removal goes
 on.
 
-With the mark present the run counts as started, and is never run again
-without its attempt. Podman's state of the container is not read for
+With the mark present the run counts as started, and is not run again
+without its attempt. The one exception is the start let through as the
+test of a refusal, described above: it has its mark, and waits again
+with its attempt unused. Podman's state of the container is not read for
 this question: after a restart of the host, or the loss of the runtime
 user's run directory, Podman shows `created` again for a container that
 ran. Such a run is given up as `run.lost`, as a run whose container is
@@ -580,11 +582,20 @@ is written; its run counts as started too.
 All this is so on `podman` only; on the other kinds such a run is lost
 as before, because a unit that ran and was cleaned away cannot be told
 from none. The note is in the Hub's data directory: a Hub started on
-another data directory finds no note, and queues such a run again. One
-case is run again that was lost before: a start that failed after its
-container had run for a moment, where the Hub stopped before it stored
-the failure. The kind had deleted the container and then the note, so
-nothing of the run was left.
+another data directory finds no note, and queues such a run again.
+
+A start that fails after the mark was written may have run for a
+moment: Podman answered the start with an error, or the first look at
+the container failed. The kind then removes the container and the
+run's directories, and keeps the note and the mark, with the run's end
+stored beside them as lost. The Hub removes them after it stored the
+run's end, as it does for every run. So a Hub that stopped before it
+stored the failure leaves a run that the next Hub reads as started and
+lost; it is not run again with its attempt unused. A start that failed
+before the mark ran nothing, and the kind removes its note itself. A
+note directory is removed in one step: it is renamed away and then
+removed, so a removal that was cut off leaves no mark without its
+note.
 
 A start that was already past this gate when the sources were tried
 anew, and whose container starts after another start found the refusal,
