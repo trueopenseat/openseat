@@ -985,11 +985,13 @@ impl PodmanBackend {
     }
 
     async fn start_run_inner(&self, live: &Live, spec: &RunSpec, image: &str) -> Result<()> {
+        // A refusal that stands is one made before anything was started
+        // (C148(1)): the run waits for the backend, and is not lost.
         if lock(&self.state).sources.is_some_and(|s| s.none()) {
-            return Err(Error::new(
+            return Err(crate::error::mark_not_started(Error::new(
                 ErrorCode::BackendRuntimeRefused,
                 super::SOURCES_NONE,
-            ));
+            )));
         }
         self.may_start(live, spec.space_id).await?;
         let name = container_name(&spec.instance_id);

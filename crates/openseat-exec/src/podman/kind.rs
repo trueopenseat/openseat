@@ -1513,6 +1513,34 @@ impl PodmanBackend {
         Ok(None)
     }
 
+    /// Tries again the sources of liveness while none sees (C148(2)), as
+    /// an establishment with the record does, and nothing else: no probe,
+    /// no maintenance, nothing that runs is touched. On a running instance
+    /// of this Hub's, the sources are tested and the verdict kept; with
+    /// none running, they are left untried, and the next start tries them
+    /// on its container (C146(1)), which is stopped if they still see
+    /// nothing (C146(4)). A look that fails leaves the refusal.
+    async fn retry_sources(&self) -> Result<()> {
+        if !lock(&self.state).sources.is_some_and(|s| s.none()) {
+            return Ok(());
+        }
+        let live = self.live()?;
+        let found = self
+            .sources_from_running(
+                &live.client,
+                &live.hub_label,
+                live.runtime.0,
+                live.manager_cgroup.as_deref(),
+            )
+            .await?;
+        let mut state = lock(&self.state);
+        // Only a refusal that still stands is replaced.
+        if state.sources.is_some_and(|s| s.none()) {
+            state.sources = found;
+        }
+        Ok(())
+    }
+
     /// The log watcher (C96), started once.
     fn watch_logs(&self) {
         let mut watcher = lock(&self.watcher);
@@ -1626,8 +1654,12 @@ impl PodmanBackend {
 
     async fn start_inner(&self, live: &Live, spec: &InstanceSpec) -> Result<InstanceRef> {
         let instance = InstanceRef::new(spec.instance_id.clone());
+        // Made before anything, so no crash of the application (C148(1)).
         if lock(&self.state).sources.is_some_and(|s| s.none()) {
-            return Err(Error::new(ErrorCode::BackendRuntimeRefused, SOURCES_NONE));
+            return Err(crate::error::mark_not_started(Error::new(
+                ErrorCode::BackendRuntimeRefused,
+                SOURCES_NONE,
+            )));
         }
         self.may_start(live, spec.space_id).await?;
         self.id_unused(live, spec).await?;
@@ -3420,6 +3452,10 @@ impl Backend for PodmanBackend {
             .sources
             .is_some_and(|s| s.none())
             .then(|| SOURCES_NONE.to_owned())
+    }
+
+    async fn retry_runtime(&self) -> Result<()> {
+        self.retry_sources().await
     }
 
     async fn stop_run(&self, run: &RunRef, grace: Duration) -> Result<()> {

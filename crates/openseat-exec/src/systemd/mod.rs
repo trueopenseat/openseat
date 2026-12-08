@@ -820,6 +820,10 @@ impl Backend for SystemdBackend {
         None
     }
 
+    async fn retry_runtime(&self) -> Result<()> {
+        Ok(())
+    }
+
     async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {
         match self.client.run_status(run.run_id, &run.instance_id).await {
             Ok(status) => Ok(status),

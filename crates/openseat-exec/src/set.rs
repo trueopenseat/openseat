@@ -1779,6 +1779,13 @@ impl Backends {
         Ok(self.named(name)?.backend.runtime_refusal())
     }
 
+    /// Has the backend `name` try again a refusal of its runtime that
+    /// stands ([`crate::Backend::retry_runtime`], C148(2)). Refused for a
+    /// backend that is not configured.
+    pub async fn retry_runtime(&self, name: &str) -> Result<()> {
+        self.named(name)?.backend.retry_runtime().await
+    }
+
     /// Has every backend establish its protections.
     pub async fn establish_all(&self) -> Vec<(String, Result<Capabilities>)> {
         let mut all = Vec::new();

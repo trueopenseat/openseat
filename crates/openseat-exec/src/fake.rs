@@ -149,6 +149,8 @@ pub enum Call {
     StartRun {
         run: RunId,
     },
+    /// `retry_runtime` (C148(2)).
+    RetryRuntime,
     StopRun {
         run: RunId,
     },
@@ -1270,6 +1272,14 @@ impl Backend for FakeBackend {
         inner.calls.push(Call::Start {
             instance: spec.instance_id.clone(),
         });
+        // As the `podman` kind's: a refusal of its runtime that stands is
+        // made before anything was started (C148(1)).
+        if let Some(why) = &inner.runtime_refusal {
+            return Err(crate::error::mark_not_started(Error::new(
+                ErrorCode::BackendRuntimeRefused,
+                why.clone(),
+            )));
+        }
         if inner.instances.contains_key(&spec.instance_id) {
             return Err(Error::new(
                 ErrorCode::InstanceLost,
@@ -1516,7 +1526,10 @@ impl Backend for FakeBackend {
         let mut inner = self.lock();
         inner.calls.push(Call::StartRun { run: spec.run_id });
         if let Some(why) = &inner.runtime_refusal {
-            return Err(Error::new(ErrorCode::BackendRuntimeRefused, why.clone()));
+            return Err(crate::error::mark_not_started(Error::new(
+                ErrorCode::BackendRuntimeRefused,
+                why.clone(),
+            )));
         }
         if inner.runs.contains_key(&spec.run_id) {
             return Err(Error::new(
@@ -1606,6 +1619,15 @@ impl Backend for FakeBackend {
 
     fn runtime_refusal(&self) -> Option<String> {
         self.lock().runtime_refusal.clone()
+    }
+
+    /// The check is made again, and sees: the refusal ends, as with
+    /// `establish`.
+    async fn retry_runtime(&self) -> Result<()> {
+        let mut inner = self.lock();
+        inner.calls.push(Call::RetryRuntime);
+        inner.runtime_refusal = None;
+        Ok(())
     }
 
     async fn stop_run(&self, run: &RunRef, _grace: Duration) -> Result<()> {

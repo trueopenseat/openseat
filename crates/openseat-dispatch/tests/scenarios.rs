@@ -202,6 +202,38 @@ async fn a_start_a_kind_refused_before_it_made_anything_is_no_crash() {
     assert!(h.live(app.space).is_empty());
 }
 
+/// C148(1): while the backend's kind refuses its runtime, a start it
+/// refuses on that ground made nothing: no crash at start, no crash-loop
+/// count, and the candidate fails with the refusal's own code. Once the
+/// backend is established again, the same space starts. Mutation caught:
+/// the standing refusal unmarked (each start then counts as
+/// `instance.exited_at_start`).
+#[tokio::test]
+async fn a_start_refused_while_the_runtime_is_refused_is_no_crash() {
+    let h = Hub::new();
+    let app = App::request();
+    h.fake
+        .set_runtime_refusal(Some("no source of liveness sees the containers"));
+    let change = h.d.set_spec(app.space, app.spec("h1"), Gate::Deploy);
+    h.settle().await;
+    let failure = change.wait().await.unwrap_err();
+    assert_eq!(
+        failure.code,
+        ErrorCode::BackendRuntimeRefused,
+        "{failure:?}"
+    );
+    assert_ne!(failure.reason, Some(ErrorCode::InstanceExitedAtStart));
+    assert!(h.events.of("instance.crashed").is_empty());
+    assert!(h.events.of("space.crash_loop").is_empty());
+    assert!(h.live(app.space).is_empty());
+
+    openseat_exec::Backend::establish(&h.fake).await.unwrap();
+    let change = h.d.set_spec(app.space, app.spec("h2"), Gate::Deploy);
+    h.settle().await;
+    change.wait().await.unwrap();
+    assert_eq!(h.in_state(app.space, InstanceState::Ready).len(), 1);
+}
+
 #[tokio::test]
 async fn a_ready_instance_drains_when_its_spec_is_no_longer_wanted() {
     let h = Hub::new();

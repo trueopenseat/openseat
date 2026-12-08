@@ -3440,10 +3440,12 @@ async fn untested(place: &Place) -> PodmanBackend {
 /// its runtime has run: the kind stops it and keeps what it made for the
 /// Hub, and answers the refusal's own code marked as a run that started
 /// and was stopped. While the refusal stands nothing more starts, refused
-/// before anything is made; once the backend is established again, runs
-/// start. Mutations caught: the container deleted at the refusal (the Hub
-/// could then not store the end before the removal), the mark missing (the
-/// Hub records the run lost and gives it up), the refusal not standing.
+/// before anything is made and marked so (C148(1)); once the kind tried
+/// the refusal again with a source that sees (C148(2)), or the backend is
+/// established again, runs start. Mutations caught: the container deleted
+/// at the refusal (the Hub could then not store the end before the
+/// removal), the mark missing (the Hub records the run lost and gives it
+/// up), the refusal not standing, the standing refusal unmarked.
 #[tokio::test]
 async fn a_run_whose_runtime_is_refused_after_its_start_is_stopped_and_kept() {
     if as_root() {
@@ -3495,18 +3497,53 @@ async fn a_run_whose_runtime_is_refused_after_its_start_is_stopped_and_kept() {
         !openseat_exec::error::started_and_refused(&other),
         "{other}"
     );
+    // Made before anything: the run waits for the backend, and an
+    // instance's start is no crash (C148(1)).
+    assert!(
+        openseat_exec::error::refused_before_start(&other),
+        "{other}"
+    );
+    let instance = backend.start(place.spec(Network::Deny)).await.unwrap_err();
+    assert_eq!(
+        instance.code,
+        ErrorCode::BackendRuntimeRefused,
+        "{instance}"
+    );
+    assert!(
+        openseat_exec::error::refused_before_start(&instance),
+        "{instance}"
+    );
     assert_eq!(place.fake.alive_names().len(), containers);
     // The Hub removes the stopped run.
     backend.remove_run(&run).await.unwrap();
     assert!(place.fake.id_of(&name).is_none());
-    // Established again, with a source that sees: runs start.
+    // Tried again with nothing running (C148(2)): left for the next
+    // start, which tries them on its container; while no source sees, that
+    // run is stopped too, and the refusal stands again.
+    backend.retry_runtime().await.unwrap();
+    assert!(backend.runtime_refusal().is_none());
+    let again = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+    let again_run = openseat_exec::RunRef {
+        run_id: again.run_id,
+        instance_id: again.instance_id.clone(),
+    };
+    let e = backend.start_run(again).await.unwrap_err();
+    assert!(openseat_exec::error::started_and_refused(&e), "{e}");
+    assert!(backend.runtime_refusal().is_some());
+    backend.remove_run(&again_run).await.unwrap();
+    // Tried again once a source sees: runs start, with no new
+    // establishment, and the refusal is gone.
     place.fake.set(|k| k.scopes_hidden = false);
-    backend.establish().await.unwrap();
+    backend.retry_runtime().await.unwrap();
     assert!(backend.runtime_refusal().is_none());
     backend
         .start_run(run_spec(&place, &["/bin/sh", "-c", "sleep 600"]))
         .await
         .unwrap();
+    assert!(backend.runtime_refusal().is_none());
+    // Established again: the same.
+    backend.establish().await.unwrap();
+    assert!(backend.runtime_refusal().is_none());
 }
 
 /// [C146(4), C147(5)] What the kind's own check cannot decide is never a

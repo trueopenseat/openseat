@@ -83,6 +83,9 @@ pub(crate) struct Jobs {
     /// They are not cancelled for it (C136(4)); each pass of the scheduler
     /// reads the state again, and `admin status` names them meanwhile.
     unknown: Mutex<BTreeMap<RunId, Uncancelled>>,
+    /// Waiting runs held because their backend refuses its runtime, each
+    /// said once in the log (C148(2)).
+    held_on_refusal: Mutex<HashSet<RunId>>,
     pub index: OutputIndex,
     /// Held from reading what a space serves to remembering it, so that
     /// of two refreshes the one that read last also writes last.
@@ -108,6 +111,7 @@ impl Jobs {
             swept_to: Mutex::new(None),
             uncancelled: Mutex::new(BTreeMap::new()),
             unknown: Mutex::new(BTreeMap::new()),
+            held_on_refusal: Mutex::new(HashSet::new()),
             index: OutputIndex::default(),
             refresh: tokio::sync::Mutex::new(()),
         }
@@ -1539,6 +1543,8 @@ impl<S: Store + 'static> Deployer<S> {
             .filter(|run| run.state == RunState::Queued)
             .filter(|run| run.not_before.is_none_or(|at| at <= now))
             .collect();
+        // A run said held that no longer waits is forgotten.
+        locked(&inner.jobs.held_on_refusal).retain(|id| waiting.iter().any(|run| run.id == *id));
         // A refresh waits while a deployment of its space is under way:
         // the owner's token is withheld meanwhile, and the refresh of the
         // deployment that queued it would render without it. The
@@ -1677,19 +1683,23 @@ impl<S: Store + 'static> Deployer<S> {
                         held.insert(run.variant.clone());
                         continue;
                     }
-                    // A retry waits, queued, while the backend of its
-                    // version refuses the runtime of every run: it is not
-                    // tried again there until the backend is established
-                    // again (C146(4)). Later runs of its variant wait
-                    // behind it.
-                    if run.trigger == RunTrigger::Retry
-                        && let Ok(Some(why)) =
-                            inner.backends.runtime_refusal(budget_of(&context.version))
+                    // A run waits, queued, while the backend of its
+                    // version refuses the runtime of every run, the first
+                    // attempt as much as a retry: it is not started there
+                    // until the backend is established again (C146(4),
+                    // C148(1)). Later runs of its variant wait behind it.
+                    // Each run so held is said once (C148(2)).
+                    if let Ok(Some(why)) =
+                        inner.backends.runtime_refusal(budget_of(&context.version))
                     {
-                        tracing::debug!(
-                            run = %run.id,
-                            "a retry waits while its backend refuses its runtime: {why}"
-                        );
+                        if locked(&inner.jobs.held_on_refusal).insert(run.id) {
+                            tracing::warn!(
+                                run = %run.id,
+                                space = %run.space_id,
+                                "a run waits, queued, while its backend refuses its runtime; it \
+                                 starts once the backend is established again: {why}"
+                            );
+                        }
                         held.insert(run.variant.clone());
                         continue;
                     }

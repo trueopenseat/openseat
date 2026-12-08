@@ -504,12 +504,25 @@ start after it tries them. A source that does not see the probe is not used. Wit
 refused, and the note names the unit settings that hide them
 (`ProtectProc=`, `PrivatePIDs=`, `ProtectControlGroups=`). The refusal
 stands until the backend is established again, at the next start of the
-Hub or a probe after it (C146(4)). A run whose container had started
+Hub, or until the kind tries it again and its sources see: the Hub looks
+every 30 seconds whether a backend refuses its runtime, and while it
+does, has the kind try again at once, and after 10 seconds, doubled
+each time up to 5 minutes (C146(4), C148(2)). The kind tests the
+sources on a running instance of this Hub's, or, with none running,
+leaves them untried for the next start, whose container is stopped as
+above if they still see nothing; it starts no probe and touches nothing
+that runs. The Hub's log says when a backend begins to refuse, with the
+reason, and when it no longer does. A run whose container had started
 before the refusal has run: the kind stops it and keeps what it made,
 and the Hub records the run with `backend.runtime_refused`, not lost,
-removes it, and tries it again under the job's `retries`, but not on
-that backend while the refusal stands: the retry waits, queued, until
-the backend is established again. The packaged
+removes it, and tries it again under the job's `retries`. While the
+refusal stands, nothing is started on that backend, and what the kind
+refuses on that ground was refused before anything was made, and says
+so (C148(1)): a run, the first attempt as much as a retry, waits,
+queued, until the backend is established again, and the Hub's log
+names each run that waits, once, with the refusal (C148(2)); a refused
+start of an instance does not count as the application ending at its
+start. The packaged
 unit keeps `ProtectProc=invisible`: the signal and the cgroup scope
 still see. It also gives the Hub write access to the kind's two roots
 (`ReadWritePaths=-/run/openseat-ctr -/var/lib/openseat-podman`, each

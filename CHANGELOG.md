@@ -8000,6 +8000,27 @@ point; these are the ones of the lease and the work gate.
   no conmon pid and no cgroup when asked to, and can name them late;
   `the_sources_are_tested_only_on_a_container_that_runs` covers both.
 
+### Stage 4, piece 4.3-L: a refusal of the runtime that stands made nothing, and is tried again (C148(1), C148(2))
+
+- While the `podman` kind refuses its runtime (no source of liveness
+  sees the runtime user's containers), the start of a run or of an
+  instance it refuses on that ground says that nothing was started.
+  Before, a run's first attempt so refused was recorded `run.lost`,
+  given up and counted as a unit of unknown state of its space, and an
+  instance's start counted as the application ending at its start.
+- The Hub holds every waiting run on a backend that refuses its
+  runtime, the first attempt as much as a retry, until the backend is
+  established again; the log names each run so held once, with the
+  refusal, at the level an operator reads.
+- The Hub looks every 30 seconds whether a backend refuses its runtime,
+  and while it does, has the kind try the refusal again at once, and
+  then after 10 seconds, doubled each time up to 5 minutes
+  (`Backend::retry_runtime`, a new operation of the backend interface):
+  the `podman` kind tests its sources of liveness on a running instance
+  of the Hub's, or leaves them untried for the next start, and starts
+  no probe and touches nothing that runs. Before, the refusal stood
+  until the Hub restarted.
+
 ### Stage 4, piece 4.3-L: the `podman` job is required (C145(6))
 
 - The `podman` job of `platforms.yml` is required on both hosted

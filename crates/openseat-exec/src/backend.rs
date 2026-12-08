@@ -1195,6 +1195,14 @@ pub trait Backend: Send + Sync + 'static {
     /// no retry on the backend while it is `Some`.
     fn runtime_refusal(&self) -> Option<String>;
 
+    /// Tries again the refusal [`Self::runtime_refusal`] names (C148(2)):
+    /// the check that made it is made again, or left for the next start,
+    /// without stopping, removing or changing anything that runs; the Hub
+    /// asks it at the times it would establish the backend again. An
+    /// error says why the refusal still stands. A kind whose checks refuse
+    /// nothing once it is established answers at once.
+    fn retry_runtime(&self) -> impl Future<Output = Result<()>> + Send;
+
     /// Ends a run that is still going: asks, then ends it by force after
     /// the grace period. A run that has ended already is left as it is.
     fn stop_run(&self, run: &RunRef, grace: Duration) -> impl Future<Output = Result<()>> + Send;
@@ -1345,6 +1353,7 @@ pub trait DynBackend: Send + Sync + 'static {
     fn run_status<'a>(&'a self, run: &'a RunRef) -> BoxFuture<'a, Result<RunStatus>>;
     fn run_was_started<'a>(&'a self, run: &'a RunRef) -> BoxFuture<'a, Option<bool>>;
     fn runtime_refusal(&self) -> Option<String>;
+    fn retry_runtime(&self) -> BoxFuture<'_, Result<()>>;
     fn stop_run<'a>(&'a self, run: &'a RunRef, grace: Duration) -> BoxFuture<'a, Result<()>>;
     fn finish_run<'a>(
         &'a self,
@@ -1436,6 +1445,9 @@ impl<T: Backend> DynBackend for T {
     }
     fn runtime_refusal(&self) -> Option<String> {
         Backend::runtime_refusal(self)
+    }
+    fn retry_runtime(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(Backend::retry_runtime(self))
     }
     fn stop_run<'a>(&'a self, run: &'a RunRef, grace: Duration) -> BoxFuture<'a, Result<()>> {
         Box::pin(Backend::stop_run(self, run, grace))
