@@ -1631,3 +1631,71 @@ fn a_run_held_by_a_refusal_of_the_runtime_is_shown_as_waiting_with_the_reason() 
     assert!(ended.body["reason"].is_null(), "{}", ended.body);
     hub.stop();
 }
+
+/// [C150(2)] A run is shown with the refusal only while its backend
+/// refuses. The second run of a job that queues is found held at a try
+/// that is not seen. Once the first run is seen and runs on, the refusal
+/// has ended; the second run still waits, for the first, and is shown as
+/// a plain `queued` run. Mutation caught: the reason kept until the run
+/// stops waiting.
+#[test]
+fn a_run_is_shown_with_the_refusal_only_while_its_backend_refuses() {
+    let dir = temp();
+    let fakes = Fakes::new();
+    let hub = Hub::start(dir.path(), &fakes, false, "");
+    let token = hub.token();
+    let space = hub.space("job", "script-bash", None);
+    let queues = format!(
+        "{}\n[job]\nconcurrency = \"queue\"\n",
+        project("job", "script-bash")
+    );
+    hub.deploy(space.id, &script(&queues)).unwrap();
+    fakes.a.set_run_behaviour(RunBehaviour::Hangs);
+    fakes
+        .a
+        .set_runtime_refusal(Some("no source of liveness sees the containers"));
+    let first = hub
+        .on(hub.app.deployer.request_run(space.id, Some(hub.user)))
+        .unwrap();
+    let second = hub
+        .on(hub.app.deployer.request_run(space.id, Some(hub.user)))
+        .unwrap();
+    let (first_path, second_path) = (
+        format!("/api/v1/runs/{}", first.id),
+        format!("/api/v1/runs/{}", second.id),
+    );
+    // A try that is not seen: the first run is the test and waits again;
+    // the second had no room beside it, and is found held.
+    hub.on(openseat_exec::Backend::retry_runtime(&fakes.a))
+        .unwrap();
+    hub.until("the second run to be shown as held", |hub| {
+        hub.api(&token, "GET", &second_path, None).body["reason"] == "backend.runtime_refused"
+    });
+    let starts = |fake: &FakeBackend| {
+        fake.calls()
+            .iter()
+            .filter(|c| matches!(c, Call::StartRun { run } if *run == first.id))
+            .count()
+    };
+    hub.until("the first run to wait again", |hub| {
+        starts(&fakes.a) == 1 && hub.api(&token, "GET", &first_path, None).body["state"] == "queued"
+    });
+    // The first run is seen, and runs on.
+    fakes.a.set_runtime_sees(true);
+    hub.on(openseat_exec::Backend::retry_runtime(&fakes.a))
+        .unwrap();
+    hub.until("the first run to run", |hub| {
+        starts(&fakes.a) == 2
+            && hub.api(&token, "GET", &first_path, None).body["state"] == "running"
+    });
+    assert!(openseat_exec::Backend::runtime_refusal(&fakes.a).is_none());
+    let shown = hub.api(&token, "GET", &second_path, None);
+    assert_eq!(shown.body["state"], "queued", "{}", shown.body);
+    assert!(shown.body["reason"].is_null(), "{}", shown.body);
+    assert!(shown.body["message"].is_null(), "{}", shown.body);
+    assert!(!has(
+        &fakes.a,
+        |c| matches!(c, Call::StartRun { run } if *run == second.id)
+    ));
+    hub.stop();
+}

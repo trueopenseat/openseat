@@ -1578,6 +1578,331 @@ async fn a_run_that_waits_again_can_be_cancelled() {
     );
 }
 
+/// C150(1): what a test start that was not seen left does not cost the
+/// run when its removal fails. The run waits again; the Hub tries the
+/// removal once and not again in the background; the run's next start
+/// removes what was left, and the run runs at its first attempt. It is
+/// not lost, and no retry is made. Mutations caught: the next start
+/// answered that the run was started already (the run is then recorded
+/// lost and given up); the removal tried again beside the later start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_an_unseen_test_start_left_does_not_cost_the_run_when_its_removal_fails() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::succeeds(&[]));
+    hub.fake
+        .set_runtime_untried("no source of liveness sees the containers");
+    hub.fake.fail_run_removals(1);
+    let run = request(&hub, space.id).await;
+    hub.until("the run to wait again", || async {
+        tick(&hub).await;
+        starts_of(&hub, run.id) == 1
+            && removals_of(&hub, run.id) == 1
+            && hub.deployer.run(run.id).await.unwrap().state == RunState::Queued
+    })
+    .await;
+    a_while(&hub).await;
+    let now = hub.deployer.run(run.id).await.unwrap();
+    assert_eq!(now.state, RunState::Queued, "{now:?}");
+    assert_eq!(now.attempt, 1, "{now:?}");
+    assert_eq!(now.reason, None, "{now:?}");
+    assert_eq!(starts_of(&hub, run.id), 1);
+    assert_eq!(
+        removals_of(&hub, run.id),
+        1,
+        "the removal is tried once, and not again beside a later start"
+    );
+    assert!(
+        !hub.fake.removed_runs().contains(&run.id),
+        "the removal failed: what the test start made is still there"
+    );
+
+    hub.fake.set_runtime_sees(true);
+    openseat_exec::Backend::retry_runtime(&hub.fake)
+        .await
+        .unwrap();
+    let ran = ended(&hub, run.id).await;
+    assert_eq!(ran.state, RunState::Succeeded, "{ran:?}");
+    assert_eq!(ran.attempt, 1, "{ran:?}");
+    assert_eq!(starts_of(&hub, run.id), 2);
+    assert_eq!(
+        hub.store.list_runs(space.id, None, 10).await.unwrap().len(),
+        1,
+        "no retry was made: no attempt was used"
+    );
+    assert!(
+        hub.store
+            .stray_units(space.id, hub.now())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// C150(1): a Hub that stops after it stored that the run waits again,
+/// and before it removed what the run's test start left, costs the run
+/// nothing either. The next Hub finds the run waiting, and its start
+/// removes what was left. Mutation caught: the start answered that the
+/// run was started already (the run is then lost).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_an_unseen_test_start_left_does_not_cost_the_run_when_the_hub_stopped() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::succeeds(&[]));
+    hub.fake
+        .set_runtime_untried("no source of liveness sees the containers");
+    // The Hub stops in the removal: it never answers.
+    hub.backend.hold_removals(true);
+    let run = request(&hub, space.id).await;
+    hub.until("the removal to be asked for", || async {
+        tick(&hub).await;
+        hub.backend.removals_held() == 1
+    })
+    .await;
+    let now = hub.deployer.run(run.id).await.unwrap();
+    assert_eq!(now.state, RunState::Queued, "stored before the removal");
+    let host = hub.host.clone();
+    hub.deployer.release_runs();
+    drop(hub);
+    host.backend.hold_removals(false);
+
+    let hub = Hub::on(host, config());
+    hub.deployer.recover().await.unwrap();
+    let report = hub.deployer.resume_runs().await.unwrap();
+    assert!(report.watched.is_empty(), "{report:?}");
+    assert_eq!(report.waiting, 1, "{report:?}");
+    hub.deployer.load_outputs().await.unwrap();
+    hub.deployer.start_runner();
+    // The sweep leaves a run that is not over.
+    hub.deployer.sweep_runs().await.unwrap();
+    a_while(&hub).await;
+    assert_eq!(removals_of(&hub, run.id), 0, "nothing removed it yet");
+    assert_eq!(starts_of(&hub, run.id), 1);
+
+    hub.fake.set_runtime_sees(true);
+    openseat_exec::Backend::retry_runtime(&hub.fake)
+        .await
+        .unwrap();
+    let ran = ended(&hub, run.id).await;
+    assert_eq!(ran.state, RunState::Succeeded, "{ran:?}");
+    assert_eq!(ran.attempt, 1, "{ran:?}");
+    assert_eq!(starts_of(&hub, run.id), 2);
+    assert_eq!(
+        hub.store.list_runs(space.id, None, 10).await.unwrap().len(),
+        1
+    );
+}
+
+/// C150(2): a run is shown as held by the refusal only while its backend
+/// refuses. A second run of a variant that waits behind the first is
+/// found held at a try that is not seen; once the first is seen and
+/// runs, the second still waits, for the first, and is no longer shown
+/// with the refusal. Mutation caught: the reason kept until the run
+/// stops waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_is_shown_as_held_only_while_its_backend_refuses() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "[job]\nconcurrency = \"queue\"\n").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    hub.fake
+        .set_runtime_refusal(Some("no source of liveness sees the containers"));
+    let first = request(&hub, space.id).await;
+    let second = request(&hub, space.id).await;
+    // A try that is not seen: the first is the test and waits again; the
+    // second had no room beside it, and is found held.
+    openseat_exec::Backend::retry_runtime(&hub.fake)
+        .await
+        .unwrap();
+    hub.until("the test start", || async {
+        tick(&hub).await;
+        starts_of(&hub, first.id) == 1
+            && hub.deployer.run(first.id).await.unwrap().state == RunState::Queued
+    })
+    .await;
+    a_while(&hub).await;
+    assert!(hub.deployer.held_by_refusal(first.id).is_some());
+    assert!(hub.deployer.held_by_refusal(second.id).is_some());
+    assert_eq!(starts_of(&hub, second.id), 0);
+
+    // The first is seen, and runs on: the refusal has ended. The runs of
+    // a variant keep their order: the first is the test again.
+    hub.fake.set_runtime_sees(true);
+    openseat_exec::Backend::retry_runtime(&hub.fake)
+        .await
+        .unwrap();
+    hub.until("the test start that is seen", || async {
+        tick(&hub).await;
+        starts_of(&hub, first.id) == 2
+    })
+    .await;
+    until_running(&hub, first.id).await;
+    a_while(&hub).await;
+    assert!(openseat_exec::Backend::runtime_refusal(&hub.fake).is_none());
+    let waits = hub.deployer.run(second.id).await.unwrap();
+    assert_eq!(waits.state, RunState::Queued, "{waits:?}");
+    assert_eq!(starts_of(&hub, second.id), 0);
+    assert_eq!(
+        hub.deployer.held_by_refusal(second.id),
+        None,
+        "it waits for the first run now, not for the backend"
+    );
+    assert_eq!(hub.deployer.held_by_refusal(first.id), None);
+
+    hub.fake.end_run(first.id, RunEnd::Success, Some(0));
+    assert_eq!(ended(&hub, first.id).await.state, RunState::Succeeded);
+    hub.fake.set_run_behaviour(RunBehaviour::succeeds(&[]));
+    assert_eq!(ended(&hub, second.id).await.state, RunState::Succeeded);
+}
+
+/// C150(3): two runs started while the sources of liveness are untried,
+/// in jobs with no retries. The first start is the test and is not seen;
+/// the other is not stopped and charged for it. Both wait, with their
+/// attempts unused, and both run once a start is seen. Mutation caught:
+/// the start beside the test answered as one that started and was
+/// stopped (its job has then failed for good).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_runs_at_untried_sources_wait_and_use_no_attempt() {
+    let hub = Hub::new().await;
+    let one = script(&hub, "weekly", "").await;
+    let two = script(&hub, "monthly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::succeeds(&[]));
+    hub.fake
+        .set_runtime_untried("no source of liveness sees the containers");
+    let runs = [
+        request(&hub, one.id).await.id,
+        request(&hub, two.id).await.id,
+    ];
+    hub.until("the test start", || async {
+        tick(&hub).await;
+        starts_of(&hub, runs[0]) + starts_of(&hub, runs[1]) >= 1
+    })
+    .await;
+    a_while(&hub).await;
+    assert!(openseat_exec::Backend::runtime_refusal(&hub.fake).is_some());
+    for (id, space) in runs.into_iter().zip([one.id, two.id]) {
+        let now = hub.deployer.run(id).await.unwrap();
+        assert_eq!(now.state, RunState::Queued, "{now:?}");
+        assert_eq!(now.attempt, 1, "{now:?}");
+        assert_eq!(now.reason, None, "{now:?}");
+        assert_eq!(
+            hub.store.list_runs(space, None, 10).await.unwrap().len(),
+            1,
+            "no retry was made: no attempt was used"
+        );
+        assert!(
+            hub.store
+                .stray_units(space, hub.now())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    hub.fake.set_runtime_sees(true);
+    openseat_exec::Backend::retry_runtime(&hub.fake)
+        .await
+        .unwrap();
+    for id in runs {
+        let ran = ended(&hub, id).await;
+        assert_eq!(ran.state, RunState::Succeeded, "{ran:?}");
+        assert_eq!(ran.attempt, 1, "{ran:?}");
+    }
+}
+
+/// C150(4), C150(5): the runner against test starts that decide nothing.
+/// A test start that fails before anything ran spends the attempt of its
+/// own run, and of no other: the test is offered again only by the next
+/// try. A test run that ends before it is tested is recorded as any run,
+/// and the test goes to the next waiting run. Mutations caught: the test
+/// handed on after a start that failed before it ran (each held run then
+/// fails in turn, one per pass); the test lost after a run that ended at
+/// once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_starts_that_decide_nothing_spend_at_most_their_own_attempt() {
+    let hub = Hub::new().await;
+    let spaces = [
+        script(&hub, "daily", "").await,
+        script(&hub, "weekly", "").await,
+        script(&hub, "monthly", "").await,
+    ];
+    hub.fake.set_run_behaviour(RunBehaviour::succeeds(&[]));
+    hub.fake
+        .set_runtime_refusal(Some("no source of liveness sees the containers"));
+    hub.fake.set_runtime_undecided(2);
+    let mut runs = Vec::new();
+    for space in &spaces {
+        runs.push(request(&hub, space.id).await.id);
+    }
+    let states = |hub: &Hub| {
+        let (deployer, runs) = (hub.deployer.clone(), runs.clone());
+        async move {
+            let mut states = Vec::new();
+            for id in runs {
+                states.push(deployer.run(id).await.unwrap().state);
+            }
+            states
+        }
+    };
+    let count =
+        |states: &[RunState], state: RunState| states.iter().filter(|s| **s == state).count();
+    a_while(&hub).await;
+    assert_eq!(runs.iter().map(|id| starts_of(&hub, *id)).sum::<usize>(), 0);
+
+    // The first test start fails before anything ran: its run has
+    // failed, and the two others were not started.
+    hub.fake
+        .push_run_behaviour(RunBehaviour::StartFails(Error::new(
+            ErrorCode::RunFailed,
+            "the run cannot be started",
+        )));
+    openseat_exec::Backend::retry_runtime(&hub.fake)
+        .await
+        .unwrap();
+    hub.until("the failed test start", || async {
+        tick(&hub).await;
+        count(&states(&hub).await, RunState::Failed) == 1
+    })
+    .await;
+    a_while(&hub).await;
+    let now = states(&hub).await;
+    assert_eq!(count(&now, RunState::Failed), 1, "{now:?}");
+    assert_eq!(count(&now, RunState::Queued), 2, "{now:?}");
+    assert_eq!(
+        runs.iter().map(|id| starts_of(&hub, *id)).sum::<usize>(),
+        1,
+        "the test is not handed on after a start that failed before it ran"
+    );
+    assert!(!openseat_exec::Backend::runtime_test(&hub.fake));
+
+    // The next test run ends at once and decides nothing: it has run,
+    // and the last run is the test after it, which is not seen.
+    openseat_exec::Backend::retry_runtime(&hub.fake)
+        .await
+        .unwrap();
+    hub.until("the run that ended at once", || async {
+        tick(&hub).await;
+        count(&states(&hub).await, RunState::Succeeded) == 1
+    })
+    .await;
+    a_while(&hub).await;
+    let now = states(&hub).await;
+    assert_eq!(count(&now, RunState::Failed), 1, "{now:?}");
+    assert_eq!(count(&now, RunState::Succeeded), 1, "{now:?}");
+    assert_eq!(count(&now, RunState::Queued), 1, "{now:?}");
+    assert_eq!(runs.iter().map(|id| starts_of(&hub, *id)).sum::<usize>(), 3);
+    assert!(openseat_exec::Backend::runtime_refusal(&hub.fake).is_some());
+    let last = runs[now.iter().position(|s| *s == RunState::Queued).unwrap()];
+    assert_eq!(starts_of(&hub, last), 1, "the test went to the next run");
+    assert_eq!(hub.deployer.run(last).await.unwrap().attempt, 1);
+
+    hub.fake.set_runtime_sees(true);
+    openseat_exec::Backend::retry_runtime(&hub.fake)
+        .await
+        .unwrap();
+    let ran = ended(&hub, last).await;
+    assert_eq!(ran.state, RunState::Succeeded, "{ran:?}");
+    assert_eq!(ran.attempt, 1, "{ran:?}");
+}
+
 /// C149(4): a render of a deployment is not held while its backend
 /// refuses its runtime. It is refused at once, the deployment fails with
 /// `backend.runtime_refused`, and nothing is tried again; when the render
