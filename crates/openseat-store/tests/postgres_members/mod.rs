@@ -2282,3 +2282,39 @@ async fn work_under_a_lease_commits_nothing_once_the_lease_has_passed() {
     // Outside the scope the member still writes.
     any_write(&handle, "outside").await.unwrap();
 }
+
+/// A member that is cleaned with its ending has one time in `ended_at`
+/// and `cleaned_at`: the statement reads the server's clock once. With
+/// two readings the two differed by a millisecond now and then; here 300
+/// leaves and 300 successions, each of which would show it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ending_that_cleans_stores_one_time() {
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    let mut earlier = joined(&store, "node").await;
+    for round in 0..300 {
+        let leaving = joined(&store, &format!("leaving-{round}")).await;
+        assert!(store.leave_member(&leaving.id, false).await.unwrap());
+        let left = stored(&store, &leaving.id).await;
+        assert!(left.ended_at.is_some());
+        assert_eq!(left.cleaned_at, left.ended_at, "round {round}: a leave");
+        let succeeding = JoinRule {
+            succeeds: Some(earlier.id.clone()),
+            ..rule()
+        };
+        let Joined::Member(next) = store
+            .join_member(&new_member("node"), &succeeding)
+            .await
+            .unwrap()
+        else {
+            panic!("round {round}: the succession was refused");
+        };
+        let ended = stored(&store, &earlier.id).await;
+        assert!(ended.ended_at.is_some());
+        assert_eq!(
+            ended.cleaned_at, ended.ended_at,
+            "round {round}: a succession"
+        );
+        earlier = *next;
+    }
+}
