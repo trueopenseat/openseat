@@ -710,6 +710,17 @@ impl<S: Store + 'static> Deployer<S> {
         self.deployment(id).await
     }
 
+    /// Whether a task of this process drives the deployment and it was
+    /// asked to stop. For tests: a cancel is seen only between the steps
+    /// of a deployment, and a test that lets a held step go on waits for
+    /// the cancel first.
+    #[doc(hidden)]
+    pub fn cancel_asked(&self, id: DeploymentId) -> bool {
+        locked(&self.inner.running)
+            .get(&id)
+            .is_some_and(|running| *running.cancel.borrow())
+    }
+
     /// The error of a deployment that failed or was cancelled, with its
     /// phase and the last lines of output. The deployment's log holds it;
     /// if the log is gone, the code stored with the deployment is all

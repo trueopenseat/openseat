@@ -563,9 +563,16 @@ async fn a_move_that_cannot_take_its_second_look_is_cancelled_and_undone() {
     // succeeds was taken by one of those on a slow database, while the
     // held read was still on its way.
     hub.store.let_go_and_lose("space");
-    hub.until("the move's deployment to be recorded", || async {
-        let (_, rows) = hub.store.rebuild(rebuild.id).await.unwrap().unwrap();
-        rows[0].deployment_id.is_some()
+    // The move's first phase stored its deployment already. The take is
+    // let go only once the rebuild has asked that deployment to stop: the
+    // deployment sees a cancel only between the steps of the move, and a
+    // take that ended before the cancel was asked left no step to see it
+    // at. On a slow database the read that was let go took longer than
+    // the test's own reads, and the move went on to `b`.
+    let (_, rows) = hub.store.rebuild(rebuild.id).await.unwrap().unwrap();
+    let moved_by = rows[0].deployment_id.unwrap();
+    hub.until("the rebuild to ask its deployment to stop", || async {
+        hub.deployer.cancel_asked(moved_by)
     })
     .await;
     hub.events.on_event(None);
