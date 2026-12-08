@@ -136,7 +136,7 @@ impl SqliteStore {
             .await
             .map_err(map_error)?;
         let described = super::schema::describe(&pool).await;
-        pool.close().await;
+        super::close_pool(&pool).await;
         let found = differences(&described?);
         if !found.is_empty() {
             return Err(CopyError::Refused(format!(
@@ -619,7 +619,7 @@ impl SqliteTarget {
                 Ok(()) => super::schema::describe(&pool).await,
                 Err(e) => Err(e),
             };
-            pool.close().await;
+            super::close_pool(&pool).await;
             let found = differences(&described?);
             if !found.is_empty() {
                 return Err(CopyError::Refused(format!(

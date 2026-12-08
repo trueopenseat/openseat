@@ -178,7 +178,7 @@ impl SqliteStore {
             Ok((records, groups))
         }
         .await;
-        pool.close().await;
+        super::close_pool(&pool).await;
         read
     }
 
@@ -219,7 +219,7 @@ impl SqliteStore {
             Ok(u64::try_from(count).unwrap_or(0))
         }
         .await;
-        pool.close().await;
+        super::close_pool(&pool).await;
         read
     }
 }

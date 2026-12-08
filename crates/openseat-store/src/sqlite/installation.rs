@@ -80,7 +80,7 @@ impl SqliteStore {
             })
         }
         .await;
-        pool.close().await;
+        super::close_pool(&pool).await;
         peeked
     }
 }
