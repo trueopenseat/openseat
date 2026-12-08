@@ -286,6 +286,12 @@ impl SqliteStore {
         sqlx::query("SELECT 1").execute(&self.readers).await.is_ok()
     }
 
+    /// Whether [`SqliteStore::close`] was called: nothing is read or
+    /// written through this store any more.
+    pub fn is_closed(&self) -> bool {
+        self.writer.is_closed()
+    }
+
     /// Closes the connections and gives the lock on the database up, so
     /// that it can be opened again at once. Outstanding clones stop
     /// working. No connection is open once this has answered

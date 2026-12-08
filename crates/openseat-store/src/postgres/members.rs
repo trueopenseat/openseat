@@ -154,8 +154,14 @@ const MOVE_RUNNING_RUNS: &str = "UPDATE runs SET node_id = $2,
 /// member's lock last (C94); the succession, which goes on to other
 /// tables, must take them in that order too, or the two wait for each
 /// other.
+///
+/// `FOR NO KEY UPDATE`, which is what the change of `node_id` needs
+/// (C116(7)): `deployments.run_id` refers to these rows, and a
+/// deployment that records its run holds the deployment's row and then
+/// asks for the run's key to be shared. `FOR UPDATE` would refuse that,
+/// and the two would wait for each other.
 const LOCK_RUNNING_RUNS: &str = "SELECT id FROM runs
-    WHERE node_id = $1 AND state = 'running' ORDER BY id FOR UPDATE";
+    WHERE node_id = $1 AND state = 'running' ORDER BY id FOR NO KEY UPDATE";
 
 /// As [`LOCK_RUNNING_RUNS`], the unfinished deployments of the member
 /// `$1`. Also the first statement of `clean_member` (kind O), which ends

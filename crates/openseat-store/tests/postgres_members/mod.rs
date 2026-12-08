@@ -2123,6 +2123,64 @@ async fn a_cleaning_and_a_succession_wait_in_one_order() {
     }
 }
 
+/// C116(7): the succession locks the running runs it moves `FOR NO KEY
+/// UPDATE`. A deployment that records its run holds the run's key
+/// shared, through the foreign key of `deployments.run_id`; the
+/// succession does not wait for it, so the two cannot wait for each
+/// other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_succession_does_not_wait_for_a_writer_that_shares_a_run_s_key() {
+    let Some(case) = case().await else { return };
+    let store = case
+        .open_patient_as("a1160000000000000000000000000007")
+        .await;
+    let mut writer = case.admin().await;
+    let earlier = joined(&store, "alpha").await;
+    let owner = fx::user("ada");
+    store.insert_user(&owner).await.unwrap();
+    let mut space = fx::space("report", &owner);
+    space.kind = SpaceKind::Job;
+    store.insert_space(&space).await.unwrap();
+    let files = fx::bundle(&space, "sha256:aaaa");
+    store.insert_bundle(&files).await.unwrap();
+    let mut version = fx::version(&files);
+    version.plan = runs::job_plan();
+    let version = store.insert_version(&version).await.unwrap();
+    let mut running = runs::run(&version, &owner);
+    running.node_id = earlier.id.as_str().to_owned();
+    store.insert_run(&running).await.unwrap();
+    running.state = RunState::Running;
+    running.started_at = Some(NOW);
+    let running = store.update_run(&running, RunState::Queued).await.unwrap();
+
+    // What the check of the foreign key takes for a deployment that
+    // names the run, held open.
+    sqlx::query("BEGIN").execute(&mut writer).await.unwrap();
+    sqlx::query("SELECT 1 FROM runs WHERE id = $1 FOR KEY SHARE")
+        .bind(running.id.to_string())
+        .execute(&mut writer)
+        .await
+        .unwrap();
+    let succeeding = JoinRule {
+        succeeds: Some(earlier.id.clone()),
+        ..rule()
+    };
+    let successor = new_member("alpha");
+    let joined = tokio::time::timeout(
+        Duration::from_secs(10),
+        store.join_member(&successor, &succeeding),
+    )
+    .await
+    .expect("the succession waits for a writer that only shares the run's key");
+    assert!(matches!(joined.unwrap(), Joined::Member(_)));
+    sqlx::query("ROLLBACK").execute(&mut writer).await.unwrap();
+    // The run is the successor's.
+    let moved = store.run(running.id).await.unwrap().unwrap();
+    assert_eq!(moved.node_id, successor.id.as_str());
+    assert_eq!(moved.state, RunState::Running);
+    assert!(!store.retried().contains(&"40P01"));
+}
+
 /// A write through a handle of any kind.
 async fn any_write(store: &openseat_store::HubStore, name: &str) -> Result<(), StoreError> {
     store
