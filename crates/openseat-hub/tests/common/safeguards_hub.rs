@@ -82,7 +82,12 @@ fn config_text(dir: &Path, on: &On, allow: bool, more: &str) -> String {
         On::Fake(_, require) => {
             format!("[[backends]]\nname = \"default\"\nkind = \"test\"\ndefault = true\n{require}")
         }
-        On::Systemd => "[isolation]\nuid_range = [200000, 299999]\n".to_owned(),
+        // The member's lock in the test's own directory, not in the
+        // machine's `/run/openseat` (C116(3)).
+        On::Systemd => format!(
+            "[isolation]\nuid_range = [200000, 299999]\n\n[node]\nruntime_dir = \"{}/lock\"\n",
+            dir.display()
+        ),
     };
     let safeguards = if allow {
         "[safeguards]\nallow_unprotected = true\n"

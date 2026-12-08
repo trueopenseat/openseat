@@ -614,6 +614,7 @@ mod tests {
     pub(crate) fn config() -> DeployConfig {
         DeployConfig {
             node_id: "node-1".into(),
+            one_member: true,
             bundle_limits: crate::bundle::BundleLimits {
                 archive_bytes: 1 << 20,
                 expanded_bytes: 1 << 22,

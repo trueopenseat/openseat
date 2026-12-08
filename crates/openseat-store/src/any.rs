@@ -491,6 +491,16 @@ impl HubStore {
         }
     }
 
+    /// Whether the connections were closed: a Hub whose store is closed
+    /// has stopped, whatever still holds its values.
+    pub fn is_closed(&self) -> bool {
+        match self.plain() {
+            Plain::Sqlite(store) => store.is_closed(),
+            #[cfg(feature = "postgres")]
+            Plain::Postgres(store) => store.is_closed(),
+        }
+    }
+
     /// Closes the connections.
     pub async fn close(&self) {
         match self.plain() {

@@ -86,12 +86,37 @@ pub fn wait_of(run_grace: Duration) -> Duration {
 /// absent and never removed; no child inherits it. What proves that an
 /// earlier process of the node has ended is that this process holds the
 /// lock on the file whose numbers the earlier member's row has.
+///
+/// A process holds the lock once. A Hub that is built in a process whose
+/// earlier Hub has stopped (its store is closed) takes the lock over
+/// from that Hub, whatever still keeps the earlier Hub's values: the
+/// tests build Hubs so, one after another in one process. An earlier Hub
+/// of the process that has not stopped refuses the next one, as another
+/// process would.
 pub struct RuntimeLock {
-    file: Mutex<std::fs::File>,
+    held: Arc<HeldFile>,
+    /// Which taking of the file this value is: the file's `owner` while
+    /// this value holds the lock.
+    taking: u64,
     path: PathBuf,
     dev: u64,
     ino: u64,
 }
+
+/// A lock file this process holds locked.
+struct HeldFile {
+    file: Mutex<std::fs::File>,
+    dev: u64,
+    ino: u64,
+    /// The taking that holds the lock now; 0 once it was given up.
+    owner: AtomicU64,
+    /// Whether the Hub that holds the lock has stopped.
+    over: Mutex<Option<Box<dyn Fn() -> bool + Send + Sync>>>,
+}
+
+/// The lock files this process holds, for a Hub built after another in
+/// the same process.
+static HELD: Mutex<Vec<std::sync::Weak<HeldFile>>> = Mutex::new(Vec::new());
 
 /// Why the lock was not taken.
 #[derive(Debug)]
@@ -127,8 +152,10 @@ impl LockRefused {
                 )
             }
             LockRefused::Io(why) => format!(
-                "{why}. The Hub needs its lock file in the runtime directory ({})",
-                ErrorCode::StorageDatabaseUnavailable.as_str()
+                "{why}. The Hub needs its lock file `member.lock` in a directory on this \
+                 machine that it can write: make that directory for the Hub's user, or name \
+                 another with `node.runtime_dir` ({})",
+                ErrorCode::NodeRuntimeDir.as_str()
             ),
         }
     }
@@ -169,6 +196,9 @@ impl RuntimeLock {
         match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => {}
             Err(e) if e == rustix::io::Errno::WOULDBLOCK => {
+                if let Some(lock) = Self::take_over(&file, path) {
+                    return Ok(lock);
+                }
                 let (id, pid) = read_note(&file);
                 return Err(LockRefused::Held {
                     path: path.to_owned(),
@@ -189,14 +219,71 @@ impl RuntimeLock {
                 path.display()
             ))
         })?;
-        let lock = RuntimeLock {
+        let held = Arc::new(HeldFile {
             file: Mutex::new(file),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            owner: AtomicU64::new(1),
+            over: Mutex::new(None),
+        });
+        {
+            let mut all = locked(&HELD);
+            all.retain(|known| known.strong_count() > 0);
+            all.push(Arc::downgrade(&held));
+        }
+        let lock = RuntimeLock {
+            held,
+            taking: 1,
             path: path.to_owned(),
             dev: meta.dev(),
             ino: meta.ino(),
         };
         lock.note(None);
         Ok(lock)
+    }
+
+    /// The lock on `file`, which is held, taken over from an earlier Hub
+    /// of this process that has stopped. `None` when another process
+    /// holds it, or a Hub of this process that has not stopped.
+    fn take_over(file: &std::fs::File, path: &Path) -> Option<RuntimeLock> {
+        let meta = file.metadata().ok()?;
+        let held = locked(&HELD)
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .find(|held| held.dev == meta.dev() && held.ino == meta.ino())?;
+        let taking = {
+            let mut over = locked(&held.over);
+            let stopped = over.as_ref().is_some_and(|over| over());
+            if !stopped || held.owner.load(Ordering::SeqCst) == 0 {
+                // Given up (0) means that another process holds it now.
+                return None;
+            }
+            *over = None;
+            held.owner.fetch_add(1, Ordering::SeqCst) + 1
+        };
+        let lock = RuntimeLock {
+            held,
+            taking,
+            path: path.to_owned(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        };
+        lock.note(None);
+        Some(lock)
+    }
+
+    /// Says how the lock learns that its Hub has stopped: from then on a
+    /// Hub built in this process may take the lock over.
+    pub fn over_when(&self, over: impl Fn() -> bool + Send + Sync + 'static) {
+        if self.holds() {
+            *locked(&self.held.over) = Some(Box::new(over));
+        }
+    }
+
+    /// Whether this value holds the lock: not once it gave it up, nor
+    /// once a later Hub of the process took it over.
+    fn holds(&self) -> bool {
+        self.held.owner.load(Ordering::SeqCst) == self.taking
     }
 
     /// The file's device and inode numbers.
@@ -211,11 +298,23 @@ impl RuntimeLock {
     /// Writes who holds the lock into the file, for the message of a
     /// process that finds it held. Nothing reads it for a decision.
     /// Gives the lock up before the process ends: at an orderly stop,
-    /// once the member's row is ended and nothing more is written as
-    /// that member. A Hub that is built again in the same process, as
-    /// the tests build it, then takes the lock anew.
+    /// once the Hub has tried to end its member's row and its handles
+    /// are shut, so that nothing more is written as that member. The row
+    /// may not be ended then (the database could not be reached): the
+    /// lock is free all the same, and the process ends next. A Hub that
+    /// is built again in the same process, as the tests build it, then
+    /// takes the lock anew.
     pub fn unlock(&self) {
-        let file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        // Not the lock of a later Hub of this process.
+        if self
+            .held
+            .owner
+            .compare_exchange(self.taking, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let file = locked(&self.held.file);
         if let Err(e) = rustix::fs::flock(&*file, rustix::fs::FlockOperation::Unlock) {
             tracing::debug!("the lock on {} was not given up: {e}", self.path.display());
         }
@@ -227,7 +326,10 @@ impl RuntimeLock {
             std::process::id(),
             id.map_or("", NodeId::as_str)
         );
-        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.holds() {
+            return;
+        }
+        let mut file = locked(&self.held.file);
         let written = file
             .set_len(0)
             .and_then(|()| file.rewind())
@@ -457,6 +559,12 @@ pub struct RejoinSteps {
     /// Step 1: cancels the tasks that work as the earlier member. They
     /// hold its handle, which is refused from now on.
     pub cancel: Box<dyn Fn(&NodeId) + Send + Sync>,
+    /// The process is the member `now` from here on. Called before the
+    /// Hub's handle follows the new member, so that nothing is stored
+    /// with the earlier member's id through the new member's handle: a
+    /// write between the two names the new member through the earlier
+    /// one's handle, and is refused.
+    pub member: Box<dyn Fn(&NodeId) + Send + Sync>,
     /// Steps 3 and 5: the Hub is the member `now`; it takes back from
     /// `earlier` what it may keep, and stops the rest.
     pub joined: Box<dyn Fn(NodeId, NodeId) -> Step + Send + Sync>,
@@ -505,6 +613,8 @@ pub struct Membership {
     steps: std::sync::OnceLock<RejoinSteps>,
     /// The row this start succeeded, and the rows it takes back from.
     succeeded: Mutex<Option<NodeId>>,
+    /// How this Hub joined, until the start has said it.
+    joined_as: Mutex<Option<String>>,
     takes_back: Mutex<Vec<NodeId>>,
     failing: AtomicBool,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
@@ -576,6 +686,12 @@ impl Membership {
         .await
         .map_err(|refusal| refusal.text())?;
         facts.lock.note(Some(hold.id()));
+        // A Hub whose store is closed has stopped: a Hub built after it
+        // in this process may take the lock over.
+        facts.lock.over_when({
+            let store = store.clone();
+            move || store.is_closed()
+        });
         let handle = hold.store();
         let (following, follow) = HubStore::following(&handle);
         let membership = Arc::new(Membership {
@@ -601,11 +717,12 @@ impl Membership {
             beats: Mutex::new(VecDeque::new()),
             steps: std::sync::OnceLock::new(),
             succeeded: Mutex::new(None),
+            joined_as: Mutex::new(None),
             takes_back: Mutex::new(Vec::new()),
             failing: AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),
         });
-        membership.note_case(&case);
+        *locked(&membership.joined_as) = Some(membership.note_case(&case));
         // On SQLite no heartbeat is written and nobody judges the one
         // member: nothing runs every five seconds.
         if membership.kind == DatabaseKind::Postgres {
@@ -642,29 +759,38 @@ impl Membership {
         Ok(membership)
     }
 
-    fn note_case(&self, case: &StartCase) {
+    /// Notes what the start found and gives the line that says it. The
+    /// line is not written here: [`Membership::announce`] writes it once
+    /// the warnings of the start are out, so that a start log still
+    /// begins with them.
+    fn note_case(&self, case: &StartCase) -> String {
         match case {
             StartCase::Succeed(earlier) => {
-                tracing::info!(
-                    node = %self.name,
-                    member = %self.id(),
-                    "this Hub took over from the earlier process of its node (member {earlier})"
-                );
                 *locked(&self.succeeded) = Some(earlier.clone());
+                format!(
+                    "this Hub took over from the earlier process of its node (member {earlier})"
+                )
             }
             StartCase::TakeBack(rows) => {
-                tracing::info!(
-                    node = %self.name,
-                    member = %self.id(),
+                locked(&self.takes_back).extend(rows.iter().cloned());
+                format!(
                     "this Hub joined as a new member; {} earlier row(s) of its node ended while \
                      the host lived, and what they still run is taken back",
                     rows.len()
-                );
-                locked(&self.takes_back).extend(rows.iter().cloned());
+                )
             }
             StartCase::New | StartCase::WaitThenJoin(_) => {
-                tracing::info!(node = %self.name, member = %self.id(), "this Hub joined as a new member");
+                "this Hub joined as a new member".to_owned()
             }
+        }
+    }
+
+    /// Writes, once, how this Hub joined. The start calls it after its
+    /// first warnings: the line of a backend for testing only stays the
+    /// first line of a start log.
+    pub fn announce(&self) {
+        if let Some(line) = locked(&self.joined_as).take() {
+            tracing::info!(node = %self.name, member = %self.id(), "{line}");
         }
     }
 
@@ -974,6 +1100,9 @@ impl Membership {
             .store(ms(hold.beat_sent_at()), Ordering::SeqCst);
         locked(&self.beats).clear();
         let handle = hold.store();
+        if let Some(steps) = self.steps.get() {
+            (steps.member)(&now);
+        }
         self.follow.set(&handle);
         self.handle.send_replace(handle);
         *self.hold.lock().await = Some(*hold);
@@ -1498,6 +1627,55 @@ mod tests {
             wait_of(Duration::from_secs(1200)),
             Duration::from_secs(1330)
         );
+    }
+
+    /// A Hub built in a process after another Hub of that process: it
+    /// is refused while the earlier one has not stopped, and takes the
+    /// lock over once it has, although the earlier Hub's values still
+    /// exist. What the earlier Hub does with its lock afterwards changes
+    /// nothing for the later one.
+    #[test]
+    fn a_later_hub_of_the_process_takes_the_lock_over_from_one_that_stopped() {
+        let dir = std::env::temp_dir().join(format!(
+            "openseat-member-lock-{}-{}",
+            std::process::id(),
+            NodeId::new()
+        ));
+        let path = dir.join("run").join(LOCK_FILE);
+        let first = RuntimeLock::take_at(&path).unwrap();
+        first.note(Some(&NodeId("member-1".into())));
+        let stopped = Arc::new(AtomicBool::new(false));
+        // Nothing says yet when the first has stopped: refused.
+        assert!(RuntimeLock::take_at(&path).is_err());
+        first.over_when({
+            let stopped = Arc::clone(&stopped);
+            move || stopped.load(Ordering::SeqCst)
+        });
+        assert!(
+            RuntimeLock::take_at(&path).is_err(),
+            "the first has not stopped"
+        );
+        stopped.store(true, Ordering::SeqCst);
+        let second = RuntimeLock::take_at(&path).expect("the lock is taken over");
+        assert_eq!(second.numbers(), first.numbers());
+        second.note(Some(&NodeId("member-2".into())));
+        // The first is still there, and can do nothing to the lock.
+        first.note(Some(&NodeId("member-1".into())));
+        first.unlock();
+        assert_eq!(
+            lock_holder(&path),
+            Some((Some("member-2".into()), Some(std::process::id())))
+        );
+        // The second has not stopped: a third is refused, as is a
+        // process that opens the file anew.
+        assert!(RuntimeLock::take_at(&path).is_err());
+        drop(first);
+        assert!(RuntimeLock::take_at(&path).is_err());
+        // Given up by the one that holds it, the lock is free.
+        second.unlock();
+        let third = RuntimeLock::take_at(&path).unwrap();
+        assert_eq!(third.numbers(), second.numbers());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

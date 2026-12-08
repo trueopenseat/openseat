@@ -1783,11 +1783,11 @@ fn the_superusers_password_of_the_harnesss_server_is_readable_by_nobody_else() {
     assert_eq!(cluster.database().sql("SELECT 1 AS one")[0]["one"], 1);
 }
 
-/// [C114 (7)] A runtime directory of a node's own outside a namespace is
-/// refused with a reason: a Hub cannot be given one yet. Nothing is
-/// started for it.
+/// [C114 (7), C116 (3)] Where each node's lock is. A node outside a
+/// namespace gets a directory of its own by the key `node.runtime_dir`;
+/// what cannot be given is refused with a reason.
 #[test]
-fn a_runtime_directory_of_its_own_outside_a_namespace_is_refused_with_a_reason() {
+fn a_runtime_directory_of_its_own_is_given_and_what_cannot_be_is_refused_with_a_reason() {
     let own = |index: usize, namespace: bool| {
         (
             index,
@@ -1806,22 +1806,27 @@ fn a_runtime_directory_of_its_own_outside_a_namespace_is_refused_with_a_reason()
         cluster::runtime_places(&default, root),
         Ok(vec![shared.clone(); 3])
     );
-    // Outside a namespace: refused.
+    // Outside a namespace: given, and another such node can have it.
     let asked = ClusterOptions {
-        node_options: BTreeMap::from([own(1, false)]),
+        node_options: BTreeMap::from([
+            own(1, false),
+            (
+                2,
+                NodeOptions {
+                    pid_namespace: false,
+                    runtime_dir: RuntimeDir::Of(1),
+                },
+            ),
+        ]),
         ..ClusterOptions::default()
     };
-    let reason = cluster::runtime_places(&asked, root).unwrap_err();
-    assert!(
-        reason.contains("node 1") && reason.contains("RuntimeDir::Own outside"),
-        "{reason}"
-    );
-    let started = Instant::now();
-    let at_start = refused(|| drop(Cluster::start(asked.clone())));
-    assert_eq!(at_start, reason);
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "nothing was started first"
+    assert_eq!(
+        cluster::runtime_places(&asked, root),
+        Ok(vec![
+            shared.clone(),
+            root.join("n1/run"),
+            root.join("n1/run")
+        ])
     );
     // In a namespace: given, and another node in a namespace can have it.
     let in_namespaces = ClusterOptions {
@@ -1846,7 +1851,8 @@ fn a_runtime_directory_of_its_own_outside_a_namespace_is_refused_with_a_reason()
         ])
     );
     // A node outside a namespace cannot have that one, and none can have
-    // the directory of a node that does not exist.
+    // the directory of a node that does not exist. Nothing is started
+    // for such a cluster.
     for (of, word) in [(1, "namespace"), (7, "no node 7")] {
         let asked = ClusterOptions {
             node_options: BTreeMap::from([
@@ -1867,6 +1873,25 @@ fn a_runtime_directory_of_its_own_outside_a_namespace_is_refused_with_a_reason()
             "{reason}"
         );
     }
+    // Such a cluster is refused at its start, before anything runs.
+    let asked = ClusterOptions {
+        node_options: BTreeMap::from([(
+            0,
+            NodeOptions {
+                pid_namespace: false,
+                runtime_dir: RuntimeDir::Of(7),
+            },
+        )]),
+        ..ClusterOptions::default()
+    };
+    let reason = cluster::runtime_places(&asked, root).unwrap_err();
+    let started = Instant::now();
+    let at_start = refused(|| drop(Cluster::start(asked.clone())));
+    assert_eq!(at_start, reason);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "nothing was started first"
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -2225,8 +2250,8 @@ fn a_second_hub_with_the_name_of_a_running_one_in_a_namespace_of_its_own_is_refu
     }
 }
 
-/// [5.2a2] Three nodes on one database and one data directory, each in
-/// a namespace of its own with a runtime directory of its own, all
+/// [5.2a2] Three nodes on one database and one data directory, each
+/// with the directory of its lock set by `node.runtime_dir`, all
 /// become `active`, and each lists the three. Each runs the job of a
 /// space that was deployed through the first. Needs a build with the
 /// feature `cluster-preview`: a build without admits one member (C90).
@@ -2241,14 +2266,15 @@ fn three_nodes_at_once_are_all_active_and_each_runs_a_space_deployed_through_ano
         test,
         Needs {
             own_database: true,
-            root: true,
             ..Needs::default()
         },
     ) {
         return;
     }
+    // Each node's lock in a directory of its own, by `node.runtime_dir`
+    // (C116(3)): no namespace, so no root.
     let own = NodeOptions {
-        pid_namespace: true,
+        pid_namespace: false,
         runtime_dir: RuntimeDir::Own,
     };
     let cluster = Cluster::start(ClusterOptions {
@@ -2314,14 +2340,15 @@ fn the_schedules_fire_once_per_firing_across_three_nodes_for_ten_minutes() {
         test,
         Needs {
             own_database: true,
-            root: true,
             ..Needs::default()
         },
     ) {
         return;
     }
+    // Each node's lock in a directory of its own, by `node.runtime_dir`
+    // (C116(3)): no namespace, so no root.
     let own = NodeOptions {
-        pid_namespace: true,
+        pid_namespace: false,
         runtime_dir: RuntimeDir::Own,
     };
     let cluster = Cluster::start(ClusterOptions {
@@ -2378,6 +2405,30 @@ fn the_schedules_fire_once_per_firing_across_three_nodes_for_ten_minutes() {
         .iter()
         .find(|node| node.name() == holder)
         .expect("the holder is a node");
+    // Between two firings: no run of the schedule is under way, and the
+    // next firing is at least 20 s away. A run that its node left
+    // unfinished is ended by the janitor, which comes with piece 5.2a3;
+    // until then it holds every later firing back (`run.already_active`),
+    // whichever node holds the lease. The stop is in this window.
+    eventually(
+        "the run of the last firing to end, well before the next",
+        Duration::from_secs(120),
+        || {
+            let second = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                % 60;
+            (15..=40).contains(&second)
+                && cluster
+                    .database()
+                    .sql(
+                        "SELECT r.id FROM runs r JOIN spaces s ON s.id = r.space_id \
+                         WHERE s.name = 'minutely' AND r.finished_at IS NULL",
+                    )
+                    .is_empty()
+        },
+    );
     let before_stop = firings().len();
     stopped.stop_clean();
     eventually(

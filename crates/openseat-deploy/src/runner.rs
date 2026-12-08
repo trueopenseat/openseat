@@ -1301,11 +1301,13 @@ impl<S: Store + 'static> Deployer<S> {
         let mut report = ResumeReport::default();
         let mut of_deployments = Vec::new();
         // Among several nodes, the runs of another member that is not
-        // ended are that member's (stage 5): the succession has moved the
-        // runs of the member this node succeeded to its own id.
-        let others = self.other_members().await?;
+        // ended are that member's, and those of an ended member of
+        // another name are the janitor's (stage 5, C116(2)): this node
+        // cannot see how they ended. The succession has moved the runs of
+        // the member this node succeeded to its own id.
+        let earlier = self.earlier_work().await?;
         for run in inner.store.list_unfinished_runs().await? {
-            if locked(&inner.jobs.watched).contains(&run.id) || others.contains(&run.node_id) {
+            if locked(&inner.jobs.watched).contains(&run.id) || !earlier.takes(&run.node_id) {
                 continue;
             }
             let _ = self.track(run.id);
@@ -1998,6 +2000,14 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// Starts the task that carries one run to its end.
+    ///
+    /// The task follows the member's handle: after a rejoin it ends a run
+    /// whose row names the earlier member through the new member's
+    /// handle. No other member can have taken such a run yet, so nothing
+    /// goes wrong by it. Piece 5.2d1, with which a run can be lost to
+    /// another member, pins the task's handle here, at its spawn, so that
+    /// a run is never written by a member that its row does not name
+    /// (C116(8)).
     fn watch(&self, run: Run, reservation: RunReservation, fresh: bool) {
         locked(&self.inner.jobs.watched).insert(run.id);
         let _ = self.track(run.id);

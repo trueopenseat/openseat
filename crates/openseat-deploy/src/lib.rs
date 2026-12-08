@@ -55,7 +55,7 @@ pub use config::{
     StepTimeouts,
 };
 pub use deploy_log::{DeployLog, DeployLogs, LogFollower, LogRecord};
-pub use deployment::{RecoveryReport, StartupSpecs};
+pub use deployment::{EndedWork, RecoveryReport, StartupSpecs};
 pub use follower::{FollowParts, FollowReport, HEAD_DEADLINE, MAX_FETCHES, MAX_TRIES};
 pub use outbox::{Compose, ComposeFollow, FOLLOW_FAILURES_PER_HOUR, MailParts, OutboxReport};
 pub use output::OutputIndex;
@@ -173,6 +173,9 @@ pub(crate) struct Inner<S> {
     /// run: the housekeeping leaves them alone (C56(7)).
     pub locking: Mutex<std::collections::HashSet<DeploymentId>>,
     pub changes: Mutex<BTreeMap<ChangeId, KnownChange>>,
+    /// The members this process was before it rejoined (stage 5, C92):
+    /// what they left unfinished is this process's to end (C116(1)).
+    pub(crate) earlier: Mutex<Vec<String>>,
     pub(crate) jobs: runner::Jobs,
     /// Set once the task that looks at schedules was started.
     pub(crate) scheduler_started: std::sync::atomic::AtomicBool,
@@ -301,7 +304,12 @@ impl<S> Deployer<S> {
     /// with ([`openseat_store::pin_task`]), so what the earlier member
     /// began commits nothing as the new one.
     pub fn set_member(&self, node: impl Into<String>) {
-        *self.inner.node.write().unwrap_or_else(|e| e.into_inner()) = node.into();
+        let node = node.into();
+        let mut now = self.inner.node.write().unwrap_or_else(|e| e.into_inner());
+        if *now != node {
+            let before = std::mem::replace(&mut *now, node);
+            locked(&self.inner.earlier).push(before);
+        }
     }
 
     /// Cancels the deployments that tasks of this process drive: the
@@ -314,6 +322,17 @@ impl<S> Deployer<S> {
             let _ = run.cancel.send(true);
         }
         running.len()
+    }
+
+    /// The changes that tasks of this process drive now. A Hub that
+    /// rejoins reads them before it has its new member: their tasks keep
+    /// the earlier member's handle and can write no end (C96).
+    pub fn changes_under_way(&self) -> Vec<openseat_types::id::ChangeId> {
+        locked(&self.inner.changes)
+            .iter()
+            .filter(|(_, known)| !*known.done.borrow())
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     /// Takes back what the earlier member `from` of this node still runs
@@ -374,6 +393,7 @@ impl<S: Store + 'static> Deployer<S> {
                 running: Mutex::new(HashMap::new()),
                 locking: Mutex::new(std::collections::HashSet::new()),
                 changes: Mutex::new(BTreeMap::new()),
+                earlier: Mutex::new(Vec::new()),
                 jobs: runner::Jobs::new(),
                 scheduler_started: std::sync::atomic::AtomicBool::new(false),
                 mail: std::sync::OnceLock::new(),

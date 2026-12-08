@@ -535,14 +535,20 @@ impl EventLog {
 /// Makes the node of [`config`] a member of the database, as a Hub's
 /// start does (stage 5, piece 5.2a2): the leases are held by members.
 pub async fn join_node(store: &openseat_store::HubStore) {
+    join_member_as(store, &config().node_id, "node-1", true).await;
+}
+
+/// Makes `id` a member of the name `name`, `active`. With `alone`, by
+/// the rule of a build that admits one member.
+pub async fn join_member_as(store: &openseat_store::HubStore, id: &str, name: &str, alone: bool) {
     use openseat_store::model::{HostMark, JoinRule, Joined, NewMember, NodeId, Release};
     use openseat_store::repo::MemberRepo;
-    let id = NodeId(config().node_id);
+    let id = NodeId(id.to_owned());
     let joined = store
         .join_member(
             &NewMember {
                 id: id.clone(),
-                name: "node-1".to_owned(),
+                name: name.to_owned(),
                 release: Release {
                     text: "test".to_owned(),
                     serial: openseat_types::release::SERIAL,
@@ -560,7 +566,7 @@ pub async fn join_node(store: &openseat_store::HubStore) {
             },
             &JoinRule {
                 node_timeout: Duration::from_secs(30),
-                alone: true,
+                alone,
                 succeeds: None,
             },
         )
@@ -573,6 +579,7 @@ pub async fn join_node(store: &openseat_store::HubStore) {
 pub fn config() -> DeployConfig {
     DeployConfig {
         node_id: "node-1".into(),
+        one_member: true,
         bundle_limits: BundleLimits {
             archive_bytes: 4 << 20,
             expanded_bytes: 16 << 20,
