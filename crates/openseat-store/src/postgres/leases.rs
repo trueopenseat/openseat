@@ -350,6 +350,7 @@ impl LeaseRepo for PgStore {
             ));
         }
         crate::repo::check_name(name)?;
+        crate::repo::check_name(node.as_str())?;
         let ttl = super::members::ms(ttl);
         with_retry!(self, "hold_lease", |tx| {
             tx.guard_row(sql(PLACE_LEASE).bind(EventId::new().to_string()).bind(name))
@@ -1065,14 +1066,14 @@ impl HubLease {
                         key,
                         sql(RENEW)
                             .bind(HUB_LEASE)
-                            .bind(holder)
+                            .bind(holder.clone())
                             .bind(fencing)
                             .bind(ttl),
                     )
                     .await?;
                     match row {
                         Some(row) => Ok(row),
-                        None => Err(held_by(conn).await),
+                        None => Err(lost_by(conn, &holder).await),
                     }
                 })
             })
@@ -1413,6 +1414,21 @@ async fn held_by(conn: &mut PgConnection) -> sqlx::Error {
     }
 }
 
+/// Why a renewal by `holder` matched no row, as the error that says so.
+/// A row that still names `holder` was not taken by another: it ran out,
+/// and a node that joined ended it (C113(1)).
+async fn lost_by(conn: &mut PgConnection, holder: &str) -> sqlx::Error {
+    match held_by(conn).await {
+        sqlx::Error::Configuration(why)
+            if matches!(why.downcast_ref::<HeldBy>(),
+                Some(HeldBy::Holder(Some((named, _)))) if named == holder) =>
+        {
+            sqlx::Error::Configuration(Box::new(HeldBy::RanOut))
+        }
+        other => other,
+    }
+}
+
 /// A session of the holder before, as `END_SESSIONS` answers it.
 struct Session {
     pid: i32,
@@ -1427,6 +1443,9 @@ struct Session {
 enum HeldBy {
     /// Another holder has it: its name and how long it still holds it.
     Holder(Option<(String, Millis)>),
+    /// The holder's own lease ran out, and a node that joined meanwhile
+    /// ended it.
+    RanOut,
     /// Members of the cluster keep a command out (C106): the names of
     /// those that are not ended, and of those that went silent with the
     /// ms each still keeps it out.
@@ -1465,6 +1484,10 @@ impl HeldBy {
                 seconds(left)
             ),
             HeldBy::Holder(None) => format!("the `{HUB_LEASE}` lease is held by another Hub"),
+            HeldBy::RanOut => format!(
+                "the `{HUB_LEASE}` lease ran out before it was renewed, and a node has joined \
+                 this database since: the lease is lost"
+            ),
             HeldBy::Members { fresh, waits } => {
                 let mut said = Vec::new();
                 if !fresh.is_empty() {

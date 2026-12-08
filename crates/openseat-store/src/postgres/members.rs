@@ -71,23 +71,25 @@ const UNCLEANED: &str = "SELECT id FROM nodes
                    < (extract(epoch FROM clock_timestamp()) * 1000)::bigint - $1))
     ORDER BY ended_at, id";
 
-/// Who holds the `hub` lease, while it is valid by the server's clock
-/// (`$1` its name).
-const COMMAND_HOLDS: &str = "SELECT holder FROM leases
-    WHERE name = $1
-      AND expires_at > (extract(epoch FROM clock_timestamp()) * 1000)::bigint";
+/// Locks the `hub` lease's row and reads it once (C115(1)): who holds it,
+/// and whether it is valid by the server's clock (`$1` its name). The
+/// join decides on this one reading: a second reading of the clock would
+/// be a second decision, and a lease that ran out between the two would
+/// be neither refused nor ended.
+pub(crate) const LOCK_COMMAND: &str = "SELECT holder,
+        expires_at > (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS valid
+    FROM leases WHERE name = $1 FOR UPDATE";
 
-/// Makes a `hub` lease that has run out unrenewable (C113(1)): its
-/// fencing number rises, as at a take by another holder, so that the
-/// renewal of a command that stalled past its lease's time matches no row
-/// once a member has joined (`$1` the lease's name). A lease that has not
-/// run out is not touched.
+/// Makes the `hub` lease unrenewable (C113(1)), whatever the clock says
+/// now: the join read it as run out, under its row's lock. Its fencing
+/// number rises, as at a take by another holder, so that the renewal of a
+/// command that stalled past its lease's time matches no row once a
+/// member has joined (`$1` the lease's name).
 pub(crate) const END_RUN_OUT_COMMAND: &str = "UPDATE leases
     SET fencing = fencing + 1,
         updated_at = (extract(epoch FROM clock_timestamp()) * 1000)::bigint,
         revision = revision + 1
-    WHERE name = $1
-      AND expires_at <= (extract(epoch FROM clock_timestamp()) * 1000)::bigint";
+    WHERE name = $1";
 
 /// The serials of the members that are not ended.
 const SERIALS: &str = "SELECT release_serial FROM nodes WHERE ended_at IS NULL";
@@ -156,8 +158,9 @@ const LOCK_RUNNING_RUNS: &str = "SELECT id FROM runs
     WHERE node_id = $1 AND state = 'running' ORDER BY id FOR UPDATE";
 
 /// As [`LOCK_RUNNING_RUNS`], the unfinished deployments of the member
-/// `$1`.
-const LOCK_UNFINISHED: &str = "SELECT id FROM deployments
+/// `$1`. Also the first statement of `clean_member` (kind O), which ends
+/// them.
+pub(crate) const LOCK_UNFINISHED: &str = "SELECT id FROM deployments
     WHERE node_id = $1 AND state NOT IN ('succeeded', 'failed', 'cancelled')
     ORDER BY id FOR UPDATE";
 
@@ -215,9 +218,10 @@ pub(crate) const BEAT: &str = "UPDATE node_beats b
 const DRAIN: &str = "UPDATE nodes SET state = 'draining', drain_deadline = $2
     WHERE id = $1 AND state = 'active'";
 
-/// The guard of `clean_member` (kind O): the ended row that is not
-/// cleaned, locked, so that of two cleanings, or a cleaning and a
-/// succession, one goes first.
+/// The ended row that is not cleaned, locked, so that of two cleanings,
+/// or a cleaning and a succession, one goes first. Both take it after the
+/// rows of the member's work ([`LOCK_UNFINISHED`]) and before anything
+/// else of the member (C115(2)).
 pub(crate) const LOCK_UNCLEANED: &str = "SELECT id FROM nodes
     WHERE id = $1 AND ended_at IS NOT NULL AND cleaned_at IS NULL
     FOR UPDATE";
@@ -468,27 +472,44 @@ async fn join_in(tx: &mut Tx<'_>, new: &NewMember, rule: &JoinRule) -> TxResult<
         };
     }
     // 1. A command has the database alone. One whose lease ran out has it
-    // no longer, and cannot renew it from here on (C113(1)): the join
-    // holds the gate alone, so a renewal comes wholly before this
-    // statement, and the lease is valid below, or wholly after the join.
-    // A join that is refused rolls this back with the rest.
-    tx.execute(sql(END_RUN_OUT_COMMAND).bind(HUB_LEASE)).await?;
-    let holder: Option<String> = tx
-        .optional(sql(COMMAND_HOLDS).bind(HUB_LEASE), |row| get(row, "holder"))
+    // no longer, and cannot renew it from here on (C113(1)). The row is
+    // locked and read once (C115(1)): valid refuses the join, anything
+    // else is ended, whatever a later reading of the clock would say. The
+    // join holds the gate alone, so a renewal comes wholly before this
+    // reading or wholly after the join. A join that is refused rolls the
+    // raise back with the rest.
+    let command: Option<(String, bool)> = tx
+        .optional(sql(LOCK_COMMAND).bind(HUB_LEASE), |row| {
+            Ok((get(row, "holder")?, get(row, "valid")?))
+        })
         .await?;
-    if let Some(holder) = holder {
-        return refused(JoinRefused::CommandHolds(holder));
+    match command {
+        Some((holder, true)) => return refused(JoinRefused::CommandHolds(holder)),
+        Some((_, false)) => {
+            tx.execute(sql(END_RUN_OUT_COMMAND).bind(HUB_LEASE)).await?;
+        }
+        None => {}
     }
-    // 2 and 3. The succession: the one ending that goes on to other
-    // tables under the member's lock (C108).
+    // 2 and 3. The succession: an ending that goes on to other tables
+    // (C108). Its locks are taken in the one order of every transaction
+    // that ends or cleans a member and changes its work (C115(2)): the
+    // rows of runs and deployments first, by id, as a writer of the member
+    // holds them before it reaches its commit; then the member's row,
+    // where it is ended and not cleaned, which is the cleaning's lock (a
+    // row that is not ended is locked by no one before the member's lock,
+    // C94); then the member's lock.
+    //
+    // A row that becomes the member's by a commit after this look and
+    // before the member's lock is changed below without having been
+    // locked here. A writer that holds such a row and stands before its
+    // commit then waits for the member's lock while this waits for the
+    // row: the server ends one, and the retry sees the row.
     if let Some(earlier) = &rule.succeeds {
-        // The rows of other tables first, the member's lock after, as a
-        // writer of the member takes them. A row that a writer makes the
-        // member's after this look is not committed before the member is
-        // ended, and so never.
         tx.all(sql(LOCK_RUNNING_RUNS).bind(earlier.as_str()), |_| Ok(()))
             .await?;
         tx.all(sql(LOCK_UNFINISHED).bind(earlier.as_str()), |_| Ok(()))
+            .await?;
+        tx.all(sql(LOCK_UNCLEANED).bind(earlier.as_str()), |_| Ok(()))
             .await?;
         tx.lock_member_alone(earlier.as_str()).await?;
         if !end_on(
@@ -630,7 +651,11 @@ async fn clean_in(
     id: &str,
     lease: &LeaseHeld,
 ) -> TxResult<End<Option<GoneReport>>> {
-    tx.guard_row(sql(LOCK_UNCLEANED).bind(id)).await?;
+    // The one order (C115(2)): the deployments the cleaning ends, by id,
+    // then the member's row. The member is ended: nobody asks for its
+    // lock, and the cleaning takes none.
+    tx.guard_row(sql(LOCK_UNFINISHED).bind(id)).await?;
+    tx.all(sql(LOCK_UNCLEANED).bind(id), |_| Ok(())).await?;
     let name: Option<String> = tx
         .optional(sql(UNCLEANED_NAME).bind(id), |row| get(row, "name"))
         .await?;

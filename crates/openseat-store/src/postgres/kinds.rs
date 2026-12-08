@@ -192,7 +192,7 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     (
         "clean_member",
         Kind::O,
-        Guard::First(members::LOCK_UNCLEANED),
+        Guard::First(members::LOCK_UNFINISHED),
     ),
     ("leave_member", Kind::K, Guard::Advisory("member")),
     (
