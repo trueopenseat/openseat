@@ -276,9 +276,15 @@ whose value is whole, such as `2.0`, may arrive as an integer.
 A run can also wait because its backend refuses its runtime
 ([podman.md](./podman.md)). It is then shown as `queued` with the reason
 `backend.runtime_refused`, uses no attempt, and starts when the refusal
-has ended. The bounds above hold meanwhile: with `queue` or `allow`,
-requests beyond `limits.run_queue` are refused with `run.queue_full`
-until then.
+has ended. The reason is shown only while the backend refuses, and only
+for a run the scheduler reached: a run behind another waiting run of its
+variant is a plain `queued` run. The bounds above hold meanwhile: with
+`queue` or `allow`, requests beyond `limits.run_queue` are refused with
+`run.queue_full` until then. While the refusal stands, the Hub starts
+one waiting run from time to time as a test. When the test is not seen,
+the run is stopped after a few seconds and waits again with its attempt
+unused, but the beginning of its script has run. The event `run.started`
+is written at each such start.
 
 The render of a deployment or of a rollback does not follow `concurrency`:
 it is not refused and does not wait behind the space's other runs. It does

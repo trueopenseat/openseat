@@ -504,17 +504,42 @@ start after it tries them. A source that does not see the probe is not used. Wit
 refused, and the note names the unit settings that hide them
 (`ProtectProc=`, `PrivatePIDs=`, `ProtectControlGroups=`).
 
-**A refusal of the runtime after the start (C146(4), C148, C149).** A
-refusal that a start found stands until a source of liveness sees a
+**A refusal of the runtime after the start (C146(4), C148, C149, C150).**
+A refusal that a start found stands until a source of liveness sees a
 container of this Hub's that runs, or until the Hub is started again.
-Nothing else ends it: not a new establishment, and not a try that found
-nothing to test. A run whose container had started when the refusal was
-found has run: the kind stops it and keeps what it made, and the Hub
-records the run with `backend.runtime_refused`, not lost, removes it,
-and tries it again under the job's `retries`, with one attempt used. A
-start whose container starts just after another start found the refusal
-is under it too: its container is stopped in the same way, so nothing is
-left running under a refused runtime.
+Nothing else ends it: not an establishment that tested nothing (one from
+the record, with no instance running), and not a try that found nothing
+to test.
+
+The sources are **untried** when a Hub starts from its record with no
+instance running. While they are untried, the kind lets one start
+through at a time, and that start tests them. A start beside it waits
+inside the kind for as long as the first start takes, and then goes on
+by what the first found. When a source saw the first, every start is
+like any other from then on. When none saw it, the refusal begins: the
+first start's container is stopped, and the starts that waited are
+refused with nothing started. When the first decided nothing (its
+container ended before it could be tested), the sources stay untried
+and the next start tests them. So while only containers that end at
+once are started, the starts of the backend go one after the other.
+The first start is treated as the test of a refusal: its run waits
+again with its attempt unused, and an instance's container is removed
+and its start is no crash.
+
+A start that was already past this gate when the sources were tried
+anew, and whose container starts after another start found the refusal,
+is under the refusal too. Its container is stopped. A run so stopped
+has run: the kind keeps what it made, and the Hub records the run with
+`backend.runtime_refused`, not lost, removes it, and tries it again
+under the job's `retries`, with one attempt used.
+
+A container of the Hub's can still be found running under a refused
+runtime in three cases, all rare. A stop that failed leaves the
+container, and the start is then answered as one whose outcome is not
+known. A test start whose container could not be inspected while it was
+tested decides nothing, and its container runs on. A container found
+running at a try and seen by no source is left as it is. The next try
+tests the sources on what runs.
 
 The Hub looks every 30 seconds whether a backend refuses its runtime.
 While it does, it has the kind try the refusal again at once, then after
@@ -529,9 +554,42 @@ none sees it, its container is stopped, the refusal stands until the
 next try, and the start counts as not started: a run waits again with
 its attempt unused, and an instance's container is removed and its start
 is no crash. A test start whose container ended before it could be
-tested decides nothing, and the next start is the test. The Hub's log
-says when a backend begins to refuse, with the reason, and when it no
-longer does.
+tested decides nothing, and the next start is the test. A test start
+that failed before its container ran (a keep tag that could not be
+added, say) ends as it would without the refusal, and the test is
+offered again only at the next try: such a fault costs at most one
+start for each try, not every waiting start in turn. The Hub's log says
+when a backend begins to refuse, with the reason, and when it no longer
+does.
+
+A test start runs the beginning of what it starts. A run that is the
+test has its command started, and is stopped after at most a few
+seconds when no source sees it. What its script did until then is done:
+a file written to the space's data, a request sent. The Hub does not
+take the same run as the test at each try when another waits: the test
+goes to a run of another space, or of another variant of the space,
+and comes back to the first only when no other waits. Runs of one
+variant keep their order, so one job with one variant has its oldest
+waiting run as the test each time. The event `run.started` is written
+at each start, so it repeats for a run that was the test and waited
+again; the run's `attempt` in it stays the same.
+
+What a test start left does not cost its run. The Hub stores that the
+run waits again, and then removes what the start made, in one try. The
+run is not started again before that try has answered. When the removal
+failed, or the Hub stopped before it, the run's next start removes the
+stopped container and the kind's note of it first, and then starts as
+the run's first start would. While that removal fails, the start is
+answered as busy and asked again, for up to 10 minutes; the run is not
+answered that its id is in use. A removal that still fails after that
+ends the run as any start that stays busy ends: `run.lost`, tried again
+under the job's `retries`.
+
+A build is not under this refusal. The step that started a build's
+container waits for it through Podman's API and under a time limit, and
+what a Hub that is gone left of a build is found by that Hub's own
+process, not by a source of liveness of the container. So a build
+starts while the backend refuses its runtime.
 
 While the refusal stands, what the kind refuses on that ground left
 nothing started, and says so. A run by a schedule, by the API, or a
@@ -540,7 +598,14 @@ attempt, also when the kind refused it just after the Hub had chosen it.
 The Hub's log names each run that waits, once, with the refusal. Where
 the run is shown (`openseat runs show`, the run of the API), it is `queued`
 with the reason `backend.runtime_refused` and a sentence that names the
-refusal; the reason goes when the run starts. A job's queue keeps its
+refusal. The reason is shown only while the backend refuses: it goes
+when the refusal ends, also for a run that then waits for something
+else. Only a run that the scheduler reached and found held has the
+reason. A run behind another waiting run of its variant, or one that a
+pass did not come to because `limits.concurrent` was reached, is a plain
+`queued` run; so is every run just after a Hub's start, until the first
+pass. `openseat run` that waits for its run, and `runs log --follow`,
+give no sign of the hold. A job's queue keeps its
 usual bound during the wait: with `concurrency = "queue"` or `"allow"`,
 requests beyond `limits.run_queue` are refused with `run.queue_full`
 until the refusal has ended, and all the runs that waited start then. A

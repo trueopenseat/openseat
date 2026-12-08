@@ -8533,3 +8533,65 @@ After the review of the C148 round.
   finds the refusal stored, the try on what runs, one test start at a
   time, the three cases of the keep tag, and the held run as the API
   shows it.
+
+### Stage 4, piece 4.3-L: what an unseen test start leaves; untried sources are gated (C150)
+
+What the review of the C149 round left. It found no fault of high
+severity.
+
+- What a test start that no source saw left does not cost its run. A
+  start of a run on a `podman` backend first removes what an earlier
+  start of the same run left: its stopped container and the kind's note
+  of it. Before, a removal that failed, or a Hub that stopped before the
+  removal, left the note; the run's next start was answered that its id
+  was in use, and the run was recorded `run.lost` and given up. While
+  the leftover cannot be removed, the start is answered busy and asked
+  again.
+- The task of an earlier try touches nothing of a later start of the
+  same run. It stores that the run waits again and gives the run up in
+  one step with the scheduler; it then removes what its own start left
+  in one try, with no further tries in the background; and the run is
+  not started again before that try has answered.
+- A run is shown as held by the refusal only while its backend refuses.
+  Before, a run that still waited for another reason kept the reason
+  `backend.runtime_refused` after the refusal had ended.
+- While the sources of liveness are untried (a Hub started from its
+  record, with no instance running), the kind lets one start through at
+  a time as their test, and a start beside it waits inside the kind for
+  it. Before, every start went through; when the first was not seen,
+  those beside it were stopped, and each of their runs had used an
+  attempt, at each restart of a Hub whose unit was not corrected. The
+  starts that waited are now refused with nothing started, and their
+  runs wait. The first start itself is treated as the test of a
+  refusal: its run waits again with its attempt unused. A start that
+  was already past the gate when the sources were tried anew is still
+  stopped when it finds the refusal stored (C149(3)).
+- A test start of a refusal that fails before its container ran no
+  longer gives the test to the next start: the test is offered again at
+  the next try. Before, a passing fault of the host could fail each
+  held run in turn, one for each pass of the scheduler.
+- The test of a refusal is not the same run each time when another
+  waits: the Hub passes over the space and variant that were the test
+  last. Runs of one variant keep their order.
+- Not changed, and now said in the documents: a build is not under the
+  refusal; a container can still be found running under a refused
+  runtime after a stop or an inspect that failed; only runs the
+  scheduler reached show the reason; `run.started` repeats for a run
+  that was the test; a test start runs the beginning of a run's script;
+  restart the Hub only after the unit is corrected.
+- Tests changed because what they stated is no longer true: the first
+  start at untried sources that is not seen is now marked as the test
+  (`a_run_whose_runtime_is_refused_after_its_start_is_stopped_and_kept`);
+  the two tests of a start beside another at untried sources
+  (`a_start_that_finds_the_refusal_stored_by_another_is_stopped`,
+  `a_verdict_stored_first_is_not_replaced_by_a_concurrent_start`) now
+  make their second start one that was past the gate before the sources
+  were tried anew, because two starts no longer test at once. The
+  keep-tag test holds the pass at a gate instead of a delay, and no
+  longer claims the order of choices, which a test of the kind's own
+  now pins. New tests: the removal that fails and the Hub that stops
+  (the kind and the runner), the reason that goes with the refusal (the
+  runner and the API), two starts at untried sources (the kind, and the
+  runner with jobs of no retries), the start that waited as the next
+  test, the test start that fails before its container ran, and the
+  runner against test starts that decide nothing.

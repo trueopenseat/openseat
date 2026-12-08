@@ -2204,9 +2204,13 @@ used, when the refusal has ended. A deployment or a rollback of a
 document fails with this code at once; deploy again when the refusal
 has ended. The refusal ends when a source sees a container of the Hub's:
 the Hub tries again by itself, at once and then at most every 5 minutes,
-and lets one start through as the test each time. Correct the unit's
-settings and restart the Hub; `docs/podman.md` says more under "A
-refusal of the runtime after the start".
+and lets one start through as the test each time. A run that is the
+test has the beginning of its script run each time, and is then stopped.
+Correct the unit's settings first, then restart the Hub. A restart
+before the unit is corrected changes nothing: the first start after it
+is the test again, is not seen, and the runs wait as before.
+`docs/podman.md` says more under "A refusal of the runtime after the
+start".
 
 At the start of an instance with an allowed network, the same code
 refuses the start when the address rules in force miss an address of the
