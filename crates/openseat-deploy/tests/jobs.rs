@@ -3609,12 +3609,7 @@ async fn deleting_a_job_space_ends_its_runs_and_removes_its_outputs() {
         let id = space.id;
         tokio::spawn(async move { deployer.delete_space(id, Some(user)).await })
     };
-    for _ in 0..4000 {
-        if deleting.is_finished() {
-            break;
-        }
-        tick(&hub).await;
-    }
+    hub.deletion_over(space.id, &deleting).await;
     deleting.await.unwrap().unwrap();
     assert!(hub.fake.running_runs().is_empty());
     assert!(!outputs.exists());
