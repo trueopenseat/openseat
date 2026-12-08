@@ -683,19 +683,36 @@ jobs:
       # OPENSEAT_REQUIRE_CLUSTER_ROOT makes the test fail, not skip, when it
       # is not root. Built without the feature `cluster-preview`, as the
       # host tests build the Hub: the test starts one node at a time.
+      # The one test of the harness that needs root, named exactly: the
+      # step fails unless that test ran and passed. The server programs
+      # are those of the runner's image, or the distribution's, installed
+      # without a cluster of the system's own; the `cluster` job runs the
+      # version under test.
       - name: Cluster harness, as root
         run: |
-          ls /usr/lib/postgresql/*/bin/initdb > /dev/null 2>&1 \
-            || sudo apt-get install -y --no-install-recommends postgresql
+          if ! ls /usr/lib/postgresql/*/bin/initdb > /dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-common
+            sudo sed -i 's/^#\?create_main_cluster.*/create_main_cluster = false/' \
+              /etc/postgresql-common/createcluster.conf
+            sudo apt-get install -y --no-install-recommends postgresql
+          fi
           bin=$(cargo test --locked -p openseat-hub --test cluster_harness \
             --no-run --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' \
             | grep '/cluster_harness-' | head -n 1)
           [ -n "$bin" ] || { echo "the test program cluster_harness was not built"; exit 1; }
+          test=a_node_in_a_namespace_of_its_own_sees_no_process_of_the_test
+          log="$RUNNER_TEMP/cluster-harness-root.log"
+          status=0
           sudo env "PATH=$PATH" OPENSEAT_TEST_CLUSTER_USER="$(id -un)" \
             OPENSEAT_REQUIRE_CLUSTER_ROOT=1 OPENSEAT_REQUIRE_CLUSTER=1 \
             OPENSEAT_TEST_PYTHON=/opt/openseat-python/cpython-3.13-linux-x86_64-gnu/bin/python3.13 \
-            "$bin" --test-threads=1 --nocapture a_node_in_a_namespace
+            "$bin" --test-threads=1 --nocapture --exact "$test" > "$log" 2>&1 || status=$?
+          cat "$log"
+          [ "$status" -eq 0 ] || exit "$status"
+          grep -q '^test result: ok\. 1 passed; 0 failed' "$log" \
+            || { echo "the test $test did not run: no test has that name"; exit 1; }
       # OPENSEAT_TEST_SHADOW_MODE: one test of openseat-pam makes
       # /etc/shadow mode 0000 for one attempt, as on Rocky; the script puts
       # the mode back on any exit. On this throwaway machine only.

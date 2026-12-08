@@ -11,7 +11,11 @@
 //! test asks.
 //!
 //! Making the namespaces needs root. The Hub itself runs as an
-//! unprivileged user.
+//! unprivileged user, with a small environment of its own: nothing of
+//! root's environment reaches it.
+//!
+//! The Hub is the first process of its namespace. So when it ends, by a
+//! clean stop as by a kill, everything in the namespace ends with it.
 
 #![allow(dead_code)]
 
@@ -31,6 +35,19 @@ pub struct RunAs {
     pub name: String,
     pub uid: u32,
     pub gid: u32,
+    /// The user's home directory, as the system has it.
+    pub home: String,
+}
+
+/// The environment of a program that root starts as another user: the
+/// `PATH` of the test and the user's own home. Nothing else of root's
+/// environment, which may hold what the user must not read.
+fn small_environment(command: &mut Command, home: &str) {
+    command.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    command.env("HOME", home);
 }
 
 impl RunAs {
@@ -46,10 +63,22 @@ impl RunAs {
                 .parse::<u32>()
                 .map_err(|_| format!("the system knows no user `{name}`"))
         };
+        let entry = Command::new("getent")
+            .args(["passwd", name])
+            .output()
+            .map_err(|e| format!("`getent` does not run: {e}"))?;
+        let home = String::from_utf8_lossy(&entry.stdout)
+            .trim()
+            .split(':')
+            .nth(5)
+            .filter(|home| !home.is_empty())
+            .unwrap_or("/")
+            .to_owned();
         let run_as = RunAs {
             name: name.to_owned(),
             uid: number("-u")?,
             gid: number("-g")?,
+            home,
         };
         if run_as.uid == 0 {
             return Err(format!("the user `{name}` is root"));
@@ -57,9 +86,18 @@ impl RunAs {
         Ok(run_as)
     }
 
-    /// `program`, run as this user with the user's groups.
-    pub fn command(&self, program: &Path) -> Command {
-        let mut command = Command::new("setpriv");
+    /// `program`, run as this user with the user's groups and a small
+    /// environment. With `own_session` the program leads a session of its
+    /// own.
+    pub fn command_in(&self, program: &Path, own_session: bool) -> Command {
+        let mut command = if own_session {
+            let mut command = Command::new("setsid");
+            command.arg("setpriv");
+            command
+        } else {
+            Command::new("setpriv")
+        };
+        small_environment(&mut command, &self.home);
         command
             .arg("--reuid")
             .arg(self.uid.to_string())
@@ -68,6 +106,12 @@ impl RunAs {
             .args(["--init-groups", "--"])
             .arg(program);
         command
+    }
+
+    /// `program`, run as this user with the user's groups and a small
+    /// environment.
+    pub fn command(&self, program: &Path) -> Command {
+        self.command_in(program, false)
     }
 
     /// Gives `path`, with everything in it, to this user.
@@ -96,7 +140,7 @@ pub fn unavailable() -> Option<String> {
                 .to_owned(),
         );
     }
-    for program in ["unshare", "setpriv", "mount"] {
+    for program in ["unshare", "setpriv", "mount", "setsid"] {
         let found = std::env::var_os("PATH")
             .into_iter()
             .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
@@ -112,10 +156,12 @@ pub fn unavailable() -> Option<String> {
 }
 
 /// The command that starts `hub serve --config config` as `user`, as
-/// process 1 of new process-id and mount namespaces. With `over`, the
-/// directory `over.0` is put over `over.1` first, for the node alone.
+/// process 1 of new process-id and mount namespaces and as the leader of
+/// a session of its own. With `over`, the directory `over.0` is put over
+/// `over.1` first, for the node alone.
 pub fn command(hub: &Path, config: &Path, user: &RunAs, over: Option<(&Path, &Path)>) -> Command {
     let mut command = Command::new("unshare");
+    small_environment(&mut command, &user.home);
     command.args([
         "--pid",
         "--fork",
@@ -123,6 +169,7 @@ pub fn command(hub: &Path, config: &Path, user: &RunAs, over: Option<(&Path, &Pa
         "--mount",
         "--mount-proc",
         "--",
+        "setsid",
         "sh",
         "-c",
     ]);
@@ -149,19 +196,14 @@ pub fn command(hub: &Path, config: &Path, user: &RunAs, over: Option<(&Path, &Pa
 
 /// The number, as the test sees it, of the Hub that the `unshare`
 /// process `outer` started: its child, once that child runs the program
-/// `hub`. `None` when `ended` says first that `outer` has ended: a Hub
-/// that refuses to start may be gone before it is seen. Fails the test
-/// after `limit`.
-pub fn hub_under(
-    outer: u32,
-    hub: &Path,
-    limit: Duration,
-    mut ended: impl FnMut() -> bool,
-) -> Option<u32> {
+/// `hub`. `None` when `outer` has ended first: a Hub that was refused may
+/// be gone before anybody saw it. Fails the test after `limit`.
+pub fn hub_under(outer: &std::process::Child, hub: &Path, limit: Duration) -> Option<u32> {
     let hub = std::fs::canonicalize(hub).unwrap_or_else(|_| hub.to_owned());
     let deadline = Instant::now() + limit;
+    let number = outer.id();
     loop {
-        let children = std::fs::read_to_string(format!("/proc/{outer}/task/{outer}/children"))
+        let children = std::fs::read_to_string(format!("/proc/{number}/task/{number}/children"))
             .unwrap_or_default();
         for child in children.split_whitespace() {
             let exe = std::fs::read_link(format!("/proc/{child}/exe")).unwrap_or_default();
@@ -169,7 +211,17 @@ pub fn hub_under(
                 return Some(child.parse().expect("a process number"));
             }
         }
-        if ended() {
+        // Not collected here: the caller asks for the status later.
+        if std::fs::read_to_string(format!("/proc/{number}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat[stat.rfind(')')? + 1..]
+                    .split_whitespace()
+                    .next()
+                    .map(|state| state == "Z")
+            })
+            .unwrap_or(true)
+        {
             return None;
         }
         assert!(

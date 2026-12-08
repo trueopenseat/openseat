@@ -188,8 +188,9 @@ fn now_ms() -> Millis {
         })
 }
 
+/// A node timeout, or another wait, in ms.
 fn ms(wait: Duration) -> Millis {
-    i64::try_from(wait.as_millis()).unwrap_or(i64::MAX)
+    crate::repo::wait_ms(wait)
 }
 
 fn number(row: &SqliteRow, column: &str) -> StoreResult<u64> {
@@ -406,6 +407,7 @@ impl SqliteStore {
                 "this lease is not a member's to hold: it belongs to commands",
             ));
         }
+        crate::repo::check_name(name)?;
         let now = now_ms();
         let expires_at = now.saturating_add(ms(ttl));
         let mut tx = self.writer.begin().await.map_err(map_error)?;
@@ -510,6 +512,8 @@ impl MemberRepo for SqliteStore {
     }
 
     async fn join_member(&self, new: &NewMember, rule: &JoinRule) -> StoreResult<Joined> {
+        crate::repo::check_name(new.id.as_str())?;
+        crate::repo::check_name(&new.name)?;
         let now = now_ms();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         // A join sent again after its answer was lost finds its own row.
