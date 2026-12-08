@@ -1199,10 +1199,14 @@ the installation back with `db copy` ([postgres.md](./postgres.md#back-to-sqlite
 The Hub is configured for PostgreSQL, and the database says that its
 installation left it: a copy back to SQLite marked it (a row
 `database-left` in its `leases` table; the message says where the
-installation went, and when). This holds whatever host or data directory
-asks. The operator uses the configuration of the SQLite database; to move
-the installation to PostgreSQL again, the operator copies it into a new
-schema with `db copy`.
+installation went, and when, and the SHA-256 of the SQLite file that copy
+made). This holds whatever host or data directory asks. The operator uses
+the configuration of the SQLite database; to move the installation to
+PostgreSQL again, the operator copies it into a new schema with `db copy`.
+When the data directory also holds a pending `database_moved` of the copy
+back that wrote this mark, the message, and the line of `check`, say so
+and name what settles it: the same `db copy` run again, or a start of the
+Hub with the PostgreSQL configuration.
 
 The Hub is configured for PostgreSQL, and the data directory says the
 installation's database is another one: it holds a SQLite database and no
@@ -1223,24 +1227,44 @@ settle it, and `check` reports it. The operator runs the same `db copy`
 again, or starts the Hub with the PostgreSQL configuration. Either does
 it under the lock at the SQLite database's place, and reads whether the
 PostgreSQL database is marked as left; the copy back marks it before it
-puts its file in place:
+puts its file in place, and the mark names its copy by the SHA-256 of the
+SQLite file that copy made, the one `database_moved` names too:
 
+*   marked by another copy (the mark names another SHA-256, or none):
+    this code is returned, whatever is at the place. Another copy back,
+    from another data directory, left the database. The message prints
+    what the mark says. This data directory does not hold the
+    installation's database, and its `hub.db.copying` is stale. Nothing is
+    renamed or removed, and no dump is offered. The operator uses the
+    SQLite database the mark names, with its own data directory, and
+    starts no Hub from this one;
 *   not marked, and no file at the place: the installation stays on
     PostgreSQL, and the file says so again;
-*   marked, and no file at the place: the copy's file beside the place
-    (`hub.db.copying`) is put in place when its SHA-256 is the one the
-    file names, and the file is removed. When the copy's file is not there
-    (lost, or another file in its place), this code is returned with the
-    `pg_dump` command to run: the PostgreSQL database still holds the
-    installation as the copy read it, and the operator dumps it, makes the
-    schema again, restores the dump into it (the dump has no mark), and
-    runs the same `db copy` again
+*   marked by this copy, and no file at the place: the copy's file beside
+    the place (`hub.db.copying`) is put in place when its SHA-256 is the
+    one the file names, and the file is removed. When the copy's file is
+    not there (lost, or another file in its place), this code is returned
+    with what the mark says and two steps. The PostgreSQL database still
+    holds the installation as the copy read it. Step 1, dump: the operator
+    runs the printed `pg_dump` command and checks the dump with
+    `pg_restore -l` before anything is dropped. Step 2, restore: with no
+    Hub running, the operator drops the schema, makes it again and
+    restores the dump into it (the dump has no mark), and does not start
+    the Hub. Then the operator runs the same `db copy` again; it removes
+    any file at `hub.db.copying` first
     ([postgres.md](./postgres.md#back-to-sqlite));
+*   marked by this copy, and the file system of the data directory makes
+    neither a rename that replaces nothing nor a hard link: this code is
+    returned, and the message names it. The operator moves the data
+    directory, with `database_moved` and `hub.db.copying`, to a file
+    system that does, and settles again; or, when the file was lost,
+    takes the two steps above with the data directory there;
 *   the copy's file at the place (its SHA-256 is the one the file names):
-    when the database is marked, the copy back committed and the file is
-    removed; when it is not, this code is returned, since the database may
-    have been written to after the copy read it, and the operator moves
-    the SQLite file aside and runs the copy back again;
+    when the database is marked by this copy, the copy back committed
+    and the file is removed; when it is not marked, this code is returned,
+    since the database may have been written to after the copy read it,
+    and the operator moves the SQLite file aside and runs the copy back
+    again;
 *   any other file at the place is refused, and the operator moves it
     aside and runs the copy back again.
 

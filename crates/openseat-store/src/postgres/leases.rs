@@ -104,10 +104,11 @@ const RELEASE_BY_SERVER_CLOCK: &str = "UPDATE leases
 pub const HUB_LEASE: &str = "hub";
 
 /// The row that says a database was left (C61(2)): a lease of its own
-/// name that never runs out, written by the copy back to SQLite once the
-/// SQLite database is in place. No one takes it: the Hub and every command
-/// refuse a database that has it, and a copy into the schema refuses a
-/// lease row other than `hub` (only the schema's removal takes it away).
+/// name that never runs out, written by the copy back to SQLite before it
+/// puts its SQLite database in place (C62(1)). No one takes it: the Hub and
+/// every command refuse a database that has it, and a copy into the schema
+/// refuses a lease row other than `hub` (only the schema's removal takes
+/// it away).
 pub const LEFT_MARK: &str = "database-left";
 
 /// Writes the mark, once (kind R): `$1` the row's id, `$2` the name, `$3`
@@ -117,6 +118,72 @@ pub(crate) const MARK_LEFT: &str = "INSERT INTO leases (id, created_at, updated_
     SELECT $1, t, t, 1, $2, $3, 0, 9223372036854775807
     FROM (SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS t) AS now
     ON CONFLICT (name) DO NOTHING";
+
+/// What comes before the digest in the mark's text.
+const MARK_COPY: &str = " [sqlite_sha256 ";
+
+/// What a database's mark says (C61(2), C63(1)): the words a refusal
+/// prints, and the copy that wrote it, named by the SHA-256 of the SQLite
+/// file that copy made, the same digest as in its pending marker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeftMark {
+    /// Which installation went where and when, for the operator.
+    pub said: String,
+    /// The digest of the copy's file, in hex. `None` for a mark of a build
+    /// that named no copy: it is no copy's mark.
+    pub sha256: Option<String>,
+}
+
+impl LeftMark {
+    /// The mark's text as it is stored.
+    fn stored(said: &str, sha256: &str) -> String {
+        format!("{said}{MARK_COPY}{sha256}]")
+    }
+
+    /// Reads a stored text. One without a digest at its end, as the first
+    /// marks were, names no copy.
+    fn read(stored: &str) -> LeftMark {
+        let named = stored
+            .strip_suffix(']')
+            .and_then(|text| text.rsplit_once(MARK_COPY))
+            .filter(|(_, sha256)| is_sha256(sha256));
+        match named {
+            Some((said, sha256)) => LeftMark {
+                said: said.to_owned(),
+                sha256: Some(sha256.to_owned()),
+            },
+            None => LeftMark {
+                said: stored.to_owned(),
+                sha256: None,
+            },
+        }
+    }
+
+    /// Whether the copy whose file has the digest `sha256` wrote this
+    /// mark (C63(2)).
+    pub fn names(&self, sha256: &str) -> bool {
+        self.sha256.as_deref() == Some(sha256)
+    }
+
+    /// What the mark says, with the copy it names, for a refusal.
+    pub fn described(&self) -> String {
+        match &self.sha256 {
+            Some(sha256) => format!(
+                "{} (the SQLite file of that copy has the SHA-256 {sha256})",
+                self.said
+            ),
+            None => format!("{} (the mark names no copy)", self.said),
+        }
+    }
+}
+
+/// Whether `text` is a SHA-256 in lower-case hex.
+fn is_sha256(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
 
 /// Whether the schema has `leases`: one made before it has none, and no
 /// mark.
@@ -369,26 +436,47 @@ impl PgStore {
         Ok(lease)
     }
 
-    /// Marks the database as left by its installation (C61(2)), in a
-    /// transaction the `hub` lease fences: the copy back writes it once
-    /// the SQLite database is in place. `said` is what a refusal prints.
-    pub async fn mark_left(&self, said: &str) -> StoreResult<()> {
-        with_retry!(self, "mark_left", |tx| {
+    /// Marks the database as left by its installation (C61(2), C62(1)), in
+    /// a transaction the `hub` lease fences. `said` is what a refusal
+    /// prints; `sha256` is the digest of the SQLite file the copy back
+    /// made, which names that copy (C63(1)). A mark that is there already
+    /// is kept, whoever wrote it. Answers the mark the database has now:
+    /// the caller's own only when it names `sha256`.
+    pub async fn mark_left(&self, said: &str, sha256: &str) -> StoreResult<LeftMark> {
+        if !is_sha256(sha256) {
+            return Err(StoreError::Invalid(
+                "the digest that names a copy back is not a SHA-256 in lower-case hex",
+            ));
+        }
+        let stored = LeftMark::stored(said, sha256);
+        let now = with_retry!(self, "mark_left", |tx| {
             tx.execute(
                 sql(MARK_LEFT)
                     .bind(EventId::new().to_string())
                     .bind(LEFT_MARK)
-                    .bind(said),
+                    .bind(stored.as_str()),
             )
             .await?;
-            Ok(End::Commit(()))
-        })
+            let now = tx
+                .optional(sql(LEFT).bind(LEFT_MARK), |row| {
+                    Ok(row.get::<String, _>("holder"))
+                })
+                .await?;
+            Ok(End::Commit(now))
+        })?;
+        match now {
+            Some(stored) => Ok(LeftMark::read(&stored)),
+            None => Err(StoreError::Unavailable(
+                "the mark that the database was left is not there after it was written".to_owned(),
+            )),
+        }
     }
 
-    /// What the database's mark says, if it was left (C61(2)): read before
-    /// anything is written, by the Hub, `backup`, `rotate-keys`, `check`
-    /// and `db copy`. `None` for a schema without `leases`.
-    pub async fn left(&self) -> StoreResult<Option<String>> {
+    /// What the database's mark says, if it was left (C61(2), C63(1)):
+    /// read before anything is written, by the Hub, `backup`,
+    /// `rotate-keys`, `check` and `db copy`. `None` for a schema without
+    /// `leases`.
+    pub async fn left(&self) -> StoreResult<Option<LeftMark>> {
         let mut conn = self.connection().await?;
         let has: bool = sqlx::query_scalar(HAS_LEASES)
             .fetch_one(&mut *conn)
@@ -402,7 +490,7 @@ impl PgStore {
             .fetch_optional(&mut *conn)
             .await
             .map_err(map_error)?;
-        Ok(row.map(|row| row.get("holder")))
+        Ok(row.map(|row| LeftMark::read(row.get("holder"))))
     }
 
     /// The holder of the `hub` lease while it is valid by the server's

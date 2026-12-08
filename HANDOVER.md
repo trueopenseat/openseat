@@ -14,4 +14,4 @@ list is empty. Decision rows (C…) are in the specification repository,
 
 *   The second and third fix rounds of piece 4.3-H.
 *   The third fix round of pieces 4.3-K and 4.3-I, and the last round of 4.3-L.
-*   The C62 round (the copy back marks its source before its rename).
+*   The C63 round (the mark names its copy).
