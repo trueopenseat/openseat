@@ -344,6 +344,7 @@ where
     .await;
     Box::pin(members::one_member_from_join_to_leave(&open().await)).await;
     Box::pin(members::a_host_mark_above_the_signed_range(&open().await)).await;
+    Box::pin(members::names_have_a_bound(&open().await)).await;
     Box::pin(members::draining_and_leaving(&open().await)).await;
     Box::pin(members::the_succession(&open().await)).await;
     Box::pin(members::leases_of_members(&open().await)).await;

@@ -383,6 +383,8 @@ impl HubStore {
     /// (C96). On Postgres this store's own handle, and its clones, send
     /// no writing transaction but a join from then on, for the life of
     /// the process (C108): the writes go through [`MemberHold::store`].
+    /// After an error, call again with the same `member`, id included: a
+    /// join that had committed answers its own row.
     pub async fn hold_member(
         &self,
         member: &NewMember,
