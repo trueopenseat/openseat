@@ -303,6 +303,15 @@ struct Inner {
     gate_waiting: usize,
     /// Counts [`FakeBackend::leave_gate`].
     gate_left: u64,
+    /// Runs whose start waits at the gate, or was left there by a Hub
+    /// that stopped (`true`): as the `podman` kind's, the record of the
+    /// start and a unit that was made and never started, each under the
+    /// instance id of that start (C152(1)).
+    made: HashMap<RunId, (InstanceId, bool)>,
+    /// How many starts of runs wait in [`FakeBackend::hold_run_starts`].
+    held_waiting: usize,
+    /// Counts [`FakeBackend::leave_run_starts`].
+    starts_left: u64,
     /// How many starts the gate refuses after their wait, as one whose
     /// wait ran out (C151(2)).
     gate_refuses: usize,
@@ -457,6 +466,9 @@ impl FakeBackend {
                 gate_held: false,
                 gate_waiting: 0,
                 gate_left: 0,
+                made: HashMap::new(),
+                held_waiting: 0,
+                starts_left: 0,
                 gate_refuses: 0,
                 start_record_lasts: false,
                 held_stops: false,
@@ -1100,9 +1112,26 @@ impl FakeBackend {
         self.lock().gate_held = hold;
     }
 
+    /// Ends [`Self::hold_run_starts`] for the starts asked from now on.
+    /// Those that wait in it never go on, and nothing of them was made:
+    /// they are the starts of a Hub that stopped.
+    pub fn leave_run_starts(&self) {
+        let mut inner = self.lock();
+        inner.starts_left += 1;
+        inner.held_starts = false;
+    }
+
+    /// How many starts of runs wait now in [`Self::hold_run_starts`]:
+    /// each was asked of the backend, and has done nothing yet.
+    pub fn run_starts_held(&self) -> usize {
+        self.lock().held_waiting
+    }
+
     /// Opens the gate for the starts asked from now on. The starts that
-    /// wait at it never go on and make nothing: they are those of a Hub
-    /// that stopped while they waited.
+    /// wait at it never go on: they are those of a Hub that stopped
+    /// while they waited. What each had made stays, as the `podman`
+    /// kind's does: the record of a run's start, and its unit that was
+    /// made and never started.
     pub fn leave_gate(&self) {
         let mut inner = self.lock();
         inner.gate_left += 1;
@@ -1130,15 +1159,37 @@ impl FakeBackend {
     }
 
     /// The gate of [`Self::hold_gate`] and [`Self::refuse_at_gate`].
-    async fn gate(&self) -> Result<()> {
+    async fn gate(&self, run: Option<(RunId, &InstanceId)>) -> Result<()> {
         let left = self.lock().gate_left;
         if self.lock().gate_held {
-            self.lock().gate_waiting += 1;
+            {
+                let mut inner = self.lock();
+                inner.gate_waiting += 1;
+                if let Some((run, instance)) = run {
+                    inner.made.insert(run, (instance.clone(), false));
+                }
+            }
             while self.lock().gate_held {
                 tokio::task::yield_now().await;
             }
-            self.lock().gate_waiting -= 1;
-            if self.lock().gate_left != left {
+            let stopped = {
+                let mut inner = self.lock();
+                inner.gate_waiting -= 1;
+                let stopped = inner.gate_left != left;
+                if let Some((run, _)) = run {
+                    if stopped {
+                        if let Some(made) = inner.made.get_mut(&run) {
+                            made.1 = true;
+                        }
+                    } else {
+                        // It goes on, or is refused and what was made
+                        // is deleted.
+                        inner.made.remove(&run);
+                    }
+                }
+                stopped
+            };
+            if stopped {
                 // The Hub that asked stopped: its start never goes on.
                 std::future::pending::<()>().await;
             }
@@ -1146,7 +1197,7 @@ impl FakeBackend {
         let mut inner = self.lock();
         if inner.gate_refuses > 0 {
             inner.gate_refuses -= 1;
-            return Err(crate::error::mark_runtime_refused(Error::new(
+            return Err(crate::error::mark_waited_at_gate(Error::new(
                 ErrorCode::BackendRuntimeRefused,
                 "the test of the sources of liveness is under way on another start; this \
                  start waited for it and was not made",
@@ -1400,7 +1451,7 @@ impl Backend for FakeBackend {
         self.lock().calls.push(Call::Start {
             instance: spec.instance_id.clone(),
         });
-        self.gate().await?;
+        self.gate(None).await?;
         let mut inner = self.lock();
         // As the `podman` kind's: a refusal of its runtime that stands is
         // made before anything was started (C148(1)), but for the one
@@ -1669,11 +1720,32 @@ impl Backend for FakeBackend {
     }
 
     async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
-        while self.lock().held_starts {
-            tokio::task::yield_now().await;
+        let left = self.lock().starts_left;
+        if self.lock().held_starts {
+            self.lock().held_waiting += 1;
+            while self.lock().held_starts {
+                tokio::task::yield_now().await;
+            }
+            self.lock().held_waiting -= 1;
+            if self.lock().starts_left != left {
+                // The Hub that asked stopped: its start never goes on.
+                std::future::pending::<()>().await;
+            }
         }
-        self.lock().calls.push(Call::StartRun { run: spec.run_id });
-        self.gate().await?;
+        {
+            let mut inner = self.lock();
+            inner.calls.push(Call::StartRun { run: spec.run_id });
+            // As the `podman` kind's: a unit of an earlier start of the
+            // run that was made and never started goes first.
+            if inner
+                .made
+                .get(&spec.run_id)
+                .is_some_and(|(instance, left)| *left && *instance != spec.instance_id)
+            {
+                inner.made.remove(&spec.run_id);
+            }
+        }
+        self.gate(Some((spec.run_id, &spec.instance_id))).await?;
         let mut inner = self.lock();
         // As the `podman` kind's: what an earlier try of the run left,
         // its stopped unit, is removed first (C150(1)).
@@ -1825,14 +1897,29 @@ impl Backend for FakeBackend {
         if let Some(error) = &inner.failing_status {
             return Err(error.clone());
         }
-        Ok(inner
-            .runs
-            .get(&run.run_id)
-            .map_or(RunStatus::Lost, |held| held.status.clone()))
+        if let Some(held) = inner.runs.get(&run.run_id) {
+            return Ok(held.status.clone());
+        }
+        // As the `podman` kind's of a unit that was made and never
+        // started (C152(1)).
+        match inner.made.get(&run.run_id) {
+            Some((_, false)) => Err(crate::error::busy("run", "the run is being started")),
+            Some((_, true)) => Ok(RunStatus::SetupFailed {
+                message: "the run's unit was made and never started".to_owned(),
+            }),
+            None => Ok(RunStatus::Lost),
+        }
     }
 
     async fn run_was_started(&self, run: &RunRef) -> Option<bool> {
-        Some(self.lock().runs.contains_key(&run.run_id))
+        let inner = self.lock();
+        if inner.runs.contains_key(&run.run_id) {
+            return Some(true);
+        }
+        // A unit that was made and never started, left by a Hub that
+        // stopped: nothing of the run ran. One whose start is still
+        // under way may yet run.
+        Some(matches!(inner.made.get(&run.run_id), Some((_, false))))
     }
 
     fn runtime_refusal(&self) -> Option<String> {
@@ -1990,6 +2077,9 @@ impl Backend for FakeBackend {
                 ErrorCode::RunLost,
                 "another request is working on this run; ask again when it is done",
             ));
+        }
+        if inner.made.remove(&run.run_id).is_some() {
+            inner.removed_runs.push(run.run_id);
         }
         if let Some(held) = inner.runs.remove(&run.run_id) {
             // As the kinds: the run's own trees go with it, the output

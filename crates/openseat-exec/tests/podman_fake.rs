@@ -2037,6 +2037,7 @@ impl Place {
                 std::net::TcpListener::bind((at, 0))
             }),
             gate_wait: openseat_exec::podman::GATE_WAIT,
+            proofs_wait: Duration::from_secs(5),
         };
         let layout = Layout::new(r.join("hub-data"), r.join("hub-run"));
         let settings = Settings {
@@ -3874,6 +3875,16 @@ fn patient() -> Place {
     place
 }
 
+/// A place whose first start at untried sources can be held for as long
+/// as a test needs, by withholding its proofs (`no_proofs_for`): the
+/// kind asks for them for 60 seconds here, so that no step of the test
+/// has to be over before that wait is.
+fn holding() -> Place {
+    let mut place = patient();
+    place.host.proofs_wait = Duration::from_secs(60);
+    place
+}
+
 /// Whether Podman reports the container `name` running.
 fn runs(place: &Place, name: &str) -> bool {
     place
@@ -4092,7 +4103,7 @@ async fn a_start_beside_the_test_of_untried_sources_waits_for_it() {
         return;
     }
     for hidden in [true, false] {
-        let place = Place::new();
+        let place = holding();
         let backend = Arc::new(untested(&place).await);
         if hidden {
             hide_sources(&place);
@@ -4160,7 +4171,7 @@ async fn a_start_that_waited_is_the_next_test_of_untried_sources() {
     if as_root() {
         return;
     }
-    let place = Place::new();
+    let place = holding();
     let backend = Arc::new(untested(&place).await);
     place.fake.set(|k| k.run_exits = None);
     let first_spec = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
@@ -4212,7 +4223,7 @@ async fn a_start_that_waited_past_the_bound_is_refused_and_leaves_nothing() {
     if as_root() {
         return;
     }
-    let mut place = Place::new();
+    let mut place = holding();
     place.host.gate_wait = Duration::from_millis(300);
     let backend = Arc::new(untested(&place).await);
     place.fake.set(|k| k.run_exits = None);
@@ -4235,6 +4246,7 @@ async fn a_start_that_waited_past_the_bound_is_refused_and_leaves_nothing() {
     assert!(openseat_exec::error::refused_before_start(&e), "{e}");
     assert!(!openseat_exec::error::started_and_refused(&e), "{e}");
     assert!(e.message.contains("waited"), "{e}");
+    assert!(openseat_exec::error::waited_at_gate(&e), "{e}");
     assert!(place.fake.id_of(&run_name).is_none(), "nothing left");
 
     let instance = place.spec(Network::Deny);
@@ -4256,6 +4268,98 @@ async fn a_start_that_waited_past_the_bound_is_refused_and_leaves_nothing() {
     backend.start(instance).await.expect("the instance starts");
     assert!(runs(&place, &run_name));
     assert!(runs(&place, &instance_name));
+}
+
+/// [C152(1)] A Hub that stops while a run's start waits at the gate
+/// leaves the run's note and a container that was made and never
+/// started. The next Hub's kind says that nothing of the run was
+/// started; the run's removal deletes the container and the note; and
+/// the run starts again under a new instance id. A start that comes
+/// before the removal removes them first, by itself. Mutations caught:
+/// the kind answering that the run was started (its Hub then ends it as
+/// lost, with an attempt used); the made container counted as an id in
+/// use.
+#[tokio::test]
+async fn a_hub_stopped_at_the_gate_leaves_a_run_that_was_never_started() {
+    if as_root() {
+        return;
+    }
+    for removed_first in [true, false] {
+        let place = holding();
+        let (backend, last) = untested_with_record(&place).await;
+        let backend = Arc::new(backend);
+        place.fake.set(|k| k.run_exits = None);
+        let first_spec = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+        let first_name = container_name(&first_spec.instance_id);
+        place
+            .fake
+            .set(|k| k.no_proofs_for = vec![first_name.clone()]);
+        let first = {
+            let backend = Arc::clone(&backend);
+            tokio::spawn(async move { backend.start_run(first_spec).await })
+        };
+        until("the first container to run", || runs(&place, &first_name)).await;
+        let spec = run_spec(&place, &["/bin/sh", "-c", "sleep 600"]);
+        let name = container_name(&spec.instance_id);
+        let waiting = {
+            let (backend, spec) = (Arc::clone(&backend), spec.clone());
+            tokio::spawn(async move { backend.start_run(spec).await })
+        };
+        until("the second container to be made", || {
+            asked_to(&place, &name, "init")
+        })
+        .await;
+        let run = openseat_exec::RunRef {
+            run_id: spec.run_id,
+            instance_id: spec.instance_id.clone(),
+        };
+        // While its start is under way, the kind does not say that the
+        // run was never started.
+        assert_eq!(backend.run_was_started(&run).await, Some(true));
+
+        // The Hub stops: both starts end where they are.
+        waiting.abort();
+        first.abort();
+        let _ = waiting.await;
+        let _ = first.await;
+        drop(backend);
+        assert!(!asked_to(&place, &name, "start"));
+        assert!(place.fake.id_of(&name).is_some(), "made, and left");
+
+        // The next Hub. The first run's container still runs, and shows
+        // its proofs now.
+        place.fake.set(|k| k.no_proofs_for.clear());
+        let backend = from_record(&place, &last).await;
+        assert_eq!(backend.run_was_started(&run).await, Some(false));
+        assert!(matches!(
+            backend.run_status(&run).await.unwrap(),
+            openseat_types::spec::RunStatus::SetupFailed { .. }
+        ));
+        // Asked again, the answer is the same.
+        assert_eq!(backend.run_was_started(&run).await, Some(false));
+        if removed_first {
+            backend.remove_run(&run).await.unwrap();
+            assert!(place.fake.id_of(&name).is_none(), "deleted");
+            assert_eq!(backend.run_was_started(&run).await, Some(false));
+        }
+        let mut again = spec;
+        again.instance_id = openseat_types::id::InstanceId::new();
+        backend
+            .start_run(again.clone())
+            .await
+            .expect("the run starts");
+        assert!(place.fake.id_of(&name).is_none(), "removed first");
+        assert!(runs(&place, &container_name(&again.instance_id)));
+        let now = openseat_exec::RunRef {
+            run_id: again.run_id,
+            instance_id: again.instance_id.clone(),
+        };
+        assert_eq!(backend.run_was_started(&now).await, Some(true));
+        assert_eq!(
+            backend.run_status(&now).await.unwrap(),
+            openseat_types::spec::RunStatus::Running
+        );
+    }
 }
 
 /// [C151(4)] A test start that gave its verdict does not hand the test

@@ -1357,6 +1357,8 @@ impl PodmanBackend {
             // While the sources are untried, one container at a time is
             // started and tested (C150(3), C151(1)).
             *test = self.test_turn(test.take()).await?;
+            // The wait may have been long: asked again (C152).
+            self.not_removing(spec.space_id)?;
             let test = test.as_ref();
             live.client
                 .start(&created.id)
@@ -1779,13 +1781,40 @@ impl PodmanBackend {
         Ok(RunStatus::Running)
     }
 
+    /// Whether anything of the run was started. `false` with no note:
+    /// nothing was made. `false` too of a run whose note names this
+    /// start and whose container, the run's own by its label, was made
+    /// and never started, with no start of it under way in this process
+    /// (C152(1)): a Hub that stopped while the start waited before its
+    /// container's start left exactly that, and nothing of the run ran.
+    /// The caller removes what is left and may start the run again.
+    /// `None` where that cannot be told.
     pub(super) async fn run_was_started_kind(&self, run: &RunRef) -> Option<bool> {
-        let data = self.data_dir();
-        let id = run.run_id;
-        maint::blocking(move || read_file(&data, id, NOTE).map(|f| f.is_some()).ok())
-            .await
-            .ok()
-            .flatten()
+        let note = self.note_of(run.run_id).await.ok()?;
+        let Some(note) = note else {
+            return Some(false);
+        };
+        if note.instance != run.instance_id {
+            return Some(true);
+        }
+        let Ok(live) = self.live() else {
+            return Some(true);
+        };
+        let name = container_name(&run.instance_id);
+        if lock(&self.lifetimes).starting.contains_key(&name) {
+            return Some(true);
+        }
+        match live.client.inspect(&name).await {
+            Ok(found) => {
+                let ours = found.config.labels.get(RUN_LABEL) == Some(&run.run_id.to_string());
+                let never = matches!(
+                    found.state.status.as_deref(),
+                    Some("created" | "configured" | "initialized")
+                );
+                Some(!(ours && never))
+            }
+            Err(_) => Some(true),
+        }
     }
 
     pub(super) async fn stop_run_kind(&self, run: &RunRef, grace: Duration) -> Result<()> {
