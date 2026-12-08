@@ -9576,7 +9576,8 @@ Test code only.
   late take-over of the lease, made the hosted run fail: in a run
   here with a job of 20 s the lease was taken over within 10 s, and
   each later firing was refused. The test of the start log's first line
-  allows the line that names the database first on PostgreSQL.
+  reads the first line on SQLite only, as the image's test does; on
+  PostgreSQL the lines of the database's opening come first.
 - Comments only (C116(8)): a run's watcher will pin its handle at its
   spawn with piece 5.2d1; a refused rejoin will stop the runs it
   could not keep with the take-back.

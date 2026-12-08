@@ -277,8 +277,9 @@ fn check_beside_a_serving_hub_reads_the_lock_and_does_not_disturb_it() {
 
 /// [C116] The start log of a Hub on the backend for testing only still
 /// begins with that backend's warning: the line that says how the Hub
-/// joined comes after it. The image's test reads the first line. On
-/// PostgreSQL the line that names the database is before it.
+/// joined comes after it. The image's test reads the first line, on
+/// SQLite. On PostgreSQL the lines of the database's opening are before
+/// it.
 #[test]
 fn the_start_log_says_how_the_hub_joined_after_the_warning_of_the_testing_backend() {
     if test_backend() != TestBackend::Process {
@@ -295,14 +296,12 @@ fn the_start_log_says_how_the_hub_joined_after_the_warning_of_the_testing_backen
         .find("this Hub joined as a new member")
         .unwrap_or_else(|| panic!("no line of the join in:\n{log}"));
     assert!(warned < joined, "{log}");
-    // On SQLite, as in the image, it is the first line. On PostgreSQL the
-    // line that names the database comes first.
-    let mut lines = log.lines();
+    // On SQLite, as in the image, it is the first line. On PostgreSQL
+    // the lines of the database's opening come first.
     if on_postgres() {
-        let database = lines.next().unwrap_or_default();
-        assert!(database.contains("database: postgres"), "{log}");
+        return;
     }
-    let first = lines.next().unwrap_or_default();
+    let first = log.lines().next().unwrap_or_default();
     assert!(
         first.contains("TESTING ONLY: content is not isolated"),
         "the first line: {first}"
