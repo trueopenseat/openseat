@@ -8595,3 +8595,32 @@ severity.
   runner with jobs of no retries), the start that waited as the next
   test, the test start that fails before its container ran, and the
   runner against test starts that decide nothing.
+
+### Stage 5, piece 5.1-D2: what the review of the C64 round left (C65)
+
+- A Hub on PostgreSQL that settles a copy back which did not get as far
+  as its mark now starts when what that copy left at `hub.db.copying`
+  cannot be read or removed. Before, the start was refused, although
+  the installation was whole on PostgreSQL. The Hub leaves the file and
+  the pending marker and says so in its log at each start. `check` and
+  the commands that refuse a pending marker name the file. A rerun of
+  `db copy` in this state goes on to its new copy. A name of the
+  database in place that cannot be removed still stops the settling
+  (C65(1)).
+- The documents say that a rerun of `db copy` which makes a new copy
+  removes whatever is at `hub.db.copying` before it begins. Only the
+  settling looks at the file first (C65(2)).
+- Side files at `hub.db.copying` without their database are removed
+  with the copy's file. The side files of another file there are left
+  with it (C65(3)).
+- The lock at the SQLite database's place is given up when the copy's
+  hold on it is dropped, not only when its file is closed.
+- The advice for a link the host refuses names an immutable or
+  append-only file.
+- Tests: the copy stopped as a killed process now closes its database
+  connections, as the end of a process does, and the killed-copy test
+  names its turn in every assertion. That test failed once, in one run
+  as root, and the cause was not found (C65(4)). New tests: a Hub that
+  starts with a side file beside the place that cannot be removed, and
+  with a file there that cannot be read (not as root); side files
+  without their database; the lock given up on a drop.

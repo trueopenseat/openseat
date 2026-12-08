@@ -1245,7 +1245,11 @@ names too (`copy_id`, `sqlite_sha256`):
     database's `hub.db` in place here before any start
     ([postgres.md](./postgres.md#back-to-sqlite));
 *   not marked, and no file at the place: the installation stays on
-    PostgreSQL, and the file says so again;
+    PostgreSQL, and the file says so again. When what the copy left at
+    `hub.db.copying` cannot be read or removed, a Hub on PostgreSQL starts
+    all the same, leaves it and the pending file, and says so in its log
+    at each start; `check` and the commands name it. The operator removes
+    `hub.db.copying` and its side files, and the next start settles;
 *   marked by this copy, and no file at the place: the copy's file beside
     the place (`hub.db.copying`) is put in place when its SHA-256 is the
     one the file names, and the file is removed. When the copy's file is
@@ -1265,7 +1269,8 @@ names too (`copy_id`, `sqlite_sha256`):
     This code is returned with the system's error. "Operation not
     permitted" can mean that the file system makes no hard links, or that
     the host does not let this user link the file: then the operator
-    settles as the file's owner or as root. Otherwise the operator moves
+    settles as the file's owner or as root, after clearing an immutable
+    or append-only mark on the file. Otherwise the operator moves
     the data directory, with `database_moved` and `hub.db.copying`, to a
     file system that makes such a rename, keeps no second copy of it,
     makes `server.data_dir` in both configurations name the new place,
@@ -1275,7 +1280,8 @@ names too (`copy_id`, `sqlite_sha256`):
     when the database is marked by this copy, the copy back committed:
     the copy's own file at `hub.db.copying`, if a rename by a hard link
     left that name, is removed, then `database_moved`; another file at
-    that name is left. When it is not marked, this code is returned,
+    that name is left by the settling (a rerun that makes a new copy
+    removes whatever is there first). When it is not marked, this code is returned,
     since the database may have been written to after the copy read it,
     and the operator moves the SQLite file aside and runs the copy back
     again;

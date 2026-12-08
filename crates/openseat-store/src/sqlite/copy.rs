@@ -720,11 +720,20 @@ impl SqliteTarget {
     /// file whose SHA-256 is `sha256`, the one the copy's marker names
     /// (C64(4)). That is the file of a copy that did not commit, or the
     /// second name of the database in place that a rename by a hard link
-    /// left (C63(4)). Any other file there is looked at and left.
+    /// left (C63(4)). Any other file there is looked at and left, with its
+    /// side files. Side files there without a database are removed too
+    /// (C65(3)).
     pub fn remove_copy_beside(&self, sha256: &str) -> Result<Leftover, CopyError> {
         let building = self.beside();
         match std::fs::symlink_metadata(&building) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Leftover::None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Side files without their database are no one's but an
+                // earlier copy's (C65(3)).
+                for suffix in SIDE_FILES {
+                    remove_if_there(&beside(&building, suffix))?;
+                }
+                return Ok(Leftover::None);
+            }
             Err(e) => return Err(unavailable(&building, e)),
             Ok(meta) if !meta.file_type().is_file() => return Ok(Leftover::OtherKept),
             Ok(_) => {}
@@ -789,7 +798,17 @@ impl SqliteTarget {
     }
 
     /// Gives the lock up.
-    pub fn release(mut self) {
+    pub fn release(self) {
+        drop(self);
+    }
+}
+
+/// The lock is given up when the target is dropped, not only when its
+/// file is closed (C65(4)): a lock of this kind lasts as long as any copy
+/// of the open file, and a child process made meanwhile holds one until
+/// it runs its program.
+impl Drop for SqliteTarget {
+    fn drop(&mut self) {
         if let Some(lock) = self.lock.take() {
             let _ = lock.unlock();
         }
@@ -1030,12 +1049,21 @@ mod tests {
         std::fs::write(target.path(), b"the copy's file").unwrap();
         let sha = file_sha256(target.path()).unwrap();
         assert_eq!(target.remove_copy_beside(&sha).unwrap(), Leftover::None);
+        // C65(3): side files without their database go.
+        let journal = beside(&target.beside(), "-journal");
+        std::fs::write(&journal, b"").unwrap();
+        assert_eq!(target.remove_copy_beside(&sha).unwrap(), Leftover::None);
+        assert!(!journal.exists());
+        // Another file is left, with its side files.
         std::fs::write(target.beside(), b"another file").unwrap();
+        std::fs::write(&journal, b"another's").unwrap();
         assert_eq!(
             target.remove_copy_beside(&sha).unwrap(),
             Leftover::OtherKept
         );
         assert_eq!(std::fs::read(target.beside()).unwrap(), b"another file");
+        assert_eq!(std::fs::read(&journal).unwrap(), b"another's");
+        std::fs::remove_file(&journal).unwrap();
         std::fs::remove_file(target.beside()).unwrap();
         std::fs::create_dir(target.beside()).unwrap();
         assert_eq!(
@@ -1054,7 +1082,24 @@ mod tests {
         target.release();
     }
 
-    /// C63(6): a lock file that is there with another mode, as an earlier
+    /// C65(4): a target that is dropped gives its lock up, while another
+    /// descriptor of the same open file, as a child process made meanwhile
+    /// has, is still open.
+    #[test]
+    fn a_dropped_target_gives_its_lock_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        let target = SqliteStore::lock_target(&path).unwrap();
+        let second = target.lock.as_ref().unwrap().try_clone().unwrap();
+        assert!(matches!(
+            SqliteStore::lock_target(&path),
+            Err(CopyError::InUse(_))
+        ));
+        drop(target);
+        SqliteStore::lock_target(&path).unwrap().release();
+        drop(second);
+    }
+
     /// build made it, is made private when it is opened.
     #[test]
     fn a_lock_file_that_exists_is_made_private() {

@@ -14,5 +14,5 @@ list is empty. Decision rows (C…) are in the specification repository,
 
 *   The second and third fix rounds of piece 4.3-H.
 *   The third fix round of pieces 4.3-K and 4.3-I.
-*   The C64 round (a copy's id in its mark and marker).
+*   The C65 round (what the review of the C64 round left).
 *   The C150 round (what an unseen test start leaves; untried sources are gated).
