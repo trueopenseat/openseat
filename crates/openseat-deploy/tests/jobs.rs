@@ -2329,6 +2329,56 @@ async fn a_render_fails_at_once_while_its_backend_refuses_its_runtime() {
     }
 }
 
+/// C153(6): a deployment's render whose start waited too long at the
+/// kind's gate, beside the test of untried sources, with no refusal
+/// standing, is asked once more, as a service's candidate is: the
+/// deployment goes on when that start is made. A render answered so
+/// twice fails its deployment with the refusal's own code, and is not
+/// asked a third time. Mutations caught: the render failed at the first
+/// such answer; the render asked without end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_render_that_waited_too_long_at_the_gate_is_asked_once_more() {
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "");
+    hub.fake
+        .set_run_behaviour(RunBehaviour::succeeds(&[("index.html", "<p>One</p>")]));
+
+    hub.fake.refuse_at_gate(1);
+    let begun = hub
+        .begin(space.id, &document_files(&project, "# One\n"))
+        .await;
+    let done = hub.finish_as_time_passes(begun.id).await;
+    assert_eq!(done.state, DeploymentState::Succeeded, "{done:?}");
+    let run = hub.deployer.run(done.run_id.unwrap()).await.unwrap();
+    assert_eq!(run.trigger, RunTrigger::Deploy);
+    assert_eq!(run.state, RunState::Succeeded, "{run:?}");
+    assert_eq!(run.attempt, 1, "{run:?}");
+    assert_eq!(starts_of(&hub, run.id), 2, "asked once more");
+    assert_eq!(
+        hub.store.list_runs(space.id, None, 10).await.unwrap().len(),
+        1
+    );
+
+    hub.fake.refuse_at_gate(5);
+    let begun = hub
+        .begin(space.id, &document_files(&project, "# Two\n"))
+        .await;
+    let failed = hub.finish_as_time_passes(begun.id).await;
+    assert_eq!(failed.state, DeploymentState::Failed, "{failed:?}");
+    let error = hub.deployer.deployment_error(&failed).unwrap();
+    assert_eq!(error.code, ErrorCode::BackendRuntimeRefused, "{error:?}");
+    let run = hub.deployer.run(failed.run_id.unwrap()).await.unwrap();
+    assert_eq!(run.state, RunState::Failed, "{run:?}");
+    assert_eq!(starts_of(&hub, run.id), 2, "asked twice, and no more");
+    assert_eq!(
+        hub.store.list_runs(space.id, None, 10).await.unwrap().len(),
+        2,
+        "a render is not tried again"
+    );
+    assert!(openseat_exec::Backend::runtime_refusal(&hub.fake).is_none());
+}
+
 /// C146(4): the retry of a refused run is not started on the backend while
 /// the refusal stands, and the job's retries bound it as any other: with
 /// none, the run that had started is not tried again, also after the

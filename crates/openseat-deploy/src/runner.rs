@@ -2193,20 +2193,47 @@ impl<S: Store + 'static> Deployer<S> {
             return None;
         }
         let started = if fresh {
-            match self.launch(&run, &target, &context).await {
-                // Nothing was asked of the backend.
-                Err(error) => Err((error, true)),
-                // On the backend of the run's version, and nowhere else.
-                Ok(spec) => match backend_of(&context.version) {
+            let mut asked_again = false;
+            loop {
+                let started = match self.launch(&run, &target, &context).await {
+                    // Nothing was asked of the backend.
                     Err(error) => Err((error, true)),
-                    Ok(name) => match self.start_unless_busy(&run, name, spec).await {
-                        Ok(()) => Ok(()),
-                        Err(error) => {
-                            let made_nothing = start_made_nothing(&error);
-                            Err((error, made_nothing))
-                        }
+                    // On the backend of the run's version, and nowhere else.
+                    Ok(spec) => match backend_of(&context.version) {
+                        Err(error) => Err((error, true)),
+                        Ok(name) => match self.start_unless_busy(&run, name, spec).await {
+                            Ok(()) => Ok(()),
+                            Err(error) => {
+                                let made_nothing = start_made_nothing(&error);
+                                Err((error, made_nothing))
+                            }
+                        },
                     },
-                },
+                };
+                // A render of a deployment or of a rollback does not wait
+                // again as other runs do. One whose start only waited too
+                // long for another start's test of the backend's sources
+                // of liveness, with no refusal standing, is asked once
+                // more before its deployment fails, as a service's
+                // candidate is (C153(6)).
+                match &started {
+                    Err((error, _))
+                        if !asked_again
+                            && matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
+                            && openseat_exec::error::waited_at_gate(error)
+                            && !inner.jobs.released()
+                            && !self.is_cancelled(run.id).await =>
+                    {
+                        asked_again = true;
+                        tracing::info!(
+                            run = %run.id,
+                            "the render's start waited too long for another start's test and \
+                             was not made; it is asked once more: {}",
+                            error.message
+                        );
+                    }
+                    _ => break started,
+                }
             }
         } else {
             Ok(())
@@ -2260,6 +2287,8 @@ impl<S: Store + 'static> Deployer<S> {
                 // not chosen again at once (C152(4)).
                 let pause = openseat_exec::error::waited_at_gate(&error).then_some(GATE_PAUSE);
                 if let Some(clearing) = self.requeue(&run, test, pause).await {
+                    // It no longer waits for an earlier try's removal.
+                    locked(&inner.jobs.earlier).remove(&run.id);
                     tracing::info!(
                         run = %run.id,
                         "the run's start was refused and left nothing started; the run waits \
@@ -2503,23 +2532,23 @@ impl<S: Store + 'static> Deployer<S> {
             }
         );
         let mut keep = succeeded && !cancelled && !log_over && context.job.outputs.is_some();
-        // Of a run found gone, whether its backend was ever asked to start
-        // it, from the backend's own record of the start; read before
-        // `finish_run` and `remove_run` can remove that record. The end is
-        // stored before `remove_run` is asked, so a run whose record was
-        // removed is never read here as one never asked for.
+        // Of a run found gone, or found with a unit that never started,
+        // whether anything of it was started, from the backend's own
+        // record of the start; read before `finish_run` and `remove_run`
+        // can remove that record. The end is stored before `remove_run`
+        // is asked, so a run whose record was removed is never read here
+        // as one never asked for.
         let never_started = matches!(status, RunStatus::SetupFailed { .. });
         let asked = if (status == RunStatus::Lost || never_started) && !fresh {
             inner.backends.run_was_started(&target).await.ok().flatten()
         } else {
             None
         };
-        // On a backend whose record of a start lasts, a run with neither
-        // the record nor a unit was not started: the Hub that stored it
-        // as running stopped before the backend made anything (C151(3)).
-        // Nor was one whose unit the backend shows as made and never
-        // started: that Hub stopped while the start waited before its
-        // container's start (C152(1)). Nothing of the run ran. It waits
+        // On a backend whose record of a start lasts, a run of which the
+        // record says that nothing was started was not started: the Hub
+        // that stored it as running stopped before the backend asked its
+        // runtime to start the run's unit, whatever was made by then
+        // (C151(3), C152(1), C153). Nothing of the run ran. It waits
         // again with its attempt, and what was made for it is removed
         // before it is chosen. The record goes only at `remove_run`,
         // which every path here asks for after the run's end is stored,

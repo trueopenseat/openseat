@@ -429,21 +429,29 @@ impl SpaceCore {
             json!({ "instance": id.as_str(), "message": error.message, "refused": true }),
         );
         self.detach(id);
-        match role {
+        let asked_again = match role {
             Role::Candidate => self.candidate_refused(id, error),
-            Role::Probe => self.backoff.probe_refused(),
-            Role::Normal => {}
-        }
+            Role::Probe => {
+                self.backoff.probe_refused();
+                false
+            }
+            Role::Normal => false,
+        };
         if let Some(theirs) = user.and_then(|u| self.user_backoff.get_mut(&u)) {
             theirs.probe_refused();
         }
-        self.refused = Some(Refused {
-            until: now.saturating_add(stop_retry_ms()),
-            code: error.code,
-            message: error.message.clone(),
-        });
-        self.refuse_waiters(error.code, &error.message);
-        self.page_demand.clear();
+        // A change's instance that is asked for once more (C152(5)) is
+        // about to start: those who wait keep waiting for it, and the
+        // space refuses nothing for this answer (C153).
+        if !asked_again {
+            self.refused = Some(Refused {
+                until: now.saturating_add(stop_retry_ms()),
+                code: error.code,
+                message: error.message.clone(),
+            });
+            self.refuse_waiters(error.code, &error.message);
+            self.page_demand.clear();
+        }
         self.rollout_output(id, Vec::new());
         self.retire(id, InstanceState::Exited);
     }

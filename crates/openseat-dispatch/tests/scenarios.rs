@@ -310,6 +310,48 @@ async fn a_start_that_waited_too_long_at_the_gate_is_no_crash() {
     change.wait().await.unwrap();
 }
 
+/// C153: while a change's instance is asked for once more after a wait
+/// at the gate that ran out, those who wait for the space keep waiting,
+/// and are served by the instance that then starts. Mutation caught:
+/// the waiters refused at the first answer, with a refusal for a start
+/// that then succeeds.
+#[tokio::test]
+async fn those_who_wait_are_not_refused_while_the_candidate_is_asked_again() {
+    let h = Hub::new();
+    let app = App::request();
+    h.d.set_spec(app.space, app.spec("h1"), Gate::Deploy)
+        .wait()
+        .await
+        .unwrap();
+    // A forced change: what ran is stopped, and the space waits for the
+    // change's instance.
+    h.fake.hold_gate(true);
+    h.fake.refuse_at_gate(1);
+    let change = h.d.set_spec(app.space, app.spec("h2"), Gate::Force);
+    for _ in 0..100_000 {
+        if h.fake.gate_waiting() == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(h.fake.gate_waiting(), 1, "the start waits at the gate");
+    let d = h.d.clone();
+    let space = app.space;
+    let held = tokio::spawn(async move { d.acquire(space, Request::held()).await });
+    // The gate is held by yields, so the dispatcher does not settle.
+    for _ in 0..1000 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!held.is_finished(), "the request waits for the instance");
+    h.fake.hold_gate(false);
+    h.settle().await;
+    change.wait().await.expect("asked once more");
+    assert_eq!(h.events.of("instance.start_failed").len(), 1);
+    let answer = held.await.unwrap();
+    let lease = answer.lease().expect("the one who waited is served");
+    h.d.release(lease);
+}
+
 #[tokio::test]
 async fn a_ready_instance_drains_when_its_spec_is_no_longer_wanted() {
     let h = Hub::new();

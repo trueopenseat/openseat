@@ -316,12 +316,19 @@ impl SpaceCore {
     /// was asked: the backend is stopped or missing, or lacks a protection
     /// it requires. The change fails with that refusal's own code. What ran
     /// before keeps serving. One refusal is not final: see within.
-    pub(crate) fn candidate_refused(&mut self, id: &InstanceId, error: &openseat_types::Error) {
+    ///
+    /// `true` when the change's instance is asked for once more: nothing
+    /// is refused for this answer then.
+    pub(crate) fn candidate_refused(
+        &mut self,
+        id: &InstanceId,
+        error: &openseat_types::Error,
+    ) -> bool {
         let Some(rollout) = &mut self.rollout else {
-            return;
+            return false;
         };
         if !matches!(&rollout.phase, Phase::Waiting(waiting) if waiting == id) {
-            return;
+            return false;
         }
         // A start that only waited too long for another start's test of
         // the backend's sources of liveness found nothing wrong with the
@@ -330,7 +337,7 @@ impl SpaceCore {
         if openseat_exec::error::waited_at_gate(error) && !rollout.asked_again {
             rollout.asked_again = true;
             rollout.phase = Phase::Pending;
-            return;
+            return true;
         }
         let kept = if rollout.committed {
             "the earlier instances were stopped before, as the change was forced"
@@ -347,6 +354,7 @@ impl SpaceCore {
         failure.instance = Some(id.clone());
         failure.reason = Some(error.code);
         rollout.phase = Phase::Failed(id.clone(), failure);
+        false
     }
 
     /// The failed instance of a change has been stopped, or is gone:
