@@ -3364,6 +3364,18 @@ impl<S: Store + 'static> Deployer<S> {
         let owed = match self.inner.logs.owed_result(row.id).await {
             Ok(Some(result)) => result,
             Ok(None) => return Ok(None),
+            // A note that is not a note (a cut that left it short, or a
+            // file that is none of ours) must not stop the end of its
+            // deployment at every start: it is set aside, and the end is
+            // written as for a deployment that has none (C135(2)).
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                tracing::warn!(
+                    deployment = %row.id,
+                    "the note of a result the log did not take is not readable and is removed: {e}"
+                );
+                self.inner.logs.clear_owed_result(row.id).await;
+                return Ok(None);
+            }
             Err(e) => {
                 return Err(crate::util::io_error(
                     "cannot read the note of a result the log did not take",

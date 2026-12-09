@@ -397,6 +397,36 @@ async fn a_log_removed_before_its_lock_is_not_appended_to_without_the_lock() {
     );
     assert_eq!(stored_successes_of(&hub, id).await.len(), 1);
     assert_eq!(hub.deployer.recover().await.unwrap().ends, vec![]);
+
+/// [C135(2)] A note of a result that cannot be read as a note does not stop
+/// the end of its deployment at every start: it is removed, and the end is
+/// written as for a deployment that has no note.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_that_cannot_be_read_is_removed_and_the_end_is_written_without_it() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    let project = project("sales", "");
+    let done = hub
+        .deploy(space.id, &fastapi_files(&project, MAIN_PY))
+        .await;
+    assert_eq!(done.state, DeploymentState::Succeeded);
+    let id = done.id;
+    // The result is not in the log, and a note that is a part of one is.
+    let path = hub.deployer.logs().path(id);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut lines: Vec<&str> = text.lines().collect();
+    assert!(lines.pop().unwrap().contains("\"event\":\"result\""));
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+    let note = hub.deployer.logs().note_path(id);
+    std::fs::create_dir_all(note.parent().unwrap()).unwrap();
+    std::fs::write(&note, b"{\"state\":\"succ").unwrap();
+    assert!(!ends_with_result(&hub, id));
+
+    let next = Hub::on(hub.host.clone(), config());
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![id]);
+    assert!(ends_with_result(&next, id));
+    assert!(!note.exists(), "the note that is none is removed");
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![]);
 }
 
 /// [G6, stage 5 C57(4)] An activation that landed although its answer

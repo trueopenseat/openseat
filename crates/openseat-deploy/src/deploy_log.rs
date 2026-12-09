@@ -461,8 +461,13 @@ impl DeployLogs {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
+            // The text is on the disk before the name is: a cut must not
+            // leave a note that is a part of one (C135(2)).
             let temporary = path.with_extension("tmp");
-            std::fs::write(&temporary, &text)?;
+            let mut file = std::fs::File::create(&temporary)?;
+            std::io::Write::write_all(&mut file, &text)?;
+            file.sync_all()?;
+            drop(file);
             std::fs::rename(&temporary, &path)?;
             Ok(())
         })
