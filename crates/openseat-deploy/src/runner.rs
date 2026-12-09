@@ -2365,6 +2365,11 @@ impl<S: Store + 'static> Deployer<S> {
         }
         let limits = inner.config.runs;
         let now = self.now();
+        // The member this pass takes runs as, and the number its tasks
+        // carry: read together, so that a task whose run was taken for
+        // a member that this process no longer is stops as that
+        // member's tasks do.
+        let generation = inner.jobs.generation.load(Ordering::SeqCst);
         let me = NodeId(self.node_id());
         // `limits.concurrent_runs` is a limit of each node (stage 5):
         // it counts the runs this process holds, not those of other
@@ -2716,7 +2721,7 @@ impl<S: Store + 'static> Deployer<S> {
                                 json!({ "run": stored.id.to_string(), "attempt": stored.attempt }),
                             );
                         }
-                        self.watch(stored, reservation, true);
+                        self.watch_as(stored, reservation, true, generation);
                     }
                     // Cancelled just now, or taken by another member.
                     Err(()) => started = true,
@@ -2753,12 +2758,19 @@ impl<S: Store + 'static> Deployer<S> {
     /// does not name (C83). After a rejoin the task commits nothing: it
     /// stops as the task of a Hub that let go of its runs (C124(9)).
     fn watch(&self, run: Run, reservation: RunReservation, fresh: bool) {
+        let generation = self.inner.jobs.generation.load(Ordering::SeqCst);
+        self.watch_as(run, reservation, fresh, generation);
+    }
+
+    /// [`Self::watch`] for a run that was taken while this process's
+    /// tasks carried the number `generation`.
+    fn watch_as(&self, run: Run, reservation: RunReservation, fresh: bool, generation: u64) {
         locked(&self.inner.jobs.watched).insert(run.id);
         let _ = self.track(run.id);
         let deployer = self.clone();
         let watcher = Watcher {
             holder: run.node_id.clone(),
-            generation: self.inner.jobs.generation.load(Ordering::SeqCst),
+            generation,
             left: false,
             instance: run.instance_id.clone(),
         };
