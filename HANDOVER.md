@@ -45,8 +45,8 @@ list is empty. Decision rows (C…) are in the specification repository,
     is no result), is reviewed. The C127 round, which answers that
     review (the recovery's own ends remember a refused result, a
     dropped event leaves the end unwritten, the mark is checked,
-    synced and written past the cap), is built with the C125 round;
-    its review is not yet made. Left: a Hub
+    synced and written past the cap), is reviewed; the C130 round
+    answers that review. Left: a Hub
     whose rejoin is refused still stops its instances, also in a build
     that admits one member; a deployment that was cut
     before its log had a file gets the rest of its end only from the
@@ -65,31 +65,35 @@ list is empty. Decision rows (C…) are in the specification repository,
     round, which answers that review (the janitor's own heartbeats
     judged by the time they cover; one writer for the end of a
     deployment, which asks the database; the tests the review named),
+    is reviewed. The C130 round, which answers that review and the
+    review of the C127 round (the heartbeats timed by the database,
+    the event of an end sorted where it is written, a lock on the log
+    around its end, no own event after another ended the deployment),
     is built; its review is not yet made.
     The take-back at a start (C100) calls the deployer's
     `take_back_member`, which moves nothing until piece 5.2d1. The
     janitor ends a member and fails its deployments; the runs of an
     ended member are left as they are until piece 5.2d1.
-    Left by the C125 round:
-    *   A Hub that is cut off and still runs writes the end of its own
-        deployment when its task ends, with an event of its own. When
-        the janitor of another node wrote that end before, the
-        deployment has two events `deployment.failed`, and with a
-        shared log two results. Only an end written by the one writer
-        (`write_end`, the recovery, the janitor) has the id that makes
-        it one.
-    *   The event of an end written by that writer has an id made from
-        the time the row was ended. It stands at that time in the list
-        of events. A client that follows a space's events and has
-        read past that time does not get it from the follow; the list
-        has it.
+    Left by the C125 and C130 rounds:
+    *   A Hub that is cut off and still runs records the failed try of
+        a followed commit before it finds that another member ended
+        its deployment. The writer whose event the store took records
+        that try too: two tries for one deployment in that case.
+    *   A task that still drives a deployment appends to the log
+        without the lock of the log's end. With a shared data
+        directory its lines can stand after the mark that the janitor
+        of another node wrote.
+    *   The key of an end's event is read from the events of the
+        deployment's space, by their kind and their detail, under a
+        lock on the deployment's row. It costs one read of the space's
+        events for each end. A unique column would need a migration.
+    *   When the retention of events removed the event of an end, a
+        writer that finds the end owed writes the event again.
+    *   A writer of an end that was cut between the event and the
+        failed try loses the try: the commit is tried once more.
     *   A deployment that a cleaning recorded as succeeded, because
         its version was active, gets its late end from its node's next
         start only, and only when its log has a file.
-    *   An end that a Hub of an earlier build wrote has an event with
-        another id. Where its log is not on the janitor's node, the
-        janitor of this build writes a second event for it while the
-        ended member's row is kept (a day).
     *   The log line at a start still says "taken back"; the documents
         say that nothing is moved.
     *   Of two flushes of the event queue at one time, one is told of
@@ -187,7 +191,7 @@ list is empty. Decision rows (C…) are in the specification repository,
 
 ## Reviews not yet made
 
-*   The C125 round of piece 5.2a3 and the C127 round of piece 5.2a2
-    (stage 5), built together.
+*   The C130 round (stage 5), which answers the review of the C125
+    and C127 rounds.
 *   The C161 round (stage 4).
 *   Round 5.2b1a of piece 5.2b1.
