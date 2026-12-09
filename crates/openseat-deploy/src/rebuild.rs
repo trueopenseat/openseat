@@ -592,6 +592,36 @@ impl<S: Store + 'static> Deployer<S> {
         settled
     }
 
+    /// For tests that store a rebuild row themselves. The task that
+    /// drives the stored rebuilds takes up any row that is `running`,
+    /// whoever stored it, and every start or look that finds one wakes it
+    /// (order 009): a row the test stores is the task's to end. This
+    /// holds the task: it is waited for until it is idle, and none is
+    /// started until [`Deployer::release_rebuild_driver`]. Whether it
+    /// was idle in time.
+    #[doc(hidden)]
+    pub async fn hold_rebuild_driver(&self) -> bool {
+        for _ in 0..500 {
+            {
+                let mut driver = locked(&self.inner.rebuilds.driver);
+                if !driver.driving {
+                    driver.driving = true;
+                    return true;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// Lets the task go again after [`Deployer::hold_rebuild_driver`],
+    /// and wakes it.
+    #[doc(hidden)]
+    pub fn release_rebuild_driver(&self) {
+        locked(&self.inner.rebuilds.driver).driving = false;
+        self.drive_rebuild();
+    }
+
     /// Wakes the task that drives the stored rebuilds, and starts it
     /// unless it runs. A task that is woken while it works looks at the
     /// store again before it ends, so a rebuild stored before this call
