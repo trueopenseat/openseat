@@ -840,3 +840,48 @@ What piece 4.3-M built (`crates/openseat-exec/src/podman/transfer.rs`):
     when it cannot.
 *   The paths of an operation directory appear only in a maintenance
     container's create body, as its mount; the Hub never opens them.
+
+## The dashboard's address and the second guard (dashboard, piece D3a1, 2026-12-09)
+
+Decisions DB-19 to DB-22. Not yet read by a second person.
+
+*   **Why two guards.** The dashboard and the Hub are sibling names of one
+    site. The Hub's session cookie is `SameSite=Lax`, so a browser sends it
+    with a simple request that a script of the dashboard makes. The script
+    can read no answer, but it could change something. The first guard is
+    the `Origin` rule (`origin.rs`), which refuses a change whose origin is
+    not the Hub's. The second is `Sec-Fetch-Site`, which the browser sets
+    and a script cannot change: a change that carries any value but
+    `same-origin` is refused. Both are in the one function `origin::check`.
+    A request without the header is judged by `Origin` alone, so clients
+    that are not browsers keep working.
+*   **Exemptions, unchanged.** A token with no cookie (the dashboard's own
+    calls and the CLI's), and `POST` to a SAML response address, which a
+    provider's page posts from its own site. A request from the dashboard's
+    origin to the SAML address changes nothing without a signed response and
+    the flow's own cookie; a test checks that it signs nobody in.
+*   **`GET` of the Hub's pages.** Read in `web/mod.rs`. `/auth/authorize`
+    stores a one-time code and redirects; `/auth/signin/<id>` starts a
+    sign-in flow and sets its cookie; `/auth/callback/<id>` ends one, bound
+    to that cookie and a state value; the callback of an integration stores
+    a pending connection that only the `POST` of the confirm button makes
+    real. All are steps of a redirect protocol, need `GET`, and are bound to
+    a secret that another origin does not hold. No `GET` changes a setting,
+    password, token, access rule or grant. `Sec-Fetch-Site: none` (a typed
+    address) therefore needs no rule.
+*   **Cross-origin permission.** Only `/api/` answers carry it, only for the
+    dashboard's exact origin, never `*`, never with credentials; a
+    preflight from another origin is refused. It is off with the dashboard.
+*   **The dashboard's host.** It serves the page, hashed files and
+    `/csp-report` only, with no cookie. The report endpoint takes bodies up
+    to 16 KiB from anyone and counts into at most 256 kinds, with names
+    from a fixed list, so a sender cannot make memory grow or names.
+    Nothing is written to the event log. The host cannot be the Hub's, the
+    content domain's, a space's address or a custom domain, at start and
+    when a domain is attached.
+*   **Tests.** `tests/dashboard_serving.rs`: a request with the cookie from
+    the dashboard's origin against every page that takes `POST` is refused
+    and the session stays; the same with each `Sec-Fetch-Site` value but
+    `same-origin`; preflights; the headers of the page; nothing served with
+    the dashboard off. Firefox and WebKit have not run the policy; that is
+    owed before the dashboard's code is released (DB-21).
