@@ -36,6 +36,7 @@ use crate::model::{
 use crate::model::{
     BelowMinimum, Claimed, Dropped, Entry, PlaceClaim, PlacementRow, RunningPlaces,
 };
+use crate::model::{CacheClaim, ClaimEnd, EnvironmentClaim, EnvironmentClaimed, OldTree};
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
@@ -1008,6 +1009,104 @@ pub trait EnvironmentRepo: Send + Sync {
         id: EnvironmentId,
         revision: i64,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+
+    /// The environment's claim row; `None` for one never claimed.
+    fn environment_claim(
+        &self,
+        id: EnvironmentId,
+    ) -> impl Future<Output = StoreResult<Option<EnvironmentClaim>>> + Send;
+
+    /// Claims the build of the environment for `member` (C97): in one
+    /// transaction, under the environment row's lock, when no member
+    /// holds the claim the caller gets the next number of the row, and
+    /// the environment is `building`. Otherwise the holder is answered.
+    /// [`StoreError::NotFound`] when the environment does not exist.
+    fn claim_environment(
+        &self,
+        id: EnvironmentId,
+        member: &NodeId,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<EnvironmentClaimed>> + Send;
+
+    /// Ends the claim `end.number` of `end.member` with a finished tree named
+    /// `end.tree`, in one transaction: the row records the name and is
+    /// `ready` with `size`, the claim is let go. `replaced` is the name
+    /// of the tree the new one replaces, if any: it becomes an old tree,
+    /// and the `wanted` number of every space that uses the environment
+    /// is raised, so that instances from the old tree are replaced
+    /// (C97). [`StoreError::Conflict`] when the claim is not the
+    /// caller's any more (the member was cleaned, or declared gone and
+    /// its claim given to another): nothing is written then.
+    fn finish_environment_claim(
+        &self,
+        id: EnvironmentId,
+        end: &ClaimEnd<'_>,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Environment>> + Send;
+
+    /// Lets go of the claim `number` of `member` without a tree: the
+    /// environment gets `state` (a `failed` one, or `ready` again when it
+    /// has a tree). Whether the claim was the caller's.
+    fn release_environment_claim(
+        &self,
+        id: EnvironmentId,
+        number: i64,
+        member: &NodeId,
+        state: EnvironmentState,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    /// The claims `member` holds: the environment and the claim's number.
+    /// A Hub reads its own at its start: what a process that ended
+    /// before it (its own predecessor, or the one it succeeds) was
+    /// building is not being built.
+    fn claims_of(
+        &self,
+        member: &NodeId,
+    ) -> impl Future<Output = StoreResult<Vec<(EnvironmentId, i64)>>> + Send;
+
+    /// The names of every tree that a row records or a claim is making:
+    /// per environment its recorded name (else its key), `<key>.<number>`
+    /// of a held claim, and the old trees. What lies under the
+    /// environments' directory and is none of these is unrecorded.
+    fn recorded_trees(&self) -> impl Future<Output = StoreResult<Vec<String>>> + Send;
+
+    /// The old trees that became old before `cutoff` and that nothing
+    /// holds any more (C73): no version that uses the environment has an
+    /// entry of a member that is not ended or an unfinished run, and no
+    /// claim of such a member is on it. Oldest first.
+    fn removable_old_trees(
+        &self,
+        cutoff: Millis,
+    ) -> impl Future<Output = StoreResult<Vec<OldTree>>> + Send;
+
+    /// Forgets an old tree, once it is removed. Nothing if it is not one.
+    fn forget_old_tree(&self, name: &str) -> impl Future<Output = StoreResult<()>> + Send;
+
+    /// Claims a writable cache for `member`. The claim of a member that
+    /// is gone stays until the janitor releases it after the wait: nothing
+    /// else releases it (C112(3)). The caller's claim is answered as its
+    /// own. Whether it was claimed, else who holds it.
+    fn claim_cache(
+        &self,
+        cache: &str,
+        member: &NodeId,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Result<CacheClaim, CacheClaim>>> + Send;
+
+    /// Lets go of a cache's claim of `member`. Whether it was the
+    /// caller's.
+    fn release_cache(
+        &self,
+        cache: &str,
+        member: &NodeId,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    /// A cache's claim.
+    fn cache_claim(
+        &self,
+        cache: &str,
+    ) -> impl Future<Output = StoreResult<Option<CacheClaim>>> + Send;
 }
 
 /// The longest wait the store counts with, in ms: a longer one is taken

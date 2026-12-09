@@ -841,6 +841,68 @@ pub struct Environment {
     pub image_id: Option<String>,
 }
 
+/// The claim row of an environment (stage 5, piece 5.2b2, C97): who
+/// builds it, the number of the next tree's name, and the name of the
+/// tree that is finished. An environment never claimed has none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvironmentClaim {
+    pub environment_id: EnvironmentId,
+    /// The latest number given; the next claim is one more.
+    pub last_number: i64,
+    /// The member that holds the claim now, and the number of that claim.
+    pub held_by: Option<(NodeId, i64)>,
+    /// The recorded name of the finished tree. `None`: the name is the
+    /// key, as every environment built before this release has it.
+    pub tree: Option<String>,
+}
+
+impl EnvironmentClaim {
+    /// The name of the tree for the environment with this `key`: the
+    /// recorded one, else the key.
+    pub fn tree_name(&self, key: &str) -> String {
+        self.tree.clone().unwrap_or_else(|| key.to_owned())
+    }
+}
+
+/// How [`crate::repo::EnvironmentRepo::claim_environment`] ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnvironmentClaimed {
+    /// The caller holds the claim, with this number: the tree is named
+    /// `<key>.<number>`.
+    Yes(i64),
+    /// A member holds it: its id and the number of its claim.
+    Held(NodeId, i64),
+}
+
+/// How a claim on a build ends with a finished tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClaimEnd<'a> {
+    /// The claim's number, and the member that holds it.
+    pub number: i64,
+    pub member: &'a NodeId,
+    /// The name of the finished tree.
+    pub tree: &'a str,
+    /// The name of the tree it replaces, if any.
+    pub replaced: Option<&'a str>,
+    pub size: Option<i64>,
+}
+
+/// A tree that a rebuild replaced (C97).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OldTree {
+    pub name: String,
+    pub environment_id: EnvironmentId,
+    pub became_old_at: Millis,
+}
+
+/// The claim of a writable cache (C97, C112(3)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheClaim {
+    pub cache: String,
+    pub claimed_by: NodeId,
+    pub claimed_at: Millis,
+}
+
 /// One run of a job-kind space.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Run {

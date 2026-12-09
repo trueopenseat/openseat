@@ -371,6 +371,12 @@ async fn clean_on(
     execute(q(SET_CLEANED).bind(id.to_owned()).bind(now), &mut *conn).await?;
     // Its entries and the rows of its users' own instances go (5.2c1).
     let (places, bound) = super::placement::clean_member(conn, id).await?;
+    // Its claims on environments' builds are let go (5.2b2, C97).
+    execute(
+        q("DELETE FROM environment_builds WHERE claimed_by = ?1").bind(id.to_owned()),
+        &mut *conn,
+    )
+    .await?;
     let detail = serde_json::json!({
         "node": id,
         "name": name,
@@ -590,6 +596,13 @@ impl SqliteStore {
             // Its entries and the rows of its users' own instances are
             // the successor's (5.2c1).
             super::placement::move_member(&mut tx, earlier.as_str(), new.id.as_str()).await?;
+            execute(
+                q("UPDATE environment_builds SET claimed_by = ?2 WHERE claimed_by = ?1")
+                    .bind(earlier.as_str().to_owned())
+                    .bind(new.id.as_str().to_owned()),
+                &mut *tx,
+            )
+            .await?;
         }
         // Every other row that is not ended is stale here, whatever its
         // name: it is ended as silent, and cleaned, as is a row that was

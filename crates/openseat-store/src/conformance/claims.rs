@@ -1,0 +1,387 @@
+//! The claim on an environment's build, the name of its tree, the old
+//! trees, and the claim on a writable cache (stage 5, piece 5.2b2; C97,
+//! C112(3)).
+
+use super::members::{joined, new_member, rule};
+use super::{bundle, environment, space, user, version};
+use crate::model::{
+    ClaimEnd, EnvironmentClaimed, EnvironmentState, JoinRule, Joined, MemberActivated, NodeId,
+    SpaceKind,
+};
+use crate::repo::{Store, StoreError};
+
+const NOW: i64 = super::T0 + 1_000;
+
+/// One member at a time builds an environment; the number of a claim is
+/// the row's next one and never comes twice; the claim ends with a tree
+/// or is let go; only its holder ends it (C97).
+pub async fn a_build_is_claimed_by_one_member_at_a_time<S: Store>(store: &S) {
+    let env = environment("0123");
+    store.insert_environment(&env).await.unwrap();
+    assert_eq!(store.environment_claim(env.id).await.unwrap(), None);
+    let (a, b) = (NodeId::new(), NodeId::new());
+    assert_eq!(
+        store.claim_environment(env.id, &a, NOW).await.unwrap(),
+        EnvironmentClaimed::Yes(1)
+    );
+    // Held: the other is told who holds it, the holder too.
+    assert_eq!(
+        store.claim_environment(env.id, &b, NOW).await.unwrap(),
+        EnvironmentClaimed::Held(a.clone(), 1)
+    );
+    assert_eq!(
+        store.claim_environment(env.id, &a, NOW).await.unwrap(),
+        EnvironmentClaimed::Held(a.clone(), 1)
+    );
+    let claim = store.environment_claim(env.id).await.unwrap().unwrap();
+    assert_eq!(claim.held_by, Some((a.clone(), 1)));
+    assert_eq!(claim.tree_name("0123"), "0123");
+    assert_eq!(
+        store.recorded_trees().await.unwrap(),
+        vec!["0123".to_owned(), "0123.1".to_owned()]
+    );
+    assert_eq!(store.claims_of(&a).await.unwrap(), vec![(env.id, 1)]);
+    // Only the holder ends it, and only by its number.
+    assert!(matches!(
+        store
+            .finish_environment_claim(
+                env.id,
+                &ClaimEnd {
+                    number: 1,
+                    member: &b,
+                    tree: "0123.1",
+                    replaced: None,
+                    size: None
+                },
+                NOW
+            )
+            .await,
+        Err(StoreError::Conflict)
+    ));
+    assert!(matches!(
+        store
+            .finish_environment_claim(
+                env.id,
+                &ClaimEnd {
+                    number: 2,
+                    member: &a,
+                    tree: "0123.2",
+                    replaced: None,
+                    size: None
+                },
+                NOW
+            )
+            .await,
+        Err(StoreError::Conflict)
+    ));
+    assert!(
+        !store
+            .release_environment_claim(env.id, 1, &b, EnvironmentState::Failed, NOW)
+            .await
+            .unwrap()
+    );
+    let done = store
+        .finish_environment_claim(
+            env.id,
+            &ClaimEnd {
+                number: 1,
+                member: &a,
+                tree: "0123.1",
+                replaced: None,
+                size: Some(900),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(done.state, EnvironmentState::Ready);
+    assert_eq!(done.size, Some(900));
+    let claim = store.environment_claim(env.id).await.unwrap().unwrap();
+    assert_eq!(claim.held_by, None);
+    assert_eq!(claim.tree_name("0123"), "0123.1");
+    assert_eq!(store.recorded_trees().await.unwrap(), vec!["0123.1"]);
+    assert!(store.claims_of(&a).await.unwrap().is_empty());
+    // The next claim has the next number; a failed build lets go.
+    assert_eq!(
+        store.claim_environment(env.id, &b, NOW).await.unwrap(),
+        EnvironmentClaimed::Yes(2)
+    );
+    assert!(
+        store
+            .release_environment_claim(env.id, 2, &b, EnvironmentState::Failed, NOW + 1)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.environment(env.id).await.unwrap().unwrap().state,
+        EnvironmentState::Failed
+    );
+    assert_eq!(
+        store.claim_environment(env.id, &a, NOW).await.unwrap(),
+        EnvironmentClaimed::Yes(3)
+    );
+    // The tree of the finished claim is still the row's.
+    assert_eq!(
+        store
+            .environment_claim(env.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .tree_name("0123"),
+        "0123.1"
+    );
+    // An environment that is not there cannot be claimed.
+    assert!(matches!(
+        store
+            .claim_environment(environment("ffff").id, &a, NOW)
+            .await,
+        Err(StoreError::NotFound)
+    ));
+    // Deleting the environment removes its claim row.
+    let row = store.environment(env.id).await.unwrap().unwrap();
+    store
+        .release_environment_claim(env.id, 3, &a, EnvironmentState::Ready, NOW)
+        .await
+        .unwrap();
+    let row = store.environment(row.id).await.unwrap().unwrap();
+    store
+        .delete_environment(row.id, row.revision)
+        .await
+        .unwrap();
+    assert_eq!(store.environment_claim(env.id).await.unwrap(), None);
+}
+
+/// A rebuild is a build under a new claim: the tree it replaces becomes
+/// an old tree, removable once the time has passed and nothing holds
+/// it, and the `wanted` number of the spaces that use the environment
+/// rises (C97, C73).
+pub async fn a_rebuild_leaves_an_old_tree_and_raises_wanted<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let mut site = space("site", &ada);
+    site.kind = SpaceKind::Service;
+    store.insert_space(&site).await.unwrap();
+    let env = environment("4567");
+    store.insert_environment(&env).await.unwrap();
+    let files = bundle(&site, "sha256:aaaa");
+    store.insert_bundle(&files).await.unwrap();
+    let mut one = version(&files);
+    one.environment_id = Some(env.id);
+    let one = store.insert_version(&one).await.unwrap();
+    let before = store.declare_place(site.id, 0, 1).await.unwrap();
+    let a = NodeId::new();
+    let EnvironmentClaimed::Yes(first) = store.claim_environment(env.id, &a, NOW).await.unwrap()
+    else {
+        panic!("the first claim");
+    };
+    // The first tree replaces none: nothing is old, nothing is raised.
+    store
+        .finish_environment_claim(
+            env.id,
+            &ClaimEnd {
+                number: first,
+                member: &a,
+                tree: "4567.1",
+                replaced: None,
+                size: None,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.wanted_of(&[site.id]).await.unwrap(),
+        vec![(site.id, before)]
+    );
+    assert!(
+        store
+            .removable_old_trees(NOW + 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // The rebuild.
+    let EnvironmentClaimed::Yes(second) = store.claim_environment(env.id, &a, NOW).await.unwrap()
+    else {
+        panic!("the second claim");
+    };
+    assert_eq!(second, 2);
+    store
+        .finish_environment_claim(
+            env.id,
+            &ClaimEnd {
+                number: second,
+                member: &a,
+                tree: "4567.2",
+                replaced: Some("4567.1"),
+                size: None,
+            },
+            NOW + 5,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.wanted_of(&[site.id]).await.unwrap(),
+        vec![(site.id, before + 1)]
+    );
+    let mut names = store.recorded_trees().await.unwrap();
+    names.sort();
+    assert_eq!(names, vec!["4567.1", "4567.2"]);
+    // Not before the time has passed.
+    assert!(store.removable_old_trees(NOW + 5).await.unwrap().is_empty());
+    let old = store.removable_old_trees(NOW + 6).await.unwrap();
+    assert_eq!(old.len(), 1);
+    assert_eq!(old[0].name, "4567.1");
+    assert_eq!(old[0].environment_id, env.id);
+    // An entry of a member that is not ended on a version that uses the
+    // environment holds it (C73).
+    let owner = joined(store, "alpha").await;
+    assert_eq!(
+        store.activate_member(&owner.id).await.unwrap(),
+        MemberActivated::Yes
+    );
+    let wanted = store.wanted_of(&[site.id]).await.unwrap()[0].1;
+    let asked = crate::model::PlaceClaim {
+        node: owner.id.clone(),
+        space: site.id,
+        version: one.id,
+        wanted,
+        limits: crate::model::PlaceLimits { max: 4, min: 1 },
+        reason: crate::model::ClaimReason::Demand,
+        user: None,
+    };
+    assert_eq!(
+        store.claim_place(&asked).await.unwrap(),
+        crate::model::Claimed::Yes
+    );
+    assert!(store.removable_old_trees(NOW + 6).await.unwrap().is_empty());
+    store
+        .release_place(&owner.id, site.id, one.id, wanted, None)
+        .await
+        .unwrap();
+    assert_eq!(store.removable_old_trees(NOW + 6).await.unwrap().len(), 1);
+    store.forget_old_tree("4567.1").await.unwrap();
+    assert!(store.removable_old_trees(NOW + 6).await.unwrap().is_empty());
+    assert_eq!(store.recorded_trees().await.unwrap(), vec!["4567.2"]);
+}
+
+/// A writable cache has one claim; the claim of a member is its own to
+/// let go (C97).
+pub async fn a_cache_has_one_claim<S: Store>(store: &S) {
+    let (a, b) = (NodeId::new(), NodeId::new());
+    let first = store.claim_cache("uv", &a, NOW).await.unwrap().unwrap();
+    assert_eq!((first.cache.as_str(), &first.claimed_by), ("uv", &a));
+    let held = store
+        .claim_cache("uv", &b, NOW + 1)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(held.claimed_by, a);
+    assert_eq!(held.claimed_at, NOW);
+    assert_eq!(store.cache_claim("uv").await.unwrap(), Some(held));
+    assert!(!store.release_cache("uv", &b).await.unwrap());
+    assert!(store.release_cache("uv", &a).await.unwrap());
+    assert_eq!(store.cache_claim("uv").await.unwrap(), None);
+    assert!(store.claim_cache("uv", &b, NOW + 2).await.unwrap().is_ok());
+}
+
+/// The succession gives a member's claims to its successor (C97).
+pub async fn the_succession_moves_the_claims<S: Store>(store: &S) {
+    let earlier = joined(store, "alpha").await;
+    let env = environment("89ab");
+    store.insert_environment(&env).await.unwrap();
+    assert_eq!(
+        store
+            .claim_environment(env.id, &earlier.id, NOW)
+            .await
+            .unwrap(),
+        EnvironmentClaimed::Yes(1)
+    );
+    let mut new = new_member("alpha");
+    new.host.pid = 4712;
+    let succeeding = JoinRule {
+        succeeds: Some(earlier.id.clone()),
+        ..rule()
+    };
+    let Joined::Member(successor) = store.join_member(&new, &succeeding).await.unwrap() else {
+        panic!("the successor joins");
+    };
+    assert_eq!(
+        store
+            .environment_claim(env.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .held_by,
+        Some((successor.id.clone(), 1))
+    );
+    assert_eq!(
+        store.claims_of(&successor.id).await.unwrap(),
+        vec![(env.id, 1)]
+    );
+    assert!(store.claims_of(&earlier.id).await.unwrap().is_empty());
+    // A cache's claim is never moved or let go by it (C112(3)).
+    assert!(
+        store
+            .claim_cache("uv", &earlier.id, NOW)
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert_eq!(
+        store.cache_claim("uv").await.unwrap().unwrap().claimed_by,
+        earlier.id
+    );
+}
+
+/// Where several members are at once: the cleaning of a member lets go
+/// of its claims on builds and leaves a cache's claim.
+pub async fn a_cleaned_member_lets_go_of_its_claims<S: Store>(store: &S) {
+    let alpha = joined(store, "alpha").await;
+    store.activate_member(&alpha.id).await.unwrap();
+    let beta = joined(store, "beta").await;
+    let env = environment("cdef");
+    store.insert_environment(&env).await.unwrap();
+    assert_eq!(
+        store
+            .claim_environment(env.id, &beta.id, NOW)
+            .await
+            .unwrap(),
+        EnvironmentClaimed::Yes(1)
+    );
+    assert!(
+        store
+            .claim_cache("uv", &beta.id, NOW)
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert!(store.leave_member(&beta.id, true).await.unwrap());
+    let janitor = match store
+        .hold_lease("janitor", &alpha.id, std::time::Duration::from_secs(60))
+        .await
+        .unwrap()
+    {
+        crate::model::Leased::Held(held) => held,
+        other => panic!("the janitor's lease was not given: {other:?}"),
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    store
+        .clean_member(&beta.id, &janitor)
+        .await
+        .unwrap()
+        .expect("the member is cleaned");
+    assert!(store.claims_of(&beta.id).await.unwrap().is_empty());
+    // The next claim has the next number.
+    assert_eq!(
+        store
+            .claim_environment(env.id, &alpha.id, NOW)
+            .await
+            .unwrap(),
+        EnvironmentClaimed::Yes(2)
+    );
+    assert_eq!(
+        store.cache_claim("uv").await.unwrap().unwrap().claimed_by,
+        beta.id
+    );
+}

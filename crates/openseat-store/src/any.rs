@@ -31,6 +31,7 @@ use crate::model::{
 use crate::model::{
     BelowMinimum, Claimed, Dropped, Entry, PlaceClaim, PlacementRow, RunningPlaces,
 };
+use crate::model::{CacheClaim, ClaimEnd, EnvironmentClaim, EnvironmentClaimed, OldTree};
 #[cfg(feature = "postgres")]
 use crate::postgres::{HubLease, MembersRule, PgMemberHold, PgStore};
 use crate::repo::*;
@@ -874,6 +875,17 @@ forward! {
         fn set_environment_state(id: EnvironmentId, revision: i64, state: EnvironmentState, size: Option<i64>, now: Millis) -> StoreResult<Environment>;
         fn touch_environment(id: EnvironmentId, now: Millis) -> StoreResult<()>;
         fn delete_environment(id: EnvironmentId, revision: i64) -> StoreResult<()>;
+        fn environment_claim(id: EnvironmentId) -> StoreResult<Option<EnvironmentClaim>>;
+        fn claim_environment(id: EnvironmentId, member: &NodeId, now: Millis) -> StoreResult<EnvironmentClaimed>;
+        fn finish_environment_claim(id: EnvironmentId, end: &ClaimEnd<'_>, now: Millis) -> StoreResult<Environment>;
+        fn release_environment_claim(id: EnvironmentId, number: i64, member: &NodeId, state: EnvironmentState, now: Millis) -> StoreResult<bool>;
+        fn claims_of(member: &NodeId) -> StoreResult<Vec<(EnvironmentId, i64)>>;
+        fn recorded_trees() -> StoreResult<Vec<String>>;
+        fn removable_old_trees(cutoff: Millis) -> StoreResult<Vec<OldTree>>;
+        fn forget_old_tree(name: &str) -> StoreResult<()>;
+        fn claim_cache(cache: &str, member: &NodeId, now: Millis) -> StoreResult<Result<CacheClaim, CacheClaim>>;
+        fn release_cache(cache: &str, member: &NodeId) -> StoreResult<bool>;
+        fn cache_claim(cache: &str) -> StoreResult<Option<CacheClaim>>;
     }
     LeaseRepo {
         fn acquire_lease(name: &str, holder: &str, ttl: Millis, now: Millis) -> StoreResult<Option<Lease>>;
