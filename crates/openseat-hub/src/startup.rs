@@ -1330,14 +1330,30 @@ pub async fn recover(app: &App) -> Result<(), String> {
     if !app.deployer.has_public_check() {
         return Err("the deployer has no check of public spaces".into());
     }
+    // The deployments that this start's join ended in the database with
+    // the member that drove them get the rest of their end here: the
+    // recovery below finds them finished (C120(3)).
+    let ended = match app.holding.member() {
+        Some(member) => member.take_ended_deployments(),
+        None => Vec::new(),
+    };
+    let ended = app
+        .deployer
+        .write_ends(&ended)
+        .await
+        .map_err(|e| format!("cleaning up after the last run failed: {}", e.message))?;
     let report = app
         .deployer
         .recover()
         .await
         .map_err(|e| format!("cleaning up after the last run failed: {}", e.message))?;
-    if !report.deployments.is_empty() || report.changes > 0 || report.environments > 0 {
+    if !ended.is_empty()
+        || !report.deployments.is_empty()
+        || report.changes > 0
+        || report.environments > 0
+    {
         tracing::warn!(
-            deployments = report.deployments.len(),
+            deployments = ended.len() + report.deployments.len(),
             changes = report.changes,
             environments = report.environments,
             temp_dirs = report.temp_dirs,

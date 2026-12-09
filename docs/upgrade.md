@@ -320,6 +320,57 @@ What happens, and what the test checks:
     changes no other row. The way back is the backup taken before the
     upgrade: a Hub of an earlier release refuses a schema with the
     twentieth migration.
+    The twenty-first migration, `0021_members.sql` (stage 5), adds the
+    tables `nodes`, `node_beats` and `space_placement`. It changes no
+    row. On PostgreSQL the first start of the new Hub takes the `hub`
+    lease as the earlier release did, waits up to 35 seconds for a Hub
+    of the earlier release that still holds it, migrates, gives the
+    lease up and joins: it serves at this first start. The way back is
+    the backup taken before the upgrade: a Hub of an earlier release
+    refuses a schema with the twenty-first migration.
+*   **The Hub is a member of its database (stage 5).** A configuration
+    of the release before needs no change. What is different:
+    *   *The member's lock.* A Hub holds a lock on the file `member.lock`
+        for its life. The file is in the runtime directory:
+        `/run/openseat` for the packaged service, and `run` inside the
+        data directory for a Hub without the helper. `[node]
+        runtime_dir` names another directory. The directory must be on
+        the machine itself and in memory (tmpfs), as `/run` is;
+        `openseat-hub check` says so. A second Hub started with the same
+        runtime directory is refused at once with `node.name_taken`,
+        where the release before answered with the database's code.
+    *   *The node's name.* On SQLite the node is named `local`. On
+        PostgreSQL the name is made from the host's name, in lower case
+        with `-` for every other character, unless `[node] name` sets
+        it. `admin status` shows this name as `node.id`; on PostgreSQL
+        it showed `local` before. `openseat admin nodes` lists the
+        members.
+    *   *Rows in `nodes`.* On PostgreSQL every start adds a row to the
+        table `nodes` and ends the row of the start before. Ended rows
+        stay until the janitor of a later piece removes them. On SQLite
+        a start removes ended rows older than a day.
+    *   *Commands after a Hub that did not stop.* `init-admin`,
+        `rotate-keys`, `backend open`, `backend assign` and `db copy`
+        are refused with `storage.database_in_use` while a Hub runs, as
+        before. After a Hub that was killed, or whose host went away,
+        they are now refused for longer: until 5 minutes and 40 seconds
+        after its last heartbeat, where the release before waited the
+        30 seconds of the lease. The message says how long is left. A
+        Hub that is started again on the same host does not wait: it
+        takes over from the earlier process at once. Stop the Hub in an
+        orderly way before such a command and there is no wait.
+    *   *A Hub that cannot join again leaves.* A Hub on PostgreSQL whose
+        member was ended while it could not reach the database joins
+        again as a new member when the database is back. If that is
+        refused (another Hub serves the database, or the database
+        refuses the role), or if the new member cannot become active
+        within an hour, the Hub stops its instances and exits. The
+        release before left its instances running in that case. Start
+        the Hub again once the reason is gone.
+    *   *A deployment that a stop or a kill cut* is ended at the next
+        start as before: `failed` with `deploy.interrupted`, with the
+        failed phase and the result in its log and the event
+        `deployment.failed`.
 *   **The configuration (stage 4).** A configuration that stage 3d
     accepted is refused in two cases. Run `openseat-hub check` with the
     new program before the upgrade: it names the key and what to change.

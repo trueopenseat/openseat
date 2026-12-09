@@ -16,8 +16,16 @@ list is empty. Decision rows (C…) are in the specification repository,
 *   Piece 5.2a1 (members in the store) is built and reviewed. The small
     change after it (one reading of the clock in an ending) is not yet
     reviewed.
-*   Piece 5.2a2 (the Hub joins as a member): the C116 round is built; its
-    review is not yet made.
+*   Piece 5.2a2 (the Hub joins as a member): the C116 round is reviewed.
+    The C120 round, which answers that review, is built; its review is
+    not yet made. Left by it: commands still judge members by fixed
+    times (30 s, and 5 min 40 s after a silent member) until piece 5.2a3
+    passes `[cluster]`'s times (C118(11)); a Hub whose rejoin is refused
+    still stops its instances, also in a build that admits one member;
+    a join whose answer is lost after its commit leaves a cut deployment
+    without the end of its log and its event. The host tests' new place
+    for the member's lock (`/run/openseat-test-lock`) was not run on a
+    host with systemd here.
 *   The Hub joins its database as a member, holds the lock in its runtime
     directory, sends a heartbeat on PostgreSQL and rejoins after it was
     declared gone. It admits one member: several at once need the feature

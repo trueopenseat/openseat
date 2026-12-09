@@ -9691,3 +9691,64 @@ a test that looked or acted before the thing it waited for had happened.
     `mail`), as the harness's own waits do.
   - `two_starts_racing_the_end_of_a_rebuild_leave_one_driven` now says
     what each start left when it fails. It did not fail again.
+
+### Stage 5, piece 5.2a2, the C120 round: what the last review found
+
+- The first start after an upgrade serves (C120(1)). On PostgreSQL a
+  start on a schema of the release before takes the `hub` lease,
+  migrates and gives the lease up. Giving it up shut the store for
+  good, the Hub joined through the same store, and the start ended
+  after 5 seconds with `storage.database_unavailable`; only the second
+  start served. The start now closes that store and joins through one
+  opened anew. SQLite and `db copy` did not have the fault: SQLite has
+  no such lease, and `db copy` closes its store after the release.
+- A rejoin does not wait on itself (C120(2)). The rejoin ran inside the
+  task that sends the heartbeat. A rejoin that was not active within
+  20 seconds of its join could then never become active: writes
+  answered `503` until a restart. The rejoin now runs in a task of its
+  own, and the heartbeat of the new member is sent while it waits. A
+  member that cannot become active within an hour gives up, at a
+  rejoin and at a start, and says what it waited for; a rejoin is then
+  refused as any other refused rejoin. While it waits, the warning is
+  written once, not each second.
+- A deployment that a stop or a kill cut gets its end as before
+  (C120(3)). The join of the next start ends such a deployment in the
+  database, so the recovery found nothing: no failed phase and no
+  result in the log, no event `deployment.failed`, no failed try of a
+  followed commit. The join now answers the deployments it ended, each
+  with the state it was in (`MemberRepo::join_member_ending`,
+  `MemberHold::ended_deployments`), and the start writes for each what
+  the recovery writes (`Deployer::write_ends`). A join whose answer is
+  lost with its connection after it committed still leaves such a
+  deployment without these.
+- Documents (C120(4), (5)). `docs/upgrade.md` has the twenty-first
+  migration and what the member changes for an installation of the
+  release before: the lock and its directory, the node's name, the
+  rows in `nodes`, the longer wait of commands after a Hub that did
+  not stop, a Hub that cannot join again, and cut deployments.
+  `docs/postgres.md` and `docs/troubleshooting.md` say that a command
+  waits 5 minutes and 40 seconds after the last heartbeat of a Hub that
+  was killed. Commands that take these times from `[cluster]` come with
+  piece 5.2a3.
+- The host tests put the member's lock in memory. The round before put
+  it in the temporary directory, which is on a disk, and `openseat-hub
+  check` then reports a problem and ends with 1, as it must: the tests
+  on the `systemd` backend that run `check` failed on the hosted
+  runners. `scripts/host-tests.sh` now makes `/run/openseat-test-lock`
+  for the test user and removes it when it ends; without the script the
+  tests use a directory of the user's own on `/dev/shm`. The tests look
+  at the file system and stop with a reason where neither is in memory.
+- Tests: a Hub on a schema at migration 20 serves at its first start,
+  on PostgreSQL, also while a lease of the release before is still
+  valid, and on SQLite; a rejoin whose activation the database refuses
+  for 25 seconds becomes active afterwards; the wait for the activation
+  ends after its bound; the succession answers what it ended (the
+  store's conformance case, on both databases); the deployer writes
+  the ends; a Hub stopped, and killed, during a deployment has the
+  event and the end of the log after its start, on both databases.
+- Tests changed to check what they said (C120(6)). The test of `admin
+  nodes` now also asks with an administrator's token without the
+  `admin` scope and as a user who is no administrator, and expects
+  `403`. The harness's request that is asked again while statements are
+  slow reads each refusal and accepts only `503` with
+  `storage.database_unavailable`.

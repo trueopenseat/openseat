@@ -55,6 +55,15 @@ pub enum DeployFrom {
     Foreign(ForeignBundleId),
 }
 
+/// The error of a deployment that a stop or a failure of the Hub cut.
+fn interrupted() -> Error {
+    Error::new(
+        ErrorCode::DeployInterrupted,
+        "the Hub stopped or failed while the deployment ran. Nothing was activated; deploy \
+         again",
+    )
+}
+
 /// What [`Deployer::recover`] found and put right.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RecoveryReport {
@@ -2713,6 +2722,14 @@ impl<S: Store + 'static> Deployer<S> {
             Err(StoreError::Conflict) => return Ok(false),
             Err(e) => return Err(e.into()),
         }
+        self.write_succeeded_late(&row).await;
+        Ok(true)
+    }
+
+    /// What follows the row of a deployment recorded as succeeded late:
+    /// the end of its log, its event, and a wake of the jobs.
+    async fn write_succeeded_late(&self, row: &Deployment) {
+        let inner = &self.inner;
         if let Ok(log) = inner.logs.open(row.id).await {
             log.hub(
                 "the version of this deployment is active; its end was written late, after \
@@ -2729,16 +2746,11 @@ impl<S: Store + 'static> Deployer<S> {
             json!({ "deployment": row.id.to_string(), "written_late": true }),
         );
         inner.jobs.wake.notify_one();
-        Ok(true)
     }
 
     async fn mark_interrupted(&self, row: Deployment) -> Result<bool> {
         let inner = &self.inner;
-        let error = Error::new(
-            ErrorCode::DeployInterrupted,
-            "the Hub stopped or failed while the deployment ran. Nothing was activated; deploy \
-             again",
-        );
+        let error = interrupted();
         let expected = row.state;
         let mut last = row.clone();
         last.state = DeploymentState::Failed;
@@ -2751,8 +2763,17 @@ impl<S: Store + 'static> Deployer<S> {
             Err(StoreError::Conflict) => return Ok(false),
             Err(e) => return Err(e.into()),
         }
+        self.write_interrupted(&last, expected, &error).await;
+        Ok(true)
+    }
+
+    /// What follows the row of a deployment failed as interrupted while
+    /// it was in the state `was`: the failed phase and the result in its
+    /// log, its event, and the failed try of a followed commit.
+    async fn write_interrupted(&self, row: &Deployment, was: DeploymentState, error: &Error) {
+        let inner = &self.inner;
         let mut body = ErrorBody::from(error.clone());
-        if let Some(phase) = api_state(expected).phase() {
+        if let Some(phase) = api_state(was).phase() {
             body = body.phase(phase);
         }
         if let Ok(log) = inner.logs.open(row.id).await {
@@ -2772,8 +2793,45 @@ impl<S: Store + 'static> Deployer<S> {
         // A deployment from a source counts as a failed try of its commit,
         // as any other: following records it, and gives the commit up
         // after its third try.
-        self.source_deployment_failed(&last, &error).await;
-        Ok(true)
+        self.source_deployment_failed(row, error).await;
+    }
+
+    /// Writes the end of each deployment that the join of this process
+    /// ended in the database (stage 5, C120(3)): a start that succeeds
+    /// the earlier process of its node, or on SQLite cleans the rows left
+    /// behind, ends their deployments in the joining transaction, so
+    /// [`Deployer::recover`] finds them finished. Each gets here what the
+    /// recovery writes for a deployment it ends itself: for one failed as
+    /// interrupted, the failed phase and the result in its log, the event
+    /// `deployment.failed`, the failed try of a followed commit, and the
+    /// removal of what a cut-off resolution left; for one whose version
+    /// is active, the note and the result in its log and the event
+    /// `deployment.succeeded` with `written_late`. Call it once at start,
+    /// before [`Deployer::recover`]. The deployments written.
+    pub async fn write_ends(
+        &self,
+        ended: &[openseat_store::model::EndedDeployment],
+    ) -> Result<Vec<DeploymentId>> {
+        let mut written = Vec::new();
+        for end in ended {
+            let Some(row) = self.inner.store.deployment(end.id).await? else {
+                continue;
+            };
+            match row.state {
+                DeploymentState::Succeeded => self.write_succeeded_late(&row).await,
+                DeploymentState::Failed if row.error_code == Some(ErrorCode::DeployInterrupted) => {
+                    self.write_interrupted(&row, end.was, &interrupted()).await;
+                    if row.foreign_bundle_id.is_some() {
+                        self.discard_resolution_of(row.id, row.space_id).await;
+                    }
+                }
+                // Ended otherwise since: its end was written by what
+                // ended it.
+                _ => continue,
+            }
+            written.push(end.id);
+        }
+        Ok(written)
     }
 
     /// Removes what the resolution of a foreign deployment left, if it

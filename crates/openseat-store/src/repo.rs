@@ -12,6 +12,7 @@
 //! * Rows that expire are expired at the moment `expires_at`: a row is valid
 //!   at `now` if `expires_at > now`.
 
+use crate::model::EndedDeployment;
 use crate::model::{
     AccessRule, Address, AddressAdded, Approved, Attachment, AttemptPolicy, AuthCode, Bundle,
     Change, ChangeState, Connection, ContentSession, Deployment, DeploymentSource, DeploymentState,
@@ -1135,6 +1136,19 @@ pub trait MemberRepo: Send + Sync {
         member: &NewMember,
         rule: &JoinRule,
     ) -> impl Future<Output = StoreResult<Joined>> + Send;
+
+    /// [`MemberRepo::join_member`], and the deployments the join ended
+    /// with the members it ended (C120(3)): the unfinished ones of the
+    /// row it succeeded and, on SQLite, of every row it cleaned, each
+    /// with the state it was in. The join ends them in the database
+    /// alone; the process that joined writes the rest of each end, as
+    /// the member that drove it would have. None when the join was
+    /// refused, or answered a row that an earlier call made.
+    fn join_member_ending(
+        &self,
+        member: &NewMember,
+        rule: &JoinRule,
+    ) -> impl Future<Output = StoreResult<(Joined, Vec<EndedDeployment>)>> + Send;
 
     /// Makes a `joining` member `active`: when another member has seen
     /// its file, or no other member is active.

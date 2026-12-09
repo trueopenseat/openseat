@@ -494,6 +494,131 @@ fn a_stopped_hub_leaves_its_row_as_stopped_or_stopped_running_and_the_next_start
     ends_well_where_a_start_takes_runs_up(&hub, &token, &run, &ticks, &gate);
 }
 
+/// Runs the statements of `script` on the database as its administrator.
+fn as_administrator(db: &TestDatabase, script: &str) {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        use sqlx::Connection;
+                        let mut conn = db.admin().await;
+                        sqlx::raw_sql(script).execute(&mut conn).await.unwrap();
+                        let _ = conn.close().await;
+                    })
+            })
+            .join()
+            .unwrap()
+    })
+}
+
+/// The number of the schema's newest migration.
+fn schema_version(db: &TestDatabase) -> i64 {
+    on_database(db, async |store| {
+        store.schema_version_in_database().await.unwrap().unwrap()
+    })
+}
+
+/// Undoes the migration that made the members' tables: the schema is as
+/// the release before this piece left it, at migration 20.
+fn back_to_the_release_before(db: &TestDatabase) {
+    as_administrator(
+        db,
+        "DROP TABLE space_placement;
+         DROP TABLE node_beats;
+         DROP TABLE nodes;
+         DELETE FROM schema_migrations WHERE number = 21;",
+    );
+    assert_eq!(schema_version(db), 20, "the schema of the release before");
+}
+
+/// [C120(1)] The first start after an upgrade serves. A Hub on a schema
+/// of the release before, at migration 20, takes the `hub` lease as that
+/// release did, migrates, gives the lease up and joins: it answers at
+/// this first start, as the one active member, and it writes. (Until the
+/// fix round C120 the release of the lease shut the store the Hub then
+/// joined through, and only the second start served.)
+#[test]
+fn a_hub_on_the_schema_of_the_release_before_serves_at_its_first_start() {
+    let Some(server) = server("a_hub_on_the_schema_of_the_release_before") else {
+        return;
+    };
+    let db = fresh(server);
+    let mut hub = hub_on(&db, server.port, "");
+    let token = admin(&mut hub);
+    hub.stop();
+    back_to_the_release_before(&db);
+    let started = Instant::now();
+    hub.start();
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_secs(20), "{waited:?}");
+    let rows = members(&db);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].state, MemberState::Active, "{rows:?}");
+    let (made, _) = create_user(&hub, &token, "after-the-upgrade");
+    assert_eq!(made.status, 201, "{}", made.text());
+    let log = hub.log();
+    assert!(!log.contains("could not join"), "{log}");
+}
+
+/// [C120(1)] The same start while a Hub of the release before still
+/// holds the `hub` lease: the start waits until the lease has run out,
+/// migrates nothing before, and then serves at this first start.
+#[test]
+fn a_start_on_the_schema_of_the_release_before_waits_for_its_hub_s_lease_and_then_serves() {
+    let Some(server) = server("a_start_on_the_schema_of_the_release_before_waits") else {
+        return;
+    };
+    let db = fresh(server);
+    let mut hub = hub_on(&db, server.port, "");
+    let token = admin(&mut hub);
+    hub.stop();
+    back_to_the_release_before(&db);
+    // A Hub of the release before, killed: its lease lives for 12 s more.
+    on_database(&db, async |store| {
+        let lease = store
+            .hold_hub(
+                "a hub of the release before",
+                openseat_store::LeaseTiming {
+                    ttl: Duration::from_secs(12),
+                    writes_for: Duration::from_secs(8),
+                    answer_within: Duration::from_secs(6),
+                },
+            )
+            .await
+            .unwrap();
+        drop(lease);
+    });
+    let started = Instant::now();
+    hub.launch();
+    // While the lease is valid nothing is migrated and nothing listens.
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(ready(&hub), 0, "it serves beside the lease");
+    assert_eq!(
+        schema_version(&db),
+        20,
+        "the schema was migrated under another's lease"
+    );
+    assert!(
+        until(Duration::from_secs(60), || ready(&hub) == 200).is_some(),
+        "the Hub did not serve at its first start:\n{}",
+        hub.log()
+    );
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_secs(8), "{waited:?}");
+    let rows = members(&db);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].state, MemberState::Active, "{rows:?}");
+    let (made, _) = create_user(&hub, &token, "after-the-upgrade");
+    assert_eq!(made.status, 201, "{}", made.text());
+    let log = hub.log();
+    assert!(log.contains("a hub of the release before"), "{log}");
+    assert!(!log.contains("could not join"), "{log}");
+}
+
 /// Gives `hub` the keys directory of `of`, as the nodes of a cluster
 /// share one.
 fn with_keys_of(hub: Hub, of: &Hub) -> Hub {
@@ -1181,6 +1306,81 @@ fn a_hub_declared_gone_while_cut_off_rejoins_and_is_ready_throughout() {
         hub.log()
     );
     assert_eq!(ready(&hub), 200);
+}
+
+/// [C120(2)] A rejoin that cannot become active for 25 s, longer than
+/// the 20 s a member may write for after a heartbeat, becomes active
+/// once it can: the heartbeat of the new member is sent while the rejoin
+/// waits. `/ready` stays `200`, and afterwards the Hub writes. (Until the
+/// fix round C120 the rejoin ran inside the one task that sends the
+/// heartbeat: after 20 s the new member's handle sent no write, the
+/// activation among them, and nothing but a restart ended that.)
+///
+/// The activation is held in the database: a trigger of the test refuses
+/// it, as a lock that is not granted in time, while the test's gate has a
+/// row.
+#[test]
+fn a_rejoin_that_cannot_become_active_for_25_s_becomes_active_once_it_can() {
+    let Some(server) = server("a_rejoin_that_cannot_become_active_for_25_s") else {
+        return;
+    };
+    let db = fresh(server);
+    let mut hub = hub_on(&db, server.port, "");
+    let token = admin(&mut hub);
+    let before = live_members(&db);
+    assert_eq!(before.len(), 1, "{before:?}");
+    as_administrator(
+        &db,
+        &format!(
+            "CREATE TABLE activation_gate (held boolean NOT NULL);
+             GRANT SELECT ON activation_gate TO \"{}\";
+             CREATE FUNCTION hold_activation() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF NEW.state = 'active' AND OLD.state = 'joining'
+                    AND EXISTS (SELECT 1 FROM activation_gate) THEN
+                     RAISE EXCEPTION 'the test holds the activation' USING ERRCODE = '55P03';
+                 END IF;
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER hold_activation BEFORE UPDATE ON nodes
+                 FOR EACH ROW EXECUTE FUNCTION hold_activation();
+             INSERT INTO activation_gate VALUES (true);",
+            db.role
+        ),
+    );
+    declare_gone(&db, before[0].id.as_str());
+    let joined_again = until(Duration::from_secs(30), || {
+        live_members(&db).iter().any(|m| m.id != before[0].id)
+    });
+    assert!(joined_again.is_some(), "{}", hub.log());
+    // Longer than a member may write for after one heartbeat.
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(25) {
+        assert_eq!(ready(&hub), 200, "{}", hub.log());
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let waiting = live_members(&db);
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert_eq!(waiting[0].state, MemberState::Joining, "{waiting:?}");
+    as_administrator(&db, "DELETE FROM activation_gate;");
+    let active = until(Duration::from_secs(30), || {
+        live_members(&db)
+            .iter()
+            .any(|m| m.id == waiting[0].id && m.state == MemberState::Active)
+    });
+    assert!(active.is_some(), "{}", hub.log());
+    assert!(
+        until(Duration::from_secs(30), || {
+            create_user(&hub, &token, "after").0.status == 201
+        })
+        .is_some(),
+        "{}",
+        hub.log()
+    );
+    assert_eq!(ready(&hub), 200);
+    // One rejoin: the earlier row and the new one.
+    let rows = members(&db);
+    assert_eq!(rows.len(), 2, "{rows:?}");
 }
 
 /// What a 60-second loss of the database must leave as it was, under

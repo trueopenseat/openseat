@@ -6,6 +6,7 @@
 //! method added to a trait and not listed there does not compile.
 
 use crate::hold::LeaseTiming;
+use crate::model::EndedDeployment;
 use crate::model::{
     AccessRule, Address, AddressAdded, Approved, Attachment, AttemptPolicy, AuthCode, Bundle,
     Change, ChangeState, Connection, ContentSession, Deployment, DeploymentSource, DeploymentState,
@@ -298,6 +299,8 @@ pub enum HeldMember {
 pub struct MemberHold {
     member: Member,
     by: HeldBy,
+    /// The deployments the join ended (C120(3)).
+    ended: Vec<EndedDeployment>,
 }
 
 enum HeldBy {
@@ -323,6 +326,14 @@ impl MemberHold {
     /// The member as the join made it.
     pub fn member(&self) -> &Member {
         &self.member
+    }
+
+    /// The deployments that the join of this member ended in the
+    /// database, with the members it ended (C120(3)): the process that
+    /// joined writes the end of each into the deployment's log and
+    /// records its event, as the member that drove it would have.
+    pub fn ended_deployments(&self) -> &[EndedDeployment] {
+        &self.ended
     }
 
     /// The handle as this member. On Postgres its writes are fenced by
@@ -601,20 +612,22 @@ impl HubStore {
         rule: &JoinRule,
     ) -> StoreResult<HeldMember> {
         match self.plain() {
-            Plain::Sqlite(store) => Ok(match store.join_member(member, rule).await? {
-                Joined::Member(member) => HeldMember::Held(Box::new(MemberHold {
+            Plain::Sqlite(store) => Ok(match store.join_member_ending(member, rule).await? {
+                (Joined::Member(member), ended) => HeldMember::Held(Box::new(MemberHold {
                     member: *member,
                     by: HeldBy::File {
                         store: store.clone(),
                         beat_sent_at: std::sync::atomic::AtomicU64::new(clock_ms()),
                     },
+                    ended,
                 })),
-                Joined::Refused(why) => HeldMember::Refused(why),
+                (Joined::Refused(why), _) => HeldMember::Refused(why),
             }),
             #[cfg(feature = "postgres")]
             Plain::Postgres(store) => Ok(match store.hold_member(member, rule).await? {
                 Ok((member, hold)) => HeldMember::Held(Box::new(MemberHold {
                     member,
+                    ended: hold.ended_deployments().to_vec(),
                     by: HeldBy::Connection(hold),
                 })),
                 Err(why) => HeldMember::Refused(why),
@@ -865,6 +878,7 @@ forward! {
     MemberRepo {
         fn members_named(name: &str) -> StoreResult<Vec<(Member, Option<Beat>)>>;
         fn join_member(member: &NewMember, rule: &JoinRule) -> StoreResult<Joined>;
+        fn join_member_ending(member: &NewMember, rule: &JoinRule) -> StoreResult<(Joined, Vec<EndedDeployment>)>;
         fn activate_member(id: &NodeId) -> StoreResult<MemberActivated>;
         fn unseen_members() -> StoreResult<Vec<Member>>;
         fn witness_member(joining: &NodeId, by: &NodeId) -> StoreResult<bool>;
