@@ -10500,6 +10500,15 @@ yet: it gives its dispatcher no placement, so a Hub behaves as before.
   and no path (C135(5)). Before the C132 fixes a project file had no limit.
   An error of the executor's `heal_all` that is not "not found" is now
   reported with the key `envs`; it was not reported before.
+- The note of a result the log did not take is kept in the node's runtime
+  directory, not in the directory of the logs (C135(1)); one that cannot
+  be read as a note is removed and the end is written as for none
+  (C135(2)); the failed phase and the mark are written with its result
+  (C135(3)); it is removed with its log, and a failed write leaves no
+  temporary file (C135(4)). The runtime directory does not outlive a
+  reboot of the host.
+- The tests of the executor's guarded calls make the calls stand still,
+  instead of reading the source: `tests/env_stuck.rs` (C135(6)).
 
 ### Stage 5, C132: a result the log did not take, and the remaining file calls
 

@@ -4778,18 +4778,9 @@ mod tests {
         }
         let small = body("\nasync fn small<");
         assert!(small.contains("files::call(work).await"), "{small}");
-        let remove = body("\n    pub async fn remove(");
-        assert!(
-            remove.contains("files::rename("),
-            "the rename that sets an environment aside is a guarded call"
-        );
-        assert!(!remove.contains("std::fs::rename"), "{remove}");
-        let heal_all = body("\n    pub async fn heal_all(");
-        assert!(
-            heal_all.contains("files::call(move || keys_to_heal("),
-            "the listing is a guarded call"
-        );
-        assert!(!heal_all.contains("std::fs::read_dir"), "{heal_all}");
+        // The rename that sets an environment aside and the listing of
+        // `heal_all` are shown by calls that stand still, not by this
+        // reading of the source: `tests/env_stuck.rs` (C135(6)).
         let prepare = body("\n    pub async fn prepare(");
         assert!(
             prepare.contains("finished_awaited("),
