@@ -5,13 +5,19 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # The whole of it, four times a day. A push to `main` runs the short
+  # jobs only (`lint`, `cli`, `keycloak`): the long ones took an hour for
+  # every merge and were cancelled by the next one. A pull request and a
+  # run started by hand run everything.
+  schedule:
+    - cron: "23 */6 * * *"
 
 permissions:
   contents: read
 
 # A newer push to the same branch replaces a run that is still going.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 env:
@@ -68,6 +74,8 @@ jobs:
           "$RUNNER_TEMP/$name/cargo-deny" check
 
   check:
+    # Not for a push: see `on` above.
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     env:
       # The systemd conformance suite needs a host set up for it. This job
@@ -281,6 +289,8 @@ jobs:
   # server is missing; elsewhere, without OPENSEAT_TEST_POSTGRES, they skip
   # and say so.
   postgres:
+    # Not for a push: see `on` above.
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -470,6 +480,8 @@ jobs:
   # those of a node in a process-id namespace of its own, run in the `host`
   # job.
   cluster:
+    # Not for a push: see `on` above.
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
@@ -722,6 +734,8 @@ jobs:
   # memory and process controllers, so this is where resource limits are
   # shown to hold.
   host:
+    # Not for a push: see `on` above.
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -876,6 +890,8 @@ jobs:
   # through them, restart, back up and remove. tests/e2e/install.sh is the
   # worked example the installation guide points to.
   package:
+    # Not for a push: see `on` above.
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     env:
       # The release build keeps its own settings.
@@ -993,6 +1009,8 @@ jobs:
   # kept with the run. Nothing is pushed to a registry (Q62). x86_64 only,
   # as the release binaries.
   image:
+    # Not for a push: see `on` above.
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
