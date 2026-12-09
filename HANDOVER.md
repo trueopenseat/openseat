@@ -173,6 +173,12 @@ list is empty. Decision rows (C…) are in the specification repository,
         nothing. C119(2) for deployments (a rejoin can end a deployment
         that a task of the same process still drives) is left as it
         was.
+    -   The tests that go back to the schema of the release before
+        (`back_to_the_release_before` in `e2e_postgres.rs`, `members.rs`,
+        `UNDO_22` in `upgrade_safeguards.rs`, the unit test of a restored
+        database in `database.rs`) must undo every migration since: they
+        failed after round a's migration 22 until this round. A new
+        migration needs a line in each.
     -   Harness: `tests/cluster_runs.rs` of the Hub has lines H2 to H5
         (three tests of 2 to 5 minutes each, `cluster-preview`). H5
         ends `lost` on the harness's `process` backend, where a run's

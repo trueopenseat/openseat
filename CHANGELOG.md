@@ -10308,6 +10308,12 @@ again in its process left its runs `running` for ever.
   before it is `active` and changes nothing of its record (H2, H4); a
   Hub killed alone and started again after it was declared gone takes
   its run back (H5). These three tests take 2 to 5 minutes each.
+- Four tests that go back to the schema of the release before
+  (`e2e_postgres.rs`, twice through one helper; `members.rs`;
+  `upgrade_safeguards.rs`; the unit test of a restored database in
+  `database.rs`) undid migration 21 and not round a's migration 22, and
+  failed on it. Each now undoes 22 first. A later migration needs the
+  same line in each.
 - Not as the plan's lines say: H5's run ends `lost` in the harness,
   whose nodes use the `process` backend, where a run's result is
   written by the Hub that started it; on `systemd` the unit's result is
