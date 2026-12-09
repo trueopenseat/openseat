@@ -881,6 +881,15 @@ pub trait DeploymentRepo: Send + Sync {
     fn list_unfinished_deployments(
         &self,
     ) -> impl Future<Output = StoreResult<Vec<Deployment>>> + Send;
+    /// The deployments stored with the member `node` that are `failed`
+    /// with `deploy.interrupted`, oldest first: what a cleaning after
+    /// that member, a join or a recovery ended in its place. The
+    /// janitor asks it to find the ends it still owes (stage 5,
+    /// C125(2)).
+    fn interrupted_deployments_of(
+        &self,
+        node: &NodeId,
+    ) -> impl Future<Output = StoreResult<Vec<Deployment>>> + Send;
     /// Stores the deployment's state, error, version, bundle and finishing
     /// time if
     /// its `revision` is the stored one and the stored state is

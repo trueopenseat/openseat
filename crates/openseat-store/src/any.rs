@@ -847,6 +847,7 @@ forward! {
         fn deployment(id: DeploymentId) -> StoreResult<Option<Deployment>>;
         fn list_deployments(space: SpaceId, before: Option<DeploymentId>, limit: u32) -> StoreResult<Vec<Deployment>>;
         fn list_unfinished_deployments() -> StoreResult<Vec<Deployment>>;
+        fn interrupted_deployments_of(node: &NodeId) -> StoreResult<Vec<Deployment>>;
         fn update_deployment(deployment: &Deployment, expected: DeploymentState) -> StoreResult<Deployment>;
         fn insert_change(change: &Change) -> StoreResult<()>;
         fn change(id: ChangeId) -> StoreResult<Option<Change>>;

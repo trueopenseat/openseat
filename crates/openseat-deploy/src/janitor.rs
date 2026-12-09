@@ -21,10 +21,19 @@
 //!    command; and a member that left as `stopped_running` once its last
 //!    heartbeat is older than the node timeout (C111). The store fails
 //!    the member's unfinished deployments with `deploy.interrupted` and
-//!    records `node.gone` once; the janitor then writes what any other
-//!    interrupted deployment gets: the last line of its log, the event
-//!    `deployment.failed` and the failed try of a followed source
-//!    (C118(4)).
+//!    records `node.gone` once.
+//!
+//! After the two steps the pass writes the **ends that are owed**
+//! (C118(4), C125(2)): each deployment that a cleaning failed gets what
+//! any other interrupted deployment gets, from the one writer of such
+//! ends ([`Deployer::write_ends_of`]): the failed try of a followed
+//! source, the event `deployment.failed`, and the failed phase and the
+//! result in its log where this node has that log. The pass asks the
+//! rows of every ended, cleaned member, not a list of what it cleaned
+//! itself: a janitor killed after its cleaning committed leaves the ends
+//! owed, and the next pass of any holder writes them. A holder looks at
+//! each member once, and again after [`ENDS_AGAIN`] while an end could
+//! not be written.
 //!
 //! Ended rows are removed a day after they ended, or after the wait of
 //! §4 and ten minutes when that is longer, and never while their wait is
@@ -47,15 +56,10 @@
 
 use crate::Deployer;
 use openseat_store::model::{
-    Beat, DeploymentState, EndedWhy, GoneReport, LeaseHeld, Leased, Member, MemberState, Millis,
-    NodeId,
+    Beat, EndedWhy, GoneReport, LeaseHeld, Leased, Member, MemberState, Millis, NodeId,
 };
 use openseat_store::repo::Store;
-use openseat_types::api::ErrorBody;
-use openseat_types::api::deployments::DeploymentState as ApiState;
-use openseat_types::error::{Error, ErrorCode};
 use openseat_types::id::DeploymentId;
-use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -85,6 +89,10 @@ pub const KEEP_ENDED: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How long after the wait an ended row is kept at least (C118(3)).
 pub const KEPT_AFTER_THE_WAIT: Duration = Duration::from_secs(10 * 60);
+
+/// After how long the holder tries again to write the ends owed to a
+/// member's deployments, when one could not be written (C125(2)).
+pub const ENDS_AGAIN: Duration = Duration::from_secs(60);
 
 /// The stop time of a run (C101).
 const RUN_STOP_TIME: Duration = Duration::from_secs(10);
@@ -431,6 +439,8 @@ pub struct PassReport {
     pub cleaned: Vec<(NodeId, GoneReport)>,
     /// How many ended rows it removed.
     pub removed: u64,
+    /// The deployments of ended members whose end it wrote (C125(2)).
+    pub ends: Vec<DeploymentId>,
     /// Whether the pass stopped before its end: a write failed, or its
     /// own clock said that the lease may have been lost.
     pub stopped: bool,
@@ -446,6 +456,10 @@ pub struct Janitor<S> {
     /// The lease, and when the renewal that last succeeded was sent, on
     /// the clock of [`Waits`].
     held: Option<(LeaseHeld, Duration)>,
+    /// The ended members whose deployments this holder has looked at
+    /// for ends that are owed (C125(2)): `None` when none is left owed,
+    /// else when it last tried, on the clock of [`Waits`].
+    ends: BTreeMap<NodeId, Option<Duration>>,
 }
 
 impl<S: Store + 'static> Janitor<S> {
@@ -469,6 +483,7 @@ impl<S: Store + 'static> Janitor<S> {
             times,
             waits: Waits::with_clock(clock),
             held: None,
+            ends: BTreeMap::new(),
         }
     }
 
@@ -487,6 +502,7 @@ impl<S: Store + 'static> Janitor<S> {
     fn let_go(&mut self) {
         self.held = None;
         self.waits.reset();
+        self.ends.clear();
     }
 
     /// Whether the renewal that last succeeded was sent less than
@@ -606,7 +622,6 @@ impl<S: Store + 'static> Janitor<S> {
                 }
                 Act::Clean(id) => match store.clean_member(&id, &lease).await {
                     Ok(Some(gone)) => {
-                        self.finish_failed(&id, &gone.deployments, &lease).await;
                         report.cleaned.push((id, gone));
                         Ok(())
                     }
@@ -629,53 +644,61 @@ impl<S: Store + 'static> Janitor<S> {
                 break;
             }
         }
+        if !report.stopped {
+            self.write_owed_ends(&me, &members, &lease, &mut report)
+                .await;
+        }
         report
     }
 
-    /// Writes for each deployment that a cleaning failed what any other
-    /// interrupted deployment gets (C118(4)): the last line of its log,
-    /// the event `deployment.failed`, and the failed try of a followed
-    /// source. Best-effort: the deployment is failed already.
-    async fn finish_failed(&self, member: &NodeId, failed: &[DeploymentId], lease: &LeaseHeld) {
-        let deployer = &self.deployer;
-        let inner = &deployer.inner;
-        let error = Error::new(
-            ErrorCode::DeployInterrupted,
-            "the node that ran the deployment stopped answering and was declared gone. Nothing \
-             was activated; deploy again",
-        );
-        openseat_store::under_lease(lease, async {
-            for id in failed {
-                let row = match inner.store.deployment(*id).await {
-                    Ok(Some(row)) => row,
-                    Ok(None) => continue,
-                    Err(e) => {
-                        tracing::warn!(deployment = %id, "an interrupted deployment could not be read: {e}");
-                        continue;
-                    }
-                };
-                if row.state != DeploymentState::Failed
-                    || row.error_code != Some(ErrorCode::DeployInterrupted)
-                {
-                    continue;
-                }
-                if inner.logs.result(*id).is_none()
-                    && let Ok(log) = inner.logs.open(*id).await
-                {
-                    log.result(ApiState::Failed, Some(ErrorBody::from(error.clone())));
-                }
-                inner.logs.close(*id);
-                deployer.event(
-                    "deployment.failed",
-                    row.space_id,
-                    None,
-                    Some(ErrorCode::DeployInterrupted),
-                    json!({ "deployment": id.to_string(), "node": member.as_str() }),
-                );
-                deployer.source_deployment_failed(&row, &error).await;
+    /// Writes the ends that are owed to the deployments of every ended
+    /// member that is cleaned, other than this one (C118(4), C125(2)):
+    /// those this pass cleaned, and those cleaned before, by this
+    /// holder, by another, or by a janitor that was killed before it
+    /// wrote them. What is owed is asked of the rows and written by the
+    /// one writer of such ends. A member is looked at once by a holder,
+    /// and again after [`ENDS_AGAIN`] while an end could not be written.
+    /// Under the lease, and only while the janitor's own clock says it
+    /// may still hold it.
+    async fn write_owed_ends(
+        &mut self,
+        me: &NodeId,
+        members: &[(Member, Option<Beat>)],
+        lease: &LeaseHeld,
+        report: &mut PassReport,
+    ) {
+        self.ends
+            .retain(|id, _| members.iter().any(|(member, _)| member.id == *id));
+        let deployer = self.deployer.clone();
+        for (member, _) in members {
+            let cleaned = member.cleaned_at.is_some()
+                || report.cleaned.iter().any(|(id, _)| *id == member.id);
+            if member.id == *me || !cleaned {
+                continue;
             }
-        })
-        .await;
+            let now = self.waits.now();
+            match self.ends.get(&member.id) {
+                Some(None) => continue,
+                Some(Some(tried)) if now.saturating_sub(*tried) < ENDS_AGAIN => continue,
+                _ => {}
+            }
+            if !self.in_time() {
+                report.stopped = true;
+                return;
+            }
+            let (written, all) =
+                openseat_store::under_lease(lease, deployer.write_ends_of(&member.id)).await;
+            for id in &written {
+                tracing::info!(
+                    deployment = %id,
+                    member = %member.id.as_str(),
+                    "the end of a deployment of a member that is gone was written"
+                );
+            }
+            report.ends.extend(written);
+            self.ends
+                .insert(member.id.clone(), if all { None } else { Some(now) });
+        }
     }
 }
 
