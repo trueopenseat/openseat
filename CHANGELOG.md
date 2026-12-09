@@ -10513,8 +10513,6 @@ yet: it gives its dispatcher no placement, so a Hub behaves as before.
   (1 048 576 bytes). A longer file fails the plan with the code
   `plan.invalid_project_file`, and the text names the file and the limit
   and no path (C135(5)). Before the C132 fixes a project file had no limit.
-  An error of the executor's `heal_all` that is not "not found" is now
-  reported with the key `envs`; it was not reported before.
 - The note of a result the log did not take is kept in the node's runtime
   directory, not in the directory of the logs (C135(1)); one that cannot
   be read as a note is removed and the end is written as for none
