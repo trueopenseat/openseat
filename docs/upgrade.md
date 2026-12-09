@@ -590,7 +590,10 @@ platform it was built on: the distribution, its version and the
 architecture. After an upgrade of the host's system, a space whose
 environment was built for the platform before is in the state
 `platform_changed`, and none of its instances is started, until it is
-deployed again. An administrator deploys them all again, with their
+deployed again. The new build is a new tree beside the old one (the tree is
+never replaced in its place), so what still runs from the old one is not
+disturbed; the old tree is removed by the clean-up once nothing uses it. An
+administrator deploys them all again, with their
 settings, with one command:
 
 ```bash

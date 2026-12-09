@@ -476,6 +476,22 @@ instances that the backends make. On a directory that stands still
 such a step waits until the directory answers. The next pieces of
 stage 5.2 bring them in.
 
+**The tree of an environment (piece 5.2b2).** An environment's tree has a
+name for each build, `<key>.<claim number>`; the row of the environment
+records the name (a tree built before claims is `<key>`). A deployment
+that needs a build takes a *claim* on the environment in the database
+first; a member that finds the claim held waits and does not look at the
+directory. The build writes into a tree no one else uses. A rebuild, or
+the repair of a tree that is not whole, is a new build under a new claim:
+a tree is never built again in its place, so the instances that run from
+the old tree go on. A tree that a rebuild replaced is an *old tree*; the
+holder of the lease `retention` removes it once no version that uses the
+environment has an entry of a member that is not ended, and no run is
+unfinished. The same holder removes a tree under the environments'
+directory that no row records, no claim is making and no old-tree row
+names, when it is a day old. A cache's claim is released only by the
+janitor, after the wait; nothing in this piece takes one.
+
 **Logs across nodes.** A file that one node writes is on the file
 server only once it is synced. On PostgreSQL each Hub therefore syncs,
 once a second, the logs that are being written on its node: those of

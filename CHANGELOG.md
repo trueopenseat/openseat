@@ -8,6 +8,18 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### Piece 5.2b2 of stage 5: claims on environments
+
+- An environment's tree is named `<key>.<claim number>`. A deployment that
+  needs a build claims the environment in the database first; others wait.
+  A rebuild or repair is a new build under a new claim, never in the
+  tree's place. Old trees and unrecorded trees are removed by the holder
+  of the lease `retention`. Migration 24 adds the tables
+  `environment_claims`, `environment_builds`, `old_trees` and
+  `cache_claims`; `db copy` copies the first and third and leaves out the
+  others. The in-place replace and heal code of the environment builder
+  is no longer reached and is left for a later piece to remove.
+
 ### What exists
 
 - `openseat-hub`, the server. One listener serves the Hub's host and every
