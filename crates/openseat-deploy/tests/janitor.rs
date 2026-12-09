@@ -490,11 +490,10 @@ async fn a_pass_stops_midway_once_its_own_clock_says_the_lease_may_be_lost() {
     let store = &hub.store.inner;
     join_member_as(store, "first-1", "first", false).await;
     join_member_as(store, "second-1", "second", false).await;
-    let mut owed = vec![
+    let owed = [
         left_unfinished(&hub, "first-1", "sales").await,
         left_unfinished(&hub, "second-1", "stock").await,
     ];
-    owed.sort();
     tokio::time::sleep(TIMEOUT + Duration::from_millis(200)).await;
 
     let me = view();
