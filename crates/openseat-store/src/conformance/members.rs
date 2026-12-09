@@ -8,6 +8,7 @@
 
 use super::runs::{job_plan, run};
 use super::{T0, bundle, deployment, space, user, version};
+use crate::model::EndedDeployment;
 use crate::model::{
     Beaten, DeploymentState, EndedWhy, HostMark, JoinRefused, JoinRule, Joined, LeaseHeld, Leased,
     Member, MemberActivated, MemberState, NewMember, NodeId, Release, Run, SpaceKind,
@@ -426,10 +427,32 @@ pub async fn the_succession<S: Store>(store: &S) {
         succeeds: Some(earlier.id.clone()),
         ..rule()
     };
-    let Joined::Member(successor) = store.join_member(&new, &succeeding).await.unwrap() else {
+    let (Joined::Member(successor), mut ended_with_it) =
+        store.join_member_ending(&new, &succeeding).await.unwrap()
+    else {
         panic!("the successor joins");
     };
     assert_eq!(successor.state, MemberState::Joining);
+    // C120(3): the join answers the deployments it ended, each with the
+    // state it was in, so that the process that joined writes their ends.
+    ended_with_it.sort_by_key(|end| end.id != interrupted.id);
+    assert_eq!(
+        ended_with_it,
+        vec![
+            EndedDeployment {
+                id: interrupted.id,
+                was: DeploymentState::Queued,
+            },
+            EndedDeployment {
+                id: activated.id,
+                was: DeploymentState::Activating,
+            },
+        ]
+    );
+    // The same join sent again answers its row, and ends nothing.
+    let (again, none) = store.join_member_ending(&new, &succeeding).await.unwrap();
+    assert!(matches!(again, Joined::Member(_)), "{again:?}");
+    assert_eq!(none, Vec::new());
     let ended = stored(store, &earlier.id).await;
     assert_eq!(ended.state, MemberState::Gone);
     assert_eq!(ended.ended_why, Some(EndedWhy::Succeeded));

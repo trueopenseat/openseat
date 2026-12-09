@@ -1825,6 +1825,19 @@ pub enum JoinRefused {
     Ahead { serial: u32 },
 }
 
+/// A deployment that a join ended in the database with the member that
+/// drove it (C120(3)): the deployment, and the state it was in before.
+/// The row says how it was ended: `succeeded` where its version is its
+/// space's active version, else `failed` with `deploy.interrupted`. The
+/// process that joined writes the rest of the end: the last record of the
+/// deployment's log and the event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EndedDeployment {
+    pub id: DeploymentId,
+    /// The state before the join ended it: the phase that was cut.
+    pub was: DeploymentState,
+}
+
 /// The answer of `join_member`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Joined {
