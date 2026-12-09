@@ -641,10 +641,15 @@ async fn take_by(
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            e @ StoreError::HeldElsewhere(_) if among.is_some() => {
+            // The store's own words, whole: they name the nodes and the
+            // time that is left (C106).
+            StoreError::HeldElsewhere(why) if among.is_some() => {
                 return Err(format!(
                     "{}. Stop the Hubs it names, or wait for the time it says",
-                    store_refusal(&e)
+                    with_code(
+                        format!("the database is in use: {why}"),
+                        ErrorCode::StorageDatabaseInUse
+                    )
                 ));
             }
             e @ StoreError::HeldElsewhere(_) => {
