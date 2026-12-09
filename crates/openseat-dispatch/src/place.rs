@@ -640,7 +640,7 @@ impl SpaceCore {
                         .instances
                         .get(&instance)
                         .and_then(|found| self.spec_of(found))
-                        .map(|spec| limits_of(&spec));
+                        .map(|spec| limits_of(spec));
                     if let Some(found) = self.instances.get_mut(&instance) {
                         // Its place is given up: it has none to give back.
                         found.place = Place::None;

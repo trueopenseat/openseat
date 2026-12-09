@@ -715,6 +715,16 @@ pub async fn a_member_that_leaves<S: Store>(store: &S) {
                 missing: 1,
             }]
         );
+    } else {
+        // Where the join does not clean (PostgreSQL: the janitor does),
+        // what the member that left holds is still counted, so that the
+        // minimum stays met until it is cleaned: this is shown, not
+        // skipped.
+        assert_eq!(
+            store.entries_of(site).await.unwrap(),
+            vec![entry(site, &alpha.id, one, 0, 1)]
+        );
+        assert_eq!(store.below_minimum().await.unwrap(), Vec::new());
     }
 
     // With everything stopped nothing is left.
