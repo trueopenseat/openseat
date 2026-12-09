@@ -392,9 +392,9 @@ fn a_hub_on_sqlite_left_alone_for_a_minute_writes_nothing_for_its_membership() {
     assert_eq!(nodes(&hub, &token), before, "the row is as it was");
 }
 
-/// Whether the probe `probe` can take the lease `janitor` beside the Hub
-/// now: not while a Hub's janitor holds it. A lease the probe took is
-/// given up at once.
+/// On PostgreSQL: whether the probe `probe` can take the lease `janitor`
+/// beside the Hub now, which it cannot while a Hub's janitor holds it. A
+/// lease the probe took is given up at once.
 fn janitor_lease_is_free(hub: &Hub) -> bool {
     use openseat_store::repo::LeaseRepo;
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -419,6 +419,38 @@ fn janitor_lease_is_free(hub: &Hub) -> bool {
     })
 }
 
+/// On SQLite: how many rows the table `leases` has for `janitor`, read
+/// beside the Hub, which holds the file, on a connection that only reads.
+fn janitor_leases_on_sqlite(hub: &Hub) -> i64 {
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    let config = openseat_types::config::HubConfig::parse(&config).unwrap();
+    let path = openseat_types::paths::Layout::new(&config.server.data_dir, "/tmp").database();
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                use sqlx::Connection;
+                let options = sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&path)
+                    .read_only(true);
+                let mut conn = sqlx::SqliteConnection::connect_with(&options)
+                    .await
+                    .unwrap();
+                let n: i64 =
+                    sqlx::query_scalar("SELECT count(*) FROM leases WHERE name = 'janitor'")
+                        .fetch_one(&mut conn)
+                        .await
+                        .unwrap();
+                let _ = conn.close().await;
+                n
+            })
+    })
+    .join()
+    .unwrap()
+}
+
 /// [5.2a3, C90, C106] On PostgreSQL the Hub's janitor holds the lease
 /// `janitor` once its member is active. On SQLite there is no janitor:
 /// the lease stays free while the Hub serves.
@@ -438,7 +470,11 @@ fn the_janitor_holds_its_lease_on_postgres_and_never_runs_on_sqlite() {
         }
     } else {
         for _ in 0..6 {
-            assert!(janitor_lease_is_free(&hub), "a janitor runs on SQLite");
+            assert_eq!(
+                janitor_leases_on_sqlite(&hub),
+                0,
+                "a janitor runs on SQLite"
+            );
             std::thread::sleep(Duration::from_millis(500));
         }
     }
