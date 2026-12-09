@@ -677,6 +677,18 @@ fn a_line_of_a_run_on_one_node_is_returned_by_another_on_a_local_directory_and_t
     let cluster = cluster_of(2);
     let token = cluster.first_admin(0);
     cluster.node(1).start();
+    // The first node was alone on a local directory and synced nothing.
+    // It looks for other members as often as for logs, and then syncs.
+    eventually(
+        "both nodes to sync their open logs",
+        Duration::from_secs(30),
+        || {
+            cluster.nodes().iter().all(|node| {
+                node.log()
+                    .contains("this node syncs its open logs each second")
+            })
+        },
+    );
     // A job that writes a line, stays, and writes another.
     let dir = cluster.dir().join("projects").join("slow");
     std::fs::create_dir_all(&dir).unwrap();

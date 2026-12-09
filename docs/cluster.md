@@ -371,7 +371,8 @@ its instances, and those of builds and runs written in the last 30 s.
 It does so only where a Hub on another node can read them: where
 another member exists, or the data directory is on a network file
 system. A single node on a local disk syncs nothing, and says so once
-in its log. The look for the logs of builds and runs reads at most
+in its log; it begins to sync within about 5 s after another member
+has joined. The look for the logs of builds and runs reads at most
 4096 names of a directory at a time, and a new look waits until the
 one before has returned.
 A reader opens a log again each time it looks, so a run's log can be
