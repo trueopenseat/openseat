@@ -850,3 +850,32 @@ async fn an_idle_instance_takes_work_while_its_scaling_down_is_asked_about() {
     );
     drop(lease);
 }
+
+/// [C131(2)] The place of an instance that ended counts as given up and
+/// not yet given back from the moment it is queued until the store has
+/// answered, so that a comparison in between counts it as running and does
+/// not take it off a second time.
+#[tokio::test]
+async fn a_place_given_up_and_not_yet_given_back_is_counted_until_the_store_answers() {
+    let places = Places::default();
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    let app = service(4);
+    let instance = deployed(&h, &app, "h1").await;
+    assert_eq!(places.of(&node.id, app.space), 1);
+    assert_eq!(h.d.backs_owed(app.space), 0);
+    // The store does not answer the give-back for a while.
+    places.answer(Answers::Held);
+    h.d.stop_instance(app.space, &instance).unwrap();
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(h.d.backs_owed(app.space), 1, "the give-back is not counted");
+    places.release();
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+    h.run(secs(2)).await;
+    assert_eq!(places.of(&node.id, app.space), 0);
+    assert_eq!(h.d.backs_owed(app.space), 0, "it counts after the answer");
+}

@@ -326,6 +326,9 @@ pub(crate) struct SpaceCore {
     pub shrinking: Option<InstanceId>,
     /// That instance ended before the answer came.
     pub shrunk_gone: bool,
+    /// The places given up and not yet given back to the store, by version
+    /// and number: the comparison counts them as running (C131(2)).
+    pub backs_owed: BTreeMap<(openseat_types::id::VersionId, i64), u32>,
     /// A scaling down is not asked about again before this.
     pub shrink_again: u64,
     /// The number and the minimum last declared.
@@ -376,6 +379,7 @@ impl SpaceCore {
             unplaced_until: 0,
             shrinking: None,
             shrunk_gone: false,
+            backs_owed: BTreeMap::new(),
             shrink_again: 0,
             declared: None,
             declare_again: None,

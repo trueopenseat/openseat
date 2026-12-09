@@ -910,6 +910,14 @@ impl Dispatcher {
     /// Whether nothing is in progress: no backend call in flight and no
     /// pass owed to any space. For tests that wait for the dispatcher to
     /// settle.
+    /// The places of `space` that were given up and are not yet given
+    /// back to the store. For tests.
+    #[doc(hidden)]
+    pub fn backs_owed(&self, space: SpaceId) -> u32 {
+        self.find(space)
+            .map_or(0, |shared| shared.lock().backs_owed.values().sum())
+    }
+
     /// The backend and placement calls that are under way. For tests.
     #[doc(hidden)]
     pub fn calls_in_flight(&self) -> usize {

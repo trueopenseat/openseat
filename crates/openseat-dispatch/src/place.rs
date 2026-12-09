@@ -380,6 +380,12 @@ impl Dispatcher {
                         .or_default() += 1;
                 }
             }
+            // A place that was given up and is not yet given back is
+            // still in the store's entry: it counts as running, or the
+            // comparison would take it off a second time (C131(2)).
+            for ((version, wanted), owed) in &core.backs_owed {
+                *running.entry((shared.id, *version, *wanted)).or_default() += *owed;
+            }
         }
         let running: Vec<RunningPlaces> = running
             .into_iter()
@@ -583,7 +589,15 @@ impl SpaceCore {
     pub(crate) fn on_place_answer(&mut self, answered: PlaceAnswer, now: u64) {
         let PlaceAnswer { call, answer } = answered;
         match call {
-            PlaceCall::GiveBack { .. } => {}
+            PlaceCall::GiveBack { version, wanted } => {
+                // Answered, or given up on: it counts no longer.
+                if let Some(owed) = self.backs_owed.get_mut(&(version, wanted)) {
+                    *owed = owed.saturating_sub(1);
+                    if *owed == 0 {
+                        self.backs_owed.remove(&(version, wanted));
+                    }
+                }
+            }
             PlaceCall::Shrink {
                 instance,
                 version,
@@ -630,6 +644,7 @@ impl SpaceCore {
                         // its place was not subtracted.
                         self.effects
                             .push(Effect::Place(PlaceCall::GiveBack { version, wanted }));
+                        *self.backs_owed.entry((version, wanted)).or_default() += 1;
                     }
                 }
                 self.moved();
@@ -763,6 +778,7 @@ impl SpaceCore {
         }
         self.effects
             .push(Effect::Place(PlaceCall::GiveBack { version, wanted }));
+        *self.backs_owed.entry((version, wanted)).or_default() += 1;
     }
 
     /// Asks whether the idle instance `id` may be stopped. False when it
