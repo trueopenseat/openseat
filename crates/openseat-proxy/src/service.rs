@@ -1104,6 +1104,27 @@ impl ProxyService {
                 static_output::allow(response.headers_mut());
                 response
             }
+            Err(static_output::Refusal::Stuck) => {
+                // The data directory does not answer (stage 5, C74).
+                // Nothing waits there: the client is told to come back.
+                tracing::warn!(
+                    space = rq.space.as_deref().unwrap_or(""),
+                    "a file of a space's output was not served: the data directory does not \
+                     answer",
+                );
+                let error = Error::new(
+                    ErrorCode::NodeFilesystem,
+                    "The Hub cannot read this space's output at the moment: its storage does \
+                     not answer. Try again shortly.",
+                );
+                self.fail(
+                    rq,
+                    Page::Error,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    error,
+                    Some(self.inner.config.retry_after),
+                )
+            }
             Err(static_output::Refusal::Failed(why)) => {
                 // The Hub's fault. The client is told no more than that
                 // the page is not there; the log says why.
