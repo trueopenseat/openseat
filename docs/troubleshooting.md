@@ -1580,9 +1580,10 @@ account cannot make a token there, make it with the command line:
 
 Run `openseat login --fresh` and try again within 15 minutes. The approval
 page asks for your password again, or sends you to sign in again at your
-provider. An account whose only way to sign in is an `oauth2` provider
-cannot prove a recent sign-in; use a local password or an `oidc` or
-`saml` provider. See [When a sign-in must be
+provider, but only a provider the operator set `fresh_sign_in = true` on.
+An account whose only way to sign in is an `oauth2` provider, or a provider
+that is not set, cannot prove a recent sign-in; use a local password or an
+`oidc` or `saml` provider that is set. See [When a sign-in must be
 recent](sign-in.md#when-a-sign-in-must-be-recent).
 
 ### `source.invalid`

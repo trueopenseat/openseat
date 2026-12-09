@@ -10619,23 +10619,39 @@ gives none and the dispatcher decides alone, as before.
 - A fresh proof, at most five minutes old, is needed to make a token (for
   every scope) and to change the password (DB-17): the password typed
   again on the page; the host password for a `pam` account; or a sign-in
-  again at the provider. `Auth::create_token`, which the API calls, now
-  refuses a caller that is a browser session unless its sign-in is at most
-  five minutes old. The Hub's API takes no cookie today, so no cookie can
-  reach that rule through a route; a caller that is a token is not asked.
-  A test of the stolen cookie (a session older than the proof) holds it.
-- An account that cannot give the proof is told so, with the command line's
-  commands, and is never sent round in a circle (DB-18). New key
-  `fresh_sign_in` of `[[auth.providers]]` (`oidc` and `saml` only, off by
-  default) says that the account pages may send a person to that provider
-  to sign in again. The earlier rule of `--fresh`, `--admin` and the page
-  for Posit Connect's tokens is not changed.
+  again at the provider. The page for Posit Connect's tokens uses the same
+  proof in place of its 15-minute window, so there is one mechanism.
+  `Auth::create_token`, which the API calls, refuses a caller that is a
+  browser session unless its sign-in is at most five minutes old. The
+  Hub's API takes no cookie today, so no cookie can reach that rule
+  through a route; a caller that is a token is not asked.
+- One rule for providers (DB-24): the new key `fresh_sign_in` of
+  `[[auth.providers]]` (`oidc` and `saml` only, off by default) says that a
+  provider may be asked to sign a person in again, for `--fresh`,
+  `--admin`, the Connect page and the account pages. Every linked provider
+  is looked at, not the first only. An account that cannot give the proof
+  is told so, with the command line's commands, and is never sent round in
+  a circle (DB-18). **Upgrade note:** `--fresh`, `--admin` and the Connect
+  page used to trust any linked provider; now only one that is set. See
+  [docs/upgrade.md](./docs/upgrade.md).
+- `openseat login` without `--admin` or `--fresh` asks for the password
+  again, or accepts a browser session at most five minutes old; an older
+  one gets a page to sign out and in again, with the code kept (DB-23).
+- An account that `auth.local = "admin_only"` gives no password is not
+  shown a password form, and no failed sign-in is counted for it. A forced
+  sign-in at an `oidc` provider that returns another account ends with a
+  page and proves nothing. The page that shows a new token is sent with
+  `Cache-Control: no-store`. A failed list of tokens before a revoke gives
+  an error page.
 - Changing the password keeps the session it is made in, ends the other
   sessions and revokes every API token, as the API's change of the password
   did; the page now says so. No migration.
 - One test of the library, `an_expired_token_is_refused_as_expired`, takes a
   new session after the hour it waits, since a session an hour old no
-  longer makes a token. The tests are in `tests/dashboard_account.rs`,
+  longer makes a token. Older tests that relied on any linked provider
+  being trusted now set `fresh_sign_in = true` on it, with their
+  assertions kept; tests of the Connect page and of device approval now
+  type the password or sign in again where the rules ask for it. The tests are in `tests/dashboard_account.rs`,
   `tests/sign_in.rs` and the unit tests of `openseat-auth`; the new routes
   are in the list of `tests/hub_marking.rs`.
 - Not in this change: the second guard of DB-22 (`Sec-Fetch-Site`), the

@@ -29,7 +29,18 @@ old:
     operator set `fresh_sign_in = true` on (see
     [configuration.md](./configuration.md#authproviders)). The setting is
     off by default, because the Hub cannot see whether a provider really
-    signs a person in again when asked.
+    signs a person in again when asked. If the account is linked to more
+    than one provider, the first one that is set is used.
+
+The same proof is asked by the page for Posit Connect's tokens
+(`/auth/account/connect-tokens`), by `openseat login --fresh` and by
+`openseat login --admin`. `fresh_sign_in` is the one rule for all of them.
+A plain `openseat login` asks for the password again, or for a browser
+session that is at most five minutes old.
+
+An account of a Hub with `auth.local = "admin_only"` that is not an
+administrator has no password here: no page asks it for one, and the
+password page says so.
 
 The proof is needed to **make a token** and to **change the password**, and
 for every scope: `read`, `deploy`, `run` and `admin` alike. Revoking a token
@@ -76,7 +87,11 @@ To make a token, fill in:
 *   your password, if the page asks for it (see above).
 
 The page then shows the value of the token **once**. Copy it then: the Hub
-keeps only a hash and cannot show it again.
+keeps only a hash and cannot show it again. The page is sent with
+`Cache-Control: no-store`.
+
+If you sign in again at the provider and it names another account than
+yours, the sign-in ends with a page that says so, and nothing is proved.
 
 ## The password page
 

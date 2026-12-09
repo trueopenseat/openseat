@@ -843,45 +843,77 @@ What piece 4.3-M built (`crates/openseat-exec/src/podman/transfer.rs`):
 
 ## The password and tokens pages (dashboard D2a, 2026-12-09)
 
-**Not read by either reading, and not read by a second person.** The piece
-was written and tested by its author. This section records what it
-promises and what it leaves open, so that a reader can check it. See
-[account-pages.md](./account-pages.md).
+The piece was written and tested by its author. This section records what
+it promises, what it leaves open and what no test covers, so that a reader
+can check it. See [account-pages.md](./account-pages.md).
 
 What the threat is: a stolen session cookie of an administrator could make
 a token with the `admin` scope that lives a year, and a stolen cookie of
-anyone could change the password. The decision DB-17 closes both: a token
-is made, and the password changed, only with a fresh proof.
+anyone could change the password or make a token. The decisions DB-17,
+DB-18, DB-23 and DB-24 close this: a token is made, and the password
+changed, only with a fresh proof, and one setting says which providers can
+give it.
 
-What the code does:
+### Which pages make tokens, and what each asks for
 
-*   **The proof is on the page.** The form that makes a token takes the
-    account's password typed again (a local account), the password of the
-    host account (a `pam` account), or, for an `oidc` or `saml` account,
-    a session whose sign-in at the provider was forced (`prompt=login` and
-    `max_age=0`, or `ForceAuthn`) and is at most five minutes old. The
-    password is checked by the same call as a sign-in, so a wrong one is
-    throttled as a failed sign-in is. The type `FreshProof` can be made
-    only by `Auth::prove_fresh`, names one user, and the call that makes
-    the token (`create_token_proved`) refuses another user's proof and a
-    token for another user.
+There are five ways to get a token. Each is listed with what it asks for.
+
+| Way | What it asks for |
+| --- | --- |
+| The tokens page, `/auth/account/tokens` | The fresh proof, for every scope. |
+| The page for Posit Connect's tokens, `/auth/account/connect-tokens` | The same fresh proof (`prove_fresh` and `create_connect_token_proved`). The 15-minute window it had before is gone: there is one mechanism. |
+| The approval page of `openseat login` (the device flow) | Without `--admin` or `--fresh`: the password typed again, or a browser session whose sign-in is at most five minutes old. An older session gets a page that says to sign out and sign in again, with a button, and keeps the user code. With `--fresh`: the fresh proof. With `--admin`: the fresh proof, and a session that is only recent is not enough. |
+| `POST /api/v1/auth/token` | The user name and password in the request, as before. |
+| `POST /api/v1/tokens` (`openseat tokens create`) | A token with the scopes asked for, as before. A browser session is refused if its sign-in is more than five minutes old, for every scope; the API reads no cookie today, so a session cannot reach it. |
+
+The password page also asks for a proof: the current password. Revoking a
+token and "Sign out everywhere else" ask for none.
+
+### The fresh proof
+
+*   **What counts.** The account's password typed again (a local account),
+    the password of the host account (a `pam` account), or, for an
+    account linked to an `oidc` or `saml` provider the operator set
+    `fresh_sign_in = true` on, a session made by a forced sign-in
+    (`prompt=login` and `max_age=0`, or `ForceAuthn`) at most five minutes
+    old. The password is checked by the same call as a sign-in, so a wrong
+    one is throttled as a failed sign-in is.
+*   **One rule for the Hub.** `fresh_sign_in` is the only rule for which
+    provider may give a proof: it is used by `--fresh`, `--admin`, the
+    Connect page, and the two new pages. Before DB-24 the first three
+    trusted any linked `oidc` or `saml` provider. Every linked provider
+    is looked at, not only the first one. An account with no provider that
+    is set, no usable password and no host account cannot give a proof; it
+    is told so and pointed to the command line.
+*   **The type.** `FreshProof` can be made only by `Auth::prove_fresh`,
+    names one user, and is used up by the call that makes the token
+    (`create_token_proved`, `create_connect_token_proved`); both refuse a
+    proof of another user.
+*   **No password where the Hub does not accept one.** With
+    `auth.local = "admin_only"`, an account that is not an administrator
+    has no password for the Hub, whatever hash is stored. No page shows a
+    password form for it, and no failed sign-in is counted for it by these
+    pages.
 *   **No loop.** No `GET` starts a sign-in at a provider. The page shows a
     button; the button posts, and the answer is a page with a link, since
     a browser applies a form's policy to the redirects that follow a form.
-    An account that cannot give a proof gets text and the command line's
-    command, and the button leads back to the page.
-*   **The operator's setting.** `fresh_sign_in` is off for every provider
-    until the operator sets it, and is refused on `oauth2` and `pam`
-    providers. It applies to the account pages only. The device flow's
-    `--fresh` and `--admin`, and the page for Posit Connect's tokens, keep
-    their earlier rule (any `oidc` or `saml` provider linked to the
-    account).
-*   **The API.** `Auth::create_token`, which the API's handler calls, now
-    refuses a caller that is a session unless the session's sign-in is at
-    most five minutes old, for every scope. The Hub's API reads a token
-    from `Authorization` and no cookie, so a session cannot reach it
-    today; the rule is there for the day one can. A caller that is a token
-    is not asked for it.
+*   **A provider that returns another account.** A forced sign-in for a
+    page or for a device approval can come back from the provider as
+    another account than the session's. For an `oidc` provider the Hub
+    compares the two before it makes any session: on a difference, or when
+    there is no session, it ends the flow with a page (`auth.forbidden`,
+    "you signed in as someone else"), makes no new session, and gives no
+    proof. The browser keeps its old session. A SAML answer is a post from
+    the provider's site and carries no session cookie, so the Hub cannot
+    compare there: the answer signs in the account the provider named, as
+    any SAML sign-in, and the old session gets no proof. This is tested for
+    `oidc` and not for `saml`.
+*   **The API.** `Auth::create_token`, which the API's handler calls,
+    refuses a session caller whose sign-in is more than five minutes old.
+    A caller that is a token is not asked for it. A session made by an
+    ordinary provider sign-in has no sign-in time, so a recent *session*
+    (used only for an ordinary device approval) is told apart from a
+    recent *sign-in* (used for tokens).
 *   **The password change** is the existing `Auth::change_password`: it
     checks the current password, ends the user's other sessions, keeps the
     session of the request, and revokes every API token of the user.
@@ -889,9 +921,10 @@ What the code does:
     refuses a `POST` whose `Origin` is not the Hub's applies. The second
     guard of DB-22 (`Sec-Fetch-Site`) is another piece's work. Nothing is
     changed by a `GET`. The pages send the Hub's usual policy, with no
-    script, and every value is escaped.
+    script, every value is escaped, and the page that shows a new token is
+    sent with `Cache-Control: no-store` (tested for the tokens page and the Connect page).
 
-What it leaves open:
+### What it leaves open
 
 *   A session cookie that is **used on the page** by someone who also knows
     the password makes a token. That is the proof working as designed.
@@ -905,6 +938,21 @@ What it leaves open:
 *   Whether a provider honours a forced sign-in is not checked by the Hub.
     The operator's setting says that it was tested; a provider that
     ignores it but reports the time of its answer would pass.
-*   The change of the password does not ask for a second proof beyond the
-    current password, and has no limit on how often it is done beyond the
-    throttle of a wrong password.
+*   A browser session that is five minutes old or less can approve an
+    ordinary `openseat login` without the password. That is the rule of
+    DB-23: someone who holds such a cookie can get a token with the
+    ordinary scopes for a short time.
+
+### Not tested
+
+*   The `pam` path of the new pages (the host password on the tokens and
+    Connect pages) has no test of its own; the library's proof is tested
+    with a local password and a provider only.
+*   No browser was used. The forms and the sign-out button were driven by
+    an HTTP client, so what a real browser does with the `Origin` header,
+    redirects and the button page is not shown.
+*   A failed list of tokens before a revoke gives an error page instead of
+    doing nothing; no test can make the list fail, so this is read, not run.
+*   The "someone else signed in" check is tested for `oidc` only.
+*   A provider that really honours `prompt=login`, `max_age=0` and
+    `ForceAuthn` was not run; the tests use a stand-in provider.

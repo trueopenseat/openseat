@@ -62,6 +62,11 @@ and approve. The command waits until you approve or deny, or until the code
 expires after 10 minutes. It does not open a browser itself. If you deny,
 it fails and names `access_denied`.
 
+Without `--admin` or `--fresh`, the approval page asks you to type your
+password again, or accepts a browser session that is at most five minutes
+old. With an older session it says to sign out and sign in again, with a
+button, and keeps the code you typed.
+
 When the server has no provider, or with `--password`, `--password-stdin`
 or `--provider`, the command asks for a user name and password instead.
 
@@ -71,8 +76,8 @@ or `--provider`, the command asks for a user name and password instead.
 | `--password` | Sign in with a user name and password even where the server offers sign-in through the browser. For local accounts, or with `--provider` for host accounts. |
 | `--provider <ID>` | The id of the server's provider of type `pam`: the user name and password are those of an account of the Hub's host ([sign-in.md](./sign-in.md#host-accounts)). The password is read from the terminal without echo, or with `--password-stdin` from standard input; never from the command line or the environment. |
 | `--password-stdin` | Read the password from the first line of standard input instead of asking. If the account has a one-time password, the second line is the new password. Needs `--username`. |
-| `--admin` | Ask for the admin scope as well. For users with the admin role. Needed for `openseat admin`. Through the browser, the page asks you to type your password again or to sign in again at the provider. |
-| `--fresh` | Prove who you are again, for an action that needs a sign-in within the last 15 minutes (`auth.recent_signin_required`). Through the browser, the page asks you to type your password again or to sign in again at the provider. A sign-in with a password is always recent. |
+| `--admin` | Ask for the admin scope as well. For users with the admin role. Needed for `openseat admin`. Through the browser, the page asks you to type your password again or to sign in again at the provider; a recent browser session is not enough. The provider must have `fresh_sign_in = true` set by the operator. |
+| `--fresh` | Prove who you are again, for an action that needs a sign-in within the last 15 minutes (`auth.recent_signin_required`). Through the browser, the page asks you to type your password again or to sign in again at the provider (which needs `fresh_sign_in = true` on the provider). A sign-in with a password is always recent. |
 | `--label <LABEL>` | What the token is for, shown in the list of tokens and on the approval page. |
 
 An account with a one-time password must set a new one of at least 12
