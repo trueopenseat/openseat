@@ -460,7 +460,11 @@ the Hub writes the result into the log and writes no second event,
 whichever way the deployment ended. The runtime directory does not
 outlive a reboot of the host: a note is lost with it. The next start
 still writes the result of that deployment from its stored record. What
-is lost is only what the task noted: its message and its phase. An end is never written to
+is lost is only what the task noted: its message and its phase. The
+note is in the runtime directory of the node whose task wrote it, even
+when the data directory is shared. Only that node can read it. If
+another node takes the work, it writes the result from the stored
+record, and the note stays unread. An end is never written to
 a log whose end could not be read, because that log may hold its
 result already.
 
