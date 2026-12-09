@@ -282,12 +282,10 @@ async fn held<T: Send + 'static>(
     .map_err(|e| format!("the task ended before its work: {e}"))
 }
 
-/// Whether `key` is an environment key: 64 lower-case hexadecimal digits.
+/// Whether `key` names an environment's tree: 64 lower-case hexadecimal
+/// digits, and the number of the claim that built it (C97).
 pub fn is_key(key: &str) -> bool {
-    key.len() == 64
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    openseat_types::paths::parse_tree_name(key).is_some()
 }
 
 /// The container's path of the environment `key`.

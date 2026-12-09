@@ -178,11 +178,10 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Whether `text` names an environment's tree: its key, and the number of
+/// the claim that built it (C97).
 fn is_key(text: &str) -> bool {
-    text.len() == 64
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    openseat_types::paths::parse_tree_name(text).is_some()
 }
 
 /// The keys a start should put right: each note of a build, a tree set
