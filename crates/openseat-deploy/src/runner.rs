@@ -29,6 +29,7 @@ use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::api::spaces::SpaceState;
 use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::event::Event;
 use openseat_types::id::{DeploymentId, InstanceId, OutputId, RunId, SpaceId, UserId};
 use openseat_types::params::ParamValues;
 use openseat_types::plan::JobPlan;
@@ -1753,7 +1754,26 @@ impl<S: Store + 'static> Deployer<S> {
             },
             retry: None,
         };
-        let ended = match self.inner.store.end_run_as(&last, &writes, member).await {
+        // Built before the write so the stored event and the one handed
+        // to the sink are the same event (C133(3)).
+        let event = Event::new("run.lost", last.updated_at)
+            .space(last.space_id)
+            .reason(ErrorCode::RunLost)
+            .detail(json!({
+                "run": last.id.to_string(),
+                "version": last.version_number,
+                "attempt": last.attempt,
+                "exit_code": last.exit_code,
+                "message": last.message,
+                "detail": "may_still_run",
+                "node": member.as_str(),
+            }));
+        let ended = match self
+            .inner
+            .store
+            .end_run_as(&last, &writes, member, Some(&event))
+            .await
+        {
             Ok(Ended::Yes(ended)) => ended,
             // Taken back or moved meanwhile.
             Ok(Ended::NotMine) => return Ok(false),
@@ -1768,21 +1788,8 @@ impl<S: Store + 'static> Deployer<S> {
             "a run of a member that was declared gone was recorded lost; it may still be going \
              on that node"
         );
-        self.event(
-            "run.lost",
-            stored.space_id,
-            None,
-            stored.reason,
-            json!({
-                "run": stored.id.to_string(),
-                "version": stored.version_number,
-                "attempt": stored.attempt,
-                "exit_code": stored.exit_code,
-                "message": stored.message,
-                "detail": "may_still_run",
-                "node": member.as_str(),
-            }),
-        );
+        // Already stored with the end. The sink skips an id it has.
+        self.inner.events.record(event);
         self.run_done(stored.id);
         if ended.unwritten > 0 {
             self.outbox_full(stored, ended.unwritten).await;
@@ -4288,7 +4295,11 @@ impl<S: Store + 'static> Deployer<S> {
             // A run that is going is ended by the member its row names
             // and by no other (C83). A run that waits has no holder.
             let ended = if row.state == RunState::Running {
-                match inner.store.end_run_as(&last, &writes, &self.holder()).await {
+                match inner
+                    .store
+                    .end_run_as(&last, &writes, &self.holder(), None)
+                    .await
+                {
                     Ok(Ended::Yes(ended)) => Ok(ended),
                     Ok(Ended::NotMine) => {
                         tracing::warn!(

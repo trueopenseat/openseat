@@ -1002,7 +1002,7 @@ forward! {
         fn variant_mail_settings(space: SpaceId, variant: &str) -> StoreResult<Option<SpaceMail>>;
         fn put_mail_settings(settings: &SpaceMail, expected: i64) -> StoreResult<Option<SpaceMail>>;
         fn end_run(run: &Run, expected: RunState, writes: &EndWrites) -> StoreResult<EndedRun>;
-        fn end_run_as(run: &Run, writes: &EndWrites, node: &NodeId) -> StoreResult<Ended>;
+        fn end_run_as(run: &Run, writes: &EndWrites, node: &NodeId, event: Option<&Event>) -> StoreResult<Ended>;
         fn enqueue_follow_mail(space: SpaceId, owner: UserId, commit: &str, reason: ErrorCode, deployment: Option<DeploymentId>, now: Millis) -> StoreResult<()>;
         fn due_mail(now: Millis, limit: u32) -> StoreResult<Vec<OutboxRow>>;
         fn mail_of_run(run: RunId) -> StoreResult<Vec<OutboxRow>>;
