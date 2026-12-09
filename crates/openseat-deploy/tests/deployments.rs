@@ -925,6 +925,28 @@ async fn a_log_whose_last_record_is_half_written_gets_its_end_on_lines_of_its_ow
     assert_eq!(failures_of(&next, id), 1);
 }
 
+/// [C128(3)] A log whose end could not be read is not a log without a
+/// result: it may hold one. Nothing is written on that answer, no line,
+/// no event and no result, and this start may ask again; once the end
+/// is read, the end is written once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_end_is_not_written_while_the_end_of_the_log_cannot_be_read() {
+    let hub = Hub::new().await;
+    let (next, id) = cut_and_joined(&hub).await;
+    let before = log_lines(&next, id);
+    next.deployer.logs().fail_reads_of_end(id, true);
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![]);
+    assert_eq!(failures_of(&next, id), 0, "no event of an end");
+    assert_eq!(log_lines(&next, id), before, "nothing in the log");
+
+    next.deployer.logs().fail_reads_of_end(id, false);
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![id]);
+    assert_eq!(failures_of(&next, id), 1);
+    assert!(log_ends_with_result(&next, id));
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![]);
+    assert_eq!(failures_of(&next, id), 1);
+}
+
 /// [C122(2), C127(3)] The log opens and its write fails, as on a full
 /// file system. The mark is not written, so no event is written either
 /// and the end is not counted as written; the same start does not try
@@ -1181,15 +1203,18 @@ async fn two_writers_of_one_log_s_end_write_one_end() {
     assert_eq!(failures_of(&next, id), 0, "written without the lock");
     let log = other.open(id).await.unwrap();
     log.phase(Phase::Restore, PhaseStatus::Failed, None);
-    assert!(log.end_begun());
+    assert!(log.end_begun().await);
     let event = Event::new("deployment.failed", row.updated_at)
         .space(row.space_id)
         .detail(serde_json::json!({ "deployment": id.to_string() }));
     assert!(next.store.insert_end_event(id, &event).await.unwrap());
-    assert!(log.result(
-        openseat_types::api::deployments::DeploymentState::Failed,
-        None
-    ));
+    assert!(
+        log.result(
+            openseat_types::api::deployments::DeploymentState::Failed,
+            None
+        )
+        .await
+    );
     lock.release().await;
     assert_eq!(writing.await.unwrap(), vec![], "a second end was written");
     assert_eq!(failures_of(&next, id), 0, "a second event");
@@ -1317,6 +1342,8 @@ async fn a_phase_that_the_log_says_failed_is_not_written_a_second_time() {
         PhaseStatus::Failed,
         Some(7),
     );
+    // Read once: the line is in the file then.
+    assert!(!next.deployer.logs().read(id, 0).is_empty());
     next.deployer.logs().close(id);
     let before = log_lines(&next, id);
     assert_eq!(next.deployer.recover().await.unwrap().ends, vec![id]);

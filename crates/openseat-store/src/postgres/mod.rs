@@ -34,6 +34,7 @@ mod leases;
 mod mail;
 mod members;
 mod migrate;
+mod placement;
 mod providers;
 mod rebuilds;
 mod remains;
@@ -518,6 +519,11 @@ impl PgStore {
     /// SQLite's.
     pub const SCHEMA_VERSION: i64 = migrate::SCHEMA_VERSION;
 
+    /// The numbers of the migrations this release applies, in order.
+    pub fn migration_numbers() -> Vec<i64> {
+        migrate::MIGRATIONS.iter().map(|(n, _)| *n).collect()
+    }
+
     /// Opens the store: connects as `settings` say, checks the server and
     /// the role, and applies pending migrations under the migration lock.
     ///
@@ -979,6 +985,8 @@ pub const UNIQUE_KEYS: &[(&str, UniqueMeans)] = &[
     ("space_integrations_pkey", UniqueMeans::NameTaken),
     ("space_mail_pkey", UniqueMeans::NameTaken),
     ("space_placement_pkey", UniqueMeans::NameTaken),
+    ("placement_entries_pkey", UniqueMeans::NameTaken),
+    ("bound_instances_pkey", UniqueMeans::NameTaken),
     ("spaces_pkey", UniqueMeans::NameTaken),
     ("spaces_name_key", UniqueMeans::NameTaken),
     ("spaces_external_id", UniqueMeans::NameTaken),

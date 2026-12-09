@@ -390,6 +390,7 @@ impl SpaceRepo for SqliteStore {
         ] {
             execute(sqlx::query(sql).bind(id.to_string()), &mut *tx).await?;
         }
+        super::placement::delete_of_space(&mut tx, &id.to_string()).await?;
         tx.commit().await.map_err(map_error)
     }
 
@@ -967,5 +968,6 @@ pub(crate) async fn delete_cascade_in(
     ] {
         execute(sqlx::query(sql).bind(id), &mut **tx).await?;
     }
+    super::placement::delete_of_space(tx, id).await?;
     Ok(true)
 }

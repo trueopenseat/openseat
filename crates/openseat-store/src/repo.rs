@@ -33,6 +33,9 @@ use crate::model::{
     Beat, Beaten, GoneReport, JoinRule, Joined, LeaseHeld, Leased, Member, MemberActivated,
     NewMember, NodeId,
 };
+use crate::model::{
+    BelowMinimum, Claimed, Dropped, Entry, PlaceClaim, PlacementRow, RunningPlaces,
+};
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
@@ -1255,6 +1258,154 @@ pub trait MemberRepo: Send + Sync {
 
     /// The database's time now; on SQLite the host's.
     fn database_now(&self) -> impl Future<Output = StoreResult<Millis>> + Send;
+}
+
+/// Where the instances of a space run among the members of a cluster
+/// (stage 5, piece 5.2c1; C84, C99, C126).
+///
+/// Every write is one transaction that first locks the space's row of
+/// `space_placement`, made if absent, and reads the entries under the
+/// lock; it raises the row's `revision` when it changed something. So the
+/// decisions about one space happen one at a time, on every node. No
+/// method tries again by itself.
+///
+/// **Counted** are the entries of members that are `joining`, `active`
+/// or `draining`, and of a member that left as `stopped_running` until
+/// it is cleaned (C111). An entry is **current** when its `wanted` is
+/// the row's number. The rules:
+///
+/// * current entries never exceed the maximum, and all counted entries
+///   together never exceed twice the maximum;
+/// * the minimum is asked of the current entries of members that are not
+///   `draining`.
+///
+/// On a database of one Hub nothing calls these methods: its dispatcher
+/// decides alone.
+pub trait PlacementRepo: Send + Sync {
+    /// Asks for a place: one is added to the node's entry when the rules
+    /// allow.
+    ///
+    /// * The space does not exist, or the node is not a member that is
+    ///   `joining`, `active` or `draining`: [`Claimed::Full`].
+    /// * `wanted` is not the row's number: [`Claimed::Stale`] with the
+    ///   row's.
+    /// * `user` names a user whose own instance a counted member other
+    ///   than the node has: [`Claimed::UserElsewhere`].
+    /// * [`ClaimReason::Demand`]: `Full` when the current entries have
+    ///   reached the maximum, or all entries twice the maximum.
+    /// * [`ClaimReason::Minimum`]: as `Demand`, and `Full` also when the
+    ///   minimum is met, or the node is `draining`.
+    /// * [`ClaimReason::Candidate`]: `Full` only when all entries have
+    ///   reached twice the maximum.
+    ///
+    /// A claim whose number is the row's also writes the row's minimum
+    /// from its limits, whatever its answer (C126).
+    fn claim_place(&self, claim: &PlaceClaim) -> impl Future<Output = StoreResult<Claimed>> + Send;
+
+    /// Subtracts one from the node's entry, and removes the row of
+    /// `user`'s own instance when the node has it. An entry that is not
+    /// there changes nothing.
+    fn release_place(
+        &self,
+        node: &NodeId,
+        space: SpaceId,
+        version: VersionId,
+        wanted: i64,
+        user: Option<UserId>,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+
+    /// Subtracts one from the node's entry before the node stops an idle
+    /// instance. `false`, and nothing subtracted, when the entry is
+    /// current, the node is not `draining`, and the current entries of
+    /// the members that are not `draining` would fall below `min`. A
+    /// call whose number is the row's writes the row's minimum. `true`
+    /// when the node has no such entry.
+    fn shrink_place(
+        &self,
+        node: &NodeId,
+        space: SpaceId,
+        version: VersionId,
+        wanted: i64,
+        min: u32,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    /// Moves the node's entry of `version` from the number `from` to
+    /// `to`, and changes no count (C99). `false`, and nothing moved, when
+    /// `to` is not the row's number.
+    fn restamp_place(
+        &self,
+        node: &NodeId,
+        space: SpaceId,
+        version: VersionId,
+        from: i64,
+        to: i64,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    /// Makes the space's row if it has none and, when `wanted` is the
+    /// row's number, writes `min` as its minimum (C126). The row's
+    /// number. `0`, and nothing written, for a space that does not exist.
+    fn declare_place(
+        &self,
+        space: SpaceId,
+        wanted: i64,
+        min: u32,
+    ) -> impl Future<Output = StoreResult<i64>> + Send;
+
+    /// Adds one to the space's `wanted` number and writes `min` as its
+    /// minimum: the space's spec changed. The new number.
+    /// [`StoreError::NotFound`] for a space that does not exist. The
+    /// writes that change a spec do the same in their own transaction
+    /// from piece 5.2c2 on; until then only tests call this.
+    fn raise_wanted(
+        &self,
+        space: SpaceId,
+        min: u32,
+    ) -> impl Future<Output = StoreResult<i64>> + Send;
+
+    /// Compares the node's entries with `running`, which is everything
+    /// the node runs: an entry above what runs is lowered to it. Nothing
+    /// is added. What runs above its entry is answered. One transaction
+    /// for each space.
+    fn set_own_entries(
+        &self,
+        node: &NodeId,
+        running: &[RunningPlaces],
+    ) -> impl Future<Output = StoreResult<Vec<Dropped>>> + Send;
+
+    /// The entries of a space, counted or not, in the order of owner,
+    /// version and number.
+    fn entries_of(&self, space: SpaceId) -> impl Future<Output = StoreResult<Vec<Entry>>> + Send;
+
+    /// Every entry, in the order of space, owner, version and number.
+    fn entries_all(&self) -> impl Future<Output = StoreResult<Vec<Entry>>> + Send;
+
+    /// The spaces whose current entries, of members that are `joining` or
+    /// `active` or left as `stopped_running` and are not cleaned, are
+    /// fewer than the row's minimum: one statement, whatever the number
+    /// of spaces, and whether or not any member has an instance of them
+    /// (F17). In the order of their ids.
+    fn below_minimum(&self) -> impl Future<Output = StoreResult<Vec<BelowMinimum>>> + Send;
+
+    /// The `wanted` number of each space asked for, in the order asked;
+    /// `0` for a space without a row.
+    fn wanted_of(
+        &self,
+        spaces: &[SpaceId],
+    ) -> impl Future<Output = StoreResult<Vec<(SpaceId, i64)>>> + Send;
+
+    /// The space's row, if it has one.
+    fn placement_of(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Option<PlacementRow>>> + Send;
+
+    /// The member that has the user's own instance of the space, counted
+    /// or not.
+    fn bound_instance(
+        &self,
+        space: SpaceId,
+        user: UserId,
+    ) -> impl Future<Output = StoreResult<Option<NodeId>>> + Send;
 }
 
 /// The event log.
@@ -2528,6 +2679,7 @@ pub trait Store:
     + RebuildRepo
     + ImageRepo
     + RemainsRepo
+    + PlacementRepo
 {
 }
 
@@ -2557,6 +2709,7 @@ impl<T> Store for T where
         + RebuildRepo
         + ImageRepo
         + RemainsRepo
+        + PlacementRepo
 {
 }
 

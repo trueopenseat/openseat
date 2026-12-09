@@ -752,20 +752,36 @@ impl<S: Store + 'static> Deployer<S> {
     /// phase and the last lines of output. The deployment's log holds it;
     /// if the log is gone, the code stored with the deployment is all
     /// there is.
+    ///
+    /// Not for a task: the read of the log waits in the caller's thread.
+    /// A task awaits [`Deployer::error_of`].
     pub fn deployment_error(&self, deployment: &Deployment) -> Option<ErrorBody> {
         let code = deployment.error_code?;
-        let stored = self
-            .inner
-            .logs
-            .result(deployment.id)
-            .and_then(|result| result.error)
-            .or_else(|| {
-                // Ended a moment ago: the log's result is being written.
-                locked(&self.inner.running)
-                    .get(&deployment.id)
-                    .and_then(|running| running.error.clone())
-            });
-        Some(stored.unwrap_or_else(|| {
+        let logged = self.inner.logs.result(deployment.id);
+        Some(self.error_from(deployment, code, logged))
+    }
+
+    /// [`Deployer::deployment_error`] for a task (stage 5, C128(4)):
+    /// the read of the log is awaited.
+    pub async fn error_of(&self, deployment: &Deployment) -> Option<ErrorBody> {
+        let code = deployment.error_code?;
+        let logged = self.inner.logs.result_of(deployment.id).await;
+        Some(self.error_from(deployment, code, logged))
+    }
+
+    fn error_from(
+        &self,
+        deployment: &Deployment,
+        code: ErrorCode,
+        logged: Option<openseat_types::api::deployments::ResultEvent>,
+    ) -> ErrorBody {
+        let stored = logged.and_then(|result| result.error).or_else(|| {
+            // Ended a moment ago: the log's result is being written.
+            locked(&self.inner.running)
+                .get(&deployment.id)
+                .and_then(|running| running.error.clone())
+        });
+        stored.unwrap_or_else(|| {
             // No result in the log: the Hub stopped before it wrote one,
             // or the log is past its retention.
             let message = if code == ErrorCode::DeployInterrupted {
@@ -774,7 +790,7 @@ impl<S: Store + 'static> Deployer<S> {
                 "the deployment failed; its log is no longer kept"
             };
             ErrorBody::from(Error::new(code, message))
-        }))
+        })
     }
 
     /// Moves the deployment to its next state: stored, logged and written
@@ -985,7 +1001,7 @@ impl<S: Store + 'static> Deployer<S> {
                 "log_tail": error.as_ref().map(|e| e.log_tail.clone()),
             }),
         );
-        run.log.result(api_state(state), error);
+        run.log.result(api_state(state), error).await;
         if state == DeploymentState::Succeeded {
             // Versions beyond `versions_kept` go now, not an hour later.
             let _ = self.prune_versions(run.row.space_id).await;
@@ -2851,7 +2867,7 @@ impl<S: Store + 'static> Deployer<S> {
                 "the version of this deployment is active; its end was written late, after \
                  the database was out of reach",
             );
-            if !stored && !log.end_begun() {
+            if !stored && !log.end_begun().await {
                 inner.logs.close(row.id);
                 return false;
             }
@@ -2876,7 +2892,10 @@ impl<S: Store + 'static> Deployer<S> {
             inner.logs.close(row.id);
             return false;
         }
-        let written = log.is_none_or(|log| log.result(ApiState::Succeeded, None));
+        let written = match log {
+            Some(log) => log.result(ApiState::Succeeded, None).await,
+            None => true,
+        };
         inner.logs.close(row.id);
         inner.jobs.wake.notify_one();
         written
@@ -2960,7 +2979,7 @@ impl<S: Store + 'static> Deployer<S> {
             {
                 log.phase(phase, PhaseStatus::Failed, None);
             }
-            if !stored && !log.end_begun() {
+            if !stored && !log.end_begun().await {
                 inner.logs.close(row.id);
                 return false;
             }
@@ -3008,7 +3027,10 @@ impl<S: Store + 'static> Deployer<S> {
                 }
             }
         }
-        let written = log.is_none_or(|log| log.result(ApiState::Failed, Some(body)));
+        let written = match log {
+            Some(log) => log.result(ApiState::Failed, Some(body)).await,
+            None => true,
+        };
         inner.logs.close(row.id);
         written
     }
@@ -3242,21 +3264,24 @@ impl<S: Store + 'static> Deployer<S> {
             // Not ended, or ended otherwise: what ends it writes its end.
             _ => return Ok(false),
         };
-        let read = |path: std::path::PathBuf| async move {
-            tokio::task::spawn_blocking(move || {
-                (
-                    crate::deploy_log::end_of(&path),
-                    crate::deploy_log::phase_cut(&path),
-                    path.is_file(),
-                )
-            })
-            .await
-            .map_err(|e| internal(format!("the deployment log could not be read: {e}")))
-        };
-        let (mut end, mut cut, here) = read(inner.logs.path(id)).await?;
+        let mut end = inner.logs.end(id).await;
         if end == LogEnd::Result {
             return Ok(false);
         }
+        if end == LogEnd::NotRead {
+            // The log may end with its result (C128(3)): nothing is
+            // written, and a later try asks again.
+            return Err(internal("the end of the deployment log could not be read"));
+        }
+        let Some(here) = inner.logs.is_here(id).await else {
+            return Err(internal("the deployment log could not be read"));
+        };
+        let cut_of = |path: std::path::PathBuf| async move {
+            tokio::task::spawn_blocking(move || crate::deploy_log::phase_cut(&path))
+                .await
+                .map_err(|e| internal(format!("the deployment log could not be read: {e}")))
+        };
+        let mut cut = cut_of(inner.logs.path(id)).await?;
         // The fact that every node reads.
         let mut stored = self.end_event_stored(row).await?;
         if stored && !here {
@@ -3297,17 +3322,16 @@ impl<S: Store + 'static> Deployer<S> {
         if lock.is_some() {
             // Another writer may have held the lock until now: what it
             // wrote is read, not what was there before.
-            let again = match read(inner.logs.path(id)).await {
-                Ok(again) => self
-                    .end_event_stored(row)
-                    .await
-                    .map(|stored| (again, stored)),
-                Err(e) => Err(e),
-            };
-            match again {
-                Ok(((end_now, cut_now, _), stored_now)) => {
-                    (end, cut, stored) = (end_now, cut_now, stored_now);
+            let again = async {
+                let end = inner.logs.end(id).await;
+                if end == LogEnd::NotRead {
+                    return Err(internal("the end of the deployment log could not be read"));
                 }
+                let cut = cut_of(inner.logs.path(id)).await?;
+                Ok((end, cut, self.end_event_stored(row).await?))
+            };
+            match again.await {
+                Ok(again) => (end, cut, stored) = again,
                 Err(e) => {
                     release(lock).await;
                     return Err(e);

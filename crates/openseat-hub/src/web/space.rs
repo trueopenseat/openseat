@@ -190,7 +190,9 @@ async fn details(app: &App, space: &model::Space) -> String {
             .logs()
             // Phases and the result are a few records more than the lines
             // shown; only the end of the file is read.
-            .tail(newest.id, LOG_LINES_SHOWN + 64)
+            .tail_of(newest.id, LOG_LINES_SHOWN + 64)
+            .await
+            .unwrap_or_default()
             .into_iter()
             .filter_map(|record| match record.event {
                 DeploymentLogEvent::Line(line) => Some(line.text),

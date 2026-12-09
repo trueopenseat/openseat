@@ -13,6 +13,7 @@ pub mod images;
 pub mod integrations;
 pub mod mail;
 pub mod members;
+pub mod placement;
 pub mod races;
 pub mod remains;
 pub mod runs;
@@ -372,6 +373,33 @@ where
         Box::pin(members::joining_beside_other_members(&open().await)).await;
     } else {
         Box::pin(members::one_hub_on_its_database(&open().await)).await;
+    }
+    Box::pin(placement::a_claim_adds_one(&open().await)).await;
+    Box::pin(placement::the_maximum_and_a_stale_number(&open().await)).await;
+    Box::pin(placement::a_new_number_for_the_same_instances(
+        &open().await,
+    ))
+    .await;
+    Box::pin(placement::the_minimum(&open().await)).await;
+    Box::pin(placement::the_comparison_subtracts_and_adds_nothing(
+        &open().await,
+    ))
+    .await;
+    Box::pin(placement::a_user_s_own_instance(&open().await)).await;
+    Box::pin(placement::deleting_a_space_removes_its_placement(
+        &open().await,
+    ))
+    .await;
+    Box::pin(placement::a_member_that_leaves(&open().await)).await;
+    Box::pin(placement::the_succession_moves_the_places(&open().await)).await;
+    if expect.several_members {
+        Box::pin(placement::one_of_two_scales_down(&open().await)).await;
+        Box::pin(placement::the_members_share_one_maximum(&open().await)).await;
+        Box::pin(placement::a_draining_member_counts_for_no_minimum(
+            &open().await,
+        ))
+        .await;
+        Box::pin(placement::entries_of_ended_members(&open().await)).await;
     }
 }
 

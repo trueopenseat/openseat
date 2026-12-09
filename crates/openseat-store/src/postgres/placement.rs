@@ -1,0 +1,704 @@
+//! `space_placement`, `placement_entries` and `bound_instances`: where
+//! the instances of a space run among the members of a cluster (stage 5,
+//! piece 5.2c1; C84, C99, C115(2), C126).
+//!
+//! Every write is one transaction that first locks the space's row of
+//! `space_placement`, made if absent ([`Tx::guard_placement`], kind C),
+//! reads the entries under the lock and decides by the rules of
+//! [`crate::placement`]. It raises the row's `revision` when it changed
+//! something. There is no retry loop here: the lock lets one decision
+//! through at a time.
+//!
+//! The locks, in their one order: the space's own row where a method has
+//! it (only the deletion of a space), the placement row, the rows of the
+//! member's entries, and last, at the commit, the member's lock (C94). A
+//! succession changes the entries of the member it ends, so it locks them
+//! before it takes that member's lock alone (C115(2)).
+
+use super::tx::{COUNTER_GONE, End, Tx, TxError, TxResult};
+use super::{PgStore, get, parsed, sql, word};
+use crate::model::{
+    BelowMinimum, Claimed, Dropped, Entry, MemberState, NodeId, PlaceClaim, PlacementRow,
+    RunningPlaces,
+};
+use crate::placement::{self as rules, Facts, Held, Row, Shrunk};
+use crate::repo::{PlacementRepo, StoreError, StoreResult};
+use openseat_types::id::{SpaceId, UserId, VersionId};
+use sqlx::postgres::PgRow;
+use std::collections::BTreeMap;
+
+const ROW: &str = "SELECT wanted, minimum FROM space_placement WHERE space_id = $1";
+
+const WHOLE_ROW: &str = "SELECT space_id, revision, wanted, minimum, holder
+    FROM space_placement WHERE space_id = $1";
+
+const SPACE_EXISTS: &str = "SELECT 1 AS found FROM spaces WHERE id = $1";
+
+const STATE_OF: &str = "SELECT state FROM nodes WHERE id = $1";
+
+/// The counted entries of the space `$1`: of members that are `joining`,
+/// `active` or `draining`, or left as `stopped_running` and are not
+/// cleaned (C111).
+const COUNTED: &str = "SELECT e.owner_id, e.version_id, e.wanted, e.count, n.state
+    FROM placement_entries e JOIN nodes n ON n.id = e.owner_id
+    WHERE e.space_id = $1 AND e.owner_kind = 'node'
+      AND (n.state IN ('joining', 'active', 'draining')
+           OR (n.state = 'left' AND n.ended_why = 'stopped_running'
+               AND n.cleaned_at IS NULL))
+    ORDER BY e.owner_id, e.version_id, e.wanted";
+
+/// The counted member that has the own instance of the user `$2` in the
+/// space `$1`.
+const BOUND_COUNTED: &str = "SELECT b.node_id FROM bound_instances b
+    JOIN nodes n ON n.id = b.node_id
+    WHERE b.space_id = $1 AND b.user_id = $2
+      AND (n.state IN ('joining', 'active', 'draining')
+           OR (n.state = 'left' AND n.ended_why = 'stopped_running'
+               AND n.cleaned_at IS NULL))";
+
+const BOUND: &str = "SELECT node_id FROM bound_instances
+    WHERE space_id = $1 AND user_id = $2";
+
+const BIND: &str = "INSERT INTO bound_instances (space_id, user_id, node_id)
+    VALUES ($1, $2, $3)
+    ON CONFLICT (space_id, user_id) DO UPDATE SET node_id = excluded.node_id";
+
+const UNBIND: &str = "DELETE FROM bound_instances
+    WHERE space_id = $1 AND user_id = $2 AND node_id = $3";
+
+const SET_MINIMUM: &str = "UPDATE space_placement SET minimum = $2 WHERE space_id = $1";
+
+const BUMP: &str = "UPDATE space_placement SET revision = revision + 1 WHERE space_id = $1";
+
+const RAISE: &str = "UPDATE space_placement
+    SET wanted = wanted + 1, minimum = $2, revision = revision + 1
+    WHERE space_id = $1
+    RETURNING wanted";
+
+/// Adds `$5` to the entry of the member `$2`, made if absent.
+const ADD: &str = "INSERT INTO placement_entries
+        (space_id, owner_kind, owner_id, version_id, wanted, count)
+    VALUES ($1, 'node', $2, $3, $4, $5)
+    ON CONFLICT (space_id, owner_kind, owner_id, version_id, wanted)
+    DO UPDATE SET count = placement_entries.count + excluded.count";
+
+/// Sets the count of an entry to `$5`.
+const SET_COUNT: &str = "UPDATE placement_entries SET count = $5
+    WHERE space_id = $1 AND owner_kind = 'node' AND owner_id = $2
+      AND version_id = $3 AND wanted = $4";
+
+const REMOVE: &str = "DELETE FROM placement_entries
+    WHERE space_id = $1 AND owner_kind = 'node' AND owner_id = $2
+      AND version_id = $3 AND wanted = $4";
+
+/// The count of one entry, whoever its owner is.
+const OWN: &str = "SELECT count FROM placement_entries
+    WHERE space_id = $1 AND owner_kind = 'node' AND owner_id = $2
+      AND version_id = $3 AND wanted = $4";
+
+/// The entries of the member `$2` in the space `$1`.
+const OWN_OF_SPACE: &str = "SELECT space_id, owner_id, version_id, wanted, count
+    FROM placement_entries
+    WHERE space_id = $1 AND owner_kind = 'node' AND owner_id = $2
+    ORDER BY version_id, wanted";
+
+const SPACES_OF_OWNER: &str = "SELECT DISTINCT space_id FROM placement_entries
+    WHERE owner_kind = 'node' AND owner_id = $1 ORDER BY space_id";
+
+const ENTRIES_OF: &str = "SELECT space_id, owner_id, version_id, wanted, count
+    FROM placement_entries WHERE space_id = $1
+    ORDER BY owner_id, version_id, wanted";
+
+const ENTRIES_ALL: &str = "SELECT space_id, owner_id, version_id, wanted, count
+    FROM placement_entries
+    ORDER BY space_id, owner_id, version_id, wanted";
+
+/// The spaces below their minimum, in one statement (F17): the current
+/// entries of members that are `joining` or `active`, or left as
+/// `stopped_running` and are not cleaned, against the row's minimum.
+const BELOW_MINIMUM: &str = "SELECT p.space_id, p.wanted,
+        p.minimum - COALESCE(c.have, 0) AS missing
+    FROM space_placement p
+    LEFT JOIN (
+        SELECT e.space_id, e.wanted, SUM(e.count)::bigint AS have
+        FROM placement_entries e JOIN nodes n ON n.id = e.owner_id
+        WHERE e.owner_kind = 'node'
+          AND (n.state IN ('joining', 'active')
+               OR (n.state = 'left' AND n.ended_why = 'stopped_running'
+                   AND n.cleaned_at IS NULL))
+        GROUP BY e.space_id, e.wanted
+    ) c ON c.space_id = p.space_id AND c.wanted = p.wanted
+    WHERE p.minimum > COALESCE(c.have, 0)
+    ORDER BY p.space_id";
+
+const WANTED_OF: &str = "SELECT space_id, wanted FROM space_placement
+    WHERE space_id = ANY($1)";
+
+const DELETE_ENTRIES_OF_SPACE: &str = "DELETE FROM placement_entries WHERE space_id = $1";
+const DELETE_BOUND_OF_SPACE: &str = "DELETE FROM bound_instances WHERE space_id = $1";
+const DELETE_PLACEMENT_OF_SPACE: &str = "DELETE FROM space_placement WHERE space_id = $1";
+
+/// Locks the entries of the member `$1`, in the order of their keys: the
+/// rows a succession moves, locked before the member's lock is taken
+/// alone. A claim holds its entry's row before its commit asks for the
+/// member's lock; the succession takes the two in that order too, or
+/// they would wait for each other (C115(2)).
+const LOCK_ENTRIES_OF_OWNER: &str = "SELECT space_id FROM placement_entries
+    WHERE owner_kind = 'node' AND owner_id = $1
+    ORDER BY space_id, version_id, wanted FOR UPDATE";
+
+/// As [`LOCK_ENTRIES_OF_OWNER`], the rows of its users' own instances.
+const LOCK_BOUND_OF_NODE: &str = "SELECT space_id FROM bound_instances
+    WHERE node_id = $1 ORDER BY space_id, user_id FOR UPDATE";
+
+const MOVE_ENTRIES: &str = "UPDATE placement_entries SET owner_id = $2
+    WHERE owner_kind = 'node' AND owner_id = $1";
+const MOVE_BOUND: &str = "UPDATE bound_instances SET node_id = $2 WHERE node_id = $1";
+
+const PLACES_OF_OWNER: &str = "SELECT COALESCE(SUM(count), 0)::bigint AS places
+    FROM placement_entries WHERE owner_kind = 'node' AND owner_id = $1";
+const DELETE_ENTRIES_OF_OWNER: &str = "DELETE FROM placement_entries
+    WHERE owner_kind = 'node' AND owner_id = $1";
+const DELETE_BOUND_OF_NODE: &str = "DELETE FROM bound_instances WHERE node_id = $1";
+
+/// Removes the entries of the member `$1` that no transaction holds. The
+/// member's own orderly stop holds the member's lock alone when it runs
+/// this, so it must not wait for a row: a claim of the member that holds
+/// one waits for that lock, and will find the member ended and write
+/// nothing. A row it holds stays as it was and is removed with the
+/// member's own row ([`DELETE_OWNERLESS_ENTRIES`]); it is counted for
+/// nothing meanwhile, since the member left as `stopped`.
+const DELETE_FREE_ENTRIES_OF_OWNER: &str = "DELETE FROM placement_entries
+    WHERE ctid IN (SELECT ctid FROM placement_entries
+                   WHERE owner_kind = 'node' AND owner_id = $1
+                   FOR UPDATE SKIP LOCKED)";
+/// As [`DELETE_FREE_ENTRIES_OF_OWNER`], the rows of its users' own
+/// instances.
+const DELETE_FREE_BOUND_OF_NODE: &str = "DELETE FROM bound_instances
+    WHERE ctid IN (SELECT ctid FROM bound_instances
+                   WHERE node_id = $1
+                   FOR UPDATE SKIP LOCKED)";
+
+/// The entries of members whose own row is removed.
+pub(crate) const DELETE_OWNERLESS_ENTRIES: &str = "DELETE FROM placement_entries e
+    WHERE e.owner_kind = 'node'
+      AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = e.owner_id)";
+/// As [`DELETE_OWNERLESS_ENTRIES`], the rows of users' own instances.
+pub(crate) const DELETE_OWNERLESS_BOUND: &str = "DELETE FROM bound_instances b
+    WHERE NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = b.node_id)";
+
+fn found(_: &PgRow) -> StoreResult<()> {
+    Ok(())
+}
+
+fn count_from(row: &PgRow) -> StoreResult<i64> {
+    get(row, "count")
+}
+
+fn row_from(row: &PgRow) -> StoreResult<Row> {
+    Ok(Row {
+        wanted: get(row, "wanted")?,
+        minimum: get(row, "minimum")?,
+    })
+}
+
+fn state_from(row: &PgRow) -> StoreResult<MemberState> {
+    word(row, "state", MemberState::parse)
+}
+
+fn node_from(row: &PgRow) -> StoreResult<String> {
+    get(row, "node_id")
+}
+
+fn entry_from(row: &PgRow) -> StoreResult<Entry> {
+    Ok(Entry {
+        space: parsed(row, "space_id")?,
+        owner: NodeId(get(row, "owner_id")?),
+        version: parsed(row, "version_id")?,
+        wanted: get(row, "wanted")?,
+        count: u32::try_from(get::<i64, _>(row, "count")?).unwrap_or(u32::MAX),
+    })
+}
+
+fn held_from(row: &PgRow) -> StoreResult<Held> {
+    Ok(Held {
+        owner: get(row, "owner_id")?,
+        version: get(row, "version_id")?,
+        wanted: get(row, "wanted")?,
+        count: get(row, "count")?,
+        draining: state_from(row)? == MemberState::Draining,
+    })
+}
+
+fn below_from(row: &PgRow) -> StoreResult<BelowMinimum> {
+    Ok(BelowMinimum {
+        space: parsed(row, "space_id")?,
+        wanted: get(row, "wanted")?,
+        missing: u32::try_from(get::<i64, _>(row, "missing")?).unwrap_or(u32::MAX),
+    })
+}
+
+fn wanted_from(row: &PgRow) -> StoreResult<(SpaceId, i64)> {
+    Ok((parsed(row, "space_id")?, get(row, "wanted")?))
+}
+
+fn placement_from(row: &PgRow) -> StoreResult<PlacementRow> {
+    Ok(PlacementRow {
+        space: parsed(row, "space_id")?,
+        revision: get(row, "revision")?,
+        wanted: get(row, "wanted")?,
+        minimum: u32::try_from(get::<i64, _>(row, "minimum")?).unwrap_or(u32::MAX),
+        holder: get::<Option<String>, _>(row, "holder")?.map(NodeId),
+    })
+}
+
+fn limit(count: i64) -> u32 {
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+/// Removes everything of placement that a space has, in the transaction
+/// that deletes the space, which holds the space's own row: the
+/// placement row's lock is taken after it (F28), so that a claim decided
+/// before is seen and one that comes after finds no space.
+pub(crate) async fn delete_of_space_in(tx: &mut Tx<'_>, space: &str) -> TxResult<()> {
+    tx.guard_placement(space).await?;
+    for text in [
+        DELETE_ENTRIES_OF_SPACE,
+        DELETE_BOUND_OF_SPACE,
+        DELETE_PLACEMENT_OF_SPACE,
+    ] {
+        tx.execute(sql(text).bind(space)).await?;
+    }
+    Ok(())
+}
+
+/// Locks what the member `node` holds, before a succession takes the
+/// member's lock alone (C115(2)).
+pub(crate) async fn lock_of_member_in(tx: &mut Tx<'_>, node: &str) -> TxResult<()> {
+    tx.all(sql(LOCK_ENTRIES_OF_OWNER).bind(node), found).await?;
+    tx.all(sql(LOCK_BOUND_OF_NODE).bind(node), found).await?;
+    Ok(())
+}
+
+/// Gives what the member `from` holds to its successor `to`, in the
+/// transaction of the succession.
+pub(crate) async fn move_member_in(tx: &mut Tx<'_>, from: &str, to: &str) -> TxResult<()> {
+    tx.execute(sql(MOVE_ENTRIES).bind(from).bind(to)).await?;
+    tx.execute(sql(MOVE_BOUND).bind(from).bind(to)).await?;
+    Ok(())
+}
+
+/// Removes the entries of an ended member and the rows of its users' own
+/// instances, in the transaction that cleans it. How many places and how
+/// many users' rows went. The member is ended: no writer of it commits,
+/// and the cleaning takes no lock of the member that one could wait for.
+pub(crate) async fn clean_member_in(tx: &mut Tx<'_>, node: &str) -> TxResult<(u32, u32)> {
+    let places = tx
+        .one(sql(PLACES_OF_OWNER).bind(node), |row| get(row, "places"))
+        .await?;
+    tx.execute(sql(DELETE_ENTRIES_OF_OWNER).bind(node)).await?;
+    let bound = tx.execute(sql(DELETE_BOUND_OF_NODE).bind(node)).await?;
+    Ok((limit(places), u32::try_from(bound).unwrap_or(u32::MAX)))
+}
+
+/// Removes what a member that stops everything leaves, in the
+/// transaction of its orderly stop, without waiting for a row.
+pub(crate) async fn leave_in(tx: &mut Tx<'_>, node: &str) -> TxResult<()> {
+    tx.execute(sql(DELETE_FREE_ENTRIES_OF_OWNER).bind(node))
+        .await?;
+    tx.execute(sql(DELETE_FREE_BOUND_OF_NODE).bind(node))
+        .await?;
+    Ok(())
+}
+
+/// What a decision about `space` reads under the placement row's lock,
+/// for the member `node` and, with `user`, that user's own instance.
+async fn facts_in(tx: &mut Tx<'_>, space: &str, node: &str, user: Option<&str>) -> TxResult<Facts> {
+    let row = match tx.optional(sql(ROW).bind(space), row_from).await? {
+        Some(row) => row,
+        // A test took the guard out, and with it the statement that
+        // makes the row.
+        None if tx.unguarded() => Row {
+            wanted: 0,
+            minimum: 0,
+        },
+        // The row went between its insert and its lock: a space deleted
+        // just now. The transaction is run again and finds no space.
+        None => return Err(TxError::Retry(COUNTER_GONE)),
+    };
+    let exists = tx
+        .optional(sql(SPACE_EXISTS).bind(space), found)
+        .await?
+        .is_some();
+    let standing = tx.optional(sql(STATE_OF).bind(node), state_from).await?;
+    let held = tx.all(sql(COUNTED).bind(space), held_from).await?;
+    let bound = match user {
+        Some(user) => {
+            tx.optional(sql(BOUND_COUNTED).bind(space).bind(user), node_from)
+                .await?
+        }
+        None => None,
+    };
+    Ok(Facts {
+        row: exists.then_some(row),
+        standing,
+        held,
+        bound,
+    })
+}
+
+/// Sets an entry's count, and removes the row at zero.
+async fn set_count(tx: &mut Tx<'_>, key: (&str, &str, &str, i64), count: i64) -> TxResult<()> {
+    let (space, node, version, wanted) = key;
+    if count > 0 {
+        tx.execute(
+            sql(SET_COUNT)
+                .bind(space)
+                .bind(node)
+                .bind(version)
+                .bind(wanted)
+                .bind(count),
+        )
+        .await?;
+    } else {
+        tx.execute(
+            sql(REMOVE)
+                .bind(space)
+                .bind(node)
+                .bind(version)
+                .bind(wanted),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn own_count(tx: &mut Tx<'_>, key: (&str, &str, &str, i64)) -> TxResult<i64> {
+    let (space, node, version, wanted) = key;
+    Ok(tx
+        .optional(
+            sql(OWN).bind(space).bind(node).bind(version).bind(wanted),
+            count_from,
+        )
+        .await?
+        .unwrap_or(0))
+}
+
+async fn claim_in(tx: &mut Tx<'_>, claim: &PlaceClaim) -> TxResult<End<Claimed>> {
+    let space = claim.space.to_string();
+    let node = claim.node.as_str();
+    let user = claim.user.map(|user| user.to_string());
+    tx.guard_placement(&space).await?;
+    let facts = facts_in(tx, &space, node, user.as_deref()).await?;
+    let verdict = rules::claim(&facts, claim);
+    if verdict.minimum.is_none() && verdict.answer != Claimed::Yes {
+        return Ok(End::Rollback(verdict.answer));
+    }
+    if let Some(minimum) = verdict.minimum {
+        tx.execute(sql(SET_MINIMUM).bind(&space).bind(minimum))
+            .await?;
+    }
+    if verdict.answer == Claimed::Yes {
+        tx.execute(
+            sql(ADD)
+                .bind(&space)
+                .bind(node)
+                .bind(claim.version.to_string())
+                .bind(claim.wanted)
+                .bind(1_i64),
+        )
+        .await?;
+        if let Some(user) = &user {
+            tx.execute(sql(BIND).bind(&space).bind(user).bind(node))
+                .await?;
+        }
+    }
+    tx.execute(sql(BUMP).bind(&space)).await?;
+    Ok(End::Commit(verdict.answer))
+}
+
+async fn release_in(
+    tx: &mut Tx<'_>,
+    node: &str,
+    space: &str,
+    version: &str,
+    wanted: i64,
+    user: Option<&str>,
+) -> TxResult<End<()>> {
+    tx.guard_placement(space).await?;
+    let key = (space, node, version, wanted);
+    let have = own_count(tx, key).await?;
+    let mut changed = have > 0;
+    if have > 0 {
+        set_count(tx, key, have - 1).await?;
+    }
+    if let Some(user) = user {
+        changed |= tx
+            .execute(sql(UNBIND).bind(space).bind(user).bind(node))
+            .await?
+            > 0;
+    }
+    if !changed {
+        return Ok(End::Rollback(()));
+    }
+    tx.execute(sql(BUMP).bind(space)).await?;
+    Ok(End::Commit(()))
+}
+
+async fn shrink_in(
+    tx: &mut Tx<'_>,
+    node: &str,
+    space: &str,
+    version: &str,
+    wanted: i64,
+    min: u32,
+) -> TxResult<End<bool>> {
+    tx.guard_placement(space).await?;
+    let facts = facts_in(tx, space, node, None).await?;
+    let verdict = rules::shrink(&facts, node, version, wanted, min);
+    let shrunk = verdict.answer != Shrunk::Refused;
+    if verdict.minimum.is_none() && verdict.answer != Shrunk::Subtract {
+        return Ok(End::Rollback(shrunk));
+    }
+    if let Some(minimum) = verdict.minimum {
+        tx.execute(sql(SET_MINIMUM).bind(space).bind(minimum))
+            .await?;
+    }
+    if verdict.answer == Shrunk::Subtract {
+        let have = facts.own(node, version, wanted);
+        set_count(tx, (space, node, version, wanted), have - 1).await?;
+    }
+    tx.execute(sql(BUMP).bind(space)).await?;
+    Ok(End::Commit(shrunk))
+}
+
+async fn restamp_in(
+    tx: &mut Tx<'_>,
+    node: &str,
+    space: &str,
+    version: &str,
+    from: i64,
+    to: i64,
+) -> TxResult<End<bool>> {
+    tx.guard_placement(space).await?;
+    let facts = facts_in(tx, space, node, None).await?;
+    if facts.row.is_none_or(|row| row.wanted != to) {
+        return Ok(End::Rollback(false));
+    }
+    let key = (space, node, version, from);
+    let have = own_count(tx, key).await?;
+    if from == to || have < 1 {
+        return Ok(End::Rollback(true));
+    }
+    set_count(tx, key, 0).await?;
+    tx.execute(
+        sql(ADD)
+            .bind(space)
+            .bind(node)
+            .bind(version)
+            .bind(to)
+            .bind(have),
+    )
+    .await?;
+    tx.execute(sql(BUMP).bind(space)).await?;
+    Ok(End::Commit(true))
+}
+
+/// The comparison for one space: `runs` is what the member runs of it.
+async fn compare_in(
+    tx: &mut Tx<'_>,
+    node: &str,
+    space: SpaceId,
+    runs: &BTreeMap<(VersionId, i64), i64>,
+) -> TxResult<End<Vec<Dropped>>> {
+    let text = space.to_string();
+    tx.guard_placement(&text).await?;
+    let own = tx
+        .all(sql(OWN_OF_SPACE).bind(&text).bind(node), entry_from)
+        .await?;
+    let mut changed = false;
+    let mut have: BTreeMap<(VersionId, i64), i64> = BTreeMap::new();
+    for entry in own {
+        let key = (entry.version, entry.wanted);
+        let runs_now = runs.get(&key).copied().unwrap_or(0);
+        let count = i64::from(entry.count);
+        if count > runs_now {
+            let version = entry.version.to_string();
+            set_count(tx, (&text, node, &version, entry.wanted), runs_now).await?;
+            changed = true;
+        }
+        have.insert(key, count.min(runs_now));
+    }
+    let mut dropped = Vec::new();
+    for ((version, wanted), runs_now) in runs {
+        let lacking = runs_now - have.get(&(*version, *wanted)).copied().unwrap_or(0);
+        if lacking > 0 {
+            dropped.push(Dropped {
+                space,
+                version: *version,
+                wanted: *wanted,
+                lacking: limit(lacking),
+            });
+        }
+    }
+    if !changed {
+        // Nothing is kept: not the row the guard may have made either.
+        return Ok(End::Rollback(dropped));
+    }
+    tx.execute(sql(BUMP).bind(&text)).await?;
+    Ok(End::Commit(dropped))
+}
+
+impl PlacementRepo for PgStore {
+    async fn claim_place(&self, claim: &PlaceClaim) -> StoreResult<Claimed> {
+        with_retry!(self, "claim_place", |tx| { claim_in(tx, claim).await })
+    }
+
+    async fn release_place(
+        &self,
+        node: &NodeId,
+        space: SpaceId,
+        version: VersionId,
+        wanted: i64,
+        user: Option<UserId>,
+    ) -> StoreResult<()> {
+        let (space, version) = (space.to_string(), version.to_string());
+        let user = user.map(|user| user.to_string());
+        with_retry!(self, "release_place", |tx| {
+            release_in(tx, node.as_str(), &space, &version, wanted, user.as_deref()).await
+        })
+    }
+
+    async fn shrink_place(
+        &self,
+        node: &NodeId,
+        space: SpaceId,
+        version: VersionId,
+        wanted: i64,
+        min: u32,
+    ) -> StoreResult<bool> {
+        let (space, version) = (space.to_string(), version.to_string());
+        with_retry!(self, "shrink_place", |tx| {
+            shrink_in(tx, node.as_str(), &space, &version, wanted, min).await
+        })
+    }
+
+    async fn restamp_place(
+        &self,
+        node: &NodeId,
+        space: SpaceId,
+        version: VersionId,
+        from: i64,
+        to: i64,
+    ) -> StoreResult<bool> {
+        let (space, version) = (space.to_string(), version.to_string());
+        with_retry!(self, "restamp_place", |tx| {
+            restamp_in(tx, node.as_str(), &space, &version, from, to).await
+        })
+    }
+
+    async fn declare_place(&self, space: SpaceId, wanted: i64, min: u32) -> StoreResult<i64> {
+        let space = space.to_string();
+        with_retry!(self, "declare_place", |tx| {
+            tx.guard_placement(&space).await?;
+            let facts = facts_in(tx, &space, "", None).await?;
+            let Some(row) = facts.row else {
+                return Ok(End::Rollback(0));
+            };
+            if row.wanted == wanted && row.minimum != i64::from(min) {
+                tx.execute(sql(SET_MINIMUM).bind(&space).bind(i64::from(min)))
+                    .await?;
+                tx.execute(sql(BUMP).bind(&space)).await?;
+            }
+            // The row may be new: it is kept either way.
+            Ok(End::Commit(row.wanted))
+        })
+    }
+
+    async fn raise_wanted(&self, space: SpaceId, min: u32) -> StoreResult<i64> {
+        let space = space.to_string();
+        with_retry!(self, "raise_wanted", |tx| {
+            tx.guard_placement(&space).await?;
+            if facts_in(tx, &space, "", None).await?.row.is_none() {
+                return Err(StoreError::NotFound.into());
+            }
+            let wanted = tx
+                .optional(sql(RAISE).bind(&space).bind(i64::from(min)), |row| {
+                    get(row, "wanted")
+                })
+                .await?
+                .ok_or(StoreError::NotFound)?;
+            Ok(End::Commit(wanted))
+        })
+    }
+
+    async fn set_own_entries(
+        &self,
+        node: &NodeId,
+        running: &[RunningPlaces],
+    ) -> StoreResult<Vec<Dropped>> {
+        let mut by_space: BTreeMap<SpaceId, BTreeMap<(VersionId, i64), i64>> = BTreeMap::new();
+        for places in running {
+            *by_space
+                .entry(places.space)
+                .or_default()
+                .entry((places.version, places.wanted))
+                .or_default() += i64::from(places.count);
+        }
+        let held: Vec<SpaceId> = self
+            .fetch_list(sql(SPACES_OF_OWNER).bind(node.as_str()), |row| {
+                parsed(row, "space_id")
+            })
+            .await?;
+        for space in held {
+            by_space.entry(space).or_default();
+        }
+        let mut dropped = Vec::new();
+        for (space, runs) in &by_space {
+            let found = with_retry!(self, "set_own_entries", |tx| {
+                compare_in(tx, node.as_str(), *space, runs).await
+            })?;
+            dropped.extend(found);
+        }
+        Ok(dropped)
+    }
+
+    async fn entries_of(&self, space: SpaceId) -> StoreResult<Vec<Entry>> {
+        self.fetch_list(sql(ENTRIES_OF).bind(space.to_string()), entry_from)
+            .await
+    }
+
+    async fn entries_all(&self) -> StoreResult<Vec<Entry>> {
+        self.fetch_list(sql(ENTRIES_ALL), entry_from).await
+    }
+
+    async fn below_minimum(&self) -> StoreResult<Vec<BelowMinimum>> {
+        self.fetch_list(sql(BELOW_MINIMUM), below_from).await
+    }
+
+    async fn wanted_of(&self, spaces: &[SpaceId]) -> StoreResult<Vec<(SpaceId, i64)>> {
+        let asked: Vec<String> = spaces.iter().map(ToString::to_string).collect();
+        let found: BTreeMap<SpaceId, i64> = self
+            .fetch_list(sql(WANTED_OF).bind(asked), wanted_from)
+            .await?
+            .into_iter()
+            .collect();
+        Ok(spaces
+            .iter()
+            .map(|space| (*space, found.get(space).copied().unwrap_or(0)))
+            .collect())
+    }
+
+    async fn placement_of(&self, space: SpaceId) -> StoreResult<Option<PlacementRow>> {
+        self.fetch_opt(sql(WHOLE_ROW).bind(space.to_string()), placement_from)
+            .await
+    }
+
+    async fn bound_instance(&self, space: SpaceId, user: UserId) -> StoreResult<Option<NodeId>> {
+        self.fetch_opt(
+            sql(BOUND).bind(space.to_string()).bind(user.to_string()),
+            |row| Ok(NodeId(get(row, "node_id")?)),
+        )
+        .await
+    }
+}

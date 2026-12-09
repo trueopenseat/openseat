@@ -19,6 +19,7 @@ mod backoff;
 pub mod clock;
 mod instance;
 mod per_user;
+mod place;
 mod rollout;
 mod scaler;
 mod session;
@@ -32,3 +33,4 @@ pub use api::{
 pub use clock::{Clock, FakeClock, SystemClock};
 pub use openseat_types::api::instances::InstanceState;
 pub use openseat_types::api::spaces::SpaceState;
+pub use place::{Noted, PlacesCompared, StaleSpec};

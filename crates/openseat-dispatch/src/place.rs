@@ -1,0 +1,750 @@
+//! Places among the nodes of a cluster (stage 5, piece 5.2c1; C99,
+//! C126): before an instance starts, the dispatcher asks a
+//! [`Placement`] for a place, and gives it back when the instance ends.
+//!
+//! The dispatcher keeps no database code. The Hub of a cluster sets a
+//! `Placement` with [`Dispatcher::place_with`]; with none set, as on a
+//! database of one Hub, the dispatcher decides alone and nothing in this
+//! file runs.
+//!
+//! Every call is made where the backend calls are made, outside a
+//! space's lock, and under a time limit of the dispatcher's own clock. A
+//! refusal of any kind, an error and an answer that does not come are
+//! one thing here: a host without room. Nothing starts, nothing counts
+//! as a crash, and what runs keeps serving.
+
+use crate::api::{Dispatcher, WantedSpec};
+use crate::instance::Role;
+use crate::space::{Ctx, Effect, Shared, SpaceCore};
+use openseat_types::api::instances::InstanceState;
+use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::id::{InstanceId, SpaceId, VersionId};
+use openseat_types::ports::{ClaimReason, Claimed, PlaceLimits, Placement, RunningPlaces};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use tokio::sync::OwnedRwLockReadGuard;
+
+/// How long one call of the `Placement` may take.
+const CALL_LIMIT: Duration = Duration::from_secs(5);
+/// How long the comparison with what runs may take.
+const COMPARE_LIMIT: Duration = Duration::from_secs(30);
+/// After a start that got no place, no further start for demand is
+/// tried for this long.
+const PAUSE_MS: u64 = 2_000;
+/// A scaling down that was refused is not asked again before this, or
+/// the idle timeout if that is longer (C126(8)).
+const SHRINK_AGAIN_MS: u64 = 60_000;
+/// A declaration of the minimum that failed is made again after this.
+const DECLARE_AGAIN_MS: u64 = 10_000;
+/// Before a node adds an instance for the minimum it waits this long for
+/// each instance it has, and up to this long more at random (C126(5)).
+const MINIMUM_WAIT_MS: u64 = 500;
+
+/// Called when a claim was refused as stale, with the space and the
+/// number its row has now: the Hub builds the space's spec again and
+/// gives it to [`Dispatcher::set_spec`].
+pub type StaleSpec = Arc<dyn Fn(SpaceId, i64) + Send + Sync>;
+
+/// What [`Dispatcher::place_with`] sets.
+pub(crate) struct Placed {
+    pub placement: Arc<dyn Placement>,
+    pub stale: StaleSpec,
+}
+
+/// The place of one instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// It has none: no `Placement` is set, or it was adopted as an
+    /// instance of an earlier spec, or its place was given up.
+    None,
+    /// Its claim is under way; the backend was not asked yet.
+    Asked,
+    /// It holds a place, claimed for this `wanted` number.
+    Held(i64),
+}
+
+/// What [`Dispatcher::below_minimum`] answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Noted {
+    /// This node has no spec of the space: it gets one from the deployer
+    /// first (C126(6)).
+    NoSpec,
+    /// This node's spec was built from another number: it builds the
+    /// spec again first.
+    Stale,
+    /// The node will ask for a place, after its wait.
+    Waits,
+}
+
+/// What [`Dispatcher::compare_places`] found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlacesCompared {
+    /// Instances that ran without a place and got one.
+    pub claimed: Vec<InstanceId>,
+    /// Instances that ran without a place, got none and are stopped.
+    pub stopped: Vec<InstanceId>,
+}
+
+/// A space is below its minimum: when this node asks for a place.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Short {
+    pub wanted: i64,
+    pub due: u64,
+}
+
+/// `call`, or `None` when it took longer than `limit` on the
+/// dispatcher's clock.
+async fn timed<T>(ctx: &Ctx, limit: Duration, call: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        answer = call => Some(answer),
+        () = ctx.clock.sleep(limit) => None,
+    }
+}
+
+fn limits_of(spec: &WantedSpec) -> PlaceLimits {
+    PlaceLimits {
+        max: spec.settings.max_instances,
+        min: spec.settings.min_instances,
+    }
+}
+
+fn unavailable() -> Error {
+    Error::new(
+        ErrorCode::StorageDatabaseUnavailable,
+        openseat_types::error::DATABASE_UNAVAILABLE_MESSAGE,
+    )
+}
+
+/// A call under way holds this shared; the comparison holds it alone, so
+/// that it sees no call half applied.
+async fn ops(ctx: &Ctx) -> OwnedRwLockReadGuard<()> {
+    Arc::clone(&ctx.place_ops).read_owned().await
+}
+
+/// Asks for the place of an instance that is about to start. `Some` with
+/// the guard of the call when the instance has its place and may start.
+pub(crate) async fn claim_for_start(
+    ctx: &Ctx,
+    shared: &Shared,
+    placed: &Placed,
+    instance: &InstanceId,
+    spec: &WantedSpec,
+    reason: ClaimReason,
+) -> Option<OwnedRwLockReadGuard<()>> {
+    let asked = async {
+        let guard = ops(ctx).await;
+        let answer = placed
+            .placement
+            .claim(
+                shared.id,
+                spec.version_id,
+                spec.wanted,
+                limits_of(spec),
+                reason,
+                None,
+            )
+            .await;
+        (answer, guard)
+    };
+    let (answer, guard) = timed(ctx, CALL_LIMIT, asked).await?;
+    match answer {
+        Ok(Claimed::Yes) => {
+            let known = shared.lock().placed(instance, spec.wanted);
+            match known {
+                Some(true) => Some(guard),
+                // It was stopped meanwhile: it ends with its place, which
+                // is given back as any other.
+                Some(false) => None,
+                None => {
+                    // It is gone: nobody else gives this place back.
+                    let back =
+                        placed
+                            .placement
+                            .give_back(shared.id, spec.version_id, spec.wanted, None);
+                    let _ = timed(ctx, CALL_LIMIT, back).await;
+                    None
+                }
+            }
+        }
+        Ok(Claimed::Stale { wanted }) => {
+            drop(guard);
+            (placed.stale)(shared.id, wanted);
+            None
+        }
+        Ok(Claimed::Full | Claimed::HeldBy(_) | Claimed::UserElsewhere(_)) | Err(_) => None,
+    }
+}
+
+/// Makes one call that changes no instance at once: its answer is
+/// applied by the caller, under the guard this returns.
+pub(crate) async fn call(
+    ctx: &Ctx,
+    space: SpaceId,
+    placed: &Placed,
+    effect: PlaceCall,
+) -> (PlaceAnswer, Option<OwnedRwLockReadGuard<()>>) {
+    let made = async {
+        let guard = ops(ctx).await;
+        let answer = match &effect {
+            PlaceCall::GiveBack { version, wanted } => placed
+                .placement
+                .give_back(space, *version, *wanted, None)
+                .await
+                .map(|()| true),
+            PlaceCall::Shrink {
+                version,
+                wanted,
+                min,
+                ..
+            } => {
+                placed
+                    .placement
+                    .shrink(space, *version, *wanted, *min)
+                    .await
+            }
+            PlaceCall::Restamp { version, from, to } => {
+                placed.placement.restamp(space, *version, *from, *to).await
+            }
+            PlaceCall::Declare { wanted, min } => placed
+                .placement
+                .declare(space, *wanted, *min)
+                .await
+                .map(|()| true),
+        };
+        (answer.ok(), guard)
+    };
+    let (answer, guard) = match timed(ctx, CALL_LIMIT, made).await {
+        Some((answer, guard)) => (answer, Some(guard)),
+        None => (None, None),
+    };
+    (
+        PlaceAnswer {
+            call: effect,
+            answer,
+        },
+        guard,
+    )
+}
+
+/// A call of the `Placement` that a pass decided on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PlaceCall {
+    /// An instance ended: its place is free.
+    GiveBack { version: VersionId, wanted: i64 },
+    /// May the idle `instance` be stopped?
+    Shrink {
+        instance: InstanceId,
+        version: VersionId,
+        wanted: i64,
+        min: u32,
+    },
+    /// The space's number changed and its spec did not.
+    Restamp {
+        version: VersionId,
+        from: i64,
+        to: i64,
+    },
+    /// The minimum of the space's present number.
+    Declare { wanted: i64, min: u32 },
+}
+
+/// A call with its answer; `None` for an error, or no answer in time.
+pub(crate) struct PlaceAnswer {
+    pub call: PlaceCall,
+    pub answer: Option<bool>,
+}
+
+impl Dispatcher {
+    /// Sets where places are asked for (stage 5, C126(7)). Without it,
+    /// as on a database of one Hub, the dispatcher decides alone. Set
+    /// once, before the first spec: a second call changes nothing.
+    ///
+    /// `stale` is called, outside every lock, when a claim was refused
+    /// because the space's `wanted` number moved on.
+    pub fn place_with(&self, placement: Arc<dyn Placement>, stale: StaleSpec) {
+        // The wait before a start for the minimum has a random part; it
+        // starts from the wall clock, so that two nodes differ.
+        let seed = u64::from_ne_bytes(self.ctx.clock.wall_ms().to_ne_bytes());
+        self.ctx.jitter.store(seed, Ordering::Relaxed);
+        let _ = self.ctx.placement.set(Placed { placement, stale });
+    }
+
+    /// Told by the Hub's poll that `space` has `missing` instances less
+    /// than its minimum, counted for the number `wanted`. The node waits
+    /// half a second for each instance it has and up to half a second
+    /// more at random, and then asks for a place if it has room (C126(5)).
+    /// Told again before that, it keeps the earlier time.
+    pub fn below_minimum(&self, space: SpaceId, wanted: i64, missing: u32) -> Noted {
+        if self.ctx.placement.get().is_none() || missing == 0 {
+            return Noted::Waits;
+        }
+        let Some(shared) = self.find(space) else {
+            return Noted::NoSpec;
+        };
+        let noted = {
+            let mut core = shared.lock();
+            let now = self.ctx.clock.now();
+            match &core.current {
+                None => Noted::NoSpec,
+                Some(spec) if spec.wanted != wanted => Noted::Stale,
+                Some(_) => {
+                    if core.short.is_none_or(|short| short.wanted != wanted) {
+                        let has = self.ctx.budgets().all_instances();
+                        let wait = has
+                            .saturating_mul(MINIMUM_WAIT_MS)
+                            .saturating_add(self.ctx.random_below(MINIMUM_WAIT_MS));
+                        core.short = Some(Short {
+                            wanted,
+                            due: now.saturating_add(wait),
+                        });
+                    }
+                    Noted::Waits
+                }
+            }
+        };
+        shared.poke();
+        noted
+    }
+
+    /// Compares the places this node holds with what it runs (C112(4)):
+    /// at a join and every minute. What it holds and does not run is
+    /// subtracted. An instance that runs without a place asks for one,
+    /// the oldest first; one that gets none is stopped, and the event
+    /// `space.over_limit` says so. Nothing is added except by a claim.
+    ///
+    /// An error when the `Placement` did not answer: nothing was
+    /// changed, and the next comparison does the work.
+    pub async fn compare_places(&self) -> Result<PlacesCompared> {
+        let mut report = PlacesCompared::default();
+        let Some(placed) = self.ctx.placement.get() else {
+            return Ok(report);
+        };
+        let ctx = &*self.ctx;
+        // No call is half applied while this is held.
+        let _alone = Arc::clone(&ctx.place_ops).write_owned().await;
+        let spaces: Vec<Arc<Shared>> = self.all_spaces();
+        let mut running: BTreeMap<(SpaceId, VersionId, i64), u32> = BTreeMap::new();
+        for shared in &spaces {
+            let core = shared.lock();
+            for instance in core.instances.values() {
+                if let Place::Held(wanted) = instance.place {
+                    *running
+                        .entry((shared.id, instance.version_id, wanted))
+                        .or_default() += 1;
+                }
+            }
+        }
+        let running: Vec<RunningPlaces> = running
+            .into_iter()
+            .map(|((space, version, wanted), count)| RunningPlaces {
+                space,
+                version,
+                wanted,
+                count,
+            })
+            .collect();
+        let dropped = timed(ctx, COMPARE_LIMIT, placed.placement.compare(&running))
+            .await
+            .ok_or_else(unavailable)??;
+        for lack in dropped {
+            let Some(shared) = self.find(lack.space) else {
+                continue;
+            };
+            // The entry has places for the oldest; the newest are the
+            // ones without.
+            let without: Vec<(InstanceId, PlaceLimits)> = {
+                let core = shared.lock();
+                let mut held: Vec<_> = core
+                    .instances
+                    .values()
+                    .filter(|i| {
+                        i.version_id == lack.version
+                            && i.place == Place::Held(lack.wanted)
+                            && !i.state.is_terminal()
+                    })
+                    .map(|i| {
+                        let limits = core.spec_of(i).map_or(
+                            PlaceLimits {
+                                max: u32::MAX,
+                                min: 0,
+                            },
+                            |spec| limits_of(spec),
+                        );
+                        ((i.started_wall, i.id.clone()), limits)
+                    })
+                    .collect();
+                held.sort_by(|a, b| a.0.cmp(&b.0));
+                let keep = held
+                    .len()
+                    .saturating_sub(usize::try_from(lack.lacking).unwrap_or(usize::MAX));
+                held.into_iter()
+                    .skip(keep)
+                    .map(|((_, id), limits)| (id, limits))
+                    .collect()
+            };
+            let mut stopped = Vec::new();
+            for (id, limits) in without {
+                let claim = placed.placement.claim(
+                    lack.space,
+                    lack.version,
+                    lack.wanted,
+                    limits,
+                    ClaimReason::Demand,
+                    None,
+                );
+                match timed(ctx, CALL_LIMIT, claim).await {
+                    Some(Ok(Claimed::Yes)) => report.claimed.push(id),
+                    Some(Ok(Claimed::Full | Claimed::HeldBy(_) | Claimed::UserElsewhere(_))) => {
+                        let mut core = shared.lock();
+                        let now = ctx.clock.now();
+                        if let Some(instance) = core.instances.get_mut(&id) {
+                            // It has no place to give back.
+                            instance.place = Place::None;
+                        }
+                        if core.stop(&id, "over_limit", now) {
+                            stopped.push(id);
+                        }
+                    }
+                    Some(Ok(Claimed::Stale { wanted })) => (placed.stale)(lack.space, wanted),
+                    // No answer: it runs on, and the next comparison
+                    // asks again.
+                    Some(Err(_)) | None => {}
+                }
+            }
+            if !stopped.is_empty() {
+                let core = shared.lock();
+                core.event(
+                    "space.over_limit",
+                    Some(ErrorCode::NodeAtCapacity),
+                    json!({
+                        "instances": stopped.iter().map(InstanceId::as_str).collect::<Vec<_>>(),
+                        "version_id": lack.version,
+                    }),
+                );
+                drop(core);
+                report.stopped.extend(stopped);
+            }
+            shared.poke();
+        }
+        // A number that could not be moved before is moved now.
+        for shared in &spaces {
+            let mut core = shared.lock();
+            if core.restamp_behind() {
+                drop(core);
+                shared.poke();
+            }
+        }
+        Ok(report)
+    }
+}
+
+impl Ctx {
+    /// A number below `bound`, from a sequence that differs between
+    /// nodes: for the wait before a start for the minimum.
+    fn random_below(&self, bound: u64) -> u64 {
+        // SplitMix64.
+        let state = self
+            .jitter
+            .fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed)
+            .wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) % bound.max(1)
+    }
+}
+
+impl SpaceCore {
+    /// Whether places are asked for.
+    pub(crate) fn places(&self) -> bool {
+        self.ctx.placement.get().is_some()
+    }
+
+    /// Whether a start for demand waits, after one that got no place.
+    pub(crate) fn place_paused(&self, now: u64) -> bool {
+        self.places() && now < self.unplaced_until
+    }
+
+    /// The instance has its place. `None` when it is gone, `false` when
+    /// it is not starting any more.
+    fn placed(&mut self, id: &InstanceId, wanted: i64) -> Option<bool> {
+        let now = self.ctx.clock.now();
+        let instance = self.instances.get_mut(id)?;
+        instance.place = Place::Held(wanted);
+        if instance.state != InstanceState::Starting {
+            return Some(false);
+        }
+        // The time it has to become ready runs from here.
+        instance.started = now;
+        instance.next_check = now;
+        let cause = instance.role.cause();
+        let instance = &self.instances[id];
+        self.instance_event(instance, "instance.starting", None, Some(cause));
+        Some(true)
+    }
+
+    /// A start got no place: the instance never ran. The budget's room
+    /// is given back, nothing counts as a crash, and further starts for
+    /// demand wait a moment.
+    pub(crate) fn on_unplaced(
+        &mut self,
+        id: &InstanceId,
+        reason: ClaimReason,
+        wanted: i64,
+        now: u64,
+    ) {
+        let Some(instance) = self.instances.get(id) else {
+            return;
+        };
+        let role = instance.role;
+        let user = instance.user;
+        let held = matches!(instance.place, Place::Held(_));
+        self.detach(id);
+        match role {
+            Role::Candidate => self.candidate_unplaced(id),
+            Role::Probe => self.backoff.probe_refused(),
+            Role::Normal => {}
+        }
+        if let Some(theirs) = user.and_then(|u| self.user_backoff.get_mut(&u)) {
+            theirs.probe_refused();
+        }
+        // A spec with another number came meanwhile: its claim is worth
+        // trying at once.
+        let behind = self.current.as_ref().is_some_and(|s| s.wanted != wanted);
+        if !held && !behind && reason != ClaimReason::Minimum {
+            self.unplaced_until = now.saturating_add(PAUSE_MS);
+            self.node_blocked = true;
+        }
+        self.rollout_output(id, Vec::new());
+        if held {
+            // It was stopped while its claim was under way, and the
+            // claim was given: it ends as an instance that was stopped.
+            let instance = &self.instances[id];
+            self.instance_event(
+                instance,
+                "instance.exited",
+                Some(ErrorCode::InstanceStopped),
+                None,
+            );
+            self.retire(id, InstanceState::Exited);
+        } else {
+            self.forget(id);
+        }
+    }
+
+    /// Applies the answer of a call.
+    pub(crate) fn on_place_answer(&mut self, answered: PlaceAnswer, now: u64) {
+        let PlaceAnswer { call, answer } = answered;
+        match call {
+            PlaceCall::GiveBack { .. } => {}
+            PlaceCall::Shrink {
+                instance,
+                version,
+                wanted,
+                ..
+            } => {
+                self.shrinking = None;
+                let gone = std::mem::take(&mut self.shrunk_gone);
+                if answer == Some(true) {
+                    if let Some(found) = self.instances.get_mut(&instance) {
+                        // Its place is given up: it has none to give back.
+                        found.place = Place::None;
+                    }
+                    self.drain(&instance, "idle", now);
+                } else {
+                    let idle = self
+                        .current
+                        .as_ref()
+                        .map_or(0, |spec| spec.settings.idle_timeout.as_millis());
+                    self.shrink_again = now.saturating_add(idle.max(SHRINK_AGAIN_MS));
+                    if gone {
+                        // It ended while the question was under way, and
+                        // its place was not subtracted.
+                        self.effects
+                            .push(Effect::Place(PlaceCall::GiveBack { version, wanted }));
+                    }
+                }
+                self.moved();
+            }
+            PlaceCall::Restamp { version, from, to } => {
+                if answer == Some(true) {
+                    for instance in self.instances.values_mut() {
+                        if instance.version_id == version && instance.place == Place::Held(from) {
+                            instance.place = Place::Held(to);
+                        }
+                    }
+                }
+            }
+            PlaceCall::Declare { wanted, min } => {
+                if answer.is_none() && self.declared == Some((wanted, min)) {
+                    self.declared = None;
+                    self.declare_again = Some(now.saturating_add(DECLARE_AGAIN_MS));
+                }
+            }
+        }
+    }
+
+    /// The space wants `spec` from now on: what the cluster has to know
+    /// of it is told. `earlier` is the number of the spec before, when
+    /// the two differ in nothing that restarts an instance.
+    pub(crate) fn spec_placed(&mut self, spec: &WantedSpec, earlier: Option<i64>) {
+        if !self.places() {
+            return;
+        }
+        // A new number or a new spec: a claim is worth trying again.
+        self.unplaced_until = 0;
+        if let Some(from) = earlier
+            && from != spec.wanted
+        {
+            self.effects.push(Effect::Place(PlaceCall::Restamp {
+                version: spec.version_id,
+                from,
+                to: spec.wanted,
+            }));
+        }
+        self.declare(spec);
+    }
+
+    /// Tells the minimum of the space's number, when it is not known to
+    /// be told (C126(1)).
+    fn declare(&mut self, spec: &WantedSpec) {
+        let now = (spec.wanted, spec.settings.min_instances);
+        let told = self.declared.is_some_and(|(_, min)| min > 0);
+        if self.declared == Some(now) || (now.1 == 0 && !told) {
+            return;
+        }
+        self.declared = Some(now);
+        self.declare_again = None;
+        self.effects.push(Effect::Place(PlaceCall::Declare {
+            wanted: now.0,
+            min: now.1,
+        }));
+    }
+
+    /// One pass of what placement asks of a space beside its scaler.
+    pub(crate) fn advance_places(&mut self, now: u64) {
+        if !self.places() || self.removed {
+            return;
+        }
+        if self.declare_again.is_some_and(|at| now >= at)
+            && let Some(spec) = self.current.clone()
+        {
+            self.declare(&spec);
+        }
+    }
+
+    /// Moves the instances whose number is behind the spec's, when the
+    /// spec is the one they were started from. True when a call was
+    /// asked for.
+    fn restamp_behind(&mut self) -> bool {
+        let Some(spec) = self.current.clone() else {
+            return false;
+        };
+        let mut behind: Vec<i64> = self
+            .instances
+            .values()
+            .filter(|i| i.generation == self.generation && i.version_id == spec.version_id)
+            .filter_map(|i| match i.place {
+                Place::Held(wanted) if wanted != spec.wanted => Some(wanted),
+                _ => None,
+            })
+            .collect();
+        behind.sort_unstable();
+        behind.dedup();
+        for from in &behind {
+            self.effects.push(Effect::Place(PlaceCall::Restamp {
+                version: spec.version_id,
+                from: *from,
+                to: spec.wanted,
+            }));
+        }
+        !behind.is_empty()
+    }
+
+    /// The place of an instance that ended is given back.
+    pub(crate) fn give_back(&mut self, id: &InstanceId, version: VersionId, place: Place) {
+        let Place::Held(wanted) = place else {
+            return;
+        };
+        if self.shrinking.as_ref() == Some(id) {
+            // The question whether it may be stopped is under way, and
+            // may subtract its place: its answer decides.
+            self.shrunk_gone = true;
+            return;
+        }
+        self.effects
+            .push(Effect::Place(PlaceCall::GiveBack { version, wanted }));
+    }
+
+    /// Asks whether the idle instance `id` may be stopped. False when it
+    /// has no place to ask about: it is drained as without a
+    /// `Placement`.
+    pub(crate) fn ask_to_shrink(&mut self, id: &InstanceId, min: u32) -> bool {
+        let Some(instance) = self.instances.get(id) else {
+            return true;
+        };
+        let Place::Held(wanted) = instance.place else {
+            return false;
+        };
+        self.shrinking = Some(id.clone());
+        self.shrunk_gone = false;
+        self.effects.push(Effect::Place(PlaceCall::Shrink {
+            instance: id.clone(),
+            version: instance.version_id,
+            wanted,
+            min,
+        }));
+        true
+    }
+
+    /// The start for the minimum, when the space was told to be short
+    /// and the wait is over.
+    pub(crate) fn start_for_minimum(&mut self, spec: &Arc<WantedSpec>, have: u64, now: u64) {
+        let Some(short) = self.short else {
+            return;
+        };
+        if short.wanted != spec.wanted {
+            self.short = None;
+            return;
+        }
+        if now < short.due {
+            return;
+        }
+        self.short = None;
+        let s = &spec.settings;
+        // At its host limit the node asks for nothing: another node
+        // adds the instance.
+        if have >= u64::from(s.max_instances)
+            || !self.ctx.try_reserve(&spec.backend, s.memory.as_bytes())
+        {
+            return;
+        }
+        self.start_instance_as(
+            spec,
+            self.generation,
+            Role::Normal,
+            None,
+            ClaimReason::Minimum,
+            now,
+        );
+    }
+
+    /// How long until the wait before a start for the minimum is over.
+    pub(crate) fn place_wake(&self) -> Option<Duration> {
+        let now = self.ctx.clock.now();
+        let at = [
+            self.short.map(|short| short.due),
+            self.declare_again,
+            (self.unplaced_until > now).then_some(self.unplaced_until),
+        ];
+        at.into_iter()
+            .flatten()
+            .min()
+            .map(|at| Duration::from_millis(at.saturating_sub(now)))
+    }
+}

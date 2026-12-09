@@ -149,6 +149,15 @@ impl SpaceCore {
                 ),
             );
         }
+        if self.place_paused(self.ctx.clock.now()) {
+            // A start got no place among the nodes of the cluster, or
+            // the question was not answered: as a host without room.
+            return self.refusal(
+                ErrorCode::NodeAtCapacity,
+                "the space has no place for one more instance on the nodes of the cluster; \
+                 try again later",
+            );
+        }
         if self.node_blocked || (below_max && !self.can_grow()) {
             self.refusal(
                 ErrorCode::NodeAtCapacity,

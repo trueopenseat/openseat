@@ -12,6 +12,9 @@ pub mod metrics;
 pub mod request_id;
 mod setup;
 
-pub use logtail::{LineAttributes, LineSink, LogLine, LogTail, LogTailConfig, StartAt, TailStats};
+pub use logtail::{
+    Guard as LogTailGuard, LineAttributes, LineSink, LogLine, LogTail, LogTailConfig, StartAt,
+    TailStats,
+};
 pub use metrics::{DropCounts, Metrics, Signal};
 pub use setup::{SetupError, Telemetry, TelemetryConfig, build, init};

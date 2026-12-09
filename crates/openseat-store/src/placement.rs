@@ -1,0 +1,305 @@
+//! The rules of placement (stage 5, piece 5.2c1; C84, C99, C111, C126):
+//! what a claim, a scaling down and a comparison decide from the rows
+//! read under the lock of the space's row. Both databases read the rows
+//! and write what is decided here, so that both decide alike.
+
+use crate::model::{ClaimReason, Claimed, MemberState, NodeId, PlaceClaim};
+
+/// The space's row of `space_placement`, as far as the rules read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Row {
+    pub wanted: i64,
+    pub minimum: i64,
+}
+
+/// One counted entry of the space: of a member that is `joining`,
+/// `active` or `draining`, or left as `stopped_running` and is not
+/// cleaned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Held {
+    pub owner: String,
+    pub version: String,
+    pub wanted: i64,
+    pub count: i64,
+    /// The owner is `draining`: its instances do not count towards the
+    /// minimum, so that others replace them before it stops them.
+    pub draining: bool,
+}
+
+/// What a decision reads under the lock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Facts {
+    /// `None` for a space that does not exist.
+    pub row: Option<Row>,
+    /// The state of the member that asks; `None` when it has no row.
+    pub standing: Option<MemberState>,
+    pub held: Vec<Held>,
+    /// The counted member that has the claiming user's own instance.
+    pub bound: Option<String>,
+}
+
+impl Facts {
+    /// The instances started for the number `wanted`.
+    fn at(&self, wanted: i64) -> i64 {
+        self.held
+            .iter()
+            .filter(|held| held.wanted == wanted)
+            .map(|held| held.count)
+            .sum()
+    }
+
+    /// As [`Facts::at`], of the members that are not `draining`: what the
+    /// minimum is asked of.
+    fn staying_at(&self, wanted: i64) -> i64 {
+        self.held
+            .iter()
+            .filter(|held| held.wanted == wanted && !held.draining)
+            .map(|held| held.count)
+            .sum()
+    }
+
+    fn all(&self) -> i64 {
+        self.held.iter().map(|held| held.count).sum()
+    }
+
+    /// What `node` has of `version`, started for `wanted`.
+    pub(crate) fn own(&self, node: &str, version: &str, wanted: i64) -> i64 {
+        self.held
+            .iter()
+            .filter(|held| held.owner == node && held.version == version && held.wanted == wanted)
+            .map(|held| held.count)
+            .sum()
+    }
+
+    /// Whether the member that asks may hold places.
+    fn may_hold(&self) -> bool {
+        matches!(
+            self.standing,
+            Some(MemberState::Joining | MemberState::Active | MemberState::Draining)
+        )
+    }
+}
+
+/// What a claim or a scaling down decided.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Verdict<A> {
+    pub answer: A,
+    /// The minimum to write into the row, when it differs.
+    pub minimum: Option<i64>,
+}
+
+/// The minimum a call whose number is the row's writes, when it differs.
+fn minimum_to_write(row: Row, wanted: i64, min: u32) -> Option<i64> {
+    (wanted == row.wanted && row.minimum != i64::from(min)).then_some(i64::from(min))
+}
+
+/// Decides a claim. The entry is added only for [`Claimed::Yes`].
+pub(crate) fn claim(facts: &Facts, claim: &PlaceClaim) -> Verdict<Claimed> {
+    let refused = |answer| Verdict {
+        answer,
+        minimum: None,
+    };
+    let Some(row) = facts.row else {
+        return refused(Claimed::Full);
+    };
+    if claim.wanted != row.wanted {
+        return refused(Claimed::Stale { wanted: row.wanted });
+    }
+    let minimum = minimum_to_write(row, claim.wanted, claim.limits.min);
+    let answered = |answer| Verdict { answer, minimum };
+    if !facts.may_hold() {
+        return answered(Claimed::Full);
+    }
+    if let Some(other) = &facts.bound
+        && other != claim.node.as_str()
+    {
+        return answered(Claimed::UserElsewhere(NodeId(other.clone())));
+    }
+    let max = i64::from(claim.limits.max);
+    let min = i64::from(claim.limits.min);
+    let within_twice = facts.all() < max.saturating_mul(2);
+    let within_max = facts.at(row.wanted) < max;
+    let room = match claim.reason {
+        ClaimReason::Candidate => within_twice,
+        ClaimReason::Demand => within_twice && within_max,
+        ClaimReason::Minimum => {
+            within_twice
+                && within_max
+                && facts.standing != Some(MemberState::Draining)
+                && facts.staying_at(row.wanted) < min
+        }
+    };
+    answered(if room { Claimed::Yes } else { Claimed::Full })
+}
+
+/// What a scaling down does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shrunk {
+    /// One is subtracted from the entry.
+    Subtract,
+    /// The node has no such entry: nothing to subtract, and nothing
+    /// keeps the instance.
+    Nothing,
+    /// The minimum keeps the instance.
+    Refused,
+}
+
+/// Decides whether `node` may give up one instance of `version`, started
+/// for `wanted`, to scale down.
+pub(crate) fn shrink(
+    facts: &Facts,
+    node: &str,
+    version: &str,
+    wanted: i64,
+    min: u32,
+) -> Verdict<Shrunk> {
+    let Some(row) = facts.row else {
+        return Verdict {
+            answer: Shrunk::Nothing,
+            minimum: None,
+        };
+    };
+    let minimum = minimum_to_write(row, wanted, min);
+    let answered = |answer| Verdict { answer, minimum };
+    if facts.own(node, version, wanted) < 1 {
+        return answered(Shrunk::Nothing);
+    }
+    // An entry that is not current is of instances being replaced, and a
+    // draining member's count for no minimum.
+    let counts = wanted == row.wanted && facts.standing != Some(MemberState::Draining);
+    if counts && facts.staying_at(row.wanted) - 1 < i64::from(min) {
+        return answered(Shrunk::Refused);
+    }
+    answered(Shrunk::Subtract)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::PlaceLimits;
+    use openseat_types::id::{SpaceId, VersionId};
+
+    fn held(owner: &str, wanted: i64, count: i64, draining: bool) -> Held {
+        Held {
+            owner: owner.to_owned(),
+            version: "v".to_owned(),
+            wanted,
+            count,
+            draining,
+        }
+    }
+
+    fn facts(wanted: i64, held: Vec<Held>) -> Facts {
+        Facts {
+            row: Some(Row { wanted, minimum: 0 }),
+            standing: Some(MemberState::Active),
+            held,
+            bound: None,
+        }
+    }
+
+    fn asked(wanted: i64, max: u32, min: u32, reason: ClaimReason) -> PlaceClaim {
+        PlaceClaim {
+            node: NodeId("a".to_owned()),
+            space: SpaceId::new(),
+            version: VersionId::new(),
+            wanted,
+            limits: PlaceLimits { max, min },
+            reason,
+            user: None,
+        }
+    }
+
+    #[test]
+    fn the_maximum_is_of_current_entries_and_twice_it_of_all() {
+        let full = facts(3, vec![held("a", 3, 2, false), held("b", 3, 2, false)]);
+        let demand = asked(3, 4, 0, ClaimReason::Demand);
+        assert_eq!(claim(&full, &demand).answer, Claimed::Full);
+        // A candidate is held to twice the maximum only.
+        let candidate = asked(3, 4, 0, ClaimReason::Candidate);
+        assert_eq!(claim(&full, &candidate).answer, Claimed::Yes);
+        // Entries of an earlier number are being replaced: they do not
+        // count against the maximum, and do count against twice it.
+        let replacing = facts(3, vec![held("a", 2, 4, false), held("b", 3, 3, false)]);
+        assert_eq!(claim(&replacing, &demand).answer, Claimed::Yes);
+        let twice = facts(3, vec![held("a", 2, 5, false), held("b", 3, 3, false)]);
+        assert_eq!(claim(&twice, &demand).answer, Claimed::Full);
+        assert_eq!(claim(&twice, &candidate).answer, Claimed::Full);
+    }
+
+    #[test]
+    fn a_number_that_is_not_the_row_s_is_stale_and_writes_nothing() {
+        let now = facts(3, Vec::new());
+        for behind in [2, 4] {
+            let verdict = claim(&now, &asked(behind, 4, 1, ClaimReason::Demand));
+            assert_eq!(verdict.answer, Claimed::Stale { wanted: 3 });
+            assert_eq!(verdict.minimum, None);
+        }
+        let verdict = claim(&now, &asked(3, 4, 1, ClaimReason::Demand));
+        assert_eq!((verdict.answer, verdict.minimum), (Claimed::Yes, Some(1)));
+    }
+
+    #[test]
+    fn a_claim_for_the_minimum_is_refused_once_the_minimum_is_met() {
+        let minimum = asked(1, 4, 2, ClaimReason::Minimum);
+        let one = facts(1, vec![held("b", 1, 1, false)]);
+        assert_eq!(claim(&one, &minimum).answer, Claimed::Yes);
+        let two = facts(1, vec![held("b", 1, 1, false), held("c", 1, 1, false)]);
+        assert_eq!(claim(&two, &minimum).answer, Claimed::Full);
+        // A draining member's instances do not count towards it.
+        let leaving = facts(1, vec![held("b", 1, 1, false), held("c", 1, 1, true)]);
+        assert_eq!(claim(&leaving, &minimum).answer, Claimed::Yes);
+        // A draining member adds none for it.
+        let mut draining = one.clone();
+        draining.standing = Some(MemberState::Draining);
+        assert_eq!(claim(&draining, &minimum).answer, Claimed::Full);
+        let demand = asked(1, 4, 2, ClaimReason::Demand);
+        assert_eq!(claim(&draining, &demand).answer, Claimed::Yes);
+    }
+
+    #[test]
+    fn an_ended_member_and_a_space_that_is_gone_get_no_place() {
+        let demand = asked(0, 4, 0, ClaimReason::Demand);
+        for standing in [None, Some(MemberState::Gone), Some(MemberState::Left)] {
+            let mut ended = facts(0, Vec::new());
+            ended.standing = standing;
+            assert_eq!(claim(&ended, &demand).answer, Claimed::Full);
+        }
+        let mut gone = facts(0, Vec::new());
+        gone.row = None;
+        assert_eq!(claim(&gone, &demand).answer, Claimed::Full);
+    }
+
+    #[test]
+    fn a_user_s_instance_on_another_member_is_answered() {
+        let mut elsewhere = facts(0, Vec::new());
+        elsewhere.bound = Some("b".to_owned());
+        let demand = asked(0, 4, 0, ClaimReason::Demand);
+        assert_eq!(
+            claim(&elsewhere, &demand).answer,
+            Claimed::UserElsewhere(NodeId("b".to_owned()))
+        );
+        elsewhere.bound = Some("a".to_owned());
+        assert_eq!(claim(&elsewhere, &demand).answer, Claimed::Yes);
+    }
+
+    #[test]
+    fn scaling_down_stops_at_the_minimum() {
+        let two = facts(1, vec![held("a", 1, 1, false), held("b", 1, 1, false)]);
+        assert_eq!(shrink(&two, "a", "v", 1, 1).answer, Shrunk::Subtract);
+        let one = facts(1, vec![held("a", 1, 1, false)]);
+        assert_eq!(shrink(&one, "a", "v", 1, 1).answer, Shrunk::Refused);
+        assert_eq!(shrink(&one, "a", "v", 1, 0).answer, Shrunk::Subtract);
+        assert_eq!(shrink(&one, "b", "v", 1, 1).answer, Shrunk::Nothing);
+        // An entry of an earlier number is being replaced.
+        let old = facts(2, vec![held("a", 1, 1, false)]);
+        assert_eq!(shrink(&old, "a", "v", 1, 1).answer, Shrunk::Subtract);
+        // A draining member's entry counts for no minimum.
+        let mut draining = facts(1, vec![held("a", 1, 1, true)]);
+        draining.standing = Some(MemberState::Draining);
+        assert_eq!(shrink(&draining, "a", "v", 1, 1).answer, Shrunk::Subtract);
+        // The minimum is written by a call whose number is the row's.
+        assert_eq!(shrink(&one, "a", "v", 1, 1).minimum, Some(1));
+        assert_eq!(shrink(&old, "a", "v", 1, 1).minimum, None);
+    }
+}

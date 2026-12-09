@@ -45,7 +45,7 @@ pub async fn deployment_out(
     space: &SpaceName,
 ) -> ApiResult<Deployment> {
     let state = state_out(deployment.state);
-    let error = app.deployer.deployment_error(&deployment);
+    let error = app.deployer.error_of(&deployment).await;
     let stored = match deployment.version_id {
         Some(id) => app.store.version(id).await?,
         None => None,
