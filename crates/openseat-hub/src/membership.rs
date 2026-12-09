@@ -686,13 +686,18 @@ impl Membership {
         );
         let node_timeout = config.cluster.node_timeout.as_std();
         let wait = wait_of(config.cluster.run_grace.as_std());
-        let fingerprints = own_fingerprints(config, &facts.platform).await?;
+        // The join comes first, as before this piece (C121(1)): a start
+        // whose keys cannot be read joins, ends what the earlier member
+        // left, and is then refused by the start itself, which reads the
+        // keys; the next start writes what the join ended. The keys for
+        // the fingerprint are read after the join.
+        let none = BTreeMap::new();
         let (hold, case) = join_as(
             store,
             Own {
                 name: &facts.name,
                 platform: &facts.platform,
-                fingerprints: &fingerprints,
+                fingerprints: &none,
             },
             &mark,
             node_timeout,
@@ -701,6 +706,7 @@ impl Membership {
         )
         .await
         .map_err(|refusal| refusal.text())?;
+        let fingerprints = recorded_fingerprints(store, config, &facts.platform, hold.id()).await;
         facts.lock.note(Some(hold.id()));
         // A Hub whose store is closed has stopped: a Hub built after it
         // in this process may take the lock over.
@@ -1594,6 +1600,46 @@ async fn own_fingerprints(
     })
     .await
     .map_err(|_| "the keys directory and the data directory did not answer".to_owned())?
+}
+
+/// What this node records for the likeness of §6, after its join: what
+/// [`own_fingerprints`] finds, written into the member's row. A node
+/// whose keys or data directory cannot be read records nothing, and
+/// says so: the start itself refuses such a node (C121(1)), and a
+/// member that records nothing is not compared with the others
+/// (C136(2)).
+async fn recorded_fingerprints(
+    store: &HubStore,
+    config: &HubConfig,
+    platform: &str,
+    id: &NodeId,
+) -> BTreeMap<String, String> {
+    let found = match own_fingerprints(config, platform).await {
+        Ok(found) => found,
+        Err(why) => {
+            tracing::warn!(
+                "this node records no fingerprints for the likeness of the nodes: {why}"
+            );
+            return BTreeMap::new();
+        }
+    };
+    match store.record_member_fingerprints(id, &found).await {
+        Ok(true) => found,
+        Ok(false) => {
+            tracing::warn!(
+                "this node's row ended before its fingerprints were recorded: it records none \
+                 for the likeness of the nodes"
+            );
+            BTreeMap::new()
+        }
+        Err(e) => {
+            tracing::warn!(
+                "this node's fingerprints could not be recorded: {e}; it records none for the \
+                 likeness of the nodes"
+            );
+            BTreeMap::new()
+        }
+    }
 }
 
 /// What a node says of itself when it joins.

@@ -340,6 +340,52 @@ pub async fn one_member_from_join_to_leave<S: Store>(store: &S) {
     assert!(!store.leave_member(&nobody, true).await.unwrap());
 }
 
+/// What a member says of its likeness is recorded after its join, while
+/// its row is not ended; an ended row, and a row that is not there, are
+/// left as they are.
+pub async fn fingerprints_are_recorded_after_the_join<S: Store>(store: &S) {
+    let Joined::Member(member) = store
+        .join_member(&new_member("alpha"), &rule())
+        .await
+        .unwrap()
+    else {
+        panic!("the first member joins");
+    };
+    let found = BTreeMap::from([("data_dir".to_owned(), "sha256:dddd".to_owned())]);
+    assert!(
+        store
+            .record_member_fingerprints(&member.id, &found)
+            .await
+            .unwrap()
+    );
+    assert_eq!(stored(store, &member.id).await.fingerprints, found);
+    // Again, with other values: the last ones are kept.
+    let again = BTreeMap::from([("data_dir".to_owned(), "sha256:eeee".to_owned())]);
+    assert!(
+        store
+            .record_member_fingerprints(&member.id, &again)
+            .await
+            .unwrap()
+    );
+    assert_eq!(stored(store, &member.id).await.fingerprints, again);
+    // A row that is ended keeps what it had.
+    assert!(store.leave_member(&member.id, false).await.unwrap());
+    assert!(
+        !store
+            .record_member_fingerprints(&member.id, &found)
+            .await
+            .unwrap()
+    );
+    assert_eq!(stored(store, &member.id).await.fingerprints, again);
+    // A member that does not exist.
+    assert!(
+        !store
+            .record_member_fingerprints(&NodeId::new(), &found)
+            .await
+            .unwrap()
+    );
+}
+
 /// A host mark whose numbers are above the largest signed integer is
 /// stored and read back equal.
 pub async fn a_host_mark_above_the_signed_range<S: Store>(store: &S) {

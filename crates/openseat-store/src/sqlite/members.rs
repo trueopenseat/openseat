@@ -135,6 +135,11 @@ const WITNESS: &str = "UPDATE nodes SET seen_by = ?2
 
 const LIVE_STATE: &str = "SELECT state FROM nodes WHERE id = ?1 AND ended_at IS NULL";
 
+/// What a member says of its likeness, after its join: `$1` the member,
+/// `$2` the fingerprints as JSON.
+const RECORD_FINGERPRINTS: &str = "UPDATE nodes SET fingerprints = ?2
+    WHERE id = ?1 AND ended_at IS NULL";
+
 /// The heartbeat: the row is made if the member has none.
 const BEAT: &str = "INSERT INTO node_beats (node_id, beat_at, published)
     VALUES (?1, ?2, ?3)
@@ -731,6 +736,23 @@ impl MemberRepo for SqliteStore {
         )
         .await?;
         Ok(seen == 1)
+    }
+
+    async fn record_member_fingerprints(
+        &self,
+        id: &NodeId,
+        fingerprints: &BTreeMap<String, String>,
+    ) -> StoreResult<bool> {
+        let fingerprints = serde_json::to_string(fingerprints)
+            .map_err(|_| StoreError::Invalid("the fingerprints cannot be written as JSON"))?;
+        let written = execute(
+            q(RECORD_FINGERPRINTS)
+                .bind(id.as_str().to_owned())
+                .bind(fingerprints),
+            &self.writer,
+        )
+        .await?;
+        Ok(written == 1)
     }
 
     async fn beat(&self, id: &NodeId, published: Option<&str>) -> StoreResult<Beaten> {
