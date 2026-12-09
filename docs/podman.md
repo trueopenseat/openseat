@@ -1472,9 +1472,17 @@ such error names a path of the host (C157(1), C159(1)). The rule is
 applied once, where the answer of a step leaves the `podman` kind:
 where the error named a path, the owner reads `(a path on the host;
 the Hub's log names it)` in its place, and the Hub's log has the
-message with the path. This holds for every step of a move: the look
-at the space's data, the hand-over, the take, the count of the data and
-the look at the room. `openseat-hub check` names the path of a note
+message with the path, and the detail as it was where a path stood in
+it. This holds for every step of a move: the look at the space's data,
+the hand-over, the take, the count of the data and the look at the
+room, and the preparation and the removal of a space's data where a
+move asks for them (C160(1)). Asked for by a deployment, a run or a
+deletion that is no move, the preparation and the removal answer as
+before. A directory of the host is taken out only where a path begins:
+a relative name of the owner's, such as `docs/data/x.csv`, stays whole
+also when `/data` is a directory of the host. An address `unix://` or
+`file://` with a path of the host is taken out whole, and `~/` begins
+a path (C160(2)). `openseat-hub check` names the path of a note
 that cannot be read. These refusals, and a keep tag that
 cannot be added (C141(1)), come before anything is made, and say so
 (C147(1)): the Hub tries such a run again under the job's `retries`,

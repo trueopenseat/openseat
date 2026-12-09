@@ -9995,3 +9995,48 @@ only change of behaviour is the refusal below.
   which start wrote the end; a late success whose line says the
   database was out of reach; the owed ends of a node that was renamed.
 
+### Stage 4, C160: a move's preparation and removal pass the rule; a root only where a path begins
+
+- Two more ways out of a move are closed (C160(1)). A move also
+  prepares a space's data on its target and removes what an earlier
+  move left there. Those two operations of the `podman` kind did not
+  pass the rule of C159(1), and the first one's message goes into the
+  deployment's log. `Backend::move_refusal` is what the error of
+  `prepare_space` or `remove_space` says where a move asked for the
+  operation. On `podman` it applies the rule of a move's refusals; the
+  other kinds give the error back. `Backends::prepare_space_for_move`
+  and `Backends::remove_space_for_move` call it, and the deployer uses
+  them at its three places in a move: the preparation of an empty
+  target, the preparation at the activation of a move's deployment,
+  and the removal of what an earlier move left on the target.
+- What was chosen, and why: the two operations also serve a
+  deployment that is no move, a run and a deletion, and the removal of
+  what a move left on its source, which an operator reads in `admin
+  status`. Those answers are not changed: only an error that a move
+  asked for passes the rule. The method has no default, as no
+  operation of a backend has, so an implementation that wraps another
+  must state it.
+- A directory of the host is replaced only where a path begins
+  (C160(2)). A short data directory such as `/data` was replaced inside
+  a relative name of the owner's (`docs/data/x.csv`), and an address
+  `unix://` kept a mark and the rest of the path. The rule now looks at
+  each place where a path can begin: a known directory there, `~/`, or
+  the slashes of an absolute path. An address `unix://` or `file://`
+  in front of one is replaced whole. The rule no longer puts a mark
+  into the text, so none can be left in a message.
+- The Hub's log gets the detail of the error as it was, not only the
+  message, where a path stood in the detail (C160(3)).
+- Tests: the unit test of the rule has the texts of C160(2), among
+  them `docs/data/x.csv` with the directory `/data`, the two schemes,
+  `~/`, a relative directory that is a common word, and a check that
+  nothing but the text and the placeholder comes out; the test over
+  every refusal of a move covers the preparation and the removal, each
+  with a path before and none after, and the same kind of error; the
+  deployer's tests see that a move's preparation and removal passed
+  the backend's rule and that a deletion's removal did not.
+- `docs/podman.md` says the seven steps and the rule of a path's start.
+- Left (C160(4)): the same move on the `systemd` kind still names host
+  paths; the two orderings the sweep's tests rely on. Also left: the
+  keys of an error's detail; `file://` with a host name before the
+  path; the busy answer's original is logged at level info only.
+
