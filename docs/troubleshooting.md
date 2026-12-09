@@ -1198,6 +1198,19 @@ ran may still run until then. The message says how long is left. Wait,
 or start the Hub again on its host and stop it in an orderly way: then
 no command waits.
 
+On PostgreSQL these commands count every node of the database. A node
+whose heartbeat is younger than `cluster.node_timeout` is named: stop
+its Hub. A node whose heartbeat stopped, because it was killed, powered
+off or cut off, may still serve sessions and run jobs where nobody can
+see it; the command waits for it `cluster.run_grace`, plus 10 seconds,
+plus a tenth of `cluster.run_grace` or 30 seconds, whichever is longer,
+after its last heartbeat, and the message says how many seconds are
+left ("… s more must pass"). The operator makes sure the node's Hub
+does not run, waits that long and runs the command again. A node
+stopped cleanly while its jobs went on does not keep the command out;
+the command names those runs on its standard error and leaves them
+running. See [cluster.md](./cluster.md#commands-that-need-the-database-alone).
+
 A Hub on PostgreSQL that must settle a pending `database_moved` of a copy
 back to SQLite refuses with this code, and says that the copy still runs,
 while a process holds the lock at the SQLite database's place: the copy
@@ -1248,6 +1261,10 @@ Hub started another way needs the directory made for its user, or
 `node.runtime_dir` set to a directory on this machine that its user can
 write.
 
+A runtime directory inside a data directory that several nodes use is
+refused with [`node.filesystem`](#nodefilesystem), check `runtime
+directory`.
+
 ### `node.mismatch`
 
 HTTP none. Fault: operator.
@@ -1261,9 +1278,42 @@ behind, install a newer release.
 
 HTTP none. Fault: operator.
 
-The code for a node whose shared data directory is not what the other
-nodes see. It belongs to serving one database from several nodes, which
-is not in this release: no Hub of this release gives it.
+A Hub on PostgreSQL refused to become an active member because a check
+of its data directory failed. The message names the check in brackets
+and says what was found:
+
+*   `mount options`: the data directory is on a network file system
+    mounted with `soft` or `softerr`, with `nolock`, with `local_lock`
+    other than `none`, or read-only. Mount it with `hard`, with working
+    locks, and writable.
+*   `sockets`: the instances' sockets would be on the data directory's
+    network file system. Keep the runtime directory on the node's own
+    machine.
+*   `runtime directory`: the directory of the lock `member.lock` is
+    inside the data directory, and the data directory is a network
+    mount or a node of another name uses it. Set
+    [`node.runtime_dir`](./configuration.md#node) on each node to a
+    directory on its own machine.
+*   `write and sync`: a file could not be written and synced under
+    `members/` in the data directory, or the directory did not answer
+    within 5 s.
+*   `member's file`: the file `members/<id>` of the oldest active member
+    is not in this node's data directory, or holds something else. This
+    node does not mount the directory that the other nodes use.
+*   `root is root`: a change of a file's owner was refused: the storage
+    maps root to another user, and cannot be used. This release does
+    not make the trial yet, so no Hub of it gives this check.
+*   `not seen by another member`: no active member has read this node's
+    file in its own data directory after 15 s. The node keeps waiting
+    and becomes active when it is seen. Its data directory is not the
+    one the other nodes use (a copy, a replica, another export), or the
+    other nodes' directory does not answer.
+
+After any of the others the Hub has stopped. Its row stays `joining`
+and `openseat admin nodes` shows the message with it. Put the cause
+right and start the Hub again. `openseat-hub check` makes the same
+checks without starting anything. See
+[cluster.md](./cluster.md#the-data-directory-of-a-member).
 
 ### `node.session_elsewhere`
 
@@ -1434,6 +1484,14 @@ A build of the Hub made without the feature `postgres` refuses
 copy` given two configurations of the same database kind.
 
 ## Integrations and Git sources
+
+The same code refuses a Hub on SQLite whose database file is on a
+network file system mounted with `nolock`, or with `local_lock` other
+than `none`. Such a mount keeps locks on each machine alone, so a
+second Hub on another machine could open the same file and destroy the
+database. Keep the data directory on a local disk, mount it with
+working locks, or use PostgreSQL. On any other network mount the Hub
+starts and warns; `openseat-hub check` reports both as a problem.
 
 ### `integration.not_found`
 

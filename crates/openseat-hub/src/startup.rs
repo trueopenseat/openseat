@@ -1332,16 +1332,16 @@ pub async fn recover(app: &App) -> Result<(), String> {
     }
     // The deployments that this start's join ended in the database with
     // the member that drove them get the rest of their end here: the
-    // recovery below finds them finished (C120(3)).
+    // recovery below finds them finished (C120(3)). The join's answer is
+    // a help only: the recovery asks the logs for every end that is still
+    // owed, so a start that was refused or killed after its join loses
+    // none (C121(1)). An end that cannot be written does not end the
+    // start.
     let ended = match app.holding.member() {
         Some(member) => member.take_ended_deployments(),
         None => Vec::new(),
     };
-    let ended = app
-        .deployer
-        .write_ends(&ended)
-        .await
-        .map_err(|e| format!("cleaning up after the last run failed: {}", e.message))?;
+    let ended = app.deployer.write_ends(&ended).await;
     let report = app
         .deployer
         .recover()
@@ -1349,11 +1349,12 @@ pub async fn recover(app: &App) -> Result<(), String> {
         .map_err(|e| format!("cleaning up after the last run failed: {}", e.message))?;
     if !ended.is_empty()
         || !report.deployments.is_empty()
+        || !report.ends.is_empty()
         || report.changes > 0
         || report.environments > 0
     {
         tracing::warn!(
-            deployments = ended.len() + report.deployments.len(),
+            deployments = ended.len() + report.deployments.len() + report.ends.len(),
             changes = report.changes,
             environments = report.environments,
             temp_dirs = report.temp_dirs,
@@ -1403,6 +1404,7 @@ pub async fn recover(app: &App) -> Result<(), String> {
     app.deployer.start_scheduler();
     app.deployer.start_outbox();
     app.deployer.start_follower();
+    start_janitor(app).await;
     let specs = app
         .deployer
         .wanted_specs()
@@ -1463,6 +1465,38 @@ pub async fn recover(app: &App) -> Result<(), String> {
         )
     })?;
     Ok(())
+}
+
+/// What a member does for the cluster beside its own work (stage 5,
+/// piece 5.2a3). A start that found earlier rows of its node ended while
+/// the host lived takes back what they still run, the oldest first
+/// (C100); until piece 5.2d1 that is a call that moves nothing. Then, on
+/// PostgreSQL, the janitor starts, with the times of `[cluster]`. On
+/// SQLite there is no janitor: the one Hub's join cleans every other row
+/// (C106).
+async fn start_janitor(app: &App) {
+    let Some(member) = app.holding.member() else {
+        return;
+    };
+    for earlier in member.takes_back() {
+        let back = app.deployer.take_back_member(earlier.as_str()).await;
+        tracing::info!(
+            kept = back.kept.len(),
+            stopped = back.stopped.len(),
+            "what the earlier member `{earlier}` of this node still runs was taken back"
+        );
+    }
+    if member.kind() == openseat_store::DatabaseKind::Postgres {
+        let view: Arc<dyn openseat_deploy::janitor::MemberView> = member.clone();
+        openseat_deploy::janitor::start(
+            &app.deployer,
+            view,
+            openseat_deploy::janitor::Times {
+                node_timeout: app.config.cluster.node_timeout.as_std(),
+                run_grace: app.config.cluster.run_grace.as_std(),
+            },
+        );
+    }
 }
 
 /// Binds the Hub socket of every run the store says is running. Returns
@@ -1614,6 +1648,17 @@ pub async fn heal_held(app: &App) {
         return;
     }
     let _healed = app.backends.heal_held().await;
+}
+
+/// Starts what watches this node's data directory (stage 5, piece
+/// 5.2b1): the task that finds the directory stuck, tries a small read
+/// while it is, and reads what the other members publish for `/ready`.
+/// Not on SQLite. The witness of joining members runs since the join;
+/// the tasks end when the member leaves.
+fn start_shared_tasks(app: &App) {
+    if let Some(member) = app.holding.member() {
+        crate::shared::start_tasks(member);
+    }
 }
 
 pub async fn housekeeping(app: &App) {
@@ -1927,6 +1972,7 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
     })?;
     let server = server(&app);
     let (stop, stopping) = watch::channel(false);
+    start_shared_tasks(&app);
     let cleaner = {
         let app = Arc::clone(&app);
         tokio::spawn(async move {

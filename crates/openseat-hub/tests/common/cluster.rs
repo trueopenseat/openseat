@@ -896,7 +896,19 @@ pub struct Node {
     relay: Arc<Relay>,
     shared: Arc<Shared>,
     state: Mutex<NodeState>,
+    /// Variables for the node's Hub and its operator commands, beside
+    /// the small environment every node gets.
+    env: Mutex<BTreeMap<String, String>>,
 }
+
+/// Names the control file of the stand-in for a file system that
+/// misbehaves, which a Hub built with `cluster-preview` reads
+/// (`openseat_hub::shared::LAYER_VARIABLE`).
+pub const STORAGE_LAYER_VARIABLE: &str = "OPENSEAT_TEST_STORAGE_LAYER";
+
+/// Names a file with more lines for the mount table that a Hub built
+/// with `cluster-preview` reads (`openseat_hub::mounts::GIVEN_VARIABLE`).
+pub const MOUNT_TABLE_VARIABLE: &str = "OPENSEAT_TEST_MOUNTINFO";
 
 /// A client of one node's API.
 pub struct NodeClient {
@@ -1028,7 +1040,61 @@ impl Node {
             relay,
             shared: Arc::clone(shared),
             state: Mutex::new(NodeState::default()),
+            env: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Sets a variable for the node's Hub, from its next start, and for
+    /// its operator commands. Not for a node in a namespace of its own.
+    pub fn set_env(&self, name: &str, value: &str) {
+        assert!(
+            !self.options.pid_namespace,
+            "a node in a namespace gets no variables from the test"
+        );
+        self.env
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_owned(), value.to_owned());
+    }
+
+    fn with_env(&self, command: &mut Command) {
+        for (name, value) in self.env.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            command.env(name, value);
+        }
+    }
+
+    /// Sets what the stand-in layer in front of this node's calls on its
+    /// data directory does (piece 5.2b1, C117(9)): the words of
+    /// `openseat_hub::shared::Layer`, for example `stand_still` or
+    /// `refuse_chown`; none for a directory that answers. The first call
+    /// must come before the node starts; later calls change a running
+    /// node, which reads the words at each call.
+    pub fn storage_layer(&self, words: &[&str]) {
+        let control = self.dir.join("storage-layer");
+        let text: String = words.iter().map(|word| format!("{word}\n")).collect();
+        // Replaced in one step: the Hub never reads half a file.
+        let next = self.dir.join("storage-layer.next");
+        std::fs::write(&next, text).unwrap();
+        std::fs::rename(&next, &control).unwrap();
+        self.set_env(STORAGE_LAYER_VARIABLE, &control.display().to_string());
+    }
+
+    /// Gives this node lines for its mount table, in the form of
+    /// `/proc/self/mountinfo` (piece 5.2b1, C117(9)): they decide for the
+    /// paths below their mount points. Before the node starts.
+    pub fn mount_table(&self, lines: &str) {
+        let file = self.dir.join("mountinfo");
+        std::fs::write(&file, lines).unwrap();
+        self.set_env(MOUNT_TABLE_VARIABLE, &file.display().to_string());
+    }
+
+    /// One line for [`Node::mount_table`]: `fs_type` mounted at `point`
+    /// with the options of the file system `options`.
+    pub fn mount_line(point: &Path, fs_type: &str, options: &str) -> String {
+        format!(
+            "900 1 0:900 / {} rw,relatime - {fs_type} server:/export {options}\n",
+            point.display()
+        )
     }
 
     fn state(&self) -> MutexGuard<'_, NodeState> {
@@ -1101,6 +1167,7 @@ impl Node {
     pub fn operator(&self, args: &[&str]) -> Ran {
         let mut command = self.as_user(&hub_binary());
         command.args(args).arg("--config").arg(self.config_path());
+        self.with_env(&mut command);
         run(command, None)
     }
 
@@ -1147,6 +1214,7 @@ impl Node {
                 }
             };
             command.arg("serve").arg("--config").arg(self.config_path());
+            self.with_env(&mut command);
             command
         };
         let child = command

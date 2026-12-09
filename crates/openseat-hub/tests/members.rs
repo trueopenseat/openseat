@@ -30,11 +30,15 @@ fn nodes(hub: &Hub, token: &str) -> Vec<serde_json::Value> {
     reply.json()["nodes"].as_array().unwrap().clone()
 }
 
-/// The rows without the age of the heartbeat, which moves.
+/// The rows without the age of the heartbeat, which moves, and without
+/// what the member says of its data directory, which is there from its
+/// first heartbeat on (piece 5.2b1).
 fn steady(mut rows: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
     for row in &mut rows {
         if let Some(row) = row.as_object_mut() {
             row.remove("heartbeat_age_ms");
+            row.remove("storage");
+            row.remove("warnings");
         }
     }
     rows
@@ -195,8 +199,10 @@ fn deployments(hub: &Hub, token: &str, space: &str) -> Vec<serde_json::Value> {
 /// have `deployment.failed` for it. After a kill the row is failed with
 /// `deploy.interrupted`: the start's join ends it in the database (on
 /// PostgreSQL when it succeeds the earlier process, on SQLite always),
-/// and the start writes the rest for what the join answered. The space
-/// deploys again after.
+/// and the start writes the rest: for what the join answered, and for
+/// what the logs say is still owed when that answer was lost with a
+/// start that was refused after its join (C121(1)). The space deploys
+/// again after.
 #[test]
 fn a_deployment_cut_by_a_stop_or_a_kill_has_its_event_and_the_end_of_its_log_after_the_start() {
     // A content type whose deployment runs a script of the bundle, which
@@ -245,8 +251,16 @@ fn a_deployment_cut_by_a_stop_or_a_kill_has_its_event_and_the_end_of_its_log_aft
     )
     .unwrap();
     let ended = |state: &str| matches!(state, "succeeded" | "failed" | "cancelled");
-    for killed in [false, true] {
-        let how = if killed { "a kill" } else { "a stop" };
+    // [C121(1)] The third case: after the kill the first start joins,
+    // which ends the deployment in the database, and is then refused
+    // (its keys cannot be read) before its recovery. The start after it
+    // writes the end all the same, once.
+    for (killed, refused) in [(false, false), (true, false), (true, true)] {
+        let how = match (killed, refused) {
+            (false, _) => "a stop",
+            (true, false) => "a kill",
+            (true, true) => "a kill and a refused start",
+        };
         std::fs::write(&held, "").unwrap();
         // The command that asks for the deployment is not waited for: it
         // ends when the deployment does.
@@ -288,6 +302,27 @@ fn a_deployment_cut_by_a_stop_or_a_kill_has_its_event_and_the_end_of_its_log_aft
         let _ = asking.kill();
         let _ = asking.wait();
         std::fs::remove_file(&held).unwrap();
+        if refused {
+            // The keys are read after the join: a file in the place of
+            // their directory refuses the start there.
+            let keys = hub.dir.path().join("keys");
+            let aside = hub.dir.path().join("keys.aside");
+            std::fs::rename(&keys, &aside).unwrap();
+            std::fs::write(&keys, "not a directory").unwrap();
+            let before = hub.log().len();
+            hub.launch();
+            let status = hub
+                .ended_within(Duration::from_secs(120))
+                .unwrap_or_else(|| panic!("the start was not refused:\n{}", hub.log()));
+            assert!(!status.success(), "{}", hub.log());
+            let said = hub.log()[before..].to_owned();
+            assert!(
+                said.contains("cannot be used"),
+                "the start was refused otherwise: {said}"
+            );
+            std::fs::remove_file(&keys).unwrap();
+            std::fs::rename(&aside, &keys).unwrap();
+        }
         hub.start();
         // The row.
         let row = hub
@@ -334,13 +369,41 @@ fn a_deployment_cut_by_a_stop_or_a_kill_has_its_event_and_the_end_of_its_log_aft
         let events = hub
             .api("GET", "/api/v1/spaces/slow/events", Some(&token), None)
             .json();
-        let said = events["items"].as_array().unwrap().iter().any(|event| {
-            event["kind"] == "deployment.failed" && event["detail"]["deployment"] == id.as_str()
-        });
-        assert!(
-            said,
-            "after {how}, no event `deployment.failed` of {id}: {events}"
+        let said = events["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| {
+                event["kind"] == "deployment.failed" && event["detail"]["deployment"] == id.as_str()
+            })
+            .count();
+        assert_eq!(
+            said, 1,
+            "after {how}, not one event `deployment.failed` of {id}: {events}"
         );
+        assert_eq!(
+            kinds.iter().filter(|kind| **kind == "result").count(),
+            1,
+            "after {how}: {log}"
+        );
+        if refused {
+            // One more start: the end is not written again.
+            hub.stop();
+            hub.start();
+            let events = hub
+                .api("GET", "/api/v1/spaces/slow/events", Some(&token), None)
+                .json();
+            let said = events["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|event| {
+                    event["kind"] == "deployment.failed"
+                        && event["detail"]["deployment"] == id.as_str()
+                })
+                .count();
+            assert_eq!(said, 1, "after {how} and one more start: {events}");
+        }
     }
     // The space deploys again.
     hub.cli("admin", Some(&dir), &["deploy"], None).ok();
@@ -655,4 +718,92 @@ fn a_hub_on_sqlite_left_alone_for_a_minute_writes_nothing_for_its_membership() {
         0
     );
     assert_eq!(nodes(&hub, &token), before, "the row is as it was");
+}
+
+/// On PostgreSQL: whether the probe `probe` can take the lease `janitor`
+/// beside the Hub now, which it cannot while a Hub's janitor holds it. A
+/// lease the probe took is given up at once.
+fn janitor_lease_is_free(hub: &Hub) -> bool {
+    use openseat_store::repo::LeaseRepo;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let store = store_of(&hub.config_path()).await;
+        let now = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        let taken = store
+            .acquire_lease("janitor", "probe", 1_000, now)
+            .await
+            .unwrap();
+        if taken.is_some() {
+            store.release_lease("janitor", "probe", now).await.unwrap();
+        }
+        store.close().await;
+        taken.is_some()
+    })
+}
+
+/// On SQLite: how many rows the table `leases` has for `janitor`, read
+/// beside the Hub, which holds the file, on a connection that only reads.
+fn janitor_leases_on_sqlite(hub: &Hub) -> i64 {
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    let config = openseat_types::config::HubConfig::parse(&config).unwrap();
+    let path = openseat_types::paths::Layout::new(&config.server.data_dir, "/tmp").database();
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                use sqlx::Connection;
+                let options = sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&path)
+                    .read_only(true);
+                let mut conn = sqlx::SqliteConnection::connect_with(&options)
+                    .await
+                    .unwrap();
+                let n: i64 =
+                    sqlx::query_scalar("SELECT count(*) FROM leases WHERE name = 'janitor'")
+                        .fetch_one(&mut conn)
+                        .await
+                        .unwrap();
+                let _ = conn.close().await;
+                n
+            })
+    })
+    .join()
+    .unwrap()
+}
+
+/// [5.2a3, C90, C106] On PostgreSQL the Hub's janitor holds the lease
+/// `janitor` once its member is active. On SQLite there is no janitor:
+/// the lease stays free while the Hub serves.
+#[test]
+fn the_janitor_holds_its_lease_on_postgres_and_never_runs_on_sqlite() {
+    let mut hub = Hub::new();
+    admin(&mut hub);
+    if on_postgres() {
+        let started = Instant::now();
+        while janitor_lease_is_free(&hub) {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "no janitor holds its lease: {}",
+                hub.log()
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    } else {
+        for _ in 0..6 {
+            assert_eq!(
+                janitor_leases_on_sqlite(&hub),
+                0,
+                "a janitor runs on SQLite"
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
 }

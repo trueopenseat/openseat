@@ -76,6 +76,127 @@ use std::time::Duration;
 /// The Hub's directory of the notes of moves under way on this kind.
 pub const MOVES_DIR: &str = "podman-moves";
 
+/// What stands in a refusal of a move where it named a path of the host
+/// (C159(1)).
+pub const HOST_PATH: &str = "(a path on the host; the Hub's log names it)";
+
+/// The schemes of an address that names a path of the host. Such an
+/// address is taken out whole, its scheme included (C160(2)).
+const PATH_SCHEMES: [&str; 2] = ["unix://", "file://"];
+
+/// `text` without the paths of the host it names (C157(1), C159(1),
+/// C160(2)): each is replaced by [`HOST_PATH`]. `None` when it names
+/// none.
+///
+/// A path is found only where a path begins: at the start of the text,
+/// or after a character that is neither part of a name nor a `/`. So
+/// the relative name `docs/data/x.csv` stays whole, also when `/data`
+/// is a directory of the host. What begins there is a path of the host
+/// when it is one of these:
+///
+/// *   a directory in `roots` (the Hub's data directory and the like),
+///     also when its name holds a space, with what follows it. A
+///     relative directory counts only when a `/` follows it;
+/// *   `~/` and a name: a path in a home directory;
+/// *   any other absolute path, found by its form: a `/`, or several,
+///     followed by a name;
+/// *   an address `unix://` or `file://` in front of one of these. The
+///     address is replaced whole.
+///
+/// A relative path such as `docs/podman.md` is not a path of the host
+/// and stays, and so does an address of another scheme, such as
+/// `https://example.org/docs`. Nothing but [`HOST_PATH`] is put into
+/// the text: no mark of the replacement can be left in it.
+pub fn without_host_paths(text: &str, roots: &[&Path]) -> Option<String> {
+    let mut roots: Vec<Vec<char>> = roots
+        .iter()
+        .map(|root| root.display().to_string())
+        .map(|root| root.trim_end_matches('/').chars().collect::<Vec<char>>())
+        .filter(|root| !root.is_empty())
+        .collect();
+    roots.sort_by_key(|root| std::cmp::Reverse(root.len()));
+    let in_name = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '~' | '+' | '@');
+    let ends_path = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\'' | '"' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | ':'
+            )
+    };
+    let chars: Vec<char> = text.chars().collect();
+    // How many characters at `at` begin a path of the host, whatever
+    // stands before them: a known directory, `~/`, or the slashes of an
+    // absolute path.
+    let path_at = |at: usize| -> Option<usize> {
+        let rest = chars.get(at..)?;
+        let first = *rest.first()?;
+        for root in &roots {
+            if !rest.starts_with(root) {
+                continue;
+            }
+            let absolute = root[0] == '/';
+            let whole = match rest.get(root.len()) {
+                Some('/') => true,
+                // A relative directory is a path only with what follows.
+                None => absolute,
+                Some(next) => absolute && !in_name(*next),
+            };
+            if whole {
+                return Some(root.len());
+            }
+        }
+        if first == '~' && rest.get(1) == Some(&'/') && rest.get(2).is_some_and(|c| in_name(*c)) {
+            return Some(2);
+        }
+        if first == '/' {
+            let slashes = rest.iter().take_while(|c| **c == '/').count();
+            // `://` is the mark of an address, not the start of a path.
+            let address = slashes > 1 && at > 0 && chars[at - 1] == ':';
+            if !address && rest.get(slashes).is_some_and(|c| in_name(*c)) {
+                return Some(slashes);
+            }
+        }
+        None
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut found = false;
+    let mut at = 0;
+    while at < chars.len() {
+        let begins = at == 0 || !(in_name(chars[at - 1]) || chars[at - 1] == '/');
+        let begun = begins
+            .then(|| {
+                PATH_SCHEMES
+                    .iter()
+                    .find_map(|scheme| {
+                        let scheme: Vec<char> = scheme.chars().collect();
+                        let after = at + scheme.len();
+                        chars[at..]
+                            .starts_with(&scheme)
+                            .then(|| path_at(after).map(|n| after + n))
+                            .flatten()
+                    })
+                    .or_else(|| path_at(at).map(|n| at + n))
+            })
+            .flatten();
+        let Some(mut end) = begun else {
+            out.push(chars[at]);
+            at += 1;
+            continue;
+        };
+        while end < chars.len() && !ends_path(chars[end]) {
+            end += 1;
+        }
+        // The full stop of a sentence is not the path's.
+        while end > at + 1 && chars[end - 1] == '.' {
+            end -= 1;
+        }
+        out.push_str(HOST_PATH);
+        found = true;
+        at = end;
+    }
+    found.then_some(out)
+}
+
 /// What a moved space's data may hold: the limits of maintenance's
 /// archives (`shim maint`'s default).
 pub const MOVE_LIMITS: Limits = Limits {
@@ -386,6 +507,60 @@ pub fn room_in(places: &[(&Path, u64)]) -> std::io::Result<std::result::Result<(
     Ok(Ok(()))
 }
 
+/// A detail of an error without the paths of the host its texts name;
+/// `None` when they name none.
+fn detail_without_host_paths(
+    detail: &serde_json::Value,
+    roots: &[&Path],
+) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    match detail {
+        Value::String(text) => without_host_paths(text, roots).map(Value::String),
+        Value::Array(items) => {
+            let cleaned: Vec<_> = items
+                .iter()
+                .map(|item| detail_without_host_paths(item, roots))
+                .collect();
+            cleaned.iter().any(Option::is_some).then(|| {
+                Value::Array(
+                    cleaned
+                        .into_iter()
+                        .zip(items)
+                        .map(|(cleaned, item)| cleaned.unwrap_or_else(|| item.clone()))
+                        .collect(),
+                )
+            })
+        }
+        Value::Object(fields) => {
+            let cleaned: Vec<_> = fields
+                .iter()
+                .map(|(key, value)| (key, value, detail_without_host_paths(value, roots)))
+                .collect();
+            cleaned.iter().any(|(_, _, c)| c.is_some()).then(|| {
+                Value::Object(
+                    cleaned
+                        .into_iter()
+                        .map(|(key, value, c)| (key.clone(), c.unwrap_or_else(|| value.clone())))
+                        .collect(),
+                )
+            })
+        }
+        _ => None,
+    }
+}
+
+/// What the Hub's log says of a move's refusal whose paths are left out
+/// of what the owner reads (C159(1), C160(3)): the message as it was,
+/// and the detail as it was when `detail_changed` says that a path
+/// stood in it. A path that stood in the detail only is then named in
+/// the log too.
+fn original_for_log(error: &Error, detail_changed: bool) -> String {
+    match &error.detail {
+        Some(detail) if detail_changed => format!("{}; detail: {detail}", error.message),
+        _ => error.message.clone(),
+    }
+}
+
 /// The refusal of a move's operation by the archive's rules, by its kind:
 /// changed nothing, as the operation removed what it had made.
 fn refusal_error(what: &str, refusal: &Refusal) -> Error {
@@ -453,6 +628,81 @@ fn cleaned_up(what: &str, e: &MaintError) -> Error {
 impl PodmanBackend {
     fn moves_data_dir(&self) -> PathBuf {
         self.settings.layout.data_dir().to_path_buf()
+    }
+
+    /// The answer of an operation of a move as it leaves this backend
+    /// (C159(1)): no refusal of a move tells the owner a path of the
+    /// host. The error of a move becomes the failure of a deployment and
+    /// a line of its log, which the space's owner reads. The rule is
+    /// applied here, once, to every error of every operation of a move,
+    /// and not where each error is made: a path in the message or in its
+    /// detail is replaced by [`HOST_PATH`], and the message as it was
+    /// goes to the Hub's log, for the operator, with the detail as it
+    /// was where a path stood in it (C160(3)). What the error is (busy,
+    /// refused, not found) is not changed. The preparation and the
+    /// removal of a space that a move asked for pass it too (C160(1),
+    /// `Backend::move_refusal`).
+    pub(super) fn move_answer<T>(
+        &self,
+        asked: &str,
+        space: Option<SpaceId>,
+        answer: Result<T>,
+    ) -> Result<T> {
+        let mut error = match answer {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        // The directories of the host this kind works in: the Hub's and
+        // the runtime's. A path under none of them is found by its form.
+        let layout = &self.settings.layout;
+        let trees = &self.host.trees;
+        let roots = [
+            layout.data_dir(),
+            layout.run_dir(),
+            trees.data.as_path(),
+            trees.transfer.as_path(),
+            trees.logs.as_path(),
+            trees.run_i.as_path(),
+            trees.run_h.as_path(),
+            trees.run_b.as_path(),
+        ];
+        let message = without_host_paths(&error.message, &roots);
+        let detail = error
+            .detail
+            .as_ref()
+            .and_then(|detail| detail_without_host_paths(detail, &roots));
+        if message.is_none() && detail.is_none() {
+            return Err(error);
+        }
+        let space = space.map(|space| space.to_string()).unwrap_or_default();
+        let busy = matches!(
+            crate::error::Error::of(&error),
+            Some(crate::error::Error::Busy(_))
+        );
+        // The error as it was, for the operator: the message, and the
+        // detail too where a path stood in it (C160(3)).
+        let original = original_for_log(&error, detail.is_some());
+        if busy {
+            // Asked again every few seconds: not a warning each time.
+            tracing::info!(
+                backend = %self.settings.name,
+                space = %space,
+                "{asked} is busy; the paths are left out of what the owner reads: {original}"
+            );
+        } else {
+            tracing::warn!(
+                backend = %self.settings.name,
+                space = %space,
+                "{asked} failed; the paths are left out of what the owner reads: {original}"
+            );
+        }
+        if let Some(message) = message {
+            error.message = message;
+        }
+        if detail.is_some() {
+            error.detail = detail;
+        }
+        Err(error)
     }
 
     /// The space's container-side id, when it has one; none for a space
@@ -1684,6 +1934,161 @@ mod tests {
         remove_note(dir.path(), space).unwrap();
         remove_note(dir.path(), space).unwrap();
         assert_eq!(read_note(dir.path(), space).unwrap(), None);
+    }
+
+    /// [C159(1)] The rule of the boundary: a path of the host is taken
+    /// out of a text wherever it stands, and a text without one is left
+    /// as it is.
+    #[test]
+    fn paths_of_the_host_are_taken_out_of_a_text_and_nothing_else_is() {
+        let data = Path::new("/var/lib/open seat/data");
+        let roots = [data];
+        let clean = |text: &str| without_host_paths(text, &roots);
+        for kept in [
+            "the data of space `abc` is in the middle of a move",
+            "The rules of a move are in docs/podman.md, \"Moving between the two kinds\"",
+            "3 of the space's runs are still noted on this backend (a, b)",
+            "read and/or written; 5 bytes/second; a / b",
+            "see https://example.org/docs for more",
+        ] {
+            assert_eq!(clean(kept), None, "{kept}");
+        }
+        for (text, wanted) in [
+            (
+                "cannot look at /var/lib/open seat/data/moving/abc: Permission denied",
+                format!("cannot look at {HOST_PATH}: Permission denied"),
+            ),
+            (
+                "the neutral form /srv/hub/moving/abc is not a directory of the Hub's user",
+                format!("the neutral form {HOST_PATH} is not a directory of the Hub's user"),
+            ),
+            (
+                "noted (a, under /srv/hub/podman-runs); a note",
+                format!("noted (a, under {HOST_PATH}); a note"),
+            ),
+            (
+                "/a/b and `/c/d` and \"/e\" are there, as is /f.",
+                format!(
+                    "{HOST_PATH} and `{HOST_PATH}` and \"{HOST_PATH}\" are there, as is \
+                     {HOST_PATH}."
+                ),
+            ),
+            (
+                "/var/lib/open seat/data has 5 bytes free",
+                format!("{HOST_PATH} has 5 bytes free"),
+            ),
+        ] {
+            assert_eq!(clean(text).as_deref(), Some(wanted.as_str()), "{text}");
+        }
+        // A relative data directory is a path with what follows it.
+        let relative = [Path::new("hub data")];
+        assert_eq!(
+            without_host_paths("cannot remove hub data/moving/abc: busy", &relative),
+            Some(format!("cannot remove {HOST_PATH}: busy"))
+        );
+        assert_eq!(without_host_paths("the hub data is here", &relative), None);
+        // [C160(2)] A directory of the host is replaced only where a
+        // path begins. A short one inside a relative name of the owner's
+        // is part of that name.
+        let short = [Path::new("/data"), Path::new("/run/user/1000")];
+        let clean = |text: &str| without_host_paths(text, &short);
+        for kept in [
+            "the entry docs/data/x.csv is refused",
+            "docs/data/x.csv",
+            "see metadata/x and my/data",
+            "the entry a/run/user/1000/b is a link",
+            "see https://example.org/data/x for more",
+            "the home of ~user is not read; a~/b stays",
+        ] {
+            assert_eq!(clean(kept), None, "{kept}");
+        }
+        for (text, wanted) in [
+            (
+                "docs/data/x.csv is under /data/spaces/abc",
+                format!("docs/data/x.csv is under {HOST_PATH}"),
+            ),
+            ("/data", HOST_PATH.to_owned()),
+            (
+                "/data: no space left; /database/x too",
+                format!("{HOST_PATH}: no space left; {HOST_PATH} too"),
+            ),
+            (
+                "lowerdir=/data/a:/b,upperdir=/run/user/1000/c",
+                format!("lowerdir={HOST_PATH}:{HOST_PATH},upperdir={HOST_PATH}"),
+            ),
+            // An address with a path of the host goes whole.
+            (
+                "dial unix:///run/user/1000/podman/podman.sock: connection refused",
+                format!("dial {HOST_PATH}: connection refused"),
+            ),
+            (
+                "cannot connect to unix:///somewhere/else.sock.",
+                format!("cannot connect to {HOST_PATH}."),
+            ),
+            (
+                "read file:///data/spaces/abc/x and file://data/x",
+                format!("read {HOST_PATH} and file://data/x"),
+            ),
+            (
+                "the socket \"unix:/run/user/1000/p.sock\" is closed",
+                format!("the socket \"unix:{HOST_PATH}\" is closed"),
+            ),
+            // A path in a home directory, and one with more slashes.
+            (
+                "open ~/.local/share/containers/storage: permission denied",
+                format!("open {HOST_PATH}: permission denied"),
+            ),
+            (
+                "in //data/x and ///etc",
+                format!("in {HOST_PATH} and {HOST_PATH}"),
+            ),
+        ] {
+            assert_eq!(clean(text).as_deref(), Some(wanted.as_str()), "{text}");
+        }
+        let relative = [Path::new("data")];
+        for kept in ["metadata/x and docs/data/x.csv", "the data is here"] {
+            assert_eq!(without_host_paths(kept, &relative), None, "{kept}");
+        }
+        assert_eq!(
+            without_host_paths("cannot remove data/moving/abc", &relative),
+            Some(format!("cannot remove {HOST_PATH}"))
+        );
+        // No mark of a replacement is left: every character of what
+        // comes out is one of the text or of the placeholder.
+        for text in [
+            "docs/data/x.csv",
+            "unix:///data/podman.sock",
+            "a/data/b /data /data/",
+            "x//data//y",
+            "file:///data",
+            "~/data /data~ ~/",
+        ] {
+            let out = clean(text).unwrap_or_else(|| text.to_owned());
+            let rest = out.replace(HOST_PATH, "");
+            assert!(
+                rest.chars().all(|c| !c.is_control() && text.contains(c)),
+                "{text}: {out:?}"
+            );
+        }
+        // [C160(3)] The Hub's log gets the detail as it was where a path
+        // stood in it, and the message alone where none did.
+        let mut error = Error::new(ErrorCode::BackendRuntimeRefused, "refused");
+        error.detail = Some(serde_json::json!({"at": "/x/y"}));
+        assert_eq!(
+            original_for_log(&error, true),
+            "refused; detail: {\"at\":\"/x/y\"}"
+        );
+        assert_eq!(original_for_log(&error, false), "refused");
+        // The texts of a detail, at any depth.
+        let detail = serde_json::json!({"a": ["/x/y", 1], "b": "plain"});
+        assert_eq!(
+            detail_without_host_paths(&detail, &roots),
+            Some(serde_json::json!({"a": [HOST_PATH, 1], "b": "plain"}))
+        );
+        assert_eq!(
+            detail_without_host_paths(&serde_json::json!({"b": "plain"}), &roots),
+            None
+        );
     }
 
     #[test]

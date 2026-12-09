@@ -18,7 +18,7 @@ use super::deploys::fault_text;
 use super::events::INSERT_EVENTS;
 use super::leases::{Fence, HUB_LEASE, member_key, named_lease_lost};
 use super::tx::{End, Tx, TxResult};
-use super::{PgStore, corrupt, get, map_error, sql, word};
+use super::{PgStore, corrupt, get, map_error, parsed, sql, word};
 use crate::hold::{MEMBER_BEAT_LIMIT, MEMBER_WRITES_FOR, lease_clock};
 use crate::model::{
     Beat, Beaten, EndedWhy, GoneReport, HostMark, JoinRefused, JoinRule, Joined, LeaseHeld, Member,
@@ -26,7 +26,7 @@ use crate::model::{
 };
 use crate::model::{DeploymentState, EndedDeployment};
 use crate::repo::{MemberRepo, StoreError, StoreResult};
-use openseat_types::id::EventId;
+use openseat_types::id::{DeploymentId, EventId};
 use openseat_types::{ErrorCode, Fault};
 use sqlx::Connection;
 use sqlx::postgres::{PgConnection, PgRow};
@@ -194,7 +194,8 @@ const FAIL_UNFINISHED: &str = "UPDATE deployments SET state = 'failed',
         updated_at = now.t,
         revision = revision + 1
     FROM (SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS t) AS now
-    WHERE node_id = $1 AND state NOT IN ('succeeded', 'failed', 'cancelled')";
+    WHERE node_id = $1 AND state NOT IN ('succeeded', 'failed', 'cancelled')
+    RETURNING deployments.id";
 
 /// The unfinished deployments of the member `$1`, read before the join
 /// ends them (C120(3)). The join holds their rows and the member's lock.
@@ -458,18 +459,20 @@ pub(crate) async fn end_on(
 /// Ends the unfinished deployments of the member `node`: one whose
 /// version is its space's active version did activate it, and is recorded
 /// as succeeded (C57(4)); every other is failed with `deploy.interrupted`.
-/// How many were failed.
-async fn end_deployments(tx: &mut Tx<'_>, node: &str) -> TxResult<u32> {
+/// The ids of those that were failed, in order.
+async fn end_deployments(tx: &mut Tx<'_>, node: &str) -> TxResult<Vec<DeploymentId>> {
     tx.execute(sql(SUCCEED_ACTIVATED).bind(node)).await?;
-    let failed = tx
-        .execute(
+    let mut failed = tx
+        .all(
             sql(FAIL_UNFINISHED)
                 .bind(node)
                 .bind(ErrorCode::DeployInterrupted.as_str())
                 .bind(fault_text(Fault::Hub)),
+            |row| parsed(row, "id"),
         )
         .await?;
-    Ok(u32::try_from(failed).unwrap_or(u32::MAX))
+    failed.sort();
+    Ok(failed)
 }
 
 /// The transaction of `join_member`, in the order the trait gives.
@@ -698,7 +701,8 @@ async fn clean_in(
     let Some(name) = name else {
         return Ok(End::Rollback(None));
     };
-    let failed = end_deployments(tx, id).await?;
+    let deployments = end_deployments(tx, id).await?;
+    let failed = u32::try_from(deployments.len()).unwrap_or(u32::MAX);
     tx.execute(sql(SET_CLEANED).bind(id)).await?;
     let now = tx.one(sql(NOW), now_from).await?;
     // The event `node.gone`, here and so once (C108(3)).
@@ -724,6 +728,7 @@ async fn clean_in(
     }
     Ok(End::Commit(Some(GoneReport {
         deployments_failed: failed,
+        deployments,
     })))
 }
 

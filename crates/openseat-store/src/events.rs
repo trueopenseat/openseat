@@ -2,6 +2,7 @@
 
 use crate::repo::EventRepo;
 use openseat_types::event::{Event, EventSink};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{mpsc, oneshot};
@@ -79,5 +80,9 @@ impl EventSink for EventWriter {
         {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    fn flush(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(EventWriter::flush(self))
     }
 }

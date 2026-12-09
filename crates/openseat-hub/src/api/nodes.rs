@@ -3,13 +3,14 @@
 //! installation with one node lists that node.
 
 use super::{ApiResult, Caller, ok};
+use crate::shared::{Published, PublishedStorage};
 use crate::state::App;
 use axum::extract::State;
 use axum::response::Response;
 use openseat_store::model::{Beat, EndedWhy, Member, MemberState, Millis};
 use openseat_store::repo::MemberRepo;
 use openseat_types::api::Timestamp;
-use openseat_types::api::nodes::{NodeEnded, NodeState, NodeStatus, NodesResponse};
+use openseat_types::api::nodes::{NodeEnded, NodeState, NodeStatus, NodeStorage, NodesResponse};
 use std::sync::Arc;
 
 /// How long an ended member is still listed.
@@ -59,11 +60,26 @@ pub fn listed(
             .then_with(|| b.created_at.cmp(&a.created_at))
     });
     rows.into_iter()
-        .map(|(member, beat)| NodeStatus {
+        .map(|(member, beat)| {
+            let beat = beat.filter(|_| !member.state.is_ended());
+            // What the node published with its last heartbeat (piece
+            // 5.2b1): the state of its data directory, and its warnings.
+            let published = beat
+                .as_ref()
+                .map(|beat| Published::read(beat.published.as_deref()))
+                .unwrap_or_default();
+            (member, beat, published)
+        })
+        .map(|(member, beat, published)| NodeStatus {
             this: this == Some(member.id.as_str()),
             heartbeat_age_ms: beat
-                .filter(|_| !member.state.is_ended())
                 .map(|beat| u64::try_from(now.saturating_sub(beat.beat_at)).unwrap_or(0)),
+            storage: match published.storage {
+                PublishedStorage::Answers => Some(NodeStorage::Answers),
+                PublishedStorage::Stuck => Some(NodeStorage::Stuck),
+                PublishedStorage::Unknown => None,
+            },
+            warnings: published.warnings,
             id: member.id.as_str().to_owned(),
             name: member.name,
             state: state_of(member.state),

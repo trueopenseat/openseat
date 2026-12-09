@@ -1,0 +1,1975 @@
+//! The shared data directory (stage 5, piece 5.2b1, first round; C68,
+//! C71, C74, C76, C103, C104, C117).
+//!
+//! Several nodes share one data directory. This module holds what a node
+//! does to use it safely:
+//!
+//! *   **The guarded threads** ([`Guarded`], in `openseat-types`): every
+//!     call of the Hub on the directory runs in one of sixteen threads
+//!     with a time limit, 5 s on PostgreSQL and none on SQLite.
+//!     [`Shared::call`] makes such a call from a task.
+//! *   **The state "stuck"** ([`Shared::state`]): once no call was
+//!     answered in time for 30 s the node says so in what it publishes
+//!     ([`Published`]), takes no new work, and tries one small read
+//!     every 10 s. The task is [`start_tasks`].
+//! *   **Readiness** ([`readiness`]): a stuck node answers `404` on
+//!     `/.openseat-hub/ready` while another active member publishes a
+//!     directory that answers, and stays ready when none does (C103).
+//! *   **The checks before a node is active** ([`before_active`], the
+//!     table of §3): the mount's options, the sockets, the runtime
+//!     directory, a file written and synced, the member's file of the
+//!     oldest active member. A node that fails one is refused with
+//!     `node.filesystem` naming the check. `openseat-hub check` prints
+//!     the same findings ([`findings`]).
+//! *   **A joining node is seen by another** ([`witness`], C104): each
+//!     member writes `members/<its id>` holding the value `proof` of its
+//!     row. Every active member looks every 5 s for joining rows that
+//!     nobody has seen, reads their files through its own mount, and
+//!     records itself in `seen_by` when the content is equal.
+//! *   **The Hub's own SQLite database on a network mount**
+//!     ([`sqlite_start`], C76).
+//!
+//! On SQLite, with one node, the calls go through the same threads; no
+//! check stops a start except the one of C76, and no task of this module
+//! runs.
+//!
+//! A build with the feature `cluster-preview`, which no release has, has
+//! a stand-in for a file system that misbehaves ([`Layer`], C117(9)).
+//!
+//! Left to the second round of the piece (5.2b1b): the work of the
+//! executor, the deployer and the proxy through the guarded threads; the
+//! syncing of logs; the helper's trial as root and its putting in place
+//! without the no-replace rename.
+
+use crate::membership::{BEAT_EVERY, Membership, Refusal};
+use crate::mounts::{self, MountFacts};
+use openseat_store::model::{Beat, Member, MemberState, Millis, NodeId};
+use openseat_store::repo::MemberRepo;
+use openseat_store::{DatabaseKind, HubStore, lease_clock};
+use openseat_types::ErrorCode;
+use openseat_types::paths::Layout;
+use serde::{Deserialize, Serialize};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub use openseat_types::shared::{
+    CALL_LIMIT, Guarded, PROBE_EVERY, Probing, STUCK_AFTER, StorageState, Stuck, THREADS,
+    open_named, open_named_with,
+};
+
+/// How many heartbeats old a published value may be before readers
+/// ignore it.
+pub const PUBLISHED_FOR_BEATS: u32 = 3;
+/// After how long without a witness a joining node says that no member
+/// has seen it.
+pub const NOT_SEEN_AFTER: Duration = Duration::from_secs(15);
+/// The longest a member's file is.
+const FILE_LIMIT: u64 = 256;
+
+// ---------------------------------------------------------------------
+// The stand-in for a file system that misbehaves.
+
+/// Names the control file of the stand-in. Read only by a build with the
+/// feature `cluster-preview`.
+pub const LAYER_VARIABLE: &str = "OPENSEAT_TEST_STORAGE_LAYER";
+
+/// A layer in front of the Hub's calls on the data directory, for the
+/// tests of several nodes (C117(9)). It exists only in a build with the
+/// feature `cluster-preview`; in every other build it is nothing.
+///
+/// Its control file holds one word per line, and is read again at each
+/// call, so a test changes it while the Hub runs:
+///
+/// *   `stand_still`: a call does not return while the word is there, as
+///     on a mount whose server does not answer;
+/// *   `slow_ms=N`: each call takes N ms longer;
+/// *   `refuse_chown`: a change of owner is refused, as on a storage that
+///     squashes root;
+/// *   `no_noreplace`: the no-replace rename answers "invalid" (for the
+///     second round of the piece).
+#[derive(Clone, Debug, Default)]
+pub struct Layer {
+    #[cfg(feature = "cluster-preview")]
+    control: Option<Arc<std::path::PathBuf>>,
+}
+
+impl Layer {
+    /// No layer.
+    pub fn none() -> Layer {
+        Layer::default()
+    }
+
+    /// The layer whose control file is at `path`.
+    #[cfg(feature = "cluster-preview")]
+    pub fn at(path: impl Into<std::path::PathBuf>) -> Layer {
+        Layer {
+            control: Some(Arc::new(path.into())),
+        }
+    }
+
+    /// The layer that the environment names; none in a build without the
+    /// feature.
+    pub fn from_env() -> Layer {
+        #[cfg(feature = "cluster-preview")]
+        if let Some(path) = std::env::var_os(LAYER_VARIABLE) {
+            tracing::warn!(
+                "the calls on the data directory pass a stand-in layer for tests, controlled \
+                 by the file {}",
+                Path::new(&path).display()
+            );
+            return Layer::at(std::path::PathBuf::from(path));
+        }
+        Layer::default()
+    }
+
+    #[cfg(feature = "cluster-preview")]
+    fn words(&self) -> Vec<String> {
+        self.control
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path.as_path()).ok())
+            .map(|text| text.lines().map(|line| line.trim().to_owned()).collect())
+            .unwrap_or_default()
+    }
+
+    #[cfg(feature = "cluster-preview")]
+    fn says(&self, word: &str) -> bool {
+        self.words().iter().any(|found| found == word)
+    }
+
+    #[cfg(not(feature = "cluster-preview"))]
+    fn says(&self, _word: &str) -> bool {
+        false
+    }
+
+    /// Runs at the start of each guarded call, in the guarded thread.
+    fn before_call(&self) {
+        #[cfg(feature = "cluster-preview")]
+        {
+            if self.control.is_none() {
+                return;
+            }
+            let slow = self
+                .words()
+                .iter()
+                .find_map(|word| word.strip_prefix("slow_ms=")?.parse::<u64>().ok());
+            if let Some(ms) = slow {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            while self.says("stand_still") {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    /// Whether a change of owner is refused.
+    pub fn refuses_chown(&self) -> bool {
+        self.says("refuse_chown")
+    }
+
+    /// Whether the no-replace rename answers "invalid".
+    pub fn lacks_noreplace(&self) -> bool {
+        self.says("no_noreplace")
+    }
+}
+
+// ---------------------------------------------------------------------
+// What a member publishes.
+
+/// What a member publishes with its heartbeat (C117(7)): the state of its
+/// data directory, and its warnings. Piece 5.2c2 adds to it; a reader
+/// ignores the fields it does not know, and takes a field that is absent
+/// as its default.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Published {
+    #[serde(default)]
+    pub storage: PublishedStorage,
+    /// What the node warns about: shown by `openseat admin nodes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// The state of a member's data directory, as it publishes it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublishedStorage {
+    Answers,
+    Stuck,
+    /// Nothing is known: also a value this release does not know.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl Published {
+    /// What `text` publishes; nothing known for a text that is absent or
+    /// cannot be read.
+    pub fn read(text: Option<&str>) -> Published {
+        text.and_then(|text| serde_json::from_str(text).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn text(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| "{}".to_owned())
+    }
+}
+
+// ---------------------------------------------------------------------
+// Readiness.
+
+/// What `/.openseat-hub/ready` answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ready {
+    /// `200`.
+    Yes,
+    /// `404`: the node keeps its browsers and gets no new ones.
+    KeepOnly,
+    /// `503`.
+    No,
+}
+
+/// The answer of `/ready` for a node (C103). `serves`: it is an active
+/// member. `stuck`: its data directory is stuck. `another_answers`:
+/// another active member publishes a directory that answers. With the
+/// storage down for every node, each stays ready.
+pub fn readiness(serves: bool, stuck: bool, another_answers: bool) -> Ready {
+    if !serves {
+        Ready::No
+    } else if stuck && another_answers {
+        Ready::KeepOnly
+    } else {
+        Ready::Yes
+    }
+}
+
+/// How long after this node found its directory stuck another member's
+/// heartbeat must have been written to count for `404`: two heartbeats.
+/// An outage that reaches every node is found by each within one small
+/// read of the others (5 s), so a member that still publishes "answers"
+/// after this time has a directory that answers.
+pub const ANOTHER_AFTER: Duration = Duration::from_secs(10);
+
+/// Whether a member other than `me` is `active` and publishes a
+/// directory that answers, in a heartbeat at most three heartbeats old at
+/// `now`, the database's time, and not written before `since`.
+pub fn another_answers(
+    rows: &[(Member, Option<Beat>)],
+    me: &NodeId,
+    now: Millis,
+    since: Millis,
+) -> bool {
+    let fresh = Millis::try_from((BEAT_EVERY * PUBLISHED_FOR_BEATS).as_millis()).unwrap_or(0);
+    rows.iter().any(|(member, beat)| {
+        member.id != *me
+            && member.state == MemberState::Active
+            && beat.as_ref().is_some_and(|beat| {
+                now.saturating_sub(beat.beat_at) <= fresh
+                    && beat.beat_at >= since
+                    && Published::read(beat.published.as_deref()).storage
+                        == PublishedStorage::Answers
+            })
+    })
+}
+
+/// The earliest time, in the database's, of a heartbeat that counts for
+/// a node that has been stuck for `stuck_for` at `now`.
+pub fn counts_since(now: Millis, stuck_for: Duration) -> Millis {
+    let stuck_for = Millis::try_from(stuck_for.as_millis()).unwrap_or(Millis::MAX);
+    let after = Millis::try_from(ANOTHER_AFTER.as_millis()).unwrap_or(0);
+    now.saturating_sub(stuck_for).saturating_add(after)
+}
+
+// ---------------------------------------------------------------------
+// The findings of the checks.
+
+/// What a check of the data directory found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finding {
+    /// The check, as `node.filesystem` names it.
+    pub check: &'static str,
+    pub outcome: Outcome,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The node does not become `active`.
+    Refused,
+    /// Shown in `check`, in `openseat admin nodes` and at each start.
+    Warned,
+}
+
+/// The names of the checks.
+pub mod checks {
+    pub const MOUNT_OPTIONS: &str = "mount options";
+    pub const SOCKETS: &str = "sockets";
+    pub const RUNTIME_DIR: &str = "runtime directory";
+    pub const WRITE_AND_SYNC: &str = "write and sync";
+    pub const ROOT_IS_ROOT: &str = "root is root";
+    pub const MEMBERS_FILE: &str = "member's file";
+    pub const SEEN: &str = "not seen by another member";
+}
+
+impl Finding {
+    fn refused(check: &'static str, text: impl Into<String>) -> Finding {
+        Finding {
+            check,
+            outcome: Outcome::Refused,
+            text: text.into(),
+        }
+    }
+
+    fn warned(check: &'static str, text: impl Into<String>) -> Finding {
+        Finding {
+            check,
+            outcome: Outcome::Warned,
+            text: text.into(),
+        }
+    }
+
+    /// The refusal of a node for this finding.
+    pub fn refusal(&self) -> Refusal {
+        Refusal::new(
+            ErrorCode::NodeFilesystem,
+            format!(
+                "the data directory failed the check `{}`: {}",
+                self.check, self.text
+            ),
+        )
+    }
+}
+
+/// What a look at the system says of a Hub's directories.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Seen {
+    /// The mount of the data directory.
+    pub data: Option<MountFacts>,
+    /// The mount of the directory of the instances' sockets.
+    pub sockets: Option<MountFacts>,
+    /// Whether the two are on one device.
+    pub same_device: bool,
+}
+
+/// The device of `path`, or of its nearest directory that exists.
+fn device_of(path: &Path) -> Option<u64> {
+    path.ancestors()
+        .find_map(|at| std::fs::metadata(at).ok())
+        .map(|meta| meta.dev())
+}
+
+/// Looks at the directories of `layout`. This touches the data
+/// directory: a caller on PostgreSQL makes it in a guarded thread.
+pub fn look(layout: &Layout) -> Seen {
+    let data = device_of(layout.data_dir());
+    Seen {
+        data: mounts::of(layout.data_dir()),
+        sockets: mounts::of(layout.run_dir()),
+        same_device: data.is_some() && data == device_of(layout.run_dir()),
+    }
+}
+
+/// The findings that need no trial (the table of §3, and C117(2) and
+/// (3)): the mount's options, the sockets, and the runtime directory.
+/// `other_member` names a member of another name that is not ended.
+pub fn findings(layout: &Layout, seen: &Seen, other_member: Option<&str>) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let Some(data) = &seen.data else {
+        out.push(Finding::warned(
+            checks::MOUNT_OPTIONS,
+            format!(
+                "the system's mount table names no mount for {}: its options were not looked at",
+                layout.data_dir().display()
+            ),
+        ));
+        return out;
+    };
+    for text in data.refusals() {
+        out.push(Finding::refused(checks::MOUNT_OPTIONS, text));
+    }
+    for text in data.warnings() {
+        out.push(Finding::warned(checks::MOUNT_OPTIONS, text));
+    }
+    // Sockets on the shared file system: refused only where that file
+    // system is a network one (C117(2)).
+    if let Some(sockets) = &seen.sockets
+        && sockets.is_network()
+        && (sockets.point == data.point || seen.same_device)
+    {
+        out.push(Finding::refused(
+            checks::SOCKETS,
+            format!(
+                "the instances' sockets would be in {}, which is on the data directory's file \
+                 system ({}): a socket is of one machine and cannot be on a network file \
+                 system. Keep the runtime directory on the node's own machine",
+                layout.run_dir().display(),
+                sockets.described()
+            ),
+        ));
+    }
+    // The runtime directory on a shared data directory (C116(3),
+    // C117(3)).
+    let lock_dir = layout.lock_dir();
+    if lock_dir.starts_with(layout.data_dir()) {
+        let why = if data.is_network() {
+            Some(format!("which is on {}", data.described()))
+        } else {
+            other_member.map(|name| format!("which the node `{name}` uses too"))
+        };
+        if let Some(why) = why {
+            out.push(Finding::refused(
+                checks::RUNTIME_DIR,
+                format!(
+                    "the runtime directory {} is inside the data directory, {why}: the \
+                     runtime directory is on the shared directory. Nodes that share the data \
+                     directory would share the lock `member.lock` in it. Set `node.runtime_dir` \
+                     to a directory on this node's own machine",
+                    lock_dir.display()
+                ),
+            ));
+        }
+    }
+    out
+}
+
+/// The finding of the trial "root is root" as this round makes it. The
+/// helper's trial as root comes with its next protocol version (the
+/// second round of the piece); until then the trial is left out, and
+/// `check` says so. The stand-in layer of the tests refuses a change of
+/// owner as a storage that squashes root does.
+pub fn root_trial(layer: &Layer) -> Option<Finding> {
+    layer.refuses_chown().then(|| {
+        Finding::refused(
+            checks::ROOT_IS_ROOT,
+            "a change of owner was refused: root on this node is not root on the data \
+             directory. A storage that squashes root cannot be used; export the directory to \
+             the nodes alone, without root squashing",
+        )
+    })
+}
+
+// ---------------------------------------------------------------------
+// The Hub's own SQLite database on a network mount (C76).
+
+/// What the mount of the Hub's SQLite database means.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SqliteMount {
+    /// A local file system.
+    Good,
+    /// A network mount with working locks: a warning at each start, a
+    /// failure in `check`.
+    Warned(String),
+    /// A network mount that keeps locks locally: the Hub refuses to
+    /// start.
+    Refused(String),
+}
+
+/// The decision of C76 for the mount of the database file.
+pub fn sqlite_mount(database: &Path, facts: Option<&MountFacts>) -> SqliteMount {
+    let Some(facts) = facts.filter(|facts| facts.is_network()) else {
+        return SqliteMount::Good;
+    };
+    let at = facts.described();
+    match facts.keeps_locks_locally() {
+        Some(option) => SqliteMount::Refused(format!(
+            "the Hub's SQLite database {} is on a network file system ({at}) that is mounted \
+             with `{option}`: locks are kept on each machine alone, so a second Hub on another \
+             machine would open the same file, and the database would be destroyed. Keep the \
+             data directory on a local disk, or mount it with working locks, or use PostgreSQL",
+            database.display()
+        )),
+        None => SqliteMount::Warned(format!(
+            "the Hub's SQLite database {} is on a network file system ({at}). What keeps a \
+             second Hub off the file is a lock, which such a mount may not keep. Also with \
+             working locks, a Hub that is cut off from the file server loses its lock without \
+             being told, and another Hub can then open the file. Keep the data directory on a \
+             local disk, or use PostgreSQL",
+            database.display()
+        )),
+    }
+}
+
+/// The start of a Hub on SQLite (C76): refused where the mount of the
+/// database keeps locks locally, a warning on every other network mount.
+pub fn sqlite_start(database: &Path) -> Result<(), String> {
+    match sqlite_mount(database, mounts::of(database).as_ref()) {
+        SqliteMount::Good => Ok(()),
+        SqliteMount::Warned(text) => {
+            tracing::warn!("{text}");
+            Ok(())
+        }
+        SqliteMount::Refused(text) => Err(format!(
+            "{text} ({})",
+            ErrorCode::StorageDatabaseUnsupported.as_str()
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------
+// One Hub's use of the directory.
+
+/// One Hub's use of its data directory: the guarded threads, the state
+/// of the directory, and what the node publishes of it.
+pub struct Shared {
+    kind: DatabaseKind,
+    guarded: Guarded,
+    layer: Layer,
+    layout: Layout,
+    warnings: Mutex<Vec<String>>,
+    /// Set while a joining node waits to be seen for longer than
+    /// [`NOT_SEEN_AFTER`].
+    not_seen: AtomicBool,
+    /// One more than the time on [`lease_clock`], in ms, of the last
+    /// look that found another active member whose directory answers; 0
+    /// before any.
+    another_at: AtomicU64,
+    was_stuck: AtomicBool,
+    tasks: Mutex<Vec<(&'static str, tokio::task::AbortHandle)>>,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Shared {
+    /// The use of the directories of `layout` by a Hub on a database of
+    /// `kind`: a call takes [`CALL_LIMIT`] at most on PostgreSQL, and has
+    /// no limit on SQLite (C103).
+    pub fn new(kind: DatabaseKind, layout: Layout) -> Arc<Shared> {
+        Shared::with_layer(kind, layout, Layer::from_env())
+    }
+
+    pub fn with_layer(kind: DatabaseKind, layout: Layout, layer: Layer) -> Arc<Shared> {
+        let limit = match kind {
+            DatabaseKind::Postgres => Some(CALL_LIMIT),
+            DatabaseKind::Sqlite => None,
+        };
+        Shared::with_pool(kind, layout, layer, Guarded::new(limit))
+    }
+
+    /// With a pool of the caller's: for tests.
+    pub fn with_pool(
+        kind: DatabaseKind,
+        layout: Layout,
+        layer: Layer,
+        guarded: Guarded,
+    ) -> Arc<Shared> {
+        Arc::new(Shared {
+            kind,
+            guarded,
+            layer,
+            layout,
+            warnings: Mutex::new(Vec::new()),
+            not_seen: AtomicBool::new(false),
+            another_at: AtomicU64::new(0),
+            was_stuck: AtomicBool::new(false),
+            tasks: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The guarded threads, for the parts of the Hub that work on the
+    /// data directory.
+    pub fn guarded(&self) -> &Guarded {
+        &self.guarded
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    pub fn layer(&self) -> &Layer {
+        &self.layer
+    }
+
+    /// Whether the data directory answers. Reads memory only.
+    pub fn state(&self) -> StorageState {
+        self.guarded.state()
+    }
+
+    /// Makes one call on the data directory in a guarded thread, and
+    /// waits for it without holding a thread of the runtime's own
+    /// workers. `work` is one small operation. The caller holds no lock
+    /// of the Hub's while it calls.
+    pub async fn call<T, F>(&self, work: F) -> Result<T, Stuck>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let guarded = self.guarded.clone();
+        let layer = self.layer.clone();
+        let waited = tokio::task::spawn_blocking(move || {
+            guarded.call(move || {
+                layer.before_call();
+                work()
+            })
+        })
+        .await;
+        match waited {
+            Ok(answer) => answer,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(_) => Err(Stuck { at_once: true }),
+        }
+    }
+
+    /// What the node warns about.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut warnings = locked(&self.warnings).clone();
+        if self.not_seen.load(Ordering::SeqCst) {
+            warnings.push(not_seen_text());
+        }
+        warnings
+    }
+
+    /// Adds to what the node warns about.
+    pub fn add_warning(&self, warning: String) {
+        locked(&self.warnings).push(warning);
+    }
+
+    fn set_warnings(&self, warnings: Vec<String>) {
+        *locked(&self.warnings) = warnings;
+    }
+
+    /// Says whether this node waits to be seen for longer than
+    /// [`NOT_SEEN_AFTER`].
+    pub fn set_not_seen(&self, not_seen: bool) {
+        self.not_seen.store(not_seen, Ordering::SeqCst);
+    }
+
+    /// What the node publishes with its next heartbeat. Reads memory
+    /// only: the heartbeat touches nothing on the directory (C74).
+    pub fn published(&self) -> Published {
+        Published {
+            storage: match self.state() {
+                StorageState::Answers => PublishedStorage::Answers,
+                StorageState::Stuck => PublishedStorage::Stuck,
+            },
+            warnings: self.warnings(),
+        }
+    }
+
+    /// Whether a look within the last three heartbeats found another
+    /// active member whose directory answers.
+    pub fn another_answers(&self) -> bool {
+        let at = self.another_at.load(Ordering::SeqCst);
+        at != 0
+            && lease_clock().saturating_sub(Duration::from_millis(at - 1))
+                <= BEAT_EVERY * PUBLISHED_FOR_BEATS
+    }
+
+    /// Notes what a look at the members found.
+    pub fn note_another(&self, answers: bool) {
+        let at = if answers {
+            u64::try_from(lease_clock().as_millis())
+                .unwrap_or(u64::MAX - 1)
+                .saturating_add(1)
+        } else {
+            0
+        };
+        self.another_at.store(at, Ordering::SeqCst);
+    }
+
+    /// The answer of `/ready` for a member that `serves`. Reads memory
+    /// only.
+    pub fn readiness(&self, serves: bool) -> Ready {
+        readiness(
+            serves,
+            self.state() == StorageState::Stuck,
+            self.another_answers(),
+        )
+    }
+
+    /// The names of the tasks of this module that run.
+    pub fn tasks(&self) -> Vec<&'static str> {
+        locked(&self.tasks).iter().map(|(name, _)| *name).collect()
+    }
+
+    fn started(&self, name: &'static str, task: tokio::task::AbortHandle) {
+        locked(&self.tasks).push((name, task));
+    }
+
+    /// Stops the tasks of this module.
+    pub fn stop(&self) {
+        for (_, task) in locked(&self.tasks).drain(..) {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// What a joining node says while no member has seen it.
+pub fn not_seen_text() -> String {
+    format!(
+        "the data directory failed the check `{}`: no active member has read this node's file \
+         under `members/` through its own mount. The node stays `joining`. Its data directory \
+         is not the directory the other members use (a copy, or another export), or no active \
+         member's data directory answers ({})",
+        checks::SEEN,
+        ErrorCode::NodeFilesystem.as_str()
+    )
+}
+
+// ---------------------------------------------------------------------
+// For a command.
+
+/// One call on the data directory for a command such as `check`, which
+/// has no Hub's pool: in a guarded thread of its own, [`CALL_LIMIT`] at
+/// most.
+pub async fn once<T, F>(work: F) -> Result<T, Stuck>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let guarded = Guarded::new(Some(CALL_LIMIT));
+    let layer = Layer::from_env();
+    let waited = tokio::task::spawn_blocking(move || {
+        guarded.call(move || {
+            layer.before_call();
+            work()
+        })
+    })
+    .await;
+    match waited {
+        Ok(answer) => answer,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(_) => Err(Stuck { at_once: true }),
+    }
+}
+
+/// The trial "a file can be written and synced" as `check` makes it: a
+/// file of its own in `dir`, written, synced and removed.
+pub fn write_and_sync_trial(dir: &Path) -> std::io::Result<()> {
+    let name = format!(".openseat-check-{}", std::process::id());
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    let mut file = open_named_with(dir, &name, &options)?;
+    let written = file
+        .write_all(b"openseat-hub check\n")
+        .and_then(|()| file.sync_all());
+    let removed = std::fs::remove_file(dir.join(&name));
+    written.and(removed)
+}
+
+/// The content of the file of the member `id` under `members/`, read as
+/// a witness reads it.
+pub fn read_member_file(layout: &Layout, id: &str) -> std::io::Result<String> {
+    read_small(&layout.members_dir(), id)
+}
+
+// ---------------------------------------------------------------------
+// The member's file.
+
+/// The content of the file `name` in `dir`, the parent opened first.
+fn read_small(dir: &Path, name: &str) -> std::io::Result<String> {
+    let file = open_named(dir, name)?;
+    let mut text = String::new();
+    file.take(FILE_LIMIT).read_to_string(&mut text)?;
+    Ok(text)
+}
+
+fn stuck_as_io<T>(answer: Result<std::io::Result<T>, Stuck>) -> std::io::Result<T> {
+    answer.unwrap_or_else(|stuck| Err(stuck.into()))
+}
+
+/// Writes `members/<id>` holding `proof`, and syncs it and its
+/// directory: each step one guarded call. A file that is there with the
+/// same content is left.
+async fn write_member_file(shared: &Shared, id: &str, proof: &str) -> std::io::Result<()> {
+    let dir = shared.layout.members_dir();
+    let made = {
+        let dir = dir.clone();
+        shared
+            .call(
+                move || match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                    Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e),
+                    _ => Ok(()),
+                },
+            )
+            .await
+    };
+    stuck_as_io(made)?;
+    let opened = {
+        let (dir, name) = (dir.clone(), id.to_owned());
+        shared
+            .call(move || {
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create_new(true).mode(0o600);
+                open_named_with(&dir, &name, &options)
+            })
+            .await
+    };
+    let mut file = match stuck_as_io(opened) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // A check made again for the same member.
+            let (dir, name) = (dir.clone(), id.to_owned());
+            let found = stuck_as_io(shared.call(move || read_small(&dir, &name)).await)?;
+            return if found.trim_end() == proof {
+                Ok(())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "the file exists with other content",
+                ))
+            };
+        }
+        Err(e) => return Err(e),
+    };
+    let content = format!("{proof}\n");
+    let written = shared
+        .call(move || file.write_all(content.as_bytes()).map(|()| file))
+        .await;
+    let file = stuck_as_io(written)?;
+    stuck_as_io(shared.call(move || file.sync_all()).await)?;
+    stuck_as_io(
+        shared
+            .call(move || std::fs::File::open(&dir)?.sync_all())
+            .await,
+    )
+}
+
+/// The checks of the shared directory for a node that is `joining`,
+/// before it becomes `active` (§3): the mount's options, the sockets and
+/// the runtime directory; the trial as root; the member's file written
+/// and synced; the file of the active member that has been one longest
+/// read and compared. `store` reads the members. Nothing is checked on
+/// SQLite, where the checks are lines in `check` (C117(6)).
+///
+/// The warnings found are logged, and published from now on.
+pub async fn before_active(
+    shared: &Shared,
+    store: &HubStore,
+    me: &NodeId,
+    name: &str,
+    proof: &str,
+) -> Result<(), Refusal> {
+    if shared.kind == DatabaseKind::Sqlite {
+        return Ok(());
+    }
+    let unanswered = |check: &'static str, what: &str| {
+        Finding::refused(
+            check,
+            format!(
+                "{what}: the data directory {} did not answer within {} s",
+                shared.layout.data_dir().display(),
+                CALL_LIMIT.as_secs()
+            ),
+        )
+        .refusal()
+    };
+    let rows = store.members().await.map_err(|e| {
+        Refusal::new(
+            ErrorCode::StorageDatabaseUnavailable,
+            format!(
+                "the members could not be read for the checks of the data directory: {}",
+                openseat_store::repo::composed_cause(&e.to_string())
+            ),
+        )
+    })?;
+    let other = rows
+        .iter()
+        .map(|(member, _)| member)
+        .find(|member| !member.state.is_ended() && member.name != name)
+        .map(|member| member.name.clone());
+    let seen = {
+        let layout = shared.layout.clone();
+        shared
+            .call(move || look(&layout))
+            .await
+            .map_err(|_| unanswered(checks::MOUNT_OPTIONS, "the directories were not looked at"))?
+    };
+    let mut found = findings(&shared.layout, &seen, other.as_deref());
+    found.extend(root_trial(&shared.layer));
+    if let Some(refused) = found
+        .iter()
+        .find(|finding| finding.outcome == Outcome::Refused)
+    {
+        return Err(refused.refusal());
+    }
+    let warnings: Vec<String> = found.into_iter().map(|finding| finding.text).collect();
+    for warning in &warnings {
+        tracing::warn!("{warning}");
+    }
+    shared.set_warnings(warnings);
+    // A file can be written and synced: the member's own file.
+    write_member_file(shared, me.as_str(), proof)
+        .await
+        .map_err(|e| {
+            Finding::refused(
+                checks::WRITE_AND_SYNC,
+                format!(
+                    "the file {} could not be written and synced: {e}",
+                    shared.layout.members_dir().join(me.as_str()).display()
+                ),
+            )
+            .refusal()
+        })?;
+    // The file of the active member that has been one longest: the
+    // active one with the oldest row (C117(10)). The rows are oldest
+    // first.
+    let oldest = rows
+        .iter()
+        .map(|(member, _)| member)
+        .find(|member| member.state == MemberState::Active && member.id != *me);
+    if let Some(oldest) = oldest {
+        let (dir, file) = (shared.layout.members_dir(), oldest.id.as_str().to_owned());
+        let read = shared.call(move || read_small(&dir, &file)).await;
+        let differs = |what: String| {
+            Finding::refused(
+                checks::MEMBERS_FILE,
+                format!(
+                    "{what}. This node's data directory {} is not the directory that the node \
+                     `{}` uses: every node must mount the same directory",
+                    shared.layout.data_dir().display(),
+                    oldest.name
+                ),
+            )
+            .refusal()
+        };
+        let at = format!("members/{}", oldest.id.as_str());
+        match read {
+            Ok(Ok(content)) if !oldest.proof.is_empty() && content.trim_end() == oldest.proof => {}
+            Ok(Ok(_)) => {
+                return Err(differs(format!(
+                    "the file {at} of the node `{}` has other content than its row",
+                    oldest.name
+                )));
+            }
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(differs(format!(
+                    "the file {at} of the node `{}` is not there",
+                    oldest.name
+                )));
+            }
+            Ok(Err(e)) => {
+                return Err(differs(format!(
+                    "the file {at} of the node `{}` could not be read: {e}",
+                    oldest.name
+                )));
+            }
+            Err(_) => {
+                return Err(unanswered(
+                    checks::MEMBERS_FILE,
+                    &format!("the file {at} was not read"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// The witness.
+
+/// The witness of joining nodes (C104).
+pub mod witness {
+    use super::*;
+
+    /// How often an active member looks for joining rows that nobody has
+    /// seen.
+    pub const EVERY: Duration = Duration::from_secs(5);
+
+    /// One look: for each `joining` member that nobody has seen, reads
+    /// `members/<its id>` through the guarded threads, and records `me`
+    /// in the row's `seen_by` when the content is the row's `proof`. How
+    /// many were recorded. The store records only while `me` is
+    /// `active`.
+    pub async fn pass(shared: &Shared, store: &HubStore, me: &NodeId) -> usize {
+        let Ok(unseen) = store.unseen_members().await else {
+            return 0;
+        };
+        let mut recorded = 0;
+        for member in unseen {
+            if member.id == *me || member.proof.is_empty() {
+                continue;
+            }
+            let (dir, name) = (shared.layout.members_dir(), member.id.as_str().to_owned());
+            let read = shared.call(move || read_small(&dir, &name)).await;
+            let equal = matches!(&read, Ok(Ok(content)) if content.trim_end() == member.proof);
+            if !equal {
+                tracing::debug!(
+                    member = %member.id,
+                    "the file of a joining member is not there or not equal yet: {read:?}"
+                );
+                continue;
+            }
+            match store.witness_member(&member.id, me).await {
+                Ok(true) => {
+                    tracing::info!(
+                        "this node saw the file of the joining node `{}` (member {})",
+                        member.name,
+                        member.id
+                    );
+                    recorded += 1;
+                }
+                Ok(false) => {}
+                Err(e) => tracing::debug!("a joining member's witness was not recorded: {e}"),
+            }
+        }
+        recorded
+    }
+
+    /// Starts the witness of `membership`: every [`EVERY`], outside the
+    /// heartbeat, while the member is `active`. Not on SQLite, where no
+    /// second node joins.
+    pub fn start(membership: &Arc<Membership>) {
+        let shared = membership.shared();
+        if shared.kind == DatabaseKind::Sqlite {
+            return;
+        }
+        let weak = Arc::downgrade(membership);
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(EVERY).await;
+                let Some(membership) = weak.upgrade() else {
+                    return;
+                };
+                if membership.is_lost() {
+                    return;
+                }
+                if membership.is_active() {
+                    let shared = membership.shared();
+                    pass(&shared, &membership.following(), &membership.id()).await;
+                }
+            }
+        });
+        shared.started("witness", task.abort_handle());
+    }
+}
+
+// ---------------------------------------------------------------------
+// The state "stuck".
+
+/// Starts the task that watches the data directory of `membership`'s
+/// node (C74, C103). Each second it reads the state from memory; it
+/// starts a small read when one is due, never while the one before has
+/// not returned; on entering the state "stuck" it says so and records
+/// the event `node.storage_stuck`; and while stuck it reads, every
+/// heartbeat's time, what the other members publish, for `/ready`. Not on SQLite.
+pub fn start_tasks(membership: &Arc<Membership>) {
+    let shared = membership.shared();
+    if shared.kind == DatabaseKind::Sqlite || shared.tasks().contains(&"storage") {
+        return;
+    }
+    let weak = Arc::downgrade(membership);
+    let task = tokio::spawn(async move {
+        let mut probing = Probing::new();
+        let mut looked: Option<std::time::Instant> = None;
+        let mut stuck_at: Option<std::time::Instant> = None;
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let Some(membership) = weak.upgrade() else {
+                return;
+            };
+            if membership.is_lost() {
+                return;
+            }
+            let shared = membership.shared();
+            let state = shared.state();
+            let stuck = state == StorageState::Stuck;
+            if stuck != shared.was_stuck.swap(stuck, Ordering::SeqCst) {
+                // What was read of the others before counts no more.
+                stuck_at = stuck.then(std::time::Instant::now);
+                shared.note_another(false);
+                if stuck {
+                    tracing::error!(
+                        node = %membership.name(),
+                        "the data directory {} has not answered for {} s: this node takes no \
+                         new instance, run or build, and tries a small read every {} s. While \
+                         another node's directory answers, this node answers 404 on \
+                         /.openseat-hub/ready",
+                        shared.layout.data_dir().display(),
+                        STUCK_AFTER.as_secs(),
+                        PROBE_EVERY.as_secs()
+                    );
+                    let store = membership.following();
+                    let (id, name) = (membership.id(), membership.name().to_owned());
+                    let recorded = tokio::time::timeout(
+                        CALL_LIMIT,
+                        crate::membership::record_node_event(
+                            &store,
+                            "node.storage_stuck",
+                            id.as_str(),
+                            &name,
+                        ),
+                    )
+                    .await;
+                    if !matches!(recorded, Ok(Ok(()))) {
+                        tracing::debug!("the event `node.storage_stuck` was not recorded");
+                    }
+                } else {
+                    tracing::info!(
+                        node = %membership.name(),
+                        "the data directory answers again: this node takes work again"
+                    );
+                }
+            }
+            if let Some(attempt) = probing.due(std::time::Instant::now(), state) {
+                let shared = Arc::clone(&shared);
+                let (dir, name) = (
+                    shared.layout.members_dir(),
+                    membership.id().as_str().to_owned(),
+                );
+                // Not waited for here: the try takes up to its limit.
+                tokio::spawn(async move {
+                    let _answer = shared
+                        .call(move || {
+                            // Dropped when the read has returned.
+                            let _attempt = attempt;
+                            read_small(&dir, &name).is_ok()
+                        })
+                        .await;
+                });
+            }
+            let Some(stuck_at) = stuck_at else {
+                continue;
+            };
+            if looked.is_none_or(|at| at.elapsed() >= BEAT_EVERY) {
+                looked = Some(std::time::Instant::now());
+                let store = membership.following();
+                let me = membership.id();
+                let read = tokio::time::timeout(CALL_LIMIT, async {
+                    let rows = store.members().await?;
+                    let now = store.database_now().await?;
+                    let since = counts_since(now, stuck_at.elapsed());
+                    Ok::<_, openseat_store::repo::StoreError>(another_answers(
+                        &rows, &me, now, since,
+                    ))
+                })
+                .await;
+                // A look that failed changes nothing: the last one that
+                // found a member counts for three heartbeats.
+                if let Ok(Ok(answers)) = read {
+                    shared.note_another(answers);
+                }
+            }
+        }
+    });
+    shared.started("storage", task.abort_handle());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openseat_store::model::{HostMark, Release};
+    use std::collections::BTreeMap;
+
+    fn member(name: &str, state: MemberState, proof: &str) -> Member {
+        Member {
+            id: NodeId::new(),
+            name: name.to_owned(),
+            release: Release {
+                text: "1".into(),
+                serial: 1,
+            },
+            platform: "test".into(),
+            fingerprints: BTreeMap::new(),
+            host: HostMark {
+                boot_id: "b".into(),
+                lock_dev: 1,
+                lock_ino: 1,
+                pid: 1,
+                process_started: 1,
+            },
+            proof: proof.to_owned(),
+            seen_by: None,
+            state,
+            created_at: 0,
+            ended_at: None,
+            ended_why: None,
+            last_beat_at: None,
+            cleaned_at: None,
+            drain_deadline: None,
+        }
+    }
+
+    fn beat(of: &Member, at: Millis, published: Option<&str>) -> Option<Beat> {
+        Some(Beat {
+            node_id: of.id.clone(),
+            beat_at: at,
+            published: published.map(str::to_owned),
+        })
+    }
+
+    const ANSWERS: &str = r#"{"storage":"answers"}"#;
+    const STUCK: &str = r#"{"storage":"stuck"}"#;
+
+    /// C103: `200`, `404` or `503` for each combination.
+    #[test]
+    fn readiness_has_three_answers() {
+        // (serves, stuck, another answers)
+        assert_eq!(readiness(true, false, false), Ready::Yes);
+        assert_eq!(readiness(true, false, true), Ready::Yes);
+        // This node stuck, another member's directory answers.
+        assert_eq!(readiness(true, true, true), Ready::KeepOnly);
+        // Stuck for every node: each stays ready.
+        assert_eq!(readiness(true, true, false), Ready::Yes);
+        // Not an active member: 503 whatever the directory does.
+        for stuck in [false, true] {
+            for another in [false, true] {
+                assert_eq!(readiness(false, stuck, another), Ready::No);
+            }
+        }
+    }
+
+    #[test]
+    fn another_member_answers_only_when_active_fresh_and_answering() {
+        let me = member("n0", MemberState::Active, "p");
+        let other = member("n1", MemberState::Active, "q");
+        let now = 1_000_000;
+        let rows = |state: MemberState, at: Millis, published: Option<&str>| {
+            let mut other = other.clone();
+            other.state = state;
+            let beat_of_other = beat(&other, at, published);
+            vec![
+                (me.clone(), beat(&me, now, Some(ANSWERS))),
+                (other, beat_of_other),
+            ]
+        };
+        let answers = |rows: &[(Member, Option<Beat>)]| another_answers(rows, &me.id, now, 0);
+        assert!(answers(&rows(
+            MemberState::Active,
+            now - 1_000,
+            Some(ANSWERS)
+        )));
+        // Three heartbeats old still counts; older is ignored.
+        assert!(answers(&rows(
+            MemberState::Active,
+            now - 15_000,
+            Some(ANSWERS)
+        )));
+        assert!(!answers(&rows(
+            MemberState::Active,
+            now - 15_001,
+            Some(ANSWERS)
+        )));
+        // Stuck too: the storage is down for every node.
+        assert!(!answers(&rows(MemberState::Active, now, Some(STUCK))));
+        // Nothing published, or something this release cannot read.
+        assert!(!answers(&rows(MemberState::Active, now, None)));
+        assert!(!answers(&rows(MemberState::Active, now, Some("not json"))));
+        assert!(!answers(&rows(
+            MemberState::Active,
+            now,
+            Some(r#"{"storage":"new"}"#)
+        )));
+        // Not active.
+        for state in [
+            MemberState::Joining,
+            MemberState::Draining,
+            MemberState::Gone,
+            MemberState::Left,
+        ] {
+            assert!(!answers(&rows(state, now, Some(ANSWERS))), "{state:?}");
+        }
+        // This node's own value is not another's.
+        assert!(!answers(&[(me.clone(), beat(&me, now, Some(ANSWERS)))]));
+        // No heartbeat row.
+        assert!(!answers(&[(other.clone(), None)]));
+        // A heartbeat written before the time that counts: the other
+        // member may not have found the same outage yet.
+        let written = rows(MemberState::Active, now - 3_000, Some(ANSWERS));
+        assert!(another_answers(&written, &me.id, now, now - 3_000));
+        assert!(!another_answers(&written, &me.id, now, now - 2_999));
+        // Stuck for 4 s: a heartbeat counts from 6 s after now on. Stuck
+        // for 60 s: from 50 s ago on.
+        assert_eq!(counts_since(100_000, Duration::from_secs(4)), 106_000);
+        assert_eq!(counts_since(100_000, Duration::from_secs(60)), 50_000);
+    }
+
+    #[test]
+    fn what_is_published_is_read_with_fields_it_does_not_know() {
+        let published = Published {
+            storage: PublishedStorage::Stuck,
+            warnings: vec!["slow".into()],
+        };
+        assert_eq!(
+            published.text(),
+            r#"{"storage":"stuck","warnings":["slow"]}"#
+        );
+        assert_eq!(Published::read(Some(&published.text())), published);
+        // Fields of a later release are ignored; absent ones are default.
+        let later = r#"{"storage":"answers","spaces":["a"],"can_start":true}"#;
+        assert_eq!(
+            Published::read(Some(later)),
+            Published {
+                storage: PublishedStorage::Answers,
+                warnings: Vec::new()
+            }
+        );
+        assert_eq!(Published::read(Some("{}")), Published::default());
+        assert_eq!(Published::read(None).storage, PublishedStorage::Unknown);
+        assert_eq!(
+            Published::read(Some(r#"{"storage":"later-state"}"#)).storage,
+            PublishedStorage::Unknown
+        );
+    }
+
+    fn nfs(point: &str, options: &str) -> MountFacts {
+        let table = format!("1 1 0:1 / {point} rw - nfs4 server:/x {options}\n");
+        mounts::of_in(table.as_bytes(), Path::new(point)).unwrap()
+    }
+
+    fn local(point: &str) -> MountFacts {
+        let table = format!("1 1 0:1 / {point} rw - ext4 /dev/x rw\n");
+        mounts::of_in(table.as_bytes(), Path::new(point)).unwrap()
+    }
+
+    fn names(found: &[Finding], outcome: Outcome) -> Vec<&'static str> {
+        found
+            .iter()
+            .filter(|finding| finding.outcome == outcome)
+            .map(|finding| finding.check)
+            .collect()
+    }
+
+    #[test]
+    fn the_mounts_options_are_refused_or_warned_about() {
+        let layout = Layout::new("/srv/data", "/run/openseat");
+        let seen = |options: &str| Seen {
+            data: Some(nfs("/srv/data", options)),
+            sockets: Some(local("/run")),
+            same_device: false,
+        };
+        let good = findings(&layout, &seen("rw,vers=4.2,hard,local_lock=none"), None);
+        assert!(good.is_empty(), "{good:?}");
+        for options in [
+            "rw,vers=4.2,soft",
+            "rw,vers=3,hard,nolock",
+            "rw,vers=3,hard,local_lock=all",
+            "ro,vers=4.2,hard",
+        ] {
+            let found = findings(&layout, &seen(options), None);
+            assert_eq!(
+                names(&found, Outcome::Refused),
+                [checks::MOUNT_OPTIONS],
+                "{options}: {found:?}"
+            );
+        }
+        let found = findings(&layout, &seen("rw,vers=4.2,hard,actimeo=0"), None);
+        assert!(names(&found, Outcome::Refused).is_empty(), "{found:?}");
+        assert_eq!(names(&found, Outcome::Warned), [checks::MOUNT_OPTIONS]);
+        assert!(found[0].text.contains("actimeo=0"));
+        // No mount found: said, and nothing is refused.
+        let found = findings(&layout, &Seen::default(), None);
+        assert_eq!(names(&found, Outcome::Warned), [checks::MOUNT_OPTIONS]);
+        assert!(names(&found, Outcome::Refused).is_empty());
+    }
+
+    /// C117(2): refused only where the file system is a network one.
+    #[test]
+    fn sockets_on_the_shared_file_system_are_refused_on_a_network_one() {
+        let layout = Layout::new("/srv/data", "/srv/data/run").with_lock_dir("/run/own");
+        // The sockets in the data directory, on NFS.
+        let on_nfs = Seen {
+            data: Some(nfs("/srv/data", "rw,hard")),
+            sockets: Some(nfs("/srv/data", "rw,hard")),
+            same_device: true,
+        };
+        let found = findings(&layout, &on_nfs, None);
+        assert_eq!(
+            names(&found, Outcome::Refused),
+            [checks::SOCKETS],
+            "{found:?}"
+        );
+        // The same file system mounted at a second place.
+        let bound = Seen {
+            sockets: Some(nfs("/srv/other", "rw,hard")),
+            ..on_nfs.clone()
+        };
+        assert_eq!(
+            names(&findings(&layout, &bound, None), Outcome::Refused),
+            [checks::SOCKETS]
+        );
+        // On a local disk: several nodes on one host share it.
+        let on_disk = Seen {
+            data: Some(local("/srv/data")),
+            sockets: Some(local("/srv/data")),
+            same_device: true,
+        };
+        assert!(findings(&layout, &on_disk, Some("n1")).is_empty());
+        // A local file system mounted inside the shared directory.
+        let inside = Seen {
+            data: Some(nfs("/srv/data", "rw,hard")),
+            sockets: Some(local("/srv/data/run")),
+            same_device: false,
+        };
+        assert!(findings(&layout, &inside, None).is_empty());
+    }
+
+    /// C116(3), C117(3): the lock's directory inside a data directory
+    /// that is shared.
+    #[test]
+    fn a_runtime_directory_inside_a_shared_data_directory_is_refused() {
+        let inside = Layout::new("/srv/data", "/srv/data/run");
+        let on_disk = Seen {
+            data: Some(local("/srv")),
+            sockets: Some(local("/srv")),
+            same_device: true,
+        };
+        // One node on a local disk: as before.
+        assert!(findings(&inside, &on_disk, None).is_empty());
+        // A member of another name that is not ended.
+        let found = findings(&inside, &on_disk, Some("n1"));
+        assert_eq!(names(&found, Outcome::Refused), [checks::RUNTIME_DIR]);
+        assert!(found[0].text.contains("node.runtime_dir"), "{found:?}");
+        assert!(
+            found[0]
+                .text
+                .contains("the runtime directory is on the shared directory")
+        );
+        assert!(found[0].text.contains("`n1`"));
+        assert!(found[0].refusal().text().ends_with("(node.filesystem)"));
+        // A network mount, also with no other member.
+        let on_nfs = Seen {
+            data: Some(nfs("/srv/data", "rw,hard")),
+            sockets: Some(local("/srv/data/run")),
+            same_device: false,
+        };
+        let found = findings(&inside, &on_nfs, None);
+        assert_eq!(names(&found, Outcome::Refused), [checks::RUNTIME_DIR]);
+        // With `node.runtime_dir` on the node's own machine: accepted.
+        let own = inside.clone().with_lock_dir("/run/openseat-n0");
+        assert!(findings(&own, &on_nfs, Some("n1")).is_empty());
+        assert!(findings(&own, &on_disk, Some("n1")).is_empty());
+    }
+
+    /// C76: the decision for the Hub's own SQLite database.
+    #[test]
+    fn a_sqlite_database_on_a_network_mount_is_warned_about_or_refused() {
+        let database = Path::new("/srv/data/hub.db");
+        assert_eq!(sqlite_mount(database, None), SqliteMount::Good);
+        assert_eq!(
+            sqlite_mount(database, Some(&local("/srv/data"))),
+            SqliteMount::Good
+        );
+        // Local locks: refused.
+        for options in ["rw,vers=3,nolock", "rw,vers=3,local_lock=flock"] {
+            let SqliteMount::Refused(text) =
+                sqlite_mount(database, Some(&nfs("/srv/data", options)))
+            else {
+                panic!("{options} is refused");
+            };
+            assert!(text.contains("/srv/data/hub.db"), "{text}");
+        }
+        // Working locks: a warning, which also says what a cut does.
+        let SqliteMount::Warned(text) = sqlite_mount(
+            database,
+            Some(&nfs("/srv/data", "rw,vers=4.2,local_lock=none")),
+        ) else {
+            panic!("a network mount with locks is warned about");
+        };
+        assert!(text.contains("loses its lock without being told"), "{text}");
+    }
+
+    /// C76 at a start: a Hub on SQLite whose database is on a mount shown
+    /// with `nolock` is refused before the database is opened; on a
+    /// network mount with locks it starts.
+    #[tokio::test]
+    async fn a_hub_on_sqlite_is_refused_on_a_mount_with_local_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(dir.path()).unwrap();
+        let config_at = |data: &str| {
+            let text = format!(
+                "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8080\"\n\
+                 data_dir = \"{0}/{data}\"\nkeys_dir = \"{0}/keys\"\n\
+                 allow_insecure_cookies = true\n\
+                 [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+                 [[interpreters.python]]\nversion = \"3.1\"\npath = \"/nonexistent/python3\"\n\
+                 [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n",
+                real.display()
+            );
+            openseat_types::config::HubConfig::parse(&text).unwrap()
+        };
+        let line = |data: &str, options: &str| {
+            format!(
+                "1 1 0:1 / {}/{data} rw - nfs server:/x {options}",
+                real.display()
+            )
+        };
+        mounts::give(&line("nolock", "rw,vers=3,hard,nolock,local_lock=all"));
+        mounts::give(&line("locks", "rw,vers=3,hard,local_lock=none"));
+        // Refused, and no database is made or opened.
+        let config = config_at("nolock");
+        let layout = crate::config::layout(&config);
+        crate::startup::ensure_layout_for(&layout, false).unwrap();
+        let refused = match crate::database::open(&config, &layout, "a test", Duration::ZERO).await
+        {
+            Ok(_) => panic!("a Hub on a mount with `nolock` is refused"),
+            Err(why) => why,
+        };
+        assert!(refused.contains("`nolock`"), "{refused}");
+        assert!(
+            refused.ends_with("(storage.database_unsupported)"),
+            "{refused}"
+        );
+        assert!(!layout.database().exists(), "no database was made");
+        // With locks: it starts (and warns).
+        let config = config_at("locks");
+        let layout = crate::config::layout(&config);
+        crate::startup::ensure_layout_for(&layout, true).unwrap();
+        assert!(matches!(
+            sqlite_mount(&layout.database(), mounts::of(&layout.database()).as_ref()),
+            SqliteMount::Warned(_)
+        ));
+        let opened = crate::database::open(&config, &layout, "a test", Duration::ZERO)
+            .await
+            .expect("a Hub on a network mount with locks starts");
+        // On SQLite: no witness, no task of the data directory, and no
+        // member's file (C117(6)).
+        let member = opened.holding.member().expect("a Hub is a member");
+        start_tasks(member);
+        assert!(member.shared().tasks().is_empty());
+        assert_eq!(member.shared().guarded().limit(), None);
+        assert!(!layout.members_dir().exists());
+        opened.finish().await;
+    }
+
+    fn pool(limit_ms: u64, stuck_after_ms: u64) -> Guarded {
+        Guarded::tuned(
+            Some(Duration::from_millis(limit_ms)),
+            openseat_types::shared::Tuning {
+                threads: 4,
+                stuck_after: Duration::from_millis(stuck_after_ms),
+                idle_for: Duration::from_secs(30),
+            },
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_is_published_follows_the_state_and_reads_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path(), dir.path().join("run"));
+        let shared =
+            Shared::with_pool(DatabaseKind::Postgres, layout, Layer::none(), pool(50, 200));
+        assert_eq!(shared.published().storage, PublishedStorage::Answers);
+        assert_eq!(shared.readiness(true), Ready::Yes);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        assert!(shared.call(move || held.recv().is_ok()).await.is_err());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(shared.state(), StorageState::Stuck);
+        assert_eq!(shared.published().storage, PublishedStorage::Stuck);
+        // Stuck, and nothing known of another member: ready.
+        assert_eq!(shared.readiness(true), Ready::Yes);
+        shared.note_another(true);
+        assert_eq!(shared.readiness(true), Ready::KeepOnly);
+        assert_eq!(shared.readiness(false), Ready::No);
+        shared.note_another(false);
+        assert_eq!(shared.readiness(true), Ready::Yes);
+        // It answers again.
+        drop(release);
+        assert_eq!(shared.call(|| 1).await, Ok(1));
+        assert_eq!(shared.published().storage, PublishedStorage::Answers);
+        shared.note_another(true);
+        assert_eq!(shared.readiness(true), Ready::Yes);
+        // The warnings are published, with the one of a node not seen.
+        shared.set_warnings(vec!["slow".into()]);
+        shared.set_not_seen(true);
+        let warnings = shared.published().warnings;
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[1].contains("not seen by another member"));
+        assert!(warnings[1].ends_with("(node.filesystem)"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_members_file_is_written_once_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path(), dir.path().join("run"));
+        let shared = Shared::with_layer(DatabaseKind::Postgres, layout.clone(), Layer::none());
+        write_member_file(&shared, "member-a", "proof-a")
+            .await
+            .unwrap();
+        let at = layout.members_dir().join("member-a");
+        assert_eq!(std::fs::read_to_string(&at).unwrap(), "proof-a\n");
+        let mode = std::fs::metadata(&at).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // Again with the same value: left. With another: refused.
+        write_member_file(&shared, "member-a", "proof-a")
+            .await
+            .unwrap();
+        let refused = write_member_file(&shared, "member-a", "proof-b").await;
+        assert_eq!(
+            refused.unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read_to_string(&at).unwrap(), "proof-a\n");
+        assert_eq!(
+            read_small(&layout.members_dir(), "member-a").unwrap(),
+            "proof-a\n"
+        );
+    }
+
+    /// A Hub on PostgreSQL in a directory of its own, as a start opens
+    /// it; `None` where no server is given.
+    #[cfg(feature = "postgres")]
+    async fn hub_on_postgres(test: &str, dir: &Path) -> Option<(crate::database::Opened, Layout)> {
+        let server = openseat_store::testing_postgres::server_or_skip(test)?;
+        let db = server.fresh().await;
+        let text = format!(
+            "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8080\"\n\
+             data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
+             [node]\nname = \"n0\"\n\
+             [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+             [[interpreters.python]]\nversion = \"3.1\"\npath = \"/nonexistent/python3\"\n\
+             [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n{1}",
+            dir.display(),
+            db.database_table(&dir.join("pg-password")),
+        );
+        let config = openseat_types::config::HubConfig::parse(&text).unwrap();
+        let layout = crate::config::layout(&config);
+        crate::startup::ensure_layout_for(&layout, false).unwrap();
+        let opened = crate::database::open(&config, &layout, "a test", crate::database::START_WAIT)
+            .await
+            .expect("the Hub joins and becomes active");
+        Some((opened, layout))
+    }
+
+    /// A member of another node, `joining`, made through the store as a
+    /// second Hub's join makes it.
+    #[cfg(feature = "postgres")]
+    async fn joining(store: &HubStore, name: &str, proof: &str) -> Member {
+        use openseat_store::model::{JoinRule, Joined, NewMember};
+        let new = NewMember {
+            id: NodeId::new(),
+            name: name.to_owned(),
+            release: Release {
+                text: openseat_types::VERSION.to_owned(),
+                serial: openseat_types::release::SERIAL,
+            },
+            platform: "test".into(),
+            fingerprints: BTreeMap::new(),
+            host: HostMark {
+                boot_id: "another-host".into(),
+                lock_dev: 1,
+                lock_ino: 2,
+                pid: 3,
+                process_started: 4,
+            },
+            proof: proof.to_owned(),
+        };
+        let rule = JoinRule {
+            node_timeout: Duration::from_secs(30),
+            alone: false,
+            succeeds: None,
+        };
+        match store.join_member(&new, &rule).await.unwrap() {
+            Joined::Member(member) => *member,
+            Joined::Refused(why) => panic!("the member was refused: {why:?}"),
+        }
+    }
+
+    /// C104, against a real store: an active member records itself for a
+    /// joining member only when the file under `members/` holds the
+    /// row's `proof`; a member that is not active records nothing; and
+    /// the joining member becomes `active` only with that record.
+    #[cfg(feature = "postgres")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_witness_records_a_file_equal_to_the_proof_and_nothing_else() {
+        use openseat_store::model::MemberActivated;
+        let dir = tempfile::tempdir().unwrap();
+        let Some((opened, layout)) = hub_on_postgres(
+            "the_witness_records_a_file_equal_to_the_proof_and_nothing_else",
+            dir.path(),
+        )
+        .await
+        else {
+            return;
+        };
+        let member = opened.holding.member().expect("a Hub is a member");
+        let (shared, store, me) = (member.shared(), member.following(), member.id());
+        // The Hub wrote its own file when it joined: its row's `proof`.
+        let mine = store.member(&me).await.unwrap().unwrap();
+        assert!(!mine.proof.is_empty());
+        assert_eq!(
+            read_member_file(&layout, me.as_str()).unwrap(),
+            format!("{}\n", mine.proof)
+        );
+        // The witness and nothing more runs before the start's tasks.
+        assert_eq!(shared.tasks(), ["witness"]);
+        assert_eq!(shared.guarded().limit(), Some(CALL_LIMIT));
+
+        let other = joining(&store, "n1", "the-proof-of-n1").await;
+        let seen_by = |id: NodeId| {
+            let store = store.clone();
+            async move { store.member(&id).await.unwrap().unwrap().seen_by }
+        };
+        // Another member is active and has not seen it: not active.
+        assert_eq!(
+            store.activate_member(&other.id).await.unwrap(),
+            MemberActivated::NotSeen
+        );
+        // No file: nothing is recorded.
+        assert_eq!(witness::pass(&shared, &store, &me).await, 0);
+        assert_eq!(seen_by(other.id.clone()).await, None);
+        // A file with other content, as a copy of another directory or a
+        // file of an earlier start would have: nothing is recorded.
+        let at = layout.members_dir().join(other.id.as_str());
+        std::fs::write(&at, "another-proof\n").unwrap();
+        assert_eq!(witness::pass(&shared, &store, &me).await, 0);
+        assert_eq!(seen_by(other.id.clone()).await, None);
+        assert_eq!(
+            store.activate_member(&other.id).await.unwrap(),
+            MemberActivated::NotSeen
+        );
+        // The file holds the row's proof, but the one that looks is not
+        // an active member: nothing is recorded.
+        std::fs::write(&at, "the-proof-of-n1\n").unwrap();
+        let third = joining(&store, "n2", "the-proof-of-n2").await;
+        assert_eq!(witness::pass(&shared, &store, &third.id).await, 0);
+        assert_eq!(seen_by(other.id.clone()).await, None);
+        // An active member looks: recorded, once.
+        assert_eq!(witness::pass(&shared, &store, &me).await, 1);
+        assert_eq!(seen_by(other.id.clone()).await, Some(me.clone()));
+        assert_eq!(seen_by(third.id.clone()).await, None);
+        assert_eq!(witness::pass(&shared, &store, &me).await, 0);
+        // Seen: it becomes active. The one not seen does not.
+        assert_eq!(
+            store.activate_member(&other.id).await.unwrap(),
+            MemberActivated::Yes
+        );
+        assert_eq!(
+            store.activate_member(&third.id).await.unwrap(),
+            MemberActivated::NotSeen
+        );
+        opened.finish().await;
+    }
+
+    /// The checks before a node is active, against a real store (§3,
+    /// C68, C116(3)): the file of the oldest active member must be in
+    /// this node's directory with the content of its row, and the
+    /// runtime directory must not be inside a shared data directory.
+    #[cfg(feature = "postgres")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_joining_node_reads_the_oldest_members_file_in_its_own_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((opened, layout)) = hub_on_postgres(
+            "a_joining_node_reads_the_oldest_members_file_in_its_own_directory",
+            dir.path(),
+        )
+        .await
+        else {
+            return;
+        };
+        let member = opened.holding.member().expect("a Hub is a member");
+        let (store, first) = (member.following(), member.id());
+        let other = joining(&store, "n1", "the-proof-of-n1").await;
+        let check = |layout: Layout| {
+            let (store, other) = (store.clone(), other.clone());
+            async move {
+                let shared = Shared::with_layer(DatabaseKind::Postgres, layout, Layer::none());
+                before_active(&shared, &store, &other.id, "n1", &other.proof)
+                    .await
+                    .map_err(|refusal| refusal.text())
+            }
+        };
+        // Another directory, with a runtime directory of the node's own:
+        // the first member's file is not there.
+        let copy = dir.path().join("copy");
+        std::fs::create_dir_all(&copy).unwrap();
+        let elsewhere = Layout::new(&copy, copy.join("run")).with_lock_dir(dir.path().join("own"));
+        let refused = check(elsewhere.clone()).await.unwrap_err();
+        assert!(refused.contains("the check `member's file`"), "{refused}");
+        assert!(refused.contains("is not there"), "{refused}");
+        assert!(refused.contains("the node `n0`"), "{refused}");
+        assert!(refused.ends_with("(node.filesystem)"), "{refused}");
+        // The node wrote its own file before it read the other's.
+        assert_eq!(
+            read_member_file(&elsewhere, other.id.as_str()).unwrap(),
+            "the-proof-of-n1\n"
+        );
+        // A file of that name with other content.
+        let theirs = elsewhere.members_dir().join(first.as_str());
+        std::fs::write(&theirs, "not the proof\n").unwrap();
+        let refused = check(elsewhere.clone()).await.unwrap_err();
+        assert!(
+            refused.contains("has other content than its row"),
+            "{refused}"
+        );
+        // A copy made after the first member joined holds its file: this
+        // half passes, and the witness decides (C104).
+        std::fs::copy(layout.members_dir().join(first.as_str()), &theirs).unwrap();
+        check(elsewhere.clone())
+            .await
+            .expect("the copy passes the first half");
+        // The real directory, the runtime directory inside it, and a
+        // member of another name that is not ended: refused (C117(3)).
+        let refused = check(layout.clone()).await.unwrap_err();
+        assert!(
+            refused.contains("the check `runtime directory`"),
+            "{refused}"
+        );
+        assert!(refused.contains("node.runtime_dir"), "{refused}");
+        assert!(refused.ends_with("(node.filesystem)"), "{refused}");
+        // With a runtime directory of its own: accepted.
+        check(layout.clone().with_lock_dir(dir.path().join("own")))
+            .await
+            .expect("the real directory passes");
+        opened.finish().await;
+    }
+
+    /// The stand-in of a storage that squashes root (C68, C117(9)).
+    #[cfg(feature = "cluster-preview")]
+    #[test]
+    fn a_layer_that_refuses_a_change_of_owner_fails_the_trial_as_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = dir.path().join("layer");
+        let layer = Layer::at(&control);
+        assert_eq!(root_trial(&layer), None, "no control file: no layer");
+        std::fs::write(&control, "refuse_chown\n").unwrap();
+        let finding = root_trial(&layer).expect("the trial fails");
+        assert_eq!(finding.check, checks::ROOT_IS_ROOT);
+        assert_eq!(finding.outcome, Outcome::Refused);
+        assert!(
+            finding
+                .refusal()
+                .text()
+                .contains("the check `root is root`")
+        );
+        assert!(layer.refuses_chown() && !layer.lacks_noreplace());
+        std::fs::write(&control, "no_noreplace\n").unwrap();
+        assert!(!layer.refuses_chown() && layer.lacks_noreplace());
+        assert_eq!(root_trial(&Layer::none()), None);
+    }
+
+    /// The source of the Hub, read (C103): no guarded call is made while
+    /// a lock of the Hub's own is held. A line that makes a guarded call
+    /// must not follow, in the same block, a `let` that keeps the guard
+    /// of a lock, unless the guard was dropped before.
+    ///
+    /// Covered: every file under `crates/openseat-hub/src`. Not covered
+    /// yet: the executor, the deployer and the proxy, whose work on the
+    /// data directory moves to the guarded threads in the second round
+    /// of the piece, with this test's reach.
+    #[test]
+    fn no_guarded_call_is_made_while_a_lock_is_held() {
+        fn files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut sources = Vec::new();
+        files(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut sources,
+        );
+        assert!(sources.len() > 20, "the sources are read");
+        let mut calls = 0;
+        let mut faults = Vec::new();
+        for path in sources {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let (found, bad) = guarded_calls_under_a_lock(&text);
+            calls += found;
+            for line in bad {
+                faults.push(format!("{}:{line}", path.display()));
+            }
+        }
+        assert!(
+            calls >= 5,
+            "the guarded calls of the Hub are found: {calls}"
+        );
+        assert!(
+            faults.is_empty(),
+            "a guarded call is made while a lock is held: {faults:?}"
+        );
+    }
+
+    /// How many lines of `source` make a guarded call, and the numbers of
+    /// those made while the guard of a lock is in scope.
+    fn guarded_calls_under_a_lock(source: &str) -> (usize, Vec<usize>) {
+        const CALLS: [&str; 5] = [
+            ".call(move ||",
+            ".call(||",
+            "guarded.run(",
+            "guarded().run(",
+            "guarded().call(",
+        ];
+        let indent = |line: &str| line.len() - line.trim_start().len();
+        // The guards in scope: the indentation of their `let`, and their
+        // names.
+        let mut guards: Vec<(usize, String)> = Vec::new();
+        let mut calls = 0;
+        let mut faults = Vec::new();
+        for (number, line) in source.lines().enumerate() {
+            let code = line.trim_start();
+            if code.is_empty() || code.starts_with("//") {
+                continue;
+            }
+            // A line further out than a guard's `let` ends its block.
+            guards.retain(|(at, _)| indent(line) >= *at);
+            if let Some(rest) = code.strip_prefix("let ")
+                && let Some((name, value)) = rest.split_once('=')
+            {
+                let value = value.trim().trim_end_matches(';');
+                let keeps_guard = [".lock()", ".lock().await", ".read()", ".write()"]
+                    .iter()
+                    .any(|end| value.ends_with(end))
+                    || value.strip_prefix("locked(").is_some_and(|rest| {
+                        // The call's own closing bracket ends the value.
+                        let mut depth = 1;
+                        let end = rest.char_indices().find_map(|(at, c)| {
+                            match c {
+                                '(' => depth += 1,
+                                ')' => depth -= 1,
+                                _ => {}
+                            }
+                            (depth == 0).then_some(at)
+                        });
+                        end == Some(rest.len() - 1)
+                    });
+                if keeps_guard {
+                    let name = name.trim().trim_start_matches("mut ").to_owned();
+                    guards.push((indent(line), name));
+                }
+            }
+            if let Some(name) = code
+                .strip_prefix("drop(")
+                .and_then(|rest| rest.strip_suffix(");"))
+            {
+                guards.retain(|(_, held)| held != name);
+            }
+            if CALLS.iter().any(|call| code.contains(call)) {
+                calls += 1;
+                if !guards.is_empty() {
+                    faults.push(number + 1);
+                }
+            }
+        }
+        (calls, faults)
+    }
+
+    #[test]
+    fn the_reader_of_the_source_finds_a_call_under_a_lock() {
+        let bad = "fn f() {\n    let held = self.state.lock();\n    shared.call(move || 1);\n}\n";
+        assert_eq!(guarded_calls_under_a_lock(bad), (1, vec![3]));
+        let awaited = "fn f() {\n    let hold = self.hold.lock().await;\n    \
+                       let x = shared\n        .call(|| 1)\n        .await;\n}\n";
+        assert_eq!(guarded_calls_under_a_lock(awaited), (1, vec![4]));
+        let helper =
+            "fn f() {\n    let mut all = locked(&HELD);\n    guarded.run(None, || 1);\n}\n";
+        assert_eq!(guarded_calls_under_a_lock(helper), (1, vec![3]));
+        // Dropped before, in a block that has ended, or a value taken
+        // out of the lock in one statement: no guard is held.
+        let dropped = "fn f() {\n    let held = self.state.lock();\n    drop(held);\n    \
+                       shared.call(move || 1);\n}\n";
+        assert_eq!(guarded_calls_under_a_lock(dropped), (1, vec![]));
+        let block = "fn f() {\n    let id = {\n        let held = locked(&self.id);\n        \
+                     held.clone()\n    };\n    shared.call(move || 1);\n}\n";
+        assert_eq!(guarded_calls_under_a_lock(block), (1, vec![]));
+        let taken = "fn f() {\n    let id = locked(&self.id).clone();\n    \
+                     shared.call(move || 1);\n}\n";
+        assert_eq!(guarded_calls_under_a_lock(taken), (1, vec![]));
+    }
+}

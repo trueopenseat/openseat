@@ -1,0 +1,89 @@
+name: fast
+
+# The checks that run on the project's own runners (label `openseat-host`):
+# a machine that stays, so the build is kept between runs. It answers
+# sooner than ci.yml and platforms.yml, which run on hosted machines and
+# stay the check of record. It does not run for a pull request: a job here
+# is not discarded with its machine.
+on:
+  push:
+    branches: [main, "claude/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  # What ci.yml's `lint` runs, less the licence check, which needs nothing
+  # this machine keeps.
+  lint:
+    runs-on: [self-hosted, linux, x64, openseat-host]
+    timeout-minutes: 60
+    concurrency:
+      group: fast-lint-${{ github.ref }}
+      cancel-in-progress: true
+    env:
+      CARGO_BUILD_JOBS: "3"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: false
+      - name: The toolchain on the path
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Lint the Hub without the Connect extension
+        run: cargo clippy -p openseat-hub --no-default-features --all-targets --locked -- -D warnings
+      - name: Lint the Hub with the cluster preview
+        run: cargo clippy -p openseat-hub --features cluster-preview --all-targets --locked -- -D warnings
+      - name: Dependency rule
+        run: cargo xtask check-deps
+      - name: Kind-neutral code
+        run: cargo xtask check-kinds
+      - name: The example configuration is the packaged one
+        run: cmp packaging/hub.toml.example crates/openseat-types/hub.example.toml
+
+  # The `podman` kind with a real Podman, as platforms.yml's `podman` runs
+  # it. One at a time on the machine, whatever the branch: the suites use
+  # the machine's users and its Podman.
+  podman:
+    runs-on: [self-hosted, linux, x64, openseat-host]
+    timeout-minutes: 240
+    concurrency:
+      group: fast-podman
+      cancel-in-progress: false
+    env:
+      CARGO_BUILD_JOBS: "3"
+      # The machine's Podman is newer than the versions the tests name.
+      OPENSEAT_TEST_PODMAN_ACCEPT_VERSION: "5.7.0"
+    steps:
+      # An earlier run's build belongs to root.
+      - name: Take the checkout back
+        run: sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE"
+      - uses: actions/checkout@v4
+        with:
+          clean: false
+      - name: The toolchain on the path
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      # The Hub's tests run as the Hub's user, which must reach the
+      # checkout. Acceptable only on a machine that holds nothing else.
+      - name: Let other users into the checkout
+        run: chmod o+rx "$HOME" "$RUNNER_WORKSPACE/.." "$RUNNER_WORKSPACE" "$GITHUB_WORKSPACE"
+      - name: The podman kind's tests
+        run: >
+          sudo --preserve-env=PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG,CARGO_BUILD_JOBS,OPENSEAT_TEST_PODMAN_ACCEPT_VERSION
+          env "PATH=$(dirname "$(ls -d /opt/openseat-python/cpython-3.13*/bin/python3.13 | head -1)"):$PATH"
+          "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup"
+          scripts/podman-tests.sh
+      - name: Give the checkout back
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE" "$HOME/.cargo" || true

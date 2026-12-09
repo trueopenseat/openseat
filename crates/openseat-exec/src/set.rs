@@ -1199,6 +1199,30 @@ impl Backends {
         self.prepare_space_with(named, space).await
     }
 
+    /// As [`Backends::prepare_space_on`], asked for by a move (C160(1)):
+    /// an error is what the backend lets a move's refusal say
+    /// ([`Backend::move_refusal`](crate::Backend::move_refusal)), since
+    /// it becomes a line of the deployment's log.
+    pub async fn prepare_space_for_move(&self, name: &str, space: SpaceId) -> Result<PathBuf> {
+        let named = self.named(name)?;
+        self.prepare_space_with(named, space).await.map_err(|e| {
+            named
+                .backend
+                .move_refusal("the preparation of the space's data", space, e)
+        })
+    }
+
+    /// As [`Backends::remove_space_on`], asked for by a move (C160(1)):
+    /// an error is what the backend lets a move's refusal say.
+    pub async fn remove_space_for_move(&self, name: &str, space: SpaceId) -> Result<()> {
+        let named = self.named(name)?;
+        self.remove_space_on(Some(name), space).await.map_err(|e| {
+            named
+                .backend
+                .move_refusal("the removal of the space's data", space, e)
+        })
+    }
+
     async fn prepare_space_with(&self, named: &Named, space: SpaceId) -> Result<PathBuf> {
         self.may_begin("the preparation of a space's data", &named.name)?;
         let _starting = self.starting(named).await;

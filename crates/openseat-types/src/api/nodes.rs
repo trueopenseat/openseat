@@ -66,6 +66,26 @@ impl NodeEnded {
     }
 }
 
+/// Whether a node's data directory answers, as the node publishes it
+/// with its heartbeat (stage 5, piece 5.2b1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeStorage {
+    Answers,
+    /// No call on the data directory was answered in time for 30 s: the
+    /// node takes no new instance, run or build.
+    Stuck,
+}
+
+impl NodeStorage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            NodeStorage::Answers => "answers",
+            NodeStorage::Stuck => "stuck",
+        }
+    }
+}
+
 /// One start of a node.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeStatus {
@@ -92,6 +112,16 @@ pub struct NodeStatus {
     /// Whether this is the node that answered.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub this: bool,
+    /// The state of its data directory, as it last published it. Absent
+    /// on SQLite, for an ended member, and for a node that published
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<NodeStorage>,
+    /// What the node warns about: for example mount options that make
+    /// the data directory slow, or that no member has seen a joining
+    /// node's file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// The answer of [`LIST`].

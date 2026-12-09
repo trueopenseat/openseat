@@ -2428,9 +2428,11 @@ fn the_schedules_fire_once_per_firing_across_three_nodes_for_ten_minutes() {
         .expect("the holder is a node");
     // Between two firings: no run of the schedule is under way, and the
     // next firing is at least 20 s away. A run that its node left
-    // unfinished is ended by the janitor, which comes with piece 5.2a3;
-    // until then it holds every later firing back (`run.already_active`),
-    // whichever node holds the lease. The stop is in this window.
+    // unfinished is ended only once the runs of an ended member are
+    // taken over, which comes with piece 5.2d1 (the janitor of piece
+    // 5.2a3 ends the member, not its runs); until then it holds every
+    // later firing back (`run.already_active`), whichever node holds the
+    // lease. The stop is in this window.
     eventually(
         "the run of the last firing to end, well before the next",
         Duration::from_secs(120),

@@ -1,0 +1,360 @@
+//! Members of a cluster that end without saying so (stage 5, piece
+//! 5.2a3): the janitor declares a silent node `gone` and cleans what it
+//! left, a node that is only slow is not declared, and the commands that
+//! need the database alone wait for every node.
+//!
+//! Three real nodes on a database server of the harness's own, each with
+//! the lock in a directory of its own (`node.runtime_dir`). The tests
+//! need a build with the feature `cluster-preview`, as a build without
+//! admits one member (C90), and the server programs on the machine; a
+//! test that lacks them writes one line that says so and passes, unless
+//! `OPENSEAT_REQUIRE_CLUSTER=1`.
+
+#[path = "common/cluster.rs"]
+mod cluster;
+mod common;
+
+use cluster::{Cluster, ClusterOptions, Needs, NodeOptions, RuntimeDir, StartNodes};
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+/// The shortest times `[cluster]` takes: a node silent for 25 s may be
+/// declared gone, and a command waits 160 s after a silent node's last
+/// heartbeat (C95).
+const NODE_TIMEOUT: Duration = Duration::from_secs(25);
+const CLUSTER: &str = "\n[cluster]\nnode_timeout = \"25s\"\nrun_grace = \"2m\"\n";
+
+/// Three nodes on a database of the harness's own, none started, each
+/// with the short `[cluster]` times; `None` where the test cannot run.
+fn three_nodes(test: &str) -> Option<Cluster> {
+    if !cfg!(feature = "cluster-preview") {
+        eprintln!("skipped: {test}: this build admits one member (C90)");
+        return None;
+    }
+    if !cluster::can_run(
+        test,
+        Needs {
+            own_database: true,
+            ..Needs::default()
+        },
+    ) {
+        return None;
+    }
+    let own = NodeOptions {
+        pid_namespace: false,
+        runtime_dir: RuntimeDir::Own,
+    };
+    let cluster = Cluster::start(ClusterOptions {
+        nodes: 3,
+        start: StartNodes::None,
+        own_database: true,
+        node_options: BTreeMap::from([(0, own), (1, own), (2, own)]),
+        ..ClusterOptions::default()
+    });
+    for node in cluster.nodes() {
+        // The `[database]` table is the last: `[cluster]` follows it.
+        let config = std::fs::read_to_string(node.config_path()).unwrap();
+        std::fs::write(node.config_path(), format!("{config}{CLUSTER}")).unwrap();
+    }
+    Some(cluster)
+}
+
+/// Waits up to `limit` for `done`, and fails the test with `what`.
+fn eventually(what: &str, limit: Duration, mut done: impl FnMut() -> bool) -> Duration {
+    let started = Instant::now();
+    loop {
+        if done() {
+            return started.elapsed();
+        }
+        assert!(started.elapsed() < limit, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// The rows of `nodes`, by name and then by id: name, id, state and why
+/// it ended.
+fn rows(cluster: &Cluster) -> Vec<serde_json::Value> {
+    cluster
+        .database()
+        .sql("SELECT name, id, state, ended_why, cleaned_at FROM nodes ORDER BY name, id")
+}
+
+/// The live row of the node `name`: its id.
+fn live_id(cluster: &Cluster, name: &str) -> String {
+    let found = cluster.database().sql(&format!(
+        "SELECT id FROM nodes WHERE name = '{name}' AND state IN ('joining', 'active')"
+    ));
+    assert_eq!(found.len(), 1, "{name}: {:?}", rows(cluster));
+    found[0]["id"].as_str().unwrap().to_owned()
+}
+
+fn state_of(cluster: &Cluster, id: &str) -> (String, String) {
+    let found = cluster.database().sql(&format!(
+        "SELECT state, coalesce(ended_why, '') AS why FROM nodes WHERE id = '{id}'"
+    ));
+    (
+        found[0]["state"].as_str().unwrap().to_owned(),
+        found[0]["why"].as_str().unwrap().to_owned(),
+    )
+}
+
+fn events(cluster: &Cluster, kind: &str) -> i64 {
+    cluster.database().sql(&format!(
+        "SELECT count(*) AS n FROM events WHERE kind = '{kind}'"
+    ))[0]["n"]
+        .as_i64()
+        .unwrap()
+}
+
+/// A bash job space that ends at once, deployed with the CLI through the
+/// first node; the id of its deployment.
+fn deploy(cluster: &Cluster, space: &str) -> String {
+    let dir = cluster.dir().join("projects").join(space);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.sh"), "#!/bin/bash\necho done\n").unwrap();
+    if !dir.join("openseat.toml").exists() {
+        let init = cluster.cli("admin", Some(&dir), &["init"], None);
+        assert_eq!(init.code, 0, "{}", init.all());
+    }
+    let deployed = cluster.cli("admin", Some(&dir), &["deploy"], None);
+    assert_eq!(deployed.code, 0, "{}", deployed.all());
+    let last = cluster.database().sql(&format!(
+        "SELECT d.id FROM deployments d JOIN spaces s ON s.id = d.space_id \
+         WHERE s.name = '{space}' ORDER BY d.created_at DESC, d.id DESC LIMIT 1"
+    ));
+    last[0]["id"].as_str().unwrap().to_owned()
+}
+
+fn keys(cluster: &Cluster) -> usize {
+    std::fs::read_dir(cluster.dir().join("keys"))
+        .unwrap()
+        .count()
+}
+
+/// [5.2a3, G-1, G-2, G-6, C100, C106] Of three nodes, the Hub of one is
+/// killed and another is powered off with a deployment of it under way.
+/// Neither is `gone` while its heartbeat is younger than
+/// `cluster.node_timeout`; both are within a minute, each with one
+/// `node.gone`. The deployment ends failed with `deploy.interrupted`, and
+/// the same space deploys again through the node that lives. The killed
+/// node, started again, takes back what its earlier row still runs.
+/// Beside live nodes `rotate-keys`, `init-admin` and `db copy` are
+/// refused naming them, and write nothing; once every Hub is killed,
+/// `rotate-keys` is refused with the time that is left.
+#[test]
+fn a_silent_node_is_declared_gone_its_deployment_fails_and_commands_wait_for_every_node() {
+    let test = "a_silent_node_is_declared_gone";
+    let Some(cluster) = three_nodes(test) else {
+        return;
+    };
+    let started = Instant::now();
+    let token = cluster.first_admin(0);
+    assert!(!token.is_empty());
+    cluster.node(1).start();
+    cluster.node(2).start();
+    let ids: Vec<String> = ["n0", "n1", "n2"]
+        .iter()
+        .map(|name| live_id(&cluster, name))
+        .collect();
+    // A deployment of the third node's, left under way: its row as a
+    // node that was powered off mid-way leaves it.
+    let deployment = deploy(&cluster, "plain");
+    assert!(
+        cluster
+            .database()
+            .sql(&format!(
+                "UPDATE deployments SET state = 'restoring', finished_at = NULL, \
+                 version_id = NULL, node_id = '{}' WHERE id = '{deployment}' RETURNING id",
+                ids[2]
+            ))
+            .len()
+            == 1
+    );
+    // The first node has judged for a while: its own heartbeats are on
+    // time.
+    std::thread::sleep(Duration::from_secs(35).saturating_sub(started.elapsed()));
+
+    cluster.node(1).kill_hub();
+    cluster.node(2).power_off();
+    let ended = Instant::now();
+    std::thread::sleep(Duration::from_secs(15));
+    for id in &ids[1..] {
+        assert_eq!(state_of(&cluster, id).0, "active", "{:?}", rows(&cluster));
+    }
+    let gone_in = eventually("both silent nodes gone", Duration::from_secs(75), || {
+        ids[1..]
+            .iter()
+            .all(|id| state_of(&cluster, id) == ("gone".to_owned(), "silent".to_owned()))
+    }) + Duration::from_secs(15);
+    assert!(
+        ended.elapsed() >= NODE_TIMEOUT,
+        "declared before the timeout: {:?}",
+        rows(&cluster)
+    );
+    eprintln!("{test}: both nodes gone {gone_in:?} after they went silent");
+    eventually("the deployment failed", Duration::from_secs(30), || {
+        cluster
+            .database()
+            .sql(&format!(
+                "SELECT id FROM deployments WHERE id = '{deployment}' AND state = 'failed' \
+                 AND error_code = 'deploy.interrupted' AND finished_at IS NOT NULL"
+            ))
+            .len()
+            == 1
+    });
+    assert_eq!(events(&cluster, "node.gone"), 2, "{:?}", rows(&cluster));
+    assert_eq!(events(&cluster, "deployment.failed"), 1);
+    // The space deploys again, through the node that lives.
+    let again = deploy(&cluster, "plain");
+    assert_ne!(again, deployment);
+    // Later passes add nothing.
+    std::thread::sleep(Duration::from_secs(12));
+    assert_eq!(events(&cluster, "node.gone"), 2, "{:?}", rows(&cluster));
+    assert_eq!(events(&cluster, "deployment.failed"), 1);
+
+    // The killed node, started again, takes back what its earlier row
+    // still runs (C100).
+    cluster.node(1).start();
+    eventually("the second node's start", Duration::from_secs(30), || {
+        cluster.node(1).log().contains("taken back")
+    });
+    assert_ne!(live_id(&cluster, "n1"), ids[1]);
+
+    // Beside live nodes, the commands that need the database alone are
+    // refused, naming them, and write nothing.
+    let before = keys(&cluster);
+    let users = || {
+        cluster.database().sql("SELECT count(*) AS n FROM users")[0]["n"]
+            .as_i64()
+            .unwrap()
+    };
+    let had = users();
+    let sqlite = cluster.dir().join("on-sqlite.toml");
+    let text = std::fs::read_to_string(cluster.node(0).config_path()).unwrap();
+    let base = text.split("\n[database]\n").next().unwrap();
+    std::fs::write(&sqlite, format!("{base}\n[database]\nkind = \"sqlite\"\n")).unwrap();
+    for args in [
+        &["rotate-keys"][..],
+        &["init-admin"],
+        &["db", "copy", "--to", sqlite.to_str().unwrap()],
+    ] {
+        let refused = cluster.node(0).operator(args);
+        assert_ne!(refused.code, 0, "{args:?}: {}", refused.all());
+        let said = refused.all();
+        assert!(said.contains("storage.database_in_use"), "{args:?}: {said}");
+        assert!(
+            said.contains("`n0`") && said.contains("`n1`"),
+            "{args:?}: {said}"
+        );
+    }
+    assert_eq!(keys(&cluster), before, "nothing was resealed");
+    assert_eq!(users(), had, "nobody was made");
+
+    // Every Hub killed: refused while the heartbeats are fresh, then
+    // with the time left.
+    cluster.node(0).kill_hub();
+    cluster.node(1).kill_hub();
+    let killed = Instant::now();
+    let refused = cluster.node(0).operator(&["rotate-keys"]);
+    assert_ne!(refused.code, 0, "{}", refused.all());
+    assert!(
+        refused.all().contains("in use by the nodes"),
+        "{}",
+        refused.all()
+    );
+    std::thread::sleep((NODE_TIMEOUT + Duration::from_secs(2)).saturating_sub(killed.elapsed()));
+    let refused = cluster.node(0).operator(&["rotate-keys"]);
+    assert_ne!(refused.code, 0, "{}", refused.all());
+    assert!(
+        refused.all().contains("s more must pass"),
+        "{}",
+        refused.all()
+    );
+    assert_eq!(keys(&cluster), before, "nothing was resealed");
+    eprintln!("{test}: took {:?}", started.elapsed());
+}
+
+/// [5.2a3, G-3, C118(1)] Every statement of every node slowed by 20 s
+/// for two minutes: no node is declared gone, as no node's own
+/// heartbeats are on time and none judges. Then the way of the third
+/// node alone is slowed: it alone is declared gone. Its way is whole
+/// again: it joins as a new member within 15 s, and later passes fail
+/// nothing.
+#[test]
+fn a_slow_database_declares_nobody_and_a_slow_node_alone_is_declared_and_rejoins() {
+    let test = "a_slow_database_declares_nobody";
+    let Some(cluster) = three_nodes(test) else {
+        return;
+    };
+    let started = Instant::now();
+    cluster.first_admin(0);
+    cluster.node(1).start();
+    cluster.node(2).start();
+    let ids: Vec<String> = ["n0", "n1", "n2"]
+        .iter()
+        .map(|name| live_id(&cluster, name))
+        .collect();
+    std::thread::sleep(Duration::from_secs(35).saturating_sub(started.elapsed()));
+
+    // The whole database slow.
+    cluster.database().slow_pieces(Duration::from_secs(20));
+    let slowed = Instant::now();
+    while slowed.elapsed() < Duration::from_secs(120) {
+        std::thread::sleep(Duration::from_secs(5));
+        let ended = cluster
+            .database()
+            .sql("SELECT name FROM nodes WHERE state IN ('gone', 'left')");
+        assert!(
+            ended.is_empty(),
+            "a node was declared: {:?}",
+            rows(&cluster)
+        );
+    }
+    cluster.database().slow_pieces(Duration::ZERO);
+    // The nodes catch up; nobody was declared meanwhile.
+    std::thread::sleep(Duration::from_secs(40));
+    for id in &ids {
+        assert_eq!(state_of(&cluster, id).0, "active", "{:?}", rows(&cluster));
+    }
+    assert_eq!(events(&cluster, "node.gone"), 0);
+
+    // The third node's way alone slow: it is declared, by another node.
+    cluster
+        .node(2)
+        .slow_database_pieces(Duration::from_secs(20));
+    eventually("the third node gone", Duration::from_secs(90), || {
+        state_of(&cluster, &ids[2]).0 == "gone"
+    });
+    for id in &ids[..2] {
+        assert_eq!(state_of(&cluster, id).0, "active", "{:?}", rows(&cluster));
+    }
+    cluster.node(2).reconnect_database();
+    let whole = Instant::now();
+    eventually("the third node's rejoin", Duration::from_secs(60), || {
+        cluster
+            .database()
+            .sql("SELECT id FROM nodes WHERE name = 'n2' AND state = 'active'")
+            .len()
+            == 1
+    });
+    eprintln!(
+        "{test}: rejoined {:?} after its way was whole",
+        whole.elapsed()
+    );
+    assert!(
+        whole.elapsed() <= Duration::from_secs(15),
+        "{:?}",
+        rows(&cluster)
+    );
+    assert_eq!(events(&cluster, "node.gone"), 1);
+    // A deployment after the rejoin; later passes fail nothing.
+    let deployment = deploy(&cluster, "plain");
+    std::thread::sleep(Duration::from_secs(25));
+    let failed = cluster.database().sql(&format!(
+        "SELECT state FROM deployments WHERE id = '{deployment}'"
+    ));
+    assert_eq!(failed[0]["state"], "succeeded", "{failed:?}");
+    assert_eq!(events(&cluster, "deployment.failed"), 0);
+    assert_eq!(events(&cluster, "node.gone"), 1);
+    eprintln!("{test}: took {:?}", started.elapsed());
+}

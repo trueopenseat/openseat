@@ -349,6 +349,10 @@ where
     Box::pin(members::the_succession(&open().await)).await;
     Box::pin(members::leases_of_members(&open().await)).await;
     if expect.several_members {
+        Box::pin(members::a_cleaning_names_the_deployments_it_failed(
+            &open().await,
+        ))
+        .await;
         Box::pin(members::a_member_is_seen_declared_gone_and_cleaned(
             &open().await,
         ))

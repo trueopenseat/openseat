@@ -334,11 +334,16 @@ What happens, and what the test checks:
         for its life. The file is in the runtime directory:
         `/run/openseat` for the packaged service, and `run` inside the
         data directory for a Hub without the helper. `[node]
-        runtime_dir` names another directory. The directory must be on
-        the machine itself and in memory (tmpfs), as `/run` is;
-        `openseat-hub check` says so. A second Hub started with the same
-        runtime directory is refused at once with `node.name_taken`,
-        where the release before answered with the database's code.
+        runtime_dir` names another directory. A directory outside the
+        data directory must be on the machine itself and in memory
+        (tmpfs), as `/run` is: `openseat-hub check` reports a problem
+        for one on a disk or on a network file system. `check` accepts
+        the default inside the data directory. On PostgreSQL it adds a
+        warning there: nodes that share the data directory would share
+        the lock, so only one node can run with it. A second Hub started
+        with the same runtime directory is refused at once with
+        `node.name_taken`, where the release before answered with the
+        database's code.
     *   *The node's name.* On SQLite the node is named `local`. On
         PostgreSQL the name is made from the host's name, in lower case
         with `-` for every other character, unless `[node] name` sets
@@ -346,9 +351,14 @@ What happens, and what the test checks:
         it showed `local` before. `openseat admin nodes` lists the
         members.
     *   *Rows in `nodes`.* On PostgreSQL every start adds a row to the
-        table `nodes` and ends the row of the start before. Ended rows
-        stay until the janitor of a later piece removes them. On SQLite
-        a start removes ended rows older than a day.
+        table `nodes`. A start on the same boot of the host, with the
+        same runtime directory, ends the row of the start before at
+        once. After a reboot of the host the lock is gone and the start
+        cannot prove that the earlier process has ended: it ends that
+        row only once its last heartbeat is old, and waits up to 45
+        seconds for that. Ended rows stay until the janitor of a later
+        piece removes them. On SQLite a start removes ended rows older
+        than a day.
     *   *Commands after a Hub that did not stop.* `init-admin`,
         `rotate-keys`, `backend open`, `backend assign` and `db copy`
         are refused with `storage.database_in_use` while a Hub runs, as
@@ -356,9 +366,12 @@ What happens, and what the test checks:
         they are now refused for longer: until 5 minutes and 40 seconds
         after its last heartbeat, where the release before waited the
         30 seconds of the lease. The message says how long is left. A
-        Hub that is started again on the same host does not wait: it
-        takes over from the earlier process at once. Stop the Hub in an
-        orderly way before such a command and there is no wait.
+        Hub that is started again on the same host, on the same boot,
+        does not wait: it takes over from the earlier process at once.
+        A Hub started after a reboot of the host waits up to 45 seconds,
+        until the last heartbeat of the earlier process is old. Stop the
+        Hub in an orderly way before such a command and there is no
+        wait.
     *   *A Hub that cannot join again leaves.* A Hub on PostgreSQL whose
         member was ended while it could not reach the database joins
         again as a new member when the database is back. If that is
@@ -370,7 +383,12 @@ What happens, and what the test checks:
     *   *A deployment that a stop or a kill cut* is ended at the next
         start as before: `failed` with `deploy.interrupted`, with the
         failed phase and the result in its log and the event
-        `deployment.failed`.
+        `deployment.failed`. A start that is refused or killed before
+        it wrote this loses nothing: the start after it reads the logs
+        and writes what is missing. The result in the log is written
+        last. A start that was cut after the event and before the
+        result leaves the event to be written a second time; the
+        detail of that second event has `written_late`.
 *   **The configuration (stage 4).** A configuration that stage 3d
     accepted is refused in two cases. Run `openseat-hub check` with the
     new program before the upgrade: it names the key and what to change.

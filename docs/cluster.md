@@ -44,13 +44,14 @@ ways:
 | `left` | `stopped` | The Hub was stopped by the stop signal, and nothing it started went on running. |
 | `left` | `stopped_running` | The Hub was stopped by the stop signal, and instances or runs went on without it. |
 | `gone` | `succeeded` | A later start on the same host took over from it. |
-| `gone` | `silent` | Its heartbeat stopped for longer than `cluster.node_timeout`, and a start, or a command, declared it gone. In this release any start does so, whatever its node's name: it serves a database with one node. |
+| `gone` | `silent` | Its heartbeat stopped for longer than `cluster.node_timeout`, and the janitor of another member, a start, or a command declared it gone. In this release any start does so, whatever its node's name: it serves a database with one node. |
 
 A Hub that is killed leaves its row as it was. The next start decides
 what becomes of it.
 
-Rows of ended members are kept. A later release removes them a day
-after they ended.
+Rows of ended members are kept for a day after they ended, and longer
+while a command still waits for them; then [the janitor](#the-janitor)
+removes them.
 
 ## The lock in the runtime directory
 
@@ -146,6 +147,61 @@ The readiness address `/.openseat-hub/ready` answers as it did before
 throughout: a balancer does not take the node out for a rejoin. A Hub
 that is refused when it rejoins stops its instances and leaves.
 
+## The janitor
+
+On PostgreSQL one member at a time is the *janitor*: the one that holds
+the lease `janitor`. Every 10 seconds it looks at the members and:
+
+1.  declares `gone`, as `silent`, each other member whose heartbeat is
+    older than `cluster.node_timeout` by the database's clock, and
+    writes the event `node.gone` once for it;
+2.  cleans up after each member that is `gone`, and after each member
+    that `left` as `stopped_running` and whose heartbeat is older than
+    `cluster.node_timeout`: the deployments it left under way fail with
+    `deploy.interrupted` (their log gets its last line, and the event
+    `deployment.failed` is written), its changes under way fail, and
+    its leases end. Its spaces can be deployed again at once;
+3.  removes the rows that ended more than a day ago.
+
+A node judges the others only while its own heartbeats are on time: the
+last 6 of them, or the number that covers `cluster.node_timeout` when
+that is longer, each answered in time, and no write of its own held
+back. A database that is slow for every node therefore declares nobody;
+a node whose own way to the database is slow is declared by the others.
+
+The runs of a member that is declared gone are not moved by this
+release: they stay as they are until a later piece takes them over.
+
+On SQLite there is no janitor: the one Hub's start takes over from every
+row that is not ended.
+
+A start that finds earlier rows of its own node ended while the host
+lived (declared gone while it was cut off, or left with runs going on)
+takes back what those rows still run, and says so in its log.
+
+## Commands that need the database alone
+
+`rotate-keys`, `init-admin`, `backend open`, `backend assign` and
+`db copy` run only while no Hub uses the database. On PostgreSQL every
+member counts:
+
+*   a member whose heartbeat is younger than `cluster.node_timeout`
+    keeps the command out, and the refusal names its node;
+*   a member whose heartbeat stopped may still serve sessions and run
+    jobs where nobody can see it, cut off from the database. The command
+    waits for it: `cluster.run_grace`, plus 10 seconds, plus a tenth of
+    `cluster.run_grace` or 30 seconds, whichever is longer, after its
+    last heartbeat. With the default `run_grace` of 5 minutes that is 6
+    minutes and 10 seconds. The refusal names the node and says how many
+    seconds are left, and the node is declared gone;
+*   a member that `left` while its runs went on does not keep the
+    command out. The command names those runs on its standard error and
+    leaves them running.
+
+The refusal is
+[`storage.database_in_use`](./troubleshooting.md#storagedatabase_in_use).
+Stop the Hub on every node of the database, then run the command.
+
 ## Stopping a Hub
 
 A Hub that gets the stop signal ends its member's row itself, as `left`.
@@ -159,12 +215,16 @@ takes over from it.
 that ended within a day:
 
 ```text
-NODE     STATE   ID          PID   HEARTBEAT  RELEASE  PLATFORM             STARTED
-hub-1 *  active  01a2…e734   4711  2s         0.1.0    ubuntu 24.04 x86_64  2026-05-04T09:12:44.120Z
+NODE     STATE   ID          PID   HEARTBEAT  STORAGE  RELEASE  PLATFORM             STARTED
+hub-1 *  active  01a2…e734   4711  2s         answers  0.1.0    ubuntu 24.04 x86_64  2026-05-04T09:12:44.120Z
 ```
 
 `*` marks the node that answered. `HEARTBEAT` is the age of the last
-heartbeat by the database's clock; `-` on SQLite. The same list is
+heartbeat by the database's clock; `-` on SQLite. `STORAGE` is whether
+the node's data directory answers, as the node said with its last
+heartbeat: `answers` or `stuck`, and `-` on SQLite. Below the table
+there is a line `warning: node <name>: …` for each warning a node has
+about its data directory. The same list is
 `GET /api/v1/admin/nodes`, for an administrator's token with the `admin`
 scope.
 
@@ -172,15 +232,127 @@ scope.
 directory and what is wrong with it, which process last took the lock,
 and on PostgreSQL the members, the difference between this host's clock
 and the database's, and whether a Hub started here now could join. It
-warns on a host that was suspended since it booted.
+warns on a host that was suspended since it booted. Under `filesystem:`
+it prints the mount of the data directory and what the checks of [The
+data directory of a member](#the-data-directory-of-a-member) find
+there: a problem on PostgreSQL, a warning on SQLite, where they stop no
+start. It writes and syncs a file, and reads the files of the active
+members. It says that the trial as root is not tried.
+
+## The data directory of a member
+
+With PostgreSQL, every Hub checks its data directory before it becomes
+`active`. The checks are made for several nodes that share one
+directory, and a single node passes them on a local disk without any
+setting.
+
+**What must be true of a shared directory.** Root on each node must be
+root on the directory: a storage that maps root to another user ("root
+squash") cannot be used, because the helper could not give a space's
+files to the space's user. The export must be open to the nodes only,
+because whoever can mount it as root can read every space's files and
+secrets.
+
+**What a Hub checks**, each with the name that the message gives:
+
+| Check | What is refused |
+| --- | --- |
+| `mount options` | A network file system mounted with `soft` or `softerr`, with `nolock`, with `local_lock` other than `none`, or read-only. |
+| `sockets` | The instances' sockets on the data directory's network file system. A socket belongs to one machine. |
+| `runtime directory` | The lock's directory inside the data directory, when that directory is a network mount or when a node of another name uses it. Set [`node.runtime_dir`](./configuration.md#node) to a directory on the node's own machine. |
+| `write and sync` | The member's file cannot be written and synced under `members/` in the data directory, or the directory does not answer within 5 s. |
+| `member's file` | The file of the oldest active member is missing here, or holds something else than its row says. |
+| `not seen by another member` | No active member has read this node's file. |
+
+A Hub that fails one of the first five stops with
+[`node.filesystem`](./troubleshooting.md#nodefilesystem), which names
+the check. Its row stays `joining`, with the message, for `admin nodes`
+to show; a later start of the node takes the row over.
+
+**Warned about, not refused:** `noac`, `actimeo=0` or `acregmax=0`
+(attributes of files are then asked from the server every time, which
+is slow, not wrong), and a network file system other than NFS 3, NFS 4
+and GlusterFS ("not tried"). The warnings are logged at each start and
+shown by `check` and by `admin nodes`.
+
+**Recommended, and not checked**, because nothing on one node shows
+them: mount with `hard`; use one protocol version on all nodes; make the
+export with `sync`. An application that passes files between its
+instances sees a new file only when the attribute time of the directory
+has passed; give such a mount a short one for directories (`acdirmax`).
+The Hub itself needs none of these to see new files.
+
+**Each member proves that it sees the directory the others see.** A
+member writes the file `members/<its id>` in the data directory. The
+file holds a random value that is also in the member's row. A joining
+node reads the file of the oldest active member and compares it with
+that member's row. Then it waits: every active member looks every 5 s
+for joining rows that nobody has seen, reads the joining member's file
+in its own directory, and records itself in the row when the content
+is right. Only then does the node become `active`. A node on a copy of
+the directory, even one made a moment ago, is never seen. After 15 s
+it logs that, and `admin nodes` shows the same text as a warning on
+its row; it keeps waiting, and it becomes active when its directory is
+the real one. The first node of a database has nobody to wait for.
+The files of ended members stay for now.
+
+**A directory that stands still.** A network file system that is not
+reachable makes whoever calls it wait, sometimes without end. The Hub
+makes its calls on the data directory in a set of at most sixteen
+threads of their own, gives each call 5 s on PostgreSQL, and lets go
+of a call that takes longer; the thread goes back to the set when the
+call returns. When no call was answered in time for 30 s, the node is
+*stuck*:
+
+*   it logs that and records the event `node.storage_stuck`;
+*   it starts no instance, run or build, and its heartbeat goes on, so
+    it is not declared gone;
+*   `admin nodes` shows `stuck` in the column `STORAGE`;
+*   it answers `404` on `/.openseat-hub/ready` while another active
+    member said, in a heartbeat written at least 10 s after this node
+    became stuck and not older than three heartbeats, that its
+    directory answers. A balancer that reads `404` as "keep its
+    browsers, send no new ones" then sends new browsers elsewhere.
+    When the directory is stuck for every node, each answers `200`;
+*   it tries a small read every 10 s, and takes work again when one
+    is answered.
+
+On SQLite a call has no time limit and nothing of this runs.
+
+In this release only the checks, the member's file and the small read
+go through these threads. The rest of the Hub's work on the data
+directory follows.
+
+**How slow a network file system is.** These are measurements on one
+machine with an added delay, not a promise. With the client's caches
+filled, an instance started from NFS as fast as from a local disk. The
+first start on a node after a mount took about 3 s more for a Python
+environment at a round trip of 0.6 ms and about 10 s more at 2 ms, and
+about 1 s and 3 s for an R library. Building an environment there took
+five to seven times as long as on a local disk.
+
+**What was tried.** Several nodes were tried on one machine only: one
+PostgreSQL server, one directory, a small balancer. No shared file
+system and no cloud file service is named as supported.
+
+**A single Hub on SQLite** keeps its database file in the data
+directory. On a network mount a lock is all that keeps a second Hub
+on another machine off that file. A Hub on SQLite refuses to start
+with
+[`storage.database_unsupported`](./troubleshooting.md#storagedatabase_unsupported)
+when the mount keeps locks on each machine alone (`nolock`, or
+`local_lock` other than `none`), and warns at each start on any other
+network mount. `openseat-hub check` reports both as a problem.
 
 ## `[cluster]`
 
 Three keys set how nodes watch each other. They are used only with
 PostgreSQL, and every node of one database must have the same values.
-See [`[cluster]`](./configuration.md#cluster). With one node only
-`node_timeout` matters: it is the age at which a start of the same name
-on another boot, or a command, declares a silent member gone.
+See [`[cluster]`](./configuration.md#cluster). `node_timeout` is the
+age of a heartbeat at which the janitor, or a start of the same name on
+another boot, declares a silent member gone. `run_grace` sets how long a
+command that needs the database alone waits after the last heartbeat of
+a member that went silent.
 
 ## What must not be done
 
@@ -199,10 +371,13 @@ on another boot, or a command, declares a silent member gone.
 These parts of stage 5.2 are not built yet:
 
 *   several nodes serving one database at one time;
-*   the janitor that declares a silent member gone without a start or a
-    command, and that cleans up what it left;
 *   moving a lost run to another node;
 *   placing instances among nodes, and a browser's session on another
     node ([`node.session_elsewhere`](./troubleshooting.md#nodesession_elsewhere));
-*   the checks of the shared data directory
-    ([`node.filesystem`](./troubleshooting.md#nodefilesystem)).
+*   the Hub's work on a shared data directory through the guarded
+    calls of [The data directory of a
+    member](#the-data-directory-of-a-member): today only the checks, the
+    member's file and the small read use them, so a deployment or a log
+    on a directory that stands still can still wait there;
+*   the trial as root on the data directory, and the refusal of a node
+    whose file system is of another kind than the other nodes'.

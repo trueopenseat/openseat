@@ -638,7 +638,7 @@ Administration. Needs the admin role and a token from `openseat login
 | `admin integrations disconnect <USER> <INTEGRATION>` | Remove a user's connection. |
 | `admin images` | The images of the backends that run content in images (`podman`): for each configured image, the id its reference resolves to now and its state, and each older id while a stored version or an environment refers to it. Columns: `IMAGE WHICH ID STATE PLATFORM SPACES VERSIONS ENVIRONMENTS`. `SPACES` counts the spaces whose active version runs on the id; `VERSIONS` the retained versions on it, apart from the active ones; `ENVIRONMENTS` the environments built on it. An id under a name no longer configured is listed as `older, not configured`. It never starts a container: an image not self-tested yet shows `not examined`. See [podman.md](./podman.md#living-with-images). |
 | `admin rebuild <SPACE>... \| --all \| --image <NAME> [--include-owner-integrations] [--to-backend <BACKEND> [--allow-weaker]] [--no-wait]` | Rebuild spaces against the platform the server has now, such as after an upgrade of its host or of an image, or move them to another backend. Below. |
-| `admin nodes` | The nodes of the installation: each start of a node's Hub (a *member*) that is not ended, and those that ended within a day. Columns: `NODE STATE ID PID HEARTBEAT RELEASE PLATFORM STARTED`. `*` after a name marks the node that answered. `STATE` is `joining`, `active`, `draining`, `gone` or `left`, with why an ended one ended (`silent`, `succeeded`, `stopped`, `stopped_running`). `HEARTBEAT` is the age of the last heartbeat by the database's clock, `-` on SQLite. An installation with one node lists that node. See [cluster.md](./cluster.md). |
+| `admin nodes` | The nodes of the installation: each start of a node's Hub (a *member*) that is not ended, and those that ended within a day. Columns: `NODE STATE ID PID HEARTBEAT STORAGE RELEASE PLATFORM STARTED`. `*` after a name marks the node that answered. `STATE` is `joining`, `active`, `draining`, `gone` or `left`, with why an ended one ended (`silent`, `succeeded`, `stopped`, `stopped_running`). `HEARTBEAT` is the age of the last heartbeat by the database's clock, `-` on SQLite. `STORAGE` is `answers` or `stuck`: whether the node's data directory answers, `-` on SQLite; a `warning:` line follows the table for each warning a node has about its data directory. An installation with one node lists that node. See [cluster.md](./cluster.md). |
 | `admin rebuilds <ID> [--cancel]` | Show a rebuild, or cancel it after the deployment under way. |
 
 ```bash
@@ -869,6 +869,17 @@ PostgreSQL it also prints each member that is not ended, how far this host's
 clock is from the database's, and whether a Hub started here now could join.
 `check` reads the lock file and takes no lock: it does not disturb a serving
 Hub. See [cluster.md](./cluster.md).
+
+Under `filesystem:` it prints the mount of the data directory and what the
+checks of a member's data directory find: the mount's options, where the
+instances' sockets would be, a lock's directory inside a shared data
+directory, whether a file can be written and synced, and on PostgreSQL the
+files of the active members. On PostgreSQL a finding that would refuse a
+start is a problem; on SQLite it is a warning. A SQLite database on a
+network file system is a problem. The trial as root on the data directory is
+not made by this release, and `check` says so. For the trial `check` writes
+a small file in the data directory and removes it. See
+[cluster.md](./cluster.md#the-data-directory-of-a-member).
 
 On the `systemd` backend the helper attempts each forbidden action in probe
 units. Attempts that succeeded or could not be judged are listed under

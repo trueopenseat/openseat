@@ -161,6 +161,15 @@ impl Backend for Scripted {
         let _ = bytes;
         Err(openseat_exec::error::unsupported("room_for_move"))
     }
+    fn move_refusal(
+        &self,
+        asked: &str,
+        space: SpaceId,
+        error: openseat_types::error::Error,
+    ) -> openseat_types::error::Error {
+        let _ = (asked, space);
+        error
+    }
     async fn establish(&self) -> Result<Capabilities> {
         Ok(Backend::capabilities(self))
     }

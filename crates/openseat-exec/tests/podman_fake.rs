@@ -8439,6 +8439,56 @@ fn backend_error(e: &openseat_types::error::Error) -> Option<openseat_exec::erro
     openseat_exec::error::Error::of(e)
 }
 
+/// [C159(1)] What every refusal of a move is held to: it names no path
+/// of the host, in its message or in its detail. None of the directories
+/// of this place (the Hub's data directory, the kind's trees, all under
+/// the place's root), and nothing that has the form of an absolute path.
+/// The refusals of the tests of a move pass through it
+/// ([`Pathless::pathless`]).
+fn assert_no_host_path(place: &Place, e: &openseat_types::error::Error) {
+    let mut texts = vec![e.message.clone()];
+    if let Some(detail) = &e.detail {
+        texts.push(detail.to_string());
+    }
+    let mut dirs = vec![
+        place.root.path().to_path_buf(),
+        place.settings.layout.data_dir().to_path_buf(),
+        place.settings.layout.moving_dir(),
+        place.settings.layout.run_dir().to_path_buf(),
+        place.trees.data.clone(),
+        place.trees.transfer.clone(),
+        place.trees.logs.clone(),
+        place.trees.run_i.clone(),
+        place.trees.run_h.clone(),
+        place.trees.run_b.clone(),
+    ];
+    dirs.push(std::fs::canonicalize(place.root.path()).unwrap());
+    for text in &texts {
+        for dir in &dirs {
+            let dir = dir.display().to_string();
+            assert!(!text.contains(&dir), "a path of the host ({dir}): {e}");
+        }
+        for word in text.split(|c: char| c.is_whitespace() || "\"'`()[]{}<>,;".contains(c)) {
+            let mut chars = word.chars();
+            let absolute =
+                chars.next() == Some('/') && chars.next().is_some_and(char::is_alphanumeric);
+            assert!(!absolute, "a path of the host ({word}): {e}");
+        }
+    }
+}
+
+/// A refusal of a move, held to [`assert_no_host_path`].
+trait Pathless {
+    fn pathless(self, place: &Place) -> Self;
+}
+
+impl Pathless for openseat_types::error::Error {
+    fn pathless(self, place: &Place) -> Self {
+        assert_no_host_path(place, &self);
+        self
+    }
+}
+
 /// [4.3-K] `[4.3-K]` on the fake runtime: a space with data is handed over
 /// out of `podman` (maintenance packs, the Hub unpacks as its own) and
 /// taken back (the Hub packs, maintenance unpacks): files, modes, links,
@@ -8472,7 +8522,11 @@ async fn a_space_with_data_is_handed_over_and_taken_with_its_modes_and_links() {
         "only mine#!/bin/sh\nnested".len() as u64 + 8 * (1024 + 4096)
     );
     backend.room_for_move(bytes).await.unwrap();
-    let no_room = backend.room_for_move(u64::MAX / 4).await.unwrap_err();
+    let no_room = backend
+        .room_for_move(u64::MAX / 4)
+        .await
+        .unwrap_err()
+        .pathless(&place);
     assert_eq!(no_room.code, ErrorCode::StorageNoSpace, "{no_room}");
     assert!(no_room.message.contains("no room"), "{no_room}");
 
@@ -8515,8 +8569,17 @@ async fn a_space_with_data_is_handed_over_and_taken_with_its_modes_and_links() {
     // Nothing to hand over or take is `not_found`.
     let other = known_space(&place);
     for e in [
-        backend.hand_over_space(other).await.unwrap_err(),
-        backend.take_space(other).await.map(|_| ()).unwrap_err(),
+        backend
+            .hand_over_space(other)
+            .await
+            .unwrap_err()
+            .pathless(&place),
+        backend
+            .take_space(other)
+            .await
+            .map(|_| ())
+            .unwrap_err()
+            .pathless(&place),
     ] {
         assert!(
             matches!(
@@ -8549,7 +8612,11 @@ async fn a_hand_over_cut_off_before_its_removal_finishes_when_asked_again() {
         k.space_dirs_stay = true;
         k.maint_status.insert("remove".into(), 1);
     });
-    let e = backend.hand_over_space(space).await.unwrap_err();
+    let e = backend
+        .hand_over_space(space)
+        .await
+        .unwrap_err()
+        .pathless(&place);
     assert!(
         !matches!(
             backend_error(&e),
@@ -8559,7 +8626,11 @@ async fn a_hand_over_cut_off_before_its_removal_finishes_when_asked_again() {
     );
     assert!(move_note(&place, space).exists());
     assert_eq!(shape(&neutral(&place, space)), wanted);
-    let unfinished = backend.space_data_empty(space).await.unwrap_err();
+    let unfinished = backend
+        .space_data_empty(space)
+        .await
+        .unwrap_err()
+        .pathless(&place);
     assert!(unfinished.message.contains("not finished"), "{unfinished}");
     place.fake.set(|k| {
         k.space_dirs_stay = false;
@@ -8577,7 +8648,11 @@ async fn a_hand_over_cut_off_before_its_removal_finishes_when_asked_again() {
     std::fs::write(space_tree(&place, both).join("here.txt"), "here").unwrap();
     std::fs::create_dir_all(neutral(&place, both)).unwrap();
     std::fs::write(neutral(&place, both).join("there.txt"), "there").unwrap();
-    let e = backend.hand_over_space(both).await.unwrap_err();
+    let e = backend
+        .hand_over_space(both)
+        .await
+        .unwrap_err()
+        .pathless(&place);
     assert!(
         !matches!(
             backend_error(&e),
@@ -8607,7 +8682,11 @@ async fn a_take_that_fails_leaves_the_neutral_form_whole_and_is_done_again() {
     place.fake.set(|k| {
         k.maint_status.insert("unpack".into(), 1);
     });
-    backend.take_space(space).await.unwrap_err();
+    backend
+        .take_space(space)
+        .await
+        .unwrap_err()
+        .pathless(&place);
     assert_eq!(shape(&form), wanted, "the neutral form is whole");
     assert!(!space_tree(&place, space).exists(), "what was made goes");
     assert!(!move_note(&place, space).exists());
@@ -8682,9 +8761,17 @@ async fn what_a_move_cannot_carry_is_refused_by_name_and_nothing_changes() {
     fill_for_a_move(&tree);
     fifo(&tree.join("sub/a-pipe"));
     let wanted = shape(&tree);
-    let e = backend.space_data_size(space).await.unwrap_err();
+    let e = backend
+        .space_data_size(space)
+        .await
+        .unwrap_err()
+        .pathless(&place);
     assert!(refused(&e) && e.message.contains("a-pipe"), "{e}");
-    let e = backend.hand_over_space(space).await.unwrap_err();
+    let e = backend
+        .hand_over_space(space)
+        .await
+        .unwrap_err()
+        .pathless(&place);
     assert!(refused(&e) && e.message.contains("a-pipe"), "{e}");
     assert_eq!(shape(&tree), wanted);
     assert!(!neutral(&place, space).exists());
@@ -8714,7 +8801,11 @@ async fn what_a_move_cannot_carry_is_refused_by_name_and_nothing_changes() {
         fill_for_a_move(&form);
         make(&form);
         let before = shape(&form);
-        let e = backend.take_space(space).await.unwrap_err();
+        let e = backend
+            .take_space(space)
+            .await
+            .unwrap_err()
+            .pathless(&place);
         assert!(refused(&e) && e.message.contains(what), "{what}: {e}");
         assert_eq!(shape(&form), before, "{what}");
         assert!(!space_tree(&place, space).exists(), "{what}");
@@ -8731,16 +8822,28 @@ async fn what_a_move_cannot_carry_is_refused_by_name_and_nothing_changes() {
     let form = neutral(&place, space);
     fill_for_a_move(&form);
     if tagged(&form.join("private.txt")) {
-        let e = backend.take_space(space).await.unwrap_err();
+        let e = backend
+            .take_space(space)
+            .await
+            .unwrap_err()
+            .pathless(&place);
         assert!(refused(&e) && e.message.contains("user.origin"), "{e}");
         assert!(!space_tree(&place, space).exists());
         let space = known_space(&place);
         backend.prepare_space(space).await.unwrap();
         fill_for_a_move(&space_tree(&place, space));
         assert!(tagged(&space_tree(&place, space).join("private.txt")));
-        let e = backend.space_data_size(space).await.unwrap_err();
+        let e = backend
+            .space_data_size(space)
+            .await
+            .unwrap_err()
+            .pathless(&place);
         assert!(refused(&e) && e.message.contains("user.origin"), "{e}");
-        let e = backend.hand_over_space(space).await.unwrap_err();
+        let e = backend
+            .hand_over_space(space)
+            .await
+            .unwrap_err()
+            .pathless(&place);
         assert!(refused(&e) && e.message.contains("user.origin"), "{e}");
         assert!(!neutral(&place, space).exists());
     }
@@ -8748,7 +8851,11 @@ async fn what_a_move_cannot_carry_is_refused_by_name_and_nothing_changes() {
     // A neutral form that is a link is not a handed-over directory.
     let linked = known_space(&place);
     std::os::unix::fs::symlink(&tree, neutral(&place, linked)).unwrap();
-    let e = backend.take_space(linked).await.unwrap_err();
+    let e = backend
+        .take_space(linked)
+        .await
+        .unwrap_err()
+        .pathless(&place);
     assert!(refused(&e) && e.message.contains("not handed over"), "{e}");
 
     // A data directory here that is not empty, beside the neutral form
@@ -8758,7 +8865,7 @@ async fn what_a_move_cannot_carry_is_refused_by_name_and_nothing_changes() {
     backend.prepare_space(full).await.unwrap();
     std::fs::write(space_tree(&place, full).join("mine.txt"), "mine").unwrap();
     fill_for_a_move(&neutral(&place, full));
-    let e = backend.take_space(full).await.unwrap_err();
+    let e = backend.take_space(full).await.unwrap_err().pathless(&place);
     assert!(
         !refused(&e) && e.message.contains("no note of a move"),
         "{e}"
@@ -8782,8 +8889,16 @@ async fn a_container_or_a_noted_run_of_the_space_holds_its_move() {
     let instance = backend.start(spec.clone()).await.unwrap();
     std::fs::write(space_tree(&place, space).join("kept.txt"), "kept").unwrap();
     for e in [
-        backend.space_data_empty(space).await.unwrap_err(),
-        backend.hand_over_space(space).await.unwrap_err(),
+        backend
+            .space_data_empty(space)
+            .await
+            .unwrap_err()
+            .pathless(&place),
+        backend
+            .hand_over_space(space)
+            .await
+            .unwrap_err()
+            .pathless(&place),
     ] {
         assert!(
             matches!(
@@ -8812,7 +8927,11 @@ async fn a_container_or_a_noted_run_of_the_space_holds_its_move() {
         .join(run.to_string());
     std::fs::create_dir_all(&note).unwrap();
     std::fs::write(note.join("run.json"), "not json").unwrap();
-    let e = backend.hand_over_space(space).await.unwrap_err();
+    let e = backend
+        .hand_over_space(space)
+        .await
+        .unwrap_err()
+        .pathless(&place);
     assert!(
         matches!(
             backend_error(&e),
@@ -8871,7 +8990,11 @@ async fn a_removal_cut_off_after_any_entry_keeps_the_whole_copy() {
             let space = known_space(&place);
             fill_for_a_move(&neutral(&place, space));
             backend.cut_hub_removals_after(Some(cut));
-            let e = backend.take_space(space).await.unwrap_err();
+            let e = backend
+                .take_space(space)
+                .await
+                .unwrap_err()
+                .pathless(&place);
             backend.cut_hub_removals_after(None);
             assert!(
                 !matches!(
@@ -8905,7 +9028,11 @@ async fn a_removal_cut_off_after_any_entry_keeps_the_whole_copy() {
             backend.prepare_space(space).await.unwrap();
             fill_for_a_move(&space_tree(&place, space));
             place.fake.set(|k| k.space_removal_cut = Some(cut));
-            backend.hand_over_space(space).await.unwrap_err();
+            backend
+                .hand_over_space(space)
+                .await
+                .unwrap_err()
+                .pathless(&place);
             place.fake.set(|k| k.space_removal_cut = None);
             assert_eq!(
                 note_says(&place, space).as_deref(),
@@ -8999,7 +9126,11 @@ async fn a_crossing_that_cleaned_up_after_itself_is_a_typed_refusal() {
         place.fake.set(|k| {
             k.maint_status.insert("unpack".into(), i64::from(status));
         });
-        let e = backend.take_space(space).await.unwrap_err();
+        let e = backend
+            .take_space(space)
+            .await
+            .unwrap_err()
+            .pathless(&place);
         place.fake.set(|k| k.maint_status.clear());
         assert!(refused(&e) && e.message.contains(words), "{status}: {e}");
         assert_eq!(shape(&form), wanted);
@@ -9013,7 +9144,11 @@ async fn a_crossing_that_cleaned_up_after_itself_is_a_typed_refusal() {
         place.fake.set(|k| {
             k.maint_status.insert("pack".into(), i64::from(status));
         });
-        let e = backend.hand_over_space(space).await.unwrap_err();
+        let e = backend
+            .hand_over_space(space)
+            .await
+            .unwrap_err()
+            .pathless(&place);
         place.fake.set(|k| k.maint_status.clear());
         assert!(refused(&e) && e.message.contains(words), "{status}: {e}");
         assert_eq!(shape(&tree), wanted);
@@ -9043,9 +9178,23 @@ async fn an_unreadable_note_is_named_and_never_read_as_nothing_changed() {
     noted(&place, space, "half-written");
     let path = move_note(&place, space).display().to_string();
     for e in [
-        backend.hand_over_space(space).await.unwrap_err(),
-        backend.take_space(space).await.map(drop).unwrap_err(),
-        backend.space_data_size(space).await.map(drop).unwrap_err(),
+        backend
+            .hand_over_space(space)
+            .await
+            .unwrap_err()
+            .pathless(&place),
+        backend
+            .take_space(space)
+            .await
+            .map(drop)
+            .unwrap_err()
+            .pathless(&place),
+        backend
+            .space_data_size(space)
+            .await
+            .map(drop)
+            .unwrap_err()
+            .pathless(&place),
     ] {
         assert!(
             !matches!(
@@ -9057,14 +9206,27 @@ async fn an_unreadable_note_is_named_and_never_read_as_nothing_changed() {
             ),
             "{e}"
         );
-        assert!(e.message.contains(&path), "{e}");
+        // C159(1): the error of a move's operation can become the
+        // deployment's failure, which the owner reads: it says that a
+        // path was left out, and the Hub's log and `check` name the path.
+        assert!(!e.message.contains(&path), "{e}");
+        assert!(
+            e.message
+                .contains(openseat_exec::podman::kind::moving::HOST_PATH),
+            "{e}"
+        );
     }
     let named = backend.unreadable_notes().await;
     assert!(named.iter().any(|n| n.contains(&path)), "{named:?}");
     // What the owner's deletion of the space asks: refused, never read as
     // "nothing changed", and without the path (C149(6)).
     for e in [
-        backend.space_data_empty(space).await.map(drop).unwrap_err(),
+        backend
+            .space_data_empty(space)
+            .await
+            .map(drop)
+            .unwrap_err()
+            .pathless(&place),
         backend.remove_space(space).await.unwrap_err(),
     ] {
         assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
@@ -9097,12 +9259,20 @@ async fn an_unreadable_note_is_named_and_never_read_as_nothing_changed() {
     std::fs::write(move_note(&place, space), "take").unwrap();
     let dir = move_note(&place, space).parent().unwrap().to_path_buf();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let e = backend.take_space(space).await.unwrap_err();
+    let e = backend
+        .take_space(space)
+        .await
+        .unwrap_err()
+        .pathless(&place);
     assert!(e.message.contains("mode 0700"), "{e}");
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     // A long note is read only to its bound, and is not a word.
     std::fs::write(move_note(&place, space), "take".repeat(100)).unwrap();
-    let e = backend.take_space(space).await.unwrap_err();
+    let e = backend
+        .take_space(space)
+        .await
+        .unwrap_err()
+        .pathless(&place);
     assert!(e.message.contains("holds none of"), "{e}");
 }
 
@@ -9144,7 +9314,11 @@ async fn while_a_move_is_noted_nothing_of_the_space_starts_or_is_removed() {
     assert!(e.message.contains("not settled"), "{e}");
     let e = backend.prepare_space(space).await.unwrap_err();
     assert!(e.message.contains("not settled"), "{e}");
-    let e = backend.space_data_size(space).await.unwrap_err();
+    let e = backend
+        .space_data_size(space)
+        .await
+        .unwrap_err()
+        .pathless(&place);
     assert!(e.message.contains("not finished"), "{e}");
     let e = backend.remove_space(space).await.unwrap_err();
     assert!(
@@ -9221,7 +9395,11 @@ async fn a_count_before_a_move_lets_the_space_work_on() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let started = backend.start(spec.clone()).await.unwrap();
-    let e = backend.hand_over_space(space).await.unwrap_err();
+    let e = backend
+        .hand_over_space(space)
+        .await
+        .unwrap_err()
+        .pathless(&place);
     assert!(
         matches!(
             backend_error(&e),
@@ -9264,11 +9442,19 @@ async fn a_state_the_note_cannot_explain_keeps_its_note() {
     // owner reads; it names the space, and no path of the host.
     let data = place.settings.layout.data_dir().display().to_string();
     for _ in 0..2 {
-        let e = backend.hand_over_space(space).await.unwrap_err();
+        let e = backend
+            .hand_over_space(space)
+            .await
+            .unwrap_err()
+            .pathless(&place);
         assert!(e.message.contains("nothing is decided"), "{e}");
         assert!(!e.message.contains(&data), "no path of the host: {e}");
         assert!(e.message.contains(&space.to_string()), "{e}");
-        let e = backend.take_space(space).await.unwrap_err();
+        let e = backend
+            .take_space(space)
+            .await
+            .unwrap_err()
+            .pathless(&place);
         assert!(e.message.contains("nothing is decided"), "{e}");
         assert!(!e.message.contains(&data), "no path of the host: {e}");
         assert!(
@@ -9414,8 +9600,17 @@ async fn a_neutral_form_beside_data_with_no_note_is_kept_and_named() {
         }
         let files: Vec<_> = std::fs::read_dir(&here).unwrap().collect();
         for _ in 0..2 {
-            let handed = backend.hand_over_space(space).await.expect_err(way);
-            let taken = backend.take_space(space).await.map(|_| ()).expect_err(way);
+            let handed = backend
+                .hand_over_space(space)
+                .await
+                .expect_err(way)
+                .pathless(&place);
+            let taken = backend
+                .take_space(space)
+                .await
+                .map(|_| ())
+                .expect_err(way)
+                .pathless(&place);
             // C157(1): the errors, and the emptiness question the move's
             // hand-over check asks (its error becomes the deployment's
             // failure), name the space and no path of the host; the
@@ -9436,7 +9631,11 @@ async fn a_neutral_form_beside_data_with_no_note_is_kept_and_named() {
                     "{way}: never `refused` or `not found`: {e}"
                 );
             }
-            let asked = backend.space_data_empty(space).await.unwrap_err();
+            let asked = backend
+                .space_data_empty(space)
+                .await
+                .unwrap_err()
+                .pathless(&place);
             assert!(
                 asked.message.contains("in the middle of a move"),
                 "{way}: {asked}"
@@ -9484,6 +9683,235 @@ async fn an_undo_of_a_hand_over_not_yet_said_keeps_the_data_here() {
     assert_eq!(note_says(&place, space), None);
 }
 
+/// [C159(1)] No refusal of a move tells the owner a path of the host.
+/// The rule is applied once, where the answer of a move's operation
+/// leaves the backend, so this goes over the refusals whose words are
+/// made with a path: the Hub already holds the space (a neutral form
+/// that is not the Hub's directory), something else is where the space's
+/// data is, runs still hold the space, a path that could not be looked
+/// at, a removal that failed, a note that cannot be read, and no room.
+/// Each is still what it was (busy, refused), and says in the path's
+/// place that the Hub's log names it. Every other refusal of a move that
+/// these tests make passes through the same check
+/// ([`Pathless::pathless`]). [C160(1)] The preparation and the removal
+/// of a space, which a move asks for too, are covered: seven operations.
+/// Mutation caught: the answer of an operation given as the operation
+/// made it.
+#[tokio::test]
+async fn no_refusal_of_a_move_names_a_path_of_the_host() {
+    if as_root() {
+        return;
+    }
+    use openseat_exec::error::Error as Kind;
+    use openseat_exec::podman::kind::moving::HOST_PATH;
+    let place = Place::new();
+    let backend = established(&place).await;
+    // What was a path says so, and the words around it are kept.
+    let left_out = |e: &openseat_types::error::Error, words: &str| {
+        assert!(e.message.contains(HOST_PATH), "no path was left out: {e}");
+        assert!(e.message.contains(words), "{e}");
+    };
+
+    // The Hub already holds the space, or seems to: what is in the
+    // neutral form's place is not a directory of the Hub's user.
+    let space = known_space(&place);
+    let form = neutral(&place, space);
+    std::fs::write(&form, "not a directory").unwrap();
+    let e = backend
+        .take_space(space)
+        .await
+        .unwrap_err()
+        .pathless(&place);
+    assert!(matches!(backend_error(&e), Some(Kind::Refused(_))), "{e}");
+    left_out(&e, "is not a directory of the Hub's user");
+    std::fs::remove_file(&form).unwrap();
+
+    // Something else is where the space's data is: maintenance says so.
+    let space = known_space(&place);
+    backend.prepare_space(space).await.unwrap();
+    place.fake.set(|k| {
+        // Maintenance's status for "something else is there".
+        k.maint_status.insert("owns".into(), 4);
+    });
+    for e in [
+        backend
+            .space_data_empty(space)
+            .await
+            .unwrap_err()
+            .pathless(&place),
+        backend
+            .hand_over_space(space)
+            .await
+            .unwrap_err()
+            .pathless(&place),
+        backend
+            .space_data_size(space)
+            .await
+            .unwrap_err()
+            .pathless(&place),
+    ] {
+        assert!(matches!(backend_error(&e), Some(Kind::Refused(_))), "{e}");
+        left_out(&e, "is not a directory of the space's id");
+    }
+    place.fake.set(|k| k.maint_status.clear());
+
+    // Runs still hold the space: the answer that the move's hand-over
+    // check writes into the deployment's log at each try.
+    let space = known_space(&place);
+    backend.prepare_space(space).await.unwrap();
+    std::fs::write(space_tree(&place, space).join("kept.txt"), "kept").unwrap();
+    let run = openseat_types::id::RunId::new();
+    let note = place
+        .settings
+        .layout
+        .data_dir()
+        .join("podman-runs")
+        .join(run.to_string());
+    std::fs::create_dir_all(&note).unwrap();
+    std::fs::write(note.join("run.json"), "not json").unwrap();
+    for e in [
+        backend
+            .space_data_empty(space)
+            .await
+            .unwrap_err()
+            .pathless(&place),
+        backend
+            .hand_over_space(space)
+            .await
+            .unwrap_err()
+            .pathless(&place),
+    ] {
+        assert!(matches!(backend_error(&e), Some(Kind::Busy(_))), "{e}");
+        left_out(&e, "runs are still noted on this backend");
+        assert!(e.message.contains(&run.to_string()), "{e}");
+    }
+    std::fs::remove_dir_all(&note).unwrap();
+
+    // A removal that failed: the take's removal of the neutral form.
+    let taken = known_space(&place);
+    fill_for_a_move(&neutral(&place, taken));
+    backend.cut_hub_removals_after(Some(1));
+    let e = backend
+        .take_space(taken)
+        .await
+        .unwrap_err()
+        .pathless(&place);
+    backend.cut_hub_removals_after(None);
+    left_out(&e, "cannot remove");
+    backend.take_space(taken).await.unwrap();
+
+    // A note that cannot be read.
+    let unread = known_space(&place);
+    noted(&place, unread, "half-written");
+    for e in [
+        backend
+            .hand_over_space(unread)
+            .await
+            .unwrap_err()
+            .pathless(&place),
+        backend
+            .take_space(unread)
+            .await
+            .map(drop)
+            .unwrap_err()
+            .pathless(&place),
+        backend
+            .space_data_size(unread)
+            .await
+            .map(drop)
+            .unwrap_err()
+            .pathless(&place),
+    ] {
+        left_out(&e, "");
+    }
+    backend
+        .space_data_empty(unread)
+        .await
+        .map(drop)
+        .unwrap_err()
+        .pathless(&place);
+    std::fs::remove_file(move_note(&place, unread)).unwrap();
+
+    // No room for a move: the file system is the operator's to know.
+    let e = backend
+        .room_for_move(u64::MAX / 4)
+        .await
+        .unwrap_err()
+        .pathless(&place);
+    assert_eq!(e.code, ErrorCode::StorageNoSpace, "{e}");
+    left_out(&e, "bytes free");
+
+    // A path that could not be looked at: the neutral forms' directory
+    // is open to others. Last, since it refuses every look.
+    let look = known_space(&place);
+    fill_for_a_move(&neutral(&place, look));
+    mode(&place.settings.layout.moving_dir(), 0o755);
+    for e in [
+        backend.take_space(look).await.unwrap_err().pathless(&place),
+        backend
+            .hand_over_space(space)
+            .await
+            .unwrap_err()
+            .pathless(&place),
+        backend
+            .space_data_empty(space)
+            .await
+            .unwrap_err()
+            .pathless(&place),
+    ] {
+        left_out(&e, "mode 0700");
+    }
+    // [C160(1)] A move also prepares a space and removes one. The two
+    // operations answer a deployment, a run or a deletion as they always
+    // did, with the path; asked for by a move, their error passes the
+    // same rule (`Backend::move_refusal`), and is still what it was.
+    let prepared = backend.prepare_space(space).await.map(drop).unwrap_err();
+    mode(&place.settings.layout.moving_dir(), 0o700);
+    place.fake.set(|k| {
+        // Maintenance fails the removal of the space's trees.
+        k.maint_status.insert("remove".into(), 1);
+    });
+    let removed = backend.remove_space(space).await.unwrap_err();
+    place.fake.set(|k| k.maint_status.clear());
+    for (asked, e, dir, words) in [
+        (
+            "the preparation of the space's data",
+            prepared,
+            place.settings.layout.moving_dir().display().to_string(),
+            "mode 0700",
+        ),
+        (
+            "the removal of the space's data",
+            removed,
+            // The tree as maintenance's container names it.
+            "/var/lib/openseat-podman/data".to_owned(),
+            "ended with status 1",
+        ),
+    ] {
+        assert!(
+            e.message.contains(&dir),
+            "{asked}: no path to leave out: {e}"
+        );
+        let (code, kind) = (e.code, backend_error(&e));
+        let e = backend.move_refusal(asked, space, e).pathless(&place);
+        left_out(&e, words);
+        assert_eq!(e.code, code);
+        assert_eq!(
+            kind.map(|k| std::mem::discriminant(&k)),
+            backend_error(&e).map(|k| std::mem::discriminant(&k)),
+            "{e}"
+        );
+    }
+    // An error without a path is given as it is.
+    let plain = openseat_exec::error::busy("the space's data", "a unit is still stopping");
+    assert_eq!(
+        backend
+            .move_refusal("the removal of the space's data", space, plain.clone())
+            .message,
+        plain.message
+    );
+}
+
 /// [4.3-K] KF9: the neutral forms' directory `moving` open to others is
 /// named, and no neutral form in it is written or read.
 #[tokio::test]
@@ -9499,12 +9927,20 @@ async fn a_moving_directory_open_to_others_is_refused() {
     backend.prepare_space(other).await.unwrap();
     fill_for_a_move(&space_tree(&place, other));
     mode(&place.settings.layout.moving_dir(), 0o755);
-    let e = backend.take_space(space).await.unwrap_err();
+    let e = backend
+        .take_space(space)
+        .await
+        .unwrap_err()
+        .pathless(&place);
     assert!(e.message.contains("mode 0700"), "{e}");
     // A preparation looks at the neutral form too (C145(1)).
     let e = backend.prepare_space(other).await.unwrap_err();
     assert!(e.message.contains("mode 0700"), "{e}");
-    let e = backend.hand_over_space(other).await.unwrap_err();
+    let e = backend
+        .hand_over_space(other)
+        .await
+        .unwrap_err()
+        .pathless(&place);
     assert!(e.message.contains("mode 0700"), "{e}");
     assert!(space_tree(&place, other).join("private.txt").exists());
     assert!(neutral(&place, space).join("private.txt").exists());

@@ -146,6 +146,14 @@ impl Backend for WithImage {
     async fn room_for_move(&self, bytes: u64) -> Result<()> {
         self.inner.room_for_move(bytes).await
     }
+    fn move_refusal(
+        &self,
+        asked: &str,
+        space: SpaceId,
+        error: openseat_types::error::Error,
+    ) -> openseat_types::error::Error {
+        self.inner.move_refusal(asked, space, error)
+    }
     async fn establish(&self) -> Result<Capabilities> {
         self.inner.establish().await
     }

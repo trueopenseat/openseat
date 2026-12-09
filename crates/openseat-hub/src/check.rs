@@ -1007,9 +1007,217 @@ pub fn unit_removes_run_dir(value: &str) -> Option<String> {
     }
 }
 
+pub use crate::shared::{Finding as FilesystemFinding, Outcome as FilesystemOutcome, Seen};
+
+/// The findings for the data directory of `layout` that need no trial
+/// (stage 5, piece 5.2b1; the table of §3): the options of its mount,
+/// the place of the instances' sockets, and the runtime directory. A node
+/// on PostgreSQL that has a refused one does not become `active`.
+/// `seen` is what [`crate::shared::look`] found; `other_member` names a
+/// member of another name that is not ended.
+pub fn filesystem(
+    layout: &Layout,
+    seen: &Seen,
+    other_member: Option<&str>,
+) -> Vec<FilesystemFinding> {
+    crate::shared::findings(layout, seen, other_member)
+}
+
+/// The `filesystem:` lines (stage 5, piece 5.2b1): the checks of the
+/// data directory that a node makes before it becomes active, as far as
+/// a command can make them, and the Hub's own SQLite database on a
+/// network mount (C76). On SQLite the findings that would refuse a node
+/// of a cluster are warnings: they stop no start there (C117(6)).
+/// `rows` are the members, where the database has them.
+async fn check_filesystem(
+    out: &mut String,
+    layout: &Layout,
+    db: &DbRead,
+    rows: Option<
+        &[(
+            openseat_store::model::Member,
+            Option<openseat_store::model::Beat>,
+        )],
+    >,
+    name: &str,
+    problems: &mut u32,
+) {
+    use crate::shared::{self, CALL_LIMIT, SqliteMount};
+    let sqlite = matches!(db, DbRead::Sqlite(_));
+    let data = layout.data_dir().to_owned();
+    let seen = {
+        let layout = layout.clone();
+        shared::once(move || shared::look(&layout)).await
+    };
+    let Ok(seen) = seen else {
+        *problems += 1;
+        let _ = writeln!(
+            out,
+            "filesystem: PROBLEM: the data directory {} did not answer within {} s",
+            data.display(),
+            CALL_LIMIT.as_secs()
+        );
+        return;
+    };
+    let _ = writeln!(
+        out,
+        "filesystem: data directory {} on {}",
+        data.display(),
+        seen.data.as_ref().map_or_else(
+            || "a file system the mount table does not name".to_owned(),
+            crate::mounts::MountFacts::described
+        )
+    );
+    let other = rows.and_then(|rows| {
+        rows.iter()
+            .map(|(member, _)| member)
+            .find(|member| !member.state.is_ended() && member.name != name)
+            .map(|member| member.name.as_str())
+    });
+    for finding in filesystem(layout, &seen, other) {
+        match (finding.outcome, sqlite) {
+            (FilesystemOutcome::Refused, false) => {
+                *problems += 1;
+                let _ = writeln!(
+                    out,
+                    "  PROBLEM ({}): {}. A Hub started here is refused with node.filesystem",
+                    finding.check, finding.text
+                );
+            }
+            (FilesystemOutcome::Refused, true) => {
+                let _ = writeln!(
+                    out,
+                    "  warning ({}): {}. A node of a cluster is refused for this",
+                    finding.check, finding.text
+                );
+            }
+            (FilesystemOutcome::Warned, _) => {
+                let _ = writeln!(out, "  warning ({}): {}", finding.check, finding.text);
+            }
+        }
+    }
+    // The Hub's own SQLite database on a network mount (C76).
+    if let DbRead::Sqlite(path) = db {
+        let facts = {
+            let path = path.clone();
+            shared::once(move || crate::mounts::of(&path))
+                .await
+                .ok()
+                .flatten()
+        };
+        match shared::sqlite_mount(path, facts.as_ref()) {
+            SqliteMount::Good => {}
+            SqliteMount::Warned(text) => {
+                *problems += 1;
+                let _ = writeln!(out, "  PROBLEM: {text}. The Hub warns at each start");
+            }
+            SqliteMount::Refused(text) => {
+                *problems += 1;
+                let _ = writeln!(
+                    out,
+                    "  PROBLEM: {text}. The Hub refuses to start \
+                     (storage.database_unsupported)"
+                );
+            }
+        }
+    }
+    // Root is root: the helper's trial. Without a helper backend it is
+    // left out (C117(8)).
+    if let Some(finding) = shared::root_trial(&shared::Layer::from_env()) {
+        *problems += 1;
+        let _ = writeln!(out, "  PROBLEM ({}): {}", finding.check, finding.text);
+    } else if layout.run_dir() == Path::new(openseat_types::paths::DEFAULT_RUN_DIR) {
+        let _ = writeln!(
+            out,
+            "  root is root: not tried. The trial as root on the data directory is not made \
+             by this build; on a storage that squashes root the helper cannot work"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "  root is root: not tried: no backend with the helper is configured, so nothing \
+             here works as root on the data directory"
+        );
+    }
+    // A file can be written and synced.
+    if data.is_dir() {
+        let tried = {
+            let data = data.clone();
+            shared::once(move || shared::write_and_sync_trial(&data)).await
+        };
+        match tried {
+            Ok(Ok(())) => {
+                let _ = writeln!(out, "  write and sync: a file was written and synced");
+            }
+            Ok(Err(e)) => {
+                *problems += 1;
+                let _ = writeln!(
+                    out,
+                    "  PROBLEM (write and sync): a file could not be written and synced in \
+                     {}: {e}",
+                    data.display()
+                );
+            }
+            Err(_) => {
+                *problems += 1;
+                let _ = writeln!(
+                    out,
+                    "  PROBLEM (write and sync): the data directory did not answer within {} s",
+                    CALL_LIMIT.as_secs()
+                );
+            }
+        }
+    }
+    // The files of the active members: this host sees the directory
+    // they see when each file holds the value of its row (C68). Whether
+    // they see this host's directory now, only a start shows (C104).
+    for (member, _) in rows.unwrap_or_default() {
+        if member.state != openseat_store::model::MemberState::Active {
+            continue;
+        }
+        let read = {
+            let (layout, id) = (layout.clone(), member.id.as_str().to_owned());
+            shared::once(move || shared::read_member_file(&layout, &id)).await
+        };
+        match read {
+            Ok(Ok(content)) if content.trim_end() == member.proof => {
+                let _ = writeln!(
+                    out,
+                    "  member's file of `{}`: read here, and equal to its row",
+                    member.name
+                );
+            }
+            Ok(found) => {
+                *problems += 1;
+                let _ = writeln!(
+                    out,
+                    "  PROBLEM (member's file): the file members/{} of the active node `{}` {}: \
+                     this host's data directory is not the directory that node uses. A Hub \
+                     started here is refused with node.filesystem",
+                    member.id.as_str(),
+                    member.name,
+                    match found {
+                        Ok(_) => "has other content than its row".to_owned(),
+                        Err(e) => format!("cannot be read ({e})"),
+                    }
+                );
+            }
+            Err(_) => {
+                *problems += 1;
+                let _ = writeln!(
+                    out,
+                    "  PROBLEM (member's file): the data directory did not answer within {} s",
+                    CALL_LIMIT.as_secs()
+                );
+            }
+        }
+    }
+}
+
 /// The `node:` lines: the name, the runtime directory and its lock, and
 /// on PostgreSQL the members and this host's clock beside the
-/// database's. Reads only: `check` takes no lock (C112).
+/// database's; then the `filesystem:` lines. Reads only, but for the
+/// trial file of `filesystem:`; `check` takes no lock (C112).
 async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems: &mut u32) {
     use crate::membership;
     let layout = config::layout(config);
@@ -1086,6 +1294,7 @@ async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems:
         }
     }
     let Ok(store) = db.store() else {
+        check_filesystem(out, &layout, db, None, &name, problems).await;
         return;
     };
     use openseat_store::repo::MemberRepo;
@@ -1094,6 +1303,7 @@ async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems:
             out,
             "  members: none stored: the database is of an earlier release, or cannot be read"
         );
+        check_filesystem(out, &layout, db, None, &name, problems).await;
         return;
     };
     let local = crate::state::now_ms();
@@ -1156,6 +1366,7 @@ async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems:
         "yes".to_owned()
     };
     let _ = writeln!(out, "  a Hub started here now could join: {answer}");
+    check_filesystem(out, &layout, db, Some(&rows), &name, problems).await;
 }
 
 /// [`report_with`], with the backends found missing `distinct_identity`.

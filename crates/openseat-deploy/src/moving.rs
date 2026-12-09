@@ -738,7 +738,7 @@ impl<S: Store + 'static> Deployer<S> {
             return Ok(());
         };
         if let Err(e) = self
-            .busy_again(None, || inner.backends.remove_space_on(Some(to), space))
+            .busy_again(None, || inner.backends.remove_space_for_move(to, space))
             .await
         {
             self.note_look(&row, &e.message).await;
@@ -911,7 +911,7 @@ impl<S: Store + 'static> Deployer<S> {
                 cancel,
                 log,
                 "the preparation of the directory",
-                || backends.prepare_space_on(to, space.id),
+                || backends.prepare_space_for_move(to, space.id),
             )
             .await?;
             self.set_op_ended(space.id, true);
