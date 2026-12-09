@@ -10557,6 +10557,32 @@ yet: it gives its dispatcher no placement, so a Hub behaves as before.
 - A test of a late success whose mark lands and whose event insert fails
   (C134(3)), and the comment on recovery names the event before the
   failed try, as the code does (C134(4)).
+### Stage 5, piece 5.2b3: nodes must be alike where it matters
+
+- A member records a fingerprint of each item that must be equal between
+  nodes (`crates/openseat-hub/src/likeness.rs`): the signing key and the
+  key that seals new secrets, the platform, the data directory's path,
+  the content mode and domain and `server.hub_host`,
+  `cluster.node_timeout` and `cluster.run_grace`, each backend's name,
+  kind and id range, and the kind of the shared file system with its NFS
+  major version. A key is hashed with a fixed label
+  (`Keys::likeness`); no fingerprint shows a value.
+- A joining node is compared with the active member that has been one
+  longest, before its shared-directory checks, and again at a rejoin. A
+  difference in an item that must be equal keeps it `joining` and ends
+  the start, or the rejoin, with `node.mismatch` naming the items. The
+  first node has nothing to compare with. A member of an earlier
+  release, which recorded none, is not compared.
+- The interpreters, the tools and the mount's options are recorded and
+  only shown. `GET /api/v1/admin/nodes` lists each node's `differences`
+  (`item`, `enforced`), and `openseat admin nodes` prints a line for
+  each.
+- Not in this piece: `cluster.balancer_cookie` (it comes with the
+  setting, in 5.2c3) and the ids of container images, which need a
+  question to the backend.
+- Left as a question: a node that adds a secret key before the others do
+  is refused until they have it too, so a rolling key change needs the
+  key on every node before the first restart.
 
 ### Stage 5, C130: what the review of the C125 and C127 rounds found
 

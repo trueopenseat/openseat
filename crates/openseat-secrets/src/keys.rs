@@ -165,6 +165,35 @@ impl Keys {
         self.secret.keys().next_back().copied().unwrap_or(0)
     }
 
+    /// What a node publishes to show that its keys equal another node's
+    /// (stage 5, §6): for the signing key and for the key that seals new
+    /// values, a hash of a fixed label and the key. The label differs by
+    /// use, so the value cannot be used to test a guess of anything but
+    /// that key. The newest key's id is part of its label.
+    pub fn likeness(&self) -> BTreeMap<String, String> {
+        use sha2::{Digest, Sha256};
+        let hash = |label: &str, key: &[u8]| {
+            let mut sha = Sha256::new();
+            sha.update(b"openseat likeness\0");
+            sha.update(label.as_bytes());
+            sha.update([0u8]);
+            sha.update(key);
+            sha.finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        let mut found = BTreeMap::new();
+        found.insert("signing_key".to_owned(), hash("signing", &self.signing[..]));
+        if let Some((id, key)) = self.secret.iter().next_back() {
+            found.insert(
+                "secret_key".to_owned(),
+                hash(&format!("secret-{id}"), &key[..]),
+            );
+        }
+        found
+    }
+
     /// Seals and opens secret values with the secret-encryption keys.
     pub fn sealer(&self) -> Sealer {
         Sealer::new(self.secret.clone())
@@ -377,6 +406,27 @@ mod tests {
 
     fn message(e: Error) -> String {
         e.to_string()
+    }
+
+    #[test]
+    fn the_likeness_of_keys_is_a_hash_that_tells_equal_keys_from_others() {
+        let one = tempfile::tempdir().unwrap();
+        let two = tempfile::tempdir().unwrap();
+        let first = Keys::load_or_create(one.path()).unwrap();
+        let again = Keys::load(one.path()).unwrap();
+        let other = Keys::load_or_create(two.path()).unwrap();
+        assert_eq!(first.likeness(), again.likeness());
+        let (a, b) = (first.likeness(), other.likeness());
+        assert_ne!(a["signing_key"], b["signing_key"]);
+        assert_ne!(a["secret_key"], b["secret_key"]);
+        // Each is a hash, and the two labels give two values.
+        assert_eq!(a["signing_key"].len(), 64);
+        assert_ne!(a["signing_key"], a["secret_key"]);
+        // A newer secret key is another fingerprint of the key that seals.
+        Keys::add_secret_key(one.path()).unwrap();
+        let newer = Keys::load(one.path()).unwrap().likeness();
+        assert_eq!(newer["signing_key"], a["signing_key"]);
+        assert_ne!(newer["secret_key"], a["secret_key"]);
     }
 
     #[test]

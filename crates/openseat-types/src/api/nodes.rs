@@ -122,6 +122,21 @@ pub struct NodeStatus {
     /// node's file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// The items in which the node differs from the active node that has
+    /// been a member longest (stage 5, §6). Absent for that node, for a
+    /// node that is alike, and for an ended member.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub differences: Vec<NodeDifference>,
+}
+
+/// One item in which a node differs from the cluster.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeDifference {
+    /// For example `data_dir` or `interpreters`.
+    pub item: String,
+    /// True for an item that must be equal: a node that differs in it
+    /// stays `joining`. False for an item that is only shown.
+    pub enforced: bool,
 }
 
 /// The answer of [`LIST`].
