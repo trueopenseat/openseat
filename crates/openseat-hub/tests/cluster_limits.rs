@@ -40,9 +40,9 @@ def detect(bundle):
 
 def plan(ctx):
     return service_plan(
-        environment = no_environment(),
+        environment = python_uv(lockfile = "uv.lock", python = None),
         launch = launch(
-            command = ["/usr/local/bin/python3", "{bundle}/serve.py", "{socket}"],
+            command = ["{env}/bin/python", "{bundle}/serve.py", "{socket}"],
             listen = unix_socket(),
         ),
         readiness = http_get(path = "/", expect_status = [200], interval = "500ms"),
@@ -50,6 +50,15 @@ def plan(ctx):
         defaults = capacity(slots_per_instance = 4),
     )
 "#;
+
+/// The project of the service: no dependency, so the lock needs no
+/// index (a service plan must have an environment).
+const PYPROJECT: &str = "[project]\nname = \"plainsocket\"\nversion = \"0.0.0\"\n\
+                         requires-python = \">=3.9\"\ndependencies = []\n";
+
+const LOCK: &str = "version = 1\nrevision = 3\nrequires-python = \">=3.9\"\n\n\
+                    [[package]]\nname = \"plainsocket\"\nversion = \"0.0.0\"\n\
+                    source = { virtual = \".\" }\n";
 
 const SERVER: &str = r#"import http.server, socketserver, sys
 
@@ -142,6 +151,8 @@ fn deploy(cluster: &Cluster, min: u32, max: u32) {
     let dir: PathBuf = cluster.dir().join("projects").join(SPACE);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("serve.py"), SERVER).unwrap();
+    std::fs::write(dir.join("pyproject.toml"), PYPROJECT).unwrap();
+    std::fs::write(dir.join("uv.lock"), LOCK).unwrap();
     std::fs::write(
         dir.join("openseat.toml"),
         format!(
