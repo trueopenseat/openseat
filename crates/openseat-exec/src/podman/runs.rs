@@ -69,6 +69,20 @@ use crate::backend::{Backend, RunRef, io_error};
 use crate::podman::api::{self, ApiError, ContainerInspect};
 use crate::podman::maint::{self, MaintError, MaintOp, RUNTIME_ID, Tree};
 use crate::podman::spec::{self, ContainerPlan, DATA_ROOT, HUB_LABEL, Mount, Net, RUN_ROOT, Role};
+
+/// The file the shim reads for the moving deadline, on the clock that
+/// counts from boot (C91). The run's directory is mounted at the same
+/// path in the container.
+pub(crate) fn write_moving_deadline(
+    instance: &openseat_types::id::InstanceId,
+    deadline: std::time::Duration,
+) -> std::io::Result<()> {
+    let path = std::path::PathBuf::from(format!("{RUN_ROOT}/i/{instance}/deadline"));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, format!("boottime {}\n", deadline.as_secs()))
+}
 use crate::podman::transfer::TransferError;
 use crate::podman::{drift, lifetime, netrules, rundir, trees};
 use crate::runs;
@@ -997,6 +1011,8 @@ impl PodmanBackend {
             format!("{run}/{}", rundir::EXIT_FILE),
             "--deadline".to_owned(),
             deadline.to_string(),
+            "--deadline-file".to_owned(),
+            format!("{run}/deadline"),
         ]
         .into();
         // The run's trees, watched while it runs (C140(2)): the output by

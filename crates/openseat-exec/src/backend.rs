@@ -1376,6 +1376,19 @@ pub trait Backend: Send + Sync + 'static {
     /// named with its path and what the operator may do (C139(5)), for
     /// `admin status` and `check`. Empty for a kind that keeps none.
     fn unreadable_notes(&self) -> impl Future<Output = Vec<String>> + Send;
+
+    /// Moves the run's deadline to `deadline` on the clock that counts
+    /// from boot (C91). `grace` is `cluster.run_grace`. Kinds with no
+    /// moving deadline do nothing.
+    fn move_run_deadline(
+        &self,
+        run: &RunRef,
+        deadline: Duration,
+        grace: Duration,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = (run, deadline, grace);
+        async { Ok(()) }
+    }
 }
 
 /// A boxed future, as the object-safe interface returns.
@@ -1444,6 +1457,12 @@ pub trait DynBackend: Send + Sync + 'static {
     fn images(&self) -> BoxFuture<'_, Result<Vec<FoundImage>>>;
     fn images_listed(&self) -> BoxFuture<'_, Result<Vec<FoundImage>>>;
     fn unreadable_notes(&self) -> BoxFuture<'_, Vec<String>>;
+    fn move_run_deadline<'a>(
+        &'a self,
+        run: &'a RunRef,
+        deadline: Duration,
+        grace: Duration,
+    ) -> BoxFuture<'a, Result<()>>;
 }
 
 impl<T: Backend> DynBackend for T {
@@ -1581,6 +1600,14 @@ impl<T: Backend> DynBackend for T {
     }
     fn unreadable_notes(&self) -> BoxFuture<'_, Vec<String>> {
         Box::pin(Backend::unreadable_notes(self))
+    }
+    fn move_run_deadline<'a>(
+        &'a self,
+        run: &'a RunRef,
+        deadline: Duration,
+        grace: Duration,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(Backend::move_run_deadline(self, run, deadline, grace))
     }
 }
 

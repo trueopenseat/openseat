@@ -32,6 +32,7 @@ pub mod backends;
 pub mod bundle;
 pub mod change;
 pub mod config;
+pub mod deadlines;
 pub mod deploy_log;
 pub mod deployment;
 pub mod follower;

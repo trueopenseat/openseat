@@ -3825,6 +3825,20 @@ impl Backend for PodmanBackend {
         Ok(())
     }
 
+    fn move_run_deadline(
+        &self,
+        run: &RunRef,
+        deadline: Duration,
+        grace: Duration,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = grace;
+        let instance = run.instance_id.clone();
+        async move {
+            runs::write_moving_deadline(&instance, deadline)
+                .map_err(|e| io_error("cannot write the run's deadline", &e))
+        }
+    }
+
     async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
         self.start_run_kind(spec).await
     }

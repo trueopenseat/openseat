@@ -597,6 +597,21 @@ impl Backends {
         self.named.iter().find(|n| n.name == name)
     }
 
+    /// Moves one run's deadline on the backend `name` (C91). A backend
+    /// this Hub does not have is skipped.
+    pub async fn move_run_deadline(
+        &self,
+        name: &str,
+        run: &RunRef,
+        deadline: Duration,
+        grace: Duration,
+    ) -> Result<()> {
+        let Some(named) = self.get(name) else {
+            return Ok(());
+        };
+        named.backend.move_run_deadline(run, deadline, grace).await
+    }
+
     pub fn default_name(&self) -> &str {
         &self.default
     }
