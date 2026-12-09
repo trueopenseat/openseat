@@ -255,3 +255,6 @@ list is empty. Decision rows (C…) are in the specification repository,
     (stage 5), built together.
 *   The C161 round (stage 4).
 *   Round 5.2b1a of piece 5.2b1.
+*   The C128 round, which answers the review of round 5.2b1b
+    (stage 5), and its merge with the C125 and C127 rounds: the mark
+    of an end and the result are written by the log's one writer.
