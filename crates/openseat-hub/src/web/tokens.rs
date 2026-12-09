@@ -339,7 +339,7 @@ pub async fn create(
                 expires_at: Some(app.auth.now() + i64::from(form.expires) * DAY_MS),
                 user: None,
             },
-            &proof,
+            proof,
         )
         .await;
     let issued = match made {

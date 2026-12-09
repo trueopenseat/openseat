@@ -4349,11 +4349,12 @@ async fn a_page_proof_is_the_password_typed_again_and_is_for_one_user() {
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::AuthInvalidCredentials, "{typed:?}");
     }
-    let proof = hub
-        .auth
-        .prove_fresh(&alice_session, Some(PASSWORD), addr(A), Transport::Plain)
-        .await
-        .unwrap();
+    // One proof makes one token: it is taken by value, so each call below
+    // has a proof of its own.
+    let prove = || {
+        hub.auth
+            .prove_fresh(&alice_session, Some(PASSWORD), addr(A), Transport::Plain)
+    };
     let new = || NewToken {
         label: "ci".into(),
         scopes: vec![TokenScope::Read],
@@ -4361,14 +4362,14 @@ async fn a_page_proof_is_the_password_typed_again_and_is_for_one_user() {
         user: None,
     };
     hub.auth
-        .create_token_proved(&alice_session, new(), &proof)
+        .create_token_proved(&alice_session, new(), prove().await.unwrap())
         .await
         .unwrap();
     // Alice's proof is not Bob's, and no proof makes a token for another
     // user.
     let err = hub
         .auth
-        .create_token_proved(&bob_session, new(), &proof)
+        .create_token_proved(&bob_session, new(), prove().await.unwrap())
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::AuthForbidden);
@@ -4378,7 +4379,7 @@ async fn a_page_proof_is_the_password_typed_again_and_is_for_one_user() {
     };
     let err = hub
         .auth
-        .create_token_proved(&alice_session, for_bob, &proof)
+        .create_token_proved(&alice_session, for_bob, prove().await.unwrap())
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::AuthForbidden);

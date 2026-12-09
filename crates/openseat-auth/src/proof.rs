@@ -36,7 +36,8 @@ pub enum FreshWay {
 }
 
 /// What [`Auth::prove_fresh`] gives when the person proved who they are.
-/// Only that call makes one, for one user.
+/// Only that call makes one, for one user. A token call takes it by
+/// value: one proof makes one token.
 #[derive(Debug)]
 pub struct FreshProof {
     user: UserId,
@@ -165,7 +166,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         &self,
         actor: &Principal,
         new: crate::token::NewToken,
-        proof: &FreshProof,
+        proof: FreshProof,
     ) -> Result<crate::token::IssuedToken> {
         if proof.user != actor.user.id || new.user.is_some_and(|other| other != actor.user.id) {
             return Err(Error::new(
@@ -211,7 +212,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         &self,
         actor: &Principal,
         new: crate::token::NewToken,
-        proof: &FreshProof,
+        proof: FreshProof,
     ) -> Result<crate::token::IssuedToken> {
         if proof.user != actor.user.id {
             return Err(Error::new(

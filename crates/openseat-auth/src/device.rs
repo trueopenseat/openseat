@@ -676,6 +676,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
                  sign-in. Nothing was granted.",
             ));
         }
+        // The operator's setting is looked at again when the provider
+        // answers: it may have been turned off since the approval began.
+        if !provider.config.fresh_sign_in {
+            return Err(refused(
+                "The operator has not set this provider to be asked to sign you in again \
+                 (`fresh_sign_in = true`). Nothing was granted. Deny the request, and sign \
+                 in from the CLI without `--admin` or `--fresh`.",
+            ));
+        }
         let now = self.now();
         if !crate::accounts::signed_in_just_now(identity.auth_time, now) {
             return Err(refused(
