@@ -195,8 +195,10 @@ fn deployments(hub: &Hub, token: &str, space: &str) -> Vec<serde_json::Value> {
 /// have `deployment.failed` for it. After a kill the row is failed with
 /// `deploy.interrupted`: the start's join ends it in the database (on
 /// PostgreSQL when it succeeds the earlier process, on SQLite always),
-/// and the start writes the rest for what the join answered. The space
-/// deploys again after.
+/// and the start writes the rest: for what the join answered, and for
+/// what the logs say is still owed when that answer was lost with a
+/// start that was refused after its join (C121(1)). The space deploys
+/// again after.
 #[test]
 fn a_deployment_cut_by_a_stop_or_a_kill_has_its_event_and_the_end_of_its_log_after_the_start() {
     // A content type whose deployment runs a script of the bundle, which
@@ -245,8 +247,16 @@ fn a_deployment_cut_by_a_stop_or_a_kill_has_its_event_and_the_end_of_its_log_aft
     )
     .unwrap();
     let ended = |state: &str| matches!(state, "succeeded" | "failed" | "cancelled");
-    for killed in [false, true] {
-        let how = if killed { "a kill" } else { "a stop" };
+    // [C121(1)] The third case: after the kill the first start joins,
+    // which ends the deployment in the database, and is then refused
+    // (its content types cannot be loaded) before its recovery. The
+    // start after it writes the end all the same, once.
+    for (killed, refused) in [(false, false), (true, false), (true, true)] {
+        let how = match (killed, refused) {
+            (false, _) => "a stop",
+            (true, false) => "a kill",
+            (true, true) => "a kill and a refused start",
+        };
         std::fs::write(&held, "").unwrap();
         // The command that asks for the deployment is not waited for: it
         // ends when the deployment does.
@@ -288,6 +298,24 @@ fn a_deployment_cut_by_a_stop_or_a_kill_has_its_event_and_the_end_of_its_log_aft
         let _ = asking.kill();
         let _ = asking.wait();
         std::fs::remove_file(&held).unwrap();
+        if refused {
+            let broken = types.path().join("broken.star");
+            std::fs::write(&broken, "this is not a content type (\n").unwrap();
+            std::fs::set_permissions(&broken, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+                .unwrap();
+            let before = hub.log().len();
+            hub.launch();
+            let status = hub
+                .ended_within(Duration::from_secs(120))
+                .unwrap_or_else(|| panic!("the start was not refused:\n{}", hub.log()));
+            assert!(!status.success(), "{}", hub.log());
+            let said = hub.log()[before..].to_owned();
+            assert!(
+                said.contains("the content types cannot be loaded"),
+                "the start was refused otherwise: {said}"
+            );
+            std::fs::remove_file(&broken).unwrap();
+        }
         hub.start();
         // The row.
         let row = hub
@@ -334,13 +362,41 @@ fn a_deployment_cut_by_a_stop_or_a_kill_has_its_event_and_the_end_of_its_log_aft
         let events = hub
             .api("GET", "/api/v1/spaces/slow/events", Some(&token), None)
             .json();
-        let said = events["items"].as_array().unwrap().iter().any(|event| {
-            event["kind"] == "deployment.failed" && event["detail"]["deployment"] == id.as_str()
-        });
-        assert!(
-            said,
-            "after {how}, no event `deployment.failed` of {id}: {events}"
+        let said = events["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| {
+                event["kind"] == "deployment.failed" && event["detail"]["deployment"] == id.as_str()
+            })
+            .count();
+        assert_eq!(
+            said, 1,
+            "after {how}, not one event `deployment.failed` of {id}: {events}"
         );
+        assert_eq!(
+            kinds.iter().filter(|kind| **kind == "result").count(),
+            1,
+            "after {how}: {log}"
+        );
+        if refused {
+            // One more start: the end is not written again.
+            hub.stop();
+            hub.start();
+            let events = hub
+                .api("GET", "/api/v1/spaces/slow/events", Some(&token), None)
+                .json();
+            let said = events["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|event| {
+                    event["kind"] == "deployment.failed"
+                        && event["detail"]["deployment"] == id.as_str()
+                })
+                .count();
+            assert_eq!(said, 1, "after {how} and one more start: {events}");
+        }
     }
     // The space deploys again.
     hub.cli("admin", Some(&dir), &["deploy"], None).ok();
