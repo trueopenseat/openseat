@@ -1104,12 +1104,15 @@ impl Membership {
     /// member takes no new work.
     ///
     /// A node whose data directory is stuck takes no new instance, run
-    /// or build (C74). This reads the state from memory.
+    /// or build (C74). This reads the state from memory. On SQLite the
+    /// state of the directory never stops the node's work (C128(1)):
+    /// no call has a limit there and nothing tries the directory, so
+    /// nothing would say that it answers again.
     pub fn can_work(&self) -> bool {
         !self.is_lost()
             && *self.state.borrow() == MemberState::Active
             && self.age() <= STOP_WORK_AFTER
-            && self.shared.state() == crate::shared::StorageState::Answers
+            && !self.shared.stops_work()
     }
 
     /// Whether `/ready` may answer `200`: the member is `active`, or it

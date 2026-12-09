@@ -10402,3 +10402,92 @@ yet: it gives its dispatcher no placement, so a Hub behaves as before.
   number raised by the writes that change a spec, `docs/cluster.md`,
   the harness file `cluster_limits.rs` (round b); a user's own instance
   on one node only (5.2c2).
+
+### Stage 5: what the review of round 5.2b1b found (C128)
+
+- A call on the data directory that its caller gave up, as a cancelled
+  download does, no longer counts as a directory that did not answer.
+  Before, on SQLite, thirty quiet seconds after one cancelled download
+  made the node say it could not work, until some request touched the
+  directory. Only a call that is still in its thread at its limit
+  counts. On SQLite the state of the directory never stops the node's
+  work (`Membership::can_work` asks `Shared::stops_work`).
+- Long work on the directory (removing or measuring a tree, reading a
+  whole file) has at most eight of the sixteen guarded threads, so the
+  small calls always find a thread. No long work is begun while a call
+  has waited longer than the limit of one call, and the threads in
+  long work then count for the rule that a call fails at once
+  (`Guarded::start_long`, `Tuning::long`).
+- The deployment log:
+  1. Lines go to a queue, and one writer for each log puts them in the
+     file in guarded calls that it awaits. A line no longer waits on
+     the directory in a thread of the runtime. Followers get an event
+     after it was written or given up, in the order of the ids.
+  2. While a write of a log was given up and has not returned, nothing
+     else is written to that log, so a late write cannot land after a
+     later line or after the result. This replaces the pause of 10 s.
+  3. `DeployLog::result` is now awaited and is always tried. It waits
+     for a write that was given up, at most the limit of one call; a
+     result that still cannot be begun is not written, and the next
+     start writes the end.
+  4. Reading the end of a log has a fourth answer, "not read"
+     (`LogEnd::NotRead`), for a directory that did not answer or a
+     file that could not be opened. No end is written on that answer
+     by `write_end`, the one writer of such ends, which the janitor
+     calls too.
+  5. `DeployLog::end_begun`, the mark of an end (C127(3)), is awaited.
+     The log's one writer writes the mark alone and syncs the file, as
+     it does for the result, and the answer says whether both were
+     done. The mark is written at the cap of lines and also while the
+     queue is full. The test seam `DeployLog::refuse_after` counts
+     the records as they are given, and the writer leaves a refused
+     record out of the file.
+  6. A line that comes while more than 8 MiB of lines wait to be
+     written is left out, and the log says how many were.
+  7. `DeployLogs::close` waits for nothing. A writer that still has
+     events to write is forgotten once they are written, and a log
+     that is opened again meanwhile waits for them first.
+  8. For tasks: `DeployLogs::tail_of`, `result_of`, `lacks_result`,
+     `is_here` and `Deployer::error_of`. The forms that wait in the caller's thread
+     stay for code that is not a task.
+- No call on the directory from these places holds a thread of the
+  runtime any more: the heal of an environment and the record that
+  `prepare` reads (executor), the runtime directory that the `process`
+  kind makes at a start, and the export of instance logs, whose thread
+  now looks at each file through a guard that the Hub gives
+  (`LogTail::start_guarded`) and begins no look while one has not
+  returned.
+- The trial as root: a helper that answers that it is busy is asked
+  again, five times at most, 2 s apart. Only a step of the trial that
+  failed refuses the node. A helper that stays busy, or a fault of the
+  helper itself, is a warning that the trial was not made.
+- The look for logs written lately reads at most 4096 names in one
+  look and goes on in the next; no look is begun while the one before
+  has not returned. A Hub syncs its open logs only where a Hub on
+  another node can read them: another member exists, or the data
+  directory is on a network file system. It says in its log when that
+  changes.
+- `openseat_types::shared` is built on unix only. It uses what only
+  unix gives, and the CLI, which is also built for Windows, uses
+  nothing of it.
+- Tests: the pool's dropped answers and long work; `tests/log_stuck.rs`
+  (deployer) with a result after an unanswered write, a result that
+  cannot be begun, an end that is not answered, and a runtime of one
+  thread that keeps its turns; an end that is not written while the end
+  of the log cannot be read; the tail reader with a guard that stands
+  still; the helper's busy answer; the bounded look. The test that
+  reads the source for files touched outside a guarded call now sees a
+  file opened with options and the looks that a path makes itself
+  (`.exists()`, `.is_dir()`, `.is_file()`, `.symlink_metadata()`,
+  `.metadata()`).
+- Tests changed because what they stated is no longer true:
+  `an_answer_that_is_dropped_gives_the_call_up_and_all_stuck_refuses_at_once`
+  (the pool) is now two tests, since a dropped answer alone is not a
+  stuck thread. `a_log_whose_directory_stands_still_holds_a_deployment_once_and_readers_not_at_all`
+  is now `..._holds_no_line_and_readers_for_one_limit`: no line waits,
+  and the one write that was in its thread lands when the directory
+  answers. The test of a run's line read through another node says in
+  its title and text that it runs on a local directory, where the file
+  system carries the line, and asserts that the writer says it syncs.
+- Not in this round: what C128(8) names; the other direct file calls
+  of the executor, which belong to the trees of 5.2b2.

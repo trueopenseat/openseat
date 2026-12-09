@@ -1414,10 +1414,10 @@ fn a_task_ends_without_its_log_after_a_while_and_a_long_log_comes_in_pieces() {
     for n in 0..2500 {
         log.hub(&format!("line {n}"));
     }
-    log.result(
+    w.runtime.block_on(log.result(
         openseat_types::api::deployments::DeploymentState::Failed,
         None,
-    );
+    ));
     logs.close(id);
     drop(log);
     let mut first = 0;

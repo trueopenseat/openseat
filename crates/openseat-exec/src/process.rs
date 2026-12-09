@@ -395,14 +395,11 @@ impl Backend for ProcessBackend {
             ));
         };
         let dir = self.run_dir(&instance);
-        if let Some(parent) = dir.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| io_error("cannot create the runtime directory", &e))?;
-        }
-        // Creating the directory is also the check that the id is unused.
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
+        // One guarded call that is awaited (stage 5, C128(4)): making
+        // the directory holds no thread of the runtime.
+        let made = dir.clone();
+        openseat_types::shared::files::call(move || make_run_dir(&made))
+            .await
             .map_err(|e| {
                 io_error(
                     &format!("cannot create the runtime directory of `{instance}`"),
@@ -411,7 +408,9 @@ impl Backend for ProcessBackend {
             })?;
         let started = self.spawn(&spec, program, args, &dir);
         if started.is_err() {
-            let _ = std::fs::remove_dir_all(&dir);
+            let gone = dir.clone();
+            let _ =
+                openseat_types::shared::files::long(move || std::fs::remove_dir_all(&gone)).await;
         }
         started.map(|()| instance)
     }
@@ -1109,10 +1108,34 @@ impl ProcessBackend {
 
 crate::backend::environments_of_backend!(ProcessBackend);
 
+/// Makes the runtime directory of an instance, and the directory that
+/// holds it. Creating the directory is also the check that the id is
+/// unused. Blocking: in a guarded call.
+fn make_run_dir(dir: &Path) -> std::io::Result<()> {
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::DirBuilder::new().mode(0o700).create(dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::backend::Protection;
+
+    /// [C128(4)] The start of an instance makes its runtime directory
+    /// in a guarded call that is awaited, not in the task's thread.
+    #[test]
+    fn the_start_makes_the_runtime_directory_in_an_awaited_call() {
+        let source = include_str!("process.rs");
+        let from = source.find("\n    async fn start(").unwrap();
+        let body = &source[from..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        assert!(body.contains("files::call(move || make_run_dir("), "{body}");
+        for direct in ["create_dir_all(", "DirBuilder", "let _ = std::fs::"] {
+            assert!(!body.contains(direct), "in the task's thread: {direct}");
+        }
+    }
 
     #[test]
     fn every_protection_is_declared_missing_and_the_warning_is_plain() {

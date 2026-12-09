@@ -145,6 +145,42 @@ list is empty. Decision rows (C…) are in the specification repository,
     not answered the file is left alone for 10 s. The key lock of an
     environment is held while its record is read in a guarded call.
     Piece 5.2b2 names these trees anew and is the place to finish this.
+    (The C128 round below changed the deployment log and the long
+    work.)
+*   The C128 round, which answers the review of round 5.2b1b, is
+    built; its review is not yet made. What it changed: a call given
+    up by its caller no longer counts as a directory that did not
+    answer, and on SQLite the directory's state never stops work
+    (C128(1)); long work has at most eight threads and is counted
+    (C128(2)); the deployment log has a queue and one writer for each
+    log, `DeployLog::result` and `DeployLog::end_begun` are awaited
+    (the writer writes each alone and syncs the file), and `LogEnd` has
+    the answer `NotRead` (C128(3), C128(4)); the heal of an
+    environment, the record read by `prepare`, the start's runtime
+    directory and the export of instance logs make awaited guarded
+    calls (C128(4)); a busy helper is asked again (C128(5)); the look
+    for logs is bounded and does not overlap, and a single node on a
+    local disk syncs nothing (C128(6)). Also: `openseat_types::shared`
+    is built on unix only, so that the CLI builds for Windows again.
+*   Left by the C128 round. A line that comes while more than 8 MiB of
+    a deployment's lines wait to be written is left out, and the log
+    says how many were; before, the source of the lines waited.
+    `DeployLogs::read`, `read_bounded`, `tail`, `result` and
+    `Deployer::deployment_error` still wait in the caller's thread:
+    they are for tests and for code that is not a task, and tasks use
+    `read_page`, `tail_of`, `result_of`, `lacks_result` and
+    `error_of`. In the executor, `Envs::record` and
+    `platform_changed` still wait in the caller's thread, and other
+    direct file calls in `env/mod.rs` and `process.rs` (the rename
+    before a removal, the build's scratch files, `spawn`, the run
+    directories) are not converted: they belong to the trees of
+    5.2b2. The heal of a build whose future was dropped waits for its
+    guarded calls in the thread that drops it, since it must end in
+    one poll. `write_owed_ends` lists the log directory unguarded.
+    The test of a run's line read through another node runs on a
+    local directory, where the file system carries the line; it says
+    so, and nothing here shows the sync carrying a line from end to
+    end. What C128(8) names is left as it is.
 *   Not shown from the plan's lines of 5.2b1: requests to a running
     instance while a directory stands still (the harness runs no
     service without packages from the network; the proxy's path to an
@@ -219,3 +255,6 @@ list is empty. Decision rows (C…) are in the specification repository,
     (stage 5), built together.
 *   The C161 round (stage 4).
 *   Round 5.2b1a of piece 5.2b1.
+*   The C128 round, which answers the review of round 5.2b1b
+    (stage 5), and its merge with the C125 and C127 rounds: the mark
+    of an end and the result are written by the log's one writer.
