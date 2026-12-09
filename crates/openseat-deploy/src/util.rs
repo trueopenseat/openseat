@@ -38,7 +38,8 @@ pub(crate) fn end_reread_wait() -> std::time::Duration {
 
 /// For tests: shortens the wait between those rereads, so that the
 /// unknown outcome (twelve failed rereads) can be reached. `None` puts
-/// the usual wait back. It is process-wide.
+/// the usual wait back. It is process-wide: tests that call it must take
+/// turns.
 #[doc(hidden)]
 pub fn set_end_reread_wait(wait: Option<std::time::Duration>) {
     let ms = wait.map_or(0, |wait| wait.as_millis().max(1) as u64);
