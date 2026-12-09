@@ -192,6 +192,9 @@ jobs:
           - macos-15
           - macos-15-intel
     runs-on: ${{ matrix.os }}
+    # The hosted macOS arm64 machines are often not given to a run at all.
+    # That entry does not fail the run; its result is still shown.
+    continue-on-error: ${{ matrix.os == 'macos-15' }}
     timeout-minutes: 45
     defaults:
       run:
