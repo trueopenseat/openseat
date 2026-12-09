@@ -158,6 +158,30 @@ async fn a_join_removes_ended_rows_older_than_a_day_and_no_younger_one() {
     );
 }
 
+/// [5.2a3, C118(4)] On SQLite too a cleaning answers the deployments it
+/// failed. A join here ends every other member, so the member that holds
+/// the janitor's lease is made not ended again by hand, through a
+/// connection of the test's own.
+#[tokio::test]
+async fn a_cleaning_names_the_deployments_it_failed() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("hub.db");
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    conformance::members::a_cleaning_names_the_deployments_it_failed_with(&store, async |id| {
+        let pool = one_connection(&path).await.unwrap();
+        sqlx::query(
+            "UPDATE nodes SET state = 'active', ended_at = NULL, ended_why = NULL, \
+                 last_beat_at = NULL, cleaned_at = NULL WHERE id = ?",
+        )
+        .bind(id.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    })
+    .await;
+}
+
 /// `check` reads the safeguards' facts from the file, read-only; the Hub's
 /// store reads the same through `HubStore` (5.1-C2).
 #[tokio::test]

@@ -9570,8 +9570,9 @@ Test code only.
   of the schedules across three nodes waits, before it stops the
   holder, until the run of the last firing has ended and the next
   firing is at least 20 s away. A run that is under way when its
-  member stops stays unfinished until the janitor (5.2a3) ends it, and
-  holds every later firing of the schedule back with
+  member stops stays unfinished until the runs of an ended member are
+  taken over (5.2d1; the janitor of 5.2a3 ends the member, not its
+  runs), and holds every later firing of the schedule back with
   `run.already_active`, whichever node holds the lease. That, not a
   late take-over of the lease, made the hosted run fail: in a run
   here with a job of 20 s the lease was taken over within 10 s, and
@@ -9956,3 +9957,56 @@ only change of behaviour is the refusal below.
   syncing of logs; putting in place without the no-replace rename and
   the helper's new protocol version; the helper's trial as root; `503`
   for published output while stuck.
+
+### Stage 5, piece 5.2a3: the janitor, retention under its lease, and the commands that need the database alone
+
+- On PostgreSQL every Hub runs the janitor; the one that holds the
+  lease `janitor` (30 s, a pass every 10 s) declares `gone` (`silent`)
+  each other member whose heartbeat is older than
+  `cluster.node_timeout` by the database's clock, with one event
+  `node.gone`, and cleans up after each `gone` member and each member
+  that `left` as `stopped_running` once its heartbeat is that old. The
+  deployments a cleaning fails end with `deploy.interrupted`: the
+  cleaning now answers their ids (C118(4)), and the janitor writes
+  their log's last line, the event `deployment.failed` and a failed
+  source deployment, under its lease. Rows that ended more than a day
+  ago, or longer while a command still waits for them, are removed.
+  There is no janitor on SQLite (C90).
+- A node judges others only while it may work and its own last
+  heartbeats were on time: six, or as many as cover
+  `cluster.node_timeout` (C118(1)). A database slow for every node
+  declares nobody.
+- The wait for a silent node (`cluster.run_grace` + 10 s + the longer
+  of 30 s and a tenth of `run_grace`) is counted on the database's
+  clock and on the holder's own; the count starts again when the lease
+  is lost, its holder or fencing changes, or a renewal came more than
+  20 s late (C95).
+- Retention cleans up old parts only as the holder of the lease
+  `retention`, renewed every 10 s, and stops between parts when a
+  renewal fails or 20 s pass without one. Forgetting old uploads is
+  not under the lease.
+- A start that finds earlier rows of its node ended while the host
+  lived takes back what they still run (C100); until piece 5.2d1 that
+  moves nothing.
+- `rotate-keys`, `init-admin`, `backend open`, `backend assign` and
+  `db copy` count every member, by the command's own `[cluster]`
+  times: a fresh node is named, a silent one is waited for and the
+  refusal says how many seconds are left, and a node that left with
+  runs going on lets the command run, which names those runs on its
+  standard error (C106, C111).
+- Tests: the janitor's decision, its waits and `wait_of`, without a
+  database; a pass end to end and a pass without the lease, in the
+  deployer, on both databases; the store's conformance case of the
+  deployments a cleaning names, on both databases; retention under its
+  lease; the janitor's lease on PostgreSQL and none on SQLite
+  (`tests/members.rs`); `rotate-keys` after an orderly stop and after a
+  kill, and beside a node that is cut off, in `e2e_postgres.rs`; three
+  nodes with one killed and one powered off, and a slow database and a
+  slow node, in the new `tests/cluster_members.rs`, which the `cluster`
+  job runs (about 6 minutes; the two new lines of `e2e_postgres.rs`
+  take about 4).
+- The helper of `e2e_postgres.rs` that ends a member as the janitor
+  does deletes its heartbeat row too, as the janitor does. Comments
+  that said the janitor would come with this piece now say what it
+  does; the run that a stopped member leaves unfinished is ended once
+  piece 5.2d1 takes runs over, not by the janitor.

@@ -1404,6 +1404,7 @@ pub async fn recover(app: &App) -> Result<(), String> {
     app.deployer.start_scheduler();
     app.deployer.start_outbox();
     app.deployer.start_follower();
+    start_janitor(app).await;
     let specs = app
         .deployer
         .wanted_specs()
@@ -1464,6 +1465,38 @@ pub async fn recover(app: &App) -> Result<(), String> {
         )
     })?;
     Ok(())
+}
+
+/// What a member does for the cluster beside its own work (stage 5,
+/// piece 5.2a3). A start that found earlier rows of its node ended while
+/// the host lived takes back what they still run, the oldest first
+/// (C100); until piece 5.2d1 that is a call that moves nothing. Then, on
+/// PostgreSQL, the janitor starts, with the times of `[cluster]`. On
+/// SQLite there is no janitor: the one Hub's join cleans every other row
+/// (C106).
+async fn start_janitor(app: &App) {
+    let Some(member) = app.holding.member() else {
+        return;
+    };
+    for earlier in member.takes_back() {
+        let back = app.deployer.take_back_member(earlier.as_str()).await;
+        tracing::info!(
+            kept = back.kept.len(),
+            stopped = back.stopped.len(),
+            "what the earlier member `{earlier}` of this node still runs was taken back"
+        );
+    }
+    if member.kind() == openseat_store::DatabaseKind::Postgres {
+        let view: Arc<dyn openseat_deploy::janitor::MemberView> = member.clone();
+        openseat_deploy::janitor::start(
+            &app.deployer,
+            view,
+            openseat_deploy::janitor::Times {
+                node_timeout: app.config.cluster.node_timeout.as_std(),
+                run_grace: app.config.cluster.run_grace.as_std(),
+            },
+        );
+    }
 }
 
 /// Binds the Hub socket of every run the store says is running. Returns

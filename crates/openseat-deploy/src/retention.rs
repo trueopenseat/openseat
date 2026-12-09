@@ -64,6 +64,89 @@ pub struct RetentionReport {
     /// What could not be done, as text for the Hub's log. The rest of the
     /// clean-up went on.
     pub errors: Vec<String>,
+    /// Whether this process held the lease `retention` (stage 5, C5):
+    /// without it nothing but its own memory was cleaned.
+    pub lease_held: bool,
+    /// Whether the clean-up stopped between two parts because its lease
+    /// may have been lost: a renewal failed, or 20 s passed since the
+    /// last one that succeeded.
+    pub stopped: bool,
+}
+
+/// The lease under which the clean-up of the database and of the shared
+/// data directory runs (stage 5, C5).
+pub const LEASE: &str = "retention";
+
+/// How long the lease `retention` is held without a renewal.
+const LEASE_TTL: Duration = Duration::from_secs(30);
+
+/// How often it is renewed while a clean-up runs.
+const RENEW_EVERY: Duration = Duration::from_secs(10);
+
+/// The lease `retention` as a clean-up holds it: renewed beside the
+/// clean-up every [`RENEW_EVERY`], and lost once a renewal finds it gone
+/// or [`openseat_store::MEMBER_WRITES_FOR`] passed since the renewal that
+/// last succeeded was sent, on the lease's clock (C118(9)).
+struct Renewed {
+    lost: Arc<AtomicBool>,
+    renewed_at: Arc<std::sync::atomic::AtomicU64>,
+    renewer: tokio::task::JoinHandle<()>,
+}
+
+fn clock_ms() -> u64 {
+    u64::try_from(openseat_store::lease_clock().as_millis()).unwrap_or(u64::MAX)
+}
+
+impl Renewed {
+    fn start<S: Store + 'static>(
+        store: Arc<S>,
+        lease: openseat_store::model::LeaseHeld,
+        sent: u64,
+    ) -> Renewed {
+        let lost = Arc::new(AtomicBool::new(false));
+        let renewed_at = Arc::new(std::sync::atomic::AtomicU64::new(sent));
+        let renewer = tokio::spawn({
+            let lost = Arc::clone(&lost);
+            let renewed_at = Arc::clone(&renewed_at);
+            async move {
+                loop {
+                    tokio::time::sleep(RENEW_EVERY).await;
+                    let sent = clock_ms();
+                    match store.hold_lease(LEASE, &lease.holder, LEASE_TTL).await {
+                        Ok(openseat_store::model::Leased::Held(held))
+                            if held.fencing == lease.fencing =>
+                        {
+                            renewed_at.store(sent, Ordering::SeqCst);
+                        }
+                        Ok(_) => {
+                            lost.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                        // The time decides.
+                        Err(e) => tracing::warn!("the lease `{LEASE}` was not renewed: {e}"),
+                    }
+                }
+            }
+        });
+        Renewed {
+            lost,
+            renewed_at,
+            renewer,
+        }
+    }
+
+    /// Whether the clean-up may go on with its next part.
+    fn alive(&self) -> bool {
+        let since = clock_ms().saturating_sub(self.renewed_at.load(Ordering::SeqCst));
+        !self.lost.load(Ordering::SeqCst)
+            && u128::from(since) < openseat_store::MEMBER_WRITES_FOR.as_millis()
+    }
+}
+
+impl Drop for Renewed {
+    fn drop(&mut self) {
+        self.renewer.abort();
+    }
 }
 
 /// How long a space without a type that another program made is kept
@@ -408,15 +491,53 @@ impl<S: Store + 'static> Deployer<S> {
     /// `retention.events` and log files older than `retention.logs`; and
     /// applies version, bundle and environment retention. A part that
     /// fails is reported and does not stop the others.
+    ///
+    /// Only the holder of the lease `retention` cleans the database and
+    /// the data directory, and its writes are made under the lease
+    /// (stage 5, C5). The lease is renewed beside the clean-up, which
+    /// stops between two parts once a renewal fails (C118(9)). What one
+    /// process keeps in its own memory is forgotten whether it holds the
+    /// lease or not.
     pub async fn run_once(&self, now: Millis) -> RetentionReport {
         let inner = &self.inner;
-        let store = &inner.store;
         let mut report = RetentionReport::default();
+        inner.bundles.forget_uploads_before(
+            now.saturating_sub(millis(inner.config.retention.unused_bundle)),
+        );
+        let holder = openseat_store::model::NodeId(self.node_id());
+        let sent = clock_ms();
+        let lease = match inner.store.hold_lease(LEASE, &holder, LEASE_TTL).await {
+            Ok(openseat_store::model::Leased::Held(lease)) => lease,
+            Ok(_) => return report,
+            Err(e) => {
+                report.errors.push(format!("the lease `{LEASE}`: {e}"));
+                return report;
+            }
+        };
+        report.lease_held = true;
+        let renewed = Renewed::start(Arc::clone(&inner.store), lease.clone(), sent);
+        openseat_store::under_lease(&lease, self.clean_up(now, &renewed, &mut report)).await;
+        drop(renewed);
+        if let Err(e) = inner.store.drop_lease(&lease).await {
+            tracing::debug!("the lease `{LEASE}` was not given up: {e}");
+        }
+        report
+    }
+
+    /// The parts of [`Deployer::run_once`] under its lease, each only
+    /// while `renewed` says the lease is held.
+    async fn clean_up(&self, now: Millis, renewed: &Renewed, report: &mut RetentionReport) {
+        let inner = &self.inner;
+        let store = &inner.store;
         macro_rules! part {
             ($field:ident, $what:literal, $work:expr) => {
-                match $work {
-                    Ok(n) => report.$field += n,
-                    Err(e) => report.errors.push(format!("{}: {}", $what, Error::from(e))),
+                if renewed.alive() {
+                    match $work {
+                        Ok(n) => report.$field += n,
+                        Err(e) => report.errors.push(format!("{}: {}", $what, Error::from(e))),
+                    }
+                } else {
+                    report.stopped = true;
                 }
             };
         }
@@ -466,6 +587,10 @@ impl<S: Store + 'static> Deployer<S> {
                 .await
         );
 
+        if !renewed.alive() {
+            report.stopped = true;
+            return;
+        }
         match store.list_spaces().await {
             Ok(spaces) => {
                 for space in spaces {
@@ -493,6 +618,10 @@ impl<S: Store + 'static> Deployer<S> {
             "removed variants",
             self.purge_gone_variants(now).await
         );
+        if !renewed.alive() {
+            report.stopped = true;
+            return;
+        }
         let (typeless, errors) = self.prune_typeless_spaces(now).await;
         report.typeless_spaces += typeless;
         report.errors.extend(errors);
@@ -501,6 +630,10 @@ impl<S: Store + 'static> Deployer<S> {
             "environments",
             self.prune_environments(now).await
         );
+        if !renewed.alive() {
+            report.stopped = true;
+            return;
+        }
         match self.remains_pass().await {
             Ok(pass) => {
                 report.remains += pass.removed;
@@ -509,6 +642,10 @@ impl<S: Store + 'static> Deployer<S> {
             Err(e) => report.errors.push(format!("rows of remains: {e}")),
         }
 
+        if !renewed.alive() {
+            report.stopped = true;
+            return;
+        }
         let layout = inner.layout.clone();
         let keep = inner.config.retention.logs;
         report.log_files = tokio::task::spawn_blocking(move || {
@@ -527,10 +664,6 @@ impl<S: Store + 'static> Deployer<S> {
         })
         .await
         .unwrap_or(0);
-        inner.bundles.forget_uploads_before(
-            now.saturating_sub(millis(inner.config.retention.unused_bundle)),
-        );
-        report
     }
 
     /// Deletes a space (C126, C131). It refuses first, and a deletion that

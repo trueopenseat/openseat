@@ -1877,9 +1877,13 @@ pub enum Leased {
 }
 
 /// What cleaning after a member changed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GoneReport {
     pub deployments_failed: u32,
+    /// The deployments the cleaning failed with `deploy.interrupted`, in
+    /// the order of their ids: the Hub writes what else an interrupted
+    /// deployment gets (C118(4)).
+    pub deployments: Vec<DeploymentId>,
 }
 
 /// A member that left as `stopped_running`, and the runs that were not

@@ -25,11 +25,8 @@ list is empty. Decision rows (C…) are in the specification repository,
     change after it (one reading of the clock in an ending) included.
 *   Piece 5.2a2 (the Hub joins as a member): the C116 round and the C120
     round are reviewed. The C121 round, which answers the review of the
-    C120 round, is built; its review is not yet made. Left: commands
-    still judge members by fixed times (30 s, and 5 min 40 s after a
-    silent member) until piece 5.2a3 passes `[cluster]`'s times
-    (C118(11)); a Hub whose rejoin is refused still stops its instances,
-    also in a build that admits one member; a deployment that was cut
+    C120 round, is built; its review is not yet made. Left: a Hub whose rejoin is refused still
+    stops its instances, also in a build that admits one member; a deployment that was cut
     before its log had a file gets the rest of its end only from the
     join's answer, not from the logs; what C121(3) names (the hour's
     bound on a start's wait, the rejoin's flag after a panic, the strong
@@ -37,12 +34,17 @@ list is empty. Decision rows (C…) are in the specification repository,
     failed migration or a failed reopening). The host tests' new place
     for the member's lock (`/run/openseat-test-lock`) was not run on a
     host with systemd here.
+*   Piece 5.2a3 (the janitor, retention under its lease, the commands
+    that need the database alone) is built; its review is not yet made.
+    The take-back at a start (C100) calls the deployer's
+    `take_back_member`, which moves nothing until piece 5.2d1. The
+    janitor ends a member and fails its deployments; the runs of an
+    ended member are left as they are until piece 5.2d1.
 *   The Hub joins its database as a member, holds the lock in its runtime
     directory, sends a heartbeat on PostgreSQL and rejoins after it was
     declared gone. It admits one member: several at once need the feature
-    `cluster-preview`, which no release has. Not built yet: the janitor
-    (5.2a3), the checks of the shared directory, placement, and moving a
-    lost run. The directory of the member's lock can be set with `[node]
+    `cluster-preview`, which no release has. Not built yet: the checks of
+    the shared directory, placement, and moving a lost run (5.2d1). The directory of the member's lock can be set with `[node]
     runtime_dir`; the harness gives each node its own with it, so the
     tests of several nodes at once need no root (the `cluster` job). Only
     the tests of a node in a process-id namespace of its own need root

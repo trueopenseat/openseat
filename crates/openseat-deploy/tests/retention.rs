@@ -265,6 +265,101 @@ async fn expired_rows_old_events_and_old_logs_are_removed() {
     assert!(new_files.iter().all(|f| f.exists()));
 }
 
+/// [5.2a3, C5] The clean-up runs only as the holder of the lease
+/// `retention`: a process that is no member, and on PostgreSQL a member
+/// while another holds the lease, deletes nothing. The holder deletes, and
+/// gives the lease up after its pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_holder_of_the_lease_retention_cleans_up() {
+    use openseat_store::model::{Leased, NodeId};
+    use openseat_store::repo::{LeaseRepo, MemberRepo};
+    let hub = Hub::new().await;
+    let now = hub.now();
+    hub.store
+        .insert_events(&[Event::new("test.old", now - 91 * DAY)])
+        .await
+        .unwrap();
+    let kinds = async || -> Vec<String> {
+        hub.store
+            .list_events(None, None, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|event| event.kind)
+            .collect()
+    };
+    // No member: no lease, nothing deleted.
+    let nobody = Hub::on(
+        hub.host.clone(),
+        openseat_deploy::DeployConfig {
+            node_id: "nobody".into(),
+            ..config()
+        },
+    );
+    let report = nobody.deployer.run_once(now).await;
+    assert!(!report.lease_held, "{report:?}");
+    assert_eq!(report.events, 0);
+    assert_eq!(kinds().await, ["test.old"]);
+
+    // Another member holds the lease (PostgreSQL only: on SQLite a join
+    // ends every other member).
+    if !matches!(
+        &*hub.host.at,
+        openseat_store::testing_postgres::StoreAt::Sqlite(_)
+    ) {
+        let store = &hub.store.inner;
+        join_member_as(store, "other-1", "other", false).await;
+        let Leased::Held(held) = store
+            .hold_lease(
+                "retention",
+                &NodeId("other-1".into()),
+                Duration::from_secs(60),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("the other member takes the lease");
+        };
+        let report = hub.deployer.run_once(now).await;
+        assert!(!report.lease_held, "{report:?}");
+        assert_eq!(kinds().await, ["test.old"]);
+        store.drop_lease(&held).await.unwrap();
+        assert!(
+            store
+                .member(&NodeId("other-1".into()))
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    let report = hub.deployer.run_once(now).await;
+    assert!(report.lease_held, "{report:?}");
+    assert!(!report.stopped, "{report:?}");
+    assert_eq!(report.events, 1);
+    assert!(kinds().await.is_empty());
+    // The lease was given up: the clean-up of the next hour can be
+    // another node's.
+    if !matches!(
+        &*hub.host.at,
+        openseat_store::testing_postgres::StoreAt::Sqlite(_)
+    ) {
+        let store = &hub.store.inner;
+        join_member_as(store, "next-1", "next", false).await;
+        assert!(matches!(
+            store
+                .hold_lease(
+                    "retention",
+                    &NodeId("next-1".into()),
+                    Duration::from_secs(60)
+                )
+                .await
+                .unwrap(),
+            Leased::Held(_)
+        ));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deleting_a_space_stops_its_instances_and_removes_what_it_owned() {
     let hub = Hub::new().await;

@@ -84,21 +84,25 @@ impl Opened {
     }
 }
 
-/// Opens the database for a command that writes beside the Hub
-/// (`rotate-keys`, `backend open`, `backend assign`): it refuses at once
-/// while a Hub holds the database (`storage.database_in_use`), and holds
-/// it itself until [`Opened::finish`] (C44).
+/// Opens the database for a command that needs it alone (`rotate-keys`,
+/// `backend open`, `backend assign`): it refuses at once while a Hub
+/// holds the database (`storage.database_in_use`), and holds it itself
+/// until [`Opened::finish`] (C44). On PostgreSQL every node of the
+/// cluster counts: a node whose heartbeat is fresh, and a node that went
+/// silent less than the wait of `[cluster]` ago, keep the command out,
+/// and the refusal names them or says how long is left (C106).
 pub async fn open_for_command(config: &HubConfig, command: &str) -> Result<Opened, String> {
     let layout = crate::config::layout(config);
     open_as(config, &layout, &holder(command), Duration::ZERO, false)
         .await
-        .map_err(|e| {
-            format!(
-                "{e}
-`{command}`: run it while the Hub service is stopped."
-            )
-        })
+        .map_err(|e| format!("{e}\n`{command}`: {RUN_ALONE}"))
 }
+
+/// What a command that needs the database alone tells its operator when
+/// it is refused.
+pub const RUN_ALONE: &str = "run it while the Hub service is stopped on every node of this \
+     database. A node that was killed or cut off is waited for: `cluster.run_grace` and a \
+     margin after its last heartbeat";
 
 /// A refusal with its code, as every start refusal is written.
 fn with_code(message: impl std::fmt::Display, code: ErrorCode) -> String {
@@ -467,7 +471,7 @@ async fn open_postgres(
     };
     let Some(joining) = joining else {
         // A command: the `hub` lease, as in 5.1 (C81).
-        let hold = match take(&hub_store, holder, wait).await {
+        let hold = match take_alone(&hub_store, holder, wait, &config.cluster).await {
             Ok(hold) => hold,
             Err(why) => {
                 store.close().await;
@@ -592,18 +596,62 @@ pub const STALLED_WAIT: Duration = Duration::from_secs(5);
 /// held by a stalled writer, which the server ends within 2 s, or the
 /// database away for a moment (C58(1), C59(8)). A refusal that asking
 /// again does not change (the role's sign-in, TLS) is said at once. A
-/// command and `db copy` pass no `wait`.
+/// command and `db copy` take it with [`take_alone`].
 #[cfg(feature = "postgres")]
 pub(crate) async fn take(
     store: &HubStore,
     holder: &str,
     wait: Duration,
 ) -> Result<HubHold, String> {
+    take_by(store, holder, wait, None).await
+}
+
+/// Takes the `hub` lease for a command that needs the database alone,
+/// as [`take`] does. The members of the cluster are judged by the
+/// command's own `[cluster]` times (C106, C118(11)): a node whose
+/// heartbeat is younger than `cluster.node_timeout` keeps the command
+/// out, and so does a node that went silent less than the wait of
+/// `cluster.run_grace` ago. A node that left while runs of it went on
+/// does not; the command names those runs on its standard error (C111).
+#[cfg(feature = "postgres")]
+pub(crate) async fn take_alone(
+    store: &HubStore,
+    holder: &str,
+    wait: Duration,
+    cluster: &config::ClusterConfig,
+) -> Result<HubHold, String> {
+    let among = (
+        cluster.node_timeout.as_std(),
+        crate::membership::wait_of(cluster.run_grace.as_std()),
+    );
+    take_by(store, holder, wait, Some(among)).await
+}
+
+/// [`take`], and with `among` (the node timeout and the wait of a silent
+/// node) [`take_alone`].
+#[cfg(feature = "postgres")]
+async fn take_by(
+    store: &HubStore,
+    holder: &str,
+    wait: Duration,
+    among: Option<(Duration, Duration)>,
+) -> Result<HubHold, String> {
     let started = std::time::Instant::now();
     let mut said = false;
     loop {
-        let e = match store.hold_hub(holder, lease_timing()).await {
-            Ok(hold) => return Ok(hold),
+        let taken = match among {
+            Some((node_timeout, members_wait)) => {
+                store
+                    .hold_hub_among(holder, lease_timing(), node_timeout, members_wait)
+                    .await
+            }
+            None => store.hold_hub(holder, lease_timing()).await,
+        };
+        let e = match taken {
+            Ok(hold) => {
+                say_left_running(&hold);
+                return Ok(hold);
+            }
             Err(e) => e,
         };
         let again = match &e {
@@ -621,6 +669,17 @@ pub(crate) async fn take(
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
+            // The store's own words, whole: they name the nodes and the
+            // time that is left (C106).
+            StoreError::HeldElsewhere(why) if among.is_some() => {
+                return Err(format!(
+                    "{}. Stop the Hubs it names, or wait for the time it says",
+                    with_code(
+                        format!("the database is in use: {why}"),
+                        ErrorCode::StorageDatabaseInUse
+                    )
+                ));
+            }
             e @ StoreError::HeldElsewhere(_) => {
                 return Err(format!(
                     "{}. Stop the other Hub, or wait until its lease has run out",
@@ -629,6 +688,25 @@ pub(crate) async fn take(
             }
             e => return Err(store_refusal(&e)),
         }
+    }
+}
+
+/// Says on the standard error which runs of the nodes that left while
+/// they went on a command leaves running (C111).
+#[cfg(feature = "postgres")]
+fn say_left_running(hold: &HubHold) {
+    for left in hold.left_running() {
+        let runs: Vec<String> = left.runs.iter().map(|run| format!("`{run}`")).collect();
+        let runs = if runs.is_empty() {
+            "its instances".to_owned()
+        } else {
+            format!("its run(s) {}", runs.join(", "))
+        };
+        eprintln!(
+            "note: the node `{}` was stopped while {runs} went on; this command leaves them \
+             running",
+            left.member.name
+        );
     }
 }
 
