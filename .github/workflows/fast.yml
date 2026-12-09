@@ -5,9 +5,20 @@ name: fast
 # sooner than ci.yml and platforms.yml, which run on hosted machines and
 # stay the check of record. It does not run for a pull request: a job here
 # is not discarded with its machine.
+#
+# Only `main`, and a run started by hand. The machine also runs the test
+# gate that every branch passes before it is merged, and has four cores:
+# a run here for every push to a working branch took the gate from half
+# an hour to two hours. A branch is checked by the gate; `main` is checked
+# here after the merge. To check a branch here all the same, start the
+# workflow by hand on it. A push that changes documents only starts
+# nothing.
 on:
   push:
-    branches: [main, "claude/**"]
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
   workflow_dispatch:
 
 permissions:
