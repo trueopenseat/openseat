@@ -313,13 +313,14 @@ pub const LOCAL_SOURCE: &str = "local";
 /// flag in an `INTEGER` column holding 0 or 1; another database may keep
 /// it as a boolean. The schema description reads these, and only these,
 /// as flags.
-pub const FLAG_COLUMNS: [(&str, &str); 16] = [
+pub const FLAG_COLUMNS: [(&str, &str); 17] = [
     ("addresses", "is_primary"),
     ("deployments", "keep_settings"),
     ("device_codes", "fresh"),
     ("rebuilds", "allow_weaker"),
     ("rebuilds", "include_owner_integrations"),
     ("runs", "params_given"),
+    ("runs", "has_deadline"),
     ("saml_requests", "fresh"),
     ("schedules", "paused"),
     ("sources", "follow"),
@@ -890,6 +891,116 @@ pub struct Run {
     /// The variant the run renders (stage 3d); empty for the default
     /// rendering. A retry keeps it.
     pub variant: String,
+    /// Whether the run was started with a deadline that its holder moves
+    /// (stage 5, C79). A run without one is never tried again by the Hub
+    /// itself when its holder is gone: it may still be running.
+    pub has_deadline: bool,
+}
+
+/// What a request for a run must pass, decided in the store over the
+/// space's unfinished runs (stage 5, C84): the same answer whichever
+/// member asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunGate {
+    /// The space's `concurrency`. With `skip`, a request is refused while
+    /// a run of the same variant is queued or running.
+    pub concurrency: openseat_types::settings::Concurrency,
+    /// The most runs of the space that may wait (`limits.run_queue`).
+    pub queue: u32,
+}
+
+/// What the store answered a request for a run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Admitted {
+    /// The run is stored, `queued`.
+    Yes,
+    /// A run of the same variant is not over, and the space skips.
+    /// Nothing is stored.
+    AlreadyActive(RunId, RunState),
+    /// So many runs of the space wait already. Nothing is stored.
+    QueueFull(usize),
+}
+
+impl RunGate {
+    /// The answer for a run of `variant`, given the space's unfinished
+    /// runs, each with its state and variant.
+    pub fn admits(&self, unfinished: &[(RunId, RunState, String)], variant: &str) -> Admitted {
+        if self.concurrency == openseat_types::settings::Concurrency::Skip
+            && let Some((id, state, _)) = unfinished.iter().find(|(_, _, of)| of == variant)
+        {
+            return Admitted::AlreadyActive(*id, *state);
+        }
+        let waiting = unfinished
+            .iter()
+            .filter(|(_, state, _)| *state == RunState::Queued)
+            .count();
+        if waiting >= usize::try_from(self.queue).unwrap_or(usize::MAX) {
+            return Admitted::QueueFull(waiting);
+        }
+        Admitted::Yes
+    }
+}
+
+/// What the take of a waiting run must pass, decided in the store over
+/// the space's running runs (stage 5, C84).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TakeGate {
+    /// The most runs of the space that may be `running` once the run is
+    /// taken (`limits.runs_per_space`); `None` for a run that no limit of
+    /// its space holds, as the render of a deployment.
+    pub per_space: Option<u32>,
+    /// With `allow`, runs of one variant overlap. With `queue` or `skip`,
+    /// the run is taken only while no run of its variant is `running`.
+    pub concurrency: openseat_types::settings::Concurrency,
+}
+
+impl TakeGate {
+    /// Whether one more run of `variant` may be `running`, given the
+    /// variants of the space's running runs.
+    pub fn admits(&self, going: &[String], variant: &str) -> bool {
+        self.per_space
+            .is_none_or(|most| going.len() < usize::try_from(most).unwrap_or(usize::MAX))
+            && (self.concurrency == openseat_types::settings::Concurrency::Allow
+                || !going.iter().any(|of| of == variant))
+    }
+}
+
+/// What the store answered the take of a waiting run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+// One value exists per call, and it is taken apart at once.
+#[allow(clippy::large_enum_variant)]
+pub enum Taken {
+    /// The run is `running` and names the taker. The stored row.
+    Yes(Run),
+    /// The space's limits allow no further run now. Nothing is written.
+    NoRoom,
+    /// The run does not wait any more as the taker read it: it was
+    /// taken, cancelled or changed. Nothing is written.
+    NotQueued,
+    /// The space is held by another member, which alone takes its runs
+    /// (C102). Nothing is written.
+    HeldBy(NodeId),
+}
+
+impl Taken {
+    /// Whether the stored row shows the take of `run` by `node`: a take
+    /// that was made, and whose answer may have been lost (C129(3)).
+    pub fn was_made(stored: &Run, run: &Run, node: &NodeId) -> bool {
+        stored.state == openseat_types::api::runs::RunState::Running
+            && stored.node_id == node.as_str()
+            && run.instance_id.is_some()
+            && stored.instance_id == run.instance_id
+    }
+}
+
+/// What the store answered the end of a run written as its holder.
+#[derive(Clone, Debug, PartialEq)]
+// One value exists per call, and it is taken apart at once.
+#[allow(clippy::large_enum_variant)]
+pub enum Ended {
+    Yes(EndedRun),
+    /// The run's row names another member. Nothing is written.
+    NotMine,
 }
 
 /// What a space's schedule holds beside its settings. A space has one
@@ -1607,33 +1718,7 @@ pub struct BackendFacts {
 // ---------------------------------------------------------------------
 // Members of a cluster (stage 5, milestone 5.2).
 
-/// A member's id: new at every start of a node. It is what every
-/// `node_id` column holds, and a lease's holder.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NodeId(pub String);
-
-impl NodeId {
-    /// A new id. Ids sort by creation time.
-    pub fn new() -> NodeId {
-        NodeId(Uuid::now_v7().as_hyphenated().to_string())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl Default for NodeId {
-    fn default() -> NodeId {
-        NodeId::new()
-    }
-}
-
-impl fmt::Display for NodeId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
+pub use openseat_types::id::NodeId;
 
 /// The state of a member. `Gone` and `Left` are ended: such a member
 /// writes nothing, and its row is removed a day later.
@@ -1884,6 +1969,11 @@ pub struct GoneReport {
     /// the order of their ids: the Hub writes what else an interrupted
     /// deployment gets (C118(4)).
     pub deployments: Vec<DeploymentId>,
+    /// The places of instances that were removed with the member's
+    /// entries (stage 5, piece 5.2c1).
+    pub places: u32,
+    /// The rows of users' own instances that were removed.
+    pub bound: u32,
 }
 
 /// A member that left as `stopped_running`, and the runs that were not
@@ -1898,3 +1988,56 @@ pub struct LeftRunning {
 /// The names of the leases that are not a member's to hold: the `hub`
 /// lease of commands, and the mark of a database that was left.
 pub const RESERVED_LEASES: [&str; 2] = ["hub", "database-left"];
+
+// ---------------------------------------------------------------------
+// Placement: where the instances of a space run among the members
+// (stage 5, piece 5.2c1).
+
+pub use openseat_types::ports::{ClaimReason, Claimed, Dropped, PlaceLimits, RunningPlaces};
+
+/// A claim of a place for one more instance, by the member `node`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaceClaim {
+    pub node: NodeId,
+    pub space: SpaceId,
+    pub version: VersionId,
+    /// The `wanted` number the node built its spec from.
+    pub wanted: i64,
+    pub limits: PlaceLimits,
+    pub reason: ClaimReason,
+    /// The user whose own instance it is.
+    pub user: Option<UserId>,
+}
+
+/// One row of `placement_entries`: the instances `owner` has of
+/// `version`, started for the number `wanted`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub space: SpaceId,
+    pub owner: NodeId,
+    pub version: VersionId,
+    pub wanted: i64,
+    pub count: u32,
+}
+
+/// One row of `space_placement`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlacementRow {
+    pub space: SpaceId,
+    /// Rises with every decision that changed something.
+    pub revision: i64,
+    pub wanted: i64,
+    pub minimum: u32,
+    pub holder: Option<NodeId>,
+}
+
+/// A space whose instances of the present number are fewer than its
+/// minimum.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BelowMinimum {
+    pub space: SpaceId,
+    /// The space's present `wanted` number.
+    pub wanted: i64,
+    /// How many instances are missing.
+    pub missing: u32,
+}

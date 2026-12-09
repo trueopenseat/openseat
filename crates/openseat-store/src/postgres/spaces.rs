@@ -481,6 +481,7 @@ impl SpaceRepo for PgStore {
             ] {
                 tx.execute(sql(text).bind(&id)).await?;
             }
+            super::placement::delete_of_space_in(tx, &id).await?;
             Ok(End::Commit(()))
         })
     }
@@ -894,5 +895,6 @@ pub(crate) async fn delete_cascade_in(
     ] {
         tx.execute(sql(text).bind(id)).await?;
     }
+    super::placement::delete_of_space_in(tx, id).await?;
     Ok(true)
 }

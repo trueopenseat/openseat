@@ -6713,3 +6713,141 @@ fn the_accounts_of_the_helper_s_ids_are_written_again_at_its_start() {
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(problems[0].contains(&first.to_string()), "{problems:?}");
 }
+
+// ---------------------------------------------------------------------
+// Stage 5, piece 5.2b1: putting in place without the no-replace rename
+// (C70), and the trial as root on the data directory (C68).
+
+/// On a file system without the no-replace rename a space's data is
+/// moved and moved back, and a target that holds a file makes the
+/// request fail with nothing removed.
+#[test]
+fn a_space_is_moved_and_moved_back_without_the_no_replace_rename() {
+    let world = World::new();
+    world.helper.without_noreplace_rename();
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    fill_space(&world, &data);
+    let before = shape(&data);
+
+    let moving = path_of(world.done(Operation::HandOverSpace { space_id: space }));
+    assert_eq!(moving, neutral(&world, space));
+    assert!(!data.exists(), "no data is left with the kind");
+    assert_eq!(shape(&moving), before);
+    assert_eq!(owners(&moving), [(HUB.uid, HUB.gid)].into());
+
+    // A take whose target holds a file, planted right before the
+    // rename: the request fails, and neither side loses anything.
+    let home = data.parent().unwrap().to_path_buf();
+    let planted = data.clone();
+    world.helper.on_move_step(move |step, _| {
+        if step == MoveStep::BeforeTakeRename && !planted.exists() {
+            std::fs::create_dir(&planted).unwrap();
+            std::fs::write(planted.join("theirs"), b"theirs").unwrap();
+        }
+    });
+    world.refused(
+        Operation::TakeSpace { space_id: space },
+        HelperErrorCode::Refused,
+        "exists already",
+    );
+    assert_eq!(std::fs::read(data.join("theirs")).unwrap(), b"theirs");
+    assert_eq!(shape(&moving), before, "the neutral form is whole");
+    assert_eq!(owners(&moving), [(HUB.uid, HUB.gid)].into());
+    world.victim.assert_untouched();
+
+    // With the name free again the data is moved back.
+    std::fs::remove_dir_all(&data).unwrap();
+    assert!(home.exists());
+    world.helper.on_move_step(|_, _| {});
+    let taken = path_of(world.done(Operation::TakeSpace { space_id: space }));
+    assert_eq!(taken, data);
+    assert!(!moving.exists(), "the neutral form is gone");
+    assert_eq!(shape(&data), before);
+    assert_eq!(owners(&data).len(), 1);
+    world.victim.assert_untouched();
+}
+
+/// The trial as root passes on a local file system, with and without the
+/// no-replace rename, and leaves nothing behind.
+#[test]
+fn the_trial_as_root_on_the_data_directory_passes_and_leaves_nothing() {
+    for without in [false, true] {
+        let world = World::new();
+        if without {
+            world.helper.without_noreplace_rename();
+        }
+        let userdb = world.helper.policy().userdb.clone();
+        let accounts = |dir: &Path| {
+            std::fs::read_dir(dir).map_or(0, |entries| {
+                entries
+                    .filter(|e| {
+                        e.as_ref()
+                            .unwrap()
+                            .file_name()
+                            .to_string_lossy()
+                            .ends_with(".user")
+                    })
+                    .count()
+            })
+        };
+        let before = accounts(&userdb);
+        assert_eq!(
+            world.done(Operation::ProbeShared {
+                scratch: "t1".into()
+            }),
+            Reply::Done
+        );
+        let probes = world.data.join("probes");
+        assert_eq!(std::fs::metadata(&probes).unwrap().uid(), 0);
+        assert_eq!(
+            std::fs::read_dir(&probes).unwrap().count(),
+            0,
+            "the trial's directory is removed"
+        );
+        assert_eq!(accounts(&userdb), before, "no account is left");
+        // The same name again: nothing of the first trial is in the way.
+        world.done(Operation::ProbeShared {
+            scratch: "t1".into(),
+        });
+        world.victim.assert_untouched();
+    }
+}
+
+/// The trial is of protocol version 5: a request of an older version
+/// cannot name it, and its name is one plain word.
+#[test]
+fn the_trial_as_root_is_refused_in_an_older_version_and_with_a_name_that_leads_out() {
+    let world = World::new();
+    let caller = Caller {
+        uid: Some(HUB.uid),
+        pid: Some(1),
+    };
+    let request = Request {
+        version: 4,
+        id: 1,
+        operation: Operation::ProbeShared {
+            scratch: "t1".into(),
+        },
+    };
+    let response = world.helper.handle(&request, caller);
+    assert_eq!(response.version, 4);
+    match response.outcome {
+        Outcome::Error { code, message } => {
+            assert_eq!(code, HelperErrorCode::Invalid);
+            assert!(message.contains("protocol version 5"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    for scratch in ["../x", "a/b", "", "UPPER"] {
+        world.refused(
+            Operation::ProbeShared {
+                scratch: scratch.into(),
+            },
+            HelperErrorCode::Invalid,
+            "scratch name",
+        );
+    }
+    assert!(!world.data.join("probes").exists(), "nothing was made");
+    world.victim.assert_untouched();
+}

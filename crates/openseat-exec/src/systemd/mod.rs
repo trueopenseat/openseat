@@ -1866,7 +1866,7 @@ mod tests {
         assert_eq!(caps.capacity, Capacity::Host);
         assert!(!caps.testing_only);
         assert!(crate::kinds::check_declarations(&caps).is_ok());
-        assert_eq!(Backend::kind_version(&backend), "helper protocol 4");
+        assert_eq!(Backend::kind_version(&backend), "helper protocol 5");
     }
 
     #[tokio::test]

@@ -72,7 +72,7 @@ A run is one execution. It has an id, a state, and a log.
 | `failed` | The program exited with another code, was ended by a signal that no stop explains, or its output was refused. `reason` says which. |
 | `timed_out` | It ran longer than `run_timeout` and was ended. |
 | `cancelled` | Someone cancelled it. |
-| `lost` | The Hub found neither a result nor a running program, its unit was stopped by a signal the Hub did not send, or the Hub gave the run up because the helper could not say how it was doing. |
+| `lost` | The Hub found neither a result nor a running program, its unit was stopped by a signal the Hub did not send, the Hub gave the run up because the helper could not say how it was doing, or the node that ran it was declared gone and did not come back in time. |
 
 A run that did not succeed has a `reason`, one of the `run.*` codes of
 [troubleshooting.md](./troubleshooting.md#runs).
@@ -651,6 +651,24 @@ In `[limits]` of `hub.toml`; see
 | `run_timeout` | `"6h"` | The longest `run_timeout` a space may set. |
 | `output_size` | `"1GiB"` | The largest output accepted. |
 | `output_files` | `50000` | The most files and directories in an output. |
+
+With several nodes on one database (stage 5.2, in no release yet),
+`concurrency`, `runs_per_space` and `run_queue` hold for the space
+across all nodes: the database decides each request and each start, so
+thirty requests that reach three nodes at once give the same answers as
+thirty requests to one. `concurrent_runs` counts for each node: three
+nodes run up to three times as many runs at once. A waiting run is
+started by any one node, and that node alone ends it, stores its output
+and publishes it.
+
+When that node is declared gone and does not come back within the wait
+of [cluster.md](./cluster.md#the-runs-of-a-member-that-is-gone), the
+run is recorded `lost`, and its event `run.lost` has
+`"detail": "may_still_run"`. Such a run is never tried again by itself,
+whatever `retries` says: it may still be going on its node. Look at
+what it changed, then start it again with `openseat run <space>`. A
+node that comes back in time takes the run back, and the run ends as
+if nothing had happened.
 
 A run counts against the host budget (`host_instances`, `host_memory`) like
 an instance.

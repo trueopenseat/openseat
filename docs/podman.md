@@ -1482,7 +1482,11 @@ before. A directory of the host is taken out only where a path begins:
 a relative name of the owner's, such as `docs/data/x.csv`, stays whole
 also when `/data` is a directory of the host. An address `unix://` or
 `file://` with a path of the host is taken out whole, and `~/` begins
-a path (C160(2)). `openseat-hub check` names the path of a note
+a path (C160(2)). An address of another scheme that names no host, such
+as `http+unix:///run/x.sock`, holds a path of the host too: the path
+after `://` is taken out and the scheme stays. A path also begins after
+a line break, a tab or a carriage return that a program wrote out as
+`\n`, `\t` or `\r` in a quoted message (C161). `openseat-hub check` names the path of a note
 that cannot be read. These refusals, and a keep tag that
 cannot be added (C141(1)), come before anything is made, and say so
 (C147(1)): the Hub tries such a run again under the job's `retries`,

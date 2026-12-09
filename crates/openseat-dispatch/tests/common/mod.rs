@@ -612,6 +612,7 @@ impl App {
                 Ok(test_spec(vec!["app".to_owned()], BTreeMap::new()))
             }),
             backend: DEFAULT.to_owned(),
+            wanted: 0,
         }
     }
 }
@@ -629,5 +630,410 @@ impl Hub {
     pub fn clock_wall(&self) -> i64 {
         use openseat_dispatch::Clock;
         self.clock.wall_ms()
+    }
+}
+
+// ---------------------------------------------------------------------
+// Places kept in memory (stage 5, piece 5.2c1): what the store decides
+// under the lock of a space's placement row, for dispatchers that share
+// one `Places`.
+
+use openseat_types::id::{NodeId, UserId};
+use openseat_types::ports::{
+    ClaimReason, Claimed, Dropped, PlaceLimits, Placement, PortFuture, RunningPlaces,
+};
+
+/// How a `Places` answers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Answers {
+    #[default]
+    Yes,
+    /// Every call fails, as while the database cannot be reached.
+    Fails,
+    /// No call is answered.
+    Never,
+}
+
+/// One call a `Places` got.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Asked {
+    Claim {
+        node: NodeId,
+        wanted: i64,
+        reason: ClaimReason,
+        answer: Claimed,
+    },
+    GiveBack {
+        node: NodeId,
+        wanted: i64,
+    },
+    Shrink {
+        node: NodeId,
+        answer: bool,
+    },
+    Restamp {
+        from: i64,
+        to: i64,
+        answer: bool,
+    },
+    Declare {
+        wanted: i64,
+        min: u32,
+    },
+    Compare,
+}
+
+#[derive(Default)]
+struct PlacesInner {
+    wanted: BTreeMap<SpaceId, i64>,
+    minimum: BTreeMap<SpaceId, u32>,
+    /// By space, node, version and `wanted` number.
+    entries: BTreeMap<(SpaceId, String, VersionId, i64), u32>,
+    answers: Answers,
+    asked: Vec<Asked>,
+    /// The most current entries a space had after any claim.
+    peak: BTreeMap<SpaceId, u32>,
+}
+
+impl PlacesInner {
+    fn current(&self, space: SpaceId) -> u32 {
+        let wanted = self.wanted.get(&space).copied().unwrap_or(0);
+        self.entries
+            .iter()
+            .filter(|((s, _, _, w), _)| *s == space && *w == wanted)
+            .map(|(_, count)| *count)
+            .sum()
+    }
+
+    fn all(&self, space: SpaceId) -> u32 {
+        self.entries
+            .iter()
+            .filter(|((s, ..), _)| *s == space)
+            .map(|(_, count)| *count)
+            .sum()
+    }
+}
+
+/// The places of a cluster, shared by its nodes.
+#[derive(Clone, Default)]
+pub struct Places {
+    inner: Arc<Mutex<PlacesInner>>,
+}
+
+impl Places {
+    fn lock(&self) -> std::sync::MutexGuard<'_, PlacesInner> {
+        self.inner.lock().unwrap()
+    }
+
+    /// The port of a new node, which samples `starts` at every claim.
+    pub fn node(&self, starts: Arc<dyn Fn() -> usize + Send + Sync>) -> NodePlaces {
+        NodePlaces {
+            id: NodeId::new(),
+            places: self.clone(),
+            starts,
+            seen: Arc::default(),
+        }
+    }
+
+    pub fn answer(&self, answers: Answers) {
+        self.lock().answers = answers;
+    }
+
+    /// The space's spec changed: its number is raised.
+    pub fn raise(&self, space: SpaceId) -> i64 {
+        let mut inner = self.lock();
+        let wanted = inner.wanted.entry(space).or_default();
+        *wanted += 1;
+        *wanted
+    }
+
+    /// The instances started for the space's present number.
+    pub fn current(&self, space: SpaceId) -> u32 {
+        self.lock().current(space)
+    }
+
+    pub fn all(&self, space: SpaceId) -> u32 {
+        self.lock().all(space)
+    }
+
+    /// What `node` has of the space, for any number.
+    pub fn of(&self, node: &NodeId, space: SpaceId) -> u32 {
+        self.lock()
+            .entries
+            .iter()
+            .filter(|((s, n, ..), _)| *s == space && n == node.as_str())
+            .map(|(_, count)| *count)
+            .sum()
+    }
+
+    pub fn minimum(&self, space: SpaceId) -> u32 {
+        self.lock().minimum.get(&space).copied().unwrap_or(0)
+    }
+
+    /// The most current entries the space had after any claim.
+    pub fn peak(&self, space: SpaceId) -> u32 {
+        self.lock().peak.get(&space).copied().unwrap_or(0)
+    }
+
+    pub fn asked(&self) -> Vec<Asked> {
+        self.lock().asked.clone()
+    }
+
+    /// Removes the entries of `node`, as the cleaning of a member that
+    /// was declared gone does.
+    pub fn clean(&self, node: &NodeId) {
+        self.lock()
+            .entries
+            .retain(|(_, n, ..), _| n != node.as_str());
+    }
+}
+
+/// The port of one node.
+#[derive(Clone)]
+pub struct NodePlaces {
+    pub id: NodeId,
+    places: Places,
+    starts: Arc<dyn Fn() -> usize + Send + Sync>,
+    /// The backend's starts so far, at each claim.
+    pub seen: Arc<Mutex<Vec<usize>>>,
+}
+
+impl NodePlaces {
+    /// Waits as the `Places` is set to answer.
+    async fn reached(&self) -> Result<()> {
+        let answers = self.places.lock().answers;
+        match answers {
+            Answers::Yes => Ok(()),
+            Answers::Fails => Err(Error::new(
+                ErrorCode::StorageDatabaseUnavailable,
+                "the test's places do not answer",
+            )),
+            Answers::Never => std::future::pending().await,
+        }
+    }
+}
+
+impl Placement for NodePlaces {
+    fn claim<'a>(
+        &'a self,
+        space: SpaceId,
+        version: VersionId,
+        wanted: i64,
+        limits: PlaceLimits,
+        reason: ClaimReason,
+        _user: Option<UserId>,
+    ) -> PortFuture<'a, Result<Claimed>> {
+        Box::pin(async move {
+            self.seen.lock().unwrap().push((self.starts)());
+            self.reached().await?;
+            let mut inner = self.places.lock();
+            let row = inner.wanted.get(&space).copied().unwrap_or(0);
+            let answer = if wanted != row {
+                Claimed::Stale { wanted: row }
+            } else {
+                inner.minimum.insert(space, limits.min);
+                let (current, all) = (inner.current(space), inner.all(space));
+                let within_twice = all < limits.max.saturating_mul(2);
+                let room = match reason {
+                    ClaimReason::Candidate => within_twice,
+                    ClaimReason::Demand => within_twice && current < limits.max,
+                    ClaimReason::Minimum => {
+                        within_twice && current < limits.max && current < limits.min
+                    }
+                };
+                if room {
+                    *inner
+                        .entries
+                        .entry((space, self.id.as_str().to_owned(), version, wanted))
+                        .or_default() += 1;
+                    let now = inner.current(space);
+                    let peak = inner.peak.entry(space).or_default();
+                    *peak = (*peak).max(now);
+                    Claimed::Yes
+                } else {
+                    Claimed::Full
+                }
+            };
+            inner.asked.push(Asked::Claim {
+                node: self.id.clone(),
+                wanted,
+                reason,
+                answer: answer.clone(),
+            });
+            Ok(answer)
+        })
+    }
+
+    fn give_back<'a>(
+        &'a self,
+        space: SpaceId,
+        version: VersionId,
+        wanted: i64,
+        _user: Option<UserId>,
+    ) -> PortFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.reached().await?;
+            let mut inner = self.places.lock();
+            let key = (space, self.id.as_str().to_owned(), version, wanted);
+            if let Some(count) = inner.entries.get_mut(&key) {
+                *count -= 1;
+                if *count == 0 {
+                    inner.entries.remove(&key);
+                }
+            }
+            inner.asked.push(Asked::GiveBack {
+                node: self.id.clone(),
+                wanted,
+            });
+            Ok(())
+        })
+    }
+
+    fn shrink<'a>(
+        &'a self,
+        space: SpaceId,
+        version: VersionId,
+        wanted: i64,
+        min: u32,
+    ) -> PortFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            self.reached().await?;
+            let mut inner = self.places.lock();
+            let row = inner.wanted.get(&space).copied().unwrap_or(0);
+            if wanted == row {
+                inner.minimum.insert(space, min);
+            }
+            let key = (space, self.id.as_str().to_owned(), version, wanted);
+            let have = inner.entries.get(&key).copied().unwrap_or(0);
+            let answer = if have == 0 {
+                true
+            } else if wanted == row && inner.current(space) - 1 < min {
+                false
+            } else {
+                if have == 1 {
+                    inner.entries.remove(&key);
+                } else {
+                    inner.entries.insert(key, have - 1);
+                }
+                true
+            };
+            inner.asked.push(Asked::Shrink {
+                node: self.id.clone(),
+                answer,
+            });
+            Ok(answer)
+        })
+    }
+
+    fn restamp<'a>(
+        &'a self,
+        space: SpaceId,
+        version: VersionId,
+        from: i64,
+        to: i64,
+    ) -> PortFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            self.reached().await?;
+            let mut inner = self.places.lock();
+            let row = inner.wanted.get(&space).copied().unwrap_or(0);
+            let answer = to == row;
+            if answer && from != to {
+                let node = self.id.as_str().to_owned();
+                if let Some(count) = inner.entries.remove(&(space, node.clone(), version, from)) {
+                    *inner.entries.entry((space, node, version, to)).or_default() += count;
+                }
+            }
+            inner.asked.push(Asked::Restamp { from, to, answer });
+            Ok(answer)
+        })
+    }
+
+    fn declare<'a>(&'a self, space: SpaceId, wanted: i64, min: u32) -> PortFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.reached().await?;
+            let mut inner = self.places.lock();
+            if inner.wanted.get(&space).copied().unwrap_or(0) == wanted {
+                inner.minimum.insert(space, min);
+            }
+            inner.asked.push(Asked::Declare { wanted, min });
+            Ok(())
+        })
+    }
+
+    fn compare<'a>(&'a self, running: &'a [RunningPlaces]) -> PortFuture<'a, Result<Vec<Dropped>>> {
+        Box::pin(async move {
+            self.reached().await?;
+            let mut inner = self.places.lock();
+            let node = self.id.as_str().to_owned();
+            let own: Vec<_> = inner
+                .entries
+                .keys()
+                .filter(|(_, n, ..)| *n == node)
+                .cloned()
+                .collect();
+            let runs = |space, version, wanted| {
+                running
+                    .iter()
+                    .filter(|r| r.space == space && r.version == version && r.wanted == wanted)
+                    .map(|r| r.count)
+                    .sum::<u32>()
+            };
+            // What is held and does not run is subtracted.
+            for key in own {
+                let run = runs(key.0, key.2, key.3);
+                if run == 0 {
+                    inner.entries.remove(&key);
+                } else if let Some(count) = inner.entries.get_mut(&key) {
+                    *count = (*count).min(run);
+                }
+            }
+            // What runs without an entry is told, and nothing is added.
+            let mut dropped = Vec::new();
+            for r in running {
+                let have = inner
+                    .entries
+                    .get(&(r.space, node.clone(), r.version, r.wanted))
+                    .copied()
+                    .unwrap_or(0);
+                if r.count > have {
+                    dropped.push(Dropped {
+                        space: r.space,
+                        version: r.version,
+                        wanted: r.wanted,
+                        lacking: r.count - have,
+                    });
+                }
+            }
+            inner.asked.push(Asked::Compare);
+            Ok(dropped)
+        })
+    }
+}
+
+impl Hub {
+    /// Makes the Hub a node of `places`: it asks there for the place of
+    /// every instance. A stale claim builds the spec of `app` again with
+    /// the row's number, as the Hub of a cluster does.
+    pub fn join(&self, places: &Places, app: Option<(&App, &'static str)>) -> NodePlaces {
+        let fake = self.fake.clone();
+        let node = places.node(Arc::new(move || {
+            fake.calls()
+                .iter()
+                .filter(|c| matches!(c, Call::Start { .. }))
+                .count()
+        }));
+        let d = self.d.clone();
+        let app = app.map(|(app, hash)| (app.clone(), hash));
+        self.d.place_with(
+            Arc::new(node.clone()),
+            Arc::new(move |space, wanted| {
+                if let Some((app, hash)) = &app {
+                    let mut spec = app.spec(hash);
+                    spec.wanted = wanted;
+                    drop(d.set_spec(space, spec, openseat_dispatch::Gate::ReadyFirst));
+                }
+            }),
+        );
+        node
     }
 }

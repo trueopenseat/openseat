@@ -20,12 +20,16 @@ use crate::model::{
 use crate::model::{
     Activated, GoneVariant, ImageRow, ImageUseCount, PurgedVariant, Remain, StoredUid,
 };
+use crate::model::{Admitted, Ended, RunGate, TakeGate, Taken};
 use crate::model::{
     AtStart, BackendRow, BackendsAtStart, KindClash, ProtectionCheck, RebuildRow, RebuildSpaceRow,
 };
 use crate::model::{
     Beat, Beaten, GoneReport, JoinRefused, JoinRule, Joined, LeaseHeld, Leased, LeftRunning,
     Member, MemberActivated, NewMember, NodeId,
+};
+use crate::model::{
+    BelowMinimum, Claimed, Dropped, Entry, PlaceClaim, PlacementRow, RunningPlaces,
 };
 #[cfg(feature = "postgres")]
 use crate::postgres::{HubLease, MembersRule, PgMemberHold, PgStore};
@@ -715,9 +719,10 @@ macro_rules! forward {
         impl $repo for crate::testing_faults::Faulty {
             $( fn $name(&self $(, $arg: $ty)*) -> impl Future<Output = $out> + Send {
                 async move {
-                    let lose = self.gate(stringify!($name)).await;
+                    let named = crate::testing_faults::fault_name(stringify!($name));
+                    let lose = self.gate(named).await;
                     let answer = <HubStore as $repo>::$name(&self.inner $(, $arg)*).await;
-                    self.after(stringify!($name), answer, lose)
+                    self.after(named, answer, lose)
                 }
             } )*
         } )*
@@ -847,6 +852,7 @@ forward! {
         fn deployment(id: DeploymentId) -> StoreResult<Option<Deployment>>;
         fn list_deployments(space: SpaceId, before: Option<DeploymentId>, limit: u32) -> StoreResult<Vec<Deployment>>;
         fn list_unfinished_deployments() -> StoreResult<Vec<Deployment>>;
+        fn interrupted_deployments_of(node: &NodeId) -> StoreResult<Vec<Deployment>>;
         fn update_deployment(deployment: &Deployment, expected: DeploymentState) -> StoreResult<Deployment>;
         fn insert_change(change: &Change) -> StoreResult<()>;
         fn change(id: ChangeId) -> StoreResult<Option<Change>>;
@@ -897,6 +903,8 @@ forward! {
         fn insert_events(events: &[Event]) -> StoreResult<()>;
         fn list_events(space: Option<SpaceId>, before: Option<EventId>, limit: u32) -> StoreResult<Vec<Event>>;
         fn delete_events_before(cutoff: Millis) -> StoreResult<u64>;
+        fn insert_end_event(deployment: DeploymentId, event: &Event) -> StoreResult<bool>;
+        fn end_event_stored(deployment: DeploymentId, kind: &str) -> StoreResult<bool>;
     }
     RunRepo {
         fn insert_run(run: &Run) -> StoreResult<()>;
@@ -907,11 +915,17 @@ forward! {
         fn update_run(run: &Run, expected: RunState) -> StoreResult<Run>;
         fn prune_runs(space: SpaceId, keep: u32, now: Millis) -> StoreResult<Vec<RunId>>;
         fn set_deployment_run(deployment: DeploymentId, run: RunId) -> StoreResult<()>;
+        fn request_run(run: &Run, gate: RunGate) -> StoreResult<Admitted>;
+        fn take_run(run: &Run, node: &NodeId, gate: TakeGate, deadline: bool) -> StoreResult<Taken>;
+        fn update_run_as(run: &Run, expected: RunState, node: &NodeId) -> StoreResult<Run>;
+        fn move_run(run: RunId, from: &NodeId, to: &NodeId) -> StoreResult<bool>;
         fn insert_output(output: &Output) -> StoreResult<()>;
+        fn insert_output_as(output: &Output, node: &NodeId) -> StoreResult<bool>;
         fn output(id: OutputId) -> StoreResult<Option<Output>>;
         fn list_outputs(space: SpaceId) -> StoreResult<Vec<Output>>;
         fn current_output(space: SpaceId, variant: &str) -> StoreResult<Option<Output>>;
         fn publish_output(output: OutputId, now: Millis) -> StoreResult<bool>;
+        fn publish_output_as(output: OutputId, node: &NodeId, now: Millis) -> StoreResult<bool>;
         fn activate_job_version(space: &Space, output: Option<OutputId>) -> StoreResult<Space>;
         fn activate_job_version_with(space: &Space, output: Option<OutputId>, refresh: &[Run]) -> StoreResult<Activated>;
         fn delete_output(id: OutputId) -> StoreResult<()>;
@@ -980,6 +994,7 @@ forward! {
         fn forget_schedule_nexts() -> StoreResult<()>;
         fn set_schedule_paused(space: SpaceId, variant: &str, paused: bool, now: Millis) -> StoreResult<Option<ScheduleRow>>;
         fn fire_schedule(space: SpaceId, firing: &Firing, run: Option<&Run>, now: Millis) -> StoreResult<bool>;
+        fn fire_run(space: SpaceId, firing: &Firing, run: &Run, gate: RunGate, now: Millis) -> StoreResult<Option<Admitted>>;
         fn reset_schedule_mark(space: SpaceId, variant: &str, expected: Millis, now: Millis) -> StoreResult<bool>;
     }
     MailRepo {
@@ -987,6 +1002,7 @@ forward! {
         fn variant_mail_settings(space: SpaceId, variant: &str) -> StoreResult<Option<SpaceMail>>;
         fn put_mail_settings(settings: &SpaceMail, expected: i64) -> StoreResult<Option<SpaceMail>>;
         fn end_run(run: &Run, expected: RunState, writes: &EndWrites) -> StoreResult<EndedRun>;
+        fn end_run_as(run: &Run, writes: &EndWrites, node: &NodeId) -> StoreResult<Ended>;
         fn enqueue_follow_mail(space: SpaceId, owner: UserId, commit: &str, reason: ErrorCode, deployment: Option<DeploymentId>, now: Millis) -> StoreResult<()>;
         fn due_mail(now: Millis, limit: u32) -> StoreResult<Vec<OutboxRow>>;
         fn mail_of_run(run: RunId) -> StoreResult<Vec<OutboxRow>>;
@@ -1063,5 +1079,20 @@ forward! {
         fn note_remain_try(remain: &Remain, at: Millis, error: &str) -> StoreResult<()>;
         fn delete_remain(remain: &Remain) -> StoreResult<bool>;
         fn update_rebuild_space_remains(row: &RebuildSpaceRow, now: Millis, written: &[Remain], ended: &[Remain]) -> StoreResult<()>;
+    }
+    PlacementRepo {
+        fn claim_place(claim: &PlaceClaim) -> StoreResult<Claimed>;
+        fn release_place(node: &NodeId, space: SpaceId, version: VersionId, wanted: i64, user: Option<UserId>) -> StoreResult<()>;
+        fn shrink_place(node: &NodeId, space: SpaceId, version: VersionId, wanted: i64, min: u32) -> StoreResult<bool>;
+        fn restamp_place(node: &NodeId, space: SpaceId, version: VersionId, from: i64, to: i64) -> StoreResult<bool>;
+        fn declare_place(space: SpaceId, wanted: i64, min: u32) -> StoreResult<i64>;
+        fn raise_wanted(space: SpaceId, min: u32) -> StoreResult<i64>;
+        fn set_own_entries(node: &NodeId, running: &[RunningPlaces]) -> StoreResult<Vec<Dropped>>;
+        fn entries_of(space: SpaceId) -> StoreResult<Vec<Entry>>;
+        fn entries_all() -> StoreResult<Vec<Entry>>;
+        fn below_minimum() -> StoreResult<Vec<BelowMinimum>>;
+        fn wanted_of(spaces: &[SpaceId]) -> StoreResult<Vec<(SpaceId, i64)>>;
+        fn placement_of(space: SpaceId) -> StoreResult<Option<PlacementRow>>;
+        fn bound_instance(space: SpaceId, user: UserId) -> StoreResult<Option<NodeId>>;
     }
 }

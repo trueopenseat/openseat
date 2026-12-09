@@ -101,10 +101,18 @@ const PATH_SCHEMES: [&str; 2] = ["unix://", "file://"];
 /// *   any other absolute path, found by its form: a `/`, or several,
 ///     followed by a name;
 /// *   an address `unix://` or `file://` in front of one of these. The
-///     address is replaced whole.
+///     address is replaced whole;
+/// *   what follows `://` of any other scheme when it begins with a
+///     `/`: such an address names no host, and the rest is an absolute
+///     path of this machine, as in `http+unix:///run/x.sock` (C161).
+///     The scheme stays and the path is replaced.
+///
+/// A path also begins after a line break, a tab or a carriage return
+/// that is written out as `\n`, `\t` or `\r`, as in a message that a
+/// program quoted (C161).
 ///
 /// A relative path such as `docs/podman.md` is not a path of the host
-/// and stays, and so does an address of another scheme, such as
+/// and stays, and so does an address that names a host, such as
 /// `https://example.org/docs`. Nothing but [`HOST_PATH`] is put into
 /// the text: no mark of the replacement can be left in it.
 pub fn without_host_paths(text: &str, roots: &[&Path]) -> Option<String> {
@@ -150,8 +158,10 @@ pub fn without_host_paths(text: &str, roots: &[&Path]) -> Option<String> {
         }
         if first == '/' {
             let slashes = rest.iter().take_while(|c| **c == '/').count();
-            // `://` is the mark of an address, not the start of a path.
-            let address = slashes > 1 && at > 0 && chars[at - 1] == ':';
+            // `://` and a name is the mark of an address with a host,
+            // not the start of a path. `:///` is an address without a
+            // host: an absolute path follows (C161).
+            let address = slashes == 2 && at > 0 && chars[at - 1] == ':';
             if !address && rest.get(slashes).is_some_and(|c| in_name(*c)) {
                 return Some(slashes);
             }
@@ -162,7 +172,11 @@ pub fn without_host_paths(text: &str, roots: &[&Path]) -> Option<String> {
     let mut found = false;
     let mut at = 0;
     while at < chars.len() {
-        let begins = at == 0 || !(in_name(chars[at - 1]) || chars[at - 1] == '/');
+        // A written `\n`, `\t` or `\r` ends a line or a word as the
+        // character itself does (C161).
+        let after_escape =
+            at >= 2 && chars[at - 2] == '\\' && matches!(chars[at - 1], 'n' | 't' | 'r');
+        let begins = at == 0 || after_escape || !(in_name(chars[at - 1]) || chars[at - 1] == '/');
         let begun = begins
             .then(|| {
                 PATH_SCHEMES
@@ -1999,6 +2013,10 @@ mod tests {
             "the entry a/run/user/1000/b is a link",
             "see https://example.org/data/x for more",
             "the home of ~user is not read; a~/b stays",
+            // [C161] An address that names a host stays, whatever its
+            // scheme; a letter after a backslash is no line break.
+            "see http+unix://host/data/x and git+ssh://example.org/run",
+            r"the name a\b/data/x and on/data",
         ] {
             assert_eq!(clean(kept), None, "{kept}");
         }
@@ -2015,6 +2033,26 @@ mod tests {
             (
                 "lowerdir=/data/a:/b,upperdir=/run/user/1000/c",
                 format!("lowerdir={HOST_PATH}:{HOST_PATH},upperdir={HOST_PATH}"),
+            ),
+            // [C161] An address of another scheme that names no host
+            // holds an absolute path of this machine.
+            (
+                "dial http+unix:///run/user/1000/podman/podman.sock: connection refused",
+                format!("dial http+unix:{HOST_PATH}: connection refused"),
+            ),
+            (
+                "open sqlite:///data/hub.db and oci:///somewhere/else",
+                format!("open sqlite:{HOST_PATH} and oci:{HOST_PATH}"),
+            ),
+            // [C161] A path after a line break, a tab or a carriage
+            // return that a program wrote out in a quoted message.
+            (
+                r#"Error: "stat: no such file\n/data/spaces/abc""#,
+                format!(r#"Error: "stat: no such file\n{HOST_PATH}""#),
+            ),
+            (
+                r"a\t/run/user/1000/x b\r/somewhere/else c\n~/d",
+                format!(r"a\t{HOST_PATH} b\r{HOST_PATH} c\n{HOST_PATH}"),
             ),
             // An address with a path of the host goes whole.
             (
@@ -2098,9 +2136,11 @@ mod tests {
         std::fs::create_dir(&a).unwrap();
         std::fs::create_dir(&b).unwrap();
         assert_eq!(room_in(&[(&a, 1), (&b, 1)]).unwrap(), Ok(()));
-        // Two halves that each fit, together on one file system, do not.
+        // Two parts that each fit, together on one file system, do not.
+        // Each is three quarters of what is free, so that what other
+        // tests write and remove meanwhile does not decide the answer.
         let (free, _) = free_on(&a).unwrap();
-        let half = free / 2 + 1;
+        let half = free / 4 * 3;
         assert!(room_in(&[(&a, half)]).unwrap().is_ok());
         let why = room_in(&[(&a, half), (&b, half)]).unwrap().unwrap_err();
         assert!(why.contains(&a.display().to_string()), "{why}");

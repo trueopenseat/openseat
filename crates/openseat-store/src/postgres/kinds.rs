@@ -207,6 +207,11 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Guard::First(events::INSERT_EVENTS),
     ),
     ("delete_events_before", Kind::R, Guard::None),
+    (
+        "insert_end_event",
+        Kind::O,
+        Guard::First(events::LOCK_DEPLOYMENT_OF_END),
+    ),
     // environments.rs
     ("insert_environment", Kind::R, Guard::None),
     ("set_environment_state", Kind::R, Guard::None),
@@ -339,6 +344,7 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Guard::First(spaces::LOCK_SPACE),
     ),
     ("end_run", Kind::R, Guard::First(runs::UPDATE_RUN)),
+    ("end_run_as", Kind::R, Guard::First(runs::UPDATE_RUN_AS)),
     ("enqueue_follow_mail", Kind::R, Guard::None),
     ("mark_mail_done", Kind::R, Guard::None),
     ("delete_mail", Kind::R, Guard::None),
@@ -351,8 +357,27 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("update_run", Kind::R, Guard::First(runs::UPDATE_RUN)),
     ("prune_runs", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     ("set_deployment_run", Kind::R, Guard::None),
+    // The gate of a space's runs over several nodes (C84).
+    (
+        "request_run",
+        Kind::C,
+        Guard::First(members::PLACE_PLACEMENT),
+    ),
+    ("take_run", Kind::C, Guard::First(members::PLACE_PLACEMENT)),
+    ("update_run_as", Kind::R, Guard::First(runs::UPDATE_RUN_AS)),
+    ("move_run", Kind::R, Guard::None),
     ("insert_output", Kind::R, Guard::None),
+    (
+        "insert_output_as",
+        Kind::O,
+        Guard::First(runs::LOCK_HELD_RUN),
+    ),
     ("publish_output", Kind::S, Guard::First(spaces::LOCK_SPACE)),
+    (
+        "publish_output_as",
+        Kind::S,
+        Guard::First(spaces::LOCK_SPACE),
+    ),
     (
         "activate_job_version",
         Kind::S,
@@ -371,6 +396,7 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("set_schedule_next", Kind::R, Guard::None),
     ("set_schedule_paused", Kind::R, Guard::None),
     ("fire_schedule", Kind::R, Guard::First(schedules::FIRE)),
+    ("fire_run", Kind::C, Guard::First(members::PLACE_PLACEMENT)),
     ("reset_schedule_mark", Kind::R, Guard::None),
     // variants.rs: one transaction per space, each under its guard.
     (
@@ -428,6 +454,43 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Guard::First(remains::LOCK_UID_OF_REMAINS),
     ),
     ("update_rebuild_space_remains", Kind::R, Guard::None),
+    // placement.rs: every decision about a space's entries is made under
+    // the lock of the space's placement row, made if absent (C84, C99).
+    (
+        "claim_place",
+        Kind::C,
+        Guard::First(members::PLACE_PLACEMENT),
+    ),
+    (
+        "release_place",
+        Kind::C,
+        Guard::First(members::PLACE_PLACEMENT),
+    ),
+    (
+        "shrink_place",
+        Kind::C,
+        Guard::First(members::PLACE_PLACEMENT),
+    ),
+    (
+        "restamp_place",
+        Kind::C,
+        Guard::First(members::PLACE_PLACEMENT),
+    ),
+    (
+        "declare_place",
+        Kind::C,
+        Guard::First(members::PLACE_PLACEMENT),
+    ),
+    (
+        "raise_wanted",
+        Kind::C,
+        Guard::First(members::PLACE_PLACEMENT),
+    ),
+    (
+        "set_own_entries",
+        Kind::C,
+        Guard::First(members::PLACE_PLACEMENT),
+    ),
 ];
 
 /// The kind and guard of a method; `None` for one the table leaves out.

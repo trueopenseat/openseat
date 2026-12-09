@@ -34,7 +34,7 @@ use openseat_store::{DatabaseKind, Follow, HeldMember, HubStore, MemberHold, lea
 use openseat_types::ErrorCode;
 use openseat_types::config::HubConfig;
 use openseat_types::paths::Layout;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::{Read, Seek, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -65,10 +65,9 @@ pub const NAME_WAIT: Duration = Duration::from_secs(45);
 /// answer; and how long a member that joined, at a start or at a rejoin,
 /// keeps asking to become active (C120(2)).
 const REJOIN_PATIENCE: Duration = Duration::from_secs(3600);
-/// The fewest heartbeats the rule of the janitor looks back on. It looks
-/// back on as many as cover `cluster.node_timeout`
-/// ([`openseat_deploy::janitor::beats_needed`], C118(1)).
-pub const BEATS_REMEMBERED: usize = openseat_deploy::janitor::FEWEST_BEATS;
+/// How often a rejoin makes the checks of the shared directory again
+/// while the directory does not answer (C123(2)).
+const CHECK_AGAIN: Duration = Duration::from_secs(5);
 
 /// Whether this build joins with the rule "alone" (C90): every build but
 /// one made with the feature `cluster-preview`, which only the tests and
@@ -578,13 +577,6 @@ pub struct RejoinSteps {
     pub refused: Box<dyn Fn() -> Step + Send + Sync>,
 }
 
-/// One heartbeat, as the membership remembers it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BeatSeen {
-    /// Whether it was answered within its timeout.
-    on_time: bool,
-}
-
 /// This process as a member (C96): the hold of its row, the heartbeat,
 /// and the handle that the rest of the Hub writes through.
 pub struct Membership {
@@ -615,7 +607,9 @@ pub struct Membership {
     lost: watch::Sender<bool>,
     why_lost: Mutex<Option<Refusal>>,
     published: Mutex<Option<String>>,
-    beats: Mutex<VecDeque<BeatSeen>>,
+    /// The node's own heartbeats that were written one after the other
+    /// (C125(1)).
+    beats: Mutex<openseat_deploy::janitor::OwnBeats>,
     steps: std::sync::OnceLock<RejoinSteps>,
     /// The row this start succeeded, and the rows it takes back from.
     succeeded: Mutex<Option<NodeId>>,
@@ -731,7 +725,7 @@ impl Membership {
             lost: watch::channel(false).0,
             why_lost: Mutex::new(None),
             published: Mutex::new(None),
-            beats: Mutex::new(VecDeque::new()),
+            beats: Mutex::new(openseat_deploy::janitor::OwnBeats::default()),
             steps: std::sync::OnceLock::new(),
             succeeded: Mutex::new(None),
             joined_as: Mutex::new(None),
@@ -743,6 +737,11 @@ impl Membership {
             tasks: Mutex::new(Vec::new()),
             shared: crate::shared::Shared::new(store.kind(), facts.layout),
         });
+        // The trial as root is made by the helper, where a backend
+        // works with it (C68, C117(8)).
+        membership
+            .shared
+            .set_helper(crate::shared::helper_socket(config));
         *locked(&membership.joined_as) = Some(membership.note_case(&case));
         // On SQLite no heartbeat is written and nobody judges the one
         // member: nothing runs every five seconds.
@@ -811,19 +810,42 @@ impl Membership {
     /// stays `joining`, and the refusal has the code `node.filesystem`
     /// and names the check. Nothing is checked on SQLite.
     pub async fn check_shared(&self) -> Result<(), Refusal> {
+        let (id, proof) = self.own_row().await?;
+        crate::shared::before_active(&self.shared, &self.base, &id, &self.name, &proof).await
+    }
+
+    /// This member's id and the value `proof` of its row.
+    async fn own_row(&self) -> Result<(NodeId, String), Refusal> {
         // The hold's lock is given up before any call on the directory.
         let found = {
             let hold = self.hold.lock().await;
             hold.as_ref()
                 .map(|hold| (hold.id().clone(), hold.member().proof.clone()))
         };
-        let Some((id, proof)) = found else {
-            return Err(Refusal::new(
+        found.ok_or_else(|| {
+            Refusal::new(
                 ErrorCode::StorageDatabaseInUse,
                 "the Hub is no member of its database's cluster any more",
-            ));
-        };
-        crate::shared::before_active(&self.shared, &self.base, &id, &self.name, &proof).await
+            )
+        })
+    }
+
+    /// The checks of the shared directory at a rejoin (C123(2)). After a
+    /// cut the directory often answers later than the database. A check
+    /// that failed only because the directory did not answer in time is
+    /// made again, every [`CHECK_AGAIN`], until `patience` is over; any
+    /// other finding is a refusal at once.
+    pub async fn check_shared_patiently(&self, patience: Duration) -> Result<(), Refusal> {
+        let (id, proof) = self.own_row().await?;
+        crate::shared::before_active_patiently(
+            &self.shared,
+            &self.base,
+            (&id, &self.name, &proof),
+            patience,
+            CHECK_AGAIN,
+            || self.left.load(Ordering::SeqCst),
+        )
+        .await
     }
 
     /// A node that failed a check of the shared directory stays
@@ -879,7 +901,17 @@ impl Membership {
     /// is never seen. After [`REJOIN_PATIENCE`] it gives up and says what
     /// it waited for (C120(2)): a start is refused with that, and a
     /// rejoin is refused as any other refused rejoin.
+    ///
+    /// A start does not wait that long where it would have been seen
+    /// (C123(1)): unseen for [`crate::shared::UNSEEN_LIMIT`] while an
+    /// active member with a fresh heartbeat has a directory that
+    /// answers, it ends with `node.filesystem`, and its row stays
+    /// `joining`.
     pub async fn activate(&self) -> Result<(), String> {
+        self.activate_as(false).await
+    }
+
+    async fn activate_as(&self, rejoin: bool) -> Result<(), String> {
         let started = tokio::time::Instant::now();
         let mut said = false;
         let mut said_unanswered = false;
@@ -923,9 +955,29 @@ impl Membership {
                         self.shared.set_not_seen(true);
                         tracing::error!(node = %self.name, "{}", crate::shared::not_seen_text());
                     }
+                    if crate::shared::unseen_ends(started.elapsed(), rejoin, true)
+                        && self.another_answers().await
+                    {
+                        // A node on a copy does not wait for its chance.
+                        let refusal = Refusal::new(
+                            ErrorCode::NodeFilesystem,
+                            format!(
+                                "{}. This start ends after {} s: an active member whose data \
+                                 directory answers would have seen this node by now",
+                                crate::shared::not_seen_text(),
+                                crate::shared::UNSEEN_LIMIT.as_secs()
+                            ),
+                        );
+                        self.stay_joining(&refusal).await;
+                        return Err(refusal.text());
+                    }
                     Refusal::new(
-                        ErrorCode::StorageDatabaseInUse,
-                        "an active member of the cluster to see this node, and none did",
+                        ErrorCode::NodeFilesystem,
+                        format!(
+                            "an active member of the cluster to see this node, and none did \
+                             (the check `{}` of the data directory)",
+                            crate::shared::checks::SEEN
+                        ),
                     )
                 }
                 Ok(MemberActivated::Ended) => {
@@ -981,6 +1033,24 @@ impl Membership {
         }
     }
 
+    /// Whether another member is `active` with a fresh heartbeat that
+    /// says that its data directory answers. "No" when the database
+    /// does not say.
+    async fn another_answers(&self) -> bool {
+        let read = tokio::time::timeout(Duration::from_secs(5), async {
+            let rows = self.base.members().await?;
+            let now = self.base.database_now().await?;
+            Ok::<_, openseat_store::repo::StoreError>(crate::shared::another_answers(
+                &rows,
+                &self.id(),
+                now,
+                0,
+            ))
+        })
+        .await;
+        matches!(read, Ok(Ok(true)))
+    }
+
     /// The member's id: a new one after a rejoin.
     pub fn id(&self) -> NodeId {
         locked(&self.id).clone()
@@ -1034,12 +1104,15 @@ impl Membership {
     /// member takes no new work.
     ///
     /// A node whose data directory is stuck takes no new instance, run
-    /// or build (C74). This reads the state from memory.
+    /// or build (C74). This reads the state from memory. On SQLite the
+    /// state of the directory never stops the node's work (C128(1)):
+    /// no call has a limit there and nothing tries the directory, so
+    /// nothing would say that it answers again.
     pub fn can_work(&self) -> bool {
         !self.is_lost()
             && *self.state.borrow() == MemberState::Active
             && self.age() <= STOP_WORK_AFTER
-            && self.shared.state() == crate::shared::StorageState::Answers
+            && !self.shared.stops_work()
     }
 
     /// Whether `/ready` may answer `200`: the member is `active`, or it
@@ -1071,18 +1144,15 @@ impl Membership {
         )
     }
 
-    /// Whether the last heartbeats were each answered within their
-    /// timeout, as many as cover `cluster.node_timeout` and six at least:
-    /// what the janitor needs before it judges another node (C4,
-    /// C118(1)).
-    pub fn beats_on_time(&self) -> bool {
-        let beats = locked(&self.beats);
-        beats.len() >= self.beats_needed() && beats.iter().all(|beat| beat.on_time)
-    }
-
-    /// How many heartbeats the rule of the janitor looks back on.
-    fn beats_needed(&self) -> usize {
-        openseat_deploy::janitor::beats_needed(self.node_timeout).max(BEATS_REMEMBERED)
+    /// Whether this node's own heartbeats cover `cluster.node_timeout`
+    /// at `database_now`, the database's time: they were written one
+    /// after the other, no two further apart than two beats, over the
+    /// node timeout and up to then. It is what the janitor needs before
+    /// it judges another node (C4, C118(1), C125(1)). All the times are
+    /// the database's (C130(1)): the node's own clock may have stood
+    /// still while the node was paused.
+    pub fn beats_on_time(&self, database_now: Millis) -> bool {
+        locked(&self.beats).cover(database_time(database_now), self.node_timeout)
     }
 
     /// What the next heartbeats publish, in place of the state of the
@@ -1109,15 +1179,6 @@ impl Membership {
         std::mem::take(&mut *locked(&self.ended))
     }
 
-    fn remember(&self, on_time: bool) {
-        let needed = self.beats_needed();
-        let mut beats = locked(&self.beats);
-        while beats.len() >= needed {
-            beats.pop_front();
-        }
-        beats.push_back(BeatSeen { on_time });
-    }
-
     /// One heartbeat. Whether it succeeded.
     async fn beat(self: &Arc<Self>) -> bool {
         // From memory: a heartbeat touches nothing on the data directory
@@ -1136,11 +1197,18 @@ impl Membership {
                 self.beat_sent_at
                     .store(ms(hold.beat_sent_at()), Ordering::SeqCst);
             }
+            if note_beat(&mut locked(&self.beats), &answer, self.node_timeout) {
+                tracing::info!(
+                    node = %self.name,
+                    "this node's heartbeats were not written one after the other: one was \
+                     late or was not accepted. The node judges no other node until its \
+                     heartbeats cover `cluster.node_timeout` again"
+                );
+            }
             answer
         };
         match answer {
             Ok(Beaten::Is(state, _)) => {
-                self.remember(true);
                 self.failing.store(false, Ordering::SeqCst);
                 // `joining` becomes `active` by the activation alone.
                 if state == MemberState::Draining && *self.state.borrow() != state {
@@ -1156,7 +1224,6 @@ impl Membership {
                 true
             }
             Ok(Beaten::Gone) => {
-                self.remember(true);
                 // The rejoin runs in a task of its own (C120(2)): this
                 // task goes on and sends the heartbeat of the new member
                 // while the rejoin waits to become active. A rejoin that
@@ -1179,7 +1246,6 @@ impl Membership {
                 true
             }
             Err(e) => {
-                self.remember(false);
                 let age = self.age();
                 let first = !self.failing.swap(true, Ordering::SeqCst);
                 if !was_late && age > STOP_WORK_AFTER {
@@ -1264,7 +1330,7 @@ impl Membership {
         // member writes its file, reads the oldest member's, and waits
         // to be seen again (C117(12)). The checks of likeness come with
         // piece 5.2b3.
-        if let Err(refusal) = self.check_shared().await {
+        if let Err(refusal) = self.check_shared_patiently(REJOIN_PATIENCE).await {
             tracing::error!("this Hub could not rejoin and leaves: {}", refusal.text());
             if let Some(steps) = self.steps.get() {
                 (steps.refused)().await;
@@ -1275,7 +1341,7 @@ impl Membership {
             return;
         }
         // Step 5: active, and only then work.
-        if let Err(why) = self.activate().await {
+        if let Err(why) = self.activate_as(true).await {
             tracing::error!("this Hub could not become active again and leaves: {why}");
             if let Some(steps) = self.steps.get() {
                 (steps.refused)().await;
@@ -1333,14 +1399,39 @@ impl Membership {
     }
 }
 
+/// The database's time `at` as the time of a heartbeat
+/// ([`openseat_deploy::janitor::OwnBeats`]).
+fn database_time(at: Millis) -> Duration {
+    Duration::from_millis(u64::try_from(at).unwrap_or(0))
+}
+
+/// Notes the answer to a heartbeat in the node's row of heartbeats
+/// (C125(1), C130(1)). A heartbeat that was accepted counts at the
+/// time the database gave it, which its answer carries: the janitor
+/// judges the other nodes by that clock, and this node's own clock
+/// stands still while a hypervisor holds the node. Any other answer
+/// begins the row again. Whether a row that covered `node_timeout`
+/// begins again.
+fn note_beat(
+    beats: &mut openseat_deploy::janitor::OwnBeats,
+    answer: &Result<Beaten, StoreError>,
+    node_timeout: Duration,
+) -> bool {
+    let at = match answer {
+        Ok(Beaten::Is(_, database_now)) => Some(database_time(*database_now)),
+        _ => None,
+    };
+    beats.answered(at, node_timeout)
+}
+
 /// What the janitor asks of the member this process is (C118(1)).
 impl openseat_deploy::janitor::MemberView for Membership {
     fn id(&self) -> NodeId {
         Membership::id(self)
     }
 
-    fn beats_on_time(&self) -> bool {
-        Membership::beats_on_time(self)
+    fn beats_on_time(&self, database_now: Millis) -> bool {
+        Membership::beats_on_time(self, database_now)
     }
 
     fn can_work(&self) -> bool {
@@ -1600,6 +1691,41 @@ fn random_proof() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [C130(1)] The row of the node's own heartbeats is timed by the
+    /// database: each accepted heartbeat counts at the time its answer
+    /// carries. Two guests that their hypervisor pauses wake with clocks
+    /// that stood still; the database's time of the next heartbeat is
+    /// later by the whole pause, so the row begins again and does not
+    /// cover the node timeout. An answer that is not an accepted
+    /// heartbeat begins the row again as well.
+    #[test]
+    fn the_node_s_heartbeats_are_timed_by_the_database_s_clock() {
+        use openseat_deploy::janitor::OwnBeats;
+        let timeout = Duration::from_secs(30);
+        let at = |s: i64| 1_700_000_000_000 + 1000 * s;
+        let beat = |s: i64| Ok(Beaten::Is(MemberState::Active, at(s)));
+        let mut beats = OwnBeats::default();
+        for s in (0..=30).step_by(5) {
+            assert!(!note_beat(&mut beats, &beat(s), timeout));
+        }
+        assert!(beats.cover(database_time(at(31)), timeout));
+        // Paused for 100 s: the next heartbeat is sent five seconds
+        // after the last one by the node's clock, and the database
+        // writes it 105 s after the last one.
+        assert!(!beats.cover(database_time(at(135)), timeout));
+        assert!(note_beat(&mut beats, &beat(135), timeout), "not told");
+        assert!(!beats.cover(database_time(at(135)), timeout));
+        for s in (140..=165).step_by(5) {
+            assert!(!note_beat(&mut beats, &beat(s), timeout));
+        }
+        assert!(beats.cover(database_time(at(165)), timeout));
+        // The member is gone, or the database did not answer.
+        assert!(note_beat(&mut beats, &Ok(Beaten::Gone), timeout));
+        assert!(!beats.cover(database_time(at(165)), timeout));
+        let refused = Err(StoreError::Unavailable("a test".to_owned()));
+        assert!(!note_beat(&mut beats, &refused, timeout));
+    }
 
     /// [C120(2), L2] A member that cannot become active does not ask for
     /// ever: after `REJOIN_PATIENCE` the wait ends with a message that

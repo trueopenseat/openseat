@@ -342,6 +342,9 @@ pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Resu
         version_id: inputs.version_id,
         version: inputs.version_number,
         backend: inputs.backend,
+        // No place is asked for until the Hub of a cluster sets where
+        // (stage 5, piece 5.2c1b); the number is the space's then.
+        wanted: 0,
         slot_unit: inputs.plan.slot_unit,
         readiness: inputs.plan.readiness.clone(),
         health: inputs.plan.health.clone(),

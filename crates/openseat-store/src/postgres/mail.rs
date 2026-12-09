@@ -4,8 +4,8 @@ use super::spaces::{LOCK_SPACE, space_exists};
 use super::tx::{End, Tx, TxError, TxResult};
 use super::{PgStore, corrupt, get, json, parsed, parsed_opt, sql, unmatched, word};
 use crate::model::{
-    EndWrites, EndedRun, MailCount, MailKind, Millis, OUTBOX_PER_SPACE, OutboxRow, Run, SpaceMail,
-    User,
+    EndWrites, Ended, EndedRun, MailCount, MailKind, Millis, NodeId, OUTBOX_PER_SPACE, OutboxRow,
+    Run, SpaceMail, User,
 };
 use crate::repo::{MailRepo, StoreError, StoreResult};
 use openseat_types::ErrorCode;
@@ -156,6 +156,83 @@ async fn enqueue(tx: &mut Tx<'_>, run: &Run, kind: MailKind, now: Millis) -> TxR
     Ok(if over { capped } else { 0 })
 }
 
+impl PgStore {
+    /// Records the end of a run, its retry and its mail rows in one
+    /// transaction. With `holder`, only while the row names that member
+    /// (C83): a row that names another answers [`Ended::NotMine`].
+    async fn end(
+        &self,
+        method: &'static str,
+        run: &Run,
+        expected: RunState,
+        writes: &EndWrites,
+        holder: Option<&NodeId>,
+    ) -> StoreResult<Ended> {
+        with_retry!(self, method, |tx| {
+            // The run's compare-and-set first: it locks the run's row.
+            let query = match holder {
+                None => super::runs::update_query(run, expected),
+                Some(holder) => super::runs::update_as_query(run, expected, holder),
+            };
+            let Some(stored) = tx.optional(query, super::runs::run_from).await? else {
+                let stored = tx
+                    .optional(
+                        sql("SELECT * FROM runs WHERE id = $1").bind(run.id.to_string()),
+                        super::runs::run_from,
+                    )
+                    .await?;
+                if let (Some(stored), Some(holder)) = (&stored, holder)
+                    && stored.node_id != holder.as_str()
+                {
+                    return Ok(End::Rollback(Ended::NotMine));
+                }
+                return Err(unmatched(stored).into());
+            };
+            // The retry, under a savepoint: if it cannot be stored, the end
+            // and the mail are all the same, as on SQLite. Every answer of
+            // the store is swallowed, a refused key as much as any other:
+            // the caller retries a run's end while the process runs (C41),
+            // and an error that comes again each time would keep the run
+            // `running` for ever. Only a failure that runs the whole
+            // transaction again (a serialization failure, a deadlock, a lost
+            // connection) is passed on.
+            let mut retry = None;
+            if let Some(wanted) = &writes.retry {
+                tx.execute(sql("SAVEPOINT retry")).await?;
+                match tx.execute(super::runs::insert_query(wanted)).await {
+                    Ok(1..) => {
+                        tx.execute(sql("RELEASE SAVEPOINT retry")).await?;
+                        retry = Some(wanted.clone());
+                    }
+                    Ok(0) => {
+                        tx.execute(sql("ROLLBACK TO SAVEPOINT retry")).await?;
+                    }
+                    Err(TxError::Store(e)) => {
+                        tracing::warn!(
+                            run = %run.id,
+                            error = %e,
+                            "the retry of a run could not be stored; the run ends without one"
+                        );
+                        tx.execute(sql("ROLLBACK TO SAVEPOINT retry")).await?;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let mut unwritten = 0;
+            if retry.is_none()
+                && let Some(kind) = writes.mail
+            {
+                unwritten = enqueue(tx, &stored, kind, stored.updated_at).await?;
+            }
+            Ok(End::Commit(Ended::Yes(EndedRun {
+                run: stored,
+                retry,
+                unwritten,
+            })))
+        })
+    }
+}
+
 impl MailRepo for PgStore {
     async fn variant_mail_settings(
         &self,
@@ -236,65 +313,16 @@ impl MailRepo for PgStore {
         expected: RunState,
         writes: &EndWrites,
     ) -> StoreResult<EndedRun> {
-        with_retry!(self, "end_run", |tx| {
-            // The run's compare-and-set first: it locks the run's row.
-            let Some(stored) = tx
-                .optional(
-                    super::runs::update_query(run, expected),
-                    super::runs::run_from,
-                )
-                .await?
-            else {
-                let stored = tx
-                    .optional(
-                        sql("SELECT * FROM runs WHERE id = $1").bind(run.id.to_string()),
-                        super::runs::run_from,
-                    )
-                    .await?;
-                return Err(unmatched(stored).into());
-            };
-            // The retry, under a savepoint: if it cannot be stored, the end
-            // and the mail are all the same, as on SQLite. Every answer of
-            // the store is swallowed, a refused key as much as any other:
-            // the caller retries a run's end while the process runs (C41),
-            // and an error that comes again each time would keep the run
-            // `running` for ever. Only a failure that runs the whole
-            // transaction again (a serialization failure, a deadlock, a lost
-            // connection) is passed on.
-            let mut retry = None;
-            if let Some(wanted) = &writes.retry {
-                tx.execute(sql("SAVEPOINT retry")).await?;
-                match tx.execute(super::runs::insert_query(wanted)).await {
-                    Ok(1..) => {
-                        tx.execute(sql("RELEASE SAVEPOINT retry")).await?;
-                        retry = Some(wanted.clone());
-                    }
-                    Ok(0) => {
-                        tx.execute(sql("ROLLBACK TO SAVEPOINT retry")).await?;
-                    }
-                    Err(TxError::Store(e)) => {
-                        tracing::warn!(
-                            run = %run.id,
-                            error = %e,
-                            "the retry of a run could not be stored; the run ends without one"
-                        );
-                        tx.execute(sql("ROLLBACK TO SAVEPOINT retry")).await?;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            let mut unwritten = 0;
-            if retry.is_none()
-                && let Some(kind) = writes.mail
-            {
-                unwritten = enqueue(tx, &stored, kind, stored.updated_at).await?;
-            }
-            Ok(End::Commit(EndedRun {
-                run: stored,
-                retry,
-                unwritten,
-            }))
-        })
+        match self.end("end_run", run, expected, writes, None).await? {
+            Ended::Yes(ended) => Ok(ended),
+            // Only a write with a holder is answered so.
+            Ended::NotMine => Err(StoreError::Conflict),
+        }
+    }
+
+    async fn end_run_as(&self, run: &Run, writes: &EndWrites, node: &NodeId) -> StoreResult<Ended> {
+        self.end("end_run_as", run, RunState::Running, writes, Some(node))
+            .await
     }
 
     async fn enqueue_follow_mail(

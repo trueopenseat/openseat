@@ -4,7 +4,9 @@ use super::{
     SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, map_error, parsed, parsed_opt,
     repeated_insert, unmatched, word,
 };
-use crate::model::{Activated, Millis, Output, Run, Space, StrayUnit};
+use crate::model::{
+    Activated, Admitted, Millis, NodeId, Output, Run, RunGate, Space, StrayUnit, TakeGate, Taken,
+};
 use crate::repo::{RunRepo, StoreError, StoreResult};
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::error::ErrorCode;
@@ -46,6 +48,7 @@ pub(super) fn run_from(row: &SqliteRow) -> StoreResult<Run> {
         params: values(row)?,
         params_given: get(row, "params_given")?,
         variant: get(row, "variant")?,
+        has_deadline: get(row, "has_deadline")?,
     })
 }
 
@@ -141,7 +144,174 @@ pub(super) fn update_query(run: &Run, expected: RunState) -> super::Query<'stati
     .bind(expected.as_str())
 }
 
+/// As [`update_query`], on the condition that the row names `holder`
+/// (C83).
+pub(super) fn update_as_query(
+    run: &Run,
+    expected: RunState,
+    holder: &NodeId,
+) -> super::Query<'static> {
+    sqlx::query(
+        "UPDATE runs SET updated_at = ?, revision = revision + 1, state = ?,
+            not_before = ?, exit_code = ?, reason = ?, message = ?, started_at = ?,
+            finished_at = ?, instance_id = ?, time_limit = ?
+         WHERE id = ? AND revision = ? AND state = ? AND node_id = ?",
+    )
+    .bind(run.updated_at)
+    .bind(run.state.as_str())
+    .bind(run.not_before)
+    .bind(run.exit_code)
+    .bind(run.reason.map(|c| c.as_str()))
+    .bind(run.message.clone())
+    .bind(run.started_at)
+    .bind(run.finished_at)
+    .bind(run.instance_id.as_ref().map(|i| i.to_string()))
+    .bind(run.time_limit)
+    .bind(run.id.to_string())
+    .bind(run.revision)
+    .bind(expected.as_str())
+    .bind(holder.as_str().to_owned())
+}
+
+/// The answer of the gate of a request for `run`, over the space's
+/// unfinished runs. The one writer is the lock (C84).
+pub(super) async fn admitted(
+    tx: &mut sqlx::SqliteConnection,
+    run: &Run,
+    gate: RunGate,
+) -> StoreResult<Admitted> {
+    let unfinished = fetch_list(
+        sqlx::query(
+            "SELECT id, state, variant FROM runs
+             WHERE space_id = ? AND state IN ('queued', 'running') ORDER BY id",
+        )
+        .bind(run.space_id.to_string()),
+        &mut *tx,
+        |row| {
+            Ok((
+                parsed::<RunId>(row, "id")?,
+                word(row, "state", RunState::parse)?,
+                get::<String>(row, "variant")?,
+            ))
+        },
+    )
+    .await?
+    .into_iter()
+    .filter(|(id, _, _)| *id != run.id)
+    .collect::<Vec<_>>();
+    Ok(gate.admits(&unfinished, &run.variant))
+}
+
+/// The insert of an output's record, safe to repeat.
+fn output_insert(output: &Output) -> super::Query<'static> {
+    sqlx::query(
+        "INSERT INTO outputs (id, created_at, space_id, run_id, version_id,
+            version_number, size, file_count, index_file, superseded_at, variant)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(output.id.to_string())
+    .bind(output.created_at)
+    .bind(output.space_id.to_string())
+    .bind(output.run_id.to_string())
+    .bind(output.version_id.to_string())
+    .bind(output.version_number)
+    .bind(output.size)
+    .bind(output.file_count)
+    .bind(output.index_file.clone())
+    .bind(output.superseded_at)
+    .bind(output.variant.clone())
+}
+
+/// Whether the run `run` names the member `holder` and is `running`:
+/// the condition of a write "as" the run's holder.
+async fn held_by(
+    tx: &mut sqlx::SqliteConnection,
+    run: RunId,
+    holder: &NodeId,
+) -> StoreResult<bool> {
+    let found: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM runs WHERE id = ? AND node_id = ? AND state = 'running'",
+    )
+    .bind(run.to_string())
+    .bind(holder.as_str())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(map_error)?;
+    Ok(found.is_some())
+}
+
 impl SqliteStore {
+    /// Makes an output current, as `publish_output` says. With `holder`,
+    /// only while the output's run names that member and is `running`
+    /// (C83).
+    async fn publish(
+        &self,
+        output: OutputId,
+        holder: Option<&NodeId>,
+        now: Millis,
+    ) -> StoreResult<bool> {
+        let id = output.to_string();
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let Some(stored) = fetch_opt(
+            sqlx::query("SELECT * FROM outputs WHERE id = ?").bind(&id),
+            &mut *tx,
+            output_from,
+        )
+        .await?
+        else {
+            return Err(StoreError::NotFound);
+        };
+        if let Some(holder) = holder
+            && !held_by(&mut tx, stored.run_id, holder).await?
+        {
+            return Ok(false);
+        }
+        if !stored.variant.is_empty() {
+            let published = publish_variant_output(&mut tx, &stored, now).await?;
+            if published {
+                tx.commit().await.map_err(map_error)?;
+            }
+            return Ok(published);
+        }
+        let space = stored.space_id.to_string();
+        let previous: Option<Option<String>> =
+            sqlx::query_scalar("SELECT current_output_id FROM spaces WHERE id = ?")
+                .bind(&space)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_error)?;
+        let previous = previous.flatten();
+        if previous.as_deref() == Some(id.as_str()) {
+            return Ok(true);
+        }
+        // The decision is one statement: the version is still the active
+        // one, what is current, if anything, is of an earlier run, and the
+        // output's run was not cancelled.
+        let changed = execute(
+            sqlx::query(
+                "UPDATE spaces SET current_output_id = ?1
+                 WHERE id = ?2 AND active_version_id = ?3
+                    AND (current_output_id IS NULL
+                        OR (SELECT run_id FROM outputs WHERE id = spaces.current_output_id) < ?4)
+                    AND NOT EXISTS (SELECT 1 FROM runs WHERE id = ?4 AND reason = ?5)",
+            )
+            .bind(&id)
+            .bind(&space)
+            .bind(stored.version_id.to_string())
+            .bind(stored.run_id.to_string())
+            .bind(ErrorCode::RunCancelled.as_str()),
+            &mut *tx,
+        )
+        .await?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        switch_marks(&mut tx, previous.as_deref(), Some(&id), now).await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(true)
+    }
+
     pub(super) async fn run_on(
         &self,
         pool: &sqlx::SqlitePool,
@@ -291,28 +461,158 @@ impl RunRepo for SqliteStore {
         Ok(())
     }
 
-    async fn insert_output(&self, output: &Output) -> StoreResult<()> {
+    async fn request_run(&self, run: &Run, gate: RunGate) -> StoreResult<Admitted> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        match admitted(&mut tx, run, gate).await? {
+            Admitted::Yes => {}
+            refused => return Ok(refused),
+        }
+        if execute(insert_query(run), &mut *tx).await? == 0 {
+            let stored = fetch_opt(
+                sqlx::query("SELECT * FROM runs WHERE id = ?").bind(run.id.to_string()),
+                &mut *tx,
+                run_from,
+            )
+            .await?;
+            return repeated_insert(stored, run).map(|()| Admitted::Yes);
+        }
+        tx.commit().await.map_err(map_error)?;
+        Ok(Admitted::Yes)
+    }
+
+    async fn take_run(
+        &self,
+        run: &Run,
+        node: &NodeId,
+        gate: TakeGate,
+        deadline: bool,
+    ) -> StoreResult<Taken> {
+        let space = run.space_id.to_string();
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let holder: Option<Option<String>> =
+            sqlx::query_scalar("SELECT holder FROM space_placement WHERE space_id = ?")
+                .bind(&space)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_error)?;
+        if let Some(holder) = holder.flatten()
+            && holder != node.as_str()
+        {
+            return Ok(Taken::HeldBy(NodeId(holder)));
+        }
+        // A take whose answer was lost was made (C41, C129(3)).
+        if let Some(stored) = fetch_opt(
+            sqlx::query("SELECT * FROM runs WHERE id = ?").bind(run.id.to_string()),
+            &mut *tx,
+            run_from,
+        )
+        .await?
+            && Taken::was_made(&stored, run, node)
+        {
+            return Ok(Taken::Yes(stored));
+        }
+        let going: Vec<String> = sqlx::query_scalar(
+            "SELECT variant FROM runs WHERE space_id = ? AND state = 'running' ORDER BY id",
+        )
+        .bind(&space)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        if !gate.admits(&going, &run.variant) {
+            return Ok(Taken::NoRoom);
+        }
         let changed = execute(
             sqlx::query(
-                "INSERT INTO outputs (id, created_at, space_id, run_id, version_id,
-                    version_number, size, file_count, index_file, superseded_at, variant)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT (id) DO NOTHING",
+                "UPDATE runs SET updated_at = ?, revision = revision + 1, state = 'running',
+                    started_at = ?, instance_id = ?, time_limit = ?, node_id = ?,
+                    has_deadline = ?
+                 WHERE id = ? AND revision = ? AND state = 'queued'",
             )
-            .bind(output.id.to_string())
-            .bind(output.created_at)
-            .bind(output.space_id.to_string())
-            .bind(output.run_id.to_string())
-            .bind(output.version_id.to_string())
-            .bind(output.version_number)
-            .bind(output.size)
-            .bind(output.file_count)
-            .bind(&output.index_file)
-            .bind(output.superseded_at)
-            .bind(&output.variant),
+            .bind(run.updated_at)
+            .bind(run.started_at)
+            .bind(run.instance_id.as_ref().map(|i| i.to_string()))
+            .bind(run.time_limit)
+            .bind(node.as_str())
+            .bind(deadline)
+            .bind(run.id.to_string())
+            .bind(run.revision),
+            &mut *tx,
+        )
+        .await?;
+        if changed == 0 {
+            return Ok(Taken::NotQueued);
+        }
+        let stored = fetch_opt(
+            sqlx::query("SELECT * FROM runs WHERE id = ?").bind(run.id.to_string()),
+            &mut *tx,
+            run_from,
+        )
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(Taken::Yes(stored))
+    }
+
+    async fn update_run_as(
+        &self,
+        run: &Run,
+        expected: RunState,
+        node: &NodeId,
+    ) -> StoreResult<Run> {
+        let changed = execute(update_as_query(run, expected, node), &self.writer).await?;
+        if changed == 0 {
+            return Err(unmatched(self.run_on(&self.writer, run.id).await?));
+        }
+        self.run_on(&self.writer, run.id)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    async fn move_run(&self, run: RunId, from: &NodeId, to: &NodeId) -> StoreResult<bool> {
+        let moved = execute(
+            sqlx::query(
+                "UPDATE runs SET node_id = ?3, revision = revision + 1,
+                    updated_at = MAX(updated_at, CAST(unixepoch('subsec') * 1000 AS INTEGER))
+                 WHERE id = ?1 AND node_id = ?2 AND state = 'running'
+                    AND NOT EXISTS (SELECT 1 FROM nodes
+                        WHERE nodes.id = ?2 AND nodes.state IN ('joining', 'active'))",
+            )
+            .bind(run.to_string())
+            .bind(from.as_str())
+            .bind(to.as_str()),
             &self.writer,
         )
         .await?;
+        Ok(moved == 1)
+    }
+
+    async fn insert_output_as(&self, output: &Output, node: &NodeId) -> StoreResult<bool> {
+        // The look at the run and the insert in one transaction.
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        if !held_by(&mut tx, output.run_id, node).await? {
+            return Ok(false);
+        }
+        let changed = execute(output_insert(output), &mut *tx).await?;
+        if changed == 0 {
+            // A repeat is the same output, whatever became of it since.
+            let stored = fetch_opt(
+                sqlx::query("SELECT * FROM outputs WHERE id = ?").bind(output.id.to_string()),
+                &mut *tx,
+                output_from,
+            )
+            .await?
+            .map(|stored| Output {
+                superseded_at: output.superseded_at,
+                ..stored
+            });
+            return repeated_insert(stored, output).map(|()| true);
+        }
+        tx.commit().await.map_err(map_error)?;
+        Ok(true)
+    }
+
+    async fn insert_output(&self, output: &Output) -> StoreResult<()> {
+        let changed = execute(output_insert(output), &self.writer).await?;
         if changed == 0 {
             // A repeat is the same output, whatever became of it since.
             let stored = self
@@ -362,60 +662,16 @@ impl RunRepo for SqliteStore {
     }
 
     async fn publish_output(&self, output: OutputId, now: Millis) -> StoreResult<bool> {
-        let id = output.to_string();
-        let mut tx = self.writer.begin().await.map_err(map_error)?;
-        let Some(stored) = fetch_opt(
-            sqlx::query("SELECT * FROM outputs WHERE id = ?").bind(&id),
-            &mut *tx,
-            output_from,
-        )
-        .await?
-        else {
-            return Err(StoreError::NotFound);
-        };
-        if !stored.variant.is_empty() {
-            let published = publish_variant_output(&mut tx, &stored, now).await?;
-            if published {
-                tx.commit().await.map_err(map_error)?;
-            }
-            return Ok(published);
-        }
-        let space = stored.space_id.to_string();
-        let previous: Option<Option<String>> =
-            sqlx::query_scalar("SELECT current_output_id FROM spaces WHERE id = ?")
-                .bind(&space)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_error)?;
-        let previous = previous.flatten();
-        if previous.as_deref() == Some(id.as_str()) {
-            return Ok(true);
-        }
-        // The decision is one statement: the version is still the active
-        // one, what is current, if anything, is of an earlier run, and the
-        // output's run was not cancelled.
-        let changed = execute(
-            sqlx::query(
-                "UPDATE spaces SET current_output_id = ?1
-                 WHERE id = ?2 AND active_version_id = ?3
-                    AND (current_output_id IS NULL
-                        OR (SELECT run_id FROM outputs WHERE id = spaces.current_output_id) < ?4)
-                    AND NOT EXISTS (SELECT 1 FROM runs WHERE id = ?4 AND reason = ?5)",
-            )
-            .bind(&id)
-            .bind(&space)
-            .bind(stored.version_id.to_string())
-            .bind(stored.run_id.to_string())
-            .bind(ErrorCode::RunCancelled.as_str()),
-            &mut *tx,
-        )
-        .await?;
-        if changed == 0 {
-            return Ok(false);
-        }
-        switch_marks(&mut tx, previous.as_deref(), Some(&id), now).await?;
-        tx.commit().await.map_err(map_error)?;
-        Ok(true)
+        self.publish(output, None, now).await
+    }
+
+    async fn publish_output_as(
+        &self,
+        output: OutputId,
+        node: &NodeId,
+        now: Millis,
+    ) -> StoreResult<bool> {
+        self.publish(output, Some(node), now).await
     }
 
     async fn activate_job_version(

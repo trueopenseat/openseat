@@ -7,7 +7,7 @@ use super::{SqliteStore, corrupt, get, map_error, parsed, parsed_opt};
 use crate::model::Millis;
 use crate::repo::{EventRepo, StoreResult};
 use openseat_types::event::Event;
-use openseat_types::id::{EventId, SpaceId};
+use openseat_types::id::{DeploymentId, EventId, SpaceId};
 use sqlx::sqlite::SqliteRow;
 
 fn event_from(row: &SqliteRow) -> StoreResult<Event> {
@@ -83,6 +83,49 @@ impl EventRepo for SqliteStore {
             .await
             .map_err(map_error)?;
         Ok(done.rows_affected())
+    }
+
+    async fn insert_end_event(&self, deployment: DeploymentId, event: &Event) -> StoreResult<bool> {
+        // One statement of the one writer: nothing comes between its
+        // question and its insert.
+        let done = sqlx::query(
+            "INSERT INTO events (id, created_at, space_id, actor_id, kind, reason, detail,
+                source_addr)
+             SELECT ?1, ?2, d.space_id, ?3, ?4, ?5, ?6, ?7 FROM deployments d
+             WHERE d.id = ?8 AND NOT EXISTS (
+                SELECT 1 FROM events e WHERE e.space_id = d.space_id
+                    AND e.kind = ?4 AND e.detail LIKE ?9)
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(event.id.to_string())
+        .bind(event.created_at)
+        .bind(event.actor_id.map(|a| a.to_string()))
+        .bind(&event.kind)
+        .bind(event.reason.map(|r| r.as_str()))
+        .bind(event.detail.to_string())
+        .bind(event.source_addr.map(|a| a.to_string()))
+        .bind(deployment.to_string())
+        .bind(crate::events::end_of(deployment))
+        .execute(&self.writer)
+        .await
+        .map_err(map_error)?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn end_event_stored(&self, deployment: DeploymentId, kind: &str) -> StoreResult<bool> {
+        let found = sqlx::query(
+            "SELECT 1 FROM deployments d JOIN events e ON e.space_id = d.space_id
+             WHERE d.id = ?1
+                AND e.kind = ?3 AND e.detail LIKE ?2
+             LIMIT 1",
+        )
+        .bind(deployment.to_string())
+        .bind(crate::events::end_of(deployment))
+        .bind(kind)
+        .fetch_optional(&self.readers)
+        .await
+        .map_err(map_error)?;
+        Ok(found.is_some())
     }
 }
 

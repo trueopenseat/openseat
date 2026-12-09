@@ -5,8 +5,8 @@ use super::{
     unmatched, word,
 };
 use crate::model::{
-    EndWrites, EndedRun, MailCount, MailKind, Millis, OUTBOX_PER_SPACE, OutboxRow, Run, SpaceMail,
-    User,
+    EndWrites, Ended, EndedRun, MailCount, MailKind, Millis, NodeId, OUTBOX_PER_SPACE, OutboxRow,
+    Run, SpaceMail, User,
 };
 use crate::repo::{MailRepo, StoreError, StoreResult};
 use openseat_types::ErrorCode;
@@ -164,6 +164,65 @@ async fn enqueue(
     Ok(if over { capped } else { 0 })
 }
 
+impl SqliteStore {
+    /// Records the end of a run, its retry and its mail rows in one
+    /// transaction. With `holder`, only while the row names that member
+    /// (C83): a row that names another answers [`Ended::NotMine`].
+    async fn end(
+        &self,
+        run: &Run,
+        expected: RunState,
+        writes: &EndWrites,
+        holder: Option<&NodeId>,
+    ) -> StoreResult<Ended> {
+        use sqlx::Acquire;
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let query = match holder {
+            None => super::runs::update_query(run, expected),
+            Some(holder) => super::runs::update_as_query(run, expected, holder),
+        };
+        let changed = execute(query, &mut *tx).await?;
+        let read = || sqlx::query("SELECT * FROM runs WHERE id = ?").bind(run.id.to_string());
+        if changed == 0 {
+            let stored = fetch_opt(read(), &mut *tx, super::runs::run_from).await?;
+            if let (Some(stored), Some(holder)) = (&stored, holder)
+                && stored.node_id != holder.as_str()
+            {
+                return Ok(Ended::NotMine);
+            }
+            return Err(unmatched(stored));
+        }
+        let stored = fetch_opt(read(), &mut *tx, super::runs::run_from)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        // The retry, under a savepoint: if it cannot be stored, the end
+        // and the mail are all the same.
+        let mut retry = None;
+        if let Some(wanted) = &writes.retry {
+            let mut savepoint = tx.begin().await.map_err(map_error)?;
+            let inserted = execute(super::runs::insert_query(wanted), &mut *savepoint).await;
+            if matches!(inserted, Ok(1..)) {
+                savepoint.commit().await.map_err(map_error)?;
+                retry = Some(wanted.clone());
+            } else {
+                savepoint.rollback().await.map_err(map_error)?;
+            }
+        }
+        let mut unwritten = 0;
+        if retry.is_none()
+            && let Some(kind) = writes.mail
+        {
+            unwritten = enqueue(&mut tx, &stored, kind, stored.updated_at).await?;
+        }
+        tx.commit().await.map_err(map_error)?;
+        Ok(Ended::Yes(EndedRun {
+            run: stored,
+            retry,
+            unwritten,
+        }))
+    }
+}
+
 impl MailRepo for SqliteStore {
     async fn variant_mail_settings(
         &self,
@@ -255,42 +314,15 @@ impl MailRepo for SqliteStore {
         expected: RunState,
         writes: &EndWrites,
     ) -> StoreResult<EndedRun> {
-        use sqlx::Acquire;
-        let mut tx = self.writer.begin().await.map_err(map_error)?;
-        let changed = execute(super::runs::update_query(run, expected), &mut *tx).await?;
-        let read = || sqlx::query("SELECT * FROM runs WHERE id = ?").bind(run.id.to_string());
-        if changed == 0 {
-            let stored = fetch_opt(read(), &mut *tx, super::runs::run_from).await?;
-            return Err(unmatched(stored));
+        match self.end(run, expected, writes, None).await? {
+            Ended::Yes(ended) => Ok(ended),
+            // Only a write with a holder is answered so.
+            Ended::NotMine => Err(StoreError::Conflict),
         }
-        let stored = fetch_opt(read(), &mut *tx, super::runs::run_from)
-            .await?
-            .ok_or(StoreError::NotFound)?;
-        // The retry, under a savepoint: if it cannot be stored, the end
-        // and the mail are all the same.
-        let mut retry = None;
-        if let Some(wanted) = &writes.retry {
-            let mut savepoint = tx.begin().await.map_err(map_error)?;
-            let inserted = execute(super::runs::insert_query(wanted), &mut *savepoint).await;
-            if matches!(inserted, Ok(1..)) {
-                savepoint.commit().await.map_err(map_error)?;
-                retry = Some(wanted.clone());
-            } else {
-                savepoint.rollback().await.map_err(map_error)?;
-            }
-        }
-        let mut unwritten = 0;
-        if retry.is_none()
-            && let Some(kind) = writes.mail
-        {
-            unwritten = enqueue(&mut tx, &stored, kind, stored.updated_at).await?;
-        }
-        tx.commit().await.map_err(map_error)?;
-        Ok(EndedRun {
-            run: stored,
-            retry,
-            unwritten,
-        })
+    }
+
+    async fn end_run_as(&self, run: &Run, writes: &EndWrites, node: &NodeId) -> StoreResult<Ended> {
+        self.end(run, RunState::Running, writes, Some(node)).await
     }
 
     async fn enqueue_follow_mail(

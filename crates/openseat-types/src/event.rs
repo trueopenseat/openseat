@@ -74,9 +74,23 @@ pub trait EventSink: Send + Sync {
     fn record(&self, event: Event);
 
     /// Waits until every event recorded before this call is written or
-    /// dropped. A sink that writes as it records has nothing to wait for.
-    fn flush(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        Box::pin(async {})
+    /// dropped, and says which: `true` when none was dropped since the
+    /// flush before this one, `false` when one was, or when the sink
+    /// cannot say (stage 5, C127(2)). Who must not lose an event asks,
+    /// and does not go on after `false`. A sink that writes as it
+    /// records has nothing to wait for and answers `true`; a sink that
+    /// wraps another one passes the other's answer on.
+    fn flush(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { true })
+    }
+
+    /// Takes a copy of an event that the caller has stored in the event
+    /// log itself (stage 5, C130(4)). A sink that only passes events on
+    /// to that log has nothing to do, and does not count the copy as
+    /// dropped when it has no room for it; that is what the store's
+    /// queue does. Any other sink records it as every event.
+    fn record_stored(&self, event: Event) {
+        self.record(event);
     }
 }
 

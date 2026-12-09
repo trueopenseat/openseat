@@ -5,7 +5,7 @@ use super::runs::run;
 use super::{T0, bundle, space, user, version};
 use crate::model::{Firing, NEVER, Run, ScheduleRow, Space, SpaceKind, Version};
 use crate::repo::Store;
-use openseat_types::api::runs::RunTrigger;
+use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::schedule::Missed;
 use openseat_types::settings::JobSettings;
 
@@ -300,6 +300,108 @@ pub async fn a_firing_moves_the_mark_once<S: Store>(store: &S) {
             .unwrap()
     );
     assert_eq!(store.run(late.id).await.unwrap(), None);
+}
+
+/// [5.2d1, C124(3)] A scheduled firing passes the gate of a requested
+/// run in its own update: a firing that the gate refuses stores no run
+/// and moves no mark; one that is dealt with already says so.
+pub async fn a_firing_passes_the_gate<S: Store>(store: &S) {
+    use crate::model::{Admitted, RunGate};
+    use openseat_types::settings::Concurrency;
+    let alice = user("alice");
+    store.insert_user(&alice).await.unwrap();
+    let mut nightly = with_schedule(space("nightly", &alice), Some("* * * * *"), None);
+    nightly.kind = SpaceKind::Job;
+    store.insert_space(&nightly).await.unwrap();
+    let v1 = stored_version(store, &nightly).await;
+    let skip = RunGate {
+        concurrency: Concurrency::Skip,
+        queue: 2,
+    };
+    let at = T0 + MINUTE;
+    let first = fired(&v1, at);
+    assert_eq!(
+        store
+            .fire_run(nightly.id, &firing(EVERY_MINUTE, at), &first, skip, at + 10)
+            .await
+            .unwrap(),
+        Some(Admitted::Yes)
+    );
+    let after = row(store, &nightly).await.unwrap();
+    assert_eq!(
+        (after.mark, after.last_fired_at, after.last_run_id),
+        (at, Some(at), Some(first.id))
+    );
+    assert_eq!(store.run(first.id).await.unwrap(), Some(first.clone()));
+    // The next firing while the first run is not over: refused by the
+    // gate, and neither the run nor the mark is written.
+    let next = at + MINUTE;
+    let second = fired(&v1, next);
+    assert_eq!(
+        store
+            .fire_run(
+                nightly.id,
+                &firing(EVERY_MINUTE, next),
+                &second,
+                skip,
+                next + 10
+            )
+            .await
+            .unwrap(),
+        Some(Admitted::AlreadyActive(first.id, RunState::Queued))
+    );
+    assert_eq!(store.run(second.id).await.unwrap(), None);
+    assert_eq!(row(store, &nightly).await.unwrap(), after);
+    // With `allow` it is admitted; the same firing again is dealt with.
+    let allow = RunGate {
+        concurrency: Concurrency::Allow,
+        queue: 2,
+    };
+    assert_eq!(
+        store
+            .fire_run(
+                nightly.id,
+                &firing(EVERY_MINUTE, next),
+                &second,
+                allow,
+                next + 10
+            )
+            .await
+            .unwrap(),
+        Some(Admitted::Yes)
+    );
+    let third = fired(&v1, next);
+    assert_eq!(
+        store
+            .fire_run(
+                nightly.id,
+                &firing(EVERY_MINUTE, next),
+                &third,
+                RunGate { queue: 9, ..allow },
+                next + 20
+            )
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(store.run(third.id).await.unwrap(), None);
+    // A full queue refuses a firing as it refuses a request.
+    let later = next + MINUTE;
+    let fourth = fired(&v1, later);
+    assert_eq!(
+        store
+            .fire_run(
+                nightly.id,
+                &firing(EVERY_MINUTE, later),
+                &fourth,
+                allow,
+                later + 10
+            )
+            .await
+            .unwrap(),
+        Some(Admitted::QueueFull(2))
+    );
+    assert_eq!(row(store, &nightly).await.unwrap().mark, next);
 }
 
 pub async fn a_look_reads_only_the_schedules_that_are_due<S: Store>(store: &S) {

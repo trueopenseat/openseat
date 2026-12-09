@@ -1977,6 +1977,7 @@ async fn a_user_that_appears_before_the_build_in_place_is_seen_again_under_the_l
         params: None,
         params_given: false,
         variant: String::new(),
+        has_deadline: false,
     };
     next.store.insert_run(&run).await.unwrap();
     next.backend.hold_prepare(false);

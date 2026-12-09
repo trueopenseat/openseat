@@ -3,7 +3,9 @@
 use super::spaces::{LOCK_SPACE, SPACE, space_from};
 use super::tx::{End, Tx, TxResult};
 use super::{PgStore, corrupt, get, parsed, parsed_opt, repeated_insert, sql, unmatched, word};
-use crate::model::{Activated, Millis, Output, Run, Space, StrayUnit};
+use crate::model::{
+    Activated, Admitted, Millis, NodeId, Output, Run, RunGate, Space, StrayUnit, TakeGate, Taken,
+};
 use crate::repo::{RunRepo, StoreError, StoreResult};
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::error::ErrorCode;
@@ -44,6 +46,74 @@ pub(crate) const UPDATE_RUN: &str =
      WHERE id = $11 AND revision = $12 AND state = $13
      RETURNING *";
 
+/// The end of a run written as its holder (C83): [`UPDATE_RUN`] on the
+/// condition that the row names the writer too.
+pub(crate) const UPDATE_RUN_AS: &str =
+    "UPDATE runs SET updated_at = $1, revision = revision + 1, state = $2,
+        not_before = $3, exit_code = $4, reason = $5, message = $6, started_at = $7,
+        finished_at = $8, instance_id = $9, time_limit = $10
+     WHERE id = $11 AND revision = $12 AND state = $13 AND node_id = $14
+     RETURNING *";
+
+/// The take of a waiting run: the row decides whether it still waits.
+const TAKE_RUN: &str = "UPDATE runs SET updated_at = $1, revision = revision + 1,
+        state = 'running', started_at = $2, instance_id = $3, time_limit = $4, node_id = $5,
+        has_deadline = $6
+     WHERE id = $7 AND revision = $8 AND state = 'queued'
+     RETURNING *";
+
+/// The move of a run to another member: the row decides (kind R). A
+/// run is not moved from a member that is not ended (C129(2)): an ended
+/// member is never a member again, so the look at its row needs no
+/// lock.
+const MOVE_RUN: &str = "UPDATE runs SET node_id = $3, updated_at = GREATEST(updated_at,
+            (extract(epoch FROM clock_timestamp()) * 1000)::bigint),
+        revision = revision + 1
+     WHERE id = $1 AND node_id = $2 AND state = 'running'
+        AND NOT EXISTS (SELECT 1 FROM nodes
+            WHERE nodes.id = $2 AND nodes.state IN ('joining', 'active'))";
+
+/// The member that holds a space alone, if one does (C102).
+const HOLDER: &str = "SELECT holder FROM space_placement WHERE space_id = $1";
+
+/// The unfinished runs of a space, oldest first: what the gate of a
+/// request decides over, under the placement row's lock.
+const UNFINISHED_OF_SPACE: &str = "SELECT id, state, variant FROM runs
+     WHERE space_id = $1 AND state IN ('queued', 'running') ORDER BY id";
+
+/// The variants of the running runs of a space: what the gate of a take
+/// decides over, under the placement row's lock.
+const GOING_OF_SPACE: &str = "SELECT variant FROM runs
+     WHERE space_id = $1 AND state = 'running' ORDER BY id";
+
+/// The run of an output, locked for sharing while it names the member
+/// `$2` and is `running`: the row that owns the decision of a write "as"
+/// the run's holder (kind O). Its move or its end waits for the writer.
+pub(crate) const LOCK_HELD_RUN: &str = "SELECT id FROM runs
+     WHERE id = $1 AND node_id = $2 AND state = 'running' FOR SHARE";
+
+/// The answer of the gate of a request for `run`, read under the
+/// placement row's lock. The run itself does not count: a transaction
+/// run again after a lost answer may find it stored.
+pub(super) async fn admitted(tx: &mut Tx<'_>, run: &Run, gate: RunGate) -> TxResult<Admitted> {
+    let unfinished = tx
+        .all(
+            sql(UNFINISHED_OF_SPACE).bind(run.space_id.to_string()),
+            |row| {
+                Ok((
+                    parsed::<RunId>(row, "id")?,
+                    word(row, "state", RunState::parse)?,
+                    get::<String, _>(row, "variant")?,
+                ))
+            },
+        )
+        .await?
+        .into_iter()
+        .filter(|(id, _, _)| *id != run.id)
+        .collect::<Vec<_>>();
+    Ok(gate.admits(&unfinished, &run.variant))
+}
+
 pub(super) fn run_from(row: &PgRow) -> StoreResult<Run> {
     let exit_code: Option<i64> = get(row, "exit_code")?;
     Ok(Run {
@@ -74,6 +144,7 @@ pub(super) fn run_from(row: &PgRow) -> StoreResult<Run> {
         params: values(row)?,
         params_given: get(row, "params_given")?,
         variant: get(row, "variant")?,
+        has_deadline: get(row, "has_deadline")?,
     })
 }
 
@@ -165,6 +236,174 @@ pub(super) fn update_query(run: &Run, expected: RunState) -> super::Query<'stati
         .bind(run.id.to_string())
         .bind(run.revision)
         .bind(expected.as_str())
+}
+
+/// As [`update_query`], on the condition that the row names `holder`.
+pub(super) fn update_as_query(
+    run: &Run,
+    expected: RunState,
+    holder: &NodeId,
+) -> super::Query<'static> {
+    sql(UPDATE_RUN_AS)
+        .bind(run.updated_at)
+        .bind(run.state.as_str())
+        .bind(run.not_before)
+        .bind(run.exit_code.map(i64::from))
+        .bind(run.reason.map(|c| c.as_str()))
+        .bind(run.message.clone())
+        .bind(run.started_at)
+        .bind(run.finished_at)
+        .bind(run.instance_id.as_ref().map(|i| i.to_string()))
+        .bind(run.time_limit)
+        .bind(run.id.to_string())
+        .bind(run.revision)
+        .bind(expected.as_str())
+        .bind(holder.as_str().to_owned())
+}
+
+impl PgStore {
+    /// Stores the record of an output. With `holder`, only while the
+    /// output's run names that member and is `running` (C124(4)); the
+    /// answer says whether the record is stored.
+    async fn record_output(
+        &self,
+        method: &'static str,
+        output: &Output,
+        holder: Option<&NodeId>,
+    ) -> StoreResult<bool> {
+        with_retry!(self, method, |tx| {
+            if let Some(holder) = holder
+                && tx
+                    .optional(
+                        sql(LOCK_HELD_RUN)
+                            .bind(output.run_id.to_string())
+                            .bind(holder.as_str().to_owned()),
+                        text_from,
+                    )
+                    .await?
+                    .is_none()
+            {
+                return Ok(End::Rollback(Ok(false)));
+            }
+            let changed = tx
+                .execute(
+                    sql(
+                        "INSERT INTO outputs (id, created_at, space_id, run_id, version_id,
+                            version_number, size, file_count, index_file, superseded_at, variant)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                         ON CONFLICT (id) DO NOTHING",
+                    )
+                    .bind(output.id.to_string())
+                    .bind(output.created_at)
+                    .bind(output.space_id.to_string())
+                    .bind(output.run_id.to_string())
+                    .bind(output.version_id.to_string())
+                    .bind(output.version_number)
+                    .bind(output.size)
+                    .bind(output.file_count)
+                    .bind(&output.index_file)
+                    .bind(output.superseded_at)
+                    .bind(&output.variant),
+                )
+                .await?;
+            if changed == 0 {
+                // A repeat is the same output, whatever became of it since.
+                let stored = tx
+                    .optional(sql(OUTPUT).bind(output.id.to_string()), output_from)
+                    .await?
+                    .map(|stored| Output {
+                        superseded_at: output.superseded_at,
+                        ..stored
+                    });
+                return Ok(End::Rollback(
+                    repeated_insert(stored, output).map(|()| true),
+                ));
+            }
+            Ok(End::Commit(Ok(true)))
+        })?
+    }
+}
+
+impl PgStore {
+    /// Makes an output current, as `publish_output` says. With `holder`,
+    /// only while the output's run names that member and is `running`
+    /// (C83): the run's row is locked for sharing after the space's
+    /// guard, so its move or its end waits for this transaction.
+    async fn publish(
+        &self,
+        method: &'static str,
+        output: OutputId,
+        holder: Option<&NodeId>,
+        now: Millis,
+    ) -> StoreResult<bool> {
+        let id = output.to_string();
+        // An output never moves to another space, so its space is read
+        // before the transaction, to name the guard.
+        let Some(space) = self
+            .fetch_opt(sql(SPACE_OF_OUTPUT).bind(&id), text_from)
+            .await?
+        else {
+            return Err(StoreError::NotFound);
+        };
+        with_retry!(self, method, |tx| {
+            tx.guard_row(sql(LOCK_SPACE).bind(&space)).await?;
+            let Some(stored) = tx.optional(sql(OUTPUT).bind(&id), output_from).await? else {
+                return Err(StoreError::NotFound.into());
+            };
+            if let Some(holder) = holder
+                && tx
+                    .optional(
+                        sql(LOCK_HELD_RUN)
+                            .bind(stored.run_id.to_string())
+                            .bind(holder.as_str().to_owned()),
+                        text_from,
+                    )
+                    .await?
+                    .is_none()
+            {
+                return Ok(End::Rollback(false));
+            }
+            if !stored.variant.is_empty() {
+                return Ok(match publish_variant_output(tx, &stored, now).await? {
+                    true => End::Commit(true),
+                    false => End::Rollback(false),
+                });
+            }
+            let previous = tx
+                .optional(
+                    sql("SELECT current_output_id FROM spaces WHERE id = $1").bind(&space),
+                    optional_text_from,
+                )
+                .await?
+                .flatten();
+            if previous.as_deref() == Some(id.as_str()) {
+                return Ok(End::Rollback(true));
+            }
+            // The version is still the active one, what is current, if
+            // anything, is of an earlier run, and the output's run was not
+            // cancelled.
+            let changed = tx
+                .execute(
+                    sql("UPDATE spaces SET current_output_id = $1
+                         WHERE id = $2 AND active_version_id = $3
+                            AND (current_output_id IS NULL
+                                OR (SELECT run_id FROM outputs
+                                    WHERE id = spaces.current_output_id) < $4)
+                            AND NOT EXISTS (SELECT 1 FROM runs WHERE id = $4 AND reason = $5)")
+                    .bind(&id)
+                    .bind(&space)
+                    .bind(stored.version_id.to_string())
+                    .bind(stored.run_id.to_string())
+                    .bind(ErrorCode::RunCancelled.as_str()),
+                )
+                .await?;
+            if changed == 0 {
+                return Ok(End::Rollback(false));
+            }
+            switch_marks(tx, previous.as_deref(), Some(&id), now).await?;
+            Ok(End::Commit(true))
+        })
+    }
 }
 
 impl RunRepo for PgStore {
@@ -298,42 +537,126 @@ impl RunRepo for PgStore {
         })
     }
 
-    async fn insert_output(&self, output: &Output) -> StoreResult<()> {
-        with_retry!(self, "insert_output", |tx| {
-            let changed = tx
-                .execute(
-                    sql(
-                        "INSERT INTO outputs (id, created_at, space_id, run_id, version_id,
-                            version_number, size, file_count, index_file, superseded_at, variant)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-                         ON CONFLICT (id) DO NOTHING",
-                    )
-                    .bind(output.id.to_string())
-                    .bind(output.created_at)
-                    .bind(output.space_id.to_string())
-                    .bind(output.run_id.to_string())
-                    .bind(output.version_id.to_string())
-                    .bind(output.version_number)
-                    .bind(output.size)
-                    .bind(output.file_count)
-                    .bind(&output.index_file)
-                    .bind(output.superseded_at)
-                    .bind(&output.variant),
+    async fn request_run(&self, run: &Run, gate: RunGate) -> StoreResult<Admitted> {
+        let space = run.space_id.to_string();
+        with_retry!(self, "request_run", |tx| {
+            tx.guard_placement(&space).await?;
+            match admitted(tx, run, gate).await? {
+                Admitted::Yes => {}
+                refused => return Ok(End::Rollback(Ok(refused))),
+            }
+            if tx.execute(insert_query(run)).await? == 0 {
+                let stored = tx
+                    .optional(sql(RUN).bind(run.id.to_string()), run_from)
+                    .await?;
+                return Ok(End::Rollback(
+                    repeated_insert(stored, run).map(|()| Admitted::Yes),
+                ));
+            }
+            Ok(End::Commit(Ok(Admitted::Yes)))
+        })?
+    }
+
+    async fn take_run(
+        &self,
+        run: &Run,
+        node: &NodeId,
+        gate: TakeGate,
+        deadline: bool,
+    ) -> StoreResult<Taken> {
+        let space = run.space_id.to_string();
+        with_retry!(self, "take_run", |tx| {
+            tx.guard_placement(&space).await?;
+            let holder = tx
+                .optional(sql(HOLDER).bind(&space), optional_text_from)
+                .await?
+                .flatten();
+            if let Some(holder) = holder
+                && holder != node.as_str()
+            {
+                return Ok(End::Rollback(Taken::HeldBy(NodeId(holder))));
+            }
+            // A take whose answer was lost was made (C41, C129(3)): the
+            // row is `running` under this member with the instance this
+            // take gave it. Read before the room is counted, so that the
+            // run does not count against itself.
+            if let Some(stored) = tx
+                .optional(sql(RUN).bind(run.id.to_string()), run_from)
+                .await?
+                && Taken::was_made(&stored, run, node)
+            {
+                return Ok(End::Rollback(Taken::Yes(stored)));
+            }
+            let going = tx.all(sql(GOING_OF_SPACE).bind(&space), text_from).await?;
+            if !gate.admits(&going, &run.variant) {
+                return Ok(End::Rollback(Taken::NoRoom));
+            }
+            let taken = tx
+                .optional(
+                    sql(TAKE_RUN)
+                        .bind(run.updated_at)
+                        .bind(run.started_at)
+                        .bind(run.instance_id.as_ref().map(|i| i.to_string()))
+                        .bind(run.time_limit)
+                        .bind(node.as_str().to_owned())
+                        .bind(deadline)
+                        .bind(run.id.to_string())
+                        .bind(run.revision),
+                    run_from,
                 )
                 .await?;
-            if changed == 0 {
-                // A repeat is the same output, whatever became of it since.
-                let stored = tx
-                    .optional(sql(OUTPUT).bind(output.id.to_string()), output_from)
-                    .await?
-                    .map(|stored| Output {
-                        superseded_at: output.superseded_at,
-                        ..stored
-                    });
-                return Ok(End::Rollback(repeated_insert(stored, output)));
+            Ok(match taken {
+                Some(stored) => End::Commit(Taken::Yes(stored)),
+                None => End::Rollback(Taken::NotQueued),
+            })
+        })
+    }
+
+    async fn update_run_as(
+        &self,
+        run: &Run,
+        expected: RunState,
+        node: &NodeId,
+    ) -> StoreResult<Run> {
+        with_retry!(self, "update_run_as", |tx| {
+            match tx
+                .optional(update_as_query(run, expected, node), run_from)
+                .await?
+            {
+                Some(written) => Ok(End::Commit(written)),
+                None => {
+                    let stored = tx
+                        .optional(sql(RUN).bind(run.id.to_string()), run_from)
+                        .await?;
+                    Err(unmatched(stored).into())
+                }
             }
-            Ok(End::Commit(Ok(())))
-        })?
+        })
+    }
+
+    async fn move_run(&self, run: RunId, from: &NodeId, to: &NodeId) -> StoreResult<bool> {
+        with_retry!(self, "move_run", |tx| {
+            let moved = tx
+                .execute(
+                    sql(MOVE_RUN)
+                        .bind(run.to_string())
+                        .bind(from.as_str().to_owned())
+                        .bind(to.as_str().to_owned()),
+                )
+                .await?;
+            Ok(End::Commit(moved == 1))
+        })
+    }
+
+    async fn insert_output(&self, output: &Output) -> StoreResult<()> {
+        self.record_output("insert_output", output, None)
+            .await
+            .map(|_| ())
+    }
+
+    async fn insert_output_as(&self, output: &Output, node: &NodeId) -> StoreResult<bool> {
+        self.record_output("insert_output_as", output, Some(node))
+            .await
     }
 
     async fn output(&self, id: OutputId) -> StoreResult<Option<Output>> {
@@ -367,62 +690,18 @@ impl RunRepo for PgStore {
     }
 
     async fn publish_output(&self, output: OutputId, now: Millis) -> StoreResult<bool> {
-        let id = output.to_string();
-        // An output never moves to another space, so its space is read
-        // before the transaction, to name the guard.
-        let Some(space) = self
-            .fetch_opt(sql(SPACE_OF_OUTPUT).bind(&id), text_from)
-            .await?
-        else {
-            return Err(StoreError::NotFound);
-        };
-        with_retry!(self, "publish_output", |tx| {
-            tx.guard_row(sql(LOCK_SPACE).bind(&space)).await?;
-            let Some(stored) = tx.optional(sql(OUTPUT).bind(&id), output_from).await? else {
-                return Err(StoreError::NotFound.into());
-            };
-            if !stored.variant.is_empty() {
-                return Ok(match publish_variant_output(tx, &stored, now).await? {
-                    true => End::Commit(true),
-                    false => End::Rollback(false),
-                });
-            }
-            let previous = tx
-                .optional(
-                    sql("SELECT current_output_id FROM spaces WHERE id = $1").bind(&space),
-                    optional_text_from,
-                )
-                .await?
-                .flatten();
-            if previous.as_deref() == Some(id.as_str()) {
-                return Ok(End::Rollback(true));
-            }
-            // The version is still the active one, what is current, if
-            // anything, is of an earlier run, and the output's run was not
-            // cancelled.
-            let changed = tx
-                .execute(
-                    sql("UPDATE spaces SET current_output_id = $1
-                         WHERE id = $2 AND active_version_id = $3
-                            AND (current_output_id IS NULL
-                                OR (SELECT run_id FROM outputs
-                                    WHERE id = spaces.current_output_id) < $4)
-                            AND NOT EXISTS (SELECT 1 FROM runs WHERE id = $4 AND reason = $5)")
-                    .bind(&id)
-                    .bind(&space)
-                    .bind(stored.version_id.to_string())
-                    .bind(stored.run_id.to_string())
-                    .bind(ErrorCode::RunCancelled.as_str()),
-                )
-                .await?;
-            if changed == 0 {
-                return Ok(End::Rollback(false));
-            }
-            switch_marks(tx, previous.as_deref(), Some(&id), now).await?;
-            Ok(End::Commit(true))
-        })
+        self.publish("publish_output", output, None, now).await
     }
 
+    async fn publish_output_as(
+        &self,
+        output: OutputId,
+        node: &NodeId,
+        now: Millis,
+    ) -> StoreResult<bool> {
+        self.publish("publish_output_as", output, Some(node), now)
+            .await
+    }
     async fn activate_job_version(
         &self,
         space: &Space,

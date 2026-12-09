@@ -1,0 +1,11 @@
+-- Migration 22 on Postgres: whether a run has a deadline (stage 5, piece
+-- 5.2d1, C79).
+--
+-- The twin of `migrations/sqlite/0022_run_holder.sql`. A flag is
+-- `boolean` here, as in the baseline. The test
+-- `migration_22_is_sqlite_s_translated` compares the two files.
+--
+-- Every row written before this migration, and every row a member of the
+-- release before writes beside it, has no deadline: the default says so.
+-- A column with a constant default is added without rewriting the table.
+ALTER TABLE runs ADD COLUMN has_deadline boolean NOT NULL DEFAULT false;

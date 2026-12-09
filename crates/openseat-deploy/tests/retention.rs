@@ -360,6 +360,104 @@ async fn only_the_holder_of_the_lease_retention_cleans_up() {
     }
 }
 
+/// [5.2a3, C118(9), C125(3)] A clean-up that loses its lease stops
+/// between two parts. The clean-up is kept between its parts on the
+/// database's own tables and its parts on the spaces; meanwhile the
+/// lease `retention` passes to another member, and the renewal beside
+/// the clean-up finds that. Let go on, the clean-up does none of the
+/// parts that were left, says that it stopped, and leaves the lease to
+/// its new holder. The next clean-up of a holder does them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clean_up_that_loses_its_lease_stops_between_two_parts() {
+    use openseat_store::model::{Leased, NodeId};
+    use openseat_store::repo::LeaseRepo;
+    let hub = Hub::new().await;
+    if matches!(
+        &*hub.host.at,
+        openseat_store::testing_postgres::StoreAt::Sqlite(_)
+    ) {
+        eprintln!("SKIPPED on SQLite (a lease passes only between two members)");
+        return;
+    }
+    let store = &hub.store.inner;
+    join_member_as(store, "other-1", "other", false).await;
+    let other = NodeId("other-1".into());
+    let now = hub.now();
+    // An old event, for a part before the stop, and an old log file,
+    // for the last part.
+    hub.store
+        .insert_events(&[Event::new("test.old", now - 91 * DAY)])
+        .await
+        .unwrap();
+    let dir = hub.layout.deployment_logs();
+    std::fs::create_dir_all(&dir).unwrap();
+    let old_log = dir.join("old.log");
+    std::fs::write(&old_log, "x").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&old_log)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(400 * 86_400))
+        .unwrap();
+    // The lease as the clean-up will hold it: a renewal by the same
+    // holder keeps its number.
+    let me = NodeId(config().node_id);
+    let Leased::Held(held) = store
+        .hold_lease("retention", &me, Duration::from_secs(30))
+        .await
+        .unwrap()
+    else {
+        panic!("this member takes the lease");
+    };
+
+    let gate = hub.deployer.hold_retention().await;
+    let cleaning = {
+        let deployer = hub.deployer.clone();
+        tokio::spawn(async move { deployer.run_once(now).await })
+    };
+    hub.until("the first parts of the clean-up", || async {
+        hub.store
+            .list_events(None, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    // The lease passes to the other member.
+    store.drop_lease(&held).await.unwrap();
+    let Leased::Held(taken) = store
+        .hold_lease("retention", &other, Duration::from_secs(120))
+        .await
+        .unwrap()
+    else {
+        panic!("the other member takes the lease");
+    };
+    // The renewal beside the clean-up runs every ten seconds.
+    tokio::time::sleep(Duration::from_secs(14)).await;
+    drop(gate);
+    let report = cleaning.await.unwrap();
+    assert!(report.lease_held, "{report:?}");
+    assert!(report.stopped, "{report:?}");
+    assert_eq!(report.events, 1, "{report:?}");
+    assert_eq!(report.log_files, 0, "{report:?}");
+    assert!(old_log.exists(), "a part after the stop was done");
+    // The lease is the other member's still.
+    assert!(matches!(
+        store
+            .hold_lease("retention", &me, Duration::from_secs(30))
+            .await
+            .unwrap(),
+        Leased::Other(_)
+    ));
+
+    // The next clean-up of a holder does what was left.
+    store.drop_lease(&taken).await.unwrap();
+    let report = hub.deployer.run_once(now).await;
+    assert!(report.lease_held && !report.stopped, "{report:?}");
+    assert_eq!(report.log_files, 1, "{report:?}");
+    assert!(!old_log.exists());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deleting_a_space_stops_its_instances_and_removes_what_it_owned() {
     let hub = Hub::new().await;

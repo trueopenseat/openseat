@@ -30,14 +30,15 @@ use http::{Method, Response, StatusCode};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, SizeHint};
 use openseat_types::ports::OutputDir;
+use openseat_types::shared::files;
 use rustix::fs::{FileType, Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
+use std::future::Future;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, ReadBuf};
 
 /// The file a directory below the top serves when it has no file of the
 /// output's own index name.
@@ -260,7 +261,9 @@ fn open_beneath(dir: &OwnedFd, name: &str, flags: OFlags) -> rustix::io::Result<
     )
 }
 
-/// Finds the file a path names. Blocking: call it off the runtime.
+/// Finds the file a path names: a few opens beneath one directory and a
+/// look at what was opened. It is the work of one guarded call
+/// ([`serve`]); it is not called any other way.
 fn lookup(top: &Path, index_file: &str, path: &TreePath) -> Lookup {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
     let mut dir = match rustix::fs::open(top, flags, Mode::empty()) {
@@ -346,6 +349,9 @@ pub enum Refusal {
     MethodNotAllowed,
     /// `500`: the output cannot be read. The text is for the Hub's log.
     Failed(String),
+    /// `503`: the data directory does not answer (stage 5, C74). The
+    /// output is there; it cannot be read now.
+    Stuck,
 }
 
 /// What is asked of an output.
@@ -381,9 +387,18 @@ pub async fn serve(
     let top = output.path.clone();
     let index_file = output.index_file.clone();
     let asked = path.clone();
-    let found = tokio::task::spawn_blocking(move || lookup(&top, &index_file, &asked))
+    // Through the guarded threads (C74): a data directory that does not
+    // answer makes this a `503` within the limit of one call, and holds
+    // no thread that serves requests.
+    let found = files::call(move || Ok(lookup(&top, &index_file, &asked)))
         .await
-        .map_err(|e| Refusal::Failed(format!("the lookup of a file broke off: {e}")))?;
+        .map_err(|e| {
+            if files::is_stuck(&e) {
+                Refusal::Stuck
+            } else {
+                Refusal::Failed(format!("the lookup of a file broke off: {e}"))
+            }
+        })?;
     let found = match found {
         Lookup::File(found) => found,
         Lookup::NotFound => return Err(Refusal::NotFound),
@@ -418,8 +433,10 @@ pub async fn serve(
         } else {
             Response::new(
                 FileBody {
-                    file: tokio::fs::File::from_std(found.file),
+                    file: files::Handle::new(found.file),
+                    at: 0,
                     left: found.size,
+                    reading: None,
                 }
                 .boxed_unsync(),
             )
@@ -460,10 +477,20 @@ pub fn allow(headers: &mut HeaderMap) {
 /// opened. Files of an output do not change; if one is shorter than it
 /// was, the body ends with an error and the client sees a broken
 /// response, not a short one that looks whole.
+///
+/// Each read of a part is one guarded call (C74). A read that the data
+/// directory does not answer in time ends the body with an error: the
+/// response breaks off, and no task waits on the directory.
 struct FileBody {
-    file: tokio::fs::File,
+    file: files::Handle,
+    /// Where the next read begins.
+    at: u64,
     left: u64,
+    /// The read that is under way.
+    reading: Option<Reading>,
 }
+
+type Reading = Pin<Box<dyn Future<Output = std::io::Result<Vec<u8>>> + Send>>;
 
 impl Body for FileBody {
     type Data = Bytes;
@@ -476,22 +503,35 @@ impl Body for FileBody {
         if self.left == 0 {
             return Poll::Ready(None);
         }
-        let want = usize::try_from(self.left).map_or(CHUNK, |left| left.min(CHUNK));
-        let mut chunk = vec![0u8; want];
-        let mut buffer = ReadBuf::new(&mut chunk);
-        match Pin::new(&mut self.file).poll_read(cx, &mut buffer) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(e)) => Poll::Ready(Some(Err(e.into()))),
-            Poll::Ready(Ok(())) => {
-                let read = buffer.filled().len();
-                if read == 0 {
-                    self.left = 0;
-                    return Poll::Ready(Some(Err(
-                        "a file of the output ended before its size".into()
-                    )));
-                }
-                chunk.truncate(read);
-                self.left -= read as u64;
+        if self.reading.is_none() {
+            let want = usize::try_from(self.left).map_or(CHUNK, |left| left.min(CHUNK));
+            let (file, at) = (self.file.clone(), self.at);
+            self.reading = Some(Box::pin(async move { file.read_at(at, want).await }));
+        }
+        let Some(reading) = self.reading.as_mut() else {
+            return Poll::Pending;
+        };
+        let read = match reading.as_mut().poll(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(read) => read,
+        };
+        self.reading = None;
+        match read {
+            Err(e) => {
+                self.left = 0;
+                Poll::Ready(Some(Err(e.into())))
+            }
+            Ok(chunk) if chunk.is_empty() => {
+                self.left = 0;
+                Poll::Ready(Some(Err(
+                    "a file of the output ended before its size".into()
+                )))
+            }
+            Ok(mut chunk) => {
+                let most = usize::try_from(self.left).unwrap_or(usize::MAX);
+                chunk.truncate(most);
+                self.at += chunk.len() as u64;
+                self.left -= chunk.len() as u64;
                 Poll::Ready(Some(Ok(Frame::data(Bytes::from(chunk)))))
             }
         }

@@ -17,6 +17,7 @@ mod integrations;
 mod leases;
 mod mail;
 mod members;
+mod placement;
 mod providers;
 mod rebuilds;
 mod remains;
@@ -131,6 +132,14 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../../migrations/sqlite/0020_installation.sql"),
     ),
     (21, include_str!("../../migrations/sqlite/0021_members.sql")),
+    (
+        22,
+        include_str!("../../migrations/sqlite/0022_run_holder.sql"),
+    ),
+    (
+        23,
+        include_str!("../../migrations/sqlite/0023_placement.sql"),
+    ),
 ];
 
 /// A store over one SQLite file.

@@ -6,7 +6,8 @@ use crate::model::{
     LoginReservations, SecretChange,
 };
 use crate::repo::{ForeignBundleRepo, Store, StoreError};
-use openseat_types::id::{SpaceId, UserId};
+use openseat_types::event::Event;
+use openseat_types::id::{DeploymentId, SpaceId, UserId};
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -256,7 +257,81 @@ pub async fn two_deployments_to_one_space<S: Store + Clone + 'static>(store: &S)
             .update_deployment(&over, DeploymentState::Queued)
             .await
             .unwrap();
+
+        // The event of its end is stored once, whoever writes it and
+        // however many at once (stage 5, C130(2)): the deployment is the
+        // key, and each writer's event has an id of its own.
+        assert!(!failure_stored(store, over.id).await);
+        // A text that names the deployment is not the key, and neither
+        // is an event of another kind or of another space.
+        let named = serde_json::json!({ "deployment": over.id.to_string() });
+        let quoted = format!("\"deployment\":\"{}\"", over.id);
+        store
+            .insert_events(&[
+                Event::new("deployment.failed", T0)
+                    .space(sales.id)
+                    .detail(serde_json::json!({ "message": quoted })),
+                Event::new("deployment.queued", T0)
+                    .space(sales.id)
+                    .detail(named.clone()),
+                Event::new("deployment.failed", T0)
+                    .space(SpaceId::new())
+                    .detail(named.clone()),
+            ])
+            .await
+            .unwrap();
+        assert!(!failure_stored(store, over.id).await);
+        let mut writers = Vec::new();
+        for n in 0..WRITERS {
+            let store = store.clone();
+            let detail = serde_json::json!({ "deployment": over.id.to_string(), "n": n });
+            writers.push(tokio::spawn(async move {
+                let event = Event::new("deployment.failed", T0).detail(detail);
+                (
+                    store.insert_end_event(over.id, &event).await.unwrap(),
+                    event,
+                )
+            }));
+        }
+        let mut stored = Vec::new();
+        for writer in writers {
+            let (took, event) = writer.await.unwrap();
+            if took {
+                stored.push(event);
+            }
+        }
+        assert_eq!(stored.len(), 1, "exactly one event of the end is stored");
+        assert!(failure_stored(store, over.id).await);
+        // It is stored under its own id, with the space of the row.
+        let newest = store.list_events(Some(sales.id), None, 1).await.unwrap();
+        assert_eq!(newest[0].id, stored[0].id);
+        assert_eq!(newest[0].detail, stored[0].detail);
+        // The kind is part of the key: an end of another kind is
+        // another event, and is stored once as well.
+        let late = Event::new("deployment.succeeded", T0).detail(named);
+        assert!(
+            !store
+                .end_event_stored(over.id, "deployment.succeeded")
+                .await
+                .unwrap()
+        );
+        assert!(store.insert_end_event(over.id, &late).await.unwrap());
+        assert!(!store.insert_end_event(over.id, &late).await.unwrap());
     }
+    // A deployment that has no row gets no event.
+    let nobody = DeploymentId::new();
+    let event = Event::new("deployment.failed", T0)
+        .detail(serde_json::json!({ "deployment": nobody.to_string() }));
+    assert!(!store.insert_end_event(nobody, &event).await.unwrap());
+    assert!(!failure_stored(store, nobody).await);
+}
+
+/// Whether the event `deployment.failed` of the deployment is stored.
+async fn failure_stored<S: Store>(store: &S, deployment: DeploymentId) -> bool {
+    store
+        .end_event_stored(deployment, "deployment.failed")
+        .await
+        .unwrap()
 }
 
 /// Many callers present one code at once. Exactly one gets it.

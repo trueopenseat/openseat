@@ -415,6 +415,11 @@ impl SpaceCore {
             {
                 continue;
             }
+            if self.place_paused(now) {
+                // A start got no place a moment ago.
+                self.node_blocked = true;
+                break;
+            }
             if !self.ctx.try_reserve(&spec.backend, s.memory.as_bytes()) {
                 self.node_blocked = true;
                 break;

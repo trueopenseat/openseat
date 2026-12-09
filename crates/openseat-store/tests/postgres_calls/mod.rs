@@ -5,8 +5,8 @@
 use openseat_store::conformance::{self as fx, backends, integrations, mail, runs};
 use openseat_store::model::{
     AccessRule, Approved, BackendsAtStart, ChangeKind, DeploymentSource, EndWrites, Firing,
-    ForeignBundle, MailCount, Principal, ProtectionCheck, RebuildSpaceRow, Remain, RemainKind,
-    SecretChange, Source, Space, SpaceRole, StrayUnit, User,
+    ForeignBundle, MailCount, NodeId, Principal, ProtectionCheck, RebuildSpaceRow, Remain,
+    RemainKind, RunGate, SecretChange, Source, Space, SpaceRole, StrayUnit, TakeGate, User,
 };
 use openseat_store::postgres::PgStore;
 use openseat_store::repo::{
@@ -25,6 +25,7 @@ use openseat_types::id::{
     BundleId, ConnectionId, ForeignBundleId, GrantId, InstanceId, IntegrationId, MailId, RebuildId,
     RunId, VersionId,
 };
+use openseat_types::settings::Concurrency;
 
 /// Drops an answer the test does not look at.
 fn ignore<T>(_: T) {}
@@ -367,6 +368,88 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
                     .unwrap(),
             );
         }
+        "end_run_as" => {
+            let ended = openseat_store::model::Run {
+                state: RunState::Failed,
+                finished_at: Some(NOW),
+                ..run.clone()
+            };
+            // The run waits and names another member: nothing is written.
+            ignore(
+                store
+                    .end_run_as(&ended, &EndWrites::default(), &NodeId("node-9".to_owned()))
+                    .await
+                    .unwrap(),
+            );
+        }
+        "request_run" => ignore(
+            store
+                .request_run(
+                    &runs::run(&version, owner),
+                    RunGate {
+                        concurrency: Concurrency::Allow,
+                        queue: 9,
+                    },
+                )
+                .await
+                .unwrap(),
+        ),
+        "take_run" => ignore(
+            store
+                .take_run(
+                    &run,
+                    &NodeId("node-1".to_owned()),
+                    TakeGate {
+                        per_space: Some(1),
+                        concurrency: Concurrency::Queue,
+                    },
+                    false,
+                )
+                .await
+                .unwrap(),
+        ),
+        "move_run" => ignore(
+            store
+                .move_run(
+                    run.id,
+                    &NodeId("node-1".to_owned()),
+                    &NodeId("node-2".to_owned()),
+                )
+                .await
+                .unwrap(),
+        ),
+        "insert_output_as" => ignore(
+            store
+                .insert_output_as(&output, &NodeId("node-1".to_owned()))
+                .await
+                .unwrap(),
+        ),
+        "publish_output_as" => ignore(
+            store
+                .publish_output_as(output.id, &NodeId("node-1".to_owned()), NOW)
+                .await
+                .unwrap(),
+        ),
+        "fire_run" => ignore(
+            store
+                .fire_run(
+                    sp.id,
+                    &Firing {
+                        variant: String::new(),
+                        key: "k".to_owned(),
+                        at: NOW,
+                        next_at: NOW + 1000,
+                    },
+                    &runs::run(&version, owner),
+                    RunGate {
+                        concurrency: Concurrency::Allow,
+                        queue: 9,
+                    },
+                    NOW,
+                )
+                .await
+                .unwrap(),
+        ),
         "enqueue_follow_mail" => store
             .enqueue_follow_mail(sp.id, owner.id, "abc", ErrorCode::RunCancelled, None, NOW)
             .await
@@ -387,6 +470,12 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
         "set_mail_off" => ignore(store.set_mail_off(owner.id, true, NOW).await.unwrap()),
         "insert_run" => store.insert_run(&runs::run(&version, owner)).await.unwrap(),
         "update_run" => ignore(store.update_run(&run, run.state).await.unwrap()),
+        "update_run_as" => ignore(
+            store
+                .update_run_as(&run, run.state, &NodeId(run.node_id.clone()))
+                .await
+                .unwrap(),
+        ),
         "prune_runs" => ignore(store.prune_runs(sp.id, 100, NOW).await.unwrap()),
         "set_deployment_run" => {
             store.record(false);

@@ -201,6 +201,41 @@ pub async fn a_cleaning_names_the_deployments_it_failed_with<S: Store>(
         assert_eq!(row.error_code, Some(ErrorCode::DeployInterrupted));
     }
     assert_eq!(store.clean_member(&beta.id, &janitor).await.unwrap(), None);
+    // [C125(2)] What the cleaning failed is read again by the member's
+    // id, by any node and at any later time; a deployment of another
+    // member, and one that ended otherwise, is not among them.
+    let third = world(store, "third").await;
+    let fourth = world(store, "fourth").await;
+    let of_alpha = deployment_of(store, &third, &alpha.id).await;
+    let mut succeeded = deployment_of(store, &fourth, &alpha.id).await;
+    let succeeded_from = succeeded.state;
+    succeeded.state = DeploymentState::Succeeded;
+    succeeded.finished_at = Some(succeeded.updated_at);
+    store
+        .update_deployment(&succeeded, succeeded_from)
+        .await
+        .unwrap();
+    let owed: Vec<_> = store
+        .interrupted_deployments_of(&beta.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(owed, failed);
+    assert_eq!(
+        store.interrupted_deployments_of(&alpha.id).await.unwrap(),
+        vec![]
+    );
+    let mut cut = of_alpha.clone();
+    cut.state = DeploymentState::Failed;
+    cut.error_code = Some(ErrorCode::DeployInterrupted);
+    cut.fault = Some(Fault::Hub);
+    cut.finished_at = Some(cut.updated_at);
+    store.update_deployment(&cut, of_alpha.state).await.unwrap();
+    let owed = store.interrupted_deployments_of(&alpha.id).await.unwrap();
+    assert_eq!(owed.len(), 1);
+    assert_eq!(owed[0].id, of_alpha.id);
 }
 
 /// One member, from its join to its orderly stop.
@@ -404,9 +439,11 @@ pub async fn draining_and_leaving<S: Store>(store: &S) {
         )
     );
 
-    // While a run names the member it does not leave as stopped.
+    // While a run that is going names the member it does not leave as
+    // stopped.
     let w = world(store, "report").await;
     let queued = run_of(store, &w, &alpha.id, false).await;
+    run_of(store, &w, &alpha.id, true).await;
     assert!(!store.leave_member(&alpha.id, false).await.unwrap());
     assert_eq!(stored(store, &alpha.id).await.state, MemberState::Draining);
     assert!(beat_of(store, &alpha.id).await.is_some());
@@ -445,6 +482,20 @@ pub async fn draining_and_leaving<S: Store>(store: &S) {
     deployment_of(store, &other, &beta.id).await;
     assert!(!store.leave_member(&beta.id, false).await.unwrap());
     assert_eq!(stored(store, &beta.id).await.state, MemberState::Joining);
+
+    // A run that waits is not left running: any node starts it, and the
+    // member it names leaves as stopped (C124(5)).
+    assert!(store.leave_member(&beta.id, true).await.unwrap());
+    let gamma = joined(store, "gamma").await;
+    let third = world(store, "third").await;
+    let waits = run_of(store, &third, &gamma.id, false).await;
+    assert!(store.leave_member(&gamma.id, false).await.unwrap());
+    let left = stored(store, &gamma.id).await;
+    assert_eq!(left.ended_why, Some(EndedWhy::Stopped));
+    assert_eq!(
+        store.run(waits.id).await.unwrap().unwrap().state,
+        RunState::Queued
+    );
 }
 
 /// The succession, by `join_member` with `succeeds`.
@@ -700,6 +751,7 @@ pub async fn a_member_is_seen_declared_gone_and_cleaned<S: Store>(store: &S) {
     assert_eq!(beat_of(store, &beta.id).await, Some(beat_at));
     let w = world(store, "report").await;
     let running = run_of(store, &w, &beta.id, true).await;
+    let waiting = run_of(store, &w, &beta.id, false).await;
     let interrupted = deployment_of(store, &w, &beta.id).await;
 
     // The janitor's lease; another member asks and is told who has it.
@@ -857,7 +909,8 @@ pub async fn a_member_is_seen_declared_gone_and_cleaned<S: Store>(store: &S) {
     );
 
     // Its ended row is removed a day after it ended and not before, and
-    // not while an unfinished run names it.
+    // not while a run that is going names it. A run that waits keeps no
+    // row (C124(5)).
     let ended_at = cleaned.ended_at.unwrap();
     assert!(matches!(
         store.delete_ended_members(ended_at + 1, &janitor).await,
@@ -886,6 +939,11 @@ pub async fn a_member_is_seen_declared_gone_and_cleaned<S: Store>(store: &S) {
             .await
             .unwrap(),
         1
+    );
+    assert_eq!(
+        store.run(waiting.id).await.unwrap().unwrap().state,
+        RunState::Queued,
+        "the run that waits is still there, for any node to start"
     );
     assert_eq!(store.member(&beta.id).await.unwrap(), None);
     assert_eq!(store.members().await.unwrap().len(), 2);

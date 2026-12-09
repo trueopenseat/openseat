@@ -20,7 +20,8 @@ use openseat_dispatch::RunReservation;
 use openseat_exec::RunRef;
 use openseat_exec::set::{BackendState, Budget};
 use openseat_store::model::{
-    EndWrites, EndedRun, Firing, Millis, Output, Run, Space, SpaceKind, StrayUnit, Version,
+    Admitted, EndWrites, Ended, EndedRun, Firing, Millis, NodeId, Output, Run, RunGate, Space,
+    SpaceKind, StrayUnit, TakeGate, Taken, Version,
 };
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::LogStream;
@@ -47,15 +48,86 @@ use tokio::sync::{Notify, watch};
 /// How often a write that lost a race for a row is tried again.
 const CAS_ATTEMPTS: usize = 8;
 
+/// What a write as a run's holder answers when the run's row names
+/// another member (C83): nothing was written, and the run and what it
+/// left are not this member's to touch.
+fn not_this_members(id: RunId) -> Error {
+    Error::new(
+        ErrorCode::ConflictRevision,
+        format!("run `{id}` is held by another member of the cluster; nothing was written"),
+    )
+}
+
+/// The gate the store applies when a waiting run is taken (C84): the
+/// space's limit, and one run of each variant at a time unless runs
+/// overlap.
+fn take_gate(run: &Run, concurrency: Concurrency, per_space: u32) -> TakeGate {
+    match run.trigger {
+        // It belongs to its deployment, not to `concurrency`.
+        RunTrigger::Deploy | RunTrigger::Rollback => TakeGate {
+            per_space: None,
+            concurrency: Concurrency::Allow,
+        },
+        // An activation's refresh is not held by `concurrency`, only by
+        // the space's limit (C18).
+        RunTrigger::Refresh => TakeGate {
+            per_space: Some(per_space),
+            concurrency: Concurrency::Allow,
+        },
+        // `skip` and `queue`: one run of each variant at a time, and the
+        // space's runs together within `limits.runs_per_space`.
+        _ => TakeGate {
+            per_space: Some(per_space),
+            concurrency,
+        },
+    }
+}
+
 /// Whether `row` holds the end `sent`: the same state, reason and end
 /// time, which this process chose (C41).
 fn is_the_end_sent(row: &Run, sent: &Run) -> bool {
     row.state == sent.state && row.reason == sent.reason && row.finished_at == sent.finished_at
 }
 
+/// What the task that carries a run knows of itself (stage 5, C116(8),
+/// C124(9)): the member that held the run when the task began, as which
+/// alone it writes the run's end, its output's record and its
+/// publication; and the number of the member this process was then.
+#[derive(Clone)]
+struct Watcher {
+    holder: String,
+    generation: u64,
+    /// In [`Jobs::carried`] alone: the task is gone, and it left the
+    /// run unfinished because this process had become another member.
+    left: bool,
+    /// In [`Jobs::carried`] alone: the unit the run has now, kept here
+    /// for a stop when the store cannot be asked (C124(8)).
+    instance: Option<InstanceId>,
+}
+
+/// How long the taking back of an earlier member's runs waits, for each
+/// run, for the task that carried it to be gone. A run whose task takes
+/// longer is taken up again as soon as the task is gone, after the
+/// taking back has returned.
+const TAKE_BACK_WAIT: Duration = Duration::from_secs(5);
+
+/// How often the taking back of an earlier member's runs asks a store
+/// that does not answer.
+const TAKE_BACK_TRIES: u32 = 6;
+
+tokio::task_local! {
+    /// Set for the task that carries a run, and for no other.
+    static WATCHER: Watcher;
+}
+
 /// What this process keeps about runs. All of it can be made again from
 /// the database.
 pub(crate) struct Jobs {
+    /// Raised each time this process becomes another member (C124(9)).
+    /// The task of a run keeps the number of its spawn; once the number
+    /// is higher, the task stops as one of a Hub that let go of its
+    /// runs: it stops nothing, records nothing and removes nothing.
+    pub(crate) generation: std::sync::atomic::AtomicU64,
     /// Held while a request is admitted and while waiting runs are
     /// started, so that two requests cannot both find room for one.
     admit: tokio::sync::Mutex<()>,
@@ -67,6 +139,13 @@ pub(crate) struct Jobs {
     versions: Mutex<HashMap<RunId, Version>>,
     /// Runs a task of this process is watching.
     watched: Mutex<HashSet<RunId>>,
+    /// The task of each watched run: the member it carries the run for.
+    /// The entry of a task that stopped because this process became
+    /// another member stays, marked, until that member's runs are taken
+    /// back (stage 5, C129(1)).
+    carried: Mutex<HashMap<RunId, Watcher>>,
+    /// Woken each time a task that carried a run is gone.
+    left: Notify,
     /// The space whose run was started last, for taking turns.
     turn: Mutex<Option<SpaceId>>,
     started: AtomicBool,
@@ -138,17 +217,56 @@ impl Jobs {
     }
 
     /// Whether this process stopped looking after runs and schedules.
+    /// For the task of a run, also whether this process has become
+    /// another member since the task began (C124(9)): the run is then
+    /// not that task's to end.
     pub(crate) fn released(&self) -> bool {
         self.released.load(Ordering::SeqCst)
+            || WATCHER
+                .try_with(|watcher| watcher.generation != self.generation.load(Ordering::SeqCst))
+                .unwrap_or(false)
+    }
+
+    /// Whether the task that asks carries a run for a member that this
+    /// process no longer is (C124(9)).
+    fn superseded(&self) -> bool {
+        WATCHER
+            .try_with(|watcher| watcher.generation != self.generation.load(Ordering::SeqCst))
+            .unwrap_or(false)
+    }
+
+    /// The task that carried `id` with the number `generation` is gone.
+    /// With `unfinished`, it left the run to the taking back of its
+    /// member's runs, and its entry stays for that.
+    fn task_gone(&self, id: RunId, generation: u64, unfinished: bool) {
+        {
+            let mut carried = locked(&self.carried);
+            if carried
+                .get(&id)
+                .is_some_and(|task| task.generation == generation)
+            {
+                if unfinished {
+                    if let Some(task) = carried.get_mut(&id) {
+                        task.left = true;
+                    }
+                } else {
+                    carried.remove(&id);
+                }
+            }
+        }
+        self.left.notify_waiters();
     }
 
     pub fn new() -> Self {
         Self {
+            generation: std::sync::atomic::AtomicU64::new(0),
             admit: tokio::sync::Mutex::new(()),
             wake: Notify::new(),
             done: Mutex::new(HashMap::new()),
             versions: Mutex::new(HashMap::new()),
             watched: Mutex::new(HashSet::new()),
+            carried: Mutex::new(HashMap::new()),
+            left: Notify::new(),
             turn: Mutex::new(None),
             started: AtomicBool::new(false),
             released: AtomicBool::new(false),
@@ -659,6 +777,23 @@ impl<S: Store + 'static> Deployer<S> {
         self.inner.jobs.wake.notify_one();
     }
 
+    /// The member as which this task writes a run (C83): for the task
+    /// that carries a run, the member that held it when the task began;
+    /// else the member this process is now.
+    pub(crate) fn holder(&self) -> NodeId {
+        NodeId(
+            WATCHER
+                .try_with(|watcher| watcher.holder.clone())
+                .unwrap_or_else(|_| self.node_id()),
+        )
+    }
+
+    /// Whether a run that names the member `node` is on this process's
+    /// hands: the member it is now, or one it was before a rejoin.
+    fn of_this_process(&self, node: &str) -> bool {
+        node == self.node_id() || locked(&self.inner.earlier).iter().any(|was| was == node)
+    }
+
     /// Makes the run known to this process and returns what becomes
     /// true when it is over.
     pub(crate) fn track(&self, id: RunId) -> watch::Receiver<bool> {
@@ -704,6 +839,7 @@ impl<S: Store + 'static> Deployer<S> {
                 .then(|| object(version.params.defaults().to_json_value())),
             params_given: false,
             variant: String::new(),
+            has_deadline: false,
         }
     }
 
@@ -826,43 +962,9 @@ impl<S: Store + 'static> Deployer<S> {
             }
         };
 
+        // Held for the request's write: requests of this process go to
+        // the store one after the other.
         let admitted = inner.jobs.admit.lock().await;
-        let unfinished: Vec<Run> = inner
-            .store
-            .list_unfinished_runs()
-            .await?
-            .into_iter()
-            .filter(|run| run.space_id == space_id)
-            .collect();
-        if settings.concurrency == Concurrency::Skip
-            && let Some(active) = unfinished.iter().find(|run| run.variant == variant)
-        {
-            return Err(Error::new(
-                ErrorCode::RunAlreadyActive,
-                format!(
-                    "run `{}` of space `{}` is {}; wait for it, cancel it, or set \
-                     `[job] concurrency` to `queue` or `allow`",
-                    active.id,
-                    space.name,
-                    active.state.as_str()
-                ),
-            )
-            .with_detail(json!({ "run": active.id.to_string() })));
-        }
-        let waiting = unfinished
-            .iter()
-            .filter(|run| run.state == RunState::Queued)
-            .count();
-        if waiting >= usize::try_from(inner.config.runs.queue).unwrap_or(usize::MAX) {
-            return Err(Error::new(
-                ErrorCode::RunQueueFull,
-                format!(
-                    "{waiting} runs of space `{}` wait already, which is the server's limit \
-                     (`limits.run_queue`); try again when one has ended",
-                    space.name
-                ),
-            ));
-        }
         let mut run = self.new_run(&space, &version, trigger, user);
         run.scheduled_for = firing.map(|f| f.at);
         if !given.is_empty() {
@@ -875,16 +977,50 @@ impl<S: Store + 'static> Deployer<S> {
             run.params = Some(object(values.to_json_value()));
             run.variant.clone_from(&variant);
         }
-        match firing {
-            None => inner.store.insert_run(&run).await?,
+        // The store decides, over the space's unfinished runs and under
+        // the lock of its placement row, so that requests at several
+        // members cannot both find room for one (stage 5, C84). A firing
+        // passes the same gate in its own update (C124(3)).
+        let gate = RunGate {
+            concurrency: settings.concurrency,
+            queue: inner.config.runs.queue,
+        };
+        let answer = match firing {
+            None => inner.store.request_run(&run, gate).await?,
             Some(firing) => {
-                if !inner
+                match inner
                     .store
-                    .fire_schedule(space_id, firing, Some(&run), self.now())
+                    .fire_run(space_id, firing, &run, gate, self.now())
                     .await?
                 {
-                    return Ok(None);
+                    Some(answer) => answer,
+                    None => return Ok(None),
                 }
+            }
+        };
+        match answer {
+            Admitted::Yes => {}
+            Admitted::AlreadyActive(active, state) => {
+                return Err(Error::new(
+                    ErrorCode::RunAlreadyActive,
+                    format!(
+                        "run `{active}` of space `{}` is {}; wait for it, cancel it, or set \
+                         `[job] concurrency` to `queue` or `allow`",
+                        space.name,
+                        state.as_str()
+                    ),
+                )
+                .with_detail(json!({ "run": active.to_string() })));
+            }
+            Admitted::QueueFull(waiting) => {
+                return Err(Error::new(
+                    ErrorCode::RunQueueFull,
+                    format!(
+                        "{waiting} runs of space `{}` wait already, which is the server's \
+                         limit (`limits.run_queue`); try again when one has ended",
+                        space.name
+                    ),
+                ));
             }
         }
         let _ = self.track(run.id);
@@ -988,6 +1124,19 @@ impl<S: Store + 'static> Deployer<S> {
                 return Ok(run);
             }
             match done {
+                // Among several members another may carry the run, and
+                // its end is then seen in the row alone (C124(6)): a run
+                // that no task of this process carries is also read
+                // again after a moment.
+                Some(mut done)
+                    if !self.inner.config.one_member
+                        && !locked(&self.inner.jobs.watched).contains(&id) =>
+                {
+                    tokio::select! {
+                        _ = done.wait_for(|done| *done) => {}
+                        () = self.inner.clock.sleep(self.inner.config.runs.poll) => {}
+                    }
+                }
                 Some(mut done) => {
                     let _ = done.wait_for(|done| *done).await;
                 }
@@ -1065,8 +1214,14 @@ impl<S: Store + 'static> Deployer<S> {
                             // A Hub that let go of its runs stops none: the
                             // row says cancelled, and the next Hub stops the
                             // unit at its first look (C136(2)).
+                            //
+                            // Among several members the unit is stopped
+                            // by the one that holds the run, whose task
+                            // reads the mark at its next look (C124(9)):
+                            // the unit is not on this host.
                             if let Some(instance_id) = stored.instance_id.clone()
                                 && !inner.jobs.released()
+                                && self.of_this_process(&stored.node_id)
                             {
                                 let deployer = self.clone();
                                 let grace = inner.config.runs.stop_grace;
@@ -1182,6 +1337,13 @@ impl<S: Store + 'static> Deployer<S> {
     /// directories that cannot be removed, however many, do not keep a
     /// sweep from reaching the others.
     ///
+    /// Among several members each node sweeps what is its own (stage 5,
+    /// C118(9), C124): the directory of a run that is over is removed by
+    /// the member its row names, with the run's unit; once that member is
+    /// ended, by the node of its name in the same way, and by any other
+    /// node through the directory alone. A directory that no row names
+    /// stays unless the helper's file says its unit was started.
+    ///
     /// Call it at start, after [`Deployer::resume_runs`], and from time
     /// to time.
     pub async fn sweep_runs(&self) -> Result<SweepReport> {
@@ -1207,6 +1369,14 @@ impl<S: Store + 'static> Deployer<S> {
         let batch = inner.config.runs.sweep_batch;
         let mut stopped_at = None;
         let mut tried = None;
+        // Among several members each sweeps what is its own (stage 5,
+        // C118(9), C124): the members are read once for the sweep.
+        let me = self.node_id();
+        let members = if inner.config.one_member || found.is_empty() {
+            None
+        } else {
+            Some(inner.store.members().await?)
+        };
         for id in found {
             // A run this process looks after is removed by its task.
             if locked(&inner.jobs.watched).contains(&id) {
@@ -1215,6 +1385,44 @@ impl<S: Store + 'static> Deployer<S> {
             let row = inner.store.run(id).await?;
             if row.as_ref().is_some_and(|row| !row.state.is_terminal()) {
                 continue;
+            }
+            // Whose the directory is, among several members.
+            let mut on_this_host = true;
+            let mut started = None;
+            if let Some(members) = &members {
+                match &row {
+                    // A run that is over is removed by the member its row
+                    // names: only that node can ask its backend for the
+                    // unit. One of a member that is ended is removed by
+                    // the node of that name with its unit, and by any
+                    // other through the directory alone.
+                    Some(row) if row.node_id != me => {
+                        let mine = members
+                            .iter()
+                            .find(|(member, _)| member.id.as_str() == me)
+                            .map(|(member, _)| member.name.as_str());
+                        match members
+                            .iter()
+                            .find(|(member, _)| member.id.as_str() == row.node_id)
+                        {
+                            Some((holder, _)) if !holder.state.is_ended() => continue,
+                            Some((holder, _)) => on_this_host = Some(holder.name.as_str()) == mine,
+                            // A row that names no member that is known:
+                            // nobody else can be asked.
+                            None => on_this_host = false,
+                        }
+                    }
+                    Some(_) => {}
+                    // A directory that no row names is removed only when
+                    // the helper's file says that its unit was started:
+                    // what cannot be told to be nobody's stays (C119(1)).
+                    None => {
+                        started = openseat_exec::runs::started_instance(&inner.layout, id);
+                        if started.is_none() {
+                            continue;
+                        }
+                    }
+                }
             }
             if report.removed.len() >= batch || report.failed.len() >= batch {
                 report.postponed += 1;
@@ -1227,13 +1435,19 @@ impl<S: Store + 'static> Deployer<S> {
             // run with neither was never started, and any id will do.
             let instance_id = row
                 .and_then(|row| row.instance_id)
+                .or(started)
                 .or_else(|| openseat_exec::runs::started_instance(&inner.layout, id))
                 .unwrap_or_else(InstanceId::new);
             let target = RunRef {
                 run_id: id,
                 instance_id,
             };
-            let removed = match inner.backends.remove_left_run(&target).await {
+            let unit = if on_this_host {
+                inner.backends.remove_left_run(&target).await
+            } else {
+                Ok(())
+            };
+            let removed = match unit {
                 Ok(()) => openseat_exec::runs::remove_scratch(&inner.layout, id)
                     .map_err(|e| e.to_string()),
                 Err(error) => Err(error.message),
@@ -1305,10 +1519,32 @@ impl<S: Store + 'static> Deployer<S> {
         // another name are the janitor's (stage 5, C116(2)): this node
         // cannot see how they ended. The succession has moved the runs of
         // the member this node succeeded to its own id.
+        //
+        // The runs are read before the members (C129(2)): a member that
+        // joins between the two readings is then known when its runs
+        // are looked at. And whatever this reading says, the store moves
+        // no run from a member that lives.
+        let unfinished = inner.store.list_unfinished_runs().await?;
         let earlier = self.earlier_work().await?;
-        for run in inner.store.list_unfinished_runs().await? {
+        let me = NodeId(self.node_id());
+        for mut run in unfinished {
             if locked(&inner.jobs.watched).contains(&run.id) || !earlier.takes(&run.node_id) {
                 continue;
+            }
+            // A run is written by the member its row names and by no
+            // other (C83). One that an earlier member of this node left
+            // going, and that the succession did not move, is moved now,
+            // on the condition that its row still names that member; if
+            // it does not, the run is another's and is left alone.
+            if run.state == RunState::Running && run.node_id != me.0 {
+                let from = NodeId(run.node_id.clone());
+                if !inner.store.move_run(run.id, &from, &me).await? {
+                    continue;
+                }
+                match inner.store.run(run.id).await? {
+                    Some(moved) => run = moved,
+                    None => continue,
+                }
             }
             let _ = self.track(run.id);
             let of_deployment = matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
@@ -1318,65 +1554,510 @@ impl<S: Store + 'static> Deployer<S> {
                 continue;
             }
             match run.state {
-                RunState::Running => {
-                    // A run of a stopped backend is ended as the stop ends
-                    // it (C59), as the instances of that backend are at
-                    // adoption: its cancel may have failed at the stop, or
-                    // the Hub was down then. A state that cannot be read
-                    // fails the start, as a run list that cannot be read
-                    // does: read as "not stopped" it would let the run go
-                    // on on a stopped backend with nothing to say so.
-                    let on_backend = self.on_backend(&run).await.map_err(|e| {
-                        Error::new(
-                            e.code,
-                            format!(
-                                "whether the backend of run `{}` is stopped cannot be read: {}",
-                                run.id, e.message
-                            ),
-                        )
-                    })?;
-                    let (backend, memory) = match self.context(&run).await {
-                        Ok(context) => (
-                            budget_of(&context.version).to_owned(),
-                            context.settings.memory.as_bytes(),
-                        ),
-                        Err(_) => (String::new(), 0),
-                    };
-                    let reservation = inner.dispatcher.count_run(&backend, memory);
-                    self.watch(run.clone(), reservation, false);
-                    report.watched.push(run.id);
-                    match on_backend {
-                        OnBackend::Stopped(backend) => {
-                            self.cancel_on_stopped(&run, backend, &mut report).await;
-                        }
-                        OnBackend::Unknown(backend) => {
-                            tracing::warn!(
-                                run = %run.id,
-                                backend = %backend,
-                                "a run is going on a backend whose state is not known; it is \
-                                 watched, and cancelled only if the backend is found stopped"
-                            );
-                            locked(&inner.jobs.unknown).insert(
-                                run.id,
-                                Uncancelled {
-                                    space: run.space_id,
-                                    backend,
-                                    tries: 0,
-                                    error: String::new(),
-                                    at: self.now(),
-                                },
-                            );
-                            report.unknown.push(run.id);
-                        }
-                        OnBackend::Going => {}
-                    }
-                }
+                RunState::Running => self.take_up(&run, &mut report).await?,
                 _ => report.waiting += 1,
             }
         }
         self.abandon_runs(of_deployments, &mut report).await?;
         inner.jobs.wake.notify_one();
         Ok(report)
+    }
+
+    /// Takes back what the earlier member `from` of this node still runs
+    /// (C92, C100, C129(1)). Each run that is going and whose row names
+    /// `from` is moved to this member, on that condition; a run that was
+    /// moved is carried again by a new task, as a run found going at a
+    /// start is. A run that cannot be moved, because its row is over or
+    /// names another member, is stopped at once, what is left of it is
+    /// removed, and its row is not written.
+    ///
+    /// The tasks that carried runs for `from` in this process stop by
+    /// themselves when the process becomes another member
+    /// ([`Self::set_member`]); a run is carried again once its earlier
+    /// task is gone. Call it after [`Self::set_member`].
+    pub async fn take_back_member(&self, from: &str) -> crate::TakeBackReport {
+        let inner = &self.inner;
+        let mut report = crate::TakeBackReport::default();
+        let (earlier, me) = (NodeId(from.to_owned()), NodeId(self.node_id()));
+        if earlier == me {
+            return report;
+        }
+        // The runs that tasks of this process carried for that member.
+        // Each task stops by itself: it wrote as that member, which is
+        // ended (C116(8)).
+        let mut carried: HashSet<RunId> = locked(&inner.jobs.carried)
+            .iter()
+            .filter(|(_, task)| task.holder == from)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut rows = None;
+        for attempt in 0..TAKE_BACK_TRIES {
+            match inner.store.list_unfinished_runs().await {
+                Ok(read) => {
+                    rows = Some(read);
+                    break;
+                }
+                Err(e) if attempt + 1 == TAKE_BACK_TRIES => tracing::warn!(
+                    "the runs of the member `{from}` could not be read, and none was taken \
+                     back: {e}"
+                ),
+                Err(_) => tokio::time::sleep(crate::util::AFTER_UNAVAILABLE).await,
+            }
+        }
+        let Some(rows) = rows else {
+            return report;
+        };
+        let mut resumed = ResumeReport::default();
+        for run in rows {
+            if run.state != RunState::Running {
+                continue;
+            }
+            let was_carried = carried.remove(&run.id);
+            if run.node_id == me.0 {
+                // The join already moved it to this member (the
+                // succession): the run needs a task of this member.
+                if was_carried {
+                    self.carry_again(run.clone(), &mut resumed).await;
+                    report.kept.push(run.id);
+                }
+                continue;
+            }
+            if run.node_id != from {
+                if was_carried {
+                    self.stop_left(&run).await;
+                    report.stopped.push(run.id);
+                }
+                continue;
+            }
+            match self.move_to_me(&run, &earlier, &me).await {
+                Some(Some(moved)) => {
+                    self.carry_again(moved, &mut resumed).await;
+                    report.kept.push(run.id);
+                }
+                // The row no longer names that member or is over: the
+                // run is not this node's any more, and is stopped at
+                // once (C92). Its row is not written.
+                Some(None) => {
+                    self.stop_left(&run).await;
+                    report.stopped.push(run.id);
+                }
+                // The store did not say. The run is left as it is: its
+                // row still names the earlier member, whose runs are
+                // lost after the wait.
+                None => {}
+            }
+        }
+        // What a task of this process carried and no row says is going:
+        // lost, ended or removed while this node was away.
+        for id in carried {
+            match inner.store.run(id).await {
+                Ok(Some(row)) => {
+                    self.stop_left(&row).await;
+                    report.stopped.push(id);
+                }
+                Ok(None) => {
+                    self.forget_task(id).await;
+                    self.run_done(id);
+                }
+                Err(e) => tracing::warn!(
+                    run = %id,
+                    "a run that the member `{from}` carried could not be read, and is left as \
+                     it is: {e}"
+                ),
+            }
+        }
+        if !resumed.stopped.is_empty() || !resumed.uncancelled.is_empty() {
+            tracing::warn!(
+                stopped = resumed.stopped.len(),
+                uncancelled = resumed.uncancelled.len(),
+                "runs taken back from the member `{from}` are on a stopped backend"
+            );
+        }
+        inner.jobs.wake.notify_one();
+        report
+    }
+
+    /// Stops every run that a task of this process carries, and removes
+    /// what is left of each, without writing a row (C92, C116(8),
+    /// C124(8)): for a Hub whose join was refused after it was declared
+    /// gone. It is no member, so it can keep no run and write no end;
+    /// what it ran must not go on beside what another member may run
+    /// now. The tasks that carried the runs stop by themselves. Returns
+    /// the runs that were stopped.
+    pub async fn stop_carried_runs(&self) -> Vec<RunId> {
+        let inner = &self.inner;
+        // From now on every task of a run is one of a member that this
+        // process no longer is.
+        inner.jobs.generation.fetch_add(1, Ordering::SeqCst);
+        let carried: Vec<(RunId, Option<InstanceId>)> = locked(&inner.jobs.carried)
+            .iter()
+            .map(|(id, task)| (*id, task.instance.clone()))
+            .collect();
+        let mut stopped = Vec::with_capacity(carried.len());
+        for (id, instance) in carried {
+            let target = instance.map(|instance_id| RunRef {
+                run_id: id,
+                instance_id,
+            });
+            if let Some(target) = &target
+                && let Err(e) = inner.backends.stop_run(target, Duration::ZERO).await
+            {
+                tracing::warn!(
+                    run = %id,
+                    "a run of a Hub that may not rejoin could not be stopped: {}",
+                    e.message
+                );
+            }
+            stopped.push(id);
+            let deployer = self.clone();
+            tokio::spawn(async move {
+                deployer.forget_task(id).await;
+                if let Some(target) = target {
+                    let _ = deployer.inner.backends.finish_run(&target, false).await;
+                    deployer.remove_run(&target).await;
+                }
+                deployer.run_done(id);
+            });
+        }
+        stopped
+    }
+
+    /// Records a run that the ended member `member` left going as
+    /// `lost`, for the janitor, once the wait of §4 is over on both
+    /// clocks (C95, C118(6)). The end is written on the condition that
+    /// the row still names that member and is `running`: a run that was
+    /// taken back, or that its node ended meanwhile, is left as it is.
+    /// The run may still be going on its node, so it is never started
+    /// again by itself (`may_still_run`); the mail of a failed run is
+    /// written with the end. Returns whether this call ended the run.
+    ///
+    /// Call it inside [`openseat_store::under_lease`].
+    pub(crate) async fn lose_run(&self, row: &Run, member: &NodeId) -> Result<bool> {
+        let mut last = row.clone();
+        last.state = RunState::Lost;
+        last.reason = Some(ErrorCode::RunLost);
+        last.message = Some(
+            "the node that ran this run stopped answering and was declared gone. The run may \
+             still be going there, or may have ended with nothing to say how. It was not \
+             started again: look at what it changed, then start it again if that is safe"
+                .to_owned(),
+        );
+        last.exit_code = None;
+        last.updated_at = self.now();
+        last.finished_at = Some(last.updated_at);
+        let writes = EndWrites {
+            mail: if self.mail_on() {
+                crate::outbox::mail_kind(last.trigger, last.state)
+            } else {
+                None
+            },
+            retry: None,
+        };
+        let ended = match self.inner.store.end_run_as(&last, &writes, member).await {
+            Ok(Ended::Yes(ended)) => ended,
+            // Taken back or moved meanwhile.
+            Ok(Ended::NotMine) => return Ok(false),
+            // Changed meanwhile: the next pass reads it again.
+            Err(StoreError::Conflict) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        let stored = &ended.run;
+        tracing::warn!(
+            run = %stored.id,
+            member = %member.as_str(),
+            "a run of a member that was declared gone was recorded lost; it may still be going \
+             on that node"
+        );
+        self.event(
+            "run.lost",
+            stored.space_id,
+            None,
+            stored.reason,
+            json!({
+                "run": stored.id.to_string(),
+                "version": stored.version_number,
+                "attempt": stored.attempt,
+                "exit_code": stored.exit_code,
+                "message": stored.message,
+                "detail": "may_still_run",
+                "node": member.as_str(),
+            }),
+        );
+        self.run_done(stored.id);
+        if ended.unwritten > 0 {
+            self.outbox_full(stored, ended.unwritten).await;
+        }
+        self.inner.jobs.wake.notify_one();
+        Ok(true)
+    }
+
+    /// Ends a waiting run of a deployment or rollback whose member was
+    /// ended and cleaned (C124(5)): its version was in that process's
+    /// memory alone, so no other node can start it, and its deployment
+    /// was failed with the cleaning. Returns whether this call ended it.
+    ///
+    /// Call it inside [`openseat_store::under_lease`].
+    pub(crate) async fn end_stranded_run(&self, row: &Run, member: &NodeId) -> Result<bool> {
+        let mut last = row.clone();
+        last.state = RunState::Cancelled;
+        last.reason = Some(ErrorCode::RunCancelled);
+        last.message = Some(
+            "the node that ran the deployment this run belonged to was declared gone; deploy \
+             again"
+                .to_owned(),
+        );
+        last.updated_at = self.now();
+        last.finished_at = Some(last.updated_at);
+        let writes = EndWrites {
+            mail: None,
+            retry: None,
+        };
+        let ended = match self
+            .inner
+            .store
+            .end_run(&last, RunState::Queued, &writes)
+            .await
+        {
+            Ok(ended) => ended,
+            Err(StoreError::Conflict) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        let stored = &ended.run;
+        self.event(
+            "run.cancelled",
+            stored.space_id,
+            None,
+            stored.reason,
+            json!({
+                "run": stored.id.to_string(),
+                "version": stored.version_number,
+                "attempt": stored.attempt,
+                "exit_code": stored.exit_code,
+                "message": stored.message,
+                "node": member.as_str(),
+            }),
+        );
+        self.run_done(stored.id);
+        self.inner.jobs.wake.notify_one();
+        Ok(true)
+    }
+
+    /// Moves a run that is going from the member `from` to this member
+    /// (C83). `Some(Some(row))` with the stored row when it was moved,
+    /// `Some(None)` when its row no longer names `from` or is over,
+    /// `None` when the store did not say.
+    async fn move_to_me(&self, run: &Run, from: &NodeId, me: &NodeId) -> Option<Option<Run>> {
+        let store = &self.inner.store;
+        for _ in 0..TAKE_BACK_TRIES {
+            match store.move_run(run.id, from, me).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    // A move whose answer was lost was made (C41).
+                    match store.run(run.id).await {
+                        Ok(Some(row)) if row.state == RunState::Running && row.node_id == me.0 => {
+                            return Some(Some(row));
+                        }
+                        Ok(_) => return Some(None),
+                        Err(_) => {
+                            tokio::time::sleep(crate::util::AFTER_UNAVAILABLE).await;
+                            continue;
+                        }
+                    }
+                }
+                Err(_) => {
+                    tokio::time::sleep(crate::util::AFTER_UNAVAILABLE).await;
+                    continue;
+                }
+            }
+            match store.run(run.id).await {
+                Ok(Some(row)) if row.state == RunState::Running && row.node_id == me.0 => {
+                    return Some(Some(row));
+                }
+                Ok(_) => return Some(None),
+                Err(_) => tokio::time::sleep(crate::util::AFTER_UNAVAILABLE).await,
+            }
+        }
+        tracing::warn!(
+            run = %run.id,
+            "a run of the member `{from}` could not be moved to this member now: the store \
+             did not answer"
+        );
+        None
+    }
+
+    /// Waits until the task that carried `id` for an earlier member is
+    /// gone, and forgets it.
+    async fn forget_task(&self, id: RunId) {
+        let jobs = &self.inner.jobs;
+        loop {
+            let left = jobs.left.notified();
+            tokio::pin!(left);
+            left.as_mut().enable();
+            {
+                let mut carried = locked(&jobs.carried);
+                let current = jobs.generation.load(Ordering::SeqCst);
+                match carried.get(&id) {
+                    Some(task) if task.left => {
+                        carried.remove(&id);
+                        return;
+                    }
+                    // No task, or one of the member this process is now.
+                    Some(task) if task.generation == current => return,
+                    None => return,
+                    Some(_) => {}
+                }
+            }
+            left.await;
+        }
+    }
+
+    /// Carries a run again that was taken back for this member: once
+    /// the task of the earlier member is gone, a new task watches the
+    /// run, as at a start. A run of a deployment or rollback is ended,
+    /// as at a start: its deployment was ended with the earlier member.
+    async fn carry_again(&self, run: Run, report: &mut ResumeReport) {
+        if tokio::time::timeout(TAKE_BACK_WAIT, self.forget_task(run.id))
+            .await
+            .is_err()
+        {
+            let deployer = self.clone();
+            tokio::spawn(async move {
+                deployer.forget_task(run.id).await;
+                deployer.carry_now(run, &mut ResumeReport::default()).await;
+            });
+            return;
+        }
+        self.carry_now(run, report).await;
+    }
+
+    async fn carry_now(&self, run: Run, report: &mut ResumeReport) {
+        if matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback) {
+            let id = run.id;
+            if let Err(e) = self.abandon_runs(vec![run], report).await {
+                tracing::warn!(
+                    run = %id,
+                    "the run of a deployment that ended with its member could not be ended \
+                     now: {}",
+                    e.message
+                );
+            }
+            return;
+        }
+        if let Err(e) = self.take_up(&run, report).await {
+            // The run is watched all the same: nothing else would end it.
+            tracing::warn!(run = %run.id, "{}", e.message);
+            self.watch_again(&run).await;
+        }
+    }
+
+    /// Stops at once a run that this node ran for an earlier member and
+    /// cannot keep (C92), and removes what is left of it once the task
+    /// that carried it is gone. The run's row is not written: it is
+    /// another member's, or over.
+    async fn stop_left(&self, run: &Run) {
+        let inner = &self.inner;
+        tracing::warn!(
+            run = %run.id,
+            "a run that an earlier member of this node ran is not this node's any more: it is \
+             stopped, and its record is left as it is"
+        );
+        let target = run.instance_id.clone().map(|instance_id| RunRef {
+            run_id: run.id,
+            instance_id,
+        });
+        if let Some(target) = &target {
+            if inner
+                .backends
+                .stop_run(target, Duration::ZERO)
+                .await
+                .is_err()
+            {
+                let timeout = self
+                    .context(run)
+                    .await
+                    .ok()
+                    .map(|context| context.settings.run_timeout.as_std());
+                self.stray(run, target, timeout, false).await;
+            }
+            let _ = inner.backends.finish_run(target, false).await;
+        }
+        let (deployer, id) = (self.clone(), run.id);
+        tokio::spawn(async move {
+            deployer.forget_task(id).await;
+            if let Some(target) = target {
+                deployer.remove_run(&target).await;
+            }
+            // Those who wait for the run here read its row again.
+            deployer.run_done(id);
+        });
+    }
+
+    /// Takes up a run that is going and that no task of this process
+    /// carries: it is watched again, wherever it has got to.
+    ///
+    /// A run of a stopped backend is ended as the stop ends it (C59),
+    /// as the instances of that backend are at adoption. A state that
+    /// cannot be read is an error, and the run is not watched.
+    async fn take_up(&self, run: &Run, report: &mut ResumeReport) -> Result<()> {
+        let inner = &self.inner;
+        // A run of a stopped backend is ended as the stop ends
+        // it (C59), as the instances of that backend are at
+        // adoption: its cancel may have failed at the stop, or
+        // the Hub was down then. A state that cannot be read
+        // fails the start, as a run list that cannot be read
+        // does: read as "not stopped" it would let the run go
+        // on on a stopped backend with nothing to say so.
+        let on_backend = self.on_backend(run).await.map_err(|e| {
+            Error::new(
+                e.code,
+                format!(
+                    "whether the backend of run `{}` is stopped cannot be read: {}",
+                    run.id, e.message
+                ),
+            )
+        })?;
+        self.watch_again(run).await;
+        report.watched.push(run.id);
+        match on_backend {
+            OnBackend::Stopped(backend) => {
+                self.cancel_on_stopped(run, backend, report).await;
+            }
+            OnBackend::Unknown(backend) => {
+                tracing::warn!(
+                    run = %run.id,
+                    backend = %backend,
+                    "a run is going on a backend whose state is not known; it is \
+                     watched, and cancelled only if the backend is found stopped"
+                );
+                locked(&inner.jobs.unknown).insert(
+                    run.id,
+                    Uncancelled {
+                        space: run.space_id,
+                        backend,
+                        tries: 0,
+                        error: String::new(),
+                        at: self.now(),
+                    },
+                );
+                report.unknown.push(run.id);
+            }
+            OnBackend::Going => {}
+        }
+        Ok(())
+    }
+
+    /// Starts a task that carries a run that is going, counted against
+    /// the limits of its backend.
+    async fn watch_again(&self, run: &Run) {
+        let (backend, memory) = match self.context(run).await {
+            Ok(context) => (
+                budget_of(&context.version).to_owned(),
+                context.settings.memory.as_bytes(),
+            ),
+            Err(_) => (String::new(), 0),
+        };
+        let reservation = self.inner.dispatcher.count_run(&backend, memory);
+        self.watch(run.clone(), reservation, false);
     }
 
     /// Ends the runs of deployments that the Hub before this one was
@@ -1641,6 +2322,32 @@ impl<S: Store + 'static> Deployer<S> {
         said
     }
 
+    /// Among several members a run that was asked for here may be
+    /// carried, and ended, by another: its end is then in the row alone
+    /// (C124(6)). Those who wait for such a run here are woken once the
+    /// row says that it is over, and the run is forgotten.
+    async fn forget_runs_over_elsewhere(&self, unfinished: &[Run]) {
+        let jobs = &self.inner.jobs;
+        let known: Vec<RunId> = {
+            let watched = locked(&jobs.watched);
+            locked(&jobs.done)
+                .keys()
+                .filter(|id| !watched.contains(*id))
+                .filter(|id| !unfinished.iter().any(|run| run.id == **id))
+                .copied()
+                .collect()
+        };
+        for id in known {
+            // Read again: a run stored after the list was read is not
+            // over, and stays known.
+            if matches!(self.inner.store.run(id).await, Ok(Some(row)) if row.state.is_terminal())
+                && !locked(&jobs.watched).contains(&id)
+            {
+                self.run_done(id);
+            }
+        }
+    }
+
     /// One pass of the scheduler: starts waiting runs while the limits
     /// allow, one space after the other.
     pub(crate) async fn schedule(&self) {
@@ -1653,11 +2360,23 @@ impl<S: Store + 'static> Deployer<S> {
         let Ok(unfinished) = inner.store.list_unfinished_runs().await else {
             return;
         };
+        if !inner.config.one_member {
+            self.forget_runs_over_elsewhere(&unfinished).await;
+        }
         let limits = inner.config.runs;
         let now = self.now();
+        // The member this pass takes runs as, and the number its tasks
+        // carry: read together, so that a task whose run was taken for
+        // a member that this process no longer is stops as that
+        // member's tasks do.
+        let generation = inner.jobs.generation.load(Ordering::SeqCst);
+        let me = NodeId(self.node_id());
+        // `limits.concurrent_runs` is a limit of each node (stage 5):
+        // it counts the runs this process holds, not those of other
+        // members.
         let mut total = unfinished
             .iter()
-            .filter(|run| run.state == RunState::Running)
+            .filter(|run| run.state == RunState::Running && self.of_this_process(&run.node_id))
             .count();
         let mut going: HashMap<SpaceId, usize> = HashMap::new();
         // Runs going of each variant; `concurrency` applies to each.
@@ -1674,6 +2393,18 @@ impl<S: Store + 'static> Deployer<S> {
             .filter(|run| run.state == RunState::Queued)
             .filter(|run| run.not_before.is_none_or(|at| at <= now))
             .collect();
+        // The run of a deployment is taken by the node that builds it:
+        // its version is in that process's memory alone until it is
+        // made active (stage 5, C102, C124(5)). One that another member
+        // asked for is that member's to start or to end.
+        {
+            let versions = locked(&inner.jobs.versions);
+            waiting.retain(|run| {
+                !matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
+                    || run.node_id == me.0
+                    || versions.contains_key(&run.id)
+            });
+        }
         // A run said held that no longer waits is forgotten, unless it
         // is the test of the refusal now and may wait again (C149(1));
         // and so is every run whose backend no longer refuses (C150(2)).
@@ -1829,18 +2560,12 @@ impl<S: Store + 'static> Deployer<S> {
                         .copied()
                         .unwrap_or(0);
                     let per_space = usize::try_from(limits.per_space).unwrap_or(usize::MAX);
-                    let room = match run.trigger {
-                        // It belongs to its deployment, not to `concurrency`.
-                        RunTrigger::Deploy | RunTrigger::Rollback => true,
-                        // An activation's refresh is not held by
-                        // `concurrency`, only by the space's limit (C18).
-                        RunTrigger::Refresh => here < per_space,
-                        _ if context.settings.concurrency == Concurrency::Allow => here < per_space,
-                        // `skip` and `queue`: one run of each variant at a
-                        // time, and the space's runs together within
-                        // `limits.runs_per_space`.
-                        _ => of_variant == 0 && here < per_space,
-                    };
+                    // What this pass read chooses the run; the store
+                    // decides again when the run is taken, under the
+                    // lock of the space's placement row (C84).
+                    let gate = take_gate(run, context.settings.concurrency, limits.per_space);
+                    let room = gate.per_space.is_none_or(|_| here < per_space)
+                        && (gate.concurrency == Concurrency::Allow || of_variant == 0);
                     // A version recorded on no backend (a row of an upgraded
                     // installation that is not assigned yet) starts nowhere:
                     // its run waits, queued, until the version has one. It
@@ -1942,7 +2667,29 @@ impl<S: Store + 'static> Deployer<S> {
                 next.started_at = Some(next.updated_at);
                 next.instance_id = Some(InstanceId::new());
                 next.time_limit = Some(millis(context.settings.run_timeout.as_std()));
-                match inner.store.update_run(&next, RunState::Queued).await {
+                let gate = take_gate(&run, context.settings.concurrency, limits.per_space);
+                // No run has a deadline yet: piece 5.2d2 brings it.
+                let mut answer = inner.store.take_run(&next, &me, gate, false).await;
+                if answer.is_err() {
+                    // The take may have been made and its answer lost
+                    // (C41). Asked again as it was, the store answers a
+                    // take that was made with the stored row (C129(3)):
+                    // else the run were going with no task to carry it.
+                    answer = inner.store.take_run(&next, &me, gate, false).await;
+                }
+                let taken = match answer {
+                    Ok(Taken::Yes(stored)) => Ok(stored),
+                    Ok(Taken::NotQueued) => Err(()),
+                    // Another member took a run of the space meanwhile,
+                    // or holds the space: its runs wait for a later
+                    // pass, the oldest first as ever.
+                    Ok(Taken::NoRoom | Taken::HeldBy(_)) => {
+                        waiting.retain(|run| run.space_id != space);
+                        Err(())
+                    }
+                    Err(_) => Err(()),
+                };
+                match taken {
                     Ok(stored) => {
                         if let Some(on) = test_of {
                             tracing::info!(
@@ -1963,6 +2710,9 @@ impl<S: Store + 'static> Deployer<S> {
                         // more to remove what an earlier start of it
                         // left (C152(3)).
                         if !locked(&inner.jobs.earlier).contains_key(&stored.id) {
+                            // Which node started a run is in no record:
+                            // its log says it.
+                            tracing::info!(run = %stored.id, %space, "this node starts a run");
                             self.event(
                                 "run.started",
                                 space,
@@ -1971,10 +2721,10 @@ impl<S: Store + 'static> Deployer<S> {
                                 json!({ "run": stored.id.to_string(), "attempt": stored.attempt }),
                             );
                         }
-                        self.watch(stored, reservation, true);
+                        self.watch_as(stored, reservation, true, generation);
                     }
-                    // Cancelled just now.
-                    Err(_) => started = true,
+                    // Cancelled just now, or taken by another member.
+                    Err(()) => started = true,
                 }
             }
             if !started {
@@ -2001,22 +2751,38 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// Starts the task that carries one run to its end.
     ///
-    /// The task follows the member's handle: after a rejoin it ends a run
-    /// whose row names the earlier member through the new member's
-    /// handle. No other member can have taken such a run yet, so nothing
-    /// goes wrong by it. Piece 5.2d1, with which a run can be lost to
-    /// another member, pins the task's handle here, at its spawn, so that
-    /// a run is never written by a member that its row does not name
-    /// (C116(8)).
+    /// The task is the work of the member that holds the run: its store
+    /// handle is pinned at its spawn (C116(8), C96), and it writes the
+    /// run's end, its output's record and its publication as that member
+    /// alone, so that a run is never written by a member that its row
+    /// does not name (C83). After a rejoin the task commits nothing: it
+    /// stops as the task of a Hub that let go of its runs (C124(9)).
     fn watch(&self, run: Run, reservation: RunReservation, fresh: bool) {
+        let generation = self.inner.jobs.generation.load(Ordering::SeqCst);
+        self.watch_as(run, reservation, fresh, generation);
+    }
+
+    /// [`Self::watch`] for a run that was taken while this process's
+    /// tasks carried the number `generation`.
+    fn watch_as(&self, run: Run, reservation: RunReservation, fresh: bool, generation: u64) {
         locked(&self.inner.jobs.watched).insert(run.id);
         let _ = self.track(run.id);
         let deployer = self.clone();
-        tokio::spawn(async move {
+        let watcher = Watcher {
+            holder: run.node_id.clone(),
+            generation,
+            left: false,
+            instance: run.instance_id.clone(),
+        };
+        locked(&self.inner.jobs.carried).insert(run.id, watcher.clone());
+        let generation = watcher.generation;
+        tokio::spawn(WATCHER.scope(watcher.clone(), async move {
             let id = run.id;
             let worker = {
                 let deployer = deployer.clone();
-                tokio::spawn(async move { deployer.carry(run, fresh).await })
+                tokio::spawn(openseat_store::pin_task(
+                    WATCHER.scope(watcher, async move { deployer.carry(run, fresh).await }),
+                ))
             };
             let carried = worker.await;
             // The run waits again (C149(1), C149(2)): it is not over, and
@@ -2025,11 +2791,12 @@ impl<S: Store + 'static> Deployer<S> {
             // now: a later start of the run may be under way (C150(1)).
             if matches!(carried, Ok(Carried::WaitsAgain)) {
                 drop(reservation);
+                deployer.inner.jobs.task_gone(id, generation, false);
                 deployer.inner.jobs.wake.notify_one();
                 return;
             }
             locked(&deployer.inner.jobs.testing).remove(&id);
-            if carried.is_err() {
+            if carried.is_err() && !deployer.inner.jobs.released() {
                 // The task broke off. The run must still end, or its
                 // space could wait for it for ever.
                 let _ = deployer
@@ -2044,8 +2811,17 @@ impl<S: Store + 'static> Deployer<S> {
             }
             drop(reservation);
             locked(&deployer.inner.jobs.watched).remove(&id);
+            // This process became another member while the task carried
+            // the run (C124(9)): the run is not over. It is taken back
+            // for the new member and carried by a new task, or stopped
+            // (C129(1)), and those who wait for its end go on waiting.
+            if deployer.inner.jobs.superseded() {
+                deployer.inner.jobs.task_gone(id, generation, true);
+                return;
+            }
+            deployer.inner.jobs.task_gone(id, generation, false);
             deployer.run_done(id);
-        });
+        }));
     }
 
     /// Whether the run's row says that it was cancelled.
@@ -2078,7 +2854,13 @@ impl<S: Store + 'static> Deployer<S> {
             back.instance_id = None;
             back.time_limit = None;
             back.not_before = not_before;
-            match inner.store.update_run(&back, RunState::Running).await {
+            // Written as the run's holder (C129(4)): a run that was moved
+            // or taken back meanwhile is not this task's to put back.
+            match inner
+                .store
+                .update_run_as(&back, RunState::Running, &self.holder())
+                .await
+            {
                 Ok(_) => return true,
                 Err(StoreError::Conflict) => {}
                 Err(_) => return false,
@@ -2100,8 +2882,19 @@ impl<S: Store + 'static> Deployer<S> {
             let mut next = row;
             next.updated_at = self.now();
             next.instance_id = Some(InstanceId::new());
-            match self.inner.store.update_run(&next, RunState::Running).await {
-                Ok(stored) => return Some(stored),
+            // As the run's holder (C129(4)).
+            match self
+                .inner
+                .store
+                .update_run_as(&next, RunState::Running, &self.holder())
+                .await
+            {
+                Ok(stored) => {
+                    if let Some(task) = locked(&self.inner.jobs.carried).get_mut(&stored.id) {
+                        task.instance.clone_from(&stored.instance_id);
+                    }
+                    return Some(stored);
+                }
                 Err(StoreError::Conflict) => {}
                 Err(_) => return None,
             }
@@ -3437,6 +4230,12 @@ impl<S: Store + 'static> Deployer<S> {
                 // A row that cannot be read ends the loop with the run's
                 // failure to be recorded, not a loop for ever (C56(7)).
                 Err(e) if e.is_corrupt() => return Err(e.into()),
+                // The task of a member that this process no longer is
+                // asks in vain for ever: its handle is refused. The run
+                // is the new member's to end (C129(1)).
+                Err(StoreError::Unavailable(_)) if inner.jobs.superseded() => {
+                    return Err(not_this_members(id));
+                }
                 Err(StoreError::Unavailable(_)) => {
                     tokio::time::sleep(crate::util::AFTER_UNAVAILABLE).await;
                     continue;
@@ -3477,7 +4276,25 @@ impl<S: Store + 'static> Deployer<S> {
                 },
                 retry: will_retry(&last, &ending, retries).then(|| self.retry_of(&last)),
             };
-            match inner.store.end_run(&last, row.state, &writes).await {
+            // A run that is going is ended by the member its row names
+            // and by no other (C83). A run that waits has no holder.
+            let ended = if row.state == RunState::Running {
+                match inner.store.end_run_as(&last, &writes, &self.holder()).await {
+                    Ok(Ended::Yes(ended)) => Ok(ended),
+                    Ok(Ended::NotMine) => {
+                        tracing::warn!(
+                            run = %id,
+                            holder = %row.node_id,
+                            "the end of a run was not stored: another member holds the run"
+                        );
+                        return Err(not_this_members(id));
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                inner.store.end_run(&last, row.state, &writes).await
+            };
+            match ended {
                 Ok(ended) => {
                     let stored = &ended.run;
                     // A lost run has several causes; its message says which.
@@ -3524,6 +4341,10 @@ impl<S: Store + 'static> Deployer<S> {
                     return Ok(Some(ended));
                 }
                 Err(StoreError::Conflict) => conflicts += 1,
+                // As above: an earlier member's task does not ask again.
+                Err(StoreError::Unavailable(_)) if inner.jobs.superseded() => {
+                    return Err(not_this_members(id));
+                }
                 // The outcome is unknown: read the row again in a while,
                 // as long as this process runs (C41).
                 Err(StoreError::Unavailable(_)) => {
@@ -3628,6 +4449,7 @@ impl<S: Store + 'static> Deployer<S> {
             time_limit: None,
             // A retry is a run of its own, not the firing's.
             scheduled_for: None,
+            has_deadline: false,
             ..last.clone()
         }
     }

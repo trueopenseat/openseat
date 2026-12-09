@@ -10094,3 +10094,547 @@ only change of behaviour is the refusal below.
   keys of an error's detail; `file://` with a host name before the
   path; the busy answer's original is logged at level info only.
 
+
+### Stage 5, piece 5.2b1b: the shared directory, second round (C117, C123)
+
+- Published output is served through the guarded threads. While the
+  data directory does not answer, a request for a space's output gets
+  `503` with `Retry-After` and the code `node.filesystem` within about
+  5 s, and a read that is not answered in the middle of a file ends the
+  response. No new error code.
+- Logs. A reader of an instance's, a build's or a run's log opens the
+  file again for each look, its directory first, in guarded calls. On
+  PostgreSQL each Hub syncs once a second the logs that are written on
+  its node (`logs::Syncer` in `openseat-exec`), so that a run's log can
+  be followed through another node. Rotation and the Hub's own lines in
+  a log are guarded calls.
+- The deployer stores, measures and removes an output, puts a bundle in
+  place and reads a deployment's log in guarded threads. A line of a
+  deployment's log is one guarded call; after a write that was not
+  answered the file is left alone for 10 s, so a deployment is held
+  once and not at each line.
+- The record of a finished environment is opened from the directory
+  that holds the environment, in one guarded call.
+- The helper puts a space's data in place without the rename that
+  refuses to replace, where the file system does not know it
+  (`files::place_new`): it opens the target's directory, sees that the
+  name is free and renames; a file is placed by a hard link. A target
+  that holds something is an error and nothing is removed.
+- The helper's protocol is version 5. It adds `probe_shared`, the trial
+  as root on the data directory: in a directory of its own under
+  `probes/` the helper makes a directory, gives it to a space's user
+  and to an id without an account, writes into it again, takes it back,
+  and puts a tree and a file in place both ways. On PostgreSQL a Hub
+  with a `systemd` backend asks for it before it becomes active and is
+  refused with `node.filesystem` (check `root is root`) when it fails;
+  `openseat-hub check` asks for it too. An older helper does not know
+  it: the trial is then "not tried", a warning that says to upgrade the
+  helper together with the Hub. Every older operation is sent in the
+  version that has it. The kind `systemd` now gives `helper protocol 5`
+  as its version.
+- What the review of the first round found (C123):
+  1. A node that no member has seen for 60 s, while another member's
+     directory answers, ends its start with `node.filesystem`; its row
+     stays `joining`. Before, it waited without end.
+  2. A Hub that rejoins makes the checks of its data directory again
+     and waits for them, asking every 5 s for up to an hour; it is not
+     ended for a directory that does not answer.
+  3. A guarded call is answered by the guarded threads alone: no thread
+     of the runtime waits for it.
+  4. The trial of a stuck node is a small write with a sync, to
+     `members/<id>.try`, not a read.
+  5. An abandoned call's work, its answer and its open files are
+     dropped by a guarded thread, outside the pool's lock.
+  6. The test that reads the source for a guarded call under a lock
+     sees a guard held in the value of an `if let`, `while let`,
+     `match` or `for`. The harness reads which node started a run, and
+     shows the bound of sixteen threads on a Hub under more requests
+     than that.
+  7. `fuse.ceph` is no longer taken for a tried file system; an unknown
+     FUSE file system gets the warning "not tried"; a member that
+     cannot read a joining member's file says so once.
+- Tests: the pool's awaited calls and what is dropped where; the trial
+  and `place_new` in the helper (as root); `tests/output_stuck.rs`
+  (proxy) and `tests/log_stuck.rs` (deployer), each a program of its own
+  with a pool that stands still; the syncer; a test that reads the
+  source of the converted files and fails on a call on a file outside a
+  guarded call, and names what it does not cover. In
+  `tests/cluster_storage.rs`: output `503` within 6 s, the balancer
+  sends a stuck node no new browser and keeps its own, sixteen guarded
+  threads under load and two minutes later, which node started a run,
+  a run's line read through another node within 3 s.
+- Tests changed because what they stated is no longer true:
+  `a_node_on_a_copy_of_the_data_directory_stays_joining_and_is_active_on_the_real_one`
+  expected the node to wait without end; it now ends after 60 s with
+  its row `joining`. Two assertions of the helper's protocol version
+  (`PROTOCOL_VERSION == 4` in `openseat-types`, `helper protocol 4` in
+  the `systemd` kind's tests) state 5.
+- Not in this round: the trees of builds, runs and instances and the
+  unpacking of an upload through the guarded threads (5.2b2); requests
+  to a running instance while a directory stands still, and an
+  instance's line read through another node, which need a service on a
+  chosen node (5.2c); `/serving` (5.2e1); the line on a real NFS mount,
+  run by hand.
+
+### Stage 5, piece 5.2d1, round a: the gate of a space's runs, and a run's holder (C124)
+
+The first of two rounds of piece 5.2d1. With one member, and on
+SQLite, every answer is the one of before: `tests/jobs.rs` passes
+unchanged.
+
+- Migration 22, `0022_run_holder.sql`, on both databases: the column
+  `has_deadline` of `runs`, false for every run there is. A take of a
+  run writes it; nothing reads it yet (round b does).
+- The store decides a request for a run, in one transaction under the
+  guard of the space's placement row. New methods, each on both
+  databases, with their kinds, conformance cases and pins:
+  `request_run` (the answers of `skip`, `queue` and `allow`, and the
+  queue's bound), `fire_run` (the same gate for a schedule's firing,
+  asked before the firing is written), `take_run` (a waiting run
+  becomes `running` and names the member that took it, if the space
+  has room and is not held by another member), `move_run`,
+  `end_run_as`, `insert_output_as` and `publish_output_as` (written
+  only while the run's row names the member that writes).
+- A space's row of `space_placement` is deleted with the space.
+- The deployer asks the store: `enqueue_run_with` through
+  `request_run` or `fire_run`; the scheduler takes a waiting run with
+  `take_run`, so `limits.runs_per_space` and `skip` hold across
+  members. `limits.concurrent_runs` counts the runs of this process: it
+  is a limit of each node.
+- The end of a running run, its mail rows, its retry, its output's
+  record and the publication are written as the run's holder. A
+  member that is no longer the holder writes nothing, logs a warning
+  and leaves the output's tree where it is.
+- A run's watcher belongs to the member that started it: its work is
+  pinned to that member's fence, and after a rejoin in the same
+  process the watcher of the earlier member stops and commits nothing
+  (C116(8)).
+- A start that resumes the runs of its node's earlier rows moves each
+  to its new member (`move_run`) before it watches it.
+- `wait_run` reads the database for a run that another member watches,
+  and `cancel_run` stops the unit only where the run is this
+  process's.
+- Not in this round (round b): the take-back of a member's runs after
+  a rejoin in the same process (`take_back_member` still moves
+  nothing, so such a run stays `running` under its earlier member
+  until the Hub starts again), the runs of a member that is gone, and
+  the sweep for each member.
+- Tests: the store's conformance cases of the gate, the take, the
+  holder's writes and a held space, and a race of many members, on
+  both databases; three races on the placement row on PostgreSQL; the
+  deployer's `tests/cluster_runs.rs` (two deployers on one database);
+  the Hub's `tests/cluster_runs.rs` (line H1: thirty requests across
+  three nodes that run one run each at a time, so that only the
+  space's limit keeps them at two), which the `cluster` job runs.
+
+### Stage 5, C125: the janitor's heartbeats by time; one writer for the end of a deployment
+
+- The janitor's own heartbeats are judged by the time they cover
+  (C125(1)). The membership counted heartbeats that were each answered
+  in time and did not see a gap between them. Two nodes that were
+  paused together for longer than `cluster.node_timeout` woke, the
+  janitor's next heartbeat was on time, and it could declare the other,
+  living node before that node's first heartbeat arrived. Six
+  heartbeats also span 25 seconds, not 30. `janitor::OwnBeats` keeps
+  when the first and the last heartbeat of an unbroken row were sent
+  and how many they are. A heartbeat that was not written, or one sent
+  more than two beats (10 s) after the one before, begins the row
+  again. The janitor judges when the row spans the node timeout, has
+  six heartbeats, and its last one is at most two beats old.
+  `janitor::beats_needed` and the membership's count are gone.
+- One writer for the end of a deployment (C125(2)). The janitor wrote
+  the event and the failed try of each deployment a cleaning failed,
+  asked only the log, and knew what it had failed only within one
+  pass. The end is now written by `write_end` alone, for a start and
+  for the janitor.
+  - The event `deployment.failed` or `deployment.succeeded` of such an
+    end is stored under an id made from the deployment and the time
+    its row was ended (`EventId::of_end`). It is written to the store
+    with an answer, not put on the queue of events. The database holds
+    it once, whoever writes it and however often, and every node can
+    ask whether it is there. This is the fact every node reads.
+  - The two parts of an end are asked by themselves: the event of the
+    database, the result of the log's file. A writer that finds the
+    event stored writes only the log. The failed try of a followed
+    commit comes before the event, so that a writer cut between the
+    two repeats the try.
+  - The janitor asks the rows for what a cleaning failed (the store's
+    new `interrupted_deployments_of`) for every ended, cleaned member,
+    at each new holder and again after a minute while an end could not
+    be written. A janitor killed after its cleaning committed leaves
+    nothing unwritten.
+  - Where the log is: the janitor writes the log only where the file
+    is in its own node's log directory, and makes no file. Without a
+    shared data directory it writes the event and the failed try, and
+    the node that drove the deployment writes the failed phase and the
+    result into its log at its next start, with no second event.
+  - It writes the failed phase's line and removes what a cut-off
+    resolution left, as the one writer does.
+  - Changed for an owner: an end repeated after its event was stored
+    has no second event. `written_late` is in the detail of an event
+    that could not be stored at the first try. The event stands in the
+    list of events at the time the deployment was ended.
+- Tests (C125(3)). Unit tests with a clock the test moves: two nodes
+  paused together declare nobody until the window is covered again;
+  the span, not the count. `tests/janitor.rs`: the end with the log
+  and without it, with the other node's next start; a janitor killed
+  after its cleaning; an end that could not be written; a pass that
+  stops midway; a declaration with a lease that is not held, tried with
+  the heartbeat that is in the database; a heartbeat before every pass
+  of a test that waits out a short timeout. `tests/retention.rs`: a
+  clean-up that loses its lease stops between two parts
+  (`Deployer::hold_retention` is for this test only).
+  `tests/cluster_members.rs`: the declaration is timed in the database
+  from the node's last heartbeat; the deployment that is failed has a
+  log without a result, and gets one event and its result; the
+  deployment after a rejoin goes through the node that rejoined; the
+  bound of the rejoin is 30 s in the test.
+- `docs/cluster.md` (C125(4)) says what a command does that needs the
+  database alone, that a cleaning fails deployments and not changes,
+  that the take-back moves nothing yet, and the rule of the janitor's
+  own heartbeats as it is now.
+- Left (C125(5)): see `HANDOVER.md`.
+
+### Stage 5, C127: the mark of an end can be relied on; a dropped event leaves the end unwritten
+
+- The recovery's own ends remember a refused result (C127(1)). The
+  two paths that end a row themselves did not note a result that the
+  log did not take, and the search for owed ends later in the same
+  recovery wrote the event a second time.
+- The flush says whether an event was dropped (C127(2)).
+  `EventSink::flush` answers `true` when every event before it was
+  written. The store's writer answers `false` when an event was
+  dropped since the flush before: the queue was full, the store
+  refused the batch, or the writing task has ended. After `false` the
+  result is not written. The log stays on its mark and the next start
+  writes the end. The event of the end itself is written to the store
+  directly since C125(2); the flush guards the events before it, such
+  as `source.follow_failed`.
+- The mark is a record that can be relied on (C127(3)).
+  `DeployLog::end_begun` writes it, answers whether it is in the file
+  and synced, and writes it also into a log at its cap of lines. No
+  event is written without it. The failed phase, and the Hub's line of
+  a late success, go before the mark, so the mark is the last record
+  until the result, and a repeat writes only the result. A repeat's
+  result names the phase the first try wrote.
+- Tests: each point has one that fails without its fix. A log can be
+  told to take some records and then none (`DeployLog::refuse_after`,
+  for tests only).
+
+### Stage 4, C161: a path after `://` of any scheme, and after a written line break
+
+- Two forms in which a known directory of the host stayed whole since
+  C160 are closed. An address of a scheme other than `unix` and
+  `file` that names no host holds an absolute path: in
+  `http+unix:///run/x.sock` the path is replaced and the scheme stays.
+  A path after a line break, a tab or a carriage return that a program
+  wrote out as `\n`, `\t` or `\r` in a quoted message is replaced. An
+  address that names a host stays as it was.
+- The unit test of the rule on texts has both forms, and two texts
+  that stay.
+- Left: `~name/`, a path glued to a character of a name, the tail of a
+  path after a space, the keys of an error's detail, `file://host/`.
+
+### Stage 5, piece 5.2c1, round a: the places of instances in the store and in the dispatcher (C126)
+
+A space's limits are to hold for a cluster as a whole. This round builds
+the store's side and the dispatcher's side. The Hub does not use them
+yet: it gives its dispatcher no placement, so a Hub behaves as before.
+
+- Migration `0023_placement.sql` on both databases adds the tables
+  `placement_entries` (how many instances of a space, a version and a
+  `wanted` number a member has) and `bound_instances` (which member has
+  a user's own instance). The number 22 is left to the piece built
+  beside this one. `openseat db copy` leaves both tables out, and
+  deleting a space removes its rows.
+- `PlacementRepo` in the store, on both databases: `claim_place`,
+  `release_place`, `shrink_place`, `restamp_place`, `declare_place`,
+  `raise_wanted`, `set_own_entries`, and the readings `entries_of`,
+  `entries_all`, `below_minimum`, `wanted_of`, `placement_of` and
+  `bound_instance`. The rules are in the store (`placement.rs`): a
+  claim for demand is refused at the space's maximum, a claim for the
+  minimum also when the minimum is met or the member drains, a claim
+  for a candidate only at twice the maximum; an idle instance may stop
+  only when the minimum still holds without it. On PostgreSQL every
+  such write takes the space's placement row first, then entry rows,
+  and the member's lock last.
+- A member that succeeds an earlier one of the same name takes its
+  entries. A member that left and runs nothing, and a member that is
+  cleaned, lose theirs.
+- `NodeId` is in `openseat-types` (C126(7)); the store uses it from
+  there.
+- The port `Placement` in `openseat-types`: `claim`, `give_back`,
+  `shrink`, `restamp`, `declare`, `compare`.
+- The dispatcher with a `Placement` (`Dispatcher::place_with`): it asks
+  for a place before it asks a backend to start an instance, and gives
+  the place back once when the instance has ended. A refusal starts
+  nothing, counts no crash, and holds new starts of the space for 2 s;
+  requests are answered as on a node without room. An idle instance is
+  stopped only after the placement said yes, one at a time; after a no
+  it is not asked again before the idle timeout, or 60 s if that is
+  longer. A spec that differs only in its number moves the places and
+  restarts nothing. Told that a space is below its minimum
+  (`below_minimum`), it waits 500 ms for each instance the node has,
+  and up to 500 ms more at random, and then asks. `compare_places`
+  tells the placement what runs, asks again for the place of each
+  instance that has none, oldest first, and stops those that are
+  refused, with the event `space.over_limit`.
+- A call to the placement has 5 s. While it does not answer nothing
+  starts, nothing counts as a crash, and open sessions are served.
+- With a placement the event `instance.starting` is written when the
+  instance has its place, not when the start was decided. A start that
+  got no place writes no event.
+- `WantedSpec` has the field `wanted`, the space's number the spec was
+  built with. It is `0` everywhere in this round.
+- Tests: the store's conformance cases of placement on both databases;
+  on PostgreSQL the order of locks of every placement write, sixteen
+  claims at once with and without the lock, the member's check at
+  commit, and three pairs of writes that must not deadlock; the copy
+  in both directions; the dispatcher against a placement held in
+  memory (`tests/placement.rs`), with fifty requests at two nodes that
+  never pass a maximum of four.
+- Tests changed because what they stated is no longer true: the tests
+  that list the migrations of a database (store conformance on both
+  databases, and the Hub's lists of what an upgrade undoes) state the
+  list with 23 after 21.
+- Not in this round: the Hub's use of all this (its `placement.rs`, the
+  look every few seconds, the comparison at a join and a rejoin), the
+  number raised by the writes that change a spec, `docs/cluster.md`,
+  the harness file `cluster_limits.rs` (round b); a user's own instance
+  on one node only (5.2c2).
+
+### Stage 5: what the review of round 5.2b1b found (C128)
+
+- A call on the data directory that its caller gave up, as a cancelled
+  download does, no longer counts as a directory that did not answer.
+  Before, on SQLite, thirty quiet seconds after one cancelled download
+  made the node say it could not work, until some request touched the
+  directory. Only a call that is still in its thread at its limit
+  counts. On SQLite the state of the directory never stops the node's
+  work (`Membership::can_work` asks `Shared::stops_work`).
+- Long work on the directory (removing or measuring a tree, reading a
+  whole file) has at most eight of the sixteen guarded threads, so the
+  small calls always find a thread. No long work is begun while a call
+  has waited longer than the limit of one call, and the threads in
+  long work then count for the rule that a call fails at once
+  (`Guarded::start_long`, `Tuning::long`).
+- The deployment log:
+  1. Lines go to a queue, and one writer for each log puts them in the
+     file in guarded calls that it awaits. A line no longer waits on
+     the directory in a thread of the runtime. Followers get an event
+     after it was written or given up, in the order of the ids.
+  2. While a write of a log was given up and has not returned, nothing
+     else is written to that log, so a late write cannot land after a
+     later line or after the result. This replaces the pause of 10 s.
+  3. `DeployLog::result` is now awaited and is always tried. It waits
+     for a write that was given up, at most the limit of one call; a
+     result that still cannot be begun is not written, and the next
+     start writes the end.
+  4. Reading the end of a log has a fourth answer, "not read"
+     (`LogEnd::NotRead`), for a directory that did not answer or a
+     file that could not be opened. No end is written on that answer
+     by `write_end`, the one writer of such ends, which the janitor
+     calls too.
+  5. `DeployLog::end_begun`, the mark of an end (C127(3)), is awaited.
+     The log's one writer writes the mark alone and syncs the file, as
+     it does for the result, and the answer says whether both were
+     done. The mark is written at the cap of lines and also while the
+     queue is full. The test seam `DeployLog::refuse_after` counts
+     the records as they are given, and the writer leaves a refused
+     record out of the file.
+  6. A line that comes while more than 8 MiB of lines wait to be
+     written is left out, and the log says how many were.
+  7. `DeployLogs::close` waits for nothing. A writer that still has
+     events to write is forgotten once they are written, and a log
+     that is opened again meanwhile waits for them first.
+  8. For tasks: `DeployLogs::tail_of`, `result_of`, `lacks_result`,
+     `is_here` and `Deployer::error_of`. The forms that wait in the caller's thread
+     stay for code that is not a task.
+- No call on the directory from these places holds a thread of the
+  runtime any more: the heal of an environment and the record that
+  `prepare` reads (executor), the runtime directory that the `process`
+  kind makes at a start, and the export of instance logs, whose thread
+  now looks at each file through a guard that the Hub gives
+  (`LogTail::start_guarded`) and begins no look while one has not
+  returned.
+- The trial as root: a helper that answers that it is busy is asked
+  again, five times at most, 2 s apart. Only a step of the trial that
+  failed refuses the node. A helper that stays busy, or a fault of the
+  helper itself, is a warning that the trial was not made.
+- The look for logs written lately reads at most 4096 names in one
+  look and goes on in the next; no look is begun while the one before
+  has not returned. A Hub syncs its open logs only where a Hub on
+  another node can read them: another member exists, or the data
+  directory is on a network file system. It says in its log when that
+  changes.
+- `openseat_types::shared` is built on unix only. It uses what only
+  unix gives, and the CLI, which is also built for Windows, uses
+  nothing of it.
+- Tests: the pool's dropped answers and long work; `tests/log_stuck.rs`
+  (deployer) with a result after an unanswered write, a result that
+  cannot be begun, an end that is not answered, and a runtime of one
+  thread that keeps its turns; an end that is not written while the end
+  of the log cannot be read; the tail reader with a guard that stands
+  still; the helper's busy answer; the bounded look. The test that
+  reads the source for files touched outside a guarded call now sees a
+  file opened with options and the looks that a path makes itself
+  (`.exists()`, `.is_dir()`, `.is_file()`, `.symlink_metadata()`,
+  `.metadata()`).
+- Tests changed because what they stated is no longer true:
+  `an_answer_that_is_dropped_gives_the_call_up_and_all_stuck_refuses_at_once`
+  (the pool) is now two tests, since a dropped answer alone is not a
+  stuck thread. `a_log_whose_directory_stands_still_holds_a_deployment_once_and_readers_not_at_all`
+  is now `..._holds_no_line_and_readers_for_one_limit`: no line waits,
+  and the one write that was in its thread lands when the directory
+  answers. The test of a run's line read through another node says in
+  its title and text that it runs on a local directory, where the file
+  system carries the line, and asserts that the writer says it syncs.
+- Not in this round: what C128(8) names; the other direct file calls
+  of the executor, which belong to the trees of 5.2b2.
+
+### Stage 5, C130: what the review of the C125 and C127 rounds found
+
+- The janitor's own heartbeats are timed by the database (C130(1)).
+  The row of heartbeats (`OwnBeats`) was timed by the node's clock that
+  counts through a suspension. A guest that its hypervisor pauses has a
+  clock that stands still, so two guests paused together woke with a
+  row that still covered the timeout. Each accepted heartbeat now counts
+  at the database's time, which its answer carries
+  (`Beaten::Is(_, now)`), and the janitor asks
+  `MemberView::beats_on_time(database_now)` with the database's time
+  that its pass read. A row that spanned the node timeout and begins
+  again is logged at `info` (`OwnBeats::answered`).
+- The event of an end sorts where it is written (C130(2)). Its id is of
+  the time it is written. The key that keeps it single is the
+  deployment and the event's kind: `EventRepo::insert_end_event` stores
+  the event unless an event of that kind of the deployment's space
+  names the deployment in its detail, and answers whether it stored
+  it; `EventRepo::end_event_stored` asks the same. On PostgreSQL the
+  deployment's row is locked first (kind O), so of two writers at once
+  the second sees the first's event. No migration: the key is read from
+  what the tables hold. An event of that kind that an ordinary writer
+  or an earlier build stored counts as well. `EventId::of_end` and `EventId::next`
+  are removed.
+- One writer for the log and the failed try as well (C130(3)).
+  `Deployer::write_end` and the two paths that end a row themselves go
+  through one function, which reads a log's end and appends to it under
+  an exclusive `flock` on the file (`DeployLogs::lock_end`), and reads
+  the end again once it holds the lock. A writer that does not get the
+  lock within five seconds writes nothing now. The failed try of a
+  followed commit is recorded by the writer whose event the store took,
+  after the event; a writer cut between the two loses the try. A task
+  that drove a deployment and finds it ended by another member writes
+  no event and no result of its own; the one writer adds the log's
+  result.
+- An event dropped that is not the end's does not hold the end back
+  (C130(4)): the flush's answer is logged. The copy of the end's event
+  goes to the sink by `EventSink::record_stored`, which the store's
+  queue ignores, so a full queue counts no drop for it.
+- A failed phase is not written a second time (C130(5)): the writer of
+  an end skips the phase when the log's last phase record says already
+  that it failed.
+- Tests (C130(6)): each point has one that fails without its fix. The
+  upper bound of the declaration in `tests/cluster_members.rs` is
+  ninety seconds. A late success with a refused mark, and with a
+  refused result.
+- Changed tests: the test of C127(2) said that a dropped event leaves
+  the end on its mark; it now says that the end is written.
+- Left (C130(7)): no end by the janitor for a deployment the cleaning
+  recorded as succeeded late; no index on the deployments' node; two
+  flushes at the same moment. Also left: see `HANDOVER.md`.
+### Stage 5, piece 5.2d1, round b: a node takes its runs back, and the runs of a node that stays away are lost (C124, C129)
+
+The second round of piece 5.2d1. It first answers the review of round
+a (C129): a one-node PostgreSQL Hub that was declared gone and joined
+again in its process left its runs `running` for ever.
+
+- **A Hub that rejoins takes its runs back** (C129(1)).
+  `take_back_member` is real: each run that is going and names the
+  earlier member is moved to the new member, on that condition, and a
+  new task watches it as a run found going at a start; it ends with its
+  end, mail, retry, output record and publication. A run that cannot
+  be moved (its row is over, or names another member) is stopped at
+  once and what is left of it is removed; its row is not written. The
+  task of the earlier member returns from the end it was writing once
+  the process is another member, instead of asking a handle that is
+  refused for ever.
+- **The store** (C129(2) to (4)): `move_run` moves no run from a member
+  that is `joining` or `active`; `take_run` answers `Yes` again for a
+  take that was already made by the same member with the same unit, so
+  a take whose answer was lost is carried; `update_run_as` changes a
+  running run on the condition that its row names the writer, and the
+  run's task uses it for a run that waits again and for a new unit.
+  `resume_runs` reads the runs before the members.
+- **At a start** the runs of earlier rows of the node are taken back
+  before the runs are resumed and before the scheduler starts
+  (C124(7)); a rejoin takes back those rows too.
+- **A refused rejoin** (C92, C116(8), C124(8)): a Hub whose join is
+  refused stops every run it carries, removes what is left and writes
+  no row. A Hub refused after it had its new member row leaves the runs
+  it took back.
+- **The janitor loses runs** (C95, C118(6)). A third step of each pass,
+  after the cleaning: once the wait of §4 is over for an ended member
+  on both clocks, each run that still names it and is `running` is
+  ended `lost` (`run.lost`), under the janitor's lease and on the
+  condition that the row still names that member. The event `run.lost`
+  has `"detail": "may_still_run"` and `node`. No retry is stored,
+  whatever `retries` says; the mail of a failed run is written with the
+  end. The end is the store's `end_run_as` with the ended member as the
+  holder: no new store method was needed, so the plan's `lose_runs_of`
+  is not built.
+- **Waiting runs of an ended member** (C124(5)): a member leaves as
+  `stopped`, and its ended row is removed, although a waiting run still
+  names it; a command names only the runs a stopped member left going.
+  Any node starts such a run. The waiting run of a deployment or
+  rollback whose member is ended and cleaned is ended `cancelled` by
+  the janitor: no other node has its version.
+- **Each member sweeps and binds what is its own.** Among several
+  members `sweep_runs` leaves the directory of a finished run to the
+  member its row names; once that member is ended, the node of its name
+  removes it with the unit, and any other node removes the directory
+  alone. A directory that no row names stays unless the helper's file
+  says its unit was started. With one member nothing changes. At a
+  start the Hub socket of a run of another living member is not bound.
+- **The late output** (C124(4)): a test shows that the tree whose
+  record was refused is kept while its run is not over and removed by
+  the sweep of the space's outputs afterwards.
+- Changed statements of tests: the store's conformance case of leaving
+  (a waiting run no longer keeps a member from leaving as `stopped`;
+  a running run does), the PostgreSQL test of a command and a member
+  that left (the waiting run is not named as left running), and the
+  deployer's test of a run that names another member (a living member
+  keeps its run; the member is ended before the move).
+- Tests: the store's conformance cases (`a_living_member_s_run_is_not_moved`,
+  `a_run_is_changed_by_its_holder_only`, the take answered again, the
+  waiting run of an ended member) on both databases; the deployer's
+  `tests/mail.rs` (a rejoin in the process ends both runs with mail,
+  retry, output and publication; the janitor's loss after both waits
+  and not before, with no retry, the mail, a run taken back left alone,
+  a waiting run left alone, a stranded deployment run ended, the row
+  removable) and `tests/cluster_runs.rs` (the earlier task stops
+  asking, a lost answer of a take, a refused rejoin, the per-member
+  sweep, the swept tree); the Hub's `tests/e2e_postgres.rs` (a run
+  under way at a rejoin of a one-member Hub ends with its output); and
+  the Hub's `tests/cluster_runs.rs`, lines H2 to H5, which the
+  `cluster` job runs: a node cut off for 60 s takes its run back and
+  the run ends `succeeded` once, also when it goes on beyond the wait
+  (H3); a run of a node frozen beyond the wait is `lost` with
+  `may_still_run`, is not started again, and the woken node stops it
+  before it is `active` and changes nothing of its record (H2, H4); a
+  Hub killed alone and started again after it was declared gone takes
+  its run back (H5). These three tests take 2 to 5 minutes each.
+- Four tests that go back to the schema of the release before
+  (`e2e_postgres.rs`, twice through one helper; `members.rs`;
+  `upgrade_safeguards.rs`; the unit test of a restored database in
+  `database.rs`) undid migration 21 and not round a's migration 22, and
+  failed on it. Each now undoes 22 first. A later migration needs the
+  same line in each.
+- Not as the plan's lines say: H5's run ends `lost` in the harness,
+  whose nodes use the `process` backend, where a run's result is
+  written by the Hub that started it; on `systemd` the unit's result is
+  read. H4's "its retry starts on another node" waits for the deadline
+  of piece 5.2d2: until then a run that may still be going is never
+  started again by itself. H2's late output is followed in the
+  deployer's tests, as the harness's job stores none. H6 is a comment
+  that says what is true now; the case of a schedule whose holder left
+  a run going was not added.

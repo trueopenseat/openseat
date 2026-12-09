@@ -118,7 +118,7 @@ const FAIL_UNFINISHED: &str = "UPDATE deployments SET state = 'failed',
     RETURNING id";
 
 const UNFINISHED_OF: &str = "SELECT 1 AS named
-    WHERE EXISTS (SELECT 1 FROM runs WHERE node_id = ?1 AND state IN ('queued', 'running'))
+    WHERE EXISTS (SELECT 1 FROM runs WHERE node_id = ?1 AND state = 'running')
        OR EXISTS (SELECT 1 FROM deployments
                   WHERE node_id = ?1 AND state NOT IN ('succeeded', 'failed', 'cancelled'))";
 
@@ -156,11 +156,11 @@ const INSERT_EVENT: &str = "INSERT INTO events (id, created_at, space_id, actor_
     VALUES (?1, ?2, NULL, NULL, 'node.gone', NULL, ?3, NULL)";
 
 /// Removes the ended, cleaned members that ended before `?1` and that no
-/// unfinished run or deployment names.
+/// run that is going and no unfinished deployment names (C124(5)).
 const DELETE_ENDED: &str = "DELETE FROM nodes
     WHERE ended_at IS NOT NULL AND ended_at < ?1 AND cleaned_at IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM runs
-                      WHERE runs.node_id = nodes.id AND runs.state IN ('queued', 'running'))
+                      WHERE runs.node_id = nodes.id AND runs.state = 'running')
       AND NOT EXISTS (SELECT 1 FROM deployments
                       WHERE deployments.node_id = nodes.id
                         AND deployments.state NOT IN ('succeeded', 'failed', 'cancelled'))";
@@ -369,6 +369,8 @@ async fn clean_on(
     let deployments = end_deployments(conn, id, now).await?;
     let failed = u32::try_from(deployments.len()).unwrap_or(u32::MAX);
     execute(q(SET_CLEANED).bind(id.to_owned()).bind(now), &mut *conn).await?;
+    // Its entries and the rows of its users' own instances go (5.2c1).
+    let (places, bound) = super::placement::clean_member(conn, id).await?;
     let detail = serde_json::json!({
         "node": id,
         "name": name,
@@ -385,6 +387,8 @@ async fn clean_on(
     Ok(GoneReport {
         deployments_failed: failed,
         deployments,
+        places,
+        bound,
     })
 }
 
@@ -583,6 +587,9 @@ impl SqliteStore {
             .await?;
             ended.extend(deployments_to_end(&mut tx, earlier.as_str()).await?);
             end_deployments(&mut tx, earlier.as_str(), now).await?;
+            // Its entries and the rows of its users' own instances are
+            // the successor's (5.2c1).
+            super::placement::move_member(&mut tx, earlier.as_str(), new.id.as_str()).await?;
         }
         // Every other row that is not ended is stale here, whatever its
         // name: it is ended as silent, and cleaned, as is a row that was
@@ -631,6 +638,9 @@ impl SqliteStore {
             &mut *tx,
         )
         .await?;
+        // After the new row is written: what a succession moved is the
+        // new member's, and is kept (5.2c1).
+        super::placement::delete_ownerless(&mut tx).await?;
         let member = fetch_opt(
             q(MEMBER).bind(new.id.as_str().to_owned()),
             &mut *tx,
@@ -834,6 +844,11 @@ impl MemberRepo for SqliteStore {
         if !end_on(&mut tx, id.as_str(), None, end_as, now).await? {
             return Ok(false);
         }
+        if !running {
+            // A member that stopped everything leaves no entry behind
+            // (5.2c1).
+            super::placement::clean_member(&mut tx, id.as_str()).await?;
+        }
         tx.commit().await.map_err(map_error)?;
         Ok(true)
     }
@@ -858,6 +873,7 @@ impl MemberRepo for SqliteStore {
             return Err(lease_lost(&lease.name));
         }
         let removed = execute(q(DELETE_ENDED).bind(before), &mut *tx).await?;
+        super::placement::delete_ownerless(&mut tx).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(removed)
     }

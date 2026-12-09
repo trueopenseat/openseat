@@ -316,6 +316,20 @@ impl DeploymentRepo for PgStore {
         .await
     }
 
+    async fn interrupted_deployments_of(
+        &self,
+        node: &crate::model::NodeId,
+    ) -> StoreResult<Vec<Deployment>> {
+        self.fetch_list(
+            sql("SELECT * FROM deployments
+                 WHERE node_id = $1 AND state = 'failed' AND error_code = $2 ORDER BY id")
+            .bind(node.as_str().to_owned())
+            .bind(openseat_types::ErrorCode::DeployInterrupted.as_str()),
+            deployment_from,
+        )
+        .await
+    }
+
     async fn update_deployment(
         &self,
         deployment: &Deployment,

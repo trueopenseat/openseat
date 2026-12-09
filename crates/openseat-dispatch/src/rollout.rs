@@ -61,6 +61,7 @@ impl SpaceCore {
         // about this one.
         self.user_backoff.clear();
         self.name = Some(spec.space_name.clone());
+        self.spec_placed(&spec, None);
         self.current = Some(spec);
         self.generation += 1;
         self.refused = None;
@@ -101,6 +102,10 @@ impl SpaceCore {
                     now,
                 );
             }
+            // The space's number may have moved on while its spec
+            // stayed: the places follow, and nothing restarts (C99).
+            let earlier = self.current.as_ref().map(|c| c.wanted);
+            self.spec_placed(&spec, earlier);
             self.current = Some(spec);
             return ChangeHandle::done(Ok(()));
         }
@@ -309,6 +314,26 @@ impl SpaceCore {
         rollout.phase = Phase::Failed(id.clone(), failure);
         if let Some(instance) = self.instances.get_mut(id) {
             instance.want_tail = true;
+        }
+    }
+
+    /// The change's instance got no place among the nodes of the cluster
+    /// (stage 5, piece 5.2c1): the change fails as on a host without
+    /// room. What ran before keeps serving.
+    pub(crate) fn candidate_unplaced(&mut self, id: &InstanceId) {
+        if !matches!(&self.rollout, Some(Rollout { phase: Phase::Waiting(waiting), .. }) if waiting == id)
+        {
+            return;
+        }
+        if let Some(rollout) = self.rollout.take() {
+            let mut failure = ChangeFailure::new(
+                ErrorCode::NodeAtCapacity,
+                "the space has no place for one more instance on the nodes of the cluster, or \
+                 the database did not answer, so the new spec could not be tried; what ran \
+                 before still runs",
+            );
+            failure.instance = Some(id.clone());
+            let _ = rollout.done.send(Err(failure));
         }
     }
 

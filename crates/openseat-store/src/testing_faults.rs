@@ -43,6 +43,21 @@ enum Held {
     Lose,
 }
 
+/// The name a method's faults are armed and counted by. A write made
+/// "as" a run's holder (stage 5, piece 5.2d1) is the write it was before
+/// with one more condition, and goes by that write's name: a test that
+/// arms the record of an output, its publication or a run's end means
+/// whichever form the caller uses.
+pub(crate) fn fault_name(method: &'static str) -> &'static str {
+    match method {
+        "insert_output_as" => "insert_output",
+        "publish_output_as" => "publish_output",
+        "end_run_as" => "end_run",
+        "update_run_as" => "update_run",
+        other => other,
+    }
+}
+
 fn take_one(map: &Mutex<HashMap<&'static str, usize>>, method: &'static str) -> bool {
     let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
     match map.get_mut(method) {

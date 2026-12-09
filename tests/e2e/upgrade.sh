@@ -591,7 +591,8 @@ SQL
     # docs/upgrade.md, the twenty-first migration (stage 5, C120(1)): a
     # Hub that finds the schema of the release before on PostgreSQL
     # serves at its first start. The schema is put back to migration 20
-    # by removing the members' tables, and the service is started once.
+    # by removing what the migrations after it added, and the service is
+    # started once.
     # The service manager starts a Hub that ended again after 2 seconds,
     # so an answer alone proves nothing: the journal must not show that
     # the Hub's process ended since the start.
@@ -603,6 +604,11 @@ SQL
         say "a Hub on the PostgreSQL schema of the release before serves at its first start"
         sudo systemctl stop openseat-hub.service
         pg_sql <<'SQL' || fail "the schema could not be put back to migration 20"
+DROP TABLE openseat.bound_instances;
+DROP TABLE openseat.placement_entries;
+DELETE FROM openseat.schema_migrations WHERE number = 23;
+ALTER TABLE openseat.runs DROP COLUMN has_deadline;
+DELETE FROM openseat.schema_migrations WHERE number = 22;
 DROP TABLE openseat.space_placement;
 DROP TABLE openseat.node_beats;
 DROP TABLE openseat.nodes;

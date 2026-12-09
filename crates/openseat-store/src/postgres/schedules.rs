@@ -3,7 +3,7 @@
 
 use super::tx::{End, Tx, TxResult};
 use super::{PgStore, get, parsed, parsed_opt, sql};
-use crate::model::{Firing, Millis, Run, ScheduleRow, Space};
+use crate::model::{Admitted, Firing, Millis, Run, RunGate, ScheduleRow, Space};
 use crate::repo::{ScheduleRepo, StoreResult};
 use openseat_types::id::SpaceId;
 use sqlx::postgres::PgRow;
@@ -236,6 +236,49 @@ impl ScheduleRepo for PgStore {
                 tx.execute(super::runs::insert_query(run)).await?;
             }
             Ok(End::Commit(true))
+        })
+    }
+
+    async fn fire_run(
+        &self,
+        space: SpaceId,
+        firing: &Firing,
+        run: &Run,
+        gate: RunGate,
+        now: Millis,
+    ) -> StoreResult<Option<Admitted>> {
+        let space = space.to_string();
+        with_retry!(self, "fire_run", |tx| {
+            // The placement row first (C99). The gate is asked before
+            // the firing's row is touched, as a request's is: a firing
+            // that the gate refuses moves no mark, and what the caller
+            // does with it is its own next write.
+            tx.guard_placement(&space).await?;
+            match super::runs::admitted(tx, run, gate).await? {
+                Admitted::Yes => {}
+                refused => return Ok(End::Rollback(Some(refused))),
+            }
+            let moved = tx
+                .execute(
+                    sql(FIRE)
+                        .bind(firing.at)
+                        .bind(firing.next_at)
+                        .bind(now)
+                        .bind(true)
+                        .bind(firing.at)
+                        .bind(run.id.to_string())
+                        .bind(&space)
+                        .bind(&firing.variant)
+                        .bind(&firing.key)
+                        .bind(firing.at)
+                        .bind(false),
+                )
+                .await?;
+            if moved == 0 {
+                return Ok(End::Rollback(None));
+            }
+            tx.execute(super::runs::insert_query(run)).await?;
+            Ok(End::Commit(Some(Admitted::Yes)))
         })
     }
 

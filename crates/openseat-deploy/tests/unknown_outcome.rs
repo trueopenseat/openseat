@@ -225,6 +225,121 @@ async fn the_housekeeping_ends_an_undriven_deployment_by_what_is_active() {
     assert_eq!(next.state, DeploymentState::Succeeded);
 }
 
+/// A deployment whose version is active, left unfinished by its driver
+/// and with a log that has no result: what the driver left when the
+/// Hub was cut right after the activation.
+async fn active_and_unended(hub: &Hub) -> openseat_types::id::DeploymentId {
+    let space = hub.space("sales").await;
+    let project = project("sales", "");
+    let done = hub
+        .deploy(space.id, &fastapi_files(&project, MAIN_PY))
+        .await;
+    assert_eq!(done.state, DeploymentState::Succeeded);
+    let mut row = hub.store.deployment(done.id).await.unwrap().unwrap();
+    row.state = DeploymentState::Activating;
+    row.finished_at = None;
+    hub.store
+        .update_deployment(&row, DeploymentState::Succeeded)
+        .await
+        .unwrap();
+    let path = hub.deployer.logs().path(done.id);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut lines: Vec<&str> = text.lines().collect();
+    assert!(lines.pop().unwrap().contains("\"event\":\"result\""));
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+    done.id
+}
+
+/// The events `deployment.succeeded` of the deployment `id` that the
+/// database holds.
+async fn stored_successes_of(
+    hub: &Hub,
+    id: openseat_types::id::DeploymentId,
+) -> Vec<openseat_types::event::Event> {
+    use openseat_store::repo::EventRepo;
+    hub.store
+        .list_events(None, None, 1000)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            event.kind == "deployment.succeeded" && event.detail["deployment"] == id.to_string()
+        })
+        .collect()
+}
+
+fn ends_with_result(hub: &Hub, id: openseat_types::id::DeploymentId) -> bool {
+    std::fs::read_to_string(hub.deployer.logs().path(id))
+        .unwrap()
+        .lines()
+        .last()
+        .is_some_and(|line| line.contains("\"event\":\"result\""))
+}
+
+/// [C130(6), C127] A late success whose log does not take the mark: no
+/// event is written, and the end stays owed. The next start writes the
+/// whole end: the note, the mark, the event, which says `written_late`,
+/// and the result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_success_whose_mark_the_log_does_not_take_writes_no_event() {
+    use openseat_deploy::deploy_log::END_BEGUN;
+    let hub = Hub::new().await;
+    let id = active_and_unended(&hub).await;
+    // The note, and then no more.
+    hub.deployer.logs().open(id).await.unwrap().refuse_after(1);
+    assert_eq!(hub.deployer.release_undriven_locks().await.unwrap(), 1);
+    let row = hub.store.deployment(id).await.unwrap().unwrap();
+    assert_eq!(row.state, DeploymentState::Succeeded);
+    assert_eq!(stored_successes_of(&hub, id).await, vec![], "an event");
+    assert!(!ends_with_result(&hub, id));
+    // Not again in this start.
+    assert_eq!(hub.deployer.recover().await.unwrap().ends, vec![]);
+    assert_eq!(stored_successes_of(&hub, id).await, vec![]);
+
+    let next = Hub::on(hub.host.clone(), config());
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![id]);
+    let events = stored_successes_of(&next, id).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].detail["written_late"], true);
+    assert!(ends_with_result(&next, id));
+    let text = std::fs::read_to_string(next.deployer.logs().path(id)).unwrap();
+    assert_eq!(text.matches(END_BEGUN).count(), 1, "{text}");
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![]);
+    assert_eq!(stored_successes_of(&next, id).await.len(), 1);
+}
+
+/// [C130(6), C125(2)] A late success whose log takes the note and the
+/// mark and not the result: the event is stored, the end stays owed.
+/// The next start finds the log on its mark and the event stored, and
+/// writes the result only: no second event, no second note.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_success_whose_result_the_log_does_not_take_gets_it_at_the_next_start() {
+    let hub = Hub::new().await;
+    let id = active_and_unended(&hub).await;
+    hub.deployer.logs().open(id).await.unwrap().refuse_after(2);
+    assert_eq!(hub.deployer.release_undriven_locks().await.unwrap(), 1);
+    let events = stored_successes_of(&hub, id).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(!ends_with_result(&hub, id));
+    assert_eq!(hub.deployer.recover().await.unwrap().ends, vec![]);
+    let lines = std::fs::read_to_string(hub.deployer.logs().path(id))
+        .unwrap()
+        .lines()
+        .count();
+
+    let next = Hub::on(hub.host.clone(), config());
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![id]);
+    assert_eq!(stored_successes_of(&next, id).await, events);
+    assert!(ends_with_result(&next, id));
+    let now = std::fs::read_to_string(next.deployer.logs().path(id))
+        .unwrap()
+        .lines()
+        .count();
+    assert_eq!(now, lines + 1, "only the result is added");
+    let result = next.deployer.logs().result(id).unwrap();
+    assert!(result.error.is_none(), "{result:?}");
+}
+
 /// [G6, stage 5 C57(4)] An activation that landed although its answer
 /// said otherwise is found by the next attempt's read, and is not sent a
 /// second time: no job's refresh runs are made twice.

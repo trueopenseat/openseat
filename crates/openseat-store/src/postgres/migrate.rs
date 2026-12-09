@@ -35,6 +35,14 @@ pub(crate) const MIGRATIONS: &[(i64, &str)] = &[
         21,
         include_str!("../../migrations/postgres/0021_members.sql"),
     ),
+    (
+        22,
+        include_str!("../../migrations/postgres/0022_run_holder.sql"),
+    ),
+    (
+        23,
+        include_str!("../../migrations/postgres/0023_placement.sql"),
+    ),
 ];
 
 /// The number of the newest migration.
@@ -290,13 +298,16 @@ mod tests {
     fn migrations_are_in_order_from_the_baseline() {
         assert!(MIGRATIONS.windows(2).all(|pair| pair[0].0 < pair[1].0));
         assert_eq!(next(&[]).unwrap().map(|(n, _)| n), Some(BASELINE));
-        // Each migration after the baseline follows the one before it
-        // (5.1-C2 added the twentieth), and none follows the last.
+        // Each migration after the baseline follows the one before it in
+        // the list (5.1-C2 added the twentieth), and none follows the
+        // last. The numbers need not be consecutive: two pieces built at
+        // the same time each took a number (C124, C126).
         let mut applied = vec![BASELINE];
         while let Some((n, _)) = next(&applied).unwrap() {
-            assert_eq!(n, applied.last().unwrap() + 1);
+            assert_eq!(n, MIGRATIONS[applied.len()].0);
             applied.push(n);
         }
+        assert_eq!(applied.len(), MIGRATIONS.len());
         assert_eq!(applied.last(), Some(&SCHEMA_VERSION));
         // A schema at the baseline takes each later migration, in order.
         let all: Vec<i64> = MIGRATIONS.iter().map(|(n, _)| *n).collect();

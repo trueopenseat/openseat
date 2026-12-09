@@ -212,6 +212,10 @@ pub(crate) struct Inner<S> {
     /// clean-up deletes a space without a type (stage 3b). Never taken
     /// before a space's gate.
     pub(crate) holding: tokio::sync::Mutex<()>,
+    /// Taken and given back by the clean-up between two of its parts
+    /// (stage 5, C125(3)). A test holds it to keep a clean-up between
+    /// them; nothing else takes it.
+    pub(crate) retention_gate: tokio::sync::Mutex<()>,
     /// The held archives that deployments waiting for their space's lock
     /// name, with how many wait for each (stage 3b).
     pub(crate) claimed: foreign::Counts<openseat_types::id::ForeignBundleId>,
@@ -312,6 +316,13 @@ impl<S> Deployer<S> {
         if *now != node {
             let before = std::mem::replace(&mut *now, node);
             locked(&self.inner.earlier).push(before);
+            // The tasks that carry runs for the member before stop
+            // (C124(9)): their handle is that member's, and writes
+            // nothing more.
+            self.inner
+                .jobs
+                .generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -336,17 +347,6 @@ impl<S> Deployer<S> {
             .filter(|(_, known)| !*known.done.borrow())
             .map(|(id, _)| *id)
             .collect()
-    }
-
-    /// Takes back what the earlier member `from` of this node still runs
-    /// (C92, C100): each run is moved to this member on the condition
-    /// that its row still names `from` and is `running`, and a run that
-    /// cannot be moved is stopped at once. Piece 5.2d1 brings the
-    /// conditional move; until then nothing is moved and nothing stopped,
-    /// and the runs this process watches end as they did before.
-    pub async fn take_back_member(&self, from: &str) -> TakeBackReport {
-        tracing::debug!(from, "nothing is taken back yet: the runs stay as they are");
-        TakeBackReport::default()
     }
 
     /// Sets what is asked before work starts: while it answers no, no
@@ -411,6 +411,7 @@ impl<S: Store + 'static> Deployer<S> {
                 converters: Mutex::new(Vec::new()),
                 start_gate: std::sync::OnceLock::new(),
                 holding: tokio::sync::Mutex::new(()),
+                retention_gate: tokio::sync::Mutex::new(()),
                 claimed: foreign::Counts::default(),
                 held_uploads: foreign::Counts::default(),
                 rebuilds: rebuild::Rebuilds::default(),

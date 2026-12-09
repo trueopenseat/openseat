@@ -949,18 +949,95 @@ pub fn is_empty(dir: impl AsFd) -> Result<bool> {
         .map_err(|e| FileError::Failed(format!("cannot read a directory: {e}")))
 }
 
-/// Renames `name` in `from` to `to_name` in `to`, both open directories,
-/// and never replaces what is there.
-pub fn rename_new(from: impl AsFd, name: &OsStr, to: impl AsFd, to_name: &OsStr) -> Result<()> {
+/// The rename that fails when the target exists, as the system has it.
+/// [`place_new_with`] takes another in a test.
+pub type NoReplace<'a> =
+    &'a dyn Fn(BorrowedFd<'_>, &OsStr, BorrowedFd<'_>, &OsStr) -> rustix::io::Result<()>;
+
+/// `renameat2` with `RENAME_NOREPLACE`.
+pub fn rename_noreplace(
+    from: BorrowedFd<'_>,
+    name: &OsStr,
+    to: BorrowedFd<'_>,
+    to_name: &OsStr,
+) -> rustix::io::Result<()> {
+    rustix::fs::renameat_with(from, name, to, to_name, rustix::fs::RenameFlags::NOREPLACE)
+}
+
+/// A stand-in for [`rename_noreplace`] on a file system that does not
+/// have the call, such as NFS or GlusterFS: "invalid", and nothing done.
+pub fn rename_noreplace_unknown(
+    _from: BorrowedFd<'_>,
+    _name: &OsStr,
+    _to: BorrowedFd<'_>,
+    _to_name: &OsStr,
+) -> rustix::io::Result<()> {
+    Err(Errno::INVAL)
+}
+
+/// Puts `name` of `from` in place as `to_name` in `to`, both open
+/// directories, and never replaces what is there (stage 5, C70).
+///
+/// Where the file system has the no-replace rename, that is the whole of
+/// it. NFS and GlusterFS do not have it: the call fails as "invalid"
+/// before anything is tried. Then:
+///
+/// *   a directory is renamed plainly, after the parent directory was
+///     opened and the target was seen to be absent. A plain rename of a
+///     directory fails on a target that holds something, and replaces
+///     only an empty directory;
+/// *   anything else, a single file, is placed with a hard link, which
+///     fails when the name exists, and its old name is removed then.
+///
+/// A target that holds something is reported, and never removed.
+pub fn place_new(from: impl AsFd, name: &OsStr, to: impl AsFd, to_name: &OsStr) -> Result<()> {
+    place_new_with(&rename_noreplace, from, name, to, to_name)
+}
+
+/// [`place_new`] with the caller's no-replace rename.
+pub fn place_new_with(
+    noreplace: NoReplace<'_>,
+    from: impl AsFd,
+    name: &OsStr,
+    to: impl AsFd,
+    to_name: &OsStr,
+) -> Result<()> {
     if !is_single_name(name) || !is_single_name(to_name) {
         return Err(refused(name, "is not a single name"));
     }
-    rustix::fs::renameat_with(from, name, to, to_name, rustix::fs::RenameFlags::NOREPLACE).map_err(
-        |e| match e {
-            Errno::EXIST | Errno::NOTEMPTY => refused(to_name, "exists already"),
-            e => failed("move", name, e),
-        },
-    )
+    let (from, to) = (from.as_fd(), to.as_fd());
+    match noreplace(from, name, to, to_name) {
+        Ok(()) => return Ok(()),
+        Err(Errno::EXIST | Errno::NOTEMPTY) => return Err(refused(to_name, "exists already")),
+        // The file system does not know the call.
+        Err(Errno::INVAL) => {}
+        Err(e) => return Err(failed("move", name, e)),
+    }
+    let Some(source) = stat_at(from, name)? else {
+        return Err(failed("move", name, Errno::NOENT));
+    };
+    // The parent directory first: a name that another node made there is
+    // then seen (C69).
+    let parent = rustix::fs::openat(to, ".", DIR_FLAGS, Mode::empty())
+        .map_err(|e| failed("open the directory of", to_name, e))?;
+    if file_type(&source) != FileType::Directory {
+        // One winner is certain for a hard link.
+        rustix::fs::linkat(from, name, &parent, to_name, AtFlags::empty()).map_err(
+            |e| match e {
+                Errno::EXIST => refused(to_name, "exists already"),
+                e => failed("link", name, e),
+            },
+        )?;
+        return rustix::fs::unlinkat(from, name, AtFlags::empty())
+            .map_err(|e| failed("remove the old name of", name, e));
+    }
+    if stat_at(&parent, to_name)?.is_some() {
+        return Err(refused(to_name, "exists already"));
+    }
+    rustix::fs::renameat(from, name, &parent, to_name).map_err(|e| match e {
+        Errno::EXIST | Errno::NOTEMPTY | Errno::NOTDIR => refused(to_name, "exists already"),
+        e => failed("move", name, e),
+    })
 }
 
 /// Removes the file `name` in `dir` if the helper (root) owns it; a
@@ -1785,5 +1862,137 @@ for name in os.listdir(d):
         assert!(matches!(err, FileError::Refused(_)));
         let after = std::fs::metadata(dir.path()).unwrap();
         assert_eq!((after.mode(), after.gid()), (before, USER.gid));
+    }
+
+    /// Both ways of putting in place: with the no-replace rename, and
+    /// on a file system that answers "invalid" to it (C70).
+    fn ways() -> [(&'static str, NoReplace<'static>); 2] {
+        [
+            ("the no-replace rename", &rename_noreplace),
+            ("without the no-replace rename", &rename_noreplace_unknown),
+        ]
+    }
+
+    #[test]
+    fn a_tree_is_put_in_place_on_an_absent_name_with_and_without_the_no_replace_rename() {
+        for (way, noreplace) in ways() {
+            let dir = tempfile::tempdir().unwrap();
+            let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+            std::fs::create_dir_all(from.join("tree/inner")).unwrap();
+            std::fs::write(from.join("tree/inner/file"), b"kept").unwrap();
+            std::fs::create_dir(&to).unwrap();
+            place_new_with(
+                noreplace,
+                open_root(&from).unwrap(),
+                name("tree"),
+                open_root(&to).unwrap(),
+                name("placed"),
+            )
+            .unwrap_or_else(|e| panic!("{way}: {e}"));
+            assert!(!from.join("tree").exists(), "{way}");
+            assert_eq!(
+                std::fs::read(to.join("placed/inner/file")).unwrap(),
+                b"kept",
+                "{way}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_that_holds_something_is_never_replaced_and_nothing_is_removed() {
+        for (way, noreplace) in ways() {
+            let dir = tempfile::tempdir().unwrap();
+            let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+            std::fs::create_dir_all(from.join("tree")).unwrap();
+            std::fs::write(from.join("tree/mine"), b"mine").unwrap();
+            std::fs::write(from.join("single"), b"single").unwrap();
+            // A directory that holds a file, an empty directory seen
+            // before the rename, and a file.
+            std::fs::create_dir_all(to.join("full")).unwrap();
+            std::fs::write(to.join("full/theirs"), b"theirs").unwrap();
+            std::fs::create_dir(to.join("empty")).unwrap();
+            std::fs::write(to.join("file"), b"file").unwrap();
+            for source in ["tree", "single"] {
+                for target in ["full", "empty", "file"] {
+                    let err = place_new_with(
+                        noreplace,
+                        open_root(&from).unwrap(),
+                        name(source),
+                        open_root(&to).unwrap(),
+                        name(target),
+                    )
+                    .unwrap_err();
+                    assert!(
+                        matches!(&err, FileError::Refused(m) if m.contains("exists already")),
+                        "{way}, {source} onto {target}: {err}"
+                    );
+                }
+            }
+            // Nothing was removed or changed on either side.
+            assert_eq!(std::fs::read(from.join("tree/mine")).unwrap(), b"mine");
+            assert_eq!(std::fs::read(from.join("single")).unwrap(), b"single");
+            assert_eq!(std::fs::read(to.join("full/theirs")).unwrap(), b"theirs");
+            assert!(to.join("empty").is_dir(), "{way}");
+            assert_eq!(std::fs::read(to.join("file")).unwrap(), b"file", "{way}");
+        }
+    }
+
+    #[test]
+    fn a_single_file_is_put_in_place_by_a_hard_link_without_the_no_replace_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        std::fs::create_dir(&from).unwrap();
+        std::fs::create_dir(&to).unwrap();
+        std::fs::write(from.join("single"), b"single").unwrap();
+        symlink("/nonexistent/target", from.join("link")).unwrap();
+        let inode = std::fs::metadata(from.join("single")).unwrap().ino();
+        // The plain rename is never reached for a file: with a rename
+        // that would replace, a second file on the same name is refused.
+        for (source, target) in [("single", "placed"), ("link", "placed-link")] {
+            place_new_with(
+                &rename_noreplace_unknown,
+                open_root(&from).unwrap(),
+                name(source),
+                open_root(&to).unwrap(),
+                name(target),
+            )
+            .unwrap();
+            assert!(std::fs::symlink_metadata(from.join(source)).is_err());
+        }
+        let placed = std::fs::metadata(to.join("placed")).unwrap();
+        assert_eq!((placed.ino(), placed.nlink()), (inode, 1));
+        assert_eq!(std::fs::read(to.join("placed")).unwrap(), b"single");
+        assert_eq!(
+            std::fs::read_link(to.join("placed-link")).unwrap(),
+            Path::new("/nonexistent/target"),
+            "a link is placed as a link, and is not followed"
+        );
+        std::fs::write(from.join("second"), b"second").unwrap();
+        let err = place_new_with(
+            &rename_noreplace_unknown,
+            open_root(&from).unwrap(),
+            name("second"),
+            open_root(&to).unwrap(),
+            name("placed"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, FileError::Refused(_)), "{err}");
+        assert_eq!(std::fs::read(to.join("placed")).unwrap(), b"single");
+        assert_eq!(std::fs::read(from.join("second")).unwrap(), b"second");
+    }
+
+    #[test]
+    fn putting_in_place_takes_single_names_and_reports_a_missing_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = open_root(dir.path()).unwrap();
+        for (way, noreplace) in ways() {
+            for (source, target) in [("a/b", "c"), ("a", "../c"), ("..", "c"), ("a", "")] {
+                let err =
+                    place_new_with(noreplace, &top, name(source), &top, name(target)).unwrap_err();
+                assert!(matches!(err, FileError::Refused(_)), "{way}: {err}");
+            }
+            let err = place_new_with(noreplace, &top, name("absent"), &top, name("c")).unwrap_err();
+            assert!(matches!(err, FileError::NotFound(_)), "{way}: {err}");
+        }
     }
 }

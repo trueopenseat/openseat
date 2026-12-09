@@ -24,6 +24,7 @@ use crate::model::{
     StrayUnit, Token, User, Version,
 };
 use crate::model::{Activated, GoneVariant, PurgedVariant, Remain};
+use crate::model::{Admitted, Ended, RunGate, TakeGate, Taken};
 use crate::model::{
     AtStart, BackendRow, BackendsAtStart, ImageRow, ImageUseCount, KindClash, ProtectionCheck,
     RebuildRow, RebuildSpaceRow, StoredUid,
@@ -31,6 +32,9 @@ use crate::model::{
 use crate::model::{
     Beat, Beaten, GoneReport, JoinRule, Joined, LeaseHeld, Leased, Member, MemberActivated,
     NewMember, NodeId,
+};
+use crate::model::{
+    BelowMinimum, Claimed, Dropped, Entry, PlaceClaim, PlacementRow, RunningPlaces,
 };
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::integrations::ConnectionState;
@@ -881,6 +885,15 @@ pub trait DeploymentRepo: Send + Sync {
     fn list_unfinished_deployments(
         &self,
     ) -> impl Future<Output = StoreResult<Vec<Deployment>>> + Send;
+    /// The deployments stored with the member `node` that are `failed`
+    /// with `deploy.interrupted`, oldest first: what a cleaning after
+    /// that member, a join or a recovery ended in its place. The
+    /// janitor asks it to find the ends it still owes (stage 5,
+    /// C125(2)).
+    fn interrupted_deployments_of(
+        &self,
+        node: &NodeId,
+    ) -> impl Future<Output = StoreResult<Vec<Deployment>>> + Send;
     /// Stores the deployment's state, error, version, bundle and finishing
     /// time if
     /// its `revision` is the stored one and the stored state is
@@ -1247,6 +1260,154 @@ pub trait MemberRepo: Send + Sync {
     fn database_now(&self) -> impl Future<Output = StoreResult<Millis>> + Send;
 }
 
+/// Where the instances of a space run among the members of a cluster
+/// (stage 5, piece 5.2c1; C84, C99, C126).
+///
+/// Every write is one transaction that first locks the space's row of
+/// `space_placement`, made if absent, and reads the entries under the
+/// lock; it raises the row's `revision` when it changed something. So the
+/// decisions about one space happen one at a time, on every node. No
+/// method tries again by itself.
+///
+/// **Counted** are the entries of members that are `joining`, `active`
+/// or `draining`, and of a member that left as `stopped_running` until
+/// it is cleaned (C111). An entry is **current** when its `wanted` is
+/// the row's number. The rules:
+///
+/// * current entries never exceed the maximum, and all counted entries
+///   together never exceed twice the maximum;
+/// * the minimum is asked of the current entries of members that are not
+///   `draining`.
+///
+/// On a database of one Hub nothing calls these methods: its dispatcher
+/// decides alone.
+pub trait PlacementRepo: Send + Sync {
+    /// Asks for a place: one is added to the node's entry when the rules
+    /// allow.
+    ///
+    /// * The space does not exist, or the node is not a member that is
+    ///   `joining`, `active` or `draining`: [`Claimed::Full`].
+    /// * `wanted` is not the row's number: [`Claimed::Stale`] with the
+    ///   row's.
+    /// * `user` names a user whose own instance a counted member other
+    ///   than the node has: [`Claimed::UserElsewhere`].
+    /// * [`ClaimReason::Demand`]: `Full` when the current entries have
+    ///   reached the maximum, or all entries twice the maximum.
+    /// * [`ClaimReason::Minimum`]: as `Demand`, and `Full` also when the
+    ///   minimum is met, or the node is `draining`.
+    /// * [`ClaimReason::Candidate`]: `Full` only when all entries have
+    ///   reached twice the maximum.
+    ///
+    /// A claim whose number is the row's also writes the row's minimum
+    /// from its limits, whatever its answer (C126).
+    fn claim_place(&self, claim: &PlaceClaim) -> impl Future<Output = StoreResult<Claimed>> + Send;
+
+    /// Subtracts one from the node's entry, and removes the row of
+    /// `user`'s own instance when the node has it. An entry that is not
+    /// there changes nothing.
+    fn release_place(
+        &self,
+        node: &NodeId,
+        space: SpaceId,
+        version: VersionId,
+        wanted: i64,
+        user: Option<UserId>,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+
+    /// Subtracts one from the node's entry before the node stops an idle
+    /// instance. `false`, and nothing subtracted, when the entry is
+    /// current, the node is not `draining`, and the current entries of
+    /// the members that are not `draining` would fall below `min`. A
+    /// call whose number is the row's writes the row's minimum. `true`
+    /// when the node has no such entry.
+    fn shrink_place(
+        &self,
+        node: &NodeId,
+        space: SpaceId,
+        version: VersionId,
+        wanted: i64,
+        min: u32,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    /// Moves the node's entry of `version` from the number `from` to
+    /// `to`, and changes no count (C99). `false`, and nothing moved, when
+    /// `to` is not the row's number.
+    fn restamp_place(
+        &self,
+        node: &NodeId,
+        space: SpaceId,
+        version: VersionId,
+        from: i64,
+        to: i64,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    /// Makes the space's row if it has none and, when `wanted` is the
+    /// row's number, writes `min` as its minimum (C126). The row's
+    /// number. `0`, and nothing written, for a space that does not exist.
+    fn declare_place(
+        &self,
+        space: SpaceId,
+        wanted: i64,
+        min: u32,
+    ) -> impl Future<Output = StoreResult<i64>> + Send;
+
+    /// Adds one to the space's `wanted` number and writes `min` as its
+    /// minimum: the space's spec changed. The new number.
+    /// [`StoreError::NotFound`] for a space that does not exist. The
+    /// writes that change a spec do the same in their own transaction
+    /// from piece 5.2c2 on; until then only tests call this.
+    fn raise_wanted(
+        &self,
+        space: SpaceId,
+        min: u32,
+    ) -> impl Future<Output = StoreResult<i64>> + Send;
+
+    /// Compares the node's entries with `running`, which is everything
+    /// the node runs: an entry above what runs is lowered to it. Nothing
+    /// is added. What runs above its entry is answered. One transaction
+    /// for each space.
+    fn set_own_entries(
+        &self,
+        node: &NodeId,
+        running: &[RunningPlaces],
+    ) -> impl Future<Output = StoreResult<Vec<Dropped>>> + Send;
+
+    /// The entries of a space, counted or not, in the order of owner,
+    /// version and number.
+    fn entries_of(&self, space: SpaceId) -> impl Future<Output = StoreResult<Vec<Entry>>> + Send;
+
+    /// Every entry, in the order of space, owner, version and number.
+    fn entries_all(&self) -> impl Future<Output = StoreResult<Vec<Entry>>> + Send;
+
+    /// The spaces whose current entries, of members that are `joining` or
+    /// `active` or left as `stopped_running` and are not cleaned, are
+    /// fewer than the row's minimum: one statement, whatever the number
+    /// of spaces, and whether or not any member has an instance of them
+    /// (F17). In the order of their ids.
+    fn below_minimum(&self) -> impl Future<Output = StoreResult<Vec<BelowMinimum>>> + Send;
+
+    /// The `wanted` number of each space asked for, in the order asked;
+    /// `0` for a space without a row.
+    fn wanted_of(
+        &self,
+        spaces: &[SpaceId],
+    ) -> impl Future<Output = StoreResult<Vec<(SpaceId, i64)>>> + Send;
+
+    /// The space's row, if it has one.
+    fn placement_of(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Option<PlacementRow>>> + Send;
+
+    /// The member that has the user's own instance of the space, counted
+    /// or not.
+    fn bound_instance(
+        &self,
+        space: SpaceId,
+        user: UserId,
+    ) -> impl Future<Output = StoreResult<Option<NodeId>>> + Send;
+}
+
 /// The event log.
 pub trait EventRepo: Send + Sync {
     /// Appends events. Safe to repeat: an event already stored is skipped.
@@ -1264,6 +1425,33 @@ pub trait EventRepo: Send + Sync {
     /// Deletes events created before `cutoff`. Returns how many.
     fn delete_events_before(&self, cutoff: Millis)
     -> impl Future<Output = StoreResult<u64>> + Send;
+
+    /// Stores `event` as the event that says the deployment ended,
+    /// unless such an event is stored already (stage 5, C130(2)).
+    /// Whether it was stored now.
+    ///
+    /// The key is the deployment and the event's kind, not the event's
+    /// id: an event of the deployment's space that has the kind of
+    /// `event` and whose detail names the deployment is that end,
+    /// stored, whoever wrote it and under whatever id. Of two calls at
+    /// once, on one node or two, one stores its event and the other
+    /// answers `false`. The event is stored with the space of the
+    /// deployment's row. A deployment that has no row gets no event:
+    /// `false`.
+    fn insert_end_event(
+        &self,
+        deployment: DeploymentId,
+        event: &Event,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    /// Whether an event of the kind `kind` that says the deployment
+    /// ended is stored: what [`EventRepo::insert_end_event`] asks
+    /// before it stores one.
+    fn end_event_stored(
+        &self,
+        deployment: DeploymentId,
+        kind: &str,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
 }
 
 /// Runs of job-kind spaces and the outputs they publish.
@@ -1316,7 +1504,70 @@ pub trait RunRepo: Send + Sync {
         run: RunId,
     ) -> impl Future<Output = StoreResult<()>> + Send;
 
+    /// Stores a requested run if `gate` admits it (stage 5, C84). One
+    /// transaction: the space's placement row is locked first, then the
+    /// space's unfinished runs are read and the gate decides over them,
+    /// so two requests at two members cannot both find room for one.
+    /// Nothing is stored unless the answer is [`Admitted::Yes`].
+    fn request_run(
+        &self,
+        run: &Run,
+        gate: RunGate,
+    ) -> impl Future<Output = StoreResult<Admitted>> + Send;
+
+    /// Takes the waiting run `run` for the member `node` (stage 5, C84):
+    /// writes it `running` with what `run` holds for its start
+    /// (`updated_at`, `started_at`, `instance_id`, `time_limit`), the
+    /// taker's id and `deadline`, on the condition that the stored row is
+    /// `queued` at `run`'s revision. One transaction under the space's
+    /// placement row: the space is not held by another member, and
+    /// `gate` allows one more over the space's running runs.
+    ///
+    /// A take that finds the row `running` under `node` with the
+    /// instance that `run` holds is the same take, made before and
+    /// answered again (C41, C129(3)): `Taken::Yes` with the stored row.
+    fn take_run(
+        &self,
+        run: &Run,
+        node: &NodeId,
+        gate: TakeGate,
+        deadline: bool,
+    ) -> impl Future<Output = StoreResult<Taken>> + Send;
+
+    /// As `update_run`, written as the run's holder (C83, C129(4)): on
+    /// the condition that the row names `node` too. `Conflict` when the
+    /// row names another member, as when it changed.
+    fn update_run_as(
+        &self,
+        run: &Run,
+        expected: RunState,
+        node: &NodeId,
+    ) -> impl Future<Output = StoreResult<Run>> + Send;
+
+    /// Moves a run from the member `from` to the member `to`, on the
+    /// condition that its row names `from` and is `running` (C83), and
+    /// that `from` is not a member that lives: a member that is
+    /// `joining` or `active` keeps its runs, whoever asks (C90,
+    /// C129(2)). Returns whether it was moved; nothing is written
+    /// otherwise.
+    fn move_run(
+        &self,
+        run: RunId,
+        from: &NodeId,
+        to: &NodeId,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
     fn insert_output(&self, output: &Output) -> impl Future<Output = StoreResult<()>> + Send;
+
+    /// As `insert_output`, written as the holder of the output's run
+    /// (stage 5, C124(4)): the record is stored only while the run's row
+    /// names `node` and is `running`. Returns whether it is stored; a
+    /// record by a member that no longer holds the run is refused.
+    fn insert_output_as(
+        &self,
+        output: &Output,
+        node: &NodeId,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
     fn output(&self, id: OutputId) -> impl Future<Output = StoreResult<Option<Output>>> + Send;
 
     /// The outputs of a space, newest first.
@@ -1349,6 +1600,17 @@ pub trait RunRepo: Send + Sync {
     fn publish_output(
         &self,
         output: OutputId,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    /// As `publish_output`, written as the holder of the output's run
+    /// (stage 5, C83): the output is made current only while its run's
+    /// row names `node` and is `running`. A run that was lost or moved
+    /// publishes nothing through the member that held it before.
+    fn publish_output_as(
+        &self,
+        output: OutputId,
+        node: &NodeId,
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
 
@@ -1789,6 +2051,21 @@ pub trait ScheduleRepo: Send + Sync {
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
 
+    /// As `fire_schedule` with a run, which is stored only if `gate`
+    /// admits it (stage 5, C124(3)): a scheduled firing passes the gate
+    /// of a requested run, in the firing's own transaction, the space's
+    /// placement row locked first. `None` when the firing was dealt with
+    /// already. Nothing is written, and the mark does not move, unless
+    /// the answer is [`Admitted::Yes`].
+    fn fire_run(
+        &self,
+        space: SpaceId,
+        firing: &Firing,
+        run: &Run,
+        gate: RunGate,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Option<Admitted>>> + Send;
+
     /// Sets `mark` to `now` if it is still `expected`: for a mark written
     /// while the clock was wrong. Returns whether it was set.
     fn reset_schedule_mark(
@@ -1848,6 +2125,18 @@ pub trait MailRepo: Send + Sync {
         expected: RunState,
         writes: &EndWrites,
     ) -> impl Future<Output = StoreResult<EndedRun>> + Send;
+
+    /// As `end_run` for a run that is `running`, written as its holder
+    /// (stage 5, C83): the end, its mail rows and its retry are written
+    /// only while the run's row names `node`. [`Ended::NotMine`] when it
+    /// names another member; nothing is written then. A run is never
+    /// written by a member its row does not name.
+    fn end_run_as(
+        &self,
+        run: &Run,
+        writes: &EndWrites,
+        node: &NodeId,
+    ) -> impl Future<Output = StoreResult<Ended>> + Send;
 
     /// Writes one outbox row of the kind `follow_failed`, due at once: to
     /// the source owner `owner`, about `commit`, which following will not
@@ -2407,6 +2696,7 @@ pub trait Store:
     + RebuildRepo
     + ImageRepo
     + RemainsRepo
+    + PlacementRepo
 {
 }
 
@@ -2436,6 +2726,7 @@ impl<T> Store for T where
         + RebuildRepo
         + ImageRepo
         + RemainsRepo
+        + PlacementRepo
 {
 }
 

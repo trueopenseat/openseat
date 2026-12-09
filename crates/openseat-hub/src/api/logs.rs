@@ -14,6 +14,7 @@ use openseat_types::api::tokens::Needed;
 use openseat_types::api::{LogStream, MAX_LIMIT, Page, Timestamp, page_limit};
 use openseat_types::event::Event;
 use openseat_types::id::{EventId, InstanceId, SpaceId, UserId};
+use openseat_types::shared::files;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -34,8 +35,12 @@ fn instances_of(app: &App, space: SpaceId) -> Vec<InstanceId> {
 
 /// When an instance last wrote. Its log has no time for each line, so
 /// every line read from the file carries this one.
-fn last_written(app: &App, instance: &InstanceId) -> Option<i64> {
-    let modified = std::fs::metadata(instance_log(&app.layout, instance))
+///
+/// One guarded call (C74): a data directory that does not answer gives
+/// no time, and the request does not wait on it.
+async fn last_written(app: &App, instance: &InstanceId) -> Option<i64> {
+    let modified = files::metadata(&instance_log(&app.layout, instance))
+        .await
         .and_then(|m| m.modified())
         .ok()?;
     let since_epoch = modified.duration_since(UNIX_EPOCH).ok()?;
@@ -79,7 +84,7 @@ async fn tail(
     limit: usize,
 ) -> (Vec<LogLine>, u64) {
     let (texts, end) = newest(app, instance, limit).await;
-    let at = last_written(app, instance).unwrap_or_else(now_ms);
+    let at = last_written(app, instance).await.unwrap_or_else(now_ms);
     if since.is_some_and(|since| at < since.as_millis()) {
         return (Vec::new(), end);
     }

@@ -49,6 +49,16 @@ pub fn layout(config: &HubConfig) -> Layout {
 
 /// Whether the helper serves backends of this kind. Every kind is named:
 /// a new one does not compile until it is placed.
+/// The socket of the helper, where one of `kinds` works with it. The
+/// Hub asks the helper there for the trial as root on the data
+/// directory (stage 5, C68).
+pub fn helper_socket(kinds: impl IntoIterator<Item = BackendKind>) -> Option<std::path::PathBuf> {
+    kinds
+        .into_iter()
+        .any(served_by_helper)
+        .then(|| std::path::PathBuf::from(HELPER_SOCKET))
+}
+
 fn served_by_helper(kind: BackendKind) -> bool {
     match kind {
         BackendKind::Systemd => true,
