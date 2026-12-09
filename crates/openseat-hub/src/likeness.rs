@@ -1,20 +1,20 @@
 //! What must be alike between the nodes of a cluster (stage 5, §6, piece
 //! 5.2b3).
 //!
-//! Each member records a fingerprint of each item: a hash of the value, and
-//! for a key a hash of the key with a fixed label. The fingerprint of a
-//! value that is not a key is not secret. A joining node compares its
-//! fingerprints with those of the active member that has been one longest.
-//! A difference in an enforced item keeps it `joining`, with
-//! `node.mismatch` naming the item. An item whose name begins with
-//! [`SHOWN`] is only reported: `openseat admin nodes` shows each
-//! difference.
+//! Each member records a fingerprint of each item: for a key a hash of the
+//! key with a fixed label, and for any other value a keyed hash (HMAC) of
+//! the value under the cluster's secret key, so that a secret written
+//! inline in the configuration cannot be guessed from the members' rows
+//! (C142(3)). A joining node compares its fingerprints with those of the
+//! active member that has been one longest. A difference in an enforced
+//! item keeps it `joining`, with `node.mismatch` naming the item. An item
+//! whose name begins with [`SHOWN`] is only reported: `openseat admin
+//! nodes` shows each difference.
 
 use crate::mounts::MountFacts;
 use openseat_secrets::Keys;
 use openseat_types::config::HubConfig;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 /// The names of items that are reported and never enforced begin with this.
@@ -26,15 +26,6 @@ pub struct Difference {
     pub item: String,
     /// False for an item that is only shown.
     pub enforced: bool,
-}
-
-fn hash(label: &str, value: &str) -> String {
-    let mut sha = Sha256::new();
-    sha.update(b"openseat likeness\0");
-    sha.update(label.as_bytes());
-    sha.update([0u8]);
-    sha.update(value.as_bytes());
-    sha.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn json<T: Serialize>(value: &T) -> String {
@@ -52,7 +43,11 @@ pub fn fingerprints(
 ) -> BTreeMap<String, String> {
     let mut found = keys.likeness();
     let mut put = |item: &str, value: String| {
-        found.insert(item.to_owned(), hash(item, &value));
+        // Keyed under the cluster's secret key (C142(3)); without a
+        // secret-encryption key nothing is recorded for the item.
+        if let Some(fingerprint) = keys.likeness_of(item, &value) {
+            found.insert(item.to_owned(), fingerprint);
+        }
     };
     put("platform", platform.to_owned());
     put(
@@ -266,10 +261,12 @@ fn part<T: Serialize>(name: &str, value: &T, without: &[&str]) -> (String, serde
 mod tests {
     use super::*;
 
+    /// Any two maps of items for [`differences`]: it compares the strings,
+    /// whatever made them.
     fn map(items: &[(&str, &str)]) -> BTreeMap<String, String> {
         items
             .iter()
-            .map(|(k, v)| ((*k).to_owned(), hash(k, v)))
+            .map(|(k, v)| ((*k).to_owned(), format!("{k}={v}")))
             .collect()
     }
 
@@ -372,7 +369,14 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         let other_keys = Keys::load_or_create(other.path()).unwrap();
         let strange = fingerprints(&config, &other_keys, None, "p");
-        assert_eq!(names(&strange, &local), vec!["secret_key", "signing_key"]);
+        // Other keys key every other fingerprint as well (C142(3)): the
+        // node differs in every item that must be equal.
+        let enforced: Vec<String> = local
+            .keys()
+            .filter(|item| !item.starts_with(SHOWN))
+            .cloned()
+            .collect();
+        assert_eq!(names(&strange, &local), enforced);
         assert!(
             fingerprints(&config, &Keys::load(dir.path()).unwrap(), None, "p") == local,
             "the same keys and values give the same fingerprints"
@@ -381,9 +385,19 @@ mod tests {
 
     #[test]
     fn the_fingerprint_does_not_show_the_value() {
-        let one = map(&[("data_dir", "/srv/secret-place")]);
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::load_or_create(dir.path()).unwrap();
+        let mut secret_place = config();
+        secret_place.server.data_dir = "/srv/secret-place".into();
+        let one = fingerprints(&secret_place, &keys, None, "p");
         assert!(!one["data_dir"].contains("secret"));
         assert_eq!(one["data_dir"].len(), 64);
+        // Without the cluster's secret key the same value has another
+        // fingerprint, so the rows cannot be used to try guesses of it.
+        let other = tempfile::tempdir().unwrap();
+        let other_keys = Keys::load_or_create(other.path()).unwrap();
+        let two = fingerprints(&secret_place, &other_keys, None, "p");
+        assert_ne!(one["data_dir"], two["data_dir"]);
     }
 
     /// [C136(6)] The Low points of the review that are in this file:
