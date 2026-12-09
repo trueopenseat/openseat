@@ -737,6 +737,195 @@ async fn the_recovery_writes_the_ends_after_one_that_fails_without_any_list() {
     assert_eq!(failures_of(&next, broken), 0);
 }
 
+/// A deployment of the space `sales` that was cut while it restored, and
+/// the next start of the Hub, joined: the join ended the row, and what
+/// it answered is not used, so the recovery finds the end by the log.
+async fn cut_and_joined(hub: &Hub) -> (Hub, openseat_types::id::DeploymentId) {
+    let (space, _first) = deployed(hub, "sales").await;
+    hub.backend.hold_prepare(true);
+    let builds = hub.backend.prepares_begun();
+    let project = project("sales", "");
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_V2)).await;
+    hub.until_state(begun.id, DeploymentState::Restoring).await;
+    hub.until("the build to begin", || async {
+        hub.backend.prepares_begun() > builds
+    })
+    .await;
+    let mut config = config();
+    let killed = config.node_id.clone();
+    config.node_id = "node-1-again".into();
+    let ended = join_succeeding(hub, &config.node_id, &killed).await;
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    let next = Hub::on(hub.host.clone(), config);
+    assert!(!log_ends_with_result(&next, begun.id));
+    (next, begun.id)
+}
+
+/// A later start of the Hub of [`cut_and_joined`], joined as `id` after
+/// the member `earlier`.
+async fn started_after(hub: &Hub, id: &str, earlier: &str) -> Hub {
+    let mut config = config();
+    config.node_id = id.into();
+    assert_eq!(join_succeeding(hub, id, earlier).await, vec![]);
+    Hub::on(hub.host.clone(), config)
+}
+
+/// The lines of a deployment's log file.
+fn log_lines(hub: &Hub, id: openseat_types::id::DeploymentId) -> Vec<String> {
+    std::fs::read_to_string(hub.deployer.logs().path(id))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// [C122(1)] The log's result is written last. When the event
+/// `deployment.failed` of a cut deployment is recorded, the log has the
+/// line that begins the end and no result yet. A start that is cut
+/// between the two leaves a log that ends with that line; the next start
+/// writes the event a second time, and its detail says `written_late`.
+/// The first event does not say so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_event_of_an_end_is_written_before_the_log_s_result_and_a_repeat_says_it_is_late() {
+    use openseat_deploy::deploy_log::END_BEGUN;
+    use std::sync::{Arc, Mutex};
+    let hub = Hub::new().await;
+    let (next, id) = cut_and_joined(&hub).await;
+    let path = next.deployer.logs().path(id);
+    // What the log's last line is as the event is recorded.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let hook: OnEvent = {
+        let (seen, path) = (Arc::clone(&seen), path.clone());
+        Box::new(move |event| {
+            if event.kind == "deployment.failed" {
+                let text = std::fs::read_to_string(&path).unwrap();
+                seen.lock()
+                    .unwrap()
+                    .push(text.lines().last().unwrap_or_default().to_owned());
+            }
+        })
+    };
+    next.events.on_event(Some(hook));
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![id]);
+    next.events.on_event(None);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].contains(END_BEGUN), "{seen:?}");
+    assert!(!seen[0].contains("\"result\""), "{seen:?}");
+    assert!(log_ends_with_result(&next, id));
+    let first = next.events.last("deployment.failed").unwrap();
+    assert_eq!(first.detail["deployment"], id.to_string());
+    assert!(first.detail.get("written_late").is_none(), "{first:?}");
+
+    // The same start, cut before the result: the log ends with the line
+    // that begins the end.
+    let lines = log_lines(&next, id);
+    let begun = lines
+        .iter()
+        .position(|line| line.contains(END_BEGUN))
+        .unwrap();
+    assert!(begun + 1 < lines.len());
+    std::fs::write(&path, lines[..=begun].join("\n") + "\n").unwrap();
+    let third = started_after(&hub, "node-1-third", "node-1-again").await;
+    assert_eq!(third.deployer.recover().await.unwrap().ends, vec![id]);
+    assert_eq!(failures_of(&third, id), 1);
+    let second = third.events.last("deployment.failed").unwrap();
+    assert_eq!(second.detail["written_late"], true, "{second:?}");
+    assert!(log_ends_with_result(&third, id));
+    let lines = log_lines(&third, id);
+    assert_eq!(
+        lines.iter().filter(|line| line.contains(END_BEGUN)).count(),
+        1,
+        "{lines:?}"
+    );
+    assert_eq!(third.deployer.recover().await.unwrap().ends, vec![]);
+    assert_eq!(failures_of(&third, id), 1);
+}
+
+/// [C122(3)] A last record written by half is no result. The Hub was
+/// cut in the middle of a write: the log ends with the first half of a
+/// result's record and no line break. The recovery reads it as a log
+/// without a result and writes the end; each record of the end stands on
+/// a line of its own after the half, and the result is the last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_whose_last_record_is_half_written_gets_its_end_on_lines_of_its_own() {
+    use openseat_deploy::deploy_log::END_BEGUN;
+    use std::io::Write;
+    let hub = Hub::new().await;
+    let (next, id) = cut_and_joined(&hub).await;
+    let path = next.deployer.logs().path(id);
+    let whole = log_lines(&next, id).len();
+    let half = r#"{"id":900,"event":"result","data":{"state":"fai"#;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(half.as_bytes())
+        .unwrap();
+    assert!(!log_ends_with_result(&next, id));
+
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![id]);
+    assert_eq!(failures_of(&next, id), 1);
+    let lines = log_lines(&next, id);
+    assert_eq!(lines[whole], half, "the half record is left as it was");
+    assert!(lines[whole + 1].contains(END_BEGUN), "{lines:?}");
+    for line in &lines[whole + 1..] {
+        assert!(
+            serde_json::from_str::<serde_json::Value>(line).is_ok(),
+            "{line}"
+        );
+    }
+    assert!(lines.last().unwrap().contains("\"result\""), "{lines:?}");
+    assert!(log_ends_with_result(&next, id));
+    next.assert_failed(
+        &next.deployment(id).await,
+        ErrorCode::DeployInterrupted,
+        Phase::Restore,
+    )
+    .await;
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![]);
+    assert_eq!(failures_of(&next, id), 1);
+}
+
+/// [C122(2), C122(3)] The log opens and its write fails, as on a full
+/// file system. The event is written, the end is not counted as
+/// written, and the same start writes no second event: neither the
+/// recovery after the join's list nor a second recovery. The next start,
+/// whose log takes the write, writes the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_end_whose_result_the_log_does_not_take_is_not_written_and_is_tried_once_a_start() {
+    use openseat_store::model::EndedDeployment;
+    let hub = Hub::new().await;
+    let (next, id) = cut_and_joined(&hub).await;
+    // The open log of the deployment is a file that takes no write.
+    let full = std::fs::OpenOptions::new()
+        .append(true)
+        .open("/dev/full")
+        .unwrap();
+    next.deployer.logs().open_on(id, full);
+    let ended = vec![EndedDeployment {
+        id,
+        was: DeploymentState::Restoring,
+    }];
+    assert_eq!(next.deployer.write_ends(&ended).await, vec![]);
+    assert_eq!(failures_of(&next, id), 1, "the event is written first");
+    assert!(!log_ends_with_result(&next, id));
+    // The log's own file would take the write now; this start has
+    // written the event and does not write it again.
+    let report = next.deployer.recover().await.unwrap();
+    assert_eq!(report.ends, vec![]);
+    assert_eq!(next.deployer.write_ends(&ended).await, vec![]);
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![]);
+    assert_eq!(failures_of(&next, id), 1);
+    assert!(!log_ends_with_result(&next, id));
+
+    // The next start writes the end.
+    let third = started_after(&hub, "node-1-third", "node-1-again").await;
+    assert_eq!(third.deployer.recover().await.unwrap().ends, vec![id]);
+    assert_eq!(failures_of(&third, id), 1);
+    assert!(log_ends_with_result(&third, id));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deployment_cut_off_by_a_hub_stop_is_marked_interrupted_at_the_next_start() {
     let hub = Hub::new().await;

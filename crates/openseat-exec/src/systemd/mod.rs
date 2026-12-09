@@ -728,6 +728,18 @@ impl Backend for SystemdBackend {
         Ok(())
     }
 
+    /// As it is: the refusals of this kind's moves still name paths of
+    /// the host (left by C160(4)).
+    fn move_refusal(
+        &self,
+        asked: &str,
+        space: SpaceId,
+        error: openseat_types::error::Error,
+    ) -> openseat_types::error::Error {
+        let _ = (asked, space);
+        error
+    }
+
     async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
         let run = RunRef {
             run_id: spec.run_id,

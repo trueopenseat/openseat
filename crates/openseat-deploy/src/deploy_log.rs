@@ -21,7 +21,7 @@ use openseat_types::error::Result;
 use openseat_types::id::DeploymentId;
 use openseat_types::paths::Layout;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -165,7 +165,8 @@ struct LiveState {
     next_id: u64,
     lines: u64,
     tail: VecDeque<String>,
-    finished: bool,
+    /// Whether the result was asked for, and whether it was written.
+    finished: Option<bool>,
 }
 
 struct Live {
@@ -177,6 +178,9 @@ struct Live {
 pub struct DeployLogs {
     dir: PathBuf,
     live: Mutex<HashMap<DeploymentId, Arc<Live>>>,
+    /// The deployments whose end this process tried to write and whose
+    /// log did not take the result (stage 5, C122(2)).
+    unended: Mutex<HashSet<DeploymentId>>,
 }
 
 impl DeployLogs {
@@ -184,7 +188,44 @@ impl DeployLogs {
         Self {
             dir: layout.deployment_logs(),
             live: Mutex::new(HashMap::new()),
+            unended: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// Notes that the end of a deployment was tried by this process and
+    /// its log did not take the result.
+    pub(crate) fn note_unended(&self, deployment: DeploymentId) {
+        self.unended
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(deployment);
+    }
+
+    /// Whether [`DeployLogs::note_unended`] named the deployment.
+    pub(crate) fn unended(&self, deployment: DeploymentId) -> bool {
+        self.unended
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&deployment)
+    }
+
+    /// Makes `file` the open log of a deployment, in place of its file
+    /// in the log directory. For tests: a file that takes no write
+    /// stands for a full file system.
+    #[doc(hidden)]
+    pub fn open_on(&self, deployment: DeploymentId, file: File) {
+        let (tx, _) = broadcast::channel(1024);
+        let live = Arc::new(Live {
+            state: Mutex::new(LiveState {
+                file,
+                next_id: 1,
+                lines: 0,
+                tail: VecDeque::new(),
+                finished: None,
+            }),
+            tx,
+        });
+        self.lives().insert(deployment, live);
     }
 
     /// The file of a deployment's log.
@@ -221,7 +262,7 @@ impl DeployLogs {
                 next_id: last_id + 1,
                 lines,
                 tail: VecDeque::new(),
-                finished: false,
+                finished: None,
             }),
             tx,
         });
@@ -562,9 +603,39 @@ fn read_tail(path: &Path, n: usize) -> Vec<LogRecord> {
 /// that is not there, cannot be read, or ends otherwise has none.
 /// Only the end of the file is read. Blocking work.
 pub(crate) fn ends_with_result(path: &Path) -> bool {
-    read_tail(path, 1)
-        .last()
-        .is_some_and(|record| matches!(record.event, DeploymentLogEvent::Result(_)))
+    end_of(path) == LogEnd::Result
+}
+
+/// The line that the Hub writes into the log of a deployment before it
+/// writes the end that what drove the deployment did not write (stage 5,
+/// C122(1)). A log that ends with it names an end that was begun and
+/// cut before its result: the event may be written already.
+pub const END_BEGUN: &str =
+    "what drove this deployment stopped before its end; the Hub writes the end now";
+
+/// How a log ends. See [`end_of`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LogEnd {
+    /// The last record is the result.
+    Result,
+    /// The last record is the line [`END_BEGUN`].
+    Begun,
+    /// Anything else: also a log that is not there or cannot be read.
+    Open,
+}
+
+/// How the log at `path` ends. Only the end of the file is read.
+/// Blocking work.
+pub(crate) fn end_of(path: &Path) -> LogEnd {
+    match read_tail(path, 1).last().map(|record| &record.event) {
+        Some(DeploymentLogEvent::Result(_)) => LogEnd::Result,
+        Some(DeploymentLogEvent::Line(line))
+            if line.stream == LogStream::Hub && line.text == END_BEGUN =>
+        {
+            LogEnd::Begun
+        }
+        _ => LogEnd::Open,
+    }
 }
 
 /// The phase that the log at `path` says began last and did not end:
@@ -593,7 +664,8 @@ impl DeployLog {
         self.live.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn write(&self, state: &mut LiveState, event: DeploymentLogEvent) {
+    /// Whether the event was written to the file.
+    fn write(&self, state: &mut LiveState, event: DeploymentLogEvent) -> bool {
         let frame = event.to_frame();
         let stored = Stored {
             id: state.next_id,
@@ -601,22 +673,23 @@ impl DeployLog {
             data: serde_json::from_str(&frame.data).unwrap_or(serde_json::Value::Null),
         };
         // A log that cannot be written must not stop the deployment.
-        if let Ok(mut line) = serde_json::to_vec(&stored) {
+        let written = serde_json::to_vec(&stored).is_ok_and(|mut line| {
             line.push(b'\n');
-            let _ = state.file.write_all(&line);
-        }
+            state.file.write_all(&line).is_ok()
+        });
         let record = LogRecord {
             id: state.next_id,
             event,
         };
         state.next_id += 1;
         let _ = self.live.tx.send(record);
+        written
     }
 
     /// A phase began, succeeded or failed.
     pub fn phase(&self, name: Phase, status: PhaseStatus, duration_ms: Option<u64>) {
         let mut state = self.state();
-        if state.finished {
+        if state.finished.is_some() {
             return;
         }
         self.write(
@@ -632,7 +705,7 @@ impl DeployLog {
     /// One line of output. A line break ends the line; a long line is cut.
     pub fn line(&self, stream: LogStream, text: &str) {
         let mut state = self.state();
-        if state.finished {
+        if state.finished.is_some() {
             return;
         }
         let text = text.strip_suffix('\n').unwrap_or(text);
@@ -684,18 +757,22 @@ impl DeployLog {
         self.state().tail.drain(..).collect()
     }
 
-    /// The last event. Nothing is written after it.
-    pub fn result(&self, state: DeploymentState, error: Option<ErrorBody>) {
+    /// The last event. Nothing is written after it. Whether it is in
+    /// the file now and the file was synced (stage 5, C122(2)): a result
+    /// that could not be written is no result, and whoever asks the log
+    /// later finds none. A second call writes nothing and answers what
+    /// the first did.
+    pub fn result(&self, state: DeploymentState, error: Option<ErrorBody>) -> bool {
         let mut live = self.state();
-        if live.finished {
-            return;
+        if let Some(written) = live.finished {
+            return written;
         }
-        live.finished = true;
-        self.write(
+        let written = self.write(
             &mut live,
             DeploymentLogEvent::Result(ResultEvent { state, error }),
-        );
-        let _ = live.file.sync_all();
+        ) && live.file.sync_all().is_ok();
+        live.finished = Some(written);
+        written
     }
 }
 
@@ -1229,5 +1306,43 @@ mod tests {
         assert!(follower.next().await.is_none(), "the stream has ended");
         // A read that works gives the events.
         assert_eq!(logs.read_page(id, 0, 1000).await.unwrap().len(), 1);
+    }
+
+    /// [C122(2)] Writing the result says whether it is in the file. A
+    /// file that takes no write, as on a full file system, gives a
+    /// result that is not written, and a second call answers the same.
+    #[tokio::test]
+    async fn a_result_that_the_file_does_not_take_is_reported() {
+        let (_dir, logs) = logs();
+        let whole = DeploymentId::new();
+        let log = logs.open(whole).await.unwrap();
+        assert!(log.result(DeploymentState::Succeeded, None));
+        assert!(log.result(DeploymentState::Succeeded, None));
+        assert_eq!(end_of(&logs.path(whole)), LogEnd::Result);
+
+        let full = DeploymentId::new();
+        let file = OpenOptions::new().append(true).open("/dev/full").unwrap();
+        logs.open_on(full, file);
+        let log = logs.open(full).await.unwrap();
+        assert!(!log.result(DeploymentState::Succeeded, None));
+        assert!(!log.result(DeploymentState::Succeeded, None));
+        assert_eq!(end_of(&logs.path(full)), LogEnd::Open);
+    }
+
+    /// [C122(1)] A log that ends with the line that begins an end says
+    /// so, and only then.
+    #[tokio::test]
+    async fn a_log_says_whether_an_end_was_begun() {
+        let (_dir, logs) = logs();
+        let id = DeploymentId::new();
+        let log = logs.open(id).await.unwrap();
+        assert_eq!(end_of(&logs.path(id)), LogEnd::Open);
+        log.hub(END_BEGUN);
+        assert_eq!(end_of(&logs.path(id)), LogEnd::Begun);
+        log.line(LogStream::Stdout, END_BEGUN);
+        assert_eq!(end_of(&logs.path(id)), LogEnd::Open, "not the Hub's line");
+        log.hub(END_BEGUN);
+        log.hub("more");
+        assert_eq!(end_of(&logs.path(id)), LogEnd::Open);
     }
 }

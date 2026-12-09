@@ -442,6 +442,8 @@ async fn a_data_row_deleted_releases_the_id_and_a_failed_deletion_releases_nothi
     )));
     let deleted = hub.deployer.delete_space(space.id, None).await.unwrap();
     assert_eq!(deleted.waiting, 1, "{deleted:?}");
+    // C160(1): a removal that no move asked for answers as it is.
+    assert_eq!(hub.fake.move_refusals(), vec![]);
     hub.fake.set_remove_space_error(None);
 
     hub.on_the_database("ALTER TABLE container_uids RENAME TO container_uids_away")

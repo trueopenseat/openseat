@@ -385,7 +385,10 @@ What happens, and what the test checks:
         failed phase and the result in its log and the event
         `deployment.failed`. A start that is refused or killed before
         it wrote this loses nothing: the start after it reads the logs
-        and writes what is missing, once.
+        and writes what is missing. The result in the log is written
+        last. A start that was cut after the event and before the
+        result leaves the event to be written a second time; the
+        detail of that second event has `written_late`.
 *   **The configuration (stage 4).** A configuration that stage 3d
     accepted is refused in two cases. Run `openseat-hub check` with the
     new program before the upgrade: it names the key and what to change.

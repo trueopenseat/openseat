@@ -9693,8 +9693,10 @@ async fn an_undo_of_a_hand_over_not_yet_said_keeps_the_data_here() {
 /// Each is still what it was (busy, refused), and says in the path's
 /// place that the Hub's log names it. Every other refusal of a move that
 /// these tests make passes through the same check
-/// ([`Pathless::pathless`]). Mutation caught: the answer of an operation
-/// given as the operation made it.
+/// ([`Pathless::pathless`]). [C160(1)] The preparation and the removal
+/// of a space, which a move asks for too, are covered: seven operations.
+/// Mutation caught: the answer of an operation given as the operation
+/// made it.
 #[tokio::test]
 async fn no_refusal_of_a_move_names_a_path_of_the_host() {
     if as_root() {
@@ -9859,7 +9861,55 @@ async fn no_refusal_of_a_move_names_a_path_of_the_host() {
     ] {
         left_out(&e, "mode 0700");
     }
+    // [C160(1)] A move also prepares a space and removes one. The two
+    // operations answer a deployment, a run or a deletion as they always
+    // did, with the path; asked for by a move, their error passes the
+    // same rule (`Backend::move_refusal`), and is still what it was.
+    let prepared = backend.prepare_space(space).await.map(drop).unwrap_err();
     mode(&place.settings.layout.moving_dir(), 0o700);
+    place.fake.set(|k| {
+        // Maintenance fails the removal of the space's trees.
+        k.maint_status.insert("remove".into(), 1);
+    });
+    let removed = backend.remove_space(space).await.unwrap_err();
+    place.fake.set(|k| k.maint_status.clear());
+    for (asked, e, dir, words) in [
+        (
+            "the preparation of the space's data",
+            prepared,
+            place.settings.layout.moving_dir().display().to_string(),
+            "mode 0700",
+        ),
+        (
+            "the removal of the space's data",
+            removed,
+            // The tree as maintenance's container names it.
+            "/var/lib/openseat-podman/data".to_owned(),
+            "ended with status 1",
+        ),
+    ] {
+        assert!(
+            e.message.contains(&dir),
+            "{asked}: no path to leave out: {e}"
+        );
+        let (code, kind) = (e.code, backend_error(&e));
+        let e = backend.move_refusal(asked, space, e).pathless(&place);
+        left_out(&e, words);
+        assert_eq!(e.code, code);
+        assert_eq!(
+            kind.map(|k| std::mem::discriminant(&k)),
+            backend_error(&e).map(|k| std::mem::discriminant(&k)),
+            "{e}"
+        );
+    }
+    // An error without a path is given as it is.
+    let plain = openseat_exec::error::busy("the space's data", "a unit is still stopping");
+    assert_eq!(
+        backend
+            .move_refusal("the removal of the space's data", space, plain.clone())
+            .message,
+        plain.message
+    );
 }
 
 /// [4.3-K] KF9: the neutral forms' directory `moving` open to others is

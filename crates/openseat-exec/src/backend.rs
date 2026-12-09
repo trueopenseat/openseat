@@ -1320,6 +1320,20 @@ pub trait Backend: Send + Sync + 'static {
     /// `Unsupported`.
     fn room_for_move(&self, bytes: u64) -> impl Future<Output = Result<()>> + Send;
 
+    /// What the error of [`Backend::prepare_space`] or
+    /// [`Backend::remove_space`] says where a move asked for the
+    /// operation (stage 4, C160(1)). A move also prepares a space and
+    /// removes one, and the error becomes a line of the deployment's
+    /// log, which the space's owner reads: a kind whose errors name
+    /// paths of the host takes them out here, as it does for its own
+    /// operations of a move. `asked` names the operation for the Hub's
+    /// log. Asked for by a deployment, a run or a deletion that is no
+    /// move, the two operations answer as they always did, and this is
+    /// not called. It has no default, as no operation has: an
+    /// implementation that wraps another states it, and a kind whose
+    /// errors name no path of the host gives the error back.
+    fn move_refusal(&self, asked: &str, space: SpaceId, error: Error) -> Error;
+
     /// Establishes which protections are in effect, as the kind does it,
     /// and returns the declarations that follow. A kind that probes
     /// nothing returns its declarations.
@@ -1421,6 +1435,7 @@ pub trait DynBackend: Send + Sync + 'static {
     fn take_space(&self, space: SpaceId) -> BoxFuture<'_, Result<PathBuf>>;
     fn space_data_size(&self, space: SpaceId) -> BoxFuture<'_, Result<Option<u64>>>;
     fn room_for_move(&self, bytes: u64) -> BoxFuture<'_, Result<()>>;
+    fn move_refusal(&self, asked: &str, space: SpaceId, error: Error) -> Error;
     fn establish(&self) -> BoxFuture<'_, Result<Capabilities>>;
     fn housekeeping(&self) -> BoxFuture<'_, Result<()>>;
     fn kind_version(&self) -> String;
@@ -1539,6 +1554,9 @@ impl<T: Backend> DynBackend for T {
     }
     fn room_for_move(&self, bytes: u64) -> BoxFuture<'_, Result<()>> {
         Box::pin(Backend::room_for_move(self, bytes))
+    }
+    fn move_refusal(&self, asked: &str, space: SpaceId, error: Error) -> Error {
+        Backend::move_refusal(self, asked, space, error)
     }
     fn establish(&self) -> BoxFuture<'_, Result<Capabilities>> {
         Box::pin(Backend::establish(self))

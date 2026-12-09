@@ -4,6 +4,7 @@ use crate::error::ErrorCode;
 use crate::id::{EventId, SpaceId, UserId};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
+use std::pin::Pin;
 
 /// One entry of the event log.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -71,6 +72,12 @@ pub trait EventSink: Send + Sync {
     /// Records an event. Never blocks the caller: an implementation queues
     /// the event and writes it elsewhere.
     fn record(&self, event: Event);
+
+    /// Waits until every event recorded before this call is written or
+    /// dropped. A sink that writes as it records has nothing to wait for.
+    fn flush(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
 }
 
 #[cfg(test)]

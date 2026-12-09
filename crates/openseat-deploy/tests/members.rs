@@ -235,3 +235,76 @@ async fn a_start_among_several_members_puts_right_its_own_nodes_work_only() {
     assert!(!rows[1].2.exists());
     assert!(rows[2].2.exists());
 }
+
+/// [C122(3)] The deployment of a member that lives gets no end from
+/// another start, also when its log is in this start's log directory and
+/// has no result. The row is ended as interrupted, and the log's result
+/// is cut off: all that the recovery asks before it writes an end, but
+/// for whose work it is. A start among several members writes nothing.
+/// Once the member is ended, a start that takes its work writes the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_deployment_of_a_living_member_gets_no_end_from_another_start() {
+    let hub = Hub::new().await;
+    let store = &hub.store.inner;
+    join_member_as(store, "b1", "b", false).await;
+    let as_b = Hub::on(
+        hub.host.clone(),
+        openseat_deploy::DeployConfig {
+            node_id: "b1".into(),
+            ..config()
+        },
+    );
+    let project = project("sales", "");
+    let space = as_b.space("sales").await;
+    let done = as_b
+        .deploy(space.id, &fastapi_files(&project, MAIN_PY))
+        .await;
+    assert_eq!(done.node_id, "b1");
+    // The row as a join leaves it, and the log as a cut leaves it.
+    let mut row = hub.store.deployment(done.id).await.unwrap().unwrap();
+    row.state = DeploymentState::Failed;
+    row.error_code = Some(ErrorCode::DeployInterrupted);
+    row.fault = Some(openseat_types::error::Fault::Hub);
+    hub.store
+        .update_deployment(&row, DeploymentState::Succeeded)
+        .await
+        .unwrap();
+    let path = hub.deployer.logs().path(done.id);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut lines: Vec<&str> = text.lines().collect();
+    assert!(lines.pop().unwrap().contains("\"result\""));
+    let cut = lines.join("\n") + "\n";
+    std::fs::write(&path, &cut).unwrap();
+    let failed = |hub: &Hub| {
+        hub.events
+            .all()
+            .iter()
+            .filter(|event| event.kind == "deployment.failed")
+            .count()
+    };
+
+    let several = Hub::on(
+        hub.host.clone(),
+        openseat_deploy::DeployConfig {
+            one_member: false,
+            ..config()
+        },
+    );
+    let report = several.deployer.recover().await.unwrap();
+    assert_eq!(report.ends, vec![], "its member lives");
+    assert_eq!(failed(&several), 0);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), cut);
+
+    // The member is ended: a start that takes every ended member's work
+    // writes the end.
+    assert!(
+        store
+            .leave_member(&openseat_store::model::NodeId("b1".into()), false)
+            .await
+            .unwrap()
+    );
+    let one = Hub::on(hub.host.clone(), config());
+    let report = one.deployer.recover().await.unwrap();
+    assert_eq!(report.ends, vec![done.id]);
+    assert_eq!(failed(&one), 1);
+}
