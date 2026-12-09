@@ -121,8 +121,37 @@ list is empty. Decision rows (C…) are in the specification repository,
     `404` for some seconds, because one finds the outage up to 5 s
     before the other. So `404` comes up to about 60 s after a
     directory stands still, not within the plan's 40 s.
+*   Piece 5.2c1 (placement), round a, is built; its review is not yet
+    made. It has migration `0023_placement.sql`, `PlacementRepo` in the
+    store with the rules, the port `Placement`, and the dispatcher's
+    side (`place.rs`). The Hub gives its dispatcher no placement yet, so
+    nothing of it runs in a Hub. Round b builds: the Hub's
+    `placement.rs`, which is the port over `PlacementRepo` for the
+    member's id of the moment (it changes at a rejoin);
+    `Dispatcher::place_with` at the start; the look for spaces below
+    their minimum, handed to `Dispatcher::below_minimum` (answer
+    `NoSpec`: the spec is asked from the deployer; answer `Stale`: the
+    spec is built anew); `Dispatcher::compare_places` at a join, every
+    minute, after adoption and after a rejoin; `wanted` of a spec read
+    with `wanted_of` before the settings are read; the documents and
+    `cluster_limits.rs`.
+*   Round a of 5.2c1 differs from its brief in this: the migration is
+    23, not 22; the repository has `declare_place`, `wanted_of`,
+    `placement_of`, `bound_instance` and `raise_wanted` beside the
+    brief's methods, and only tests call `raise_wanted` until the
+    writes that change a spec raise the number in their own
+    transaction (5.2c2); an instance adopted at a start whose version
+    is not the wanted one holds no place until the next comparison; a
+    claim that was given after its 5 s were over leaves an entry
+    nothing runs for, which the next comparison subtracts.
+*   The minimum the dispatcher hands to a claim (`PlaceLimits.min`) is
+    the minimum of the space in the cluster. A node on its own would
+    have started that many itself; with a placement it starts none of
+    them before it is told the space is short.
 
 ## Reviews not yet made
+
+*   Round a of piece 5.2c1 (stage 5).
 
 *   The C122 round of piece 5.2a2 (stage 5).
 *   The C160 round (stage 4).
