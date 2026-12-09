@@ -3295,15 +3295,16 @@ impl<S: Store + 'static> Deployer<S> {
                     open.push(id);
                 }
             }
-            // The notes of results the log did not take are in the
-            // node's runtime directory (C135(1)).
-            open.extend(crate::deploy_log::noted_in(&notes));
-            open.sort();
-            open.dedup();
             open
         })
         .await
         .unwrap_or_default();
+        // The notes of results the log did not take are in the node's
+        // runtime directory (C135(1)).
+        let mut open = open;
+        open.extend(crate::deploy_log::noted_in(notes).await);
+        open.sort();
+        open.dedup();
         let mut written = Vec::new();
         for id in open {
             match self.write_end(id, None, Some(earlier), false).await {

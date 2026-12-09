@@ -289,16 +289,22 @@ impl Live {
 }
 
 /// The deployments that have a note in `dir`, in the order of their ids.
-pub(crate) fn noted_in(dir: &std::path::Path) -> Vec<DeploymentId> {
-    let mut found: Vec<DeploymentId> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            name.to_str()?.strip_suffix(".owed")?.parse().ok()
-        })
-        .collect();
+/// The listing is one guarded call; one that fails or stands still
+/// finds none, as a directory that is not there.
+pub(crate) async fn noted_in(dir: PathBuf) -> Vec<DeploymentId> {
+    let mut found: Vec<DeploymentId> = shared_files::call(move || {
+        Ok(std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                name.to_str()?.strip_suffix(".owed")?.parse().ok()
+            })
+            .collect())
+    })
+    .await
+    .unwrap_or_default();
     found.sort();
     found
 }
