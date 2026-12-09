@@ -153,21 +153,37 @@ On PostgreSQL one member at a time is the *janitor*: the one that holds
 the lease `janitor`. Every 10 seconds it looks at the members and:
 
 1.  declares `gone`, as `silent`, each other member whose heartbeat is
-    older than `cluster.node_timeout` by the database's clock, and
-    writes the event `node.gone` once for it;
+    older than `cluster.node_timeout` by the database's clock;
 2.  cleans up after each member that is `gone`, and after each member
     that `left` as `stopped_running` and whose heartbeat is older than
     `cluster.node_timeout`: the deployments it left under way fail with
-    `deploy.interrupted` (their log gets its last line, and the event
-    `deployment.failed` is written), its changes under way fail, and
-    its leases end. Its spaces can be deployed again at once;
-3.  removes the rows that ended more than a day ago.
+    `deploy.interrupted`, its leases end, and the event `node.gone` is
+    written once for it. Its spaces can be deployed again at once. A
+    cleaning fails deployments only. A change of settings that was
+    under way names no node, and the janitor does not touch it;
+3.  writes the rest of the end of each deployment that a cleaning
+    failed, as for any other interrupted deployment: the event
+    `deployment.failed` and, in the deployment's log, the phase that
+    failed and the result;
+4.  removes the rows that ended more than a day ago.
 
-A node judges the others only while its own heartbeats are on time: the
-last 6 of them, or the number that covers `cluster.node_timeout` when
-that is longer, each answered in time, and no write of its own held
-back. A database that is slow for every node therefore declares nobody;
-a node whose own way to the database is slow is declared by the others.
+The event `deployment.failed` of such a deployment is written once,
+whichever node writes it and however often it tries. The janitor writes
+the log only where the log's file is in its node's data directory. With
+the shared data directory that every node of a cluster mounts, that is
+every log that was begun. A janitor that stops after a cleaning loses
+nothing: the next pass, of this janitor or another, asks the database
+which ends are still owed and writes them.
+
+A node judges the others only while its own heartbeats cover
+`cluster.node_timeout`: they were written one after the other, no two
+of them further apart than 10 seconds, from `cluster.node_timeout` ago
+until now, and there are 6 of them at least. A database that is slow
+for every node therefore declares nobody, and a node whose own way to
+the database is slow is declared by the others. A node that was paused,
+for example while its machine was moved or a snapshot was taken, judges
+nobody until its heartbeats cover the timeout again: another node that
+was paused with it gets the time to write its own heartbeat first.
 
 The runs of a member that is declared gone are not moved by this
 release: they stay as they are until a later piece takes them over.
@@ -177,7 +193,8 @@ row that is not ended.
 
 A start that finds earlier rows of its own node ended while the host
 lived (declared gone while it was cut off, or left with runs going on)
-takes back what those rows still run, and says so in its log.
+says so in its log. This release moves nothing then: the runs of those
+rows stay as they are, as the runs of every ended member do.
 
 ## Commands that need the database alone
 
@@ -201,6 +218,18 @@ member counts:
 The refusal is
 [`storage.database_in_use`](./troubleshooting.md#storagedatabase_in_use).
 Stop the Hub on every node of the database, then run the command.
+
+A command declares a silent member gone as the janitor's first step
+does: when the member's heartbeat is older than `cluster.node_timeout`
+by the database's clock. It does so also when it is refused. A command
+sends no heartbeat, so the janitor's rule about its own heartbeats does
+not hold for it: while the database is slow for every node, a command
+finds every heartbeat old and declares every member. Each of those Hubs
+joins again as a new member when the database answers, and its
+deployments under way fail with `deploy.interrupted`. Run these commands
+when the Hubs are stopped, not while the database is slow. The command
+uses the `[cluster]` times of the configuration file it is given: give
+it the file that the Hubs use.
 
 ## Stopping a Hub
 
