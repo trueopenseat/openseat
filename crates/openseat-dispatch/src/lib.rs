@@ -31,6 +31,6 @@ pub use api::{
     SpaceStatus, SpecTemplate, StartGate, Wait, WantedSpec,
 };
 pub use clock::{Clock, FakeClock, SystemClock};
-pub use place::{Noted, PlacesCompared, StaleSpec};
 pub use openseat_types::api::instances::InstanceState;
 pub use openseat_types::api::spaces::SpaceState;
+pub use place::{Noted, PlacesCompared, StaleSpec};

@@ -257,6 +257,8 @@ pub(crate) enum Outcome {
     Unplaced {
         instance: InstanceId,
         reason: ClaimReason,
+        /// The number the place was asked for with.
+        wanted: i64,
     },
     /// What a call of the placement answered.
     Placed(crate::place::PlaceAnswer),
@@ -819,7 +821,11 @@ async fn run_effect(flying: InFlight, effect: Effect) {
                 };
                 Outcome::Started { instance, result }
             } else {
-                Outcome::Unplaced { instance, reason }
+                Outcome::Unplaced {
+                    instance,
+                    reason,
+                    wanted: spec.wanted,
+                }
             }
         }
         Effect::Place(call) => match ctx.placement.get() {

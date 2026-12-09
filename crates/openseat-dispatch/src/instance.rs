@@ -420,7 +420,11 @@ impl SpaceCore {
                 result,
                 tail,
             } => self.on_stopped(&instance, result.is_ok(), tail, now),
-            Outcome::Unplaced { instance, reason } => self.on_unplaced(&instance, reason, now),
+            Outcome::Unplaced {
+                instance,
+                reason,
+                wanted,
+            } => self.on_unplaced(&instance, reason, wanted, now),
             Outcome::Placed(answer) => self.on_place_answer(answer, now),
         }
     }

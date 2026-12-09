@@ -208,10 +208,7 @@ pub(crate) async fn call(
                     .await
             }
             PlaceCall::Restamp { version, from, to } => {
-                placed
-                    .placement
-                    .restamp(space, *version, *from, *to)
-                    .await
+                placed.placement.restamp(space, *version, *from, *to).await
             }
             PlaceCall::Declare { wanted, min } => placed
                 .placement
@@ -225,7 +222,13 @@ pub(crate) async fn call(
         Some((answer, guard)) => (answer, Some(guard)),
         None => (None, None),
     };
-    (PlaceAnswer { call: effect, answer }, guard)
+    (
+        PlaceAnswer {
+            call: effect,
+            answer,
+        },
+        guard,
+    )
 }
 
 /// A call of the `Placement` that a pass decided on.
@@ -488,7 +491,13 @@ impl SpaceCore {
     /// A start got no place: the instance never ran. The budget's room
     /// is given back, nothing counts as a crash, and further starts for
     /// demand wait a moment.
-    pub(crate) fn on_unplaced(&mut self, id: &InstanceId, reason: ClaimReason, now: u64) {
+    pub(crate) fn on_unplaced(
+        &mut self,
+        id: &InstanceId,
+        reason: ClaimReason,
+        wanted: i64,
+        now: u64,
+    ) {
         let Some(instance) = self.instances.get(id) else {
             return;
         };
@@ -504,7 +513,10 @@ impl SpaceCore {
         if let Some(theirs) = user.and_then(|u| self.user_backoff.get_mut(&u)) {
             theirs.probe_refused();
         }
-        if !held && reason != ClaimReason::Minimum {
+        // A spec with another number came meanwhile: its claim is worth
+        // trying at once.
+        let behind = self.current.as_ref().is_some_and(|s| s.wanted != wanted);
+        if !held && !behind && reason != ClaimReason::Minimum {
             self.unplaced_until = now.saturating_add(PAUSE_MS);
             self.node_blocked = true;
         }
@@ -691,7 +703,7 @@ impl SpaceCore {
     }
 
     /// The start for the minimum, when the space was told to be short
-    /// and the wait is over. True when the scaler may go on.
+    /// and the wait is over.
     pub(crate) fn start_for_minimum(&mut self, spec: &Arc<WantedSpec>, have: u64, now: u64) {
         let Some(short) = self.short else {
             return;
