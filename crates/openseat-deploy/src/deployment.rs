@@ -2977,8 +2977,8 @@ impl<S: Store + 'static> Deployer<S> {
             && !late
         {
             log.hub(
-                "the version of this deployment is active; its end was written late, after \
-                 the database was out of reach",
+                "the version of this deployment is active; its end was written late, from \
+                 the stored record",
             );
             if !stored && !log.end_begun().await {
                 inner.logs.close(row.id);
@@ -3048,9 +3048,7 @@ impl<S: Store + 'static> Deployer<S> {
         if let Some(log) = log
             && !late
         {
-            log.hub(
-                "the end of this deployment was written late, after the database was out of reach",
-            );
+            log.hub("the end of this deployment was written late, from the stored record");
             if !stored && !log.end_begun().await {
                 inner.logs.close(row.id);
                 return false;
