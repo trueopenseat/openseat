@@ -542,6 +542,9 @@ async fn join_in(
             .await?;
         tx.all(sql(LOCK_UNCLEANED).bind(earlier.as_str()), |_| Ok(()))
             .await?;
+        // Its entries, which a claim of it holds before the claim's
+        // commit asks for the member's lock (5.2c1).
+        super::placement::lock_of_member_in(tx, earlier.as_str()).await?;
         tx.lock_member_alone(earlier.as_str()).await?;
         if !end_on(
             tx.conn(),
@@ -568,6 +571,9 @@ async fn join_in(
             })
             .await?;
         end_deployments(tx, earlier.as_str()).await?;
+        // Its entries and the rows of its users' own instances are the
+        // successor's (5.2c1).
+        super::placement::move_member_in(tx, earlier.as_str(), new.id.as_str()).await?;
     }
     // 4 and 5. The other members that are not ended: those of this name,
     // and with the rule "alone" those of every name. A stale one is
@@ -704,6 +710,8 @@ async fn clean_in(
     let deployments = end_deployments(tx, id).await?;
     let failed = u32::try_from(deployments.len()).unwrap_or(u32::MAX);
     tx.execute(sql(SET_CLEANED).bind(id)).await?;
+    // Its entries and the rows of its users' own instances go (5.2c1).
+    let (places, bound) = super::placement::clean_member_in(tx, id).await?;
     let now = tx.one(sql(NOW), now_from).await?;
     // The event `node.gone`, here and so once (C108(3)).
     let detail = serde_json::json!({
@@ -729,6 +737,8 @@ async fn clean_in(
     Ok(End::Commit(Some(GoneReport {
         deployments_failed: failed,
         deployments,
+        places,
+        bound,
     })))
 }
 
@@ -877,6 +887,11 @@ impl MemberRepo for PgStore {
             if !end_on(tx.conn(), id.as_str(), Ending::Always, end_as).await? {
                 return Ok(End::Rollback(false));
             }
+            if !running {
+                // A member that stopped everything leaves no entry
+                // behind (5.2c1).
+                super::placement::leave_in(tx, id.as_str()).await?;
+            }
             tx.ended_member(id.as_str());
             Ok(End::Commit(true))
         })
@@ -896,6 +911,11 @@ impl MemberRepo for PgStore {
     async fn delete_ended_members(&self, before: Millis, lease: &LeaseHeld) -> StoreResult<u64> {
         with_retry!(self, "delete_ended_members", |tx| {
             let removed = tx.execute(sql(DELETE_ENDED).bind(before)).await?;
+            // What a member left that has no row any more (5.2c1).
+            tx.execute(sql(super::placement::DELETE_OWNERLESS_ENTRIES))
+                .await?;
+            tx.execute(sql(super::placement::DELETE_OWNERLESS_BOUND))
+                .await?;
             if !tx.lease_held(lease).await? {
                 return Err(named_lease_lost(&lease.name).into());
             }

@@ -529,6 +529,140 @@ pub trait FollowGuard: Send + Sync {
     ) -> PortFuture<'a, Result<Option<crate::api::sources::FollowStop>>>;
 }
 
+// ---------------------------------------------------------------------------
+// Placement: implemented by `openseat-hub` over the store, used by
+// `openseat-dispatch` (stage 5, piece 5.2c1).
+
+use crate::id::{NodeId, VersionId};
+
+/// A space's limits on instances, as the settings of the claiming node's
+/// spec have them. They hold for the cluster as a whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaceLimits {
+    /// `max_instances`.
+    pub max: u32,
+    /// `min_instances`.
+    pub min: u32,
+}
+
+/// Why a node asks for a place (C126).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimReason {
+    /// Requests wait, or spare slots are wanted. Refused when the
+    /// instances of the present `wanted` number have reached the maximum.
+    Demand,
+    /// The space is below its minimum. Refused as `Demand` is, and also
+    /// once the minimum is met: of two nodes that both saw one missing,
+    /// one adds.
+    Minimum,
+    /// The first instance of a change, started before the change is
+    /// written. Refused only when all instances of the space have reached
+    /// twice the maximum.
+    Candidate,
+}
+
+/// The answer to a claim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Claimed {
+    /// The place is the node's: it may start the instance.
+    Yes,
+    /// No room. The node starts nothing, as on a host without room.
+    Full,
+    /// The node built its spec from a `wanted` number that is not the
+    /// space's present one, which is given. It builds the spec again
+    /// before it asks again.
+    Stale { wanted: i64 },
+    /// Another node holds the space alone. Not answered before piece
+    /// 5.2c3.
+    HeldBy(NodeId),
+    /// The user's own instance of the space is on another node.
+    UserElsewhere(NodeId),
+}
+
+/// The instances a node runs of one version of a space, started for one
+/// `wanted` number: what a comparison is given.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunningPlaces {
+    pub space: SpaceId,
+    pub version: VersionId,
+    pub wanted: i64,
+    pub count: u32,
+}
+
+/// What a comparison found running without a place: `lacking` instances
+/// of the version, started for the number. The node claims a place for
+/// each, or stops it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dropped {
+    pub space: SpaceId,
+    pub version: VersionId,
+    pub wanted: i64,
+    pub lacking: u32,
+}
+
+/// Where the instances of a space may run among the members of a cluster
+/// (stage 5, §5). Every call is about the instances of the node that
+/// asks. An error is the database's: the caller treats it as a refusal.
+///
+/// A Hub that is alone on its database sets none, and its dispatcher
+/// decides alone.
+pub trait Placement: Send + Sync {
+    /// Asks for a place for one more instance of `version`, whose spec was
+    /// built from the number `wanted`. With `user`, the instance is that
+    /// user's own.
+    fn claim<'a>(
+        &'a self,
+        space: SpaceId,
+        version: VersionId,
+        wanted: i64,
+        limits: PlaceLimits,
+        reason: ClaimReason,
+        user: Option<UserId>,
+    ) -> PortFuture<'a, Result<Claimed>>;
+
+    /// Gives a place back: the instance has stopped, or did not start.
+    fn give_back<'a>(
+        &'a self,
+        space: SpaceId,
+        version: VersionId,
+        wanted: i64,
+        user: Option<UserId>,
+    ) -> PortFuture<'a, Result<()>>;
+
+    /// Gives a place back before an idle instance is stopped to scale
+    /// down. `false`, and the place is kept, when the space would then
+    /// have fewer instances than `min`: the instance must stay.
+    fn shrink<'a>(
+        &'a self,
+        space: SpaceId,
+        version: VersionId,
+        wanted: i64,
+        min: u32,
+    ) -> PortFuture<'a, Result<bool>>;
+
+    /// Moves the node's places of `version` from one number to another:
+    /// the node's spec did not change with the number, so nothing
+    /// restarts (C99). `false` when `to` is not the space's present
+    /// number.
+    fn restamp<'a>(
+        &'a self,
+        space: SpaceId,
+        version: VersionId,
+        from: i64,
+        to: i64,
+    ) -> PortFuture<'a, Result<bool>>;
+
+    /// Says that the node was given a spec of the space built from the
+    /// number `wanted`, with the minimum `min`: a space with a minimum
+    /// and no instance yet is so known to be below it (C126).
+    fn declare<'a>(&'a self, space: SpaceId, wanted: i64, min: u32) -> PortFuture<'a, Result<()>>;
+
+    /// Compares the node's places with `running`, which is all it runs:
+    /// places for instances that are not there are given back. What runs
+    /// without a place is answered. Nothing is added.
+    fn compare<'a>(&'a self, running: &'a [RunningPlaces]) -> PortFuture<'a, Result<Vec<Dropped>>>;
+}
+
 #[cfg(test)]
 mod access_tests {
     use super::*;

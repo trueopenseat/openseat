@@ -333,6 +333,14 @@ What happens, and what the test checks:
     there is. It changes no other row. The way back is the backup taken
     before the upgrade: a Hub of an earlier release refuses a schema
     with the twenty-second migration.
+
+    The twenty-third migration, `0023_placement.sql` (stage 5), adds
+    the tables `placement_entries` and `bound_instances`, which say on
+    which node of a cluster an instance of a space runs. It changes no
+    row. The tables hold what runs at this moment and nothing to keep:
+    `openseat db copy` leaves them out, and deleting a space removes its
+    rows. The way back is the backup taken before the upgrade: a Hub of
+    an earlier release refuses a schema with the twenty-third migration.
 *   **The Hub is a member of its database (stage 5).** A configuration
     of the release before needs no change. What is different:
     *   *The member's lock.* A Hub holds a lock on the file `member.lock`

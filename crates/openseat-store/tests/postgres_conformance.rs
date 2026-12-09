@@ -62,6 +62,8 @@ use std::time::Duration;
 mod calls;
 #[path = "postgres_members/mod.rs"]
 mod members;
+#[path = "postgres_placement/mod.rs"]
+mod placement;
 #[path = "postgres_races/mod.rs"]
 mod races;
 
@@ -567,6 +569,30 @@ cases! {
         conformance::remains::a_move_writes_and_ends_its_rows_with_its_phase,
 }
 
+// Placement (5.2c1).
+cases! {
+    placement_a_claim_adds_one => conformance::placement::a_claim_adds_one,
+    placement_the_maximum_and_a_stale_number =>
+        conformance::placement::the_maximum_and_a_stale_number,
+    placement_a_new_number_for_the_same_instances =>
+        conformance::placement::a_new_number_for_the_same_instances,
+    placement_the_minimum => conformance::placement::the_minimum,
+    placement_the_comparison_subtracts_and_adds_nothing =>
+        conformance::placement::the_comparison_subtracts_and_adds_nothing,
+    placement_a_user_s_own_instance => conformance::placement::a_user_s_own_instance,
+    placement_deleting_a_space_removes_its_placement =>
+        conformance::placement::deleting_a_space_removes_its_placement,
+    placement_a_member_that_leaves => conformance::placement::a_member_that_leaves,
+    placement_the_succession_moves_the_places =>
+        conformance::placement::the_succession_moves_the_places,
+    placement_one_of_two_scales_down => conformance::placement::one_of_two_scales_down,
+    placement_the_members_share_one_maximum =>
+        conformance::placement::the_members_share_one_maximum,
+    placement_a_draining_member_counts_for_no_minimum =>
+        conformance::placement::a_draining_member_counts_for_no_minimum,
+    placement_entries_of_ended_members => conformance::placement::entries_of_ended_members,
+}
+
 /// A trigger that refuses to delete the record of a gone variant of the
 /// spaces listed in `fail_spaces`: a space whose purge fails.
 const FAIL_SPACES: &str = "CREATE TABLE fail_spaces (space_id text PRIMARY KEY);
@@ -878,6 +904,17 @@ fn migration_22_is_sqlite_s_translated() {
 }
 
 #[test]
+fn migration_23_is_sqlite_s_translated() {
+    let sqlite = statements(include_str!("../migrations/sqlite/0023_placement.sql"));
+    let postgres = statements(include_str!("../migrations/postgres/0023_placement.sql"));
+    assert_eq!(sqlite.len(), 4, "{sqlite:#?}");
+    assert_eq!(sqlite.iter().filter(|s| s.ends_with(") STRICT")).count(), 2);
+    let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
+    assert_eq!(postgres, want);
+    assert!(postgres.iter().all(|s| !s.contains("STRICT")));
+}
+
+#[test]
 fn migration_19_is_sqlite_s_translated() {
     let sqlite = statements(include_str!("../migrations/sqlite/0019_remains.sql"));
     let postgres = statements(include_str!("../migrations/postgres/0019_remains.sql"));
@@ -899,9 +936,13 @@ fn migration_18_is_sqlite_s_translated() {
     assert!(postgres.iter().all(|s| !s.contains("STRICT")));
 }
 
-/// Undoes migrations 21 and 20 on Postgres: the members' tables of 5.2a1
-/// first, then the installation's id.
-const UNDO_20: &str = "ALTER TABLE runs DROP COLUMN has_deadline;
+/// Undoes migrations 23, 21 and 20 on Postgres: the tables of placement
+/// of 5.2c1 first, then the members' tables of 5.2a1, then the
+/// installation's id.
+const UNDO_20: &str = "DROP TABLE bound_instances;
+    DROP TABLE placement_entries;
+    DELETE FROM schema_migrations WHERE number = 23;
+    ALTER TABLE runs DROP COLUMN has_deadline;
     DELETE FROM schema_migrations WHERE number = 22;
     DROP TABLE space_placement;
     DROP TABLE node_beats;
@@ -910,10 +951,13 @@ const UNDO_20: &str = "ALTER TABLE runs DROP COLUMN has_deadline;
     DROP TABLE installation;
     DELETE FROM schema_migrations WHERE number = 20;";
 
-/// Undoes migrations 21, 20, 19 and 18 on Postgres, as `UNDO_20`,
+/// Undoes migrations 23, 21, 20, 19 and 18 on Postgres, as `UNDO_20`,
 /// `UNDO_19` and `UNDO_18` of the SQLite tests do there: what the
 /// baseline at 17 had is left.
-const UNDO_18: &str = "ALTER TABLE runs DROP COLUMN has_deadline;
+const UNDO_18: &str = "DROP TABLE bound_instances;
+    DROP TABLE placement_entries;
+    DELETE FROM schema_migrations WHERE number = 23;
+    ALTER TABLE runs DROP COLUMN has_deadline;
     DELETE FROM schema_migrations WHERE number = 22;
     DROP TABLE space_placement;
     DROP TABLE node_beats;
@@ -966,7 +1010,7 @@ async fn a_populated_database_at_17_takes_migration_18() {
             .fetch_all(&mut conn)
             .await
             .unwrap();
-    assert_eq!(applied, [17, 18, 19, 20, 21, 22]);
+    assert_eq!(applied, [17, 18, 19, 20, 21, 22, 23]);
     assert_eq!(
         store.space(space.id).await.unwrap().unwrap().name,
         space.name
@@ -1122,8 +1166,9 @@ async fn two_stores_opened_at_once_migrate_once() {
             .await
             .unwrap();
     // The baseline, 17, and each migration after it, once (5.1-C2 added
-    // the twentieth).
-    assert_eq!(applied, (17..=PgStore::SCHEMA_VERSION).collect::<Vec<_>>());
+    // the twentieth). The numbers need not be consecutive (C124, C126).
+    assert_eq!(applied.first(), Some(&17));
+    assert_eq!(applied, PgStore::migration_numbers());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1632,6 +1677,13 @@ const WRITE_METHODS: &[&str] = &[
     "note_remain_try",
     "delete_remain",
     "update_rebuild_space_remains",
+    "claim_place",
+    "release_place",
+    "shrink_place",
+    "restamp_place",
+    "declare_place",
+    "raise_wanted",
+    "set_own_entries",
 ];
 
 const POLICY: AttemptPolicy = AttemptPolicy {
@@ -1854,7 +1906,10 @@ async fn call(store: &PgStore, method: &str) {
             .await
             .unwrap(),
         other => {
-            if !calls::call(store, &owner, other).await && !members::call(store, other).await {
+            if !calls::call(store, &owner, other).await
+                && !members::call(store, other).await
+                && !placement::call(store, other).await
+            {
                 panic!("the test does not call `{other}`: add it")
             }
         }

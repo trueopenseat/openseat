@@ -10334,3 +10334,71 @@ unchanged.
   that stay.
 - Left: `~name/`, a path glued to a character of a name, the tail of a
   path after a space, the keys of an error's detail, `file://host/`.
+
+### Stage 5, piece 5.2c1, round a: the places of instances in the store and in the dispatcher (C126)
+
+A space's limits are to hold for a cluster as a whole. This round builds
+the store's side and the dispatcher's side. The Hub does not use them
+yet: it gives its dispatcher no placement, so a Hub behaves as before.
+
+- Migration `0023_placement.sql` on both databases adds the tables
+  `placement_entries` (how many instances of a space, a version and a
+  `wanted` number a member has) and `bound_instances` (which member has
+  a user's own instance). The number 22 is left to the piece built
+  beside this one. `openseat db copy` leaves both tables out, and
+  deleting a space removes its rows.
+- `PlacementRepo` in the store, on both databases: `claim_place`,
+  `release_place`, `shrink_place`, `restamp_place`, `declare_place`,
+  `raise_wanted`, `set_own_entries`, and the readings `entries_of`,
+  `entries_all`, `below_minimum`, `wanted_of`, `placement_of` and
+  `bound_instance`. The rules are in the store (`placement.rs`): a
+  claim for demand is refused at the space's maximum, a claim for the
+  minimum also when the minimum is met or the member drains, a claim
+  for a candidate only at twice the maximum; an idle instance may stop
+  only when the minimum still holds without it. On PostgreSQL every
+  such write takes the space's placement row first, then entry rows,
+  and the member's lock last.
+- A member that succeeds an earlier one of the same name takes its
+  entries. A member that left and runs nothing, and a member that is
+  cleaned, lose theirs.
+- `NodeId` is in `openseat-types` (C126(7)); the store uses it from
+  there.
+- The port `Placement` in `openseat-types`: `claim`, `give_back`,
+  `shrink`, `restamp`, `declare`, `compare`.
+- The dispatcher with a `Placement` (`Dispatcher::place_with`): it asks
+  for a place before it asks a backend to start an instance, and gives
+  the place back once when the instance has ended. A refusal starts
+  nothing, counts no crash, and holds new starts of the space for 2 s;
+  requests are answered as on a node without room. An idle instance is
+  stopped only after the placement said yes, one at a time; after a no
+  it is not asked again before the idle timeout, or 60 s if that is
+  longer. A spec that differs only in its number moves the places and
+  restarts nothing. Told that a space is below its minimum
+  (`below_minimum`), it waits 500 ms for each instance the node has,
+  and up to 500 ms more at random, and then asks. `compare_places`
+  tells the placement what runs, asks again for the place of each
+  instance that has none, oldest first, and stops those that are
+  refused, with the event `space.over_limit`.
+- A call to the placement has 5 s. While it does not answer nothing
+  starts, nothing counts as a crash, and open sessions are served.
+- With a placement the event `instance.starting` is written when the
+  instance has its place, not when the start was decided. A start that
+  got no place writes no event.
+- `WantedSpec` has the field `wanted`, the space's number the spec was
+  built with. It is `0` everywhere in this round.
+- Tests: the store's conformance cases of placement on both databases;
+  on PostgreSQL the order of locks of every placement write, sixteen
+  claims at once with and without the lock, the member's check at
+  commit, and three pairs of writes that must not deadlock; the copy
+  in both directions; the dispatcher against a placement held in
+  memory (`tests/placement.rs`), with fifty requests at two nodes that
+  never pass a maximum of four.
+- Tests changed because what they stated is no longer true: the tests
+  that list the migrations of a database (store conformance on both
+  databases, and the Hub's lists of what an upgrade undoes) state the
+  list with 23 after 21.
+- Not in this round: the Hub's use of all this (its `placement.rs`, the
+  look every few seconds, the comparison at a join and a rejoin), the
+  number raised by the writes that change a spec, `docs/cluster.md`,
+  the harness file `cluster_limits.rs` (round b); a user's own instance
+  on one node only (5.2c2).

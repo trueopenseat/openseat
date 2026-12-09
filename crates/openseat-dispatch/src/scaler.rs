@@ -128,6 +128,11 @@ impl Budgets {
         self.host.instances()
     }
 
+    /// The instances counted against any budget: what the node has.
+    pub fn all_instances(&self) -> u64 {
+        self.host.instances() + self.own.values().map(HostBudget::instances).sum::<u64>()
+    }
+
     pub fn hold(&mut self, backend: &str) {
         self.held.insert(backend.to_owned());
     }
@@ -180,6 +185,11 @@ impl SpaceCore {
     /// one instance per user, a user's instance of an earlier spec does
     /// until that user has no open session.
     pub(crate) fn takes_new_work(&self, i: &crate::instance::Instance) -> bool {
+        // An instance whose stop for being idle is being asked about
+        // takes nothing new: its place may be given up already.
+        if self.shrinking.as_ref() == Some(&i.id) {
+            return false;
+        }
         i.generation == self.generation || (self.per_user() && i.user.is_some())
     }
 
@@ -217,11 +227,32 @@ impl SpaceCore {
             return;
         }
         let s = &spec.settings;
-        let wanted = wanted_instances(self.slots_in_use(), self.waiting(), s);
+        let places = self.places();
         let have = self.have();
+        let wanted = if places {
+            // The minimum is the cluster's, or every node would hold it
+            // (C126(4)). Nor does a node that has nothing and is asked
+            // for nothing start an instance for the spare slots.
+            let mut own = s.clone();
+            own.min_instances = 0;
+            let asked = self.slots_in_use() + self.waiting();
+            if have == 0 && asked == 0 {
+                own.spare_slots = 0;
+            }
+            wanted_instances(self.slots_in_use(), self.waiting(), &own)
+        } else {
+            wanted_instances(self.slots_in_use(), self.waiting(), s)
+        };
         self.node_blocked = false;
+        if places && !self.backoff.is_active() {
+            self.start_for_minimum(&spec, have, now);
+        }
+        let have = self.have();
 
-        if self.backoff.is_active() {
+        if self.place_paused(now) {
+            // A start got no place a moment ago: as a host without room.
+            self.node_blocked = have < wanted;
+        } else if self.backoff.is_active() {
             // One probe start per interval and nothing else.
             if self.backoff.probe_due(now) && have < u64::from(s.max_instances) {
                 if self.ctx.try_reserve(&spec.backend, s.memory.as_bytes()) {
@@ -260,6 +291,16 @@ impl SpaceCore {
             idle.sort();
             let excess = usize::try_from(have - wanted).unwrap_or(usize::MAX);
             for (_, id) in idle.into_iter().take(excess) {
+                if places {
+                    // The cluster is asked first, one instance at a
+                    // time: it refuses below the space's minimum.
+                    if self.shrinking.is_some() || now < self.shrink_again {
+                        break;
+                    }
+                    if self.ask_to_shrink(&id, s.min_instances) {
+                        break;
+                    }
+                }
                 self.drain(&id, "idle", now);
             }
         }

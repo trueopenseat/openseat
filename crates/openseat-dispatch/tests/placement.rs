@@ -1,0 +1,741 @@
+//! Places among the nodes of a cluster (stage 5, piece 5.2c1): the
+//! dispatcher asks for a place before it starts an instance, gives it
+//! back when the instance ends, asks before it stops an idle one, and
+//! compares what it holds with what it runs. The places are kept in
+//! memory here, with the rules the store has.
+
+mod common;
+
+use common::{Answers, App, Asked, Hub, Places, secs};
+use openseat_dispatch::{
+    Acquired, DispatchOptions, Gate, InstanceState, Noted, Request, SpaceState,
+};
+use openseat_exec::InstanceRef;
+use openseat_exec::fake::Behaviour;
+use openseat_types::error::{Error, ErrorCode};
+use openseat_types::id::{ContentSessionId, InstanceId, UserId};
+use openseat_types::ports::{ClaimReason, Claimed, PlaceLimits, Placement};
+use openseat_types::units;
+use std::time::Duration;
+use tokio::task::JoinHandle;
+
+/// A service whose instances take one request each, at most `max`.
+fn service(max: u32) -> App {
+    App::request().tune(|s| {
+        s.capacity.slots_per_instance = Some(1);
+        s.capacity.max_instances = Some(max);
+        s.capacity.wait_timeout = Some(units::Duration::from_secs(2));
+    })
+}
+
+async fn wanted(h: &Hub, app: &App, hash: &str) {
+    h.d.set_spec(app.space, app.spec(hash), Gate::ReadyFirst)
+        .wait()
+        .await
+        .unwrap();
+    h.settle().await;
+}
+
+async fn deployed(h: &Hub, app: &App, hash: &str) -> InstanceId {
+    let change = h.d.set_spec(app.space, app.spec(hash), Gate::Deploy);
+    h.settle().await;
+    change.wait().await.expect("the deployment succeeds");
+    let ready = h.in_state(app.space, InstanceState::Ready);
+    assert_eq!(ready.len(), 1, "one instance is ready after a deployment");
+    ready[0].clone()
+}
+
+/// A request that waits for a slot, in a task.
+fn asking(h: &Hub, app: &App) -> JoinHandle<Acquired> {
+    let (d, space) = (h.d.clone(), app.space);
+    tokio::spawn(async move { d.acquire(space, Request::held()).await })
+}
+
+fn claims(places: &Places) -> Vec<(ClaimReason, Claimed)> {
+    places
+        .asked()
+        .into_iter()
+        .filter_map(|asked| match asked {
+            Asked::Claim { reason, answer, .. } => Some((reason, answer)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn count(places: &Places, what: impl Fn(&Asked) -> bool) -> usize {
+    places.asked().iter().filter(|asked| what(asked)).count()
+}
+
+fn given_back(places: &Places) -> usize {
+    count(places, |asked| matches!(asked, Asked::GiveBack { .. }))
+}
+
+fn limits(max: u32, min: u32) -> PlaceLimits {
+    PlaceLimits { max, min }
+}
+
+/// With no `Placement` the dispatcher decides alone: nothing is asked.
+#[tokio::test]
+async fn without_a_placement_no_place_is_asked_for() {
+    let places = Places::default();
+    let h = Hub::new();
+    let app = service(4);
+    let instance = deployed(&h, &app, "h1").await;
+    let lease = h.lease(app.space, Request::held()).await;
+    drop(lease);
+    h.d.stop_instance(app.space, &instance).unwrap();
+    h.settle().await;
+    assert_eq!(h.d.compare_places().await.unwrap().stopped, Vec::new());
+    assert_eq!(h.d.below_minimum(app.space, 0, 1), Noted::Waits);
+    h.run(secs(3)).await;
+    assert_eq!(places.asked(), Vec::new());
+    assert_eq!(h.starts(), 1);
+}
+
+/// A start asks for its place first: the backend is asked only for an
+/// instance that has one.
+#[tokio::test]
+async fn a_start_asks_for_its_place_before_the_backend_is_asked() {
+    let places = Places::default();
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    let app = service(4);
+    deployed(&h, &app, "h1").await;
+    // A change's instance is a candidate (C126(2)).
+    assert_eq!(
+        claims(&places),
+        vec![(ClaimReason::Candidate, Claimed::Yes)]
+    );
+    assert_eq!(*node.seen.lock().unwrap(), vec![0]);
+    assert_eq!(h.starts(), 1);
+    assert_eq!(places.of(&node.id, app.space), 1);
+    assert_eq!(h.events.count("instance.starting"), 1);
+    // Demand beyond the one instance asks as demand.
+    let first = h.lease(app.space, Request::held()).await;
+    let second = asking(&h, &app);
+    h.run(secs(2)).await;
+    assert!(matches!(second.await.unwrap(), Acquired::Granted(_)));
+    assert_eq!(
+        claims(&places),
+        vec![
+            (ClaimReason::Candidate, Claimed::Yes),
+            (ClaimReason::Demand, Claimed::Yes)
+        ]
+    );
+    assert_eq!(*node.seen.lock().unwrap(), vec![0, 1]);
+    assert_eq!(places.of(&node.id, app.space), 2);
+    drop(first);
+}
+
+/// `Full` starts nothing, gives the budget's room back and counts no
+/// crash; those who wait get the "at capacity" answer.
+#[tokio::test]
+async fn a_full_space_starts_nothing_and_counts_no_crash() {
+    let places = Places::default();
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    let app = service(2);
+    // Another node has the two instances the space may have.
+    let other = places.node(std::sync::Arc::new(|| 0));
+    for _ in 0..2 {
+        let answer = other
+            .claim(
+                app.space,
+                app.version,
+                0,
+                limits(2, 0),
+                ClaimReason::Demand,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer, Claimed::Yes);
+    }
+    wanted(&h, &app, "h1").await;
+    let waiting = asking(&h, &app);
+    h.run(secs(10)).await;
+    let Acquired::AtCapacity(refusal) = waiting.await.unwrap() else {
+        panic!("the request was not refused");
+    };
+    assert_eq!(refusal.code, ErrorCode::NodeAtCapacity);
+    assert_eq!(h.starts(), 0, "the backend was asked");
+    assert_eq!(h.d.host_instances(), 0, "the budget's room is kept");
+    assert_eq!(h.events.count("instance.starting"), 0);
+    assert_eq!(h.events.count("instance.crashed"), 0);
+    assert_eq!(h.events.count("space.crash_loop"), 0);
+    assert_eq!(h.live(app.space), Vec::new());
+    assert_ne!(h.d.status(app.space).unwrap().state, SpaceState::CrashLoop);
+    assert_eq!(places.of(&node.id, app.space), 0);
+    assert!(
+        claims(&places)
+            .iter()
+            .skip(2)
+            .all(|claim| *claim == (ClaimReason::Demand, Claimed::Full))
+    );
+    // It is asked again while someone waits, and not at every pass.
+    let asked = claims(&places).len() - 2;
+    assert!((1..=3).contains(&asked), "{asked} claims in two seconds");
+
+    // A place comes free: the next request gets its instance.
+    other
+        .give_back(app.space, app.version, 0, None)
+        .await
+        .unwrap();
+    let waiting = asking(&h, &app);
+    h.run(secs(4)).await;
+    assert!(matches!(waiting.await.unwrap(), Acquired::Granted(_)));
+    assert_eq!(h.starts(), 1);
+    assert_eq!(places.of(&node.id, app.space), 1);
+    assert_eq!(places.peak(app.space), 2);
+}
+
+/// A start that fails, a stop, a crash and a lost instance each give
+/// the place back once.
+#[tokio::test]
+async fn an_instance_that_ends_gives_its_place_back_once() {
+    for end in ["start_fails", "stopped", "crashed", "lost"] {
+        let places = Places::default();
+        let h = Hub::new();
+        let node = h.join(&places, None);
+        let app = service(4);
+        if end == "start_fails" {
+            h.fake.push_behaviour(Behaviour::StartFails(Error::new(
+                ErrorCode::StorageNoSpace,
+                "the backend could not start it",
+            )));
+            let change = h.d.set_spec(app.space, app.spec("h1"), Gate::Deploy);
+            h.run(secs(3)).await;
+            assert!(change.wait().await.is_err());
+        } else {
+            let instance = deployed(&h, &app, "h1").await;
+            assert_eq!(places.of(&node.id, app.space), 1);
+            assert_eq!(given_back(&places), 0);
+            let iref = InstanceRef::new(instance.clone());
+            match end {
+                "stopped" => h.d.stop_instance(app.space, &instance).unwrap(),
+                "crashed" => assert!(h.fake.kill(&iref, 1)),
+                _ => {
+                    use openseat_exec::Backend;
+                    h.fake.stop(&iref, Duration::ZERO).await.unwrap();
+                }
+            }
+            h.run(secs(3)).await;
+        }
+        assert_eq!(h.live(app.space), Vec::new(), "{end}");
+        assert_eq!(places.of(&node.id, app.space), 0, "{end}");
+        assert_eq!(given_back(&places), 1, "{end}");
+        assert_eq!(claims(&places).len(), 1, "{end}");
+        h.run(secs(120)).await;
+        assert_eq!(given_back(&places), 1, "{end}");
+    }
+}
+
+/// Fifty requests at once at two dispatchers that share the places of a
+/// space with `max_instances = 4`: never more than four instances.
+/// `hashes` are the spec hashes of the two nodes.
+async fn fifty_requests(hashes: [&'static str; 2]) {
+    let places = Places::default();
+    let app = service(4);
+    let hubs = [Hub::new(), Hub::new()];
+    let nodes = [
+        hubs[0].join(&places, Some((&app, hashes[0]))),
+        hubs[1].join(&places, Some((&app, hashes[1]))),
+    ];
+    for (h, hash) in hubs.iter().zip(hashes) {
+        wanted(h, &app, hash).await;
+    }
+    let mut asked = Vec::new();
+    for n in 0..50 {
+        asked.push(asking(&hubs[n % 2], &app));
+    }
+    for _ in 0..8 {
+        for h in &hubs {
+            h.run(secs(1)).await;
+            assert!(places.current(app.space) <= 4);
+        }
+    }
+    let mut granted = Vec::new();
+    for answer in asked {
+        match answer.await.unwrap() {
+            Acquired::Granted(lease) => granted.push(lease),
+            Acquired::AtCapacity(_) => {}
+            Acquired::Wait(_) => panic!("a held request does not get the page"),
+        }
+    }
+    // Checked after every claim, by the places themselves.
+    assert_eq!(places.peak(app.space), 4);
+    assert_eq!(places.all(app.space), 4);
+    assert_eq!(granted.len(), 4);
+    let started: usize = hubs.iter().map(Hub::starts).sum();
+    assert_eq!(started, 4);
+    let held: u32 = nodes.iter().map(|n| places.of(&n.id, app.space)).sum();
+    assert_eq!(held, 4);
+    for h in &hubs {
+        // No instance was taken for one of an earlier spec.
+        assert_eq!(h.events.count("instance.draining"), 0);
+        assert_eq!(h.events.count("instance.crashed"), 0);
+        h.check(app.space);
+    }
+}
+
+#[tokio::test]
+async fn fifty_requests_at_two_nodes_never_pass_the_maximum_of_four() {
+    fifty_requests(["h1", "h1"]).await;
+}
+
+/// The two nodes' specs hash differently, as with two releases or two
+/// interpreter paths: what is current is the number, the same question
+/// on every node.
+#[tokio::test]
+async fn two_specs_that_hash_differently_share_one_maximum() {
+    fifty_requests(["h-of-one-node", "h-of-the-other"]).await;
+}
+
+/// A claim with a number behind the row's is refused as stale: the spec
+/// is built again and the claim made with the new number. A spec with
+/// the same hash and a new number moves the places and restarts nothing.
+#[tokio::test]
+async fn a_stale_number_is_asked_again_and_a_new_number_restarts_nothing() {
+    let places = Places::default();
+    let h = Hub::new();
+    let app = service(4);
+    let node = h.join(&places, Some((&app, "h1")));
+    // The space's number moved on before this node asked.
+    assert_eq!(places.raise(app.space), 1);
+    wanted(&h, &app, "h1").await;
+    let waiting = asking(&h, &app);
+    h.run(secs(1)).await;
+    let Acquired::Granted(lease) = waiting.await.unwrap() else {
+        panic!("the request got no instance");
+    };
+    assert_eq!(
+        claims(&places),
+        vec![
+            (ClaimReason::Demand, Claimed::Stale { wanted: 1 }),
+            (ClaimReason::Demand, Claimed::Yes)
+        ]
+    );
+    assert_eq!(h.starts(), 1);
+    assert_eq!(places.current(app.space), 1);
+    let instance = lease.instance_id().clone();
+    drop(lease);
+
+    // The number moves on again; the spec is the same.
+    assert_eq!(places.raise(app.space), 2);
+    assert_eq!(places.current(app.space), 0);
+    let mut spec = app.spec("h1");
+    spec.wanted = 2;
+    h.d.set_spec(app.space, spec, Gate::ReadyFirst)
+        .wait()
+        .await
+        .unwrap();
+    h.run(secs(2)).await;
+    assert_eq!(
+        count(&places, |asked| *asked
+            == Asked::Restamp {
+                from: 1,
+                to: 2,
+                answer: true
+            }),
+        1
+    );
+    assert_eq!(places.current(app.space), 1);
+    assert_eq!(h.starts(), 1, "an instance was replaced");
+    assert_eq!(
+        h.in_state(app.space, InstanceState::Ready),
+        vec![instance.clone()]
+    );
+    assert_eq!(h.events.count("instance.draining"), 0);
+    // The instance gives back the place of the new number.
+    h.d.stop_instance(app.space, &instance).unwrap();
+    h.run(secs(2)).await;
+    assert_eq!(places.all(app.space), 0);
+    assert_eq!(places.of(&node.id, app.space), 0);
+}
+
+/// A number that could not be moved when the spec came is moved by the
+/// next comparison, and nothing restarts.
+#[tokio::test]
+async fn a_number_that_could_not_be_moved_is_moved_by_the_comparison() {
+    let places = Places::default();
+    let h = Hub::new();
+    let app = service(4);
+    let node = h.join(&places, Some((&app, "h1")));
+    wanted(&h, &app, "h1").await;
+    let waiting = asking(&h, &app);
+    h.run(secs(1)).await;
+    let Acquired::Granted(lease) = waiting.await.unwrap() else {
+        panic!("the request got no instance");
+    };
+    assert_eq!(places.current(app.space), 1);
+
+    assert_eq!(places.raise(app.space), 1);
+    places.answer(Answers::Fails);
+    let mut spec = app.spec("h1");
+    spec.wanted = 1;
+    h.d.set_spec(app.space, spec, Gate::ReadyFirst)
+        .wait()
+        .await
+        .unwrap();
+    h.run(secs(2)).await;
+    let moved = |places: &Places| {
+        count(places, |asked| {
+            matches!(asked, Asked::Restamp { from: 0, to: 1, .. })
+        })
+    };
+    assert_eq!(moved(&places), 0);
+    assert_eq!(places.current(app.space), 0);
+    assert_eq!(places.all(app.space), 1);
+
+    places.answer(Answers::Yes);
+    let compared = h.d.compare_places().await.unwrap();
+    assert_eq!(
+        (compared.claimed, compared.stopped),
+        (Vec::new(), Vec::new())
+    );
+    h.run(secs(2)).await;
+    assert_eq!(moved(&places), 1);
+    assert_eq!(places.current(app.space), 1);
+    assert_eq!(places.of(&node.id, app.space), 1);
+    assert_eq!(h.starts(), 1, "an instance was replaced");
+    assert_eq!(h.events.count("instance.draining"), 0);
+    drop(lease);
+}
+
+/// An idle instance drains only after the question was answered yes; a
+/// refusal keeps it and is not asked again at every pass.
+#[tokio::test]
+async fn an_idle_instance_is_stopped_only_when_the_minimum_allows() {
+    let places = Places::default();
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    let app = service(4).tune(|s| {
+        s.capacity.min_instances = Some(1);
+        s.capacity.idle_timeout = Some(units::Duration::from_secs(10));
+    });
+    let instance = deployed(&h, &app, "h1").await;
+    assert_eq!(places.minimum(app.space), 1);
+    let shrinks = |answer: bool| {
+        count(
+            &places,
+            |asked| matches!(asked, Asked::Shrink { answer: a, .. } if *a == answer),
+        )
+    };
+    h.run(secs(9)).await;
+    assert_eq!(
+        shrinks(false) + shrinks(true),
+        0,
+        "asked before it was idle"
+    );
+    h.run(secs(3)).await;
+    // The one instance is the space's minimum: it stays.
+    assert_eq!(shrinks(false), 1);
+    assert_eq!(
+        h.in_state(app.space, InstanceState::Ready),
+        vec![instance.clone()]
+    );
+    h.run(secs(50)).await;
+    assert_eq!(shrinks(false), 1, "asked again within a minute");
+    assert_eq!(
+        h.in_state(app.space, InstanceState::Ready),
+        vec![instance.clone()]
+    );
+    assert_eq!(h.events.count("instance.draining"), 0);
+    h.run(secs(15)).await;
+    assert_eq!(shrinks(false), 2);
+
+    // Another node has an instance of the space now: this one may go.
+    let other = places.node(std::sync::Arc::new(|| 0));
+    let answer = other
+        .claim(
+            app.space,
+            app.version,
+            0,
+            limits(4, 1),
+            ClaimReason::Demand,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer, Claimed::Yes);
+    h.run(secs(70)).await;
+    assert_eq!(shrinks(true), 1);
+    assert_eq!(
+        h.events.last_cause("instance.draining").as_deref(),
+        Some("idle")
+    );
+    assert_eq!(h.live(app.space), Vec::new());
+    assert_eq!(places.of(&node.id, app.space), 0);
+    assert_eq!(places.current(app.space), 1);
+    assert_eq!(
+        given_back(&places),
+        0,
+        "the place was given up by the answer"
+    );
+}
+
+/// Told that a space is one short of its minimum, the dispatcher waits
+/// and then asks; at its host limit it does not ask; a second dispatcher
+/// told the same finds the place taken.
+#[tokio::test]
+async fn a_space_below_its_minimum_gets_an_instance_after_the_wait() {
+    let places = Places::default();
+    let app = service(4).tune(|s| s.capacity.min_instances = Some(1));
+    let other_app = service(4);
+    let minimum = |places: &Places| {
+        claims(places)
+            .into_iter()
+            .filter(|(reason, _)| *reason == ClaimReason::Minimum)
+            .collect::<Vec<_>>()
+    };
+
+    // A node at its host limit.
+    let limited = DispatchOptions {
+        host_instances: 1,
+        ..DispatchOptions::default()
+    };
+    let full = Hub::with(limited);
+    full.join(&places, None);
+    deployed(&full, &other_app, "h1").await;
+    wanted(&full, &app, "h1").await;
+    assert_eq!(places.minimum(app.space), 1, "the minimum was declared");
+    assert_eq!(full.d.below_minimum(app.space, 0, 1), Noted::Waits);
+    full.run(secs(5)).await;
+    assert_eq!(minimum(&places), Vec::new(), "a node without room asked");
+    assert_eq!(full.starts(), 1);
+
+    // A node with one instance of another space, and room.
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    assert_eq!(h.d.below_minimum(app.space, 0, 1), Noted::NoSpec);
+    deployed(&h, &other_app, "h2").await;
+    wanted(&h, &app, "h1").await;
+    assert_eq!(h.d.below_minimum(app.space, 7, 1), Noted::Stale);
+    assert_eq!(h.d.below_minimum(app.space, 0, 1), Noted::Waits);
+    h.settle().await;
+    // Half a second for the instance it has, and up to as much more.
+    h.advance(Duration::from_millis(450)).await;
+    assert_eq!(minimum(&places), Vec::new(), "asked before the wait");
+    // Told again meanwhile: the wait is not begun anew.
+    assert_eq!(h.d.below_minimum(app.space, 0, 1), Noted::Waits);
+    h.advance(Duration::from_millis(600)).await;
+    assert_eq!(minimum(&places), vec![(ClaimReason::Minimum, Claimed::Yes)]);
+    h.run(secs(2)).await;
+    assert_eq!(h.in_state(app.space, InstanceState::Ready).len(), 1);
+    assert_eq!(places.of(&node.id, app.space), 1);
+
+    // A second node was told the same, and comes later.
+    let late = Hub::new();
+    let late_node = late.join(&places, None);
+    wanted(&late, &app, "h1").await;
+    assert_eq!(late.d.below_minimum(app.space, 0, 1), Noted::Waits);
+    late.run(secs(3)).await;
+    assert_eq!(
+        minimum(&places),
+        vec![
+            (ClaimReason::Minimum, Claimed::Yes),
+            (ClaimReason::Minimum, Claimed::Full)
+        ]
+    );
+    assert_eq!(late.starts(), 0);
+    assert_eq!(places.of(&late_node.id, app.space), 0);
+    assert_eq!(late.events.count("instance.crashed"), 0);
+    // The refusal is no host without room: demand is served at once.
+    let waiting = asking(&late, &app);
+    late.run(secs(1)).await;
+    assert!(matches!(waiting.await.unwrap(), Acquired::Granted(_)));
+}
+
+/// The comparison subtracts what the node holds and does not run, and
+/// adds nothing.
+#[tokio::test]
+async fn the_comparison_subtracts_what_does_not_run() {
+    let places = Places::default();
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    let app = service(4);
+    let instance = deployed(&h, &app, "h1").await;
+    // A place that was given after the dispatcher stopped waiting for
+    // the answer: nothing runs for it.
+    let answer = node
+        .claim(
+            app.space,
+            app.version,
+            0,
+            limits(4, 0),
+            ClaimReason::Demand,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer, Claimed::Yes);
+    assert_eq!(places.of(&node.id, app.space), 2);
+    let compared = h.d.compare_places().await.unwrap();
+    assert_eq!(
+        (compared.claimed, compared.stopped),
+        (Vec::new(), Vec::new())
+    );
+    assert_eq!(places.of(&node.id, app.space), 1);
+    assert_eq!(
+        h.in_state(app.space, InstanceState::Ready),
+        vec![instance.clone()]
+    );
+
+    // An instance killed behind the dispatcher: its place is gone at the
+    // next comparison at the latest.
+    assert!(h.fake.kill(&InstanceRef::new(instance), 1));
+    h.run(secs(2)).await;
+    h.d.compare_places().await.unwrap();
+    assert_eq!(places.of(&node.id, app.space), 0);
+    assert_eq!(places.all(app.space), 0);
+
+    // While the places do not answer, the comparison says so and
+    // changes nothing.
+    places.answer(Answers::Fails);
+    assert!(h.d.compare_places().await.is_err());
+}
+
+/// A node that was declared gone and joins again asks for a place for
+/// each instance it runs, the oldest first. With room for two of three,
+/// the newest is stopped, and `space.over_limit` is recorded.
+#[tokio::test]
+async fn a_rejoin_keeps_what_has_room_and_stops_the_newest() {
+    let places = Places::default();
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    let app = service(4);
+    wanted(&h, &app, "h1").await;
+    let mut leases = Vec::new();
+    let mut order = Vec::new();
+    for _ in 0..3 {
+        let waiting = asking(&h, &app);
+        h.run(secs(2)).await;
+        let Acquired::Granted(lease) = waiting.await.unwrap() else {
+            panic!("the request got no instance");
+        };
+        order.push(lease.instance_id().clone());
+        leases.push(lease);
+    }
+    assert_eq!(places.of(&node.id, app.space), 3);
+    // Declared gone and cleaned while it was cut off; another node
+    // started two instances meanwhile.
+    places.clean(&node.id);
+    let other = places.node(std::sync::Arc::new(|| 0));
+    for _ in 0..2 {
+        other
+            .claim(
+                app.space,
+                app.version,
+                0,
+                limits(4, 0),
+                ClaimReason::Demand,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let compared = h.d.compare_places().await.unwrap();
+    h.settle().await;
+    assert_eq!(compared.claimed, order[..2].to_vec());
+    assert_eq!(compared.stopped, order[2..].to_vec());
+    assert_eq!(places.of(&node.id, app.space), 2);
+    assert_eq!(places.current(app.space), 4);
+    let over = h.events.of("space.over_limit");
+    assert_eq!(over.len(), 1);
+    assert_eq!(over[0].detail["instances"][0], order[2].as_str());
+    assert_eq!(
+        h.events.last_cause("instance.stopping").as_deref(),
+        Some("over_limit")
+    );
+    h.run(secs(3)).await;
+    assert_eq!(h.in_state(app.space, InstanceState::Ready).len(), 2);
+    assert_eq!(h.live(app.space).len(), 2);
+    // The stopped one had no place to give back.
+    assert_eq!(places.of(&node.id, app.space), 2);
+    assert_eq!(places.current(app.space), 4);
+    // The next comparison finds nothing to do.
+    let again = h.d.compare_places().await.unwrap();
+    assert_eq!((again.claimed, again.stopped), (Vec::new(), Vec::new()));
+    drop(leases);
+}
+
+/// Places that answer an error, or not at all, for 90 s: nothing starts,
+/// nothing crashes, and open sessions are served.
+#[tokio::test]
+async fn while_the_places_do_not_answer_nothing_starts_and_sessions_are_served() {
+    for silence in [Answers::Fails, Answers::Never] {
+        let places = Places::default();
+        let h = Hub::new();
+        let node = h.join(&places, None);
+        // The time an instance has to start is shorter than the time a
+        // question may take: no time runs while the place is asked for.
+        let app = App::session().tune(|s| {
+            s.capacity.slots_per_instance = Some(1);
+            s.capacity.max_instances = Some(4);
+            s.capacity.startup_timeout = Some(units::Duration::from_secs(3));
+        });
+        deployed(&h, &app, "h1").await;
+        let page = || {
+            Request::page()
+                .user(UserId::new())
+                .content_session(ContentSessionId::new())
+        };
+        let mine = page();
+        let first = h.lease(app.space, mine.clone()).await;
+        let routing = first.routing_value().expect("a new session").to_owned();
+        drop(first);
+        let mine = mine.routing(routing);
+        drop(h.lease(app.space, mine.clone()).await);
+
+        places.answer(silence);
+        // Someone else wants a session, for which an instance must start.
+        let d = h.d.clone();
+        let space = app.space;
+        let other = page();
+        for second in 0..90 {
+            h.clock.advance(secs(1));
+            h.d.poke_all();
+            for _ in 0..200 {
+                tokio::task::yield_now().await;
+            }
+            if second % 5 == 0 {
+                let answer = d.acquire(space, other.clone()).await;
+                assert!(!matches!(answer, Acquired::Granted(_)), "{silence:?}");
+                // The open session is served all along.
+                let served = d.acquire(space, mine.clone()).await;
+                assert!(matches!(served, Acquired::Granted(_)), "{silence:?}");
+            }
+        }
+        assert_eq!(h.starts(), 1, "{silence:?}");
+        assert_eq!(h.events.count("instance.crashed"), 0, "{silence:?}");
+        assert_eq!(h.events.count("space.crash_loop"), 0, "{silence:?}");
+        assert_eq!(h.events.count("instance.starting"), 1, "{silence:?}");
+        assert_eq!(h.in_state(app.space, InstanceState::Ready).len(), 1);
+        // One question may be open at this moment, and it holds its room on
+        // the host until it is answered or given up.
+        let open = u64::from(silence == Answers::Never);
+        assert!(
+            (1..=1 + open).contains(&h.d.host_instances()),
+            "{silence:?}"
+        );
+        assert_eq!(places.of(&node.id, app.space), 1);
+
+        // They answer again: the instance starts.
+        places.answer(Answers::Yes);
+        let mut theirs = None;
+        for _ in 0..10 {
+            h.clock.advance(secs(1));
+            h.d.poke_all();
+            for _ in 0..200 {
+                tokio::task::yield_now().await;
+            }
+            if theirs.is_none() {
+                theirs = d.acquire(space, other.clone()).await.lease();
+            }
+        }
+        h.settle().await;
+        assert!(theirs.is_some(), "{silence:?}");
+        assert_eq!(h.starts(), 2, "{silence:?}");
+        assert_eq!(places.of(&node.id, app.space), 2);
+    }
+}
