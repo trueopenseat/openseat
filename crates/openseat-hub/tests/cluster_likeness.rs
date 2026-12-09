@@ -1,0 +1,219 @@
+//! Piece 5.2b3: nodes must be alike where it matters (stage 5, §6).
+//! Two nodes join one database. A node that differs from the one that
+//! has been active longest, in an item that must be equal, is refused with
+//! `node.mismatch` naming the item. A difference that is only shown is
+//! not. They need a PostgreSQL server (`OPENSEAT_TEST_POSTGRES`) and the
+//! feature `cluster-preview`; without a server a test says so and passes.
+#![cfg(feature = "cluster-preview")]
+
+use openseat_hub::membership::{Facts, Membership, RuntimeLock};
+use openseat_store::HubStore;
+use openseat_store::repo::MemberRepo;
+use openseat_store::testing_postgres::StoreAt;
+use openseat_types::ErrorCode;
+use openseat_types::config::HubConfig;
+use openseat_types::paths::Layout;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// A configuration whose keys and data directory are in `root`; `extra`
+/// is added to the end.
+fn config(root: &Path, keys: &str, extra: &str) -> HubConfig {
+    HubConfig::parse(&format!(
+        "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8080\"\n\
+         data_dir = \"{0}/data\"\nkeys_dir = \"{0}/{keys}\"\nallow_insecure_cookies = true\n\
+         [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+         [[interpreters.python]]\nversion = \"3.1\"\npath = \"/nonexistent/python3\"\n\
+         [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n{extra}",
+        root.display()
+    ))
+    .unwrap()
+}
+
+async fn join(
+    store: &HubStore,
+    config: &HubConfig,
+    root: &Path,
+    name: &str,
+    platform: &str,
+) -> Arc<Membership> {
+    let lock = RuntimeLock::take_at(&root.join(format!("run-{name}")).join("lock"))
+        .map_err(|refused| refused.message())
+        .unwrap();
+    Membership::join(
+        store,
+        config,
+        Facts {
+            name: name.to_owned(),
+            platform: platform.to_owned(),
+            lock,
+            wait: Duration::ZERO,
+            layout: Layout::new(root.join("data"), root.join(format!("run-{name}"))),
+        },
+    )
+    .await
+    .unwrap()
+}
+
+async fn refusal_of(membership: &Membership) -> String {
+    let refusal = membership
+        .check_alike()
+        .await
+        .expect_err("the node was found alike");
+    assert_eq!(refusal.code, ErrorCode::NodeMismatch, "{refusal:?}");
+    refusal.message
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_differs_in_what_must_be_equal_stays_joining_and_a_shown_difference_joins() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = StoreAt::new(&dir.path().join("hub.db")).await;
+    if matches!(at, StoreAt::Sqlite(_)) {
+        eprintln!("OPENSEAT_TEST_POSTGRES names no server: the likeness test did not run");
+        return;
+    }
+    let store = at.open(0).await.unwrap();
+    let first_config = config(dir.path(), "keys", "");
+    let first = join(
+        &store,
+        &first_config,
+        dir.path(),
+        "first",
+        "ubuntu 24.04 x86_64",
+    )
+    .await;
+    // The first node is the first: its values become the cluster's.
+    first.check_alike().await.unwrap();
+    first.activate().await.unwrap();
+
+    // The same values: alike.
+    let other = at.open(0).await.unwrap();
+    let same = join(
+        &other,
+        &first_config,
+        dir.path(),
+        "same",
+        "ubuntu 24.04 x86_64",
+    )
+    .await;
+    same.check_alike().await.unwrap();
+    // The rows say what each node recorded, and nothing of a key.
+    let rows = store.members().await.unwrap();
+    let recorded = &rows
+        .iter()
+        .find(|(member, _)| member.name == "first")
+        .unwrap()
+        .0
+        .fingerprints;
+    for item in [
+        "signing_key",
+        "secret_key",
+        "platform",
+        "data_dir",
+        "cluster.run_grace",
+    ] {
+        assert!(recorded.contains_key(item), "{item}: {recorded:?}");
+    }
+    assert!(recorded.values().all(|value| value.len() == 64));
+
+    let cases: [(&str, &str, &str, &str, &str); 2] = [
+        (
+            "signing key",
+            "keys-b",
+            "",
+            "ubuntu 24.04 x86_64",
+            "`signing_key`",
+        ),
+        ("platform", "keys", "", "debian 12 aarch64", "`platform`"),
+    ];
+    for (what, keys, extra, platform, item) in cases {
+        if keys != "keys" {
+            // A second key directory with keys of its own.
+            let _ = openseat_secrets::Keys::load_or_create(&dir.path().join(keys)).unwrap();
+        }
+        let other = at.open(0).await.unwrap();
+        let name = what.replace(' ', "-");
+        let member = join(
+            &other,
+            &config(dir.path(), keys, extra),
+            dir.path(),
+            &name,
+            platform,
+        )
+        .await;
+        let text = refusal_of(&member).await;
+        assert!(text.contains(item), "{what}: {text}");
+        assert!(text.contains("`first`"), "{what}: {text}");
+    }
+
+    // A backend of another name: both names are in the refusal.
+    let mut renamed = first_config.clone();
+    renamed.backends[0].name = "other".into();
+    let member = join(
+        &at.open(0).await.unwrap(),
+        &renamed,
+        dir.path(),
+        "renamed",
+        "ubuntu 24.04 x86_64",
+    )
+    .await;
+    let text = refusal_of(&member).await;
+    assert!(
+        text.contains("`backend.other`") && text.contains("`backend.testing`"),
+        "{text}"
+    );
+
+    // The janitor's two waits: another value is refused.
+    let mut slower = first_config.clone();
+    slower.cluster.run_grace = openseat_types::units::Duration::from_mins(10);
+    let member = join(
+        &at.open(0).await.unwrap(),
+        &slower,
+        dir.path(),
+        "slower",
+        "ubuntu 24.04 x86_64",
+    )
+    .await;
+    assert!(refusal_of(&member).await.contains("`cluster.run_grace`"));
+    let mut longer = first_config.clone();
+    longer.cluster.node_timeout = openseat_types::units::Duration::from_secs(45);
+    let member = join(
+        &at.open(0).await.unwrap(),
+        &longer,
+        dir.path(),
+        "longer",
+        "ubuntu 24.04 x86_64",
+    )
+    .await;
+    assert!(refusal_of(&member).await.contains("`cluster.node_timeout`"));
+
+    // The data directory's path: another path is refused.
+    let mut moved = first_config.clone();
+    moved.server.data_dir = dir.path().join("elsewhere");
+    let member = join(
+        &at.open(0).await.unwrap(),
+        &moved,
+        dir.path(),
+        "moved",
+        "ubuntu 24.04 x86_64",
+    )
+    .await;
+    assert!(refusal_of(&member).await.contains("`data_dir`"));
+
+    // An interpreter that only this node has is shown and does not refuse.
+    let r_extra = config(
+        dir.path(),
+        "keys",
+        "[[interpreters.r]]\nversion = \"4.4.1\"\npath = \"/nonexistent/R\"\n",
+    );
+    let shown = join(
+        &at.open(0).await.unwrap(),
+        &r_extra,
+        dir.path(),
+        "shown",
+        "ubuntu 24.04 x86_64",
+    )
+    .await;
+    shown.check_alike().await.unwrap();
+}
