@@ -1676,8 +1676,16 @@ async fn a_result_the_task_s_log_did_not_take_is_written_at_the_next_start_witho
             !log_ends_with_result(&hub, begun.id),
             "the result was refused"
         );
-        let note = hub.deployer.logs().path(begun.id).with_extension("owed");
+        let note = hub.deployer.logs().note_path(begun.id);
         assert!(note.is_file(), "the task noted the end");
+        // C135(1): the note is not in the directory of the logs, which may be
+        // the directory that refused the result.
+        assert_ne!(
+            note.parent(),
+            hub.deployer.logs().path(begun.id).parent(),
+            "the note is beside the log"
+        );
+        assert!(note.starts_with(hub.layout.run_dir()), "{note:?}");
         let before = hub
             .events
             .all()

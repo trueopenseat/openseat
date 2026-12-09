@@ -288,9 +288,29 @@ impl Live {
     }
 }
 
+/// The deployments that have a note in `dir`, in the order of their ids.
+pub(crate) fn noted_in(dir: &std::path::Path) -> Vec<DeploymentId> {
+    let mut found: Vec<DeploymentId> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            name.to_str()?.strip_suffix(".owed")?.parse().ok()
+        })
+        .collect();
+    found.sort();
+    found
+}
+
 /// The logs of all deployments.
 pub struct DeployLogs {
     dir: PathBuf,
+    /// Where the notes of results the log did not take are kept: in the
+    /// node's runtime directory, which is the node's own and not the
+    /// directory of the logs, so that a note can be written where the log
+    /// could not (stage 5, C135(1)).
+    notes: PathBuf,
     live: Arc<Lives>,
     /// The deployments whose end this process tried to write and whose
     /// log did not take the result (stage 5, C122(2)).
@@ -308,6 +328,7 @@ impl DeployLogs {
     pub fn new(layout: &Layout) -> Self {
         Self {
             dir: layout.deployment_logs(),
+            notes: layout.run_dir().join("owed-results"),
             live: Arc::new(Mutex::new(HashMap::new())),
             unended: Mutex::new(HashSet::new()),
             unread: Mutex::new(HashSet::new()),
@@ -406,10 +427,23 @@ impl DeployLogs {
     }
 
     /// The note that the task's own end was stored and the log did not
-    /// take the result (stage 5, C132(1)). The next start reads it and
-    /// writes the result alone.
+    /// take the result (stage 5, C132(1), C135(1)). The next start of
+    /// this node reads it and writes the result alone. It is in the
+    /// node's runtime directory: a directory of the logs that is stuck or
+    /// full takes no note either.
     fn owed_path(&self, deployment: DeploymentId) -> PathBuf {
-        self.dir.join(format!("{deployment}.owed"))
+        self.notes.join(format!("{deployment}.owed"))
+    }
+
+    /// Where the note of a deployment is. For tests.
+    #[doc(hidden)]
+    pub fn note_path(&self, deployment: DeploymentId) -> PathBuf {
+        self.owed_path(deployment)
+    }
+
+    /// The directory of the notes.
+    pub(crate) fn notes_dir(&self) -> PathBuf {
+        self.notes.clone()
     }
 
     /// Writes the note of a result the log did not take. The new text is

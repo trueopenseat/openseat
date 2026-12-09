@@ -3198,23 +3198,24 @@ impl<S: Store + 'static> Deployer<S> {
     async fn write_owed_ends(&self, earlier: &Earlier) -> Vec<DeploymentId> {
         let inner = &self.inner;
         let dir = inner.layout.deployment_logs();
+        let notes = inner.logs.notes_dir();
         let open = tokio::task::spawn_blocking(move || {
             let mut open = Vec::new();
             for path in read_dir(&dir) {
-                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                    continue;
-                };
-                let noted = name.ends_with(".owed");
-                let id = name
-                    .strip_suffix(".owed")
-                    .or_else(|| name.strip_suffix(".log"))
+                let id = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_suffix(".log"))
                     .and_then(|name| name.parse::<DeploymentId>().ok());
                 if let Some(id) = id
-                    && (noted || !crate::deploy_log::ends_with_result(&path))
+                    && !crate::deploy_log::ends_with_result(&path)
                 {
                     open.push(id);
                 }
             }
+            // The notes of results the log did not take are in the
+            // node's runtime directory (C135(1)).
+            open.extend(crate::deploy_log::noted_in(&notes));
             open.sort();
             open.dedup();
             open
