@@ -840,3 +840,71 @@ What piece 4.3-M built (`crates/openseat-exec/src/podman/transfer.rs`):
     when it cannot.
 *   The paths of an operation directory appear only in a maintenance
     container's create body, as its mount; the Hub never opens them.
+
+## The password and tokens pages (dashboard D2a, 2026-12-09)
+
+**Not read by either reading, and not read by a second person.** The piece
+was written and tested by its author. This section records what it
+promises and what it leaves open, so that a reader can check it. See
+[account-pages.md](./account-pages.md).
+
+What the threat is: a stolen session cookie of an administrator could make
+a token with the `admin` scope that lives a year, and a stolen cookie of
+anyone could change the password. The decision DB-17 closes both: a token
+is made, and the password changed, only with a fresh proof.
+
+What the code does:
+
+*   **The proof is on the page.** The form that makes a token takes the
+    account's password typed again (a local account), the password of the
+    host account (a `pam` account), or, for an `oidc` or `saml` account,
+    a session whose sign-in at the provider was forced (`prompt=login` and
+    `max_age=0`, or `ForceAuthn`) and is at most five minutes old. The
+    password is checked by the same call as a sign-in, so a wrong one is
+    throttled as a failed sign-in is. The type `FreshProof` can be made
+    only by `Auth::prove_fresh`, names one user, and the call that makes
+    the token (`create_token_proved`) refuses another user's proof and a
+    token for another user.
+*   **No loop.** No `GET` starts a sign-in at a provider. The page shows a
+    button; the button posts, and the answer is a page with a link, since
+    a browser applies a form's policy to the redirects that follow a form.
+    An account that cannot give a proof gets text and the command line's
+    command, and the button leads back to the page.
+*   **The operator's setting.** `fresh_sign_in` is off for every provider
+    until the operator sets it, and is refused on `oauth2` and `pam`
+    providers. It applies to the account pages only. The device flow's
+    `--fresh` and `--admin`, and the page for Posit Connect's tokens, keep
+    their earlier rule (any `oidc` or `saml` provider linked to the
+    account).
+*   **The API.** `Auth::create_token`, which the API's handler calls, now
+    refuses a caller that is a session unless the session's sign-in is at
+    most five minutes old, for every scope. The Hub's API reads a token
+    from `Authorization` and no cookie, so a session cannot reach it
+    today; the rule is there for the day one can. A caller that is a token
+    is not asked for it.
+*   **The password change** is the existing `Auth::change_password`: it
+    checks the current password, ends the user's other sessions, keeps the
+    session of the request, and revokes every API token of the user.
+*   **Forms.** Every form is a `POST` on the Hub's host, so the rule that
+    refuses a `POST` whose `Origin` is not the Hub's applies. The second
+    guard of DB-22 (`Sec-Fetch-Site`) is another piece's work. Nothing is
+    changed by a `GET`. The pages send the Hub's usual policy, with no
+    script, and every value is escaped.
+
+What it leaves open:
+
+*   A session cookie that is **used on the page** by someone who also knows
+    the password makes a token. That is the proof working as designed.
+*   The proof for a provider account is the **session's** sign-in time, so
+    any request within the five minutes after the sign-in again makes a
+    token, not only the one that follows it. A form is not tied to one
+    proof.
+*   "Sign out everywhere else" and revoking a token need no proof: a
+    stolen cookie can end the owner's other sessions or revoke their
+    tokens (a loss of service, not a gain of access).
+*   Whether a provider honours a forced sign-in is not checked by the Hub.
+    The operator's setting says that it was tested; a provider that
+    ignores it but reports the time of its answer would pass.
+*   The change of the password does not ask for a second proof beyond the
+    current password, and has no limit on how often it is done beyond the
+    throttle of a wrong password.

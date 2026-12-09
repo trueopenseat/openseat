@@ -337,6 +337,8 @@ token_max_lifetime = "365d"
 #   groups_claim = "groups"
 #   create_accounts = "never"        # or "always", or ["data-team"]
 #   default_role = "viewer"          # or "publisher"
+#   fresh_sign_in = false            # true once tested: the account pages may ask this
+#                                    # provider to sign a person in again (docs/account-pages.md)
 #   [auth.providers.group_map]
 #   "data-team" = "data"             # provider group = Hub group
 #

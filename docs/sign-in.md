@@ -386,6 +386,16 @@ person signed in, so their person signs in again first. The form, like
 every form of the Hub's pages, is refused when it is posted from another
 site.
 
+### The account pages and the five minutes
+
+The account pages for [your password and your API
+tokens](./account-pages.md) ask for a fresh proof of their own, shorter
+than the 15 minutes above: the password typed again on the page, or a
+sign-in again at the provider that is at most five minutes old. It holds for
+every scope. A provider counts only if the operator set `fresh_sign_in =
+true` on it (off by default); an account that cannot give the proof is told
+so and is pointed to the command line.
+
 ## When the provider is down
 
 A sign-in through the provider fails with `auth.provider_unavailable` and a

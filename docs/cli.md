@@ -559,6 +559,10 @@ otherwise. `tokens list` shows each token's form, `hub` or `connect`.
 openseat tokens create --label ci --scope deploy:sales-dashboard
 ```
 
+You can also make, list and revoke your tokens in a browser, on the
+account page (see [account-pages.md](./account-pages.md)). Making one there
+asks for your password again.
+
 ### `openseat integrations`
 
 | Command | Meaning |
