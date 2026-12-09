@@ -173,16 +173,17 @@ cargo test -p openseat-hub --test dashboard_list a_list_of_4000 -- --nocapture
 
 **Read the numbers with these limits in mind.** The build is the unoptimized
 test build, not a release build, so a Hub built for use is faster. Plain
-HTTP, no TLS. SQLite only; Postgres was not timed. Each figure is from one
-run.
+HTTP, no TLS. Each figure is from one run. The first two columns are on
+SQLite. The last is the same test on a Postgres server on the same machine;
+"before" was not run on Postgres.
 
-| Request | Before | Now |
-| --- | --- | --- |
-| `GET /api/v1/spaces?limit=50`, caller with 3,000 spaces open | 643 ms | 250 ms |
-| The same, as an administrator | 897 ms | 141 ms |
-| `GET /api/v1/spaces?limit=50&sort=-updated` | not possible | 204 ms |
-| `GET /` (the front page, 50 spaces) | not possible | 182 ms |
-| All 15 pages of 200, one after the other | 11.4 s | 4.1 s |
+| Request | Before (SQLite) | Now (SQLite) | Now (Postgres) |
+| --- | --- | --- | --- |
+| `GET /api/v1/spaces?limit=50`, caller with 3,000 spaces open | 643 ms | 250 ms | 93 ms |
+| The same, as an administrator | 897 ms | 141 ms | 92 ms |
+| `GET /api/v1/spaces?limit=50&sort=-updated` | not possible | 204 ms | 96 ms |
+| `GET /` (the front page, 50 spaces) | not possible | 182 ms | 90 ms |
+| All 15 pages of 200, one after the other | 11.4 s | 4.1 s | 3.2 s |
 
 "Before" is the code of the commit before the change, run by the same test
 with its `sort` left out. It asked the database for the rules of every
@@ -202,8 +203,8 @@ person; a program that walks all of it should use pages of 200.
     memory than this machine has.
 *   TLS, and a reverse proxy in front of the Hub.
 *   Streamlit and the R types.
-*   The list of spaces with a release build, with Postgres, or with more
-    than 4,000 spaces.
+*   The list of spaces with a release build, or with more than 4,000
+    spaces.
 *   The 24-hour run the specification asks for before a release. What was
     run instead, and how to run it, is in [The long run](#the-long-run).
 
