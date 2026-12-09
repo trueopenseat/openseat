@@ -10,9 +10,12 @@
 //!    clock, is declared `gone` as `silent`, on the condition that its
 //!    heartbeat is still the one that was read. Nothing else is written.
 //!    The janitor judges only while its own node can work and its own
-//!    heartbeats were each answered in time for at least the node
-//!    timeout, and for six at least (C4, C118(1)): a slow database makes
-//!    every heartbeat late, and then it judges nobody.
+//!    heartbeats cover the node timeout: they were written one after
+//!    the other, no two further apart than two beats, from the node
+//!    timeout ago until now, and are six at least (C4, C118(1),
+//!    C125(1), [`OwnBeats`]). A slow database makes every heartbeat
+//!    late, and a node that was paused has a hole in its heartbeats:
+//!    then it judges nobody.
 //! 2. **Clean.** Every ended member that is not cleaned yet is cleaned:
 //!    a member declared gone, by this pass or another, by a join or by a
 //!    command; and a member that left as `stopped_running` once its last
@@ -94,16 +97,62 @@ pub fn wait_of(run_grace: Duration) -> Duration {
     run_grace + RUN_STOP_TIME + Duration::from_secs(30).max(run_grace / 10)
 }
 
-/// How many of its own heartbeats in a row a node must have had answered
-/// in time before its janitor judges another node (C118(1)): enough to
-/// cover `node_timeout` at one heartbeat every [`BEAT_EVERY`], and
-/// [`FEWEST_BEATS`] at least.
-pub fn beats_needed(node_timeout: Duration) -> usize {
-    let every = BEAT_EVERY.as_millis();
-    let covering = node_timeout.as_millis().div_ceil(every);
-    usize::try_from(covering)
-        .unwrap_or(usize::MAX)
-        .max(FEWEST_BEATS)
+/// The longest time between two heartbeats of a node, and between its
+/// last one and now, for which they still follow one another: two beats
+/// (C125(1)). A node that was paused, or whose heartbeat was late, has
+/// a longer gap, and its heartbeats before the gap say nothing of the
+/// time after it.
+pub const LONGEST_GAP: Duration = Duration::from_secs(2 * BEAT_EVERY.as_secs());
+
+/// The heartbeats of the node itself that were written one after the
+/// other without a gap: when the first and the last of them were sent,
+/// on the node's own clock, and how many they are (C118(1), C125(1)).
+///
+/// The janitor judges another node by the age of that node's heartbeat.
+/// It may do so only when its own heartbeats were written throughout
+/// that time: a node that was paused together with the other one wakes
+/// with heartbeats that were each answered in time, and with a hole
+/// between them as long as the pause. So the times are remembered, not
+/// a count. It holds no clock: the caller says when a heartbeat was
+/// sent and what time it is, and a test says both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OwnBeats {
+    /// The first and the last heartbeat of the row, and how many.
+    row: Option<(Duration, Duration, usize)>,
+}
+
+impl OwnBeats {
+    /// A heartbeat sent at `at` was written. It follows the one before
+    /// when it was sent at most [`LONGEST_GAP`] after it; else the row
+    /// begins again with this one.
+    pub fn written(&mut self, at: Duration) {
+        self.row = Some(match self.row {
+            Some((first, last, count)) if at >= last && at - last <= LONGEST_GAP => {
+                (first, at, count.saturating_add(1))
+            }
+            _ => (at, at, 1),
+        });
+    }
+
+    /// A heartbeat was not written, or the node is a new member: the row
+    /// begins again with the next heartbeat.
+    pub fn clear(&mut self) {
+        self.row = None;
+    }
+
+    /// Whether the heartbeats cover `node_timeout` at the time `now`:
+    /// the row spans `node_timeout` from its first heartbeat to its
+    /// last, has [`FEWEST_BEATS`] at least, and its last heartbeat was
+    /// sent at most [`LONGEST_GAP`] ago. The span is asked, not the
+    /// count: six heartbeats five seconds apart span twenty-five
+    /// seconds.
+    pub fn cover(&self, now: Duration, node_timeout: Duration) -> bool {
+        self.row.is_some_and(|(first, last, count)| {
+            count >= FEWEST_BEATS
+                && last.saturating_sub(first) >= node_timeout
+                && now.saturating_sub(last) <= LONGEST_GAP
+        })
+    }
 }
 
 /// What the janitor asks of the member this process is. The Hub's
@@ -111,8 +160,8 @@ pub fn beats_needed(node_timeout: Duration) -> usize {
 pub trait MemberView: Send + Sync {
     /// The member's id: a new one after a rejoin.
     fn id(&self) -> NodeId;
-    /// Whether the node's own last heartbeats were each answered in time,
-    /// as many as [`beats_needed`] asks for the node timeout (C118(1)).
+    /// Whether the node's own heartbeats cover the node timeout now
+    /// ([`OwnBeats::cover`], C118(1), C125(1)).
     fn beats_on_time(&self) -> bool;
     /// Whether the node may work now: it is `active` and its last
     /// heartbeat that was answered is young enough.
@@ -729,14 +778,153 @@ mod tests {
         assert_eq!(times().wait(), Duration::from_secs(160));
     }
 
+    fn secs(s: u64) -> Duration {
+        Duration::from_secs(s)
+    }
+
+    /// [C125(1)] The fencepost: the span the heartbeats cover is asked,
+    /// not their count. Six heartbeats five seconds apart span 25 s.
     #[test]
-    fn the_heartbeats_asked_cover_the_node_timeout_and_are_six_at_least() {
-        assert_eq!(beats_needed(Duration::from_secs(25)), 6);
-        assert_eq!(beats_needed(Duration::from_secs(30)), 6);
-        assert_eq!(beats_needed(Duration::from_secs(31)), 7);
-        assert_eq!(beats_needed(Duration::from_secs(60)), 12);
-        assert_eq!(beats_needed(Duration::from_secs(3600)), 720);
-        assert_eq!(beats_needed(Duration::ZERO), 6);
+    fn own_heartbeats_cover_by_the_span_from_the_first_to_the_last_not_by_their_count() {
+        let timeout = secs(30);
+        let mut beats = OwnBeats::default();
+        assert!(!beats.cover(secs(100), timeout));
+        for at in (100..=125).step_by(5) {
+            beats.written(secs(at));
+        }
+        // Six, each on time, and the node timeout has passed since the
+        // first: they span 25 s.
+        assert!(!beats.cover(secs(125), timeout));
+        assert!(!beats.cover(secs(130), timeout));
+        beats.written(secs(130));
+        assert!(beats.cover(secs(130), timeout));
+        assert!(beats.cover(secs(140), timeout));
+        // The last one is older than two beats: the next is late.
+        assert!(!beats.cover(secs(140) + Duration::from_millis(1), timeout));
+
+        // A short timeout still asks six heartbeats.
+        let mut beats = OwnBeats::default();
+        for at in (0..=20).step_by(5) {
+            beats.written(secs(at));
+        }
+        assert!(!beats.cover(secs(20), secs(10)));
+        beats.written(secs(25));
+        assert!(beats.cover(secs(25), secs(10)));
+
+        // An hour's timeout asks an hour of heartbeats.
+        let hour = secs(3600);
+        let mut beats = OwnBeats::default();
+        for at in (0..3600).step_by(5) {
+            beats.written(secs(at));
+        }
+        assert!(!beats.cover(secs(3595), hour));
+        beats.written(secs(3600));
+        assert!(beats.cover(secs(3600), hour));
+    }
+
+    #[test]
+    fn a_gap_longer_than_two_beats_or_a_missed_heartbeat_begins_the_row_again() {
+        let timeout = secs(30);
+        let mut beats = OwnBeats::default();
+        for at in (0..=30).step_by(5) {
+            beats.written(secs(at));
+        }
+        assert!(beats.cover(secs(31), timeout));
+        // A gap of exactly two beats is none.
+        beats.written(secs(40));
+        assert!(beats.cover(secs(40), timeout));
+        // One of more than two beats is: only the new heartbeat counts.
+        beats.written(secs(50) + Duration::from_millis(1));
+        assert!(!beats.cover(secs(51), timeout));
+        // A heartbeat that was not written.
+        let mut beats = OwnBeats::default();
+        for at in (0..=30).step_by(5) {
+            beats.written(secs(at));
+        }
+        beats.clear();
+        beats.written(secs(31));
+        assert!(!beats.cover(secs(31), timeout));
+        // A clock that went back does not join two rows.
+        let mut beats = OwnBeats::default();
+        for at in (100..=130).step_by(5) {
+            beats.written(secs(at));
+        }
+        beats.written(secs(90));
+        assert!(!beats.cover(secs(90), timeout));
+    }
+
+    /// [C125(1)] Two nodes paused together for longer than the node
+    /// timeout wake. The janitor's next heartbeat is answered at once,
+    /// and the other node's heartbeat in the database is as old as the
+    /// pause. Nobody is declared until the janitor's own heartbeats
+    /// cover the node timeout again; a node that is still silent then is
+    /// declared.
+    #[test]
+    fn two_nodes_paused_together_wake_and_nobody_is_declared_until_the_window_is_covered_again() {
+        let timeout = times().node_timeout;
+        let me = member("me", MemberState::Active, None);
+        let other = member("other", MemberState::Active, None);
+        let (_, mut waits) = hand_clock();
+        // What a pass at the own time `now` plans, with the other node's
+        // heartbeat written at `other_at`; both clocks run alike.
+        let mut acts_at = |beats: &OwnBeats, now: u64, other_at: u64| {
+            let rows = vec![
+                (
+                    me.clone(),
+                    beat(&me, T + 1000 * i64::try_from(now).unwrap()),
+                ),
+                (
+                    other.clone(),
+                    beat(&other, T + 1000 * i64::try_from(other_at).unwrap()),
+                ),
+            ];
+            plan(
+                &Look {
+                    me: &me.id,
+                    members: &rows,
+                    database_now: T + 1000 * i64::try_from(now).unwrap(),
+                    judges: beats.cover(secs(now), timeout),
+                    times: times(),
+                },
+                &mut waits,
+            )
+        };
+        let mut beats = OwnBeats::default();
+        for at in (0..=60).step_by(5) {
+            beats.written(secs(at));
+        }
+        assert!(beats.cover(secs(60), timeout));
+        assert_eq!(acts_at(&beats, 60, 58), vec![]);
+
+        // Both are paused from 60 s to 160 s. The janitor wakes, and
+        // before its next heartbeat it looks.
+        assert_eq!(acts_at(&beats, 160, 58), vec![], "before a heartbeat");
+        // Its heartbeat is answered at once; the other node's has not
+        // arrived yet, and is 102 s old.
+        beats.written(secs(160));
+        assert_eq!(acts_at(&beats, 160, 58), vec![], "after one heartbeat");
+        // The other node's heartbeat arrives a moment later: it lives.
+        for at in (165..190).step_by(5) {
+            beats.written(secs(at));
+            assert_eq!(acts_at(&beats, at, at - 3), vec![]);
+        }
+        // Had it stayed silent, it is not declared while the janitor's
+        // heartbeats since the pause do not span the node timeout,
+        assert!(!beats.cover(secs(185), timeout));
+        assert_eq!(acts_at(&beats, 185, 58), vec![]);
+        // and it is declared once they do.
+        beats.written(secs(190));
+        assert!(beats.cover(secs(190), timeout));
+        assert_eq!(
+            acts_at(&beats, 190, 58),
+            vec![
+                Act::Declare {
+                    id: other.id.clone(),
+                    seen_beat_at: T + 58_000
+                },
+                Act::Clean(other.id.clone()),
+            ]
+        );
     }
 
     #[test]
