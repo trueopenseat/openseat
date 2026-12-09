@@ -1522,6 +1522,10 @@ pub trait RunRepo: Send + Sync {
     /// `queued` at `run`'s revision. One transaction under the space's
     /// placement row: the space is not held by another member, and
     /// `gate` allows one more over the space's running runs.
+    ///
+    /// A take that finds the row `running` under `node` with the
+    /// instance that `run` holds is the same take, made before and
+    /// answered again (C41, C129(3)): `Taken::Yes` with the stored row.
     fn take_run(
         &self,
         run: &Run,
@@ -1530,9 +1534,22 @@ pub trait RunRepo: Send + Sync {
         deadline: bool,
     ) -> impl Future<Output = StoreResult<Taken>> + Send;
 
+    /// As `update_run`, written as the run's holder (C83, C129(4)): on
+    /// the condition that the row names `node` too. `Conflict` when the
+    /// row names another member, as when it changed.
+    fn update_run_as(
+        &self,
+        run: &Run,
+        expected: RunState,
+        node: &NodeId,
+    ) -> impl Future<Output = StoreResult<Run>> + Send;
+
     /// Moves a run from the member `from` to the member `to`, on the
-    /// condition that its row names `from` and is `running` (C83).
-    /// Returns whether it was moved; nothing is written otherwise.
+    /// condition that its row names `from` and is `running` (C83), and
+    /// that `from` is not a member that lives: a member that is
+    /// `joining` or `active` keeps its runs, whoever asks (C90,
+    /// C129(2)). Returns whether it was moved; nothing is written
+    /// otherwise.
     fn move_run(
         &self,
         run: RunId,

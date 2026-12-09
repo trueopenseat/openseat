@@ -470,6 +470,12 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
         "set_mail_off" => ignore(store.set_mail_off(owner.id, true, NOW).await.unwrap()),
         "insert_run" => store.insert_run(&runs::run(&version, owner)).await.unwrap(),
         "update_run" => ignore(store.update_run(&run, run.state).await.unwrap()),
+        "update_run_as" => ignore(
+            store
+                .update_run_as(&run, run.state, &NodeId(run.node_id.clone()))
+                .await
+                .unwrap(),
+        ),
         "prune_runs" => ignore(store.prune_runs(sp.id, 100, NOW).await.unwrap()),
         "set_deployment_run" => {
             store.record(false);

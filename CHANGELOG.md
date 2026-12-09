@@ -10542,3 +10542,99 @@ yet: it gives its dispatcher no placement, so a Hub behaves as before.
 - Left (C130(7)): no end by the janitor for a deployment the cleaning
   recorded as succeeded late; no index on the deployments' node; two
   flushes at the same moment. Also left: see `HANDOVER.md`.
+### Stage 5, piece 5.2d1, round b: a node takes its runs back, and the runs of a node that stays away are lost (C124, C129)
+
+The second round of piece 5.2d1. It first answers the review of round
+a (C129): a one-node PostgreSQL Hub that was declared gone and joined
+again in its process left its runs `running` for ever.
+
+- **A Hub that rejoins takes its runs back** (C129(1)).
+  `take_back_member` is real: each run that is going and names the
+  earlier member is moved to the new member, on that condition, and a
+  new task watches it as a run found going at a start; it ends with its
+  end, mail, retry, output record and publication. A run that cannot
+  be moved (its row is over, or names another member) is stopped at
+  once and what is left of it is removed; its row is not written. The
+  task of the earlier member returns from the end it was writing once
+  the process is another member, instead of asking a handle that is
+  refused for ever.
+- **The store** (C129(2) to (4)): `move_run` moves no run from a member
+  that is `joining` or `active`; `take_run` answers `Yes` again for a
+  take that was already made by the same member with the same unit, so
+  a take whose answer was lost is carried; `update_run_as` changes a
+  running run on the condition that its row names the writer, and the
+  run's task uses it for a run that waits again and for a new unit.
+  `resume_runs` reads the runs before the members.
+- **At a start** the runs of earlier rows of the node are taken back
+  before the runs are resumed and before the scheduler starts
+  (C124(7)); a rejoin takes back those rows too.
+- **A refused rejoin** (C92, C116(8), C124(8)): a Hub whose join is
+  refused stops every run it carries, removes what is left and writes
+  no row. A Hub refused after it had its new member row leaves the runs
+  it took back.
+- **The janitor loses runs** (C95, C118(6)). A third step of each pass,
+  after the cleaning: once the wait of §4 is over for an ended member
+  on both clocks, each run that still names it and is `running` is
+  ended `lost` (`run.lost`), under the janitor's lease and on the
+  condition that the row still names that member. The event `run.lost`
+  has `"detail": "may_still_run"` and `node`. No retry is stored,
+  whatever `retries` says; the mail of a failed run is written with the
+  end. The end is the store's `end_run_as` with the ended member as the
+  holder: no new store method was needed, so the plan's `lose_runs_of`
+  is not built.
+- **Waiting runs of an ended member** (C124(5)): a member leaves as
+  `stopped`, and its ended row is removed, although a waiting run still
+  names it; a command names only the runs a stopped member left going.
+  Any node starts such a run. The waiting run of a deployment or
+  rollback whose member is ended and cleaned is ended `cancelled` by
+  the janitor: no other node has its version.
+- **Each member sweeps and binds what is its own.** Among several
+  members `sweep_runs` leaves the directory of a finished run to the
+  member its row names; once that member is ended, the node of its name
+  removes it with the unit, and any other node removes the directory
+  alone. A directory that no row names stays unless the helper's file
+  says its unit was started. With one member nothing changes. At a
+  start the Hub socket of a run of another living member is not bound.
+- **The late output** (C124(4)): a test shows that the tree whose
+  record was refused is kept while its run is not over and removed by
+  the sweep of the space's outputs afterwards.
+- Changed statements of tests: the store's conformance case of leaving
+  (a waiting run no longer keeps a member from leaving as `stopped`;
+  a running run does), the PostgreSQL test of a command and a member
+  that left (the waiting run is not named as left running), and the
+  deployer's test of a run that names another member (a living member
+  keeps its run; the member is ended before the move).
+- Tests: the store's conformance cases (`a_living_member_s_run_is_not_moved`,
+  `a_run_is_changed_by_its_holder_only`, the take answered again, the
+  waiting run of an ended member) on both databases; the deployer's
+  `tests/mail.rs` (a rejoin in the process ends both runs with mail,
+  retry, output and publication; the janitor's loss after both waits
+  and not before, with no retry, the mail, a run taken back left alone,
+  a waiting run left alone, a stranded deployment run ended, the row
+  removable) and `tests/cluster_runs.rs` (the earlier task stops
+  asking, a lost answer of a take, a refused rejoin, the per-member
+  sweep, the swept tree); the Hub's `tests/e2e_postgres.rs` (a run
+  under way at a rejoin of a one-member Hub ends with its output); and
+  the Hub's `tests/cluster_runs.rs`, lines H2 to H5, which the
+  `cluster` job runs: a node cut off for 60 s takes its run back and
+  the run ends `succeeded` once, also when it goes on beyond the wait
+  (H3); a run of a node frozen beyond the wait is `lost` with
+  `may_still_run`, is not started again, and the woken node stops it
+  before it is `active` and changes nothing of its record (H2, H4); a
+  Hub killed alone and started again after it was declared gone takes
+  its run back (H5). These three tests take 2 to 5 minutes each.
+- Four tests that go back to the schema of the release before
+  (`e2e_postgres.rs`, twice through one helper; `members.rs`;
+  `upgrade_safeguards.rs`; the unit test of a restored database in
+  `database.rs`) undid migration 21 and not round a's migration 22, and
+  failed on it. Each now undoes 22 first. A later migration needs the
+  same line in each.
+- Not as the plan's lines say: H5's run ends `lost` in the harness,
+  whose nodes use the `process` backend, where a run's result is
+  written by the Hub that started it; on `systemd` the unit's result is
+  read. H4's "its retry starts on another node" waits for the deadline
+  of piece 5.2d2: until then a run that may still be going is never
+  started again by itself. H2's late output is followed in the
+  deployer's tests, as the harness's job stores none. H6 is a comment
+  that says what is true now; the case of a schedule whose holder left
+  a run going was not added.

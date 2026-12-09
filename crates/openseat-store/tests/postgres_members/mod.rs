@@ -1426,7 +1426,7 @@ async fn a_command_waits_for_the_members_of_a_cluster() {
 }
 
 /// `hold_hub` does not wait for a member that `left`, in either form,
-/// and names the runs of a `stopped_running` one.
+/// and names the runs that a `stopped_running` one left going.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_command_does_not_wait_for_a_member_that_left() {
     let Some(case) = case().await else { return };
@@ -1472,9 +1472,10 @@ async fn a_command_does_not_wait_for_a_member_that_left() {
     assert_eq!(left[0].member.id, going.id);
     assert_eq!(left[0].member.name, "going");
     assert_eq!(left[0].member.ended_why, Some(EndedWhy::StoppedRunning));
-    let mut runs_left = vec![running.id, queued.id];
-    runs_left.sort();
-    assert_eq!(left[0].runs, runs_left);
+    // The run that waits is not left running: any node starts it
+    // (C124(5)). The one that ended is not named either.
+    assert_ne!(queued.id, running.id);
+    assert_eq!(left[0].runs, vec![running.id]);
     // Through `HubStore` the same.
     lease.release().await.unwrap();
     let hub: openseat_store::HubStore = command.clone().into();

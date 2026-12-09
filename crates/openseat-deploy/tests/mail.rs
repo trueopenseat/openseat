@@ -1340,3 +1340,390 @@ async fn a_variants_runs_are_mailed_by_its_own_lists_with_its_name_and_address()
     assert_eq!(facts.variant, None);
     assert_eq!(facts.url, "https://report.apps.example.com/");
 }
+
+/// [5.2d1b, C129(1)] A Hub that rejoins in its process takes its runs
+/// back: the member it was is ended, it joins as a new member, and the
+/// runs it carried are moved to that member and carried on. A run that
+/// then fails is ended once, with its retry; a run that then succeeds is
+/// ended once, with its mail row, its output's record and the
+/// publication. Each row names the new member. Before the take-back was
+/// built, both runs stayed `running` until the Hub was started again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hub_that_rejoins_in_its_process_ends_the_runs_it_carried() {
+    use openseat_store::model::NodeId;
+    use openseat_store::repo::MemberRepo;
+    let mail = with_mail(200, 2000).await;
+    let hub = &mail.hub;
+    let nightly = script(hub, "nightly", "[job]\nretries = 1\n").await;
+    let pages = hub
+        .deployer
+        .ensure_space(&"pages".parse().unwrap(), "quarto", None, None, hub.user)
+        .await
+        .unwrap()
+        .0;
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one")]));
+    hub.deploy(
+        pages.id,
+        &[
+            (
+                "openseat.toml",
+                "schema_version = 1\n\n[space]\nname = \"pages\"\ntype = \"quarto\"\n",
+            ),
+            ("report.qmd", "# One\n"),
+        ],
+    )
+    .await;
+    let first = hub
+        .store
+        .current_output(pages.id, "")
+        .await
+        .unwrap()
+        .unwrap();
+    set_lists(hub, pages.id, &lists(&["viewers"], &["owner"]))
+        .await
+        .unwrap();
+
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let failing = hub
+        .deployer
+        .request_run(nightly.id, Some(hub.user))
+        .await
+        .unwrap();
+    let rendering = hub
+        .deployer
+        .request_run(pages.id, Some(hub.user))
+        .await
+        .unwrap();
+    hub.until("both runs to be going", || async {
+        hub.fake.running_runs().len() == 2
+            && hub.backend.looked_at(failing.id)
+            && hub.backend.looked_at(rendering.id)
+    })
+    .await;
+    for id in [failing.id, rendering.id] {
+        assert_eq!(hub.deployer.run(id).await.unwrap().node_id, "node-1");
+    }
+
+    // The member is ended while its process lives, as a command that
+    // tries the lease ends a silent member; the Hub joins again, and
+    // does what a rejoin does: it is the new member, and takes back
+    // what the earlier one ran.
+    assert!(
+        hub.store
+            .leave_member(&NodeId("node-1".to_owned()), true)
+            .await
+            .unwrap()
+    );
+    join_member_as(&hub.store.inner, "node-1b", "node-1", true).await;
+    hub.deployer.set_member("node-1b");
+    let taking = {
+        let deployer = hub.deployer.clone();
+        tokio::spawn(async move { deployer.take_back_member("node-1").await })
+    };
+    // The earlier member's tasks stop at their next look.
+    hub.until("the runs to be taken back", || async {
+        hub.clock.advance(Duration::from_millis(500));
+        taking.is_finished()
+    })
+    .await;
+    let back = taking.await.unwrap();
+    let mut kept = back.kept.clone();
+    kept.sort();
+    let mut both = vec![failing.id, rendering.id];
+    both.sort();
+    assert_eq!(kept, both, "{back:?}");
+    assert!(back.stopped.is_empty(), "{back:?}");
+    for id in [failing.id, rendering.id] {
+        let row = hub.deployer.run(id).await.unwrap();
+        assert_eq!(row.state, RunState::Running, "{row:?}");
+        assert_eq!(row.node_id, "node-1b", "{row:?}");
+        assert!(hub.deployer.run_in_hand(id), "carried by a new task");
+    }
+    assert_eq!(hub.fake.running_runs().len(), 2, "no unit was stopped");
+
+    // The runs end after the rejoin.
+    assert!(hub.fake.set_run_output(
+        rendering.id,
+        FakeOutput::Files(vec![("index.html".to_owned(), "two".to_owned())])
+    ));
+    assert!(hub.fake.end_run(rendering.id, RunEnd::Success, Some(0)));
+    assert!(hub.fake.end_run(failing.id, RunEnd::Failed, Some(1)));
+    let failed = ended(hub, failing.id).await;
+    let rendered = ended(hub, rendering.id).await;
+
+    assert_eq!(failed.state, RunState::Failed, "{failed:?}");
+    assert_eq!(failed.node_id, "node-1b");
+    let retries: Vec<Run> = hub
+        .store
+        .list_runs(nightly.id, None, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.retry_of == Some(failing.id))
+        .collect();
+    assert_eq!(retries.len(), 1, "the retry is stored with the end");
+    assert!(outbox(hub, failing.id).await.is_empty());
+
+    assert_eq!(rendered.state, RunState::Succeeded, "{rendered:?}");
+    assert_eq!(rendered.node_id, "node-1b");
+    let rows = outbox(hub, rendering.id).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].entry, "viewers");
+    let outputs = hub.store.list_outputs(pages.id).await.unwrap();
+    assert_eq!(outputs.len(), 2, "the output is recorded: {outputs:?}");
+    let current = hub
+        .store
+        .current_output(pages.id, "")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(current.id, first.id, "the output is published");
+    assert_eq!(current.run_id, rendering.id);
+
+    for id in [failing.id, rendering.id] {
+        let ends = hub
+            .events
+            .all()
+            .into_iter()
+            .filter(|event| event.kind == "run.failed" || event.kind == "run.succeeded")
+            .filter(|event| event.detail["run"] == id.to_string())
+            .count();
+        assert_eq!(ends, 1, "run {id} is ended once");
+    }
+}
+
+/// The member a test's janitor works as.
+struct JanitorOf(openseat_store::model::NodeId);
+
+impl openseat_deploy::janitor::MemberView for JanitorOf {
+    fn id(&self) -> openseat_store::model::NodeId {
+        self.0.clone()
+    }
+    fn beats_on_time(&self) -> bool {
+        true
+    }
+    fn can_work(&self) -> bool {
+        true
+    }
+}
+
+/// [5.2d1b, C95, C118(6), C124(5)] What the janitor does with the runs
+/// of a member that was declared gone. Before the wait is over on both
+/// clocks nothing is lost: not when its own clock alone says so, and
+/// not when the database's alone does. After it, a run the member left
+/// going is `lost` with `may_still_run`: no retry is stored although
+/// the job has retries, and the mail of a failure is queued. A run that
+/// was taken back by another member meanwhile is left alone, and so is
+/// a run that waits. A waiting run of a deployment of the cleaned
+/// member is ended. A further pass changes nothing, and the member's
+/// row can be removed although a waiting run still names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_janitor_loses_the_runs_a_gone_member_left_after_both_waits() {
+    use openseat_deploy::janitor::{self, Janitor, MemberView, Times};
+    use openseat_store::model::NodeId;
+    use openseat_store::repo::MemberRepo;
+    use openseat_store::testing_postgres::StoreAt;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let mail = with_mail(200, 2000).await;
+    let hub = &mail.hub;
+    if matches!(&*hub.host.at, StoreAt::Sqlite(_)) {
+        eprintln!(
+            "SKIPPED on SQLite (two members that are not ended at once): \
+             the_janitor_loses_the_runs_a_gone_member_left_after_both_waits"
+        );
+        return;
+    }
+    let store = &hub.store.inner;
+    join_member_as(store, "silent-1", "silent", false).await;
+    let gone = NodeId("silent-1".into());
+    let me = NodeId("node-1".into());
+    // The member that goes silent, on the same host: it starts runs
+    // until the test says it has stopped.
+    let silent = Hub::on(
+        hub.host.clone(),
+        openseat_deploy::DeployConfig {
+            node_id: "silent-1".into(),
+            one_member: false,
+            ..config()
+        },
+    );
+    let starts = Arc::new(AtomicBool::new(true));
+    let gate = Arc::clone(&starts);
+    silent
+        .deployer
+        .gate_starts(Arc::new(move || gate.load(Ordering::SeqCst)));
+    silent.deployer.start_runner();
+
+    let mut spaces = Vec::new();
+    for name in ["nightly", "weekly", "monthly", "yearly"] {
+        let space = hub
+            .deployer
+            .ensure_space(&name.parse().unwrap(), "script-bash", None, None, hub.user)
+            .await
+            .unwrap()
+            .0;
+        let project = job_project(name, "[job]\nretries = 2\n");
+        hub.deploy(
+            space.id,
+            &[("openseat.toml", &project), ("main.sh", "echo hello\n")],
+        )
+        .await;
+        set_lists(hub, space.id, &lists(&[], &["owner"]))
+            .await
+            .unwrap();
+        spaces.push(space);
+    }
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let mut going = Vec::new();
+    for space in &spaces[..2] {
+        going.push(
+            silent
+                .deployer
+                .request_run(space.id, Some(hub.user))
+                .await
+                .unwrap(),
+        );
+    }
+    hub.until("both runs to be going", || async {
+        hub.fake.running_runs().len() == 2
+    })
+    .await;
+    let (left, taken_back) = (going[0].id, going[1].id);
+    // The member stops: it starts nothing more and writes no end.
+    starts.store(false, Ordering::SeqCst);
+    silent.deployer.release_runs();
+    let waiting = silent
+        .deployer
+        .request_run(spaces[2].id, Some(hub.user))
+        .await
+        .unwrap();
+    let stranded = silent
+        .deployer
+        .request_run(spaces[3].id, Some(hub.user))
+        .await
+        .unwrap();
+    // The last one as the run of a deployment that the member drove.
+    hub.on_the_database(&format!(
+        "UPDATE runs SET trigger = 'deploy' WHERE id = '{}'",
+        stranded.id
+    ))
+    .await;
+    for id in [left, taken_back, waiting.id, stranded.id] {
+        assert_eq!(hub.deployer.run(id).await.unwrap().node_id, "silent-1");
+    }
+
+    let timeout = Duration::from_millis(1500);
+    let times = Times {
+        node_timeout: timeout,
+        run_grace: Duration::from_secs(120),
+    };
+    let wait = times.wait();
+    let at = Arc::new(AtomicU64::new(10_000_000));
+    let read = Arc::clone(&at);
+    let own: janitor::OwnClock =
+        Arc::new(move || Duration::from_millis(read.load(Ordering::SeqCst)));
+    let view: Arc<dyn MemberView> = Arc::new(JanitorOf(me.clone()));
+    let mut janitor = Janitor::with_clock(&hub.deployer, &view, times, own);
+
+    // Declared and cleaned; nothing of its runs is touched.
+    tokio::time::sleep(timeout + Duration::from_millis(200)).await;
+    store.beat(&me, None).await.unwrap();
+    let report = janitor.pass().await;
+    assert_eq!(report.declared, vec![gone.clone()], "{report:?}");
+    assert_eq!(report.cleaned.len(), 1, "{report:?}");
+    assert!(
+        report.lost.is_empty() && report.stranded.is_empty(),
+        "{report:?}"
+    );
+    // The next pass reads the member cleaned, and ends the waiting run of
+    // its deployment; the wait has nothing to do with that one.
+    let report = janitor.pass().await;
+    assert_eq!(report.stranded, vec![stranded.id], "{report:?}");
+    assert!(report.lost.is_empty(), "{report:?}");
+    let row = hub.deployer.run(stranded.id).await.unwrap();
+    assert_eq!(row.state, RunState::Cancelled, "{row:?}");
+
+    // The node comes back in time for one run: it is another member's.
+    assert!(store.move_run(taken_back, &gone, &me).await.unwrap());
+
+    // The janitor's own clock alone says the wait is over: nothing.
+    let mut passed = Duration::ZERO;
+    while passed < wait + Duration::from_secs(20) {
+        at.fetch_add(10_000, Ordering::SeqCst);
+        passed += Duration::from_secs(10);
+        let report = janitor.pass().await;
+        assert!(report.held && report.lost.is_empty(), "{report:?}");
+    }
+    assert!(janitor.waits().seen_for(&gone).unwrap() >= wait);
+    assert_eq!(
+        hub.deployer.run(left).await.unwrap().state,
+        RunState::Running
+    );
+
+    // The database's clock alone says so, for a holder that counts
+    // again: nothing.
+    hub.on_the_database(
+        "UPDATE nodes SET last_beat_at = last_beat_at - 600000 WHERE id = 'silent-1'",
+    )
+    .await;
+    at.fetch_add(21_000, Ordering::SeqCst);
+    let report = janitor.pass().await;
+    assert!(report.held && report.lost.is_empty(), "{report:?}");
+    assert_eq!(janitor.waits().seen_for(&gone), Some(Duration::ZERO));
+    assert_eq!(
+        hub.deployer.run(left).await.unwrap().state,
+        RunState::Running
+    );
+
+    // Both: the run it left going is lost, and that one alone.
+    let mut passed = Duration::ZERO;
+    let mut lost = Vec::new();
+    while passed < wait + Duration::from_secs(20) {
+        at.fetch_add(10_000, Ordering::SeqCst);
+        passed += Duration::from_secs(10);
+        let report = janitor.pass().await;
+        assert!(
+            passed >= wait || report.lost.is_empty(),
+            "lost before the wait: {report:?}"
+        );
+        lost.extend(report.lost);
+    }
+    assert_eq!(lost, vec![left]);
+    let row = hub.deployer.run(left).await.unwrap();
+    assert_eq!(row.state, RunState::Lost, "{row:?}");
+    assert_eq!(row.reason, Some(ErrorCode::RunLost));
+    assert_eq!(row.node_id, "silent-1");
+    assert!(row.finished_at.is_some());
+    let event = hub.events.last("run.lost").expect("the event run.lost");
+    assert_eq!(event.detail["run"], left.to_string());
+    assert_eq!(event.detail["detail"], "may_still_run");
+    // Not started again by itself, whatever `retries` says.
+    let runs = hub.store.list_runs(spaces[0].id, None, 10).await.unwrap();
+    assert_eq!(runs.len(), 1, "no retry is stored: {runs:?}");
+    // The mail of a failure is queued with the end.
+    let rows = outbox(hub, left).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].entry, "owner");
+    // The run that was taken back, and the one that waits.
+    let row = hub.deployer.run(taken_back).await.unwrap();
+    assert_eq!(row.state, RunState::Running, "{row:?}");
+    assert_eq!(row.node_id, "node-1");
+    let row = hub.deployer.run(waiting.id).await.unwrap();
+    assert_eq!(row.state, RunState::Queued, "{row:?}");
+    assert_eq!(row.node_id, "silent-1");
+    assert_eq!(hub.fake.running_runs().len(), 2, "no unit was touched");
+
+    // A row whose runs are decided can be removed, although a waiting
+    // run still names it: any node starts that one.
+    hub.on_the_database("UPDATE nodes SET ended_at = ended_at - 172800000 WHERE id = 'silent-1'")
+        .await;
+    at.fetch_add(10_000, Ordering::SeqCst);
+    let report = janitor.pass().await;
+    assert!(
+        report.lost.is_empty() && report.stranded.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(report.removed, 1, "{report:?}");
+    assert!(store.member(&gone).await.unwrap().is_none());
+}

@@ -917,6 +917,7 @@ forward! {
         fn set_deployment_run(deployment: DeploymentId, run: RunId) -> StoreResult<()>;
         fn request_run(run: &Run, gate: RunGate) -> StoreResult<Admitted>;
         fn take_run(run: &Run, node: &NodeId, gate: TakeGate, deadline: bool) -> StoreResult<Taken>;
+        fn update_run_as(run: &Run, expected: RunState, node: &NodeId) -> StoreResult<Run>;
         fn move_run(run: RunId, from: &NodeId, to: &NodeId) -> StoreResult<bool>;
         fn insert_output(output: &Output) -> StoreResult<()>;
         fn insert_output_as(output: &Output, node: &NodeId) -> StoreResult<bool>;

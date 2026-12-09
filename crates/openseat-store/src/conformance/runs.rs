@@ -1367,6 +1367,35 @@ pub async fn a_waiting_run_is_taken_once<S: Store>(store: &S) {
         Taken::NotQueued
     );
     assert_eq!(store.run(first.id).await.unwrap().unwrap(), stored);
+    // The same take by the same member, sent again after its answer was
+    // lost, is the take that was made (C129(3)): the stored row, and
+    // nothing written, although the run fills the space's one place.
+    assert_eq!(
+        store
+            .take_run(
+                &prepared,
+                &node("node-2"),
+                room(1, Concurrency::Queue),
+                true
+            )
+            .await
+            .unwrap(),
+        Taken::Yes(stored.clone())
+    );
+    assert_eq!(store.run(first.id).await.unwrap().unwrap(), stored);
+    // Another start of the run by that member is not that take.
+    assert_eq!(
+        store
+            .take_run(
+                &started(&first, T0 + 3),
+                &node("node-2"),
+                room(2, Concurrency::Allow),
+                true
+            )
+            .await
+            .unwrap(),
+        Taken::NotQueued
+    );
     // `queue` and `skip`: no room beside a run of the same variant;
     // another variant has room.
     for concurrency in [Concurrency::Queue, Concurrency::Skip] {
@@ -1554,6 +1583,88 @@ pub async fn a_run_is_ended_by_its_holder_only<S: Store>(store: &S) {
             .await
             .unwrap_err(),
         StoreError::NotFound
+    );
+}
+
+/// [5.2d1b, C129(4)] A run that is going is changed "as" a member only
+/// while its row names that member: the write of a task that lost the
+/// run changes nothing.
+pub async fn a_run_is_changed_by_its_holder_only<S: Store>(store: &S) {
+    let w = world(store).await;
+    let going = taken(store, &w, "node-1").await;
+    let mut back = going.clone();
+    back.state = RunState::Queued;
+    back.updated_at = T0 + 2;
+    back.started_at = None;
+    back.instance_id = None;
+    back.time_limit = None;
+    assert_eq!(
+        store
+            .update_run_as(&back, RunState::Running, &node("node-2"))
+            .await
+            .unwrap_err(),
+        StoreError::Conflict
+    );
+    assert_eq!(store.run(going.id).await.unwrap().unwrap(), going);
+    let waits = store
+        .update_run_as(&back, RunState::Running, &node("node-1"))
+        .await
+        .unwrap();
+    assert_eq!(waits.state, RunState::Queued);
+    assert_eq!(waits.revision, going.revision + 1);
+    assert_eq!(store.run(going.id).await.unwrap().unwrap(), waits);
+    // A row that changed is a conflict, as for `update_run`, and a run
+    // that is not stored is not found.
+    assert_eq!(
+        store
+            .update_run_as(&back, RunState::Running, &node("node-1"))
+            .await
+            .unwrap_err(),
+        StoreError::Conflict
+    );
+    assert_eq!(
+        store
+            .update_run_as(&run(&w.one, &w.ada), RunState::Running, &node("node-1"))
+            .await
+            .unwrap_err(),
+        StoreError::NotFound
+    );
+}
+
+/// [5.2d1b, C90, C129(2)] A run is not moved from a member that lives,
+/// whoever asks: the store refuses it, and the caller's reading of the
+/// members is not what the rule rests on. Once the member is ended the
+/// run is moved.
+pub async fn a_living_member_s_run_is_not_moved<S: Store>(store: &S) {
+    let w = world(store).await;
+    let alive = super::members::joined(store, "alpha").await;
+    let going = taken(store, &w, alive.id.as_str()).await;
+    assert!(
+        !store
+            .move_run(going.id, &alive.id, &node("node-2"))
+            .await
+            .unwrap(),
+        "a member that is joining keeps its run"
+    );
+    store.activate_member(&alive.id).await.unwrap();
+    assert!(
+        !store
+            .move_run(going.id, &alive.id, &node("node-2"))
+            .await
+            .unwrap(),
+        "a member that is active keeps its run"
+    );
+    assert_eq!(store.run(going.id).await.unwrap().unwrap(), going);
+    assert!(store.leave_member(&alive.id, true).await.unwrap());
+    assert!(
+        store
+            .move_run(going.id, &alive.id, &node("node-2"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.run(going.id).await.unwrap().unwrap().node_id,
+        "node-2"
     );
 }
 

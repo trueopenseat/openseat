@@ -118,7 +118,7 @@ const FAIL_UNFINISHED: &str = "UPDATE deployments SET state = 'failed',
     RETURNING id";
 
 const UNFINISHED_OF: &str = "SELECT 1 AS named
-    WHERE EXISTS (SELECT 1 FROM runs WHERE node_id = ?1 AND state IN ('queued', 'running'))
+    WHERE EXISTS (SELECT 1 FROM runs WHERE node_id = ?1 AND state = 'running')
        OR EXISTS (SELECT 1 FROM deployments
                   WHERE node_id = ?1 AND state NOT IN ('succeeded', 'failed', 'cancelled'))";
 
@@ -156,11 +156,11 @@ const INSERT_EVENT: &str = "INSERT INTO events (id, created_at, space_id, actor_
     VALUES (?1, ?2, NULL, NULL, 'node.gone', NULL, ?3, NULL)";
 
 /// Removes the ended, cleaned members that ended before `?1` and that no
-/// unfinished run or deployment names.
+/// run that is going and no unfinished deployment names (C124(5)).
 const DELETE_ENDED: &str = "DELETE FROM nodes
     WHERE ended_at IS NOT NULL AND ended_at < ?1 AND cleaned_at IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM runs
-                      WHERE runs.node_id = nodes.id AND runs.state IN ('queued', 'running'))
+                      WHERE runs.node_id = nodes.id AND runs.state = 'running')
       AND NOT EXISTS (SELECT 1 FROM deployments
                       WHERE deployments.node_id = nodes.id
                         AND deployments.state NOT IN ('succeeded', 'failed', 'cancelled'))";

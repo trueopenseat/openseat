@@ -62,11 +62,16 @@ const TAKE_RUN: &str = "UPDATE runs SET updated_at = $1, revision = revision + 1
      WHERE id = $7 AND revision = $8 AND state = 'queued'
      RETURNING *";
 
-/// The move of a run to another member: the row decides (kind R).
+/// The move of a run to another member: the row decides (kind R). A
+/// run is not moved from a member that is not ended (C129(2)): an ended
+/// member is never a member again, so the look at its row needs no
+/// lock.
 const MOVE_RUN: &str = "UPDATE runs SET node_id = $3, updated_at = GREATEST(updated_at,
             (extract(epoch FROM clock_timestamp()) * 1000)::bigint),
         revision = revision + 1
-     WHERE id = $1 AND node_id = $2 AND state = 'running'";
+     WHERE id = $1 AND node_id = $2 AND state = 'running'
+        AND NOT EXISTS (SELECT 1 FROM nodes
+            WHERE nodes.id = $2 AND nodes.state IN ('joining', 'active'))";
 
 /// The member that holds a space alone, if one does (C102).
 const HOLDER: &str = "SELECT holder FROM space_placement WHERE space_id = $1";
@@ -571,6 +576,17 @@ impl RunRepo for PgStore {
             {
                 return Ok(End::Rollback(Taken::HeldBy(NodeId(holder))));
             }
+            // A take whose answer was lost was made (C41, C129(3)): the
+            // row is `running` under this member with the instance this
+            // take gave it. Read before the room is counted, so that the
+            // run does not count against itself.
+            if let Some(stored) = tx
+                .optional(sql(RUN).bind(run.id.to_string()), run_from)
+                .await?
+                && Taken::was_made(&stored, run, node)
+            {
+                return Ok(End::Rollback(Taken::Yes(stored)));
+            }
             let going = tx.all(sql(GOING_OF_SPACE).bind(&space), text_from).await?;
             if !gate.admits(&going, &run.variant) {
                 return Ok(End::Rollback(Taken::NoRoom));
@@ -593,6 +609,28 @@ impl RunRepo for PgStore {
                 Some(stored) => End::Commit(Taken::Yes(stored)),
                 None => End::Rollback(Taken::NotQueued),
             })
+        })
+    }
+
+    async fn update_run_as(
+        &self,
+        run: &Run,
+        expected: RunState,
+        node: &NodeId,
+    ) -> StoreResult<Run> {
+        with_retry!(self, "update_run_as", |tx| {
+            match tx
+                .optional(update_as_query(run, expected, node), run_from)
+                .await?
+            {
+                Some(written) => Ok(End::Commit(written)),
+                None => {
+                    let stored = tx
+                        .optional(sql(RUN).bind(run.id.to_string()), run_from)
+                        .await?;
+                    Err(unmatched(stored).into())
+                }
+            }
         })
     }
 

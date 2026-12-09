@@ -53,6 +53,7 @@ pub(crate) fn fault_name(method: &'static str) -> &'static str {
         "insert_output_as" => "insert_output",
         "publish_output_as" => "publish_output",
         "end_run_as" => "end_run",
+        "update_run_as" => "update_run",
         other => other,
     }
 }

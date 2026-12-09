@@ -71,9 +71,9 @@ list is empty. Decision rows (C…) are in the specification repository,
     around its end, no own event after another ended the deployment),
     is built; its review is not yet made.
     The take-back at a start (C100) calls the deployer's
-    `take_back_member`, which moves nothing until piece 5.2d1. The
-    janitor ends a member and fails its deployments; the runs of an
-    ended member are left as they are until piece 5.2d1.
+    `take_back_member` (built in round 5.2d1b). The janitor ends a
+    member and fails its deployments, and after the wait records its
+    runs `lost` (round 5.2d1b).
     Left by the C125 and C130 rounds:
     *   A Hub that is cut off and still runs records the failed try of
         a followed commit before it finds that another member ended
@@ -94,8 +94,6 @@ list is empty. Decision rows (C…) are in the specification repository,
     *   A deployment that a cleaning recorded as succeeded, because
         its version was active, gets its late end from its node's next
         start only, and only when its log has a file.
-    *   The log line at a start still says "taken back"; the documents
-        say that nothing is moved.
     *   Of two flushes of the event queue at one time, one is told of
         a dropped event; the other may be answered that nothing was
         dropped.
@@ -108,7 +106,8 @@ list is empty. Decision rows (C…) are in the specification repository,
     directory, sends a heartbeat on PostgreSQL and rejoins after it was
     declared gone. It admits one member: several at once need the feature
     `cluster-preview`, which no release has. Not built yet: the checks of
-    the shared directory, placement, and moving a lost run (5.2d1). The directory of the member's lock can be set with `[node]
+    the shared directory, placement, and the deadline of a run with
+    the retry of a lost run on another node (5.2d2). The directory of the member's lock can be set with `[node]
     runtime_dir`; the harness gives each node its own with it, so the
     tests of several nodes at once need no root (the `cluster` job). Only
     the tests of a node in a process-id namespace of its own need root
@@ -204,26 +203,71 @@ list is empty. Decision rows (C…) are in the specification repository,
     `404` for some seconds, because one finds the outage up to 5 s
     before the other. So `404` comes up to about 60 s after a
     directory stands still, not within the plan's 40 s.
-*   Piece 5.2d1 (runs of a member) is built in two rounds (C124).
-    Round 5.2d1a is built; its review is not yet made. It has:
-    migration 22 (`runs.has_deadline`, written by a take and read by
-    nothing yet); the gate of a space's runs in the store
-    (`request_run`, `fire_run`, `take_run`, under the guard of the
-    space's placement row); the writes as a run's holder (`end_run_as`,
-    `insert_output_as`, `publish_output_as`, `move_run`); the watcher
-    that belongs to one member and stops after a rejoin; the deployer's
-    `tests/cluster_runs.rs` and the Hub's (line H1).
-    `limits.concurrent_runs` is now a limit of each node.
-*   Left to round 5.2d1b: `take_back_member` (still moves nothing), so
-    after a rejoin in the same process a run that was under way stays
-    `running` under the earlier member until the Hub starts again;
-    losing the runs of a member that is gone (`lose_runs_of`); the
-    sweep and the binding of runs for each member (`sweep_runs`,
-    `bind_running_runs` and the store's readers of unfinished runs
-    still look at every member's runs); ending the queued deployment
-    runs of a cleaned member (C124(5)); the deadline of a taken run.
-    A start resumes the runs of its node's ended rows as before and
-    moves each to the new member first.
+*   Piece 5.2d1 (runs of a member) is built, in two rounds (C124,
+    C129). Round 5.2d1a: migration 22 (`runs.has_deadline`, written by
+    a take and read by nothing yet); the gate of a space's runs in the
+    store (`request_run`, `fire_run`, `take_run`, under the guard of
+    the space's placement row); the writes as a run's holder
+    (`end_run_as`, `insert_output_as`, `publish_output_as`,
+    `move_run`); the watcher that belongs to one member and stops after
+    a rejoin. `limits.concurrent_runs` is a limit of each node.
+*   Round 5.2d1b is built; its review is not yet made. It has:
+    -   `take_back_member` (C129(1)): at a rejoin in the same process
+        and at a late start, each run that is going and names the
+        earlier member is moved to this member and watched by a new
+        task; a run that cannot be moved is stopped and removed, and
+        its row is not written. The task of the earlier member returns
+        from `record_end_of` instead of asking for ever.
+    -   The store moves no run from a member that lives; `take_run`
+        answers a take that was already made; `update_run_as` writes a
+        running run as its holder (C129(2) to (4)).
+    -   At a start the take-back comes before the runs are resumed and
+        before the scheduler (C124(7)). A Hub whose join is refused at
+        a rejoin stops every run it carries (`stop_carried_runs`,
+        C124(8)); one refused after it had a new member row leaves the
+        runs it took back.
+    -   The janitor's third step (`janitor.rs`, `end_runs_left`): after
+        the wait on both clocks each `running` run of the member is
+        ended `lost` with the member as the condition
+        (`Deployer::lose_run`, which calls `end_run_as` under the
+        lease). There is **no store method `lose_runs_of`**: the end
+        of a run as its holder already has the condition and the mail,
+        so the janitor uses it. Every loss is `may_still_run` and is
+        never retried by itself; the retryable `deadline` kind comes
+        with 5.2d2. A waiting run of a deployment or rollback whose
+        member is ended and cleaned is ended `cancelled`
+        (`end_stranded_run`, C124(5)).
+    -   `UNFINISHED_OF`, `DELETE_ENDED` and `RUNS_LEFT` count `running`
+        runs only: a waiting run keeps no ended member.
+    -   `sweep_runs` and `bind_running_runs` are per member among
+        several members. The store's other readers of unfinished runs
+        (`space_units`, the backend's "does anything still run", the
+        deployment's check) still read every node's rows, as they
+        answer for the space or the backend.
+    -   Not built, by C129(5) and the plan: the deadline of a run and
+        the retry of a lost run (5.2d2); a waiter of another node's run
+        polls the row; the in-memory guards of a requeued run are per
+        process; a request whose answer was lost is not asked again.
+    -   `resume_runs` still moves the runs of every earlier row that
+        `earlier_work` gives it, not only those the take-back left;
+        the two do the same conditional move, so the second finds
+        nothing. C119(2) for deployments (a rejoin can end a deployment
+        that a task of the same process still drives) is left as it
+        was.
+    -   The tests that go back to the schema of the release before
+        (`back_to_the_release_before` in `e2e_postgres.rs`, `members.rs`,
+        `UNDO_22` in `upgrade_safeguards.rs`, the unit test of a restored
+        database in `database.rs`) must undo every migration since: they
+        failed after round a's migration 22 until this round. A new
+        migration needs a line in each.
+    -   Harness: `tests/cluster_runs.rs` of the Hub has lines H2 to H5
+        (three tests of 2 to 5 minutes each, `cluster-preview`). H5
+        ends `lost` on the harness's `process` backend, where a run's
+        result is written by the Hub that started it; "ends
+        `succeeded`" needs a `systemd` node, which the harness has
+        not. H4's "its retry starts on another node" waits for 5.2d2.
+        H6 is a changed comment in `tests/cluster_harness.rs`; the case
+        of a schedule whose holder left a run going was not added.
 *   Piece 5.2c1 (placement), round a, is built; its review is not yet
     made. It has migration `0023_placement.sql`, `PlacementRepo` in the
     store with the rules, the port `Placement`, and the dispatcher's
@@ -254,11 +298,12 @@ list is empty. Decision rows (C…) are in the specification repository,
 
 ## Reviews not yet made
 
-*   Round a of piece 5.2c1 (stage 5).
+*   Round b of piece 5.2d1 (stage 5), and its merge with the C128 and
+    C130 rounds in the janitor's pass.
 *   The C130 round (stage 5), which answers the review of the C125
     and C127 rounds.
 *   The C161 round (stage 4).
-*   Round 5.2b1a of piece 5.2b1.
-*   The C128 round, which answers the review of round 5.2b1b
-    (stage 5), and its merge with the C125 and C127 rounds: the mark
-    of an end and the result are written by the log's one writer.
+
+The review of round a of piece 5.2c1 is decision C131; its points 1 to
+4 are for round b. The review of the C128 round is decision C132; its
+points 1 and 2 are for a later round.

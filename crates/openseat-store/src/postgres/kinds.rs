@@ -364,6 +364,7 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Guard::First(members::PLACE_PLACEMENT),
     ),
     ("take_run", Kind::C, Guard::First(members::PLACE_PLACEMENT)),
+    ("update_run_as", Kind::R, Guard::First(runs::UPDATE_RUN_AS)),
     ("move_run", Kind::R, Guard::None),
     ("insert_output", Kind::R, Guard::None),
     (

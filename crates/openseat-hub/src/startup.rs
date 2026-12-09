@@ -1109,12 +1109,21 @@ async fn build_app(
             let naming = deployer.clone();
             let joining = deployer.clone();
             let stopping = dispatcher.clone();
+            let letting_go = deployer.clone();
             // The changes the earlier member drove, read at the first step
             // and ended at the third.
             let changes = Arc::new(std::sync::Mutex::new(Vec::new()));
             let seen = Arc::clone(&changes);
+            // Whether this rejoin got a new member row: a refusal before
+            // it stops the runs, one after it leaves those taken back.
+            let is_member = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (begun, became) = (Arc::clone(&is_member), Arc::clone(&is_member));
+            // The rows of this node that the join gave to take back: the
+            // membership keeps the steps, so the steps do not keep it.
+            let rows = Arc::downgrade(member);
             member.set_rejoin_steps(crate::membership::RejoinSteps {
                 cancel: Box::new(move |earlier| {
+                    begun.store(false, std::sync::atomic::Ordering::SeqCst);
                     let cancelled = cancelling.cancel_member_work();
                     if cancelled > 0 {
                         tracing::warn!(
@@ -1131,6 +1140,8 @@ async fn build_app(
                     let deployer = joining.clone();
                     let changes =
                         std::mem::take(&mut *changes.lock().unwrap_or_else(|e| e.into_inner()));
+                    became.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let rows = rows.upgrade().map(|m| m.takes_back()).unwrap_or_default();
                     Box::pin(async move {
                         deployer.set_member(now.as_str());
                         // What the earlier member left unfinished is ended
@@ -1158,15 +1169,32 @@ async fn build_app(
                                 "the runs of the member `{earlier}` were taken back"
                             );
                         }
+                        // And what still older rows of this node run, which
+                        // the join gave to this member (C100, C124(7)).
+                        take_back_runs(&deployer, rows.iter().filter(|row| **row != earlier)).await;
                     })
                 }),
                 refused: Box::new(move || {
                     let dispatcher = stopping.clone();
+                    let deployer = letting_go.clone();
+                    let kept = is_member.load(std::sync::atomic::Ordering::SeqCst);
                     Box::pin(async move {
                         // A node that may not rejoin must not go on serving
-                        // what another member may run now. Its runs are let
-                        // go for now: stopping the runs it could not keep
-                        // comes with the take-back (piece 5.2d1, C116(8)).
+                        // what another member may run now. A Hub whose join
+                        // was refused is no member and can keep no run: it
+                        // stops every run it carries and writes no row
+                        // (C92, C116(8), C124(8)). One refused later leaves
+                        // the runs it took back: they are its new member's.
+                        if !kept {
+                            let runs = deployer.stop_carried_runs().await;
+                            if !runs.is_empty() {
+                                tracing::warn!(
+                                    runs = runs.len(),
+                                    "the runs this node carried were stopped; their records are \
+                                     left as they are"
+                                );
+                            }
+                        }
                         let stopped = stop_instances(&dispatcher).await;
                         tracing::warn!(stopped, "this node's instances were stopped");
                     })
@@ -1365,6 +1393,12 @@ pub async fn recover(app: &App) -> Result<(), String> {
     // again in the directories the runs see. Those of runs whose backend
     // is not configured are kept by every sweep.
     let unplaced = bind_running_runs(app).await;
+    // A start that found earlier rows of its node ended while the host
+    // lived takes back what they still run, the oldest first (C100),
+    // before the runs are taken up and before any run starts (C124(7)).
+    if let Some(member) = app.holding.member() {
+        take_back_runs(&app.deployer, member.takes_back().iter()).await;
+    }
     // Runs go on while no Hub looks. Those found going are watched
     // again, those that ended meanwhile are recorded with how they ended,
     // and those that wait are started when their turn comes.
@@ -1467,25 +1501,31 @@ pub async fn recover(app: &App) -> Result<(), String> {
     Ok(())
 }
 
-/// What a member does for the cluster beside its own work (stage 5,
-/// piece 5.2a3). A start that found earlier rows of its node ended while
-/// the host lived takes back what they still run, the oldest first
-/// (C100); until piece 5.2d1 that is a call that moves nothing. Then, on
-/// PostgreSQL, the janitor starts, with the times of `[cluster]`. On
-/// SQLite there is no janitor: the one Hub's join cleans every other row
-/// (C106).
-async fn start_janitor(app: &App) {
-    let Some(member) = app.holding.member() else {
-        return;
-    };
-    for earlier in member.takes_back() {
-        let back = app.deployer.take_back_member(earlier.as_str()).await;
+/// Takes back what earlier members of this node still run on this host:
+/// each run is moved to this member and watched again, or stopped where
+/// it is this member's no more (C83, C100).
+async fn take_back_runs<'a, S: openseat_store::repo::Store + 'static>(
+    deployer: &openseat_deploy::Deployer<S>,
+    rows: impl Iterator<Item = &'a openseat_store::model::NodeId>,
+) {
+    for earlier in rows {
+        let back = deployer.take_back_member(earlier.as_str()).await;
         tracing::info!(
             kept = back.kept.len(),
             stopped = back.stopped.len(),
             "what the earlier member `{earlier}` of this node still runs was taken back"
         );
     }
+}
+
+/// What a member does for the cluster beside its own work (stage 5,
+/// piece 5.2a3): on PostgreSQL, the janitor, with the times of
+/// `[cluster]`. On SQLite there is no janitor: the one Hub's join cleans
+/// every other row (C106).
+async fn start_janitor(app: &App) {
+    let Some(member) = app.holding.member() else {
+        return;
+    };
     if member.kind() == openseat_store::DatabaseKind::Postgres {
         let view: Arc<dyn openseat_deploy::janitor::MemberView> = member.clone();
         openseat_deploy::janitor::start(
@@ -1499,7 +1539,8 @@ async fn start_janitor(app: &App) {
     }
 }
 
-/// Binds the Hub socket of every run the store says is running. Returns
+/// Binds the Hub socket of every run the store says is running, other
+/// than those of another member that lives. Returns
 /// the units of runs that could not be placed on a configured backend:
 /// their directories are kept by the sweeps, as the runs may still go.
 ///
@@ -1516,7 +1557,29 @@ async fn bind_running_runs(app: &App) -> HashSet<InstanceId> {
             return unplaced;
         }
     };
+    // Among several members the socket of a run is bound by the member
+    // its row names: the run is on that node (C124). The runs of ended
+    // members are looked at as before: this node may take them back.
+    let elsewhere: HashSet<String> = if crate::membership::ALONE {
+        HashSet::new()
+    } else {
+        let me = app.holding.member().map(|member| member.id());
+        match openseat_store::repo::MemberRepo::members(&app.store).await {
+            Ok(members) => members
+                .into_iter()
+                .filter(|(member, _)| !member.state.is_ended() && Some(&member.id) != me.as_ref())
+                .map(|(member, _)| member.id.as_str().to_owned())
+                .collect(),
+            Err(e) => {
+                tracing::warn!("the members cannot be read, so no run's Hub socket is bound: {e}");
+                return unplaced;
+            }
+        }
+    };
     for run in runs {
+        if elsewhere.contains(&run.node_id) {
+            continue;
+        }
         if run.state == openseat_types::api::runs::RunState::Running
             && let Some(instance) = &run.instance_id
         {

@@ -527,8 +527,10 @@ fn schema_version(db: &TestDatabase) -> i64 {
     })
 }
 
-/// Undoes the migration that made the members' tables: the schema is as
-/// the release before this piece left it, at migration 20.
+/// Undoes the migrations of stage 5.2, newest first: the tables of
+/// placement (23), the flag of a run's deadline (22) and the members'
+/// tables (21). The schema is as the release before left it, at
+/// migration 20.
 fn back_to_the_release_before(db: &TestDatabase) {
     as_administrator(
         db,
@@ -1426,6 +1428,146 @@ fn a_deployment_under_way_at_a_rejoin_ends_interrupted_and_its_space_deploys_aga
     );
     deploy(&hub, &dir);
     assert!(unfinished_deployments(&db).is_empty());
+}
+
+/// [5.2d1b, C129(1)] A job that runs when its Hub, alone on its
+/// database, is cut off, declared gone and reconnected. The Hub rejoins
+/// as a new member and takes the run back: the run's row names the new
+/// member while the run goes on. When the job ends, the run is recorded
+/// as succeeded, once, and its output is published. Before the
+/// take-back was built the run stayed `running` until the Hub was
+/// started again, with no end and no output.
+#[test]
+fn a_run_under_way_at_a_rejoin_is_taken_back_and_ends_with_its_output() {
+    use openseat_store::repo::{RunRepo, SpaceRepo};
+    use openseat_types::api::runs::RunState;
+    let Some(server) = server("a_run_under_way_at_a_rejoin") else {
+        return;
+    };
+    let db = fresh(server);
+    let proxy = Proxy::start(server);
+    let types = types_dir::new();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let definition = types.path().join("output-script.star");
+    std::fs::copy(fixtures.join("output-type/output-script.star"), &definition).unwrap();
+    std::fs::set_permissions(
+        &definition,
+        std::os::unix::fs::PermissionsExt::from_mode(0o644),
+    )
+    .unwrap();
+    let mut hub = hub_on(
+        &db,
+        proxy.port,
+        &format!("\n[content_types]\ndir = \"{}\"\n", types.path().display()),
+    );
+    let token = admin(&mut hub);
+    let dir = hub.dir.path().join("projects").join("pages");
+    std::fs::create_dir_all(&dir).unwrap();
+    // The run waits while this file exists; the deployment's own run
+    // finds none.
+    let held = hub.dir.path().join("held");
+    copy_tree(&fixtures.join("output-script"), &dir);
+    std::fs::write(dir.join("hold.txt"), held.display().to_string()).unwrap();
+    std::fs::write(
+        dir.join("openseat.toml"),
+        "schema_version = 1\n\n[space]\nname = \"pages\"\ntype = \"output-script\"\n",
+    )
+    .unwrap();
+    deploy(&hub, &dir);
+    let rows = |db: &TestDatabase| {
+        on_database(db, async |store| {
+            let space = store.space_by_name("pages").await.unwrap().unwrap();
+            let current = store.current_output(space.id, "").await.unwrap();
+            (
+                store.list_runs(space.id, None, 100).await.unwrap(),
+                current.map(|output| output.run_id.to_string()),
+            )
+        })
+    };
+    let (first_runs, first_output) = rows(&db);
+    assert_eq!(first_runs.len(), 1, "{first_runs:?}");
+    assert!(first_output.is_some());
+
+    std::fs::write(&held, "").unwrap();
+    let run = run_job(&hub, &token, "pages");
+    let row_of = |db: &TestDatabase| {
+        rows(db)
+            .0
+            .into_iter()
+            .find(|row| row.id.to_string() == run)
+            .unwrap()
+    };
+    assert!(
+        until(Duration::from_secs(30), || row_of(&db).state
+            == RunState::Running)
+        .is_some(),
+        "{}",
+        hub.log()
+    );
+    let before = live_members(&db);
+    assert_eq!(before.len(), 1, "{before:?}");
+    let earlier = before[0].id.clone();
+    assert_eq!(row_of(&db).node_id, earlier.as_str());
+
+    // Cut off, declared gone as a command that tries the lease ends a
+    // silent member, and reconnected: the Hub rejoins as a new member.
+    proxy.set(HOLD);
+    std::thread::sleep(Duration::from_secs(40));
+    declare_gone(&db, earlier.as_str());
+    proxy.set(PASS);
+    assert!(
+        until(Duration::from_secs(60), || {
+            live_members(&db)
+                .iter()
+                .any(|m| m.id != earlier && m.state == MemberState::Active)
+        })
+        .is_some(),
+        "{}",
+        hub.log()
+    );
+    let now = live_members(&db)[0].id.clone();
+    // The run was taken back before the new member was active: it goes
+    // on, and its row names the member the Hub is now.
+    let taken = row_of(&db);
+    assert_eq!(taken.state, RunState::Running, "{taken:?}\n{}", hub.log());
+    assert_eq!(taken.node_id, now.as_str(), "{taken:?}\n{}", hub.log());
+
+    // The job ends: the run is recorded once, and its output is what
+    // the space serves.
+    std::fs::remove_file(&held).unwrap();
+    assert!(
+        until(Duration::from_secs(60), || row_of(&db).state.is_terminal()).is_some(),
+        "the run stays unfinished: {:?}\n{}",
+        row_of(&db),
+        hub.log()
+    );
+    let ended = row_of(&db);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}\n{}", hub.log());
+    assert_eq!(ended.node_id, now.as_str(), "{ended:?}");
+    assert!(
+        until(Duration::from_secs(30), || rows(&db).1.as_deref()
+            == Some(run.as_str()))
+        .is_some(),
+        "the run's output is not published: {:?}\n{}",
+        rows(&db).1,
+        hub.log()
+    );
+    let (runs, _) = rows(&db);
+    assert_eq!(runs.len(), 2, "no further run: {runs:?}");
+    // The space takes a further run: nothing of the first is left that
+    // holds it.
+    let again = run_job(&hub, &token, "pages");
+    assert!(
+        until(Duration::from_secs(60), || {
+            rows(&db)
+                .0
+                .iter()
+                .any(|row| row.id.to_string() == again && row.state == RunState::Succeeded)
+        })
+        .is_some(),
+        "{}",
+        hub.log()
+    );
 }
 
 /// [5.2a2, C92] A Hub cut off for 40 s, declared gone meanwhile, and

@@ -293,9 +293,10 @@ const STOPPED_RUNNING: &str = "SELECT n.*, NULL::bigint AS beat_at, NULL::text A
     WHERE n.state = 'left' AND n.ended_why = 'stopped_running' AND n.cleaned_at IS NULL
     ORDER BY n.created_at, n.id";
 
-/// The unfinished runs that name the member `$1`.
+/// The runs that the member `$1` left going. A run that waits is not
+/// left running (C124(5)).
 const RUNS_LEFT: &str = "SELECT id FROM runs
-    WHERE node_id = $1 AND state IN ('queued', 'running') ORDER BY id";
+    WHERE node_id = $1 AND state = 'running' ORDER BY id";
 
 /// Whether the schema has `leases`: one made before it has none, and no
 /// mark.

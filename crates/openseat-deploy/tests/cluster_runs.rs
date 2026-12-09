@@ -1,4 +1,4 @@
-//! The runs of a member of a cluster (stage 5, piece 5.2d1, round a):
+//! The runs of a member of a cluster (stage 5, piece 5.2d1, both rounds):
 //! the gate of a space's runs is in the store, so it holds between two
 //! deployers on one database; a run is written by the member its row
 //! names and by no other; `limits.concurrent_runs` counts per node.
@@ -408,7 +408,26 @@ async fn a_run_that_names_another_member_is_not_written_by_its_old_task() {
     })
     .await;
     // The run is another member's now, as after it was moved or taken
-    // back by a later member of this node.
+    // back by a later member of this node. The member it named is
+    // ended first: the store moves no run from a member that lives
+    // (C129(2)).
+    assert!(
+        !hub.store
+            .move_run(
+                run.id,
+                &NodeId("node-1".to_owned()),
+                &NodeId("node-9".to_owned())
+            )
+            .await
+            .unwrap(),
+        "a living member keeps its run"
+    );
+    assert!(
+        hub.store
+            .leave_member(&NodeId("node-1".to_owned()), true)
+            .await
+            .unwrap()
+    );
     assert!(
         hub.store
             .move_run(
@@ -456,4 +475,254 @@ async fn a_run_that_names_another_member_is_not_written_by_its_old_task() {
         0,
         "nothing of the run is removed"
     );
+
+    // [5.2d1b, C124(4)] The tree that the old task had stored, and whose
+    // record was refused, is kept while the run is not over: its holder
+    // may still record an output. Once the run is over the sweep of the
+    // space's outputs removes it, as any tree that no record names.
+    let tree = hub
+        .layout
+        .output(space.id, run.id.to_string().parse().unwrap());
+    assert!(tree.exists(), "the tree was stored before its record");
+    // The housekeeping works under a lease, which a member holds.
+    join_member_as(&hub.store.inner, "node-1b", "node-1", true).await;
+    hub.deployer.set_member("node-1b");
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert!(report.errors.is_empty() && !report.stopped, "{report:?}");
+    assert!(tree.exists(), "the run is not over");
+    let mut over = moved.clone();
+    over.state = RunState::Lost;
+    over.reason = Some(ErrorCode::RunLost);
+    over.finished_at = Some(hub.now());
+    hub.store
+        .inner
+        .update_run(&over, RunState::Running)
+        .await
+        .unwrap();
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert!(report.errors.is_empty() && !report.stopped, "{report:?}");
+    assert!(!tree.exists(), "no record names it and its run is over");
+    assert_eq!(
+        hub.store
+            .current_output(space.id, "")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        first.id
+    );
+}
+
+/// [5.2d1b, C129(1)] The task of an earlier member that is writing a
+/// run's end while the store does not answer it returns once this
+/// process is another member: it does not ask again for ever. Its
+/// handle is refused from then on (C96), so an answer would never come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_task_of_an_earlier_member_stops_asking_for_the_end_it_was_writing() {
+    let hub = Hub::new().await;
+    hub.deployer.start_runner();
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let run = hub
+        .deployer
+        .request_run(space.id, Some(hub.user))
+        .await
+        .unwrap();
+    hub.until("the run to be going", || async {
+        hub.fake.running_runs() == vec![run.id] && hub.backend.looked_at(run.id)
+    })
+    .await;
+    let before = hub.store.inner.run(run.id).await.unwrap().unwrap();
+
+    // From now on no read of a run's row is answered, as the handle of
+    // an ended member answers none.
+    hub.store.arm("run", 1_000_000);
+    assert!(hub.fake.end_run(run.id, RunEnd::Success, Some(0)));
+    hub.until("the run's end to be read", || async {
+        tick(&hub).await;
+        hub.fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::FinishRun { run: id, .. } if *id == run.id))
+    })
+    .await;
+    let asked = hub.store.fired("run");
+    hub.until("the task to ask for the row", || async {
+        hub.store.fired("run") > asked
+    })
+    .await;
+    assert!(hub.deployer.run_in_hand(run.id), "the task asks again");
+
+    hub.deployer.set_member("node-1b");
+    // The task waits 5 s between two tries.
+    let started = std::time::Instant::now();
+    while hub.deployer.run_in_hand(run.id) {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the task of the earlier member still asks"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        hub.store.inner.run(run.id).await.unwrap().unwrap(),
+        before,
+        "it wrote nothing"
+    );
+}
+
+/// [5.2d1b, C129(3)] A take whose answer is lost was made: the run is
+/// carried by the member that took it, started once, and ends. Before,
+/// the row said `running` and no task carried the run until the Hub was
+/// started again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_take_whose_answer_was_lost_is_carried_all_the_same() {
+    let hub = Hub::new().await;
+    hub.deployer.start_runner();
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    hub.store.arm("take_run", 1);
+    let run = hub
+        .deployer
+        .request_run(space.id, Some(hub.user))
+        .await
+        .unwrap();
+    hub.until("the run to be going", || async {
+        hub.fake.running_runs() == vec![run.id] && hub.backend.looked_at(run.id)
+    })
+    .await;
+    assert_eq!(hub.store.fired("take_run"), 1, "the first answer was lost");
+    assert!(hub.deployer.run_in_hand(run.id), "a task carries the run");
+    assert!(hub.fake.end_run(run.id, RunEnd::Success, Some(0)));
+    let ended = hub.run_ended(run.id).await;
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    let starts = hub
+        .fake
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, Call::StartRun { .. }))
+        .count();
+    assert_eq!(starts, 1, "started once");
+}
+
+/// [5.2d1b, C92, C116(8), C124(8)] A Hub whose join was refused after
+/// it was declared gone is no member: it stops every run it carries,
+/// removes what is left of each, and writes no row. Before, its runs
+/// went on beside what another member may run now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hub_whose_rejoin_is_refused_stops_the_runs_it_carries() {
+    let hub = Hub::new().await;
+    hub.deployer.start_runner();
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let run = hub
+        .deployer
+        .request_run(space.id, Some(hub.user))
+        .await
+        .unwrap();
+    hub.until("the run to be going", || async {
+        hub.fake.running_runs() == vec![run.id] && hub.backend.looked_at(run.id)
+    })
+    .await;
+    let before = hub.store.inner.run(run.id).await.unwrap().unwrap();
+    assert_eq!(before.state, RunState::Running);
+
+    // The member is declared gone, and no row of the store is read or
+    // written for it from now on.
+    assert!(
+        hub.store
+            .inner
+            .leave_member(&NodeId("node-1".into()), true)
+            .await
+            .unwrap()
+    );
+    let stopped = hub.deployer.stop_carried_runs().await;
+    assert_eq!(stopped, vec![run.id]);
+    assert!(hub.fake.running_runs().is_empty(), "the unit is stopped");
+    hub.until("what is left of the run to be removed", || async {
+        tick(&hub).await;
+        removals_of(&hub, run.id) == 1 && !hub.deployer.run_in_hand(run.id)
+    })
+    .await;
+    assert_eq!(
+        hub.store.inner.run(run.id).await.unwrap().unwrap(),
+        before,
+        "no row is written: the housekeeping of another member ends the run"
+    );
+    assert_eq!(ends_seen(&[&hub], run.id), 0);
+}
+
+/// [5.2d1b, C118(9), C119(1), C124] Among several members each node
+/// sweeps the run directories that are its own. The directory of a run
+/// that is over is left by a node while the member its row names lives,
+/// and removed by that member with the run's unit. Once the member is
+/// ended, a node of another name removes the directory alone and asks
+/// no backend. A directory that no row names, and in which the helper
+/// left nothing, stays: it cannot be told to be nobody's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_member_sweeps_the_run_directories_of_its_own_runs() {
+    use openseat_store::testing_postgres::StoreAt;
+    let one = Hub::with(member("node-1", RunLimits::default())).await;
+    if matches!(&*one.host.at, StoreAt::Sqlite(_)) {
+        eprintln!(
+            "SKIPPED on SQLite (two members that are not ended at once): \
+             each_member_sweeps_the_run_directories_of_its_own_runs"
+        );
+        return;
+    }
+    let two = Hub::on(one.host.clone(), member("node-2", RunLimits::default()));
+    join_member_as(&one.store.inner, "node-2", "node-2", false).await;
+    one.deployer.start_runner();
+    let space = script(&one, "nightly", "").await;
+    one.fake.set_run_behaviour(RunBehaviour::succeeds(&[]));
+    let run = one
+        .deployer
+        .request_run(space.id, Some(one.user))
+        .await
+        .unwrap();
+    let over = one.run_ended(run.id).await;
+    assert_eq!(over.state, RunState::Succeeded);
+    assert_eq!(over.node_id, "node-1");
+    one.until("the run's task to be gone", || async {
+        !one.deployer.run_in_hand(run.id) && removals_of(&one, run.id) == 1
+    })
+    .await;
+
+    // What a removal that failed leaves, and a directory nobody knows.
+    let unknown = RunId::new();
+    let dir = |id: RunId| one.layout.run_scratch(id);
+    let leave = |id: RunId| {
+        std::fs::create_dir_all(dir(id).join("output")).unwrap();
+        std::fs::write(dir(id).join("output/index.html"), "left").unwrap();
+    };
+    leave(run.id);
+    leave(unknown);
+
+    // The other node leaves both.
+    let swept = two.deployer.sweep_runs().await.unwrap();
+    assert!(swept.removed.is_empty(), "{swept:?}");
+    assert!(dir(run.id).exists() && dir(unknown).exists());
+    assert_eq!(removals_of(&one, run.id), 1, "no backend was asked");
+
+    // The run's member removes its own, with the unit.
+    let swept = one.deployer.sweep_runs().await.unwrap();
+    assert_eq!(swept.removed, vec![run.id], "{swept:?}");
+    assert!(!dir(run.id).exists());
+    assert!(dir(unknown).exists(), "nobody's, as far as anyone can tell");
+    assert_eq!(removals_of(&one, run.id), 2);
+
+    // Once the member is ended, a node of another name removes the
+    // directory, and asks no backend for a unit of another host.
+    leave(run.id);
+    assert!(
+        one.store
+            .inner
+            .leave_member(&NodeId("node-1".into()), true)
+            .await
+            .unwrap()
+    );
+    let swept = two.deployer.sweep_runs().await.unwrap();
+    assert_eq!(swept.removed, vec![run.id], "{swept:?}");
+    assert!(!dir(run.id).exists());
+    assert!(dir(unknown).exists());
+    assert_eq!(removals_of(&one, run.id), 2, "no backend was asked");
 }

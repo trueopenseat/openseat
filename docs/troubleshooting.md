@@ -941,6 +941,15 @@ used. A run with the mark counts as started: when the host restarted
 while it was going it ends as `run.lost`, also when Podman shows its
 container as only created afterwards.
 
+The message "the node that ran this run stopped answering and was
+declared gone" means that the run's node went silent and did not come
+back within the wait of
+[cluster.md](./cluster.md#the-runs-of-a-member-that-is-gone). The run
+may still be going on that node, or may have ended with nothing to say
+how, so it is not tried again, whatever `retries` says. Look at what it
+changed, then start it again with `openseat run <space>`. When the node
+comes back it stops the run and removes what is left of it.
+
 The message "the run was stopped by a signal, and the Hub did not stop
 it" means that the run's unit was ended by a terminating signal that
 nobody in the Hub asked for: a stop request such as
