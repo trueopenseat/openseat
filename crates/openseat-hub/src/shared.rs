@@ -494,11 +494,29 @@ fn scratch_name() -> String {
 /// What the helper's answer to the trial means.
 fn trial_of(answer: Result<(), openseat_exec::systemd::helper_client::HelperError>) -> Trial {
     use openseat_exec::systemd::helper_client::HelperError;
+    use openseat_types::helper_protocol::HelperErrorCode;
     match answer {
         Ok(()) => Trial::Passed,
-        Err(HelperError::Refused { message, .. }) => {
-            Trial::Failed(Finding::refused(checks::ROOT_IS_ROOT, message))
-        }
+        // A step of the trial did not do what root does: only this
+        // refuses the node (C128(5)).
+        Err(HelperError::Refused {
+            code: HelperErrorCode::Refused,
+            message,
+        }) => Trial::Failed(Finding::refused(checks::ROOT_IS_ROOT, message)),
+        Err(
+            e @ HelperError::Refused {
+                code: HelperErrorCode::Busy,
+                ..
+            },
+        ) => Trial::NotTried(format!(
+            "openseat-helper was busy each of the {TRIAL_TRIES} times it was asked ({e}); the \
+             trial is made at the next start"
+        )),
+        // A fault of the helper or of the node itself, not an answer
+        // of the data directory.
+        Err(e @ HelperError::Refused { .. }) => Trial::NotTried(format!(
+            "openseat-helper could not make the trial ({e}); the trial is made at the next start"
+        )),
         Err(HelperError::OlderHelper(why)) => Trial::NotTried(format!(
             "openseat-helper is of an earlier release and does not know the trial ({why}). \
              Upgrade the helper together with the Hub, and restart it"
@@ -525,7 +543,36 @@ pub async fn root_trial(layer: &Layer, helper: Option<&Path>) -> Trial {
         );
     };
     let client = openseat_exec::systemd::helper_client::HelperClient::new(socket);
-    trial_of(client.probe_shared(&scratch_name()).await)
+    ask_trial(
+        || async { client.probe_shared(&scratch_name()).await },
+        TRIAL_PAUSE,
+    )
+    .await
+}
+
+/// How often the helper is asked for the trial while it answers that it
+/// is busy, and how long between two times. The helper is busy while the
+/// unit that puts the accounts back at boot holds its lock.
+const TRIAL_TRIES: u32 = 5;
+const TRIAL_PAUSE: Duration = Duration::from_secs(2);
+
+/// Asks for the trial, again while the helper answers that it is busy
+/// (C128(5)), and says what the last answer means.
+async fn ask_trial<F, Asked>(mut ask: F, pause: Duration) -> Trial
+where
+    F: FnMut() -> Asked,
+    Asked: Future<Output = Result<(), openseat_exec::systemd::helper_client::HelperError>>,
+{
+    let mut tries = 1;
+    loop {
+        let answer = ask().await;
+        if tries < TRIAL_TRIES && answer.as_ref().is_err_and(|e| e.is_busy()) {
+            tries += 1;
+            tokio::time::sleep(pause).await;
+            continue;
+        }
+        return trial_of(answer);
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -2372,6 +2419,65 @@ mod tests {
         let refusal = finding.refusal();
         assert_eq!(refusal.code, ErrorCode::NodeFilesystem);
         assert!(refusal.message.contains("space's user"), "{refusal:?}");
+        // [C128(5)] Only a step of the trial refuses the node. A fault
+        // of the helper itself, and a helper that is busy, do not.
+        for code in [HelperErrorCode::Failed, HelperErrorCode::Busy] {
+            let own = trial_of(Err(HelperError::Refused {
+                code,
+                message: "every id of the range is in use".into(),
+            }));
+            let Trial::NotTried(why) = own else {
+                panic!("{own:?}");
+            };
+            assert!(why.contains("every id of the range is in use"), "{why}");
+        }
+        // A busy helper is asked again, a few times.
+        let busy = || HelperError::Refused {
+            code: HelperErrorCode::Busy,
+            message: "the accounts are locked".into(),
+        };
+        let asked = std::sync::atomic::AtomicU32::new(0);
+        let pause = Duration::from_millis(1);
+        let then_free = ask_trial(
+            || {
+                let n = asked.fetch_add(1, Ordering::SeqCst);
+                let busy = busy();
+                async move { if n < 2 { Err(busy) } else { Ok(()) } }
+            },
+            pause,
+        )
+        .await;
+        assert_eq!(then_free, Trial::Passed);
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        asked.store(0, Ordering::SeqCst);
+        let always = ask_trial(
+            || {
+                asked.fetch_add(1, Ordering::SeqCst);
+                let busy = busy();
+                async move { Err(busy) }
+            },
+            pause,
+        )
+        .await;
+        assert!(matches!(always, Trial::NotTried(_)), "{always:?}");
+        assert_eq!(asked.load(Ordering::SeqCst), TRIAL_TRIES);
+        // A step that failed is not asked again.
+        asked.store(0, Ordering::SeqCst);
+        let step = ask_trial(
+            || {
+                asked.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Err(HelperError::Refused {
+                        code: HelperErrorCode::Refused,
+                        message: "root squashing".into(),
+                    })
+                }
+            },
+            pause,
+        )
+        .await;
+        assert!(matches!(step, Trial::Failed(_)), "{step:?}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
         let older = trial_of(Err(HelperError::OlderHelper("version 4".into())));
         let Trial::NotTried(why) = older else {
             panic!("{older:?}");
