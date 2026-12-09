@@ -4699,6 +4699,272 @@ async fn outputs_no_record_names_are_swept_once_their_run_is_over() {
     assert_eq!(page(&hub, space.id, "index.html"), "one");
 }
 
+/// [C159(2)] What the sweep of outputs is for, and what it must keep.
+/// Three directories that no record named when the records were read:
+/// one of a run that is over, which is removed (the tree of a record the
+/// database refused); one of a run that still goes, which is kept (its
+/// record may still be stored); and one of a run that is over whose
+/// record was stored after the records were read, which is kept (the
+/// sweep asks about it once more). Mutations caught: a directory removed
+/// only when its run's record is gone (the first stays); the second
+/// question left out (the third is removed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sweep_removes_the_output_of_a_run_that_is_over_and_keeps_one_recorded_late() {
+    use openseat_store::repo::RunRepo;
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "");
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one")]));
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    let first = current(&hub, space.id).await.unwrap();
+    std::fs::create_dir_all(hub.layout.run_logs()).unwrap();
+    // Two runs that are over and have no record of an output.
+    hub.fake.set_run_behaviour(RunBehaviour::fails(1));
+    let over = ended(&hub, request(&hub, space.id).await.id).await;
+    let late = ended(&hub, request(&hub, space.id).await.id).await;
+    assert_eq!(over.state, RunState::Failed, "{over:?}");
+    assert_eq!(late.state, RunState::Failed, "{late:?}");
+    // And one that still goes.
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    let going = until_running(&hub, going.id).await;
+    let dir = |id: RunId| hub.layout.output(space.id, id.to_string().parse().unwrap());
+    let stray = |id: RunId| {
+        std::fs::create_dir_all(dir(id)).unwrap();
+        std::fs::write(dir(id).join("index.html"), "stray").unwrap();
+    };
+    stray(over.id);
+    stray(going.id);
+
+    // The pass reads the records, and waits before its sweep.
+    hub.host.store.hold("prune_runs", 1);
+    let pass = {
+        let deployer = hub.deployer.clone();
+        let now = hub.now();
+        tokio::spawn(async move { deployer.run_once(now).await })
+    };
+    hub.until("the pass to come to its sweep", || async {
+        hub.host.store.held("prune_runs") == 1
+    })
+    .await;
+    // Meanwhile the record of the third is stored, and its tree is there:
+    // the record first, so that no sweep sees the tree without it.
+    let mut recorded = first.clone();
+    recorded.id = late.id.to_string().parse().unwrap();
+    recorded.run_id = late.id;
+    hub.store.inner.insert_output(&recorded).await.unwrap();
+    stray(late.id);
+    hub.host.store.let_go("prune_runs");
+    let report = pass.await.unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+    assert!(
+        !dir(over.id).exists(),
+        "its run is over and nothing names it"
+    );
+    assert!(dir(going.id).exists(), "its run still goes");
+    assert!(dir(late.id).exists(), "a record names it by now");
+    assert!(dir(first.run_id).is_dir(), "a record named it all along");
+    assert_eq!(page(&hub, space.id, "index.html"), "one");
+}
+
+/// [C159(3)] The sweep goes on after a removal that failed. Three
+/// directories that no record names and no run has; the first in the
+/// sweep's order cannot be removed (it is deeper than a removal goes).
+/// The other two are removed all the same, and the pass reports the
+/// failure. Mutation caught: the sweep ended at the first failure (the
+/// other two stay).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sweep_of_outputs_goes_on_after_a_removal_that_failed() {
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "");
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one")]));
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    let mut ids: Vec<String> = (0..3).map(|_| RunId::new().to_string()).collect();
+    ids.sort();
+    let dir = |id: &str| hub.layout.output(space.id, id.parse().unwrap());
+    for id in &ids {
+        std::fs::create_dir_all(dir(id)).unwrap();
+        std::fs::write(dir(id).join("index.html"), "stray").unwrap();
+    }
+    // The first in the order of the names: a tree deeper than a removal
+    // goes, for a root as for any other user.
+    let mut deep = dir(&ids[0]);
+    for _ in 0..140 {
+        deep.push("d");
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("cannot remove an output that no record names")),
+        "{:?}",
+        report.errors
+    );
+    assert!(dir(&ids[0]).exists(), "it could not be removed");
+    assert!(!dir(&ids[1]).exists(), "the sweep went on");
+    assert!(!dir(&ids[2]).exists(), "the sweep went on");
+    assert_eq!(page(&hub, space.id, "index.html"), "one");
+}
+
+/// A quarto space that serves "one", and a run of it that goes: for the
+/// tests of what storing a kept output comes to.
+async fn a_run_that_goes(hub: &Hub) -> (Space, Output, Run) {
+    let space = job_space(hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "");
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one")]));
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    let first = current(hub, space.id).await.unwrap();
+    std::fs::create_dir_all(hub.layout.run_logs()).unwrap();
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(hub, space.id).await;
+    let going = until_running(hub, going.id).await;
+    assert!(hub.fake.set_run_output(
+        going.id,
+        FakeOutput::Files(vec![("index.html".into(), "two".into())])
+    ));
+    (space, first, going)
+}
+
+/// Ends the run with success and waits until the record of its output
+/// is on its way to the store, where it is held.
+async fn end_and_hold_the_record(hub: &Hub, run: RunId) {
+    hub.host.store.hold("insert_output", 1);
+    assert!(hub.fake.end_run(run, RunEnd::Success, Some(0)));
+    for _ in 0..4000 {
+        if hub.host.store.held("insert_output") == 1 {
+            return;
+        }
+        tick(hub).await;
+    }
+    panic!("the record of the output was never stored");
+}
+
+/// [C159(2)] Storing a kept output ends `released`: the database does
+/// not answer for the record, and the Hub lets go of its runs. Nothing is
+/// recorded for the run, it is not ended, and its tree stays in its
+/// place among the outputs. The next Hub repeats the step, finds the
+/// tree, records the output and publishes it. Mutation caught: a Hub
+/// that let go ends the run as cancelled (the next Hub publishes
+/// nothing).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hub_that_lets_go_while_an_output_s_record_waits_leaves_it_to_the_next_hub() {
+    let hub = Hub::new().await;
+    let (space, _first, going) = a_run_that_goes(&hub).await;
+    end_and_hold_the_record(&hub, going.id).await;
+    let tree = hub
+        .layout
+        .output(space.id, going.id.to_string().parse().unwrap());
+    assert!(tree.is_dir(), "the tree was moved to its place");
+    // The Hub lets go, and the database's answer is lost.
+    let host = hub.host.clone();
+    hub.deployer.release_runs();
+    let calls = host.store.calls("insert_output");
+    host.store.let_go_and_lose("insert_output");
+    hub.until("the store to answer", || async {
+        host.store.calls("insert_output") > calls
+    })
+    .await;
+    for _ in 0..20 {
+        tick(&hub).await;
+    }
+    let run = hub.deployer.run(going.id).await.unwrap();
+    assert_eq!(run.state, RunState::Running, "nothing is recorded: {run:?}");
+    assert!(tree.is_dir(), "the tree stays");
+    assert_eq!(page(&hub, space.id, "index.html"), "one");
+    drop(hub);
+
+    let hub = Hub::on(host, config());
+    hub.deployer.recover().await.unwrap();
+    hub.deployer.resume_runs().await.unwrap();
+    hub.deployer.start_runner();
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Succeeded, "{:?}", run.message);
+    assert_eq!(page(&hub, space.id, "index.html"), "two");
+    assert_eq!(current(&hub, space.id).await.unwrap().run_id, going.id);
+}
+
+/// [C159(2)] Storing a kept output ends `cancelled`: the database does
+/// not answer for the record, and the run is cancelled meanwhile. The
+/// wait for the record ends there: the record is not asked again, the
+/// run ends `cancelled` and its output is not published, so the space
+/// serves what it served. Mutation caught: the cancel not looked at
+/// while the record is asked again (the record is asked a second time,
+/// and the run does not end while the database does not answer).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_cancelled_while_its_output_s_record_waits_ends_cancelled() {
+    let hub = Hub::new().await;
+    let (space, first, going) = a_run_that_goes(&hub).await;
+    end_and_hold_the_record(&hub, going.id).await;
+    let asked = hub.host.store.calls("insert_output");
+    hub.deployer.cancel_run(going.id, None).await.unwrap();
+    hub.host.store.let_go_and_lose("insert_output");
+    // The database goes on not answering: a second try would wait here.
+    hub.host.store.hold("insert_output", 1);
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Cancelled, "{run:?}");
+    assert_eq!(run.reason, Some(ErrorCode::RunCancelled), "{run:?}");
+    assert_eq!(hub.host.store.fired("insert_output"), 1);
+    assert_eq!(
+        hub.host.store.calls("insert_output"),
+        asked + 1,
+        "the record was not asked again after the cancel"
+    );
+    assert_eq!(hub.host.store.held("insert_output"), 0);
+    assert_eq!(page(&hub, space.id, "index.html"), "one");
+    assert_eq!(current(&hub, space.id).await.unwrap().id, first.id);
+}
+
+/// [C159(2)] An error of the store that does not say the database is
+/// out of reach is its last word: the record is not asked again. Here
+/// the store refuses the record because another record already names
+/// the run, and no stored record of this output explains that. The run ends lost,
+/// with what could not be stored, and its tree, which no record names,
+/// is removed by the sweep; the space serves what it served. Mutation
+/// caught: every error of the store asked again (the run never ends).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_the_store_refuses_for_good_ends_the_run_lost_and_the_sweep_takes_its_tree() {
+    use openseat_store::repo::RunRepo;
+    let hub = Hub::new().await;
+    let (space, first, going) = a_run_that_goes(&hub).await;
+    // A record of another output that names this run: the run's own
+    // record is then refused, and reading it back finds nothing.
+    let mut other = first.clone();
+    other.id = RunId::new().to_string().parse().unwrap();
+    other.run_id = going.id;
+    hub.store.inner.insert_output(&other).await.unwrap();
+    let before = hub.host.store.calls("insert_output");
+    assert!(hub.fake.end_run(going.id, RunEnd::Success, Some(0)));
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Lost, "{run:?}");
+    assert_eq!(run.reason, Some(ErrorCode::RunLost), "{run:?}");
+    let said = run.message.clone().unwrap_or_default();
+    assert!(said.contains("could not be stored"), "{said}");
+    assert_eq!(
+        hub.host.store.calls("insert_output"),
+        before + 1,
+        "asked once"
+    );
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let tree = hub
+        .layout
+        .output(space.id, going.id.to_string().parse().unwrap());
+    assert!(!tree.exists(), "no record names it and its run is over");
+    assert_eq!(page(&hub, space.id, "index.html"), "one");
+    assert_eq!(current(&hub, space.id).await.unwrap().id, first.id);
+}
+
 /// [5.1-D1, joined with 4.3-H; C58(2), C139(1)] A run whose output is kept
 /// and that ends while the Hub may not work (its database's lease not
 /// renewed) is not finished: its backend is not asked, its output is not

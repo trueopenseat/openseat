@@ -415,7 +415,11 @@ impl<S: Store + 'static> Deployer<S> {
     /// A directory of a run that is not over is kept: its record may
     /// still be stored. One whose run is over is asked about once more,
     /// since its record may have been stored after `named` was read.
-    /// Returns how many were removed.
+    /// A removal that fails is logged here and the sweep goes on with the
+    /// next directory (C159(3)); the first such failure is the error
+    /// answered once every directory was looked at, so the retention pass
+    /// still reports it. The directories are taken in the order of their
+    /// names. Returns how many were removed.
     pub(crate) async fn sweep_outputs(
         &self,
         space: SpaceId,
@@ -425,11 +429,13 @@ impl<S: Store + 'static> Deployer<S> {
         let Ok(entries) = std::fs::read_dir(inner.layout.outputs(space)) else {
             return Ok(0);
         };
-        let ids: Vec<OutputId> = entries
+        let mut ids: Vec<OutputId> = entries
             .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
             .filter(|id| !named.contains(id))
             .collect();
+        ids.sort_by_key(ToString::to_string);
         let mut removed = 0;
+        let mut failed = None;
         for id in ids {
             let Ok(run) = id.to_string().parse::<RunId>() else {
                 continue;
@@ -446,11 +452,26 @@ impl<S: Store + 'static> Deployer<S> {
             tracing::info!(%space, output = %id, "an output that no record names is removed");
             let gone = tokio::task::spawn_blocking(move || remove_tree(&dir))
                 .await
-                .map_err(|e| internal(e.to_string()))?;
-            gone.map_err(|e| io_error("cannot remove an output that no record names", &e))?;
-            removed += 1;
+                .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+            match gone {
+                Ok(()) => removed += 1,
+                Err(e) => {
+                    tracing::warn!(
+                        %space,
+                        output = %id,
+                        "an output that no record names could not be removed; it is tried \
+                         again at the next sweep: {e}"
+                    );
+                    failed.get_or_insert_with(|| {
+                        io_error("cannot remove an output that no record names", &e)
+                    });
+                }
+            }
         }
-        Ok(removed)
+        match failed {
+            Some(error) => Err(error),
+            None => Ok(removed),
+        }
     }
 
     /// Deletes the outputs of one rendering, newest first in `outputs`,

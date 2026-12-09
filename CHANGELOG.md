@@ -9752,3 +9752,119 @@ a test that looked or acted before the thing it waited for had happened.
   `403`. The harness's request that is asked again while statements are
   slow reads each refusal and accepts only `503` with
   `storage.database_unavailable`.
+
+### Stage 5, piece 5.2a2, the C121 round: the end of a cut deployment is read from its log
+
+- The end of a cut deployment does not depend on one start's memory
+  (C121(1)). The join of a start ends such a deployment in the database
+  and answers it, and the start wrote the rest of the end much later.
+  A start that was refused or killed in between lost the answer, the
+  join of the next start answered nothing, and the deployment kept a
+  row with no failed phase and no result in its log, no event
+  `deployment.failed` and no failed try of a followed commit. The
+  recovery (`Deployer::recover`) now asks the logs: each log file of
+  the data directory whose last record is not the result names a
+  deployment, and where its row is `failed` with `deploy.interrupted`
+  and is this start's work, the end is written. The phase that failed
+  is the one the log says began last and did not end.
+  `RecoveryReport::ends` lists these deployments. This also covers a
+  join whose answer was lost with its connection, which the round
+  before named as a limit.
+- An end is written only where the log has no result, so it cannot be
+  written twice: not by a second start, not by the same list given
+  again.
+- An end that cannot be written is logged, and the next is written.
+  It does not end the start: `Deployer::write_ends` answers no error
+  any more. Where the log cannot be opened, nothing of that end is
+  written, the event included, so that a later start writes all of it
+  once.
+- The join still answers what it ended, and the start still writes
+  those ends first (`Deployer::write_ends`). The list is a help only:
+  it carries the state each deployment was in, and names one that was
+  cut before its log had a file, which the logs cannot name.
+- A deployment that a join recorded as `succeeded` because its version
+  is active is treated the same way: where its log has no result, the
+  recovery writes the note, the result and the event
+  `deployment.succeeded` with `written_late`. The decision names the
+  failed ones; the lost answer loses both alike.
+- `docs/upgrade.md` (C121(2)). `openseat-hub check` asks for memory
+  (tmpfs) only of a runtime directory outside the data directory, and
+  accepts the default inside it, with a warning on PostgreSQL. A start
+  ends the row of the start before at once only on the same boot; after
+  a reboot it waits up to 45 seconds for that row's heartbeat to be
+  old. A cut deployment gets its end also after a refused start.
+- Tests: a join whose answer is dropped, a second join that answers
+  nothing, and a recovery that writes the end once, with a third start
+  that writes nothing; two cut deployments of which one log cannot be
+  opened, from the join's list and from the logs alone; a Hub killed
+  during a deployment, a first start refused after its join, and a
+  second start that serves, with one event and one result, also after
+  one more start.
+- Test changed to state what is true: the deployer's test of the join's
+  list said that the recovery before `write_ends` writes nothing. The
+  recovery now writes such an end itself, so the test gives the list
+  first and then sees the recovery and the same list write nothing
+  more.
+- Left as they are (C121(3)): the hour's bound on a start's wait, the
+  rejoin's flag after a panic, the strong reference a rejoin holds, a
+  stop racing a rejoin, no test for a failed migration or a failed
+  reopening.
+
+### Stage 4, C159: no host path in any refusal of a move; the sweep of outputs tested and going on
+
+- No refusal of a move on `podman` tells the owner a path of the host
+  (C159(1)). C157 took the path out of three refusals; others still
+  named one: a neutral form that is not the Hub's directory, something
+  else where the space's data is, runs that still hold the space (this
+  one is written into the deployment's log at each try), a path that
+  could not be looked at or removed, a note that cannot be read, and a
+  file system without room. The rule is now applied once, where the
+  answer of a move's operation leaves the backend
+  (`PodmanBackend::move_answer`, for `space_data_empty`,
+  `hand_over_space`, `take_space`, `space_data_size` and
+  `room_for_move`). A path in the message or in the detail is replaced
+  by `(a path on the host; the Hub's log names it)`, and the message as
+  it was goes to the Hub's log: as a warning, or as information for a
+  busy answer, which is asked again every few seconds. A path is found
+  by the directories the kind works in and by its form (a `/` at the
+  start of a word). What the error is (busy, refused, its code) does
+  not change.
+- Changed for the operator: the errors of a move's steps for a note
+  that cannot be read named the note's path. They no longer do; the
+  Hub's log and `openseat-hub check` name it. The message of
+  `storage.no_space` for a move no longer names the file system
+  without room; the Hub's log does.
+- The sweep of a job space's outputs goes on after a removal that
+  failed (C159(3)). It logs the failure as a warning, removes the
+  directories after it, and answers the first failure at its end, so
+  the retention pass still reports it. Before, the first failure ended
+  the sweep, and at a run's end nothing said so. The sweep now takes
+  the directories in the order of their names.
+- `docs/podman.md` says the rule for every step of a move.
+- Tests (C159(1)): `no_refusal_of_a_move_names_a_path_of_the_host` goes
+  over the refusals whose words are made with a path. Every refusal of
+  a move's operation in the tests of the `podman` kind with a fake
+  runtime (37 places) now passes through one check: none of the
+  place's directories, and nothing of the form of an absolute path, in
+  the message or the detail. A unit test states the rule on texts.
+- Tests (C159(2)): the sweep removes the output directory of a run that
+  is over, keeps the one of a run that still goes, and keeps one whose
+  record was stored after the records were read
+  (`the_sweep_removes_the_output_of_a_run_that_is_over_and_keeps_one_recorded_late`);
+  storing a kept output ends `released` (the next Hub records and
+  publishes the output), ends `cancelled` (the run ends cancelled and
+  the space serves what it served), and ends with an error of the
+  store that is not "unavailable" (the run ends lost, the sweep takes
+  its tree).
+- Tests (C159(3)): three directories no record names, the first deeper
+  than a removal goes; the other two are removed and the pass reports
+  the failure.
+- Test changed because what it stated is no longer true:
+  `an_unreadable_note_is_named_and_never_read_as_nothing_changed`
+  asserted that the errors of the hand-over, the take and the count
+  name the note's path. It now asserts that they do not, and that
+  `unreadable_notes`, which `check` prints, still does.
+- Left (C159(4)): a kept output waiting without a line in the run's
+  log; a late record by a Hub that lost its lease; an older Hub reading
+  a record with a tree limit; the build message quoting the shim's
+  line.

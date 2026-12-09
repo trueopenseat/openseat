@@ -558,6 +558,30 @@ fn read_tail(path: &Path, n: usize) -> Vec<LogRecord> {
     records.into_iter().skip(skip).collect()
 }
 
+/// Whether the last record of the log at `path` is its result. A log
+/// that is not there, cannot be read, or ends otherwise has none.
+/// Only the end of the file is read. Blocking work.
+pub(crate) fn ends_with_result(path: &Path) -> bool {
+    read_tail(path, 1)
+        .last()
+        .is_some_and(|record| matches!(record.event, DeploymentLogEvent::Result(_)))
+}
+
+/// The phase that the log at `path` says began last and did not end:
+/// the phase a deployment was in when it was cut. `None` where the last
+/// phase ended, or none began. The whole file is read. Blocking work.
+pub(crate) fn phase_cut(path: &Path) -> Option<Phase> {
+    read_file(path, 0)
+        .into_iter()
+        .rev()
+        .find_map(|record| match record.event {
+            DeploymentLogEvent::Phase(phase) => Some(phase),
+            _ => None,
+        })
+        .filter(|phase| phase.status == PhaseStatus::Started)
+        .map(|phase| phase.name)
+}
+
 /// The writer of one deployment's log. Cheap to clone.
 #[derive(Clone)]
 pub struct DeployLog {

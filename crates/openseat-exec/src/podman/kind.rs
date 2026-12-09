@@ -3914,24 +3914,32 @@ impl Backend for PodmanBackend {
             .collect())
     }
 
+    // The five operations of a move. Each answer leaves through
+    // `move_answer`, which takes the paths of the host out of a refusal
+    // (C159(1)).
     async fn space_data_empty(&self, space: SpaceId) -> Result<bool> {
-        self.space_data_empty_kind(space).await
+        let answer = self.space_data_empty_kind(space).await;
+        self.move_answer("the look at the space's data", Some(space), answer)
     }
 
     async fn hand_over_space(&self, space: SpaceId) -> Result<()> {
-        self.hand_over_space_kind(space).await
+        let answer = self.hand_over_space_kind(space).await;
+        self.move_answer("the hand-over of the space's data", Some(space), answer)
     }
 
     async fn take_space(&self, space: SpaceId) -> Result<PathBuf> {
-        self.take_space_kind(space).await
+        let answer = self.take_space_kind(space).await;
+        self.move_answer("the take of the space's data", Some(space), answer)
     }
 
     async fn space_data_size(&self, space: SpaceId) -> Result<Option<u64>> {
-        self.space_data_size_kind(space).await
+        let answer = self.space_data_size_kind(space).await;
+        self.move_answer("the count of the space's data", Some(space), answer)
     }
 
     async fn room_for_move(&self, bytes: u64) -> Result<()> {
-        self.room_for_move_kind(bytes).await
+        let answer = self.room_for_move_kind(bytes).await;
+        self.move_answer("the look at the room for a move", None, answer)
     }
 
     async fn establish(&self) -> Result<Capabilities> {
