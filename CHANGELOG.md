@@ -9956,3 +9956,42 @@ only change of behaviour is the refusal below.
   syncing of logs; putting in place without the no-replace rename and
   the helper's new protocol version; the helper's trial as root; `503`
   for published output while stuck.
+
+### Stage 5, piece 5.2a2, the C122 round: the log's result is written last
+
+- The log's result is the last thing written of an end (C122(1)). The
+  result in the log is what says that an end is written. It was
+  written and synced before the event was queued, so a start that was
+  killed or refused right after its recovery left the log finished and
+  the event lost for good. The order is now: a line in the log that
+  says the Hub writes the end, the event, the failed try of a followed
+  commit, the events flushed, then the failed phase and the result in
+  the log. This holds for an end the recovery writes for a row it ends
+  itself, for one a join ended, and for a late success.
+- A start that was cut between the event and the result leaves a log
+  that ends with that line. The next start writes the end again, and
+  the detail of its event `deployment.failed` has `written_late`. An
+  event twice is the lesser fault. The line is not synced by itself:
+  after a loss of power the second event may come without the mark.
+- `EventSink` (`openseat-types`) has `flush`, which waits until what
+  was recorded is written. The store's `EventWriter` implements it;
+  the default does nothing.
+- A result that could not be written is no result (C122(2)).
+  `DeployLog::result` answers whether the record is in the file and
+  the file was synced. An end whose result failed is not counted as
+  written, is logged, and is not tried again by the same process, so
+  one start writes one event. A later start tries again.
+- Tests (C122(3)): the event is recorded while the log has no result,
+  and a repeat after a cut says `written_late`; a log whose last record
+  is half written gets its end on lines of its own; the deployment of
+  a member that lives gets no end from another start, though its log
+  is in the directory and has no result; a log that opens and takes no
+  write (the device that is always full stands for a full file system)
+  gives one event in that start and the whole end at the next. Unit
+  tests of the result that is not written and of how a log ends.
+  `DeployLogs::open_on` is for these tests only.
+- Left (C122(4)): the whole log read to find the phase that was cut;
+  the scan of the log directory at every start; the phase differing by
+  which start wrote the end; a late success whose line says the
+  database was out of reach; the owed ends of a node that was renamed.
+

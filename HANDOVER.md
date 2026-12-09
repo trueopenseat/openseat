@@ -25,7 +25,9 @@ list is empty. Decision rows (C…) are in the specification repository,
     change after it (one reading of the clock in an ending) included.
 *   Piece 5.2a2 (the Hub joins as a member): the C116 round and the C120
     round are reviewed. The C121 round, which answers the review of the
-    C120 round, is built; its review is not yet made. Left: commands
+    C120 round, is reviewed. The C122 round, which answers that review
+    (the log's result written last, a result that could not be written
+    is no result), is built; its review is not yet made. Left: commands
     still judge members by fixed times (30 s, and 5 min 40 s after a
     silent member) until piece 5.2a3 passes `[cluster]`'s times
     (C118(11)); a Hub whose rejoin is refused still stops its instances,
@@ -34,7 +36,11 @@ list is empty. Decision rows (C…) are in the specification repository,
     join's answer, not from the logs; what C121(3) names (the hour's
     bound on a start's wait, the rejoin's flag after a panic, the strong
     reference a rejoin holds, a stop racing a rejoin, no test for a
-    failed migration or a failed reopening). The host tests' new place
+    failed migration or a failed reopening); what C122(4) names (the
+    whole log read to find the phase that was cut, the scan of the log
+    directory at every start, the phase differing by which start wrote
+    the end, a late success whose line says the database was out of
+    reach, the owed ends of a node that was renamed). The host tests' new place
     for the member's lock (`/run/openseat-test-lock`) was not run on a
     host with systemd here.
 *   The Hub joins its database as a member, holds the lock in its runtime

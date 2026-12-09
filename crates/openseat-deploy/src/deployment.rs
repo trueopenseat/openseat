@@ -7,7 +7,7 @@
 //! switched the space's active version.
 
 use crate::bundle::{TEMP_PREFIX, UnpackedBundle};
-use crate::deploy_log::DeployLog;
+use crate::deploy_log::{DeployLog, END_BEGUN, LogEnd};
 use crate::spec_builder::{effective_settings, install_runtime_scripts};
 use crate::util::{internal, remove_tree, tree_size};
 use crate::{Counters, Deployer, Running, locked};
@@ -2725,22 +2725,29 @@ impl<S: Store + 'static> Deployer<S> {
             Err(StoreError::Conflict) => return Ok(false),
             Err(e) => return Err(e.into()),
         }
-        self.write_succeeded_late(&row).await;
+        let log = self.inner.logs.open(row.id).await.ok();
+        self.write_succeeded_late(&row, log.as_ref(), false).await;
         Ok(true)
     }
 
     /// What follows the row of a deployment recorded as succeeded late:
-    /// the end of its log, its event, and a wake of the jobs.
-    async fn write_succeeded_late(&self, row: &Deployment) {
+    /// its event, the end of its log, and a wake of the jobs. In this
+    /// order (stage 5, C122(1)): the event is written before the log's
+    /// result, which is what says that the end is written. `late` as
+    /// for [`Deployer::write_interrupted`]. Whether the result is in the
+    /// log.
+    async fn write_succeeded_late(
+        &self,
+        row: &Deployment,
+        log: Option<&DeployLog>,
+        late: bool,
+    ) -> bool {
         let inner = &self.inner;
-        if let Ok(log) = inner.logs.open(row.id).await {
-            log.hub(
-                "the version of this deployment is active; its end was written late, after \
-                 the database was out of reach",
-            );
-            log.result(ApiState::Succeeded, None);
+        if let Some(log) = log
+            && !late
+        {
+            log.hub(END_BEGUN);
         }
-        inner.logs.close(row.id);
         self.event(
             "deployment.succeeded",
             row.space_id,
@@ -2748,7 +2755,17 @@ impl<S: Store + 'static> Deployer<S> {
             None,
             json!({ "deployment": row.id.to_string(), "written_late": true }),
         );
+        inner.events.flush().await;
+        let written = log.is_some_and(|log| {
+            log.hub(
+                "the version of this deployment is active; its end was written late, after \
+                 the database was out of reach",
+            );
+            log.result(ApiState::Succeeded, None)
+        });
+        inner.logs.close(row.id);
         inner.jobs.wake.notify_one();
+        written
     }
 
     async fn mark_interrupted(&self, row: Deployment) -> Result<bool> {
@@ -2766,38 +2783,70 @@ impl<S: Store + 'static> Deployer<S> {
             Err(StoreError::Conflict) => return Ok(false),
             Err(e) => return Err(e.into()),
         }
-        self.write_interrupted(&last, api_state(expected).phase(), &error)
-            .await;
+        let log = inner.logs.open(row.id).await.ok();
+        self.write_interrupted(
+            &last,
+            api_state(expected).phase(),
+            &error,
+            log.as_ref(),
+            false,
+        )
+        .await;
         Ok(true)
     }
 
     /// What follows the row of a deployment failed as interrupted while
-    /// it was in the phase `phase`: the failed phase and the result in
-    /// its log, its event, and the failed try of a followed commit.
-    async fn write_interrupted(&self, row: &Deployment, phase: Option<Phase>, error: &Error) {
+    /// it was in the phase `phase`: its event, the failed try of a
+    /// followed commit, and the failed phase and the result in its log.
+    /// In this order (stage 5, C122(1)): the log's result is what says
+    /// that the end is written, so it is written last, after the events
+    /// are flushed. Before the event the log gets the line
+    /// [`END_BEGUN`]. A process cut before the result leaves a log that
+    /// ends with that line, and the next start writes the end again;
+    /// `late` says that this is such a repeat, and the event's detail
+    /// says so then. Whether the result is in the log.
+    async fn write_interrupted(
+        &self,
+        row: &Deployment,
+        phase: Option<Phase>,
+        error: &Error,
+        log: Option<&DeployLog>,
+        late: bool,
+    ) -> bool {
         let inner = &self.inner;
         let mut body = ErrorBody::from(error.clone());
         if let Some(phase) = phase {
             body = body.phase(phase);
         }
-        if let Ok(log) = inner.logs.open(row.id).await {
-            if let Some(phase) = body.phase {
-                log.phase(phase, PhaseStatus::Failed, None);
-            }
-            log.result(ApiState::Failed, Some(body));
+        if let Some(log) = log
+            && !late
+        {
+            log.hub(END_BEGUN);
         }
-        inner.logs.close(row.id);
+        let mut detail = json!({ "deployment": row.id.to_string() });
+        if late {
+            detail["written_late"] = json!(true);
+        }
         self.event(
             "deployment.failed",
             row.space_id,
             None,
             Some(ErrorCode::DeployInterrupted),
-            json!({ "deployment": row.id.to_string() }),
+            detail,
         );
         // A deployment from a source counts as a failed try of its commit,
         // as any other: following records it, and gives the commit up
         // after its third try.
         self.source_deployment_failed(row, error).await;
+        inner.events.flush().await;
+        let written = log.is_some_and(|log| {
+            if let Some(phase) = body.phase {
+                log.phase(phase, PhaseStatus::Failed, None);
+            }
+            log.result(ApiState::Failed, Some(body))
+        });
+        inner.logs.close(row.id);
+        written
     }
 
     /// Writes the end of each deployment that the join of this process
@@ -2817,7 +2866,8 @@ impl<S: Store + 'static> Deployer<S> {
     /// had a file. [`Deployer::recover`] finds every other end that is
     /// owed by asking the logs, so a list that was lost loses nothing.
     /// An end is written only where the log has no result, so giving a
-    /// list twice writes nothing twice. An end that cannot be written is
+    /// list twice writes nothing twice. The result is the last thing
+    /// written (C122(1)): a start cut before it leaves the end owed. An end that cannot be written is
     /// logged and the next is written. Call it at start, before
     /// [`Deployer::recover`]. The deployments written.
     pub async fn write_ends(
@@ -2849,8 +2899,10 @@ impl<S: Store + 'static> Deployer<S> {
     /// result names a deployment; where its row is `failed` with
     /// `deploy.interrupted`, or `succeeded`, and is this start's work
     /// ([`Earlier::takes`]), it gets what [`Deployer::write_ends`] writes.
-    /// The result in the log is what is asked, so no end is written
-    /// twice. An end that cannot be written is logged and the next is
+    /// The result in the log is what is asked, and it is written last
+    /// (C122(1)): an end is written again only where a start was cut
+    /// between the event and the result, or the log did not take the
+    /// result. An end that cannot be written is logged and the next is
     /// written. The deployments written.
     async fn write_owed_ends(&self, earlier: &Earlier) -> Vec<DeploymentId> {
         let inner = &self.inner;
@@ -2896,9 +2948,19 @@ impl<S: Store + 'static> Deployer<S> {
     /// state it was cut in, where that is known; else the phase is the
     /// one its log says began last and did not end. With `earlier`, only
     /// for a row that is this start's work. Whether the end was written.
+    ///
+    /// The order is (C122(1)): the line [`END_BEGUN`] in the log, the
+    /// event and the failed try, the events flushed, then the
+    /// log's result. A start cut before the result leaves the end owed,
+    /// and the next start writes the event a second time; the log ends
+    /// with the line then, and the event's detail says `written_late`.
+    ///
     /// An error when the row or the log could not be read or opened:
     /// nothing was written then, no event either, so that a later try
-    /// writes the whole end once.
+    /// writes the whole end once. An error also when the log did not
+    /// take the result (C122(2)): the event is written then, the end is
+    /// not counted as written, and this process does not try it again,
+    /// so that one start writes one event; a later start does.
     async fn write_end(
         &self,
         id: DeploymentId,
@@ -2921,32 +2983,49 @@ impl<S: Store + 'static> Deployer<S> {
         if earlier.is_some_and(|earlier| !earlier.takes(&row.node_id)) {
             return Ok(false);
         }
+        if inner.logs.unended(id) {
+            // This process wrote the event and the log did not take the
+            // result: a later start tries again, not this one.
+            return Ok(false);
+        }
         let path = inner.logs.path(id);
-        let (has_result, cut) = tokio::task::spawn_blocking(move || {
+        let (end, cut) = tokio::task::spawn_blocking(move || {
             (
-                crate::deploy_log::ends_with_result(&path),
+                crate::deploy_log::end_of(&path),
                 crate::deploy_log::phase_cut(&path),
             )
         })
         .await
         .map_err(|e| internal(format!("the deployment log could not be read: {e}")))?;
-        if has_result {
+        if end == LogEnd::Result {
             return Ok(false);
         }
         // The log is opened before anything is written: an end whose log
-        // cannot take the result is not written in part.
-        inner.logs.open(id).await?;
-        if interrupted_row {
+        // cannot be opened is not written in part.
+        let log = inner.logs.open(id).await?;
+        // A start that was cut after the line that begins an end wrote
+        // the event, or may have: this one says that it writes it late.
+        let late = end == LogEnd::Begun;
+        let written = if interrupted_row {
             let phase = match was {
                 Some(was) => api_state(was).phase(),
                 None => cut,
             };
-            self.write_interrupted(&row, phase, &interrupted()).await;
+            let written = self
+                .write_interrupted(&row, phase, &interrupted(), Some(&log), late)
+                .await;
             if row.foreign_bundle_id.is_some() {
                 self.discard_resolution_of(row.id, row.space_id).await;
             }
+            written
         } else {
-            self.write_succeeded_late(&row).await;
+            self.write_succeeded_late(&row, Some(&log), late).await
+        };
+        if !written {
+            inner.logs.note_unended(id);
+            return Err(internal(
+                "the result could not be written to the deployment log",
+            ));
         }
         Ok(true)
     }
