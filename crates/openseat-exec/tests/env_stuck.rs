@@ -115,14 +115,11 @@ async fn the_rename_that_sets_an_environment_aside_is_a_call_that_can_stand_stil
         stand_still_at_one_call();
         let answer = builder.remove(&key, None, &LocalRunner).await;
         let calls = CALLS.load(Ordering::SeqCst);
-        match answer {
-            Err(e) => {
-                if e.message.contains("cannot move the environment aside") {
-                    kept |= env.join("file").exists();
-                }
-                messages.push(e.message);
+        if let Err(e) = answer {
+            if e.message.contains("cannot move the environment aside") {
+                kept |= env.join("file").exists();
             }
-            Ok(()) => {}
+            messages.push(e.message);
         }
         // The call that stood still returns before the next one is made.
         tokio::time::sleep(LIMIT * 3).await;
