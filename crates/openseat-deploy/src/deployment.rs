@@ -106,6 +106,18 @@ pub struct StartupSpecs {
 /// The most a project file is read as. A longer file is refused.
 const PROJECT_FILE_BYTES: u64 = 1024 * 1024;
 
+/// Who ended a deployment whose end this task could not store.
+enum Ended {
+    /// Another writer: the row is over, in another state or at another
+    /// time than this task's own end.
+    Another,
+    /// This task: its own write landed and only its answer was lost, or
+    /// the row is not over.
+    Own,
+    /// The row could not be read: the outcome is not known.
+    Unknown,
+}
+
 fn api_state(state: DeploymentState) -> ApiState {
     match state {
         DeploymentState::Queued => ApiState::Queued,
@@ -967,17 +979,34 @@ impl<S: Store + 'static> Deployer<S> {
         }
         // The refresh runs of the space waited for this (C18).
         inner.jobs.wake.notify_one();
-        if conflict && self.ended_by_another(&last).await {
-            // This member was declared gone while its task went on, and
-            // the cleaning ended the deployment: whoever writes the end
-            // of that row writes its event and the log's result, once
-            // (C130(3)). This task adds no second end.
-            tracing::warn!(
-                deployment = %last.id,
-                "the deployment was ended by another member while this one drove it; its end \
-                 is not written a second time"
-            );
-            return true;
+        if conflict {
+            match self.who_ended(&last).await {
+                // This member was declared gone while its task went on,
+                // and the cleaning ended the deployment: whoever writes
+                // the end of that row writes its event and the log's
+                // result, once (C130(3)). This task adds no second end.
+                Ended::Another => {
+                    tracing::warn!(
+                        deployment = %last.id,
+                        "the deployment was ended by another member while this one drove it; \
+                         its end is not written a second time"
+                    );
+                    return true;
+                }
+                // An unreadable row is an unknown outcome (C134(1)). The
+                // end this task computed may not be the one the row has,
+                // so none is published; the end stays owed, and the
+                // writer of owed ends writes what the row says.
+                Ended::Unknown => {
+                    tracing::warn!(
+                        deployment = %last.id,
+                        "the row of the deployment could not be read after its end conflicted; \
+                         no end is written by this task, and the end stays owed"
+                    );
+                    return true;
+                }
+                Ended::Own => {}
+            }
         }
 
         let result = match state {
@@ -1049,19 +1078,34 @@ impl<S: Store + 'static> Deployer<S> {
         false
     }
 
-    /// Whether the row of a deployment that this task could not end,
-    /// because the row was not in the state the task left it in, was
-    /// ended by another writer. `mine` is what the task tried to store.
-    /// A try whose commit landed and whose answer was lost conflicts as
-    /// well: the row then has the task's own end, which is not
-    /// another's. A row that cannot be read is taken as the task's own.
-    async fn ended_by_another(&self, mine: &Deployment) -> bool {
-        match self.inner.store.deployment(mine.id).await {
-            Ok(Some(row)) => {
-                row.state.is_terminal()
-                    && !(row.state == mine.state && row.finished_at == mine.finished_at)
+    /// Who ended the row of a deployment that this task could not end,
+    /// because the row was not in the state the task left it in. `mine`
+    /// is what the task tried to store. A try whose commit landed and
+    /// whose answer was lost conflicts as well: the row then has the
+    /// task's own end, which is not another's ([`Ended::Own`]). A row
+    /// that cannot be read is read again, as the write was (C134(1)); one
+    /// that stays unreadable is [`Ended::Unknown`], not the task's own.
+    async fn who_ended(&self, mine: &Deployment) -> Ended {
+        let mut unreadable = 0;
+        loop {
+            match self.inner.store.deployment(mine.id).await {
+                Ok(Some(row)) => {
+                    return if row.state.is_terminal()
+                        && !(row.state == mine.state && row.finished_at == mine.finished_at)
+                    {
+                        Ended::Another
+                    } else {
+                        Ended::Own
+                    };
+                }
+                // The row is gone: nobody else ended it.
+                Ok(None) => return Ended::Own,
+                Err(_) if unreadable < crate::util::REREADS => {
+                    unreadable += 1;
+                    tokio::time::sleep(crate::util::AFTER_UNAVAILABLE).await;
+                }
+                Err(_) => return Ended::Unknown,
             }
-            _ => false,
         }
     }
 

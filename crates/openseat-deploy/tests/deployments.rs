@@ -1784,6 +1784,82 @@ fn the_request_and_the_plan_look_at_the_bundle_through_guarded_calls() {
     assert!(plan.contains("shared_files::symlink_metadata"));
 }
 
+
+/// [C134(1)] A worker whose end lost a conflict, and whose read of the
+/// row then fails, publishes no end of its own: an unreadable row is an
+/// unknown outcome. The read is made again; it finds that another member
+/// ended the deployment, so the worker writes nothing, and the one event
+/// and the one result are those of the row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_read_after_a_conflict_does_not_let_the_losing_worker_publish_its_end() {
+    use openseat_store::repo::EventRepo;
+    use openseat_types::event::Event;
+    let hub = Hub::new().await;
+    let (space, _first) = deployed(&hub, "sales").await;
+    hub.backend.hold_prepare(true);
+    let builds = hub.backend.prepares_begun();
+    let project = project("sales", "");
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_V2)).await;
+    let id = begun.id;
+    hub.until_state(id, DeploymentState::Restoring).await;
+    hub.until("the build to begin", || async {
+        hub.backend.prepares_begun() > builds
+    })
+    .await;
+    // Another member ends the row as interrupted and stores the event.
+    let mut row = hub.deployment(id).await;
+    row.state = DeploymentState::Failed;
+    row.error_code = Some(ErrorCode::DeployInterrupted);
+    row.fault = Some(Fault::Hub);
+    row.finished_at = Some(row.updated_at + 1);
+    hub.store
+        .update_deployment(&row, DeploymentState::Restoring)
+        .await
+        .unwrap();
+    let event = Event::new("deployment.failed", row.updated_at)
+        .space(row.space_id)
+        .detail(serde_json::json!({ "deployment": id.to_string() }));
+    assert!(hub.store.insert_end_event(id, &event).await.unwrap());
+
+    // The worker's own write conflicts, and the next read of the row
+    // answers `Unavailable`.
+    let fired = hub.store.fired("deployment");
+    hub.store.arm("deployment", 1);
+    hub.backend.hold_prepare(false);
+    hub.deployer.wait_deployment(id).await.unwrap();
+    assert_eq!(
+        hub.store.fired("deployment"),
+        fired + 1,
+        "the read did not fail"
+    );
+    let own: Vec<_> = hub
+        .events
+        .all()
+        .into_iter()
+        .filter(|event| {
+            event.kind.starts_with("deployment.")
+                && ["failed", "succeeded", "cancelled"]
+                    .contains(&event.kind.trim_start_matches("deployment."))
+                && event.detail["deployment"] == id.to_string()
+        })
+        .collect();
+    assert_eq!(own, vec![], "the worker published an end of its own");
+    assert_eq!(stored_ends_of(&hub, id).await, vec![event]);
+    // The log and the row agree: one result, that of the row.
+    let lines = log_lines(&hub, id);
+    let results = lines
+        .iter()
+        .filter(|line| line.contains("\"event\":\"result\""))
+        .count();
+    assert_eq!(results, 1, "{lines:?}");
+    let error = hub.deployer.logs().result(id).unwrap().error.unwrap();
+    assert_eq!(error.code, ErrorCode::DeployInterrupted);
+    assert_eq!(
+        hub.deployment(id).await.error_code,
+        Some(ErrorCode::DeployInterrupted)
+    );
+}
+
 /// A deployment read the moment it is stored as failed, before its log
 /// has the result, already says why it failed: the failed state is not
 /// readable before the error.
