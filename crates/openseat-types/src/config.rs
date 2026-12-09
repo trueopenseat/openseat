@@ -691,6 +691,19 @@ impl BackendKind {
             BackendKind::Test => false,
         }
     }
+
+    /// Whether the kind can set a deadline for a run (stage 5, §4): the
+    /// helper arms a timer for a unit of the service manager, `podman`
+    /// reads a deadline file in the container, and a plain process of the
+    /// Hub's own user cannot.
+    pub const fn can_set_deadline(self) -> bool {
+        match self {
+            BackendKind::Systemd | BackendKind::Podman => true,
+            #[cfg(any(test, feature = "test-kind"))]
+            BackendKind::Test => false,
+            BackendKind::Process => false,
+        }
+    }
 }
 
 impl fmt::Display for BackendKind {

@@ -59,6 +59,11 @@ pub fn listed(
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| b.created_at.cmp(&a.created_at))
     });
+    // The member whose values are the cluster's (§6, piece 5.2b3): the
+    // active member that has been one longest. Every other member is
+    // compared with it, and each difference is shown.
+    let cluster = crate::membership::reference(&rows, None)
+        .map(|member| (member.fingerprints.clone(), member.name.clone()));
     rows.into_iter()
         .map(|(member, beat)| {
             let beat = beat.filter(|_| !member.state.is_ended());
@@ -70,25 +75,37 @@ pub fn listed(
                 .unwrap_or_default();
             (member, beat, published)
         })
-        .map(|(member, beat, published)| NodeStatus {
-            this: this == Some(member.id.as_str()),
-            heartbeat_age_ms: beat
-                .map(|beat| u64::try_from(now.saturating_sub(beat.beat_at)).unwrap_or(0)),
-            storage: match published.storage {
-                PublishedStorage::Answers => Some(NodeStorage::Answers),
-                PublishedStorage::Stuck => Some(NodeStorage::Stuck),
-                PublishedStorage::Unknown => None,
-            },
-            warnings: published.warnings,
-            id: member.id.as_str().to_owned(),
-            name: member.name,
-            state: state_of(member.state),
-            release: member.release.text,
-            platform: member.platform,
-            pid: member.host.pid,
-            started_at: Timestamp::from_millis(member.created_at),
-            ended_at: member.ended_at.map(Timestamp::from_millis),
-            ended: member.ended_why.map(ended_of),
+        .map(|(member, beat, published)| {
+            // The differences between this member and the cluster
+            // (§6): the item that must be the same, and the ones that
+            // are only shown.
+            let mut warnings = published.warnings;
+            if let Some((fingerprints, name)) = &cluster {
+                for difference in crate::membership::differences(&member.fingerprints, fingerprints)
+                {
+                    warnings.push(difference.text(name));
+                }
+            }
+            NodeStatus {
+                this: this == Some(member.id.as_str()),
+                heartbeat_age_ms: beat
+                    .map(|beat| u64::try_from(now.saturating_sub(beat.beat_at)).unwrap_or(0)),
+                storage: match published.storage {
+                    PublishedStorage::Answers => Some(NodeStorage::Answers),
+                    PublishedStorage::Stuck => Some(NodeStorage::Stuck),
+                    PublishedStorage::Unknown => None,
+                },
+                warnings,
+                id: member.id.as_str().to_owned(),
+                name: member.name,
+                state: state_of(member.state),
+                release: member.release.text,
+                platform: member.platform,
+                pid: member.host.pid,
+                started_at: Timestamp::from_millis(member.created_at),
+                ended_at: member.ended_at.map(Timestamp::from_millis),
+                ended: member.ended_why.map(ended_of),
+            }
         })
         .collect()
 }

@@ -14,6 +14,8 @@ use crate::sign::HmacSigner;
 use crate::token::fill_random;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -174,6 +176,40 @@ impl Keys {
     pub fn signer(&self) -> HmacSigner {
         HmacSigner::new(self.signing.clone())
     }
+
+    /// A fingerprint of each key (stage 5, piece 5.2b3): a hash of the
+    /// key with a label of its own, so that the fingerprint cannot be
+    /// used to test guesses of any key but that one. The names are the
+    /// items of section 6: the signing key, and the secret key of each
+    /// id.
+    pub fn fingerprints(&self) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for (id, key) in &self.secret {
+            out.insert(
+                format!("secret key {id}"),
+                fingerprint(&format!("openseat.cluster.secret-key.{id}"), key.as_ref()),
+            );
+        }
+        out.insert(
+            "signing key".to_owned(),
+            fingerprint("openseat.cluster.signing-key", self.signing.as_ref()),
+        );
+        out
+    }
+}
+
+/// A hash of a key with a label of its own: HMAC-SHA-256 over the label
+/// with the key. The label is fixed, so the value cannot be used to test
+/// guesses of any other key.
+fn fingerprint(label: &str, key: &[u8]) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key)
+        .unwrap_or_else(|_| unreachable!("HMAC accepts every key length"));
+    mac.update(label.as_bytes());
+    mac.finalize()
+        .into_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn secret_file_name(id: u32) -> String {

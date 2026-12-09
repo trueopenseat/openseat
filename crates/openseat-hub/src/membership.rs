@@ -24,6 +24,8 @@
 //! takes back what it may keep, and is `active` again. Until its new row
 //! is decided it answers its readiness as it did before.
 
+use crate::mounts::{Kind, MountFacts};
+use openseat_secrets::Keys;
 use openseat_store::model::EndedDeployment;
 use openseat_store::model::{
     Beat, Beaten, EndedWhy, HostMark, JoinRefused, JoinRule, Member, MemberActivated, MemberState,
@@ -32,8 +34,10 @@ use openseat_store::model::{
 use openseat_store::repo::{MemberRepo, StoreError};
 use openseat_store::{DatabaseKind, Follow, HeldMember, HubStore, MemberHold, lease_clock};
 use openseat_types::ErrorCode;
-use openseat_types::config::HubConfig;
+use openseat_types::api::meta::ContentMode;
+use openseat_types::config::{BackendConfig, HubConfig};
 use openseat_types::paths::Layout;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::{Read, Seek, Write};
@@ -625,6 +629,10 @@ pub struct Membership {
     /// written their ends (C120(3)).
     ended: Mutex<Vec<EndedDeployment>>,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    /// The fingerprints of the items of §6: what must be the same on
+    /// every node of the cluster, and what is only reported (piece
+    /// 5.2b3).
+    fingerprints: BTreeMap<String, String>,
     /// The node's use of its data directory: the guarded threads, the
     /// state of the directory and the witness (piece 5.2b1).
     shared: Arc<crate::shared::Shared>,
@@ -684,17 +692,33 @@ impl Membership {
         );
         let node_timeout = config.cluster.node_timeout.as_std();
         let wait = wait_of(config.cluster.run_grace.as_std());
-        let (hold, case) = join_as(
-            store,
-            &facts.name,
-            &facts.platform,
-            &mark,
+        // The guarded threads of this node, and the mount of the data
+        // directory (piece 5.2b3).
+        let shared = crate::shared::Shared::new(store.kind(), facts.layout.clone());
+        let mount = mount_of(&shared, &facts.layout)
+            .await
+            .map_err(|refusal| refusal.text())?;
+        // The keys: the fingerprints of §6 need them.
+        let keys = Keys::load_or_create(&config.server.keys_dir).map_err(|e| {
+            format!(
+                "the keys in {} cannot be used: {e}",
+                config.server.keys_dir.display()
+            )
+        })?;
+        // The fingerprints of §6: what must be the same on every node of
+        // the cluster, and what is only reported.
+        let prints = fingerprints(config, &keys, &mount);
+        let join = Join {
+            name: &facts.name,
+            platform: &facts.platform,
+            mark: &mark,
             node_timeout,
             wait,
-            Some(facts.wait),
-        )
-        .await
-        .map_err(|refusal| refusal.text())?;
+            fingerprints: &prints,
+        };
+        let (hold, case) = join_as(store, &join, Some(facts.wait))
+            .await
+            .map_err(|refusal| refusal.text())?;
         facts.lock.note(Some(hold.id()));
         // A Hub whose store is closed has stopped: a Hub built after it
         // in this process may take the lock over.
@@ -735,13 +759,21 @@ impl Membership {
             left: AtomicBool::new(false),
             ended: Mutex::new(ended),
             tasks: Mutex::new(Vec::new()),
-            shared: crate::shared::Shared::new(store.kind(), facts.layout),
+            fingerprints: prints,
+            shared,
         });
         // The trial as root is made by the helper, where a backend
         // works with it (C68, C117(8)).
         membership
             .shared
             .set_helper(crate::shared::helper_socket(config));
+        // The likeness of the nodes (§6): this node against the
+        // cluster. A node that differs in an item that must be the same
+        // stays `joining`, with `node.mismatch` naming the item.
+        if let Err(refusal) = membership.check_likeness().await {
+            membership.stay_joining(&refusal).await;
+            return Err(refusal.text());
+        }
         *locked(&membership.joined_as) = Some(membership.note_case(&case));
         // On SQLite no heartbeat is written and nobody judges the one
         // member: nothing runs every five seconds.
@@ -846,6 +878,43 @@ impl Membership {
             || self.left.load(Ordering::SeqCst),
         )
         .await
+    }
+
+    /// The comparison of this node's fingerprints with those of the
+    /// cluster (§6, piece 5.2b3): the member whose values are the
+    /// cluster's is the active member that has been one longest.
+    ///
+    /// A difference in an item that must be the same keeps this node
+    /// `joining`, with `node.mismatch` naming the item. The
+    /// differences that are only reported are said in the log; the
+    /// command shows them too.
+    pub async fn check_likeness(&self) -> Result<(), Refusal> {
+        let rows = self.base.members().await.map_err(|e| {
+            Refusal::new(
+                ErrorCode::StorageDatabaseUnavailable,
+                format!(
+                    "the members could not be read to compare this node with the cluster: {}",
+                    openseat_store::repo::composed_cause(&e.to_string())
+                ),
+            )
+        })?;
+        let Some(other) = reference(&rows, Some(&self.id())) else {
+            return Ok(());
+        };
+        // A member of an earlier release has no fingerprints: there is
+        // nothing to compare with, and this node's values become the
+        // cluster's.
+        if other.fingerprints.is_empty() {
+            return Ok(());
+        }
+        let found = differences(&self.fingerprints, &other.fingerprints);
+        for difference in found.iter().filter(|difference| !difference.required) {
+            tracing::warn!(node = %self.name, "{}", difference.text(&other.name));
+        }
+        let Some(difference) = found.iter().find(|difference| difference.required) else {
+            return Ok(());
+        };
+        Err(mismatch_refusal(difference, other))
     }
 
     /// A node that failed a check of the shared directory stays
@@ -1279,16 +1348,15 @@ impl Membership {
             (steps.cancel)(&earlier);
         }
         // Step 2: a new member row, and a new handle.
-        let joined = join_as(
-            &self.base,
-            &self.name,
-            &self.platform,
-            &self.mark,
-            self.node_timeout,
-            self.wait,
-            None,
-        )
-        .await;
+        let join = Join {
+            name: self.name.as_str(),
+            platform: &self.platform,
+            mark: &self.mark,
+            node_timeout: self.node_timeout,
+            wait: self.wait,
+            fingerprints: &self.fingerprints,
+        };
+        let joined = join_as(&self.base, &join, None).await;
         let (hold, case) = match joined {
             Ok(joined) => joined,
             Err(refusal) => {
@@ -1326,10 +1394,19 @@ impl Membership {
         if let Some(steps) = self.steps.get() {
             (steps.joined)(earlier.clone(), now.clone()).await;
         }
-        // Step 4: the checks of the shared directory run again: the new
-        // member writes its file, reads the oldest member's, and waits
-        // to be seen again (C117(12)). The checks of likeness come with
-        // piece 5.2b3.
+        // Step 4: the checks of likeness (§6) and of the shared
+        // directory run again: the new member writes its file, reads
+        // the oldest member's, and waits to be seen again (C117(12)).
+        if let Err(refusal) = self.check_likeness().await {
+            tracing::error!("this Hub could not rejoin and leaves: {}", refusal.text());
+            if let Some(steps) = self.steps.get() {
+                (steps.refused)().await;
+            }
+            *locked(&self.why_lost) = Some(refusal);
+            self.shown.send_replace(MemberState::Gone);
+            self.lost.send_replace(true);
+            return;
+        }
         if let Err(refusal) = self.check_shared_patiently(REJOIN_PATIENCE).await {
             tracing::error!("this Hub could not rejoin and leaves: {}", refusal.text());
             if let Some(steps) = self.steps.get() {
@@ -1482,6 +1559,17 @@ pub(crate) async fn record_node_event(
     store.record_node_event(kind, member, node).await
 }
 
+/// What a joining node is: its name, its platform, its host's mark, the
+/// times of the cluster, and the fingerprints of §6.
+struct Join<'a> {
+    name: &'a str,
+    platform: &'a str,
+    mark: &'a HostMark,
+    node_timeout: Duration,
+    wait: Duration,
+    fingerprints: &'a BTreeMap<String, String>,
+}
+
 /// Joins as a new member of the node `name`. A start (`start_wait`) waits
 /// that long, 35 s for a Hub, for a command's lease and, under the rule
 /// "alone", for another member; and 45 s for a fresh row of the name that
@@ -1489,11 +1577,7 @@ pub(crate) async fn record_node_event(
 /// lease alone: another member in its place refuses it at once.
 async fn join_as(
     store: &HubStore,
-    name: &str,
-    platform: &str,
-    mark: &HostMark,
-    node_timeout: Duration,
-    wait: Duration,
+    join: &Join<'_>,
     start_wait: Option<Duration>,
 ) -> Result<(Box<MemberHold>, StartCase), Refusal> {
     let rejoin = start_wait.is_none();
@@ -1501,12 +1585,11 @@ async fn join_as(
     let started = std::time::Instant::now();
     let mut said = false;
     loop {
-        let (waiting, refusal) =
-            match try_join(store, name, platform, mark, node_timeout, wait).await {
-                Tried::Held(hold, case) => return Ok((hold, case)),
-                Tried::Refused(refusal) => return Err(refusal),
-                Tried::Wait(waiting, refusal) => (waiting, refusal),
-            };
+        let (waiting, refusal) = match try_join(store, join).await {
+            Tried::Held(hold, case) => return Ok((hold, case)),
+            Tried::Refused(refusal) => return Err(refusal),
+            Tried::Wait(waiting, refusal) => (waiting, refusal),
+        };
         let limit = match waiting {
             // A rejoining node finds another member in its place: it
             // leaves at once.
@@ -1535,14 +1618,7 @@ async fn join_as(
 }
 
 /// One try: the rows of the name, the case, and the joining transaction.
-async fn try_join(
-    store: &HubStore,
-    name: &str,
-    platform: &str,
-    mark: &HostMark,
-    node_timeout: Duration,
-    wait: Duration,
-) -> Tried {
+async fn try_join(store: &HubStore, join: &Join<'_>) -> Tried {
     let unavailable = |e: &StoreError| {
         let refusal = Refusal::new(
             match e {
@@ -1551,7 +1627,8 @@ async fn try_join(
                 _ => ErrorCode::StorageDatabaseUnavailable,
             },
             format!(
-                "the node `{name}` could not join: {}",
+                "the node `{}` could not join: {}",
+                join.name,
                 openseat_store::repo::composed_cause(&e.to_string())
             ),
         );
@@ -1561,7 +1638,7 @@ async fn try_join(
             Tried::Refused(refusal)
         }
     };
-    let rows = match store.members_named(name).await {
+    let rows = match store.members_named(join.name).await {
         Ok(rows) => rows,
         Err(e) => return unavailable(&e),
     };
@@ -1569,9 +1646,9 @@ async fn try_join(
         Ok(now) => now,
         Err(e) => return unavailable(&e),
     };
-    let case = case_of(&rows, mark, wait, now);
+    let case = case_of(&rows, join.mark, join.wait, now);
     let rule = JoinRule {
-        node_timeout,
+        node_timeout: join.node_timeout,
         alone: ALONE,
         succeeds: match &case {
             StartCase::Succeed(earlier) => Some(earlier.clone()),
@@ -1580,15 +1657,16 @@ async fn try_join(
     };
     let member = NewMember {
         id: NodeId::new(),
-        name: name.to_owned(),
+        name: join.name.to_owned(),
         release: Release {
             text: openseat_types::VERSION.to_owned(),
             serial: openseat_types::release::SERIAL,
         },
-        platform: platform.to_owned(),
-        // Piece 5.2b3 fills what must be alike between nodes.
-        fingerprints: BTreeMap::new(),
-        host: mark.clone(),
+        platform: join.platform.to_owned(),
+        // What must be alike between the nodes, and what is only shown
+        // (piece 5.2b3).
+        fingerprints: join.fingerprints.clone(),
+        host: join.mark.clone(),
         proof: random_proof(),
     };
     let refused = match store.hold_member(&member, &rule).await {
@@ -1618,7 +1696,10 @@ async fn try_join(
             Waiting::Database,
             Refusal::new(
                 ErrorCode::StorageDatabaseUnavailable,
-                format!("the rows of the node `{name}` changed while it joined"),
+                format!(
+                    "the rows of the node `{}` changed while it joined",
+                    join.name
+                ),
             ),
         ),
         // Under the rule "alone" a member that keeps this one out is the
@@ -1631,7 +1712,7 @@ async fn try_join(
                     "the database is in use by {}: another Hub uses this database. Stop the \
                      other Hub, or wait until its heartbeat has stopped for {} s",
                     described(&member),
-                    node_timeout.as_secs()
+                    join.node_timeout.as_secs()
                 ),
             ),
         ),
@@ -1640,9 +1721,10 @@ async fn try_join(
             Refusal::new(
                 ErrorCode::NodeNameTaken,
                 format!(
-                    "the name `{name}` is taken by {}, which sends heartbeats and is not the \
+                    "the name `{}` is taken by {}, which sends heartbeats and is not the \
                      earlier process of this node on this host: a name belongs to one host. \
                      Give this node another node.name, or stop the other Hub",
+                    join.name,
                     described(&member)
                 ),
             ),
@@ -1655,7 +1737,7 @@ async fn try_join(
                     "the database is in use by {}: this release serves a database with one \
                      node. Stop the other Hub, or wait until its heartbeat has stopped for {} s",
                     described(&member),
-                    node_timeout.as_secs()
+                    join.node_timeout.as_secs()
                 ),
             ),
         ),
@@ -1686,6 +1768,434 @@ fn random_proof() -> String {
         return NodeId::new().as_str().to_owned();
     }
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+// ---------------------------------------------------------------------
+// The likeness of the nodes (stage 5, piece 5.2b3; §6 of the plan).
+
+/// The items of §6 that must be the same on every node of a cluster
+/// (C12, C87): the keys, the platform, the data directory's path, the
+/// id ranges, the addresses, the cluster's times, and the kind of the
+/// shared file system. A name that is not here is only reported.
+const REQUIRED: [&str; 9] = [
+    "signing key",
+    "platform",
+    "data directory",
+    "id range",
+    "domains",
+    "content mode",
+    "node timeout",
+    "run grace",
+    "file system",
+];
+
+/// The item that names the release a member runs: two members of
+/// different releases are compared in the items both know.
+const RELEASE: &str = "release";
+
+/// Whether the item with this name must be the same on every node of a
+/// cluster. Each secret key and each backend has an item of its own.
+pub fn required(item: &str) -> bool {
+    REQUIRED.contains(&item) || item.starts_with("secret key ") || item.starts_with("backend ")
+}
+
+/// The fingerprints of the items of §6: a hash of the value of each
+/// item, and for a key a hash of the key with a label of its own, so
+/// that the fingerprint cannot be used to test guesses of anything but
+/// that key.
+///
+/// The items that must be the same on every node are here beside the
+/// ones that are only reported; [`required`] says which is which.
+pub fn fingerprints(
+    config: &HubConfig,
+    keys: &Keys,
+    mount: &MountFacts,
+) -> BTreeMap<String, String> {
+    fingerprints_of(config, keys, mount, &crate::api::admin::platform_text())
+}
+
+/// [`fingerprints`] with the platform given, so that a test may
+/// compare two nodes of another platform.
+fn fingerprints_of(
+    config: &HubConfig,
+    keys: &Keys,
+    mount: &MountFacts,
+    platform: &str,
+) -> BTreeMap<String, String> {
+    let mut out = keys.fingerprints();
+    out.insert("platform".to_owned(), digest_of(platform));
+    out.insert(
+        "data directory".to_owned(),
+        digest(&[config
+            .server
+            .data_dir
+            .as_os_str()
+            .as_encoded_bytes()
+            .to_vec()]),
+    );
+    for backend in &config.backends {
+        let mut parts = vec![backend.name.clone(), backend.kind.as_str().to_owned()];
+        parts.extend(subordinate_ranges(backend));
+        out.insert(
+            format!("backend {}", backend.name),
+            digest(&[parts.join("\n").into_bytes()]),
+        );
+    }
+    let [first, last] = config.isolation.uid_range;
+    out.insert("id range".to_owned(), digest_of(&format!("{first}-{last}")));
+    out.insert(
+        "domains".to_owned(),
+        digest_of(&format!(
+            "{}\n{}",
+            config.content.domain.as_deref().unwrap_or(""),
+            config.content.host.as_deref().unwrap_or("")
+        )),
+    );
+    out.insert(
+        "content mode".to_owned(),
+        digest_of(content_mode(config.content.mode)),
+    );
+    out.insert(
+        "node timeout".to_owned(),
+        digest_of(&config.cluster.node_timeout.as_millis().to_string()),
+    );
+    out.insert(
+        "run grace".to_owned(),
+        digest_of(&config.cluster.run_grace.as_millis().to_string()),
+    );
+    out.insert("file system".to_owned(), digest_of(&file_system(mount)));
+    // Reported and not enforced: the interpreters and the tools with
+    // their paths; the image ids of `podman`; the release; the mount's
+    // options; whether each backend can set a deadline; and the rest of
+    // the configuration.
+    out.insert(
+        "interpreters".to_owned(),
+        digest_of(&interpreters_of(config)),
+    );
+    out.insert("tools".to_owned(), digest_of(&tools_of(config)));
+    out.insert("images".to_owned(), digest_of(&images_of(config)));
+    out.insert("release".to_owned(), digest_of(openseat_types::VERSION));
+    out.insert(
+        "mount options".to_owned(),
+        digest_of(&mount.options.join("\n")),
+    );
+    out.insert("deadlines".to_owned(), digest_of(&deadlines_of(config)));
+    out.insert(
+        "configuration".to_owned(),
+        digest_of(&rest_of_configuration(config)),
+    );
+    out
+}
+
+/// The subordinate id ranges of a backend: the ranges of the ids its
+/// containers run under. The helper's range is the item `id range`.
+fn subordinate_ranges(backend: &BackendConfig) -> Vec<String> {
+    let Some(podman) = backend.podman_settings() else {
+        return Vec::new();
+    };
+    let (first, last) = podman.space_uids;
+    let (build_first, build_last) = podman.build_uids;
+    vec![
+        format!("spaces {first}-{last}"),
+        format!("builds {build_first}-{build_last}"),
+    ]
+}
+
+/// The interpreters with their paths: they may differ between the
+/// nodes, and the difference is shown.
+fn interpreters_of(config: &HubConfig) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for interpreter in &config.interpreters.python {
+        parts.push(format!(
+            "python {} {}",
+            interpreter.version,
+            interpreter.path.display()
+        ));
+    }
+    for interpreter in &config.interpreters.r {
+        parts.push(format!(
+            "r {} {}",
+            interpreter.version,
+            interpreter.path.display()
+        ));
+    }
+    parts.join("\n")
+}
+
+/// The tools with their paths.
+fn tools_of(config: &HubConfig) -> String {
+    let mut parts = vec![
+        format!("uv {}", config.tools.uv.display()),
+        format!("renv {}", config.tools.renv_version),
+    ];
+    for tool in &config.tools.installed {
+        parts.push(format!(
+            "{} {} {}",
+            tool.name,
+            tool.version,
+            tool.path.display()
+        ));
+    }
+    parts.join("\n")
+}
+
+/// The images of the backends that run content in images, by name and
+/// reference: the ids they are found under.
+fn images_of(config: &HubConfig) -> String {
+    config
+        .images
+        .iter()
+        .map(|image| format!("{} {}", image.name, image.reference))
+        .collect::<Vec<String>>()
+        .join("\n")
+}
+
+/// Whether each backend can set a deadline for a run (§4): the helper
+/// arms a timer, `podman` reads a deadline file, and a plain process of
+/// the Hub's own user cannot.
+fn deadlines_of(config: &HubConfig) -> String {
+    config
+        .backends
+        .iter()
+        .map(|backend| {
+            format!(
+                "{} {}",
+                backend.name,
+                if backend.kind.can_set_deadline() {
+                    "yes"
+                } else {
+                    "no"
+                }
+            )
+        })
+        .collect::<Vec<String>>()
+        .join("\n")
+}
+
+/// The kind of the shared file system, and the major version of NFS.
+fn file_system(mount: &MountFacts) -> String {
+    let kind = match mount.kind {
+        Kind::Local => "local",
+        Kind::Nfs => "nfs",
+        Kind::GlusterFs => "glusterfs",
+        Kind::OtherNetwork => "other network",
+    };
+    let major = match mount.nfs_major {
+        Some(major) => major.to_string(),
+        None => "none".to_owned(),
+    };
+    format!("{kind} {major}")
+}
+
+/// The content mode, as the configuration writes it.
+fn content_mode(mode: ContentMode) -> &'static str {
+    match mode {
+        ContentMode::Subdomain => "subdomain",
+        ContentMode::SameOrigin => "same-origin",
+        ContentMode::Host => "host",
+    }
+}
+
+/// The rest of the configuration: the parts of it that say how the
+/// installation behaves. The node's own settings, and the items that
+/// have a fingerprint of their own, are left out.
+fn rest_of_configuration(config: &HubConfig) -> String {
+    let parts = vec![
+        part("access", &config.access, &[]),
+        part("auth", &config.auth, &[]),
+        part("builds", &config.builds, &[]),
+        part("content", &config.content, &["mode", "domain", "host"]),
+        part("content_types", &config.content_types, &[]),
+        part(
+            "database",
+            &config.database,
+            &[
+                "password_file",
+                "tls_ca_file",
+                "tls_client_cert",
+                "tls_client_key",
+            ],
+        ),
+        part("defaults", &config.defaults, &[]),
+        part("dispatch", &config.dispatch, &[]),
+        part("email", &config.email, &[]),
+        part("extensions", &config.extensions, &[]),
+        part("integrations", &config.integrations, &[]),
+        part("isolation", &config.isolation, &["uid_range"]),
+        part("limits", &config.limits, &[]),
+        part("repositories", &config.repositories, &[]),
+        part("retention", &config.retention, &[]),
+        part("safeguards", &config.safeguards, &[]),
+        part(
+            "server",
+            &config.server,
+            &[
+                "listen",
+                "tls_cert",
+                "tls_key",
+                "trusted_proxies",
+                "outbound_proxy",
+                "data_dir",
+                "keys_dir",
+            ],
+        ),
+        part("sources", &config.sources, &[]),
+        part("telemetry", &config.telemetry, &[]),
+        part("cluster", &config.cluster, &["node_timeout", "run_grace"]),
+    ];
+    serde_json::to_string(&parts).unwrap_or_default()
+}
+
+/// One part of the configuration as a JSON value, without the keys that
+/// are the node's own or that have an item of their own.
+fn part<T: serde::Serialize>(
+    name: &str,
+    value: &T,
+    without: &[&str],
+) -> (String, serde_json::Value) {
+    let mut value = serde_json::to_value(value).unwrap_or(serde_json::Value::Null);
+    if let Some(object) = value.as_object_mut() {
+        for key in without {
+            object.remove(*key);
+        }
+    }
+    (name.to_owned(), value)
+}
+
+/// A hash of some parts: SHA-256 over the parts, each with its length,
+/// so that two different sets of parts cannot give the same hash.
+fn digest(parts: &[Vec<u8>]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// A hash of a text.
+fn digest_of(text: &str) -> String {
+    digest(&[text.as_bytes().to_vec()])
+}
+
+/// The mount of the data directory, read in a guarded thread: a data
+/// directory that does not answer must not hold the start (C74, C103).
+async fn mount_of(shared: &crate::shared::Shared, layout: &Layout) -> Result<MountFacts, Refusal> {
+    let path = layout.data_dir().to_owned();
+    match shared.call(move || crate::mounts::of(&path)).await {
+        Ok(Some(facts)) => Ok(facts),
+        Ok(None) => Err(Refusal::new(
+            ErrorCode::NodeFilesystem,
+            format!(
+                "the system's mount table names no mount for the data directory {}",
+                layout.data_dir().display()
+            ),
+        )),
+        Err(_) => Err(Refusal::new(
+            ErrorCode::NodeFilesystem,
+            format!(
+                "the data directory {} did not answer: the mount of the data directory could \
+                 not be read",
+                layout.data_dir().display()
+            ),
+        )),
+    }
+}
+
+/// One item in which two members' fingerprints differ.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Difference {
+    /// The item's name, as the fingerprint map's key.
+    pub item: String,
+    /// Whether the item must be the same on every node of a cluster.
+    pub required: bool,
+}
+
+impl Difference {
+    /// The line that names the difference: for `openseat admin nodes`,
+    /// for `check`, and for the log of the node that differs.
+    pub fn text(&self, other: &str) -> String {
+        if self.required {
+            format!(
+                "the item `{}` differs from the node `{}`'s: every node of a cluster must \
+                 have the same",
+                self.item, other
+            )
+        } else {
+            format!(
+                "the item `{}` differs from the node `{}`'s",
+                self.item, other
+            )
+        }
+    }
+}
+
+/// The refusal of a node that does not match the cluster: the item
+/// that differs is named.
+fn mismatch_refusal(difference: &Difference, other: &Member) -> Refusal {
+    Refusal::new(
+        ErrorCode::NodeMismatch,
+        format!(
+            "this node does not match the cluster: the item `{}` differs from the node `{}`'s. \
+             The item must be the same on every node of a cluster. Correct this node's \
+             configuration, or give this node a data directory and a name of its own",
+            difference.item, other.name
+        ),
+    )
+}
+
+/// The items in which two members' fingerprints differ, in the order of
+/// the names. A member with no fingerprints has nothing to compare: it
+/// was joined by a release that did not record them.
+///
+/// Two members of the same release are compared in every item. Two
+/// members of different releases are compared in the items both know: a
+/// release that is one older does not know every item, and a cluster is
+/// upgraded one node at a time (C13).
+pub fn differences(
+    ours: &BTreeMap<String, String>,
+    theirs: &BTreeMap<String, String>,
+) -> Vec<Difference> {
+    if ours.is_empty() || theirs.is_empty() {
+        return Vec::new();
+    }
+    let same_release = ours.get(RELEASE) == theirs.get(RELEASE);
+    let mut names: Vec<&String> = ours.keys().chain(theirs.keys()).collect();
+    names.sort();
+    names.dedup();
+    names
+        .into_iter()
+        .filter(|name| same_release || (ours.contains_key(*name) && theirs.contains_key(*name)))
+        .filter(|name| ours.get(*name) != theirs.get(*name))
+        .map(|name| Difference {
+            item: name.clone(),
+            required: required(name),
+        })
+        .collect()
+}
+
+/// The member whose values are the cluster's: the active member that has
+/// been one longest. A member that is still joining has taken that place
+/// when no member is active yet, and its values are the cluster's.
+pub fn reference<'a>(
+    rows: &'a [(Member, Option<Beat>)],
+    me: Option<&NodeId>,
+) -> Option<&'a Member> {
+    let others: Vec<&Member> = rows
+        .iter()
+        .map(|(member, _)| member)
+        .filter(|member| !member.state.is_ended() && me.is_none_or(|me| member.id != *me))
+        .collect();
+    others
+        .iter()
+        .copied()
+        .filter(|member| member.state == MemberState::Active)
+        .min_by_key(|member| member.created_at)
+        .or_else(|| others.into_iter().min_by_key(|member| member.created_at))
 }
 
 #[cfg(test)]
@@ -2123,5 +2633,304 @@ mod tests {
         let _ = child.wait();
         assert!(again.is_ok(), "a child held the lock");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A configuration for the tests of §6: a node of a cluster, with
+    /// the keys in a directory of its own.
+    fn config_of(dir: &Path, extra: &str) -> HubConfig {
+        HubConfig::parse(&format!(
+            "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8080\"\n\
+             data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
+             [database]\nkind = \"postgres\"\nhost = \"localhost\"\n\
+             [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+             [[interpreters.python]]\nversion = \"3.1\"\npath = \"/nonexistent/python3\"\n\
+             [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n{extra}",
+            dir.display()
+        ))
+        .unwrap()
+    }
+
+    /// The mount of a shared directory of the tests.
+    fn mount() -> MountFacts {
+        MountFacts {
+            point: PathBuf::from("/srv/data"),
+            kind: Kind::Nfs,
+            fs_type: "nfs4".to_owned(),
+            nfs_major: Some(4),
+            options: vec!["rw".to_owned(), "vers=4.2".to_owned()],
+        }
+    }
+
+    /// The fingerprints of a configuration with the given keys.
+    fn prints_of(config: &HubConfig) -> BTreeMap<String, String> {
+        let keys = openseat_secrets::Keys::load_or_create(&config.server.keys_dir).unwrap();
+        fingerprints(config, &keys, &mount())
+    }
+
+    /// [5.2b3] Every item of §6 is fingerprinted: the ones that must be
+    /// the same on every node, and the ones that are only reported.
+    #[test]
+    fn every_item_of_the_plan_is_fingerprinted() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_of(dir.path(), "");
+        let prints = prints_of(&config);
+        for item in [
+            "signing key",
+            "secret key 1",
+            "platform",
+            "data directory",
+            "id range",
+            "domains",
+            "content mode",
+            "node timeout",
+            "run grace",
+            "file system",
+            "backend testing",
+        ] {
+            assert!(prints.contains_key(item), "{item} is not fingerprinted");
+        }
+        for item in [
+            "interpreters",
+            "tools",
+            "images",
+            "release",
+            "mount options",
+            "deadlines",
+            "configuration",
+        ] {
+            assert!(prints.contains_key(item), "{item} is not fingerprinted");
+        }
+        // The items that must be the same are the ones §6 names, and the
+        // ones that are only reported are the rest.
+        for item in [
+            "signing key",
+            "secret key 1",
+            "platform",
+            "data directory",
+            "id range",
+            "domains",
+            "content mode",
+            "node timeout",
+            "run grace",
+            "file system",
+            "backend testing",
+        ] {
+            assert!(required(item), "{item} must be the same on every node");
+        }
+        for item in [
+            "interpreters",
+            "tools",
+            "images",
+            "release",
+            "mount options",
+            "deadlines",
+            "configuration",
+        ] {
+            assert!(!required(item), "{item} is only reported");
+        }
+    }
+
+    /// [5.2b3] Two nodes that differ in one item are told apart in that
+    /// item alone, and the item that must be the same is told from the
+    /// one that is only reported.
+    #[test]
+    fn two_nodes_are_told_apart_in_the_items_that_differ() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = config_of(dir.path(), "");
+        let two = config_of(dir.path(), "[cluster]\nrun_grace = \"7m\"\n");
+        let prints = prints_of(&one);
+        let other = prints_of(&two);
+        let found = differences(&prints, &other);
+        let items: Vec<&str> = found
+            .iter()
+            .map(|difference| difference.item.as_str())
+            .collect();
+        assert_eq!(items, vec!["run grace"], "{items:?}");
+        assert!(found[0].required, "the run grace must be the same");
+        // The other way round is the same.
+        assert_eq!(
+            differences(&other, &prints)
+                .iter()
+                .map(|difference| difference.item.as_str())
+                .collect::<Vec<&str>>(),
+            vec!["run grace"]
+        );
+    }
+
+    /// [5.2b3] A difference in an item that is only reported is shown
+    /// and does not keep a node from joining.
+    #[test]
+    fn a_difference_in_the_rest_of_the_configuration_is_only_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = config_of(dir.path(), "");
+        let two = config_of(dir.path(), "[limits]\nmax_instances = 3\n");
+        let prints = prints_of(&one);
+        let other = prints_of(&two);
+        let found = differences(&prints, &other);
+        let items: Vec<&str> = found
+            .iter()
+            .map(|difference| difference.item.as_str())
+            .collect();
+        assert_eq!(items, vec!["configuration"], "{items:?}");
+        assert!(
+            !found[0].required,
+            "the rest of the configuration is only reported"
+        );
+    }
+
+    /// [5.2b3] Two members of different releases are compared in the
+    /// items both know: a cluster is upgraded one node at a time, and a
+    /// release that is one older does not know every item (C13).
+    #[test]
+    fn two_members_of_different_releases_are_compared_in_the_items_both_know() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_of(dir.path(), "");
+        let prints = prints_of(&config);
+        let mut older = prints.clone();
+        older.insert("an item of a newer release".to_owned(), "x".to_owned());
+        older.insert(RELEASE.to_owned(), "0.1.0".to_owned());
+        let mut newer = prints.clone();
+        newer.insert(RELEASE.to_owned(), "0.2.0".to_owned());
+        // The item the older release does not know is not compared: the
+        // difference that is found is the release, which is only
+        // reported.
+        let found = differences(&older, &newer);
+        let items: Vec<&str> = found
+            .iter()
+            .map(|difference| difference.item.as_str())
+            .collect();
+        assert_eq!(items, vec![RELEASE], "{items:?}");
+        assert!(!found[0].required, "the release is only reported");
+        // Two members of the same release are compared in every item.
+        assert!(differences(&prints, &prints).is_empty());
+    }
+
+    /// [5.2b3] Two nodes of another platform are told apart in the
+    /// platform, and the platform must be the same on every node.
+    #[test]
+    fn two_nodes_of_another_platform_are_told_apart_in_the_platform() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_of(dir.path(), "");
+        let keys = openseat_secrets::Keys::load_or_create(&config.server.keys_dir).unwrap();
+        let one = fingerprints_of(&config, &keys, &mount(), "ubuntu 24.04 x86_64");
+        let other = fingerprints_of(&config, &keys, &mount(), "debian 12 x86_64");
+        let found = differences(&one, &other);
+        let items: Vec<&str> = found
+            .iter()
+            .map(|difference| difference.item.as_str())
+            .collect();
+        assert_eq!(items, vec!["platform"], "{items:?}");
+        assert!(found[0].required, "the platform must be the same");
+    }
+
+    /// [5.2b3] Two nodes with another image id are told apart in the
+    /// images, and the images are only reported: a node may have an
+    /// image of its own.
+    #[test]
+    fn two_nodes_with_another_image_are_told_apart_in_the_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = config_of(dir.path(), "");
+        let two = config_of(
+            dir.path(),
+            "[[images]]\nname = \"base\"\nreference = \"base:2\"\n",
+        );
+        let prints = prints_of(&one);
+        let other = prints_of(&two);
+        let found = differences(&prints, &other);
+        let items: Vec<&str> = found
+            .iter()
+            .map(|difference| difference.item.as_str())
+            .collect();
+        assert_eq!(items, vec!["images"], "{items:?}");
+        assert!(!found[0].required, "the images are only reported");
+    }
+
+    /// [5.2b3] The fingerprint of a key tests that key alone: two keys
+    /// of the same bytes have different fingerprints, because each key
+    /// has a label of its own.
+    #[test]
+    fn a_fingerprint_of_a_key_tests_that_key_alone() {
+        use base64::Engine;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let keys_dir = dir.path().join("keys");
+        std::fs::create_dir_all(&keys_dir).unwrap();
+        let mut permissions = std::fs::metadata(&keys_dir).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&keys_dir, permissions).unwrap();
+        let same = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+        for name in ["secret-1.key", "signing.key"] {
+            let path = keys_dir.join(name);
+            std::fs::write(&path, format!("{same}\n")).unwrap();
+            let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+            permissions.set_mode(0o600);
+            std::fs::set_permissions(&path, permissions).unwrap();
+        }
+        let keys = openseat_secrets::Keys::load(&keys_dir).unwrap();
+        let prints = keys.fingerprints();
+        assert_eq!(prints.len(), 2, "{prints:?}");
+        assert_ne!(prints["secret key 1"], prints["signing key"]);
+    }
+
+    /// [5.2b3] The member whose values are the cluster's is the active
+    /// member that has been one longest.
+    #[test]
+    fn the_oldest_active_member_is_what_the_cluster_must_match() {
+        let member_row = |id: &str, state: MemberState, created_at: Millis| {
+            let mut member = row(id, mark());
+            member.state = state;
+            member.created_at = created_at;
+            member
+        };
+        let rows = vec![
+            (member_row("a", MemberState::Active, 300), None),
+            (member_row("b", MemberState::Active, 100), None),
+            (member_row("c", MemberState::Joining, 50), None),
+            (member_row("d", MemberState::Gone, 10), None),
+        ];
+        assert_eq!(
+            reference(&rows, None).map(|member| member.id.as_str()),
+            Some("b")
+        );
+        // A member that is still joining has that place when no member
+        // is active: its values are the cluster's.
+        let rows = vec![
+            (member_row("c", MemberState::Joining, 50), None),
+            (member_row("d", MemberState::Gone, 10), None),
+        ];
+        assert_eq!(
+            reference(&rows, None).map(|member| member.id.as_str()),
+            Some("c")
+        );
+        // A node does not compare with itself, and a node that is alone
+        // is the first.
+        let rows = vec![(member_row("a", MemberState::Active, 300), None)];
+        assert!(reference(&rows, Some(&NodeId("a".into()))).is_none());
+        assert!(reference(&[], None).is_none());
+    }
+
+    /// [5.2b3] A node that differs in an item that must be the same is
+    /// refused with `node.mismatch`, and the item is named.
+    #[test]
+    fn a_mismatch_names_the_item_and_the_node() {
+        let difference = Difference {
+            item: "signing key".to_owned(),
+            required: true,
+        };
+        let mut other = row("n0", mark());
+        other.name = "n0".to_owned();
+        let refusal = mismatch_refusal(&difference, &other);
+        assert_eq!(refusal.code, ErrorCode::NodeMismatch);
+        assert!(
+            refusal.message.contains("signing key"),
+            "{}",
+            refusal.message
+        );
+        assert!(refusal.message.contains("n0"), "{}", refusal.message);
+        assert!(
+            refusal.text().contains("node.mismatch"),
+            "{}",
+            refusal.text()
+        );
     }
 }

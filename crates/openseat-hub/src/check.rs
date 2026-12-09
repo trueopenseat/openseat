@@ -1373,6 +1373,11 @@ async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems:
         "yes".to_owned()
     };
     let _ = writeln!(out, "  a Hub started here now could join: {answer}");
+    // The likeness of the nodes is a matter of a cluster: an
+    // installation on SQLite has one node.
+    if shared {
+        check_likeness(out, config, &layout, &rows, problems).await;
+    }
     check_filesystem(
         out,
         &layout,
@@ -1383,6 +1388,108 @@ async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems:
         problems,
     )
     .await;
+}
+
+/// The likeness of the nodes (§6, piece 5.2b3): the member whose values
+/// are the cluster's is the active member that has been one longest.
+/// Every other member is compared with it, and this host's own
+/// configuration is compared with it too.
+async fn check_likeness(
+    out: &mut String,
+    config: &HubConfig,
+    layout: &Layout,
+    rows: &[(
+        openseat_store::model::Member,
+        Option<openseat_store::model::Beat>,
+    )],
+    problems: &mut u32,
+) {
+    use crate::membership;
+    let Some(other) = membership::reference(rows, None) else {
+        let _ = writeln!(
+            out,
+            "  likeness: no node is active: this node's values are the cluster's"
+        );
+        return;
+    };
+    let (fingerprints, name) = (other.fingerprints.clone(), other.name.clone());
+    let _ = writeln!(
+        out,
+        "  likeness: the node `{name}` is what every other node must match"
+    );
+    for (member, _) in rows {
+        if member.id == other.id || member.state.is_ended() {
+            continue;
+        }
+        for difference in membership::differences(&member.fingerprints, &fingerprints) {
+            if difference.required {
+                *problems += 1;
+                let _ = writeln!(
+                    out,
+                    "  PROBLEM ({}): the member `{}` differs from the node `{name}`'s in this \
+                     item. Every node of a cluster must have the same. A Hub with it stays \
+                     `joining` and is refused with node.mismatch",
+                    difference.item, member.name
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  warning ({}): the member `{}` differs from the node `{name}`'s in this \
+                     item",
+                    difference.item, member.name
+                );
+            }
+        }
+    }
+    // This host's own configuration, as a Hub started here would have
+    // it.
+    match own_fingerprints(config, layout).await {
+        Ok(ours) => {
+            for difference in membership::differences(&ours, &fingerprints) {
+                if difference.required {
+                    *problems += 1;
+                    let _ = writeln!(
+                        out,
+                        "  PROBLEM ({}): this host's configuration differs from the node \
+                         `{name}`'s in this item. Every node of a cluster must have the same. \
+                         A Hub started here stays `joining` and is refused with node.mismatch",
+                        difference.item
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  warning ({}): this host's configuration differs from the node \
+                         `{name}`'s in this item",
+                        difference.item
+                    );
+                }
+            }
+        }
+        Err(why) => {
+            let _ = writeln!(
+                out,
+                "  warning: the likeness of this host is not read: {why}"
+            );
+        }
+    }
+}
+
+/// The fingerprints of this host's own configuration, for the likeness
+/// of §6: the keys and the mount of the data directory.
+async fn own_fingerprints(
+    config: &HubConfig,
+    layout: &Layout,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let keys = openseat_secrets::Keys::load(&config.server.keys_dir).map_err(|e| e.to_string())?;
+    let seen = {
+        let layout = layout.clone();
+        crate::shared::once(move || crate::shared::look(&layout)).await
+    };
+    let seen = seen.map_err(|_| "the data directory did not answer".to_owned())?;
+    let mount = seen
+        .data
+        .ok_or("the system's mount table names no mount for the data directory")?;
+    Ok(crate::membership::fingerprints(config, &keys, &mount))
 }
 
 /// [`report_with`], with the backends found missing `distinct_identity`.
