@@ -357,6 +357,22 @@ impl HelperClient {
         }
     }
 
+    /// Has the helper make the trial "root is root" on the data directory
+    /// (stage 5, C68), in a directory of its own that `scratch` names: 1
+    /// to 32 lower-case letters and digits. `Ok` when every step of the
+    /// trial was done. A helper of an earlier release does not know the
+    /// request ([`HelperError::OlderHelper`]): the Hub and the helper
+    /// are upgraded together.
+    pub async fn probe_shared(&self, scratch: &str) -> std::result::Result<(), HelperError> {
+        let operation = Operation::ProbeShared {
+            scratch: scratch.to_owned(),
+        };
+        match self.call(operation).await? {
+            Reply::Done => Ok(()),
+            other => Err(unexpected("probe_shared", &other)),
+        }
+    }
+
     /// Asks what is known about a run.
     pub async fn run_status(
         &self,
@@ -783,6 +799,51 @@ mod tests {
                 .await,
             Err(HelperError::Protocol(_))
         ));
+    }
+
+    /// The trial as root on the data directory is a request of version 5.
+    /// A helper of an earlier release answers in its own version, and
+    /// the Hub says that the helper is older (stage 5, piece 5.2b1).
+    #[tokio::test]
+    async fn the_trial_on_the_data_directory_is_sent_in_version_five() {
+        let current = FakeHelper::start(Arc::new(|_| Outcome::Ok { reply: Reply::Done }));
+        let client = HelperClient::new(&current.socket);
+        client.probe_shared("ab12").await.unwrap();
+        let sent = current.requests.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].version, 5);
+        assert_eq!(
+            sent[0].operation,
+            Operation::ProbeShared {
+                scratch: "ab12".into()
+            }
+        );
+        // A trial that failed is the helper's refusal, with its words.
+        let failing = FakeHelper::start(Arc::new(|_| Outcome::Error {
+            code: HelperErrorCode::Refused,
+            message: "could not give a directory to a space's user".into(),
+        }));
+        match HelperClient::new(&failing.socket)
+            .probe_shared("ab12")
+            .await
+        {
+            Err(HelperError::Refused { message, .. }) => {
+                assert!(message.contains("space's user"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let older = FakeHelper::speaking(
+            Arc::new(|_| Outcome::Error {
+                code: HelperErrorCode::Invalid,
+                message: "not a valid message".into(),
+            }),
+            4,
+        );
+        let answer = HelperClient::new(&older.socket).probe_shared("ab12").await;
+        assert!(
+            matches!(answer, Err(HelperError::OlderHelper(_))),
+            "{answer:?}"
+        );
     }
 
     /// `prepare_space` and `remove_space` go in version 4, where the
