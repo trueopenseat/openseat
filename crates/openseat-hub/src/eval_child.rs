@@ -1356,7 +1356,19 @@ mod tests {
     fn script(dir: &Path, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join("child.sh");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        // The script is written under another name and copied by another
+        // process. Were it written here, a test on another thread that
+        // starts a child at that moment would hold the open file for a
+        // while, and running the script would fail as "text file busy".
+        let text = dir.join("child.sh.text");
+        std::fs::write(&text, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let copied = std::process::Command::new("/bin/cp")
+            .arg(&text)
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(copied.success());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
     }
