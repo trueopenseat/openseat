@@ -168,12 +168,24 @@ the lease `janitor`. Every 10 seconds it looks at the members and:
 4.  removes the rows that ended more than a day ago.
 
 The event `deployment.failed` of such a deployment is written once,
-whichever node writes it and however often it tries. The janitor writes
-the log only where the log's file is in its node's data directory. With
-the shared data directory that every node of a cluster mounts, that is
-every log that was begun. A janitor that stops after a cleaning loses
-nothing: the next pass, of this janitor or another, asks the database
-which ends are still owed and writes them.
+whichever node writes it and however often it tries: the database takes
+one event of an end for each deployment. The event stands in the list of
+events at the time it was written, after every event stored before it,
+so a follower of the list gets it. The failed try of a followed commit
+is recorded by the writer whose event the database took, and by no
+other. The janitor writes the log only where the log's file is in its
+node's data directory. With the shared data directory that every node
+of a cluster mounts, that is every log that was begun. Two writers of
+one log, a start of the node and the janitor of another node, take a
+lock on the file in turn: the second finds what the first wrote and adds
+nothing. A janitor that stops after a cleaning loses nothing: the next
+pass, of this janitor or another, asks the database which ends are still
+owed and writes them.
+
+A node that was declared gone while it lived may still drive a
+deployment. When that deployment's task ends and finds the deployment
+ended by the cleaning, it writes no event of its own, and the log gets
+the result of the end that the row has.
 
 A node judges the others only while its own heartbeats cover
 `cluster.node_timeout`: they were written one after the other, no two
@@ -183,7 +195,13 @@ for every node therefore declares nobody, and a node whose own way to
 the database is slow is declared by the others. A node that was paused,
 for example while its machine was moved or a snapshot was taken, judges
 nobody until its heartbeats cover the timeout again: another node that
-was paused with it gets the time to write its own heartbeat first.
+was paused with it gets the time to write its own heartbeat first. The
+heartbeats are timed by the database's clock, the clock by which the
+other nodes are judged, and not by the node's own: the clock of a
+virtual machine stands still while the machine is paused. When a node's
+heartbeats covered the timeout and then one was late or was not
+accepted, the node writes a line to its log that says that it judges no
+other node until they cover the timeout again.
 
 The runs of a member that is declared gone are not moved by this
 release: they stay as they are until a later piece takes them over.

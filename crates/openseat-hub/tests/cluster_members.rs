@@ -202,8 +202,10 @@ fn a_silent_node_is_declared_gone_its_deployment_fails_and_commands_wait_for_eve
     });
     eprintln!("{test}: both nodes gone {gone_in:?} after they were stopped");
     // From the last heartbeat in the database to the declaration, by
-    // the database's clock: longer than the node timeout, and within a
-    // minute.
+    // the database's clock: longer than the node timeout, and within
+    // ninety seconds (C130(6)). One heartbeat of the judging node that
+    // is answered late begins its row again, and the declaration then
+    // comes a node timeout later; on a loaded host that is no fault.
     for id in &ids[1..] {
         let silent = cluster.database().sql(&format!(
             "SELECT ended_at - last_beat_at AS ms FROM nodes WHERE id = '{id}'"
@@ -217,8 +219,8 @@ fn a_silent_node_is_declared_gone_its_deployment_fails_and_commands_wait_for_eve
             rows(&cluster)
         );
         assert!(
-            silent <= 60_000,
-            "declared {silent} ms after its last heartbeat, not within a minute: {:?}",
+            silent <= 90_000,
+            "declared {silent} ms after its last heartbeat, not within ninety seconds: {:?}",
             rows(&cluster)
         );
     }
