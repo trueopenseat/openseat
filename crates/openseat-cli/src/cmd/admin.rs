@@ -1053,6 +1053,8 @@ fn nodes(ctx: &Ctx) -> Result<()> {
                     node.pid.to_string(),
                     node.heartbeat_age_ms
                         .map_or_else(|| "-".to_owned(), |ms| format!("{}s", ms / 1000)),
+                    node.storage
+                        .map_or_else(|| "-".to_owned(), |storage| storage.as_str().to_owned()),
                     output::clean(&node.release),
                     output::clean(&node.platform),
                     node.started_at.to_string(),
@@ -1066,6 +1068,7 @@ fn nodes(ctx: &Ctx) -> Result<()> {
                 "ID",
                 "PID",
                 "HEARTBEAT",
+                "STORAGE",
                 "RELEASE",
                 "PLATFORM",
                 "STARTED",
@@ -1074,8 +1077,18 @@ fn nodes(ctx: &Ctx) -> Result<()> {
         );
         println!(
             "`*` marks the node that answered. HEARTBEAT is the age of the node's last \
-             heartbeat by the database's clock."
+             heartbeat by the database's clock. STORAGE is whether the node's data directory \
+             answers: a node shown as `stuck` takes no new work."
         );
+        for node in &answer.nodes {
+            for warning in &node.warnings {
+                println!(
+                    "warning: node {}: {}",
+                    output::clean(&node.name),
+                    output::clean(warning)
+                );
+            }
+        }
     });
     Ok(())
 }

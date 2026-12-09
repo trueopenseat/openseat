@@ -516,6 +516,9 @@ pub struct Facts {
     /// How long the start waits for a command's lease and, under the
     /// rule "alone", for another member: [`ALONE_WAIT`] for a Hub.
     pub wait: Duration,
+    /// The Hub's directories: the member's file is written below the
+    /// data directory (C104).
+    pub layout: Layout,
 }
 
 /// The name this node goes by (C85).
@@ -538,7 +541,7 @@ pub struct Refusal {
 }
 
 impl Refusal {
-    fn new(code: ErrorCode, message: impl Into<String>) -> Refusal {
+    pub(crate) fn new(code: ErrorCode, message: impl Into<String>) -> Refusal {
         Refusal {
             code,
             message: message.into(),
@@ -618,6 +621,9 @@ pub struct Membership {
     takes_back: Mutex<Vec<NodeId>>,
     failing: AtomicBool,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    /// The node's use of its data directory: the guarded threads, the
+    /// state of the directory and the witness (piece 5.2b1).
+    shared: Arc<crate::shared::Shared>,
 }
 
 fn ms(at: Duration) -> u64 {
@@ -721,6 +727,7 @@ impl Membership {
             takes_back: Mutex::new(Vec::new()),
             failing: AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),
+            shared: crate::shared::Shared::new(store.kind(), facts.layout),
         });
         *locked(&membership.joined_as) = Some(membership.note_case(&case));
         // On SQLite no heartbeat is written and nobody judges the one
@@ -741,20 +748,9 @@ impl Membership {
                 }
             });
             locked(&membership.tasks).push(beating.abort_handle());
-            #[cfg(feature = "cluster-preview")]
-            {
-                let weak = Arc::downgrade(&membership);
-                let witness = tokio::spawn(async move {
-                    loop {
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        let Some(membership) = weak.upgrade() else {
-                            return;
-                        };
-                        membership.witness().await;
-                    }
-                });
-                locked(&membership.tasks).push(witness.abort_handle());
-            }
+            // An active member reads the files of joining members
+            // through its own mount and records that it saw them (C104).
+            crate::shared::witness::start(&membership);
         }
         Ok(membership)
     }
@@ -794,25 +790,65 @@ impl Membership {
         }
     }
 
-    /// Until piece 5.2b1 reads a joining member's file on the shared
-    /// directory (C104): an active member records itself as the one that
-    /// saw each joining member, so that several nodes become active in a
-    /// build made for the tests. The check of the file is not made here.
-    #[cfg(feature = "cluster-preview")]
-    async fn witness(&self) {
-        if *self.state.borrow() != MemberState::Active {
-            return;
-        }
-        let me = self.id();
-        let store = self.following.clone();
-        let Ok(unseen) = store.unseen_members().await else {
-            return;
+    /// The checks of the shared directory before this member becomes
+    /// `active` (§3, piece 5.2b1): the mount's options, the sockets, the
+    /// runtime directory, the member's own file written and synced, and
+    /// the file of the oldest active member. A member that fails one
+    /// stays `joining`, and the refusal has the code `node.filesystem`
+    /// and names the check. Nothing is checked on SQLite.
+    pub async fn check_shared(&self) -> Result<(), Refusal> {
+        // The hold's lock is given up before any call on the directory.
+        let found = {
+            let hold = self.hold.lock().await;
+            hold.as_ref()
+                .map(|hold| (hold.id().clone(), hold.member().proof.clone()))
         };
-        for member in unseen {
-            if member.id != me {
-                let _ = store.witness_member(&member.id, &me).await;
-            }
+        let Some((id, proof)) = found else {
+            return Err(Refusal::new(
+                ErrorCode::StorageDatabaseInUse,
+                "the Hub is no member of its database's cluster any more",
+            ));
+        };
+        crate::shared::before_active(&self.shared, &self.base, &id, &self.name, &proof).await
+    }
+
+    /// A node that failed a check of the shared directory stays
+    /// `joining` (§3). Its Hub says why in what it publishes, with one
+    /// last heartbeat, so that `openseat admin nodes` shows it; then it
+    /// gives up its hold and its lock without ending its row. The row is
+    /// ended by the node's next start, or by the janitor once its
+    /// heartbeat has stopped.
+    pub async fn stay_joining(&self, refusal: &Refusal) {
+        for task in locked(&self.tasks).drain(..) {
+            task.abort();
         }
+        self.shared.stop();
+        self.shared.add_warning(refusal.text());
+        let published = self.shared.published().text();
+        if let Some(hold) = self.hold.lock().await.take()
+            && self.kind == DatabaseKind::Postgres
+            && let Err(e) = hold.beat(Some(&published)).await
+        {
+            tracing::debug!("the refusal was not published: {e}");
+        }
+        self.lock.unlock();
+    }
+
+    /// The node's use of its data directory.
+    pub fn shared(&self) -> Arc<crate::shared::Shared> {
+        Arc::clone(&self.shared)
+    }
+
+    /// Whether the member is `active` now.
+    pub fn is_active(&self) -> bool {
+        *self.state.borrow() == MemberState::Active
+    }
+
+    /// What `/ready` answers (C103): `200` for an active member, `404`
+    /// while its data directory is stuck and another member's answers,
+    /// `503` for a member that is not active. Reads memory only.
+    pub fn readiness(&self) -> crate::shared::Ready {
+        self.shared.readiness(self.serves())
     }
 
     /// Sets what the Hub does at the steps of a rejoin. Once.
@@ -822,9 +858,14 @@ impl Membership {
 
     /// Makes the member `active`, once the Hub's checks are over. While
     /// another member is active and none has seen this one, it stays
-    /// `joining` and asks again each second.
+    /// `joining` and asks again each second (C104). After
+    /// [`crate::shared::NOT_SEEN_AFTER`] it says so with the code
+    /// `node.filesystem`, in its log and in what it publishes, and goes
+    /// on waiting: a data directory that is a copy is never seen.
     pub async fn activate(&self) -> Result<(), String> {
         let mut said = false;
+        let started = std::time::Instant::now();
+        let mut warned: Option<std::time::Instant> = None;
         loop {
             let answer = {
                 let hold = self.hold.lock().await;
@@ -835,6 +876,7 @@ impl Membership {
             };
             match answer {
                 Ok(MemberActivated::Yes) => {
+                    self.shared.set_not_seen(false);
                     self.state.send_replace(MemberState::Active);
                     self.shown.send_replace(MemberState::Active);
                     let id = self.id();
@@ -854,6 +896,13 @@ impl Membership {
                             "waiting until an active member of the cluster has seen this node"
                         );
                         said = true;
+                    }
+                    if started.elapsed() >= crate::shared::NOT_SEEN_AFTER
+                        && warned.is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+                    {
+                        warned = Some(std::time::Instant::now());
+                        self.shared.set_not_seen(true);
+                        tracing::error!(node = %self.name, "{}", crate::shared::not_seen_text());
                     }
                 }
                 Ok(MemberActivated::Ended) => {
@@ -930,10 +979,14 @@ impl Membership {
     /// Whether the Hub may start work and write: it is a member that is
     /// `active`, and its last heartbeat is young enough. A draining
     /// member takes no new work.
+    ///
+    /// A node whose data directory is stuck takes no new instance, run
+    /// or build (C74). This reads the state from memory.
     pub fn can_work(&self) -> bool {
         !self.is_lost()
             && *self.state.borrow() == MemberState::Active
             && self.age() <= STOP_WORK_AFTER
+            && self.shared.state() == crate::shared::StorageState::Answers
     }
 
     /// Whether `/ready` may answer `200`: the member is `active`, or it
@@ -972,7 +1025,9 @@ impl Membership {
         beats.len() >= BEATS_REMEMBERED && beats.iter().all(|beat| beat.on_time)
     }
 
-    /// What the next heartbeats publish.
+    /// What the next heartbeats publish, in place of the state of the
+    /// node's data directory and its warnings
+    /// ([`crate::shared::Published`]), which they publish otherwise.
     pub fn publish(&self, published: Option<String>) {
         *locked(&self.published) = published;
     }
@@ -997,7 +1052,11 @@ impl Membership {
 
     /// One heartbeat. Whether it succeeded.
     async fn beat(self: &Arc<Self>) -> bool {
-        let published = locked(&self.published).clone();
+        // From memory: a heartbeat touches nothing on the data directory
+        // (C74).
+        let published = locked(&self.published)
+            .clone()
+            .or_else(|| Some(self.shared.published().text()));
         let was_late = self.age() > STOP_WORK_AFTER;
         let answer = {
             let hold = self.hold.lock().await;
@@ -1115,8 +1174,20 @@ impl Membership {
         if let Some(steps) = self.steps.get() {
             (steps.joined)(earlier.clone(), now.clone()).await;
         }
-        // Step 4: the checks of the shared directory and of likeness run
-        // again here, once the pieces that bring them have landed.
+        // Step 4: the checks of the shared directory run again: the new
+        // member writes its file, reads the oldest member's, and waits
+        // to be seen again (C117(12)). The checks of likeness come with
+        // piece 5.2b3.
+        if let Err(refusal) = self.check_shared().await {
+            tracing::error!("this Hub could not rejoin and leaves: {}", refusal.text());
+            if let Some(steps) = self.steps.get() {
+                (steps.refused)().await;
+            }
+            *locked(&self.why_lost) = Some(refusal);
+            self.shown.send_replace(MemberState::Gone);
+            self.lost.send_replace(true);
+            return;
+        }
         // Step 5: active, and only then work.
         if let Err(why) = self.activate().await {
             tracing::error!("this Hub could not become active again and leaves: {why}");
@@ -1141,6 +1212,7 @@ impl Membership {
         for task in locked(&self.tasks).drain(..) {
             task.abort();
         }
+        self.shared.stop();
         let Some(hold) = self.hold.lock().await.take() else {
             self.lock.unlock();
             return;
@@ -1173,6 +1245,7 @@ impl Membership {
 
 impl Drop for Membership {
     fn drop(&mut self) {
+        self.shared.stop();
         for task in locked(&self.tasks).drain(..) {
             task.abort();
         }
@@ -1201,6 +1274,16 @@ impl NodeEvents for HubStore {
         event.detail = serde_json::json!({ "node": node, "member": member });
         self.insert_events(std::slice::from_ref(&event)).await
     }
+}
+
+/// Records an event of a node through a member's handle.
+pub(crate) async fn record_node_event(
+    store: &HubStore,
+    kind: &str,
+    member: &str,
+    node: &str,
+) -> Result<(), StoreError> {
+    store.record_node_event(kind, member, node).await
 }
 
 /// Joins as a new member of the node `name`. A start (`start_wait`) waits

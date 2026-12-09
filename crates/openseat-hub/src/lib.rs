@@ -30,6 +30,7 @@ pub mod mounts;
 pub mod origin;
 pub mod rotate_keys;
 pub mod safeguards;
+pub mod shared;
 pub mod shutdown;
 pub mod startup;
 pub mod state;
