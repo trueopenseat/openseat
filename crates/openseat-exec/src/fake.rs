@@ -385,6 +385,8 @@ struct Inner {
     busy: BTreeMap<(&'static str, SpaceId), u32>,
     /// What removing a space's directory fails with, while set.
     remove_space_error: Option<Error>,
+    /// What [`Backend::move_refusal`] was asked: the operation and the space.
+    move_refusals: Vec<(String, SpaceId)>,
     /// What plans environments, when a test gave one.
     environments: Option<Arc<dyn Environments>>,
 }
@@ -503,6 +505,7 @@ impl FakeBackend {
                 taking: std::collections::BTreeSet::new(),
                 busy: BTreeMap::new(),
                 remove_space_error: None,
+                move_refusals: Vec::new(),
                 environments: None,
                 establish_error: None,
                 runtime_refusal: None,
@@ -786,6 +789,13 @@ impl FakeBackend {
     /// helper that does not answer, until cleared with `None`.
     pub fn set_remove_space_error(&self, error: Option<Error>) {
         self.lock().remove_space_error = error;
+    }
+
+    /// The errors of a preparation or a removal that a move asked for
+    /// and that passed [`Backend::move_refusal`]: the operation as it
+    /// was named, and the space.
+    pub fn move_refusals(&self) -> Vec<(String, SpaceId)> {
+        self.lock().move_refusals.clone()
     }
 
     /// What the Hub's user holds of a handed-over space.
@@ -2280,6 +2290,12 @@ impl Backend for FakeBackend {
         Ok(Some(inner.space_files.get(&space).map_or(0, |files| {
             files.values().map(|f| f.len() as u64).sum()
         })))
+    }
+
+    /// Changes nothing, and keeps that it was asked.
+    fn move_refusal(&self, asked: &str, space: SpaceId, error: Error) -> Error {
+        self.lock().move_refusals.push((asked.to_owned(), space));
+        error
     }
 
     /// Room for twice `bytes`, unless [`FakeBackend::set_room_for_move`]

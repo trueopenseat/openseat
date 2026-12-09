@@ -323,6 +323,17 @@ impl Backend for ProcessBackend {
         Err(crate::error::unsupported("room_for_move"))
     }
 
+    /// As it is: this kind moves no space.
+    fn move_refusal(
+        &self,
+        asked: &str,
+        space: SpaceId,
+        error: openseat_types::error::Error,
+    ) -> openseat_types::error::Error {
+        let _ = (asked, space);
+        error
+    }
+
     /// Nothing to probe: the declarations as they are.
     async fn establish(&self) -> Result<Capabilities> {
         Ok(Backend::capabilities(self))

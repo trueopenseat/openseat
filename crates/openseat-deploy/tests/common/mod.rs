@@ -309,6 +309,14 @@ impl Backend for Scripted {
     async fn room_for_move(&self, bytes: u64) -> Result<()> {
         Backend::room_for_move(&self.fake, bytes).await
     }
+    fn move_refusal(
+        &self,
+        asked: &str,
+        space: SpaceId,
+        error: openseat_types::error::Error,
+    ) -> openseat_types::error::Error {
+        Backend::move_refusal(&self.fake, asked, space, error)
+    }
     async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
         self.starts_asked.lock().unwrap().insert(spec.run_id);
         Backend::start_run(&self.fake, spec).await

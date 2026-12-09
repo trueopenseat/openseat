@@ -307,6 +307,15 @@ impl DynBackend for SocketBackend {
         self.inner.room_for_move(bytes)
     }
 
+    fn move_refusal(
+        &self,
+        asked: &str,
+        space: SpaceId,
+        error: openseat_types::error::Error,
+    ) -> openseat_types::error::Error {
+        self.inner.move_refusal(asked, space, error)
+    }
+
     fn establish(&self) -> BoxFuture<'_, Result<Capabilities>> {
         self.inner.establish()
     }

@@ -2608,6 +2608,12 @@ async fn busy_on_the_preparation_of_the_destination_is_asked_again() {
             .count()
             >= 3
     );
+    // C160(1): each refusal of the preparation that the move asked for
+    // passed what the backend lets a move's refusal say.
+    assert_eq!(
+        b.fake.move_refusals(),
+        vec![("the preparation of the space's data".to_owned(), space.id); 2]
+    );
     assert_moved(&hub, &b, space.id, None).await;
 }
 
@@ -2874,6 +2880,12 @@ async fn a_move_whose_target_holds_a_leftover_that_cannot_be_removed_does_not_go
             .as_deref()
             .is_some_and(|e| e.contains("does not answer")),
         "{rows:#?}"
+    );
+    // C160(1): the removal that the move asked for passed what the
+    // backend lets a move's refusal say.
+    assert_eq!(
+        b.fake.move_refusals(),
+        vec![("the removal of the space's data".to_owned(), space.id)]
     );
 }
 

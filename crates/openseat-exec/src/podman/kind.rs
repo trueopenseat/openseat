@@ -3914,6 +3914,18 @@ impl Backend for PodmanBackend {
             .collect())
     }
 
+    // A move also prepares a space and removes one (C160(1)). The two
+    // operations serve deployments, runs and deletions too, and answer
+    // those as they are; the error of one that a move asked for passes
+    // the same rule as the five below.
+    fn move_refusal(&self, asked: &str, space: SpaceId, error: Error) -> Error {
+        match self.move_answer(asked, Some(space), Err::<(), _>(error)) {
+            Err(error) => error,
+            // `move_answer` answers an error with an error.
+            Ok(()) => Error::new(ErrorCode::BackendRuntimeRefused, asked.to_owned()),
+        }
+    }
+
     // The five operations of a move. Each answer leaves through
     // `move_answer`, which takes the paths of the host out of a refusal
     // (C159(1)).

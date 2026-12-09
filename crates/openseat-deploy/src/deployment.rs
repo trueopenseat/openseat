@@ -2143,7 +2143,10 @@ impl<S: Store + 'static> Deployer<S> {
             // The target took the data, or prepared an empty directory.
             Some(ends) => {
                 inner.backends.require_on(&ends.to)?;
-                inner.backends.prepare_space_on(&ends.to, space.id).await?;
+                inner
+                    .backends
+                    .prepare_space_for_move(&ends.to, space.id)
+                    .await?;
             }
             None => {
                 inner.backends.require_for(space.id).await?;
