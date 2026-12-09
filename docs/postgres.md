@@ -212,7 +212,14 @@ what a member is and what an operator sees of it.
     work, and refuse with `storage.database_in_use` while a member is
     not ended and its heartbeat is fresh, so while a Hub runs:
     `init-admin`, `rotate-keys`, `backend open` and `backend assign`, and
-    `db copy` on its target. Stop the Hub first. Like a starting Hub, a
+    `db copy` on its target. Stop the Hub first. After a Hub that was
+    killed, or whose host went away, a command ends its member as silent
+    once its heartbeat is 30 seconds old, and is then still refused until
+    5 minutes and 40 seconds after that last heartbeat: what the Hub ran
+    may still run until then. The message says how long is left. (The
+    release before waited the 30 seconds of the lease.) A Hub stopped in
+    an orderly way holds no command up, and a Hub started again on the
+    same host takes over at once. Like a starting Hub, a
     command asks again for up to 5 seconds when the take cannot be
     answered (a writer that stalled, a connection lost); a refusal of the
     role's sign-in or of TLS is said at once.

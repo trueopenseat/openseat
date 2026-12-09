@@ -1186,8 +1186,15 @@ log's warnings say).
 
 `init-admin`, `rotate-keys`, `backend open` and `backend assign` refuse
 with this code while a Hub runs on the database: stop the Hub first. So
-does `db copy`, while a Hub has the SQLite file open or holds the
-PostgreSQL schema's `hub` lease.
+does `db copy`, while a Hub has the SQLite file open or is a member of
+the PostgreSQL schema whose heartbeat is fresh.
+
+On PostgreSQL these commands are also refused for a while after a Hub
+that did not stop in an orderly way (it was killed, or its host went
+away): until 5 minutes and 40 seconds after its last heartbeat. What it
+ran may still run until then. The message says how long is left. Wait,
+or start the Hub again on its host and stop it in an orderly way: then
+no command waits.
 
 A Hub on PostgreSQL that must settle a pending `database_moved` of a copy
 back to SQLite refuses with this code, and says that the copy still runs,
