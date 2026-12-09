@@ -9752,3 +9752,60 @@ a test that looked or acted before the thing it waited for had happened.
   `403`. The harness's request that is asked again while statements are
   slow reads each refusal and accepts only `503` with
   `storage.database_unavailable`.
+
+### Stage 5, piece 5.2a2, the C121 round: the end of a cut deployment is read from its log
+
+- The end of a cut deployment does not depend on one start's memory
+  (C121(1)). The join of a start ends such a deployment in the database
+  and answers it, and the start wrote the rest of the end much later.
+  A start that was refused or killed in between lost the answer, the
+  join of the next start answered nothing, and the deployment kept a
+  row with no failed phase and no result in its log, no event
+  `deployment.failed` and no failed try of a followed commit. The
+  recovery (`Deployer::recover`) now asks the logs: each log file of
+  the data directory whose last record is not the result names a
+  deployment, and where its row is `failed` with `deploy.interrupted`
+  and is this start's work, the end is written. The phase that failed
+  is the one the log says began last and did not end.
+  `RecoveryReport::ends` lists these deployments. This also covers a
+  join whose answer was lost with its connection, which the round
+  before named as a limit.
+- An end is written only where the log has no result, so it cannot be
+  written twice: not by a second start, not by the same list given
+  again.
+- An end that cannot be written is logged, and the next is written.
+  It does not end the start: `Deployer::write_ends` answers no error
+  any more. Where the log cannot be opened, nothing of that end is
+  written, the event included, so that a later start writes all of it
+  once.
+- The join still answers what it ended, and the start still writes
+  those ends first (`Deployer::write_ends`). The list is a help only:
+  it carries the state each deployment was in, and names one that was
+  cut before its log had a file, which the logs cannot name.
+- A deployment that a join recorded as `succeeded` because its version
+  is active is treated the same way: where its log has no result, the
+  recovery writes the note, the result and the event
+  `deployment.succeeded` with `written_late`. The decision names the
+  failed ones; the lost answer loses both alike.
+- `docs/upgrade.md` (C121(2)). `openseat-hub check` asks for memory
+  (tmpfs) only of a runtime directory outside the data directory, and
+  accepts the default inside it, with a warning on PostgreSQL. A start
+  ends the row of the start before at once only on the same boot; after
+  a reboot it waits up to 45 seconds for that row's heartbeat to be
+  old. A cut deployment gets its end also after a refused start.
+- Tests: a join whose answer is dropped, a second join that answers
+  nothing, and a recovery that writes the end once, with a third start
+  that writes nothing; two cut deployments of which one log cannot be
+  opened, from the join's list and from the logs alone; a Hub killed
+  during a deployment, a first start refused after its join, and a
+  second start that serves, with one event and one result, also after
+  one more start.
+- Test changed to state what is true: the deployer's test of the join's
+  list said that the recovery before `write_ends` writes nothing. The
+  recovery now writes such an end itself, so the test gives the list
+  first and then sees the recovery and the same list write nothing
+  more.
+- Left as they are (C121(3)): the hour's bound on a start's wait, the
+  rejoin's flag after a panic, the strong reference a rejoin holds, a
+  stop racing a rejoin, no test for a failed migration or a failed
+  reopening.
