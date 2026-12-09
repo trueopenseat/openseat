@@ -399,7 +399,13 @@ where
     let mut failure = None;
     for _ in 0..2 {
         let once = read.clone();
-        match shared_files::call(move || Ok(once())).await {
+        // A read that panics is a read that failed, not the caller's
+        // panic.
+        let read = shared_files::call(move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(once))
+                .map_err(|_| std::io::Error::other("the read broke off"))
+        });
+        match read.await {
             Ok(page) => return Ok(page),
             Err(e) => {
                 tracing::warn!("a read of a page of a deployment log failed: {e}");
