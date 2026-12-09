@@ -883,6 +883,17 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
         // Asked of the backend a move names, with the error of its
         // preparation of a space (C160(1)).
         "move_refusal" => answer(set.prepare_space_for_move(route.named, route.space).await),
+        // Asked by the backend's name, of the backend of the space of a run
+        // that has a deadline (C91).
+        "move_run_deadline" => answer(
+            set.move_run_deadline(
+                route.named,
+                &run,
+                std::time::Duration::from_secs(10),
+                std::time::Duration::from_secs(120),
+            )
+            .await,
+        ),
         // Asked of the backend of a run found gone (C151(3)).
         "start_record_lasts" => answer(set.start_record_lasts(&run).await),
         other => panic!(
@@ -974,6 +985,12 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
         }
         if by_instance.contains(&op) {
             assert_eq!(got, Answer::UnknownInstance, "{op}");
+            continue;
+        }
+        // A deadline is moved for a backend this Hub has; one it does not
+        // have is skipped, and nothing is asked of any other (C91).
+        if op == "move_run_deadline" {
+            assert_eq!(got, Answer::Nothing, "{op}");
             continue;
         }
         assert_eq!(

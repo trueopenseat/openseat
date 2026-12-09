@@ -1536,7 +1536,7 @@ async fn start_janitor(app: &App) {
                 run_grace: app.config.cluster.run_grace.as_std(),
             },
         );
-        let beat = Arc::clone(&member);
+        let beat = Arc::clone(member);
         openseat_deploy::deadlines::start(
             &app.deployer,
             member.id().as_str().to_owned(),
