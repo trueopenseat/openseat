@@ -118,7 +118,7 @@ fn sent(store: &PgStore) -> Vec<String> {
 /// Calls the member's write method `method` once, on rows it makes
 /// first. False for a method that is not one of them.
 pub async fn call(store: &PgStore, method: &str) -> bool {
-    const METHODS: [&str; 11] = [
+    const METHODS: [&str; 12] = [
         "join_member",
         "activate_member",
         "witness_member",
@@ -128,6 +128,7 @@ pub async fn call(store: &PgStore, method: &str) -> bool {
         "clean_member",
         "leave_member",
         "delete_ended_members",
+        "record_member_fingerprints",
         "hold_lease",
         "drop_lease",
     ];
@@ -155,6 +156,17 @@ pub async fn call(store: &PgStore, method: &str) -> bool {
         "clean_member" => drop(store.clean_member(&member.id, &lease).await.unwrap()),
         "leave_member" => assert!(store.leave_member(&member.id, false).await.unwrap()),
         "delete_ended_members" => drop(store.delete_ended_members(0, &lease).await.unwrap()),
+        // The member's row is not ended: the write is made.
+        "record_member_fingerprints" => {
+            let mut found = std::collections::BTreeMap::new();
+            found.insert("signing_key".to_owned(), "a".repeat(64));
+            assert!(
+                store
+                    .record_member_fingerprints(&member.id, &found)
+                    .await
+                    .unwrap()
+            );
+        }
         "hold_lease" => drop(
             store
                 .hold_lease(&random_hex(), &member.id, Duration::from_secs(60))
