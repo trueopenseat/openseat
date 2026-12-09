@@ -4895,22 +4895,32 @@ async fn a_hub_that_lets_go_while_an_output_s_record_waits_leaves_it_to_the_next
 }
 
 /// [C159(2)] Storing a kept output ends `cancelled`: the database does
-/// not answer for the record, and the run is cancelled meanwhile. The run
-/// ends `cancelled` and its output is not published: the space serves
-/// what it served. Mutation caught: the cancel not looked at while the
-/// record is asked again (the run ends succeeded, and its output is
-/// served).
+/// not answer for the record, and the run is cancelled meanwhile. The
+/// wait for the record ends there: the record is not asked again, the
+/// run ends `cancelled` and its output is not published, so the space
+/// serves what it served. Mutation caught: the cancel not looked at
+/// while the record is asked again (the record is asked a second time,
+/// and the run does not end while the database does not answer).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_cancelled_while_its_output_s_record_waits_ends_cancelled() {
     let hub = Hub::new().await;
     let (space, first, going) = a_run_that_goes(&hub).await;
     end_and_hold_the_record(&hub, going.id).await;
+    let asked = hub.host.store.calls("insert_output");
     hub.deployer.cancel_run(going.id, None).await.unwrap();
     hub.host.store.let_go_and_lose("insert_output");
+    // The database goes on not answering: a second try would wait here.
+    hub.host.store.hold("insert_output", 1);
     let run = ended(&hub, going.id).await;
     assert_eq!(run.state, RunState::Cancelled, "{run:?}");
     assert_eq!(run.reason, Some(ErrorCode::RunCancelled), "{run:?}");
     assert_eq!(hub.host.store.fired("insert_output"), 1);
+    assert_eq!(
+        hub.host.store.calls("insert_output"),
+        asked + 1,
+        "the record was not asked again after the cancel"
+    );
+    assert_eq!(hub.host.store.held("insert_output"), 0);
     assert_eq!(page(&hub, space.id, "index.html"), "one");
     assert_eq!(current(&hub, space.id).await.unwrap().id, first.id);
 }
