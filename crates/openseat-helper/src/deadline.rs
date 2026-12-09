@@ -43,12 +43,57 @@ pub fn timer_unit(service: &str, generation: u64) -> String {
     format!("dl-{stem}-{generation}.timer")
 }
 
+/// What kind of unit of the Hub a name is.
+#[derive(Debug, PartialEq, Eq)]
+pub enum UnitKind {
+    /// A run's unit; its instance id names its result directory.
+    Run(openseat_types::id::InstanceId),
+    Build,
+    Instance,
+}
+
+/// The kind of unit `name` is, if it is one the Hub made: `openseat-r-`,
+/// `openseat-b-` or `openseat-i-`, an id of letters and digits, and
+/// `.service`. Nothing else may be given a deadline.
+pub fn unit_kind(name: &str) -> Option<UnitKind> {
+    let stem = name.strip_suffix(".service")?;
+    let (prefix, id) = [
+        ("openseat-r-", 'r'),
+        ("openseat-b-", 'b'),
+        ("openseat-i-", 'i'),
+    ]
+    .iter()
+    .find_map(|(prefix, kind)| Some((kind, stem.strip_prefix(prefix)?)))?;
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    match prefix {
+        'r' => Some(UnitKind::Run(id.parse().ok()?)),
+        'b' => Some(UnitKind::Build),
+        _ => Some(UnitKind::Instance),
+    }
+}
+
 /// What the base asks systemd to run. The trial replaces the caller, not
 /// these arguments, when it chooses another mechanism.
 pub struct TimerPlan {
     pub unit: String,
     pub on_boot_secs: u64,
     pub service: String,
+    /// What the timer starts: the helper's program `deadline` (C101), which
+    /// makes the mark beside a run's result and then stops the unit.
+    pub program: Vec<String>,
+}
+
+/// What the timer of `service` starts: this program's `deadline` command,
+/// with the run's result directory, or `-` for a unit that is no run's.
+pub fn deadline_program(helper: &str, service: &str, result_dir: Option<&str>) -> Vec<String> {
+    vec![
+        helper.to_owned(),
+        crate::run::DEADLINE_COMMAND.to_owned(),
+        service.to_owned(),
+        result_dir.unwrap_or("-").to_owned(),
+    ]
 }
 
 pub fn timer_plan(
@@ -56,26 +101,32 @@ pub fn timer_plan(
     timer_now: Duration,
     left: Duration,
     generation: u64,
+    program: Vec<String>,
 ) -> TimerPlan {
     TimerPlan {
         unit: timer_unit(service, generation),
         on_boot_secs: on_timer_clock(timer_now, left),
         service: service.to_owned(),
+        program,
     }
 }
 
 /// The arguments of `systemd-run` for `plan`.
+///
+/// The program stops the unit itself, after the mark: a `Conflicts=` on
+/// the unit would stop it first, and the end would then be read as a stop
+/// that nobody asked for.
 pub fn systemd_run_args(plan: &TimerPlan) -> Vec<String> {
-    vec![
+    let mut args = vec![
         "--collect".to_owned(),
         format!("--unit={}", plan.unit),
         format!("--on-boot={}s", plan.on_boot_secs),
         "--timer-property=AccuracySec=100ms".to_owned(),
         format!("--timer-property=BindsTo={}", plan.service),
         format!("--timer-property=After={}", plan.service),
-        format!("--property=Conflicts={}", plan.service),
-        "/bin/true".to_owned(),
-    ]
+    ];
+    args.extend(plan.program.iter().cloned());
+    args
 }
 
 /// What [`arm_deadline`] needs from the service manager.
@@ -91,8 +142,19 @@ pub trait TimerHost {
 }
 
 /// Arms the deadline. This is the one function the trial of C91 changes.
-pub fn arm_deadline(host: &dyn TimerHost, service: &str, left: Duration) -> Result<(), String> {
-    let plan = timer_plan(service, host.timer_now(), left, host.generation(service));
+pub fn arm_deadline(
+    host: &dyn TimerHost,
+    service: &str,
+    left: Duration,
+    program: Vec<String>,
+) -> Result<(), String> {
+    let plan = timer_plan(
+        service,
+        host.timer_now(),
+        left,
+        host.generation(service),
+        program,
+    );
     host.start_timer(&plan)?;
     host.stop_earlier(service, &plan.unit)?;
     Ok(())
@@ -176,6 +238,19 @@ impl TimerHost for SystemdTimers {
     }
 }
 
+/// Stops `unit` and waits until it is stopped.
+pub fn stop_unit(unit: &str) -> Result<(), String> {
+    let stopped = Command::new("systemctl")
+        .args(["stop", unit])
+        .status()
+        .map_err(|e| format!("cannot stop `{unit}`: {e}"))?;
+    if stopped.success() {
+        Ok(())
+    } else {
+        Err(format!("systemd did not stop `{unit}`"))
+    }
+}
+
 /// Now on the clock that counts from boot and goes on in a suspension.
 pub fn boot_now() -> Duration {
     clock(rustix::time::ClockId::Boottime)
@@ -239,15 +314,36 @@ mod tests {
             102,
             "a fraction rounds up"
         );
-        let plan = timer_plan("openseat-r-1.service", now, Duration::from_secs(30), 7);
+        let program = deadline_program("/usr/lib/openseat/helper", "openseat-r-1.service", None);
+        let plan = timer_plan(
+            "openseat-r-1.service",
+            now,
+            Duration::from_secs(30),
+            7,
+            program,
+        );
         assert_eq!(plan.unit, "dl-openseat-r-1-7.timer");
         assert_eq!(plan.on_boot_secs, 130);
         let args = systemd_run_args(&plan);
         assert!(args.iter().any(|a| a == "--on-boot=130s"));
-        assert!(
-            args.iter()
-                .any(|a| a == "--property=Conflicts=openseat-r-1.service")
+        // The program makes the mark and stops the unit; nothing else
+        // stops it first.
+        assert!(!args.iter().any(|a| a.contains("Conflicts")));
+        assert_eq!(
+            args[args.len() - 4..],
+            [
+                "/usr/lib/openseat/helper",
+                "deadline",
+                "openseat-r-1.service",
+                "-"
+            ]
         );
+    }
+
+    #[test]
+    fn a_run_unit_has_its_result_directory_in_the_program() {
+        let program = deadline_program("/h", "openseat-r-abc.service", Some("/run/x/r/abc/result"));
+        assert_eq!(program[3], "/run/x/r/abc/result");
     }
 
     #[test]
@@ -257,10 +353,43 @@ mod tests {
             started: std::sync::Mutex::new(Vec::new()),
             stopped: std::sync::Mutex::new(Vec::new()),
         };
-        arm_deadline(&host, "openseat-i-1.service", Duration::from_secs(5)).unwrap();
+        arm_deadline(
+            &host,
+            "openseat-i-1.service",
+            Duration::from_secs(5),
+            deadline_program("/h", "openseat-i-1.service", None),
+        )
+        .unwrap();
         let started = host.started.lock().unwrap().clone();
         let stopped = host.stopped.lock().unwrap().clone();
         assert_eq!(started, vec!["dl-openseat-i-1-7.timer".to_owned()]);
         assert_eq!(stopped, started);
+    }
+
+    #[test]
+    fn only_a_unit_of_the_hub_is_given_a_deadline() {
+        assert_eq!(
+            unit_kind("openseat-r-abcdefghijkl.service"),
+            Some(UnitKind::Run("abcdefghijkl".parse().unwrap()))
+        );
+        assert_eq!(
+            unit_kind("openseat-b-abcdefghijkl.service"),
+            Some(UnitKind::Build)
+        );
+        assert_eq!(
+            unit_kind("openseat-i-abcdefghijkl.service"),
+            Some(UnitKind::Instance)
+        );
+        for refused in [
+            "sshd.service",
+            "openseat-r-.service",
+            "openseat-r-a/../b.service",
+            "openseat-r-abcdefghijkl.timer",
+            "openseat-r-ab cd.service",
+            "openseat-x-abc.service",
+            "",
+        ] {
+            assert_eq!(unit_kind(refused), None, "{refused:?}");
+        }
     }
 }

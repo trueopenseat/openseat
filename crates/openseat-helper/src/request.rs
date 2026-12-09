@@ -723,15 +723,41 @@ impl Helper {
                 "the deadline is further ahead than the grace",
             ));
         }
+        // Only a unit of the Hub's own: an instance, a build or a run.
+        let kind = crate::deadline::unit_kind(unit).ok_or_else(|| {
+            Refusal::invalid("a deadline is set on a run, build or instance unit of the Hub")
+        })?;
+        let result_dir = match kind {
+            crate::deadline::UnitKind::Run(instance) => Some(
+                self.policy
+                    .run_dir
+                    .join(Self::run_relative(&instance))
+                    .join(openseat_types::paths::RUN_RESULT_DIR_NAME),
+            ),
+            _ => None,
+        };
+        let helper = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.to_str().map(str::to_owned))
+            .ok_or_else(|| {
+                Refusal::new(
+                    HelperErrorCode::Failed,
+                    "the helper's own path is not known",
+                )
+            })?;
+        let program = crate::deadline::deadline_program(
+            &helper,
+            unit,
+            result_dir.as_deref().and_then(|dir| dir.to_str()),
+        );
         let left = crate::deadline::time_left(deadline_ms, now_ms);
-        crate::deadline::arm_deadline(&crate::deadline::SystemdTimers, unit, left).map_err(
-            |message| {
+        crate::deadline::arm_deadline(&crate::deadline::SystemdTimers, unit, left, program)
+            .map_err(|message| {
                 Refusal::new(
                     HelperErrorCode::Failed,
                     format!("the deadline of `{unit}` was not armed: {message}"),
                 )
-            },
-        )?;
+            })?;
         Ok(Reply::Done)
     }
 
