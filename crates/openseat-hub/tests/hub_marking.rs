@@ -294,7 +294,7 @@ fn the_answers_that_are_not_marked_like_the_rest_are_these_and_here_is_why() {
     seen.push(("POST /.openseat-hub/live".to_owned(), missing_marks(&reply)));
 
     // `421`: a request for a host this server does not serve.
-    let reply = common::http(hub.port, "GET", "elsewhere.example", "/", &[], None);
+    let reply = common::http(hub.port, "GET", "other.invalid", "/", &[], None);
     assert_eq!(reply.status, 421, "{}", reply.text());
     assert_eq!(reply.json()["code"], "request.invalid");
     seen.push(("421 for another host".to_owned(), missing_marks(&reply)));

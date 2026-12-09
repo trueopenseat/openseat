@@ -287,7 +287,7 @@ mod tests {
 
     #[test]
     fn only_an_https_address_is_a_link_and_http_only_on_a_plain_hub() {
-        let secure = "https://sales.apps.example.com/";
+        let secure = "https://sales.apps.example/";
         assert_eq!(linkable(secure, false), Some(secure));
         assert_eq!(linkable(secure, true), Some(secure));
         let plain = "http://sales.apps.test:8080/";

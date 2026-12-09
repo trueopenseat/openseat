@@ -1036,7 +1036,7 @@ mod tests {
         let mut row = json!({
             "id": "0193a5b0-0000-7000-8000-000000000010", "name": "sales", "type": "",
             "kind": "", "title": null, "owner": "alice", "visibility": "private",
-            "url": "https://sales.example-apps.com/", "state": "not_deployed",
+            "url": "https://sales.apps.example/", "state": "not_deployed",
             "active_version": null, "updated_at": "2026-11-29T12:00:00.000Z"
         });
         let old: SpaceSummary = serde_json::from_value(row.clone()).unwrap();

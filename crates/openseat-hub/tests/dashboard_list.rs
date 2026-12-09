@@ -66,6 +66,9 @@ fn api_walk(hub: &PlainHub, token: &str, sort: &str, limit: usize) -> (Vec<Strin
     }
 }
 
+/// The spaces a user sees, each with the role shown for it.
+type Shown<'a> = &'a [(&'a str, Option<&'a str>)];
+
 // ----------------------------------------------------------- the page ----
 
 #[test]
@@ -315,7 +318,7 @@ fn a_viewer_sees_only_what_it_may_open_and_not_that_the_rest_exists() {
     let _ = private;
 
     // (who, what the page and the API list, the roles shown)
-    let cases: [(&plain_hub::Person, &[(&str, Option<&str>)]); 5] = [
+    let cases: [(&plain_hub::Person, Shown); 5] = [
         (
             &alice,
             &[

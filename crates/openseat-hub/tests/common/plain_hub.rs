@@ -16,7 +16,7 @@ use openseat_types::config::HubConfig;
 use openseat_types::id::{SpaceId, SpaceName};
 use openseat_types::project::Visibility;
 use openseat_types::settings::SpaceSettings;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -62,11 +62,12 @@ impl PlainHub {
             .unwrap();
         // Held from here on: a port only found free can be taken by
         // another test before the server binds it.
-        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let held = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         held.set_nonblocking(true).unwrap();
         let port = held.local_addr().unwrap().port();
+        let loopback = Ipv4Addr::LOCALHOST;
         let text = format!(
-            "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:{port}\"\n\
+            "[server]\nhub_host = \"localhost\"\nlisten = \"{loopback}:{port}\"\n\
              data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
              [content]\n{content}\
              [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
@@ -98,7 +99,7 @@ impl PlainHub {
             _stop: stop,
         };
         for _ in 0..200 {
-            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            if std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok() {
                 return hub;
             }
             std::thread::sleep(Duration::from_millis(25));
@@ -168,7 +169,7 @@ impl PlainHub {
 
     /// The session cookie of a new sign-in of the user.
     pub fn cookie_of(&self, name: &str) -> String {
-        let client: IpAddr = [127, 0, 0, 1].into();
+        let client = IpAddr::V4(Ipv4Addr::LOCALHOST);
         self.runtime.block_on(async {
             let signed_in = self.app.auth.sign_in(name, PASSWORD, client).await.unwrap();
             let cookie = self
@@ -261,7 +262,7 @@ impl PlainHub {
 
 /// A password exchanged for a token, replacing the one-time password.
 pub async fn token_for(app: &App, user: &str, otp: &str, admin: bool) -> String {
-    let client: IpAddr = [127, 0, 0, 1].into();
+    let client = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let mut request = TokenRequest {
         username: user.to_owned(),
         password: otp.to_owned(),
