@@ -391,3 +391,55 @@ fn a_hub_on_sqlite_left_alone_for_a_minute_writes_nothing_for_its_membership() {
     );
     assert_eq!(nodes(&hub, &token), before, "the row is as it was");
 }
+
+/// Whether the probe `probe` can take the lease `janitor` beside the Hub
+/// now: not while a Hub's janitor holds it. A lease the probe took is
+/// given up at once.
+fn janitor_lease_is_free(hub: &Hub) -> bool {
+    use openseat_store::repo::LeaseRepo;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let store = store_of(&hub.config_path()).await;
+        let now = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        let taken = store
+            .acquire_lease("janitor", "probe", 1_000, now)
+            .await
+            .unwrap();
+        if taken.is_some() {
+            store.release_lease("janitor", "probe", now).await.unwrap();
+        }
+        store.close().await;
+        taken.is_some()
+    })
+}
+
+/// [5.2a3, C90, C106] On PostgreSQL the Hub's janitor holds the lease
+/// `janitor` once its member is active. On SQLite there is no janitor:
+/// the lease stays free while the Hub serves.
+#[test]
+fn the_janitor_holds_its_lease_on_postgres_and_never_runs_on_sqlite() {
+    let mut hub = Hub::new();
+    admin(&mut hub);
+    if on_postgres() {
+        let started = Instant::now();
+        while janitor_lease_is_free(&hub) {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "no janitor holds its lease: {}",
+                hub.log()
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    } else {
+        for _ in 0..6 {
+            assert!(janitor_lease_is_free(&hub), "a janitor runs on SQLite");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+}

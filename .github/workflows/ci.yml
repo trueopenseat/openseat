@@ -553,7 +553,7 @@ jobs:
       - name: Build the tests
         run: |
           cargo build --locked -p openseat-cli
-          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_harness --test e2e_postgres --test members --no-run
+          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_harness --test e2e_postgres --test members --test cluster_members --no-run
       - name: Wait for the server
         run: |
           for _ in $(seq 60); do
@@ -636,11 +636,12 @@ jobs:
           cargo test --locked -p openseat-hub --features cluster-preview --test cluster_harness
           -- --test-threads=1
       # Several Hubs on one database, each with a data directory of its
-      # own, and one Hub as a member (piece 5.2a2).
+      # own, and one Hub as a member (piece 5.2a2); three nodes and the
+      # janitor (piece 5.2a3).
       - name: Test the members
         run: >-
           cargo test --locked -p openseat-hub --features cluster-preview --test e2e_postgres --test members
-          -- --test-threads=1
+          --test cluster_members -- --test-threads=1
       - name: The server's log
         if: failure()
         run: docker logs pg

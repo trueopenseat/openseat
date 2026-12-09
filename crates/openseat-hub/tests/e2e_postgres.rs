@@ -293,8 +293,9 @@ fn sql(db: &TestDatabase, statement: &str, id: &str) {
     })
 }
 
-/// Ends the member `id` as the janitor of piece 5.2a3 ends a member
-/// whose heartbeat stopped.
+/// Ends the member `id` as the janitor ends a member whose heartbeat
+/// stopped, without waiting for it: the row is `gone` (`silent`), keeps
+/// its last beat, and its beat row is deleted.
 fn declare_gone(db: &TestDatabase, id: &str) {
     sql(
         db,
@@ -304,6 +305,7 @@ fn declare_gone(db: &TestDatabase, id: &str) {
          WHERE id = $1",
         id,
     );
+    sql(db, "DELETE FROM node_beats WHERE node_id = $1", id);
 }
 
 /// [5.2a2, C90] In a build without `cluster-preview`: a second Hub of
@@ -666,6 +668,122 @@ fn rotate_keys_and_init_admin_are_refused_while_a_hub_runs() {
     assert!(rotated.stdout.contains("Added key"), "{}", rotated.all());
 }
 
+/// `[cluster]` with `run_grace = "2m"`, the shortest: the wait of a
+/// node that went silent is then 160 s (C95).
+const SHORT_GRACE: &str = "\n[cluster]\nrun_grace = \"2m\"\n";
+
+/// How many keys the keys directory of `hub` holds.
+fn keys_of(hub: &Hub) -> usize {
+    let text = std::fs::read_to_string(hub.config_path()).unwrap();
+    let config = openseat_types::config::HubConfig::parse(&text).unwrap();
+    std::fs::read_dir(&config.server.keys_dir).unwrap().count()
+}
+
+/// [5.2a3, C106, C111] `rotate-keys` 2 s after the one node's orderly
+/// stop with a job running runs, and names on its standard error the run
+/// it leaves running. After a kill of the Hub, once its heartbeat is
+/// older than `cluster.node_timeout`, it is refused with
+/// `storage.database_in_use`, the node's name and the time left, and
+/// writes nothing.
+#[test]
+fn rotate_keys_runs_after_an_orderly_stop_and_waits_for_a_killed_hub() {
+    let Some(server) = server("rotate_keys_runs_after_an_orderly_stop") else {
+        return;
+    };
+    let db = fresh(server);
+    let mut hub = named(hub_on(&db, server.port, SHORT_GRACE), "a");
+    let token = admin(&mut hub);
+    let ticks = hub.dir.path().join("ticks");
+    let gate = hub.dir.path().join("gate");
+    ticking_job(&hub, "ticking", &ticks, &gate);
+    let run = run_job(&hub, &token, "ticking");
+    assert!(
+        until(Duration::from_secs(60), || lines(&ticks) > 0).is_some(),
+        "the job runs"
+    );
+    hub.stop();
+    std::thread::sleep(Duration::from_secs(2));
+    let rotated = hub.operator(&["rotate-keys"]).ok();
+    assert!(rotated.stdout.contains("Added key"), "{}", rotated.all());
+    assert!(
+        rotated.stderr.contains(&run) && rotated.stderr.contains("`a`"),
+        "the run left running is named: {}",
+        rotated.all()
+    );
+
+    hub.start();
+    hub.kill();
+    let killed = live_members(&db);
+    assert_eq!(killed.len(), 1, "{killed:?}");
+    assert!(
+        until(Duration::from_secs(60), || beat_age(
+            &db,
+            killed[0].id.as_str()
+        ) > Duration::from_secs(31))
+        .is_some(),
+        "the heartbeat grows old"
+    );
+    let before = keys_of(&hub);
+    let refused = hub.operator(&["rotate-keys"]);
+    assert_ne!(refused.code, 0, "{}", refused.all());
+    let said = refused.all();
+    assert!(said.contains("storage.database_in_use"), "{said}");
+    assert!(
+        said.contains("`a`") && said.contains("s more must pass"),
+        "{said}"
+    );
+    assert_eq!(keys_of(&hub), before, "nothing was resealed");
+    open_gate(&gate, &ticks);
+}
+
+/// [5.2a3, C95, C106] A node cut off from the database that still
+/// serves: about 40 s after the cut `rotate-keys`, run from beside it
+/// straight at the server, is refused with `storage.database_in_use`,
+/// the node's name and the time left, and declares the node gone; once
+/// the wait of `run_grace = "2m"` has passed since the node's last
+/// heartbeat, it runs. Nothing is resealed before.
+#[test]
+fn rotate_keys_waits_for_a_node_cut_off_and_runs_once_the_wait_has_passed() {
+    let Some(server) = server("rotate_keys_waits_for_a_node_cut_off") else {
+        return;
+    };
+    let db = fresh(server);
+    let proxy = Proxy::start(server);
+    let mut first = named(hub_on(&db, proxy.port, SHORT_GRACE), "a");
+    admin(&mut first);
+    let id = live_members(&db)[0].id.clone();
+    let operator = with_keys_of(named(hub_on(&db, server.port, SHORT_GRACE), "b"), &first);
+    std::fs::create_dir_all(operator.data_dir()).unwrap();
+
+    proxy.set(HOLD);
+    std::thread::sleep(Duration::from_secs(40));
+    assert_eq!(live(&first), 200, "the cut-off node still serves");
+    // Read before the command, which declares the silent node gone and
+    // so deletes its heartbeat.
+    let age = beat_age(&db, id.as_str());
+    let read = Instant::now();
+    let before = keys_of(&first);
+    let refused = operator.operator(&["rotate-keys"]);
+    assert_ne!(refused.code, 0, "{}", refused.all());
+    let said = refused.all();
+    assert!(said.contains("storage.database_in_use"), "{said}");
+    assert!(
+        said.contains("`a`") && said.contains("s more must pass"),
+        "{said}"
+    );
+    assert_eq!(keys_of(&first), before, "nothing was resealed");
+    let rows = members(&db);
+    assert_eq!(rows[0].state, MemberState::Gone, "{rows:?}");
+
+    // The wait: 120 s + 10 s + 30 s after the last heartbeat.
+    let wait = Duration::from_secs(160);
+    std::thread::sleep((wait + Duration::from_secs(1)).saturating_sub(age + read.elapsed()));
+    let rotated = operator.operator(&["rotate-keys"]).ok();
+    assert!(rotated.stdout.contains("Added key"), "{}", rotated.all());
+    assert_eq!(keys_of(&first), before + 1);
+    proxy.set(PASS);
+}
+
 // ---------------------------------------------------------------------
 // A database out of reach.
 
@@ -781,7 +899,7 @@ fn runs_of(db: &TestDatabase, space: &str) -> usize {
 /// the job; `/live` and `/ready` stay `200`. Reconnected before it was
 /// declared gone, it carries on as the same member. (Until piece 5.2a2 a
 /// second Hub took the `hub` lease meanwhile and the first left; a member
-/// is ended by the janitor of piece 5.2a3 or by its successor.)
+/// is ended by the janitor of another member or by its successor.)
 #[test]
 fn a_hub_cut_off_keeps_its_job_writes_nothing_and_carries_on_as_the_same_member() {
     let Some(server) = server("a_hub_cut_off_keeps_its_job") else {
@@ -1081,7 +1199,7 @@ fn a_deployment_under_way_at_a_rejoin_ends_interrupted_and_its_space_deploys_aga
     assert_eq!(under_way[0].node_id, earlier.as_str());
     let deployment = under_way[0].id;
 
-    // Cut off, declared gone as the janitor of piece 5.2a3 will, and
+    // Cut off, declared gone as the janitor of another member does, and
     // reconnected: the Hub rejoins as a new member.
     proxy.set(HOLD);
     std::thread::sleep(Duration::from_secs(40));
@@ -1137,9 +1255,9 @@ fn a_deployment_under_way_at_a_rejoin_ends_interrupted_and_its_space_deploys_aga
 
 /// [5.2a2, C92] A Hub cut off for 40 s, declared gone meanwhile, and
 /// reconnected: it rejoins as a new member, and `/ready` never answers
-/// `503` between the reconnection and its new row being `active`. (The
-/// janitor that declares a silent member gone comes with piece 5.2a3;
-/// the test ends the row as the janitor will.)
+/// `503` between the reconnection and its new row being `active`. (With
+/// one Hub there is no other member whose janitor declares it gone: the
+/// test ends the row as a janitor does.)
 #[test]
 fn a_hub_declared_gone_while_cut_off_rejoins_and_is_ready_throughout() {
     let Some(server) = server("a_hub_declared_gone_while_cut_off") else {
