@@ -472,6 +472,21 @@ fn failures_of(hub: &Hub, id: openseat_types::id::DeploymentId) -> usize {
         .count()
 }
 
+/// How many events `deployment.failed` that name the deployment `id`
+/// the database holds: what every node reads.
+async fn stored_failures_of(hub: &Hub, id: openseat_types::id::DeploymentId) -> usize {
+    use openseat_store::repo::EventRepo;
+    hub.store
+        .list_events(None, None, 1000)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| {
+            event.kind == "deployment.failed" && event.detail["deployment"] == id.to_string()
+        })
+        .count()
+}
+
 /// Whether the log of the deployment `id` ends with its result.
 fn log_ends_with_result(hub: &Hub, id: openseat_types::id::DeploymentId) -> bool {
     matches!(
@@ -782,12 +797,16 @@ fn log_lines(hub: &Hub, id: openseat_types::id::DeploymentId) -> Vec<String> {
 /// [C122(1)] The log's result is written last. When the event
 /// `deployment.failed` of a cut deployment is recorded, the log has the
 /// line that begins the end and no result yet. A start that is cut
-/// between the two leaves a log that ends with that line; the next start
-/// writes the event a second time, and its detail says `written_late`.
-/// The first event does not say so.
+/// between the two leaves a log that ends with that line. [C125(2)] The
+/// next start asks the database, finds the event stored, and writes
+/// only the log's result: no second event. Where the event is not in
+/// the database, because the first start was cut before it was stored,
+/// the next start writes it, and its detail says `written_late`. The
+/// first event does not say so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_event_of_an_end_is_written_before_the_log_s_result_and_a_repeat_says_it_is_late() {
+async fn the_event_of_an_end_is_written_before_the_log_s_result_and_a_repeat_writes_no_second() {
     use openseat_deploy::deploy_log::END_BEGUN;
+    use openseat_store::repo::EventRepo;
     use std::sync::{Arc, Mutex};
     let hub = Hub::new().await;
     let (next, id) = cut_and_joined(&hub).await;
@@ -826,20 +845,36 @@ async fn the_event_of_an_end_is_written_before_the_log_s_result_and_a_repeat_say
         .unwrap();
     assert!(begun + 1 < lines.len());
     std::fs::write(&path, lines[..=begun].join("\n") + "\n").unwrap();
+    let cut = lines[..=begun].join("\n") + "\n";
     let third = started_after(&hub, "node-1-third", "node-1-again").await;
     assert_eq!(third.deployer.recover().await.unwrap().ends, vec![id]);
-    assert_eq!(failures_of(&third, id), 1);
-    let second = third.events.last("deployment.failed").unwrap();
-    assert_eq!(second.detail["written_late"], true, "{second:?}");
+    assert_eq!(failures_of(&third, id), 0, "a second event");
+    assert_eq!(stored_failures_of(&third, id).await, 1);
     assert!(log_ends_with_result(&third, id));
-    let lines = log_lines(&third, id);
+    assert_eq!(log_lines(&third, id), lines, "only the result is added");
+    assert_eq!(third.deployer.recover().await.unwrap().ends, vec![]);
+
+    // Cut before the event was stored: the log ends with the mark and
+    // the database has no event of this end.
+    std::fs::write(&path, cut).unwrap();
+    third.store.delete_events_before(i64::MAX).await.unwrap();
+    assert_eq!(stored_failures_of(&third, id).await, 0);
+    let fourth = started_after(&hub, "node-1-fourth", "node-1-third").await;
+    assert_eq!(fourth.deployer.recover().await.unwrap().ends, vec![id]);
+    assert_eq!(failures_of(&fourth, id), 1);
+    assert_eq!(stored_failures_of(&fourth, id).await, 1);
+    let second = fourth.events.last("deployment.failed").unwrap();
+    assert_eq!(second.detail["written_late"], true, "{second:?}");
+    assert!(log_ends_with_result(&fourth, id));
+    let lines = log_lines(&fourth, id);
     assert_eq!(
         lines.iter().filter(|line| line.contains(END_BEGUN)).count(),
         1,
         "{lines:?}"
     );
-    assert_eq!(third.deployer.recover().await.unwrap().ends, vec![]);
-    assert_eq!(failures_of(&third, id), 1);
+    assert_eq!(fourth.deployer.recover().await.unwrap().ends, vec![]);
+    assert_eq!(failures_of(&fourth, id), 1);
+    assert_eq!(stored_failures_of(&fourth, id).await, 1);
 }
 
 /// [C122(3)] A last record written by half is no result. The Hub was
@@ -868,7 +903,10 @@ async fn a_log_whose_last_record_is_half_written_gets_its_end_on_lines_of_its_ow
     assert_eq!(failures_of(&next, id), 1);
     let lines = log_lines(&next, id);
     assert_eq!(lines[whole], half, "the half record is left as it was");
-    assert!(lines[whole + 1].contains(END_BEGUN), "{lines:?}");
+    // The failed phase, then the mark (C127(3)), then the result.
+    assert!(lines[whole + 1].contains("\"failed\""), "{lines:?}");
+    assert!(lines[whole + 2].contains(END_BEGUN), "{lines:?}");
+    assert_eq!(lines.len(), whole + 4, "{lines:?}");
     for line in &lines[whole + 1..] {
         assert!(
             serde_json::from_str::<serde_json::Value>(line).is_ok(),
@@ -887,13 +925,14 @@ async fn a_log_whose_last_record_is_half_written_gets_its_end_on_lines_of_its_ow
     assert_eq!(failures_of(&next, id), 1);
 }
 
-/// [C122(2), C122(3)] The log opens and its write fails, as on a full
-/// file system. The event is written, the end is not counted as
-/// written, and the same start writes no second event: neither the
-/// recovery after the join's list nor a second recovery. The next start,
-/// whose log takes the write, writes the end.
+/// [C122(2), C127(3)] The log opens and its write fails, as on a full
+/// file system. The mark is not written, so no event is written either
+/// and the end is not counted as written; the same start does not try
+/// it again, neither by the recovery after the join's list nor by a
+/// second recovery. The next start, whose log takes the write, writes
+/// the end, and its event does not say that it is late: it is the first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_end_whose_result_the_log_does_not_take_is_not_written_and_is_tried_once_a_start() {
+async fn an_end_whose_mark_the_log_does_not_take_writes_no_event_and_is_tried_once_a_start() {
     use openseat_store::model::EndedDeployment;
     let hub = Hub::new().await;
     let (next, id) = cut_and_joined(&hub).await;
@@ -908,22 +947,141 @@ async fn an_end_whose_result_the_log_does_not_take_is_not_written_and_is_tried_o
         was: DeploymentState::Restoring,
     }];
     assert_eq!(next.deployer.write_ends(&ended).await, vec![]);
-    assert_eq!(failures_of(&next, id), 1, "the event is written first");
+    assert_eq!(failures_of(&next, id), 0, "no event without the mark");
     assert!(!log_ends_with_result(&next, id));
     // The log's own file would take the write now; this start has
-    // written the event and does not write it again.
+    // tried the end and does not try it again.
     let report = next.deployer.recover().await.unwrap();
     assert_eq!(report.ends, vec![]);
     assert_eq!(next.deployer.write_ends(&ended).await, vec![]);
     assert_eq!(next.deployer.recover().await.unwrap().ends, vec![]);
-    assert_eq!(failures_of(&next, id), 1);
+    assert_eq!(failures_of(&next, id), 0);
     assert!(!log_ends_with_result(&next, id));
 
     // The next start writes the end.
     let third = started_after(&hub, "node-1-third", "node-1-again").await;
     assert_eq!(third.deployer.recover().await.unwrap().ends, vec![id]);
     assert_eq!(failures_of(&third, id), 1);
+    let event = third.events.last("deployment.failed").unwrap();
+    assert!(event.detail.get("written_late").is_none(), "{event:?}");
     assert!(log_ends_with_result(&third, id));
+}
+
+/// [C122(2)] The log takes the failed phase and the mark, and then no
+/// write, as a file system that fills up. The event is written, the end
+/// is not counted as written, and the same start writes no second
+/// event. The next start finds the log on its mark and the event in the
+/// database (C125(2)): it writes the result and no second event, and
+/// the log has one failed phase and one mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_end_whose_result_the_log_does_not_take_is_not_written_and_is_tried_once_a_start() {
+    use openseat_deploy::deploy_log::END_BEGUN;
+    use openseat_store::model::EndedDeployment;
+    let hub = Hub::new().await;
+    let (next, id) = cut_and_joined(&hub).await;
+    next.deployer.logs().open(id).await.unwrap().refuse_after(2);
+    let ended = vec![EndedDeployment {
+        id,
+        was: DeploymentState::Restoring,
+    }];
+    assert_eq!(next.deployer.write_ends(&ended).await, vec![]);
+    assert_eq!(failures_of(&next, id), 1, "the event is written first");
+    assert!(!log_ends_with_result(&next, id));
+    let lines = log_lines(&next, id);
+    assert!(lines.last().unwrap().contains(END_BEGUN), "{lines:?}");
+    assert!(
+        lines[lines.len() - 2].contains("\"failed\""),
+        "the failed phase is not before the mark: {lines:?}"
+    );
+    let report = next.deployer.recover().await.unwrap();
+    assert_eq!(report.ends, vec![]);
+    assert_eq!(next.deployer.write_ends(&ended).await, vec![]);
+    assert_eq!(failures_of(&next, id), 1);
+
+    let third = started_after(&hub, "node-1-third", "node-1-again").await;
+    assert_eq!(third.deployer.recover().await.unwrap().ends, vec![id]);
+    assert_eq!(failures_of(&third, id), 0, "a second event");
+    assert_eq!(stored_failures_of(&third, id).await, 1);
+    assert!(log_ends_with_result(&third, id));
+    // The repeat names the phase that the first try wrote.
+    let error = third.deployer.logs().result(id).unwrap().error.unwrap();
+    assert_eq!(error.code, ErrorCode::DeployInterrupted);
+    assert_eq!(error.phase, Some(Phase::Restore));
+    let now = log_lines(&third, id);
+    assert_eq!(now.len(), lines.len() + 1, "only the result is added");
+    assert_eq!(
+        now.iter().filter(|line| line.contains(END_BEGUN)).count(),
+        1
+    );
+}
+
+/// A deployment of the space `sales` cut while it restores, with its
+/// row left unfinished, and the next Hub process on the same host: its
+/// recovery ends the row itself.
+async fn cut_and_started(hub: &Hub) -> (Hub, openseat_types::id::DeploymentId) {
+    let (space, _first) = deployed(hub, "sales").await;
+    hub.backend.hold_prepare(true);
+    let builds = hub.backend.prepares_begun();
+    let project = project("sales", "");
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_V2)).await;
+    hub.until_state(begun.id, DeploymentState::Restoring).await;
+    hub.until("the build to begin", || async {
+        hub.backend.prepares_begun() > builds
+    })
+    .await;
+    (Hub::on(hub.host.clone(), config()), begun.id)
+}
+
+/// [C127(1)] The recovery ends a row itself, and the log takes the mark
+/// and not the result. That end is remembered as tried: the search for
+/// owed ends, later in the same recovery, finds the log on its mark and
+/// does not try the end a second time. One start writes one event,
+/// whatever the disk. The next start writes the result, and no event:
+/// the database has it (C125(2)).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_end_the_recovery_wrote_itself_without_its_result_gets_one_event_in_that_start() {
+    let hub = Hub::new().await;
+    let (next, id) = cut_and_started(&hub).await;
+    // The failed phase, the mark, and then no more.
+    next.deployer.logs().open(id).await.unwrap().refuse_after(2);
+    let report = next.deployer.recover().await.unwrap();
+    assert_eq!(report.deployments, vec![id]);
+    assert_eq!(report.ends, vec![], "the end was tried twice in one start");
+    assert_eq!(failures_of(&next, id), 1);
+    assert!(!log_ends_with_result(&next, id));
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![]);
+    assert_eq!(failures_of(&next, id), 1);
+
+    let third = Hub::on(hub.host.clone(), config());
+    assert_eq!(third.deployer.recover().await.unwrap().ends, vec![id]);
+    assert_eq!(failures_of(&third, id), 0, "a second event");
+    assert_eq!(stored_failures_of(&third, id).await, 1);
+    assert!(log_ends_with_result(&third, id));
+}
+
+/// [C127(2)] An event that was dropped leaves the end unwritten. The
+/// flush after the event says that an event was dropped: the result is
+/// not written, the log stays on its mark, and the next start writes
+/// the end, with an event that says it is late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_end_whose_event_was_dropped_stays_on_its_mark_and_the_next_start_writes_it() {
+    use openseat_deploy::deploy_log::END_BEGUN;
+    let hub = Hub::new().await;
+    let (next, id) = cut_and_joined(&hub).await;
+    next.events.drop_at_next_flush();
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![]);
+    assert!(!log_ends_with_result(&next, id), "the result was written");
+    let lines = log_lines(&next, id);
+    assert!(lines.last().unwrap().contains(END_BEGUN), "{lines:?}");
+    // Not again in this start.
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![]);
+
+    let third = started_after(&hub, "node-1-third", "node-1-again").await;
+    assert_eq!(third.deployer.recover().await.unwrap().ends, vec![id]);
+    let event = third.events.last("deployment.failed").unwrap();
+    assert_eq!(event.detail["written_late"], true, "{event:?}");
+    assert!(log_ends_with_result(&third, id));
+    assert_eq!(log_lines(&third, id).len(), lines.len() + 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

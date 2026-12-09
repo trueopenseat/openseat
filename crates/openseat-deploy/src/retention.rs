@@ -492,6 +492,13 @@ impl<S: Store + 'static> Deployer<S> {
     /// applies version, bundle and environment retention. A part that
     /// fails is reported and does not stop the others.
     ///
+    /// For tests: while the guard is held, a clean-up waits between its
+    /// parts on the database's own tables and its parts on the spaces.
+    #[doc(hidden)]
+    pub async fn hold_retention(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.retention_gate.lock().await
+    }
+
     /// Only the holder of the lease `retention` cleans the database and
     /// the data directory, and its writes are made under the lease
     /// (stage 5, C5). The lease is renewed beside the clean-up, which
@@ -587,6 +594,8 @@ impl<S: Store + 'static> Deployer<S> {
                 .await
         );
 
+        // Where a test keeps the clean-up between two parts.
+        drop(inner.retention_gate.lock().await);
         if !renewed.alive() {
             report.stopped = true;
             return;

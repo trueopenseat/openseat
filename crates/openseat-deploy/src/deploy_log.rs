@@ -175,6 +175,9 @@ struct LiveState {
     tail: VecDeque<String>,
     /// Whether the result was asked for, and whether it was written.
     finished: Option<bool>,
+    /// For tests: how many more records the file takes before every
+    /// write is refused, as when a file system fills up.
+    takes: Option<u64>,
 }
 
 struct Live {
@@ -231,6 +234,7 @@ impl DeployLogs {
                 lines: 0,
                 tail: VecDeque::new(),
                 finished: None,
+                takes: None,
             }),
             tx,
         });
@@ -276,6 +280,7 @@ impl DeployLogs {
                 lines,
                 tail: VecDeque::new(),
                 finished: None,
+                takes: None,
             }),
             tx,
         });
@@ -648,7 +653,9 @@ pub(crate) fn ends_with_result(path: &Path) -> bool {
 /// The line that the Hub writes into the log of a deployment before it
 /// writes the end that what drove the deployment did not write (stage 5,
 /// C122(1)). A log that ends with it names an end that was begun and
-/// cut before its result: the event may be written already.
+/// cut before its result: the event may be written already. It is
+/// written by [`DeployLog::end_begun`], and nothing but the result is
+/// written after it (C127(3)).
 pub const END_BEGUN: &str =
     "what drove this deployment stopped before its end; the Hub writes the end now";
 
@@ -679,9 +686,13 @@ pub(crate) fn end_of(path: &Path) -> LogEnd {
     }
 }
 
-/// The phase that the log at `path` says began last and did not end:
-/// the phase a deployment was in when it was cut. `None` where the last
-/// phase ended, or none began. The whole file is read. Blocking work.
+/// The phase that the log at `path` says began last and did not
+/// succeed: the phase a deployment was in when it was cut. A phase that
+/// began and did not end is one; so is a phase that failed, which is
+/// what the Hub writes before the line [`END_BEGUN`], so that an end
+/// written again names the same phase (stage 5, C127(3)). `None` where
+/// the last phase succeeded, or none began. The whole file is read.
+/// Blocking work.
 pub(crate) fn phase_cut(path: &Path) -> Option<Phase> {
     let path = path.to_owned();
     guarded(move || read_file(&path, 0))
@@ -692,7 +703,7 @@ pub(crate) fn phase_cut(path: &Path) -> Option<Phase> {
             DeploymentLogEvent::Phase(phase) => Some(phase),
             _ => None,
         })
-        .filter(|phase| phase.status == PhaseStatus::Started)
+        .filter(|phase| phase.status != PhaseStatus::Succeeded)
         .map(|phase| phase.name)
 }
 
@@ -715,6 +726,14 @@ impl DeployLog {
             event: frame.event,
             data: serde_json::from_str(&frame.data).unwrap_or(serde_json::Value::Null),
         };
+        let refused = match &mut state.takes {
+            Some(0) => true,
+            Some(left) => {
+                *left -= 1;
+                false
+            }
+            None => false,
+        };
         // A log that cannot be written must not stop the deployment.
         // One guarded call for a line (C74). The log's own lock is held
         // meanwhile, which keeps the lines in the order of their ids;
@@ -722,7 +741,8 @@ impl DeployLog {
         // after the limit of one call, and the file is left alone for a
         // while.
         let mut written = false;
-        if let Ok(mut line) = serde_json::to_vec(&stored)
+        if !refused
+            && let Ok(mut line) = serde_json::to_vec(&stored)
             && state
                 .unanswered
                 .is_none_or(|at| at.elapsed() >= WRITE_PAUSE)
@@ -811,6 +831,37 @@ impl DeployLog {
     /// A line the Hub writes itself.
     pub fn hub(&self, text: &str) {
         self.line(LogStream::Hub, text);
+    }
+
+    /// The line [`END_BEGUN`]: the Hub begins to write the end that what
+    /// drove the deployment did not write. Whether it is in the file now
+    /// and the file was synced (stage 5, C127(3)): the event of the end
+    /// is written only after it, so a mark that is not on the disk would
+    /// let a later start write the event again without saying that it is
+    /// late. It is written also into a log that is at its cap of lines.
+    pub fn end_begun(&self) -> bool {
+        let mut state = self.state();
+        if state.finished.is_some() {
+            return false;
+        }
+        state.lines = state.lines.saturating_add(1);
+        self.write(
+            &mut state,
+            DeploymentLogEvent::Line(LineEvent {
+                stream: LogStream::Hub,
+                text: END_BEGUN.to_owned(),
+            }),
+        ) && {
+            let file = state.file.clone();
+            shared_files::call_blocking(move || file.file().sync_all()).is_ok()
+        }
+    }
+
+    /// For tests: the file takes `records` more records and refuses
+    /// every write after them, as a file system that fills up.
+    #[doc(hidden)]
+    pub fn refuse_after(&self, records: u64) {
+        self.state().takes = Some(records);
     }
 
     /// The latest lines of output that are not the Hub's own, and forgets
@@ -1402,12 +1453,63 @@ mod tests {
         let id = DeploymentId::new();
         let log = logs.open(id).await.unwrap();
         assert_eq!(end_of(&logs.path(id)), LogEnd::Open);
-        log.hub(END_BEGUN);
+        assert!(log.end_begun());
         assert_eq!(end_of(&logs.path(id)), LogEnd::Begun);
         log.line(LogStream::Stdout, END_BEGUN);
         assert_eq!(end_of(&logs.path(id)), LogEnd::Open, "not the Hub's line");
         log.hub(END_BEGUN);
         log.hub("more");
         assert_eq!(end_of(&logs.path(id)), LogEnd::Open);
+    }
+
+    /// [C127(3)] The mark is written also into a log that is at its cap
+    /// of lines, where every other line is left out; and writing it
+    /// says whether it is in the file.
+    #[tokio::test]
+    async fn the_mark_of_an_end_is_written_into_a_full_log_and_says_whether_it_is_written() {
+        let (_dir, logs) = logs();
+        let id = DeploymentId::new();
+        let log = logs.open(id).await.unwrap();
+        for _ in 0..MAX_LINES {
+            log.line(LogStream::Stdout, "x");
+        }
+        log.hub("left out");
+        log.hub("left out too");
+        let before = count_file(&logs.path(id)).0;
+        log.hub(END_BEGUN);
+        assert_eq!(count_file(&logs.path(id)).0, before, "a line is left out");
+        assert_eq!(end_of(&logs.path(id)), LogEnd::Open);
+        assert!(log.end_begun());
+        assert_eq!(end_of(&logs.path(id)), LogEnd::Begun);
+
+        // A file that takes no write: the mark is not written.
+        let full = DeploymentId::new();
+        let file = OpenOptions::new().append(true).open("/dev/full").unwrap();
+        logs.open_on(full, file);
+        assert!(!logs.open(full).await.unwrap().end_begun());
+        // A file that takes one more record, and then none.
+        let filling = DeploymentId::new();
+        let log = logs.open(filling).await.unwrap();
+        log.refuse_after(1);
+        assert!(log.end_begun());
+        assert!(!log.result(DeploymentState::Failed, None));
+        assert_eq!(end_of(&logs.path(filling)), LogEnd::Begun);
+    }
+
+    /// [C127(3)] The phase that failed is written before the mark, and
+    /// a log that ends so still names the phase that was cut.
+    #[tokio::test]
+    async fn a_phase_that_failed_before_the_mark_is_the_phase_that_was_cut() {
+        let (_dir, logs) = logs();
+        let id = DeploymentId::new();
+        let log = logs.open(id).await.unwrap();
+        log.phase(Phase::Plan, PhaseStatus::Started, None);
+        log.phase(Phase::Plan, PhaseStatus::Succeeded, Some(1));
+        assert_eq!(phase_cut(&logs.path(id)), None);
+        log.phase(Phase::Restore, PhaseStatus::Started, None);
+        assert_eq!(phase_cut(&logs.path(id)), Some(Phase::Restore));
+        log.phase(Phase::Restore, PhaseStatus::Failed, None);
+        assert!(log.end_begun());
+        assert_eq!(phase_cut(&logs.path(id)), Some(Phase::Restore));
     }
 }

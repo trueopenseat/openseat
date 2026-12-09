@@ -19,6 +19,11 @@ list is empty. Decision rows (C…) are in the specification repository,
     suites on a real Podman were not run here. The preparation that a
     move's deployment asks for at its activation passes the rule too
     and has no test of its own.
+    The C161 round, which answers the review of the C160 round (a path
+    after `://` of any scheme when a `/` follows, and after a written
+    `\n`, `\t` or `\r`), is built; its review is not yet made. Left by
+    C161: `~name/`, a path glued to a character of a name, the tail of
+    a path after a space, the keys of an error's detail, `file://host/`.
     Left by C159(4): a kept output waiting without a line in the run's
     log; a late record by a Hub that lost its lease (to be read with
     5.2d1); an older Hub reading a record with a tree limit; the build
@@ -37,7 +42,11 @@ list is empty. Decision rows (C…) are in the specification repository,
     round are reviewed. The C121 round, which answers the review of the
     C120 round, is reviewed. The C122 round, which answers that review
     (the log's result written last, a result that could not be written
-    is no result), is built; its review is not yet made. Left: a Hub
+    is no result), is reviewed. The C127 round, which answers that
+    review (the recovery's own ends remember a refused result, a
+    dropped event leaves the end unwritten, the mark is checked,
+    synced and written past the cap), is built with the C125 round;
+    its review is not yet made. Left: a Hub
     whose rejoin is refused still stops its instances, also in a build
     that admits one member; a deployment that was cut
     before its log had a file gets the rest of its end only from the
@@ -52,11 +61,45 @@ list is empty. Decision rows (C…) are in the specification repository,
     for the member's lock (`/run/openseat-test-lock`) was not run on a
     host with systemd here.
 *   Piece 5.2a3 (the janitor, retention under its lease, the commands
-    that need the database alone) is built; its review is not yet made.
+    that need the database alone) is built and reviewed. The C125
+    round, which answers that review (the janitor's own heartbeats
+    judged by the time they cover; one writer for the end of a
+    deployment, which asks the database; the tests the review named),
+    is built; its review is not yet made.
     The take-back at a start (C100) calls the deployer's
     `take_back_member`, which moves nothing until piece 5.2d1. The
     janitor ends a member and fails its deployments; the runs of an
     ended member are left as they are until piece 5.2d1.
+    Left by the C125 round:
+    *   A Hub that is cut off and still runs writes the end of its own
+        deployment when its task ends, with an event of its own. When
+        the janitor of another node wrote that end before, the
+        deployment has two events `deployment.failed`, and with a
+        shared log two results. Only an end written by the one writer
+        (`write_end`, the recovery, the janitor) has the id that makes
+        it one.
+    *   The event of an end written by that writer has an id made from
+        the time the row was ended. It stands at that time in the list
+        of events. A client that follows a space's events and has
+        read past that time does not get it from the follow; the list
+        has it.
+    *   A deployment that a cleaning recorded as succeeded, because
+        its version was active, gets its late end from its node's next
+        start only, and only when its log has a file.
+    *   An end that a Hub of an earlier build wrote has an event with
+        another id. Where its log is not on the janitor's node, the
+        janitor of this build writes a second event for it while the
+        ended member's row is kept (a day).
+    *   The log line at a start still says "taken back"; the documents
+        say that nothing is moved.
+    *   Of two flushes of the event queue at one time, one is told of
+        a dropped event; the other may be answered that nothing was
+        dropped.
+    *   What C125(5) names: a command during a database slow for every
+        node declares every member (Q83); retention's grace for a
+        bundle uploaded again is one node's memory (with 5.2b2); one
+        missed renewal restarts the count of the second wait; 5.2d1
+        acts before a row is removed in a pass.
 *   The Hub joins its database as a member, holds the lock in its runtime
     directory, sends a heartbeat on PostgreSQL and rejoins after it was
     declared gone. It admits one member: several at once need the feature
@@ -144,6 +187,7 @@ list is empty. Decision rows (C…) are in the specification repository,
 
 ## Reviews not yet made
 
-*   The C122 round of piece 5.2a2 (stage 5).
-*   The C160 round (stage 4).
+*   The C125 round of piece 5.2a3 and the C127 round of piece 5.2a2
+    (stage 5), built together.
+*   The C161 round (stage 4).
 *   Round 5.2b1a of piece 5.2b1.

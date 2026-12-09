@@ -212,6 +212,10 @@ pub(crate) struct Inner<S> {
     /// clean-up deletes a space without a type (stage 3b). Never taken
     /// before a space's gate.
     pub(crate) holding: tokio::sync::Mutex<()>,
+    /// Taken and given back by the clean-up between two of its parts
+    /// (stage 5, C125(3)). A test holds it to keep a clean-up between
+    /// them; nothing else takes it.
+    pub(crate) retention_gate: tokio::sync::Mutex<()>,
     /// The held archives that deployments waiting for their space's lock
     /// name, with how many wait for each (stage 3b).
     pub(crate) claimed: foreign::Counts<openseat_types::id::ForeignBundleId>,
@@ -418,6 +422,7 @@ impl<S: Store + 'static> Deployer<S> {
                 converters: Mutex::new(Vec::new()),
                 start_gate: std::sync::OnceLock::new(),
                 holding: tokio::sync::Mutex::new(()),
+                retention_gate: tokio::sync::Mutex::new(()),
                 claimed: foreign::Counts::default(),
                 held_uploads: foreign::Counts::default(),
                 rebuilds: rebuild::Rebuilds::default(),

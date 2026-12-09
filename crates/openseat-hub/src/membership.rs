@@ -34,7 +34,7 @@ use openseat_store::{DatabaseKind, Follow, HeldMember, HubStore, MemberHold, lea
 use openseat_types::ErrorCode;
 use openseat_types::config::HubConfig;
 use openseat_types::paths::Layout;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::{Read, Seek, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -65,10 +65,6 @@ pub const NAME_WAIT: Duration = Duration::from_secs(45);
 /// answer; and how long a member that joined, at a start or at a rejoin,
 /// keeps asking to become active (C120(2)).
 const REJOIN_PATIENCE: Duration = Duration::from_secs(3600);
-/// The fewest heartbeats the rule of the janitor looks back on. It looks
-/// back on as many as cover `cluster.node_timeout`
-/// ([`openseat_deploy::janitor::beats_needed`], C118(1)).
-pub const BEATS_REMEMBERED: usize = openseat_deploy::janitor::FEWEST_BEATS;
 /// How often a rejoin makes the checks of the shared directory again
 /// while the directory does not answer (C123(2)).
 const CHECK_AGAIN: Duration = Duration::from_secs(5);
@@ -581,13 +577,6 @@ pub struct RejoinSteps {
     pub refused: Box<dyn Fn() -> Step + Send + Sync>,
 }
 
-/// One heartbeat, as the membership remembers it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BeatSeen {
-    /// Whether it was answered within its timeout.
-    on_time: bool,
-}
-
 /// This process as a member (C96): the hold of its row, the heartbeat,
 /// and the handle that the rest of the Hub writes through.
 pub struct Membership {
@@ -618,7 +607,9 @@ pub struct Membership {
     lost: watch::Sender<bool>,
     why_lost: Mutex<Option<Refusal>>,
     published: Mutex<Option<String>>,
-    beats: Mutex<VecDeque<BeatSeen>>,
+    /// The node's own heartbeats that were written one after the other
+    /// (C125(1)).
+    beats: Mutex<openseat_deploy::janitor::OwnBeats>,
     steps: std::sync::OnceLock<RejoinSteps>,
     /// The row this start succeeded, and the rows it takes back from.
     succeeded: Mutex<Option<NodeId>>,
@@ -734,7 +725,7 @@ impl Membership {
             lost: watch::channel(false).0,
             why_lost: Mutex::new(None),
             published: Mutex::new(None),
-            beats: Mutex::new(VecDeque::new()),
+            beats: Mutex::new(openseat_deploy::janitor::OwnBeats::default()),
             steps: std::sync::OnceLock::new(),
             succeeded: Mutex::new(None),
             joined_as: Mutex::new(None),
@@ -1150,18 +1141,13 @@ impl Membership {
         )
     }
 
-    /// Whether the last heartbeats were each answered within their
-    /// timeout, as many as cover `cluster.node_timeout` and six at least:
-    /// what the janitor needs before it judges another node (C4,
-    /// C118(1)).
+    /// Whether this node's own heartbeats cover `cluster.node_timeout`
+    /// now: they were written one after the other, no two further apart
+    /// than two beats, over the node timeout and up to now. It is what
+    /// the janitor needs before it judges another node (C4, C118(1),
+    /// C125(1)).
     pub fn beats_on_time(&self) -> bool {
-        let beats = locked(&self.beats);
-        beats.len() >= self.beats_needed() && beats.iter().all(|beat| beat.on_time)
-    }
-
-    /// How many heartbeats the rule of the janitor looks back on.
-    fn beats_needed(&self) -> usize {
-        openseat_deploy::janitor::beats_needed(self.node_timeout).max(BEATS_REMEMBERED)
+        locked(&self.beats).cover(lease_clock(), self.node_timeout)
     }
 
     /// What the next heartbeats publish, in place of the state of the
@@ -1188,15 +1174,6 @@ impl Membership {
         std::mem::take(&mut *locked(&self.ended))
     }
 
-    fn remember(&self, on_time: bool) {
-        let needed = self.beats_needed();
-        let mut beats = locked(&self.beats);
-        while beats.len() >= needed {
-            beats.pop_front();
-        }
-        beats.push_back(BeatSeen { on_time });
-    }
-
     /// One heartbeat. Whether it succeeded.
     async fn beat(self: &Arc<Self>) -> bool {
         // From memory: a heartbeat touches nothing on the data directory
@@ -1214,12 +1191,16 @@ impl Membership {
             if matches!(answer, Ok(Beaten::Is(..))) {
                 self.beat_sent_at
                     .store(ms(hold.beat_sent_at()), Ordering::SeqCst);
+                // When it was sent, not that it was answered: the
+                // janitor asks what time its heartbeats cover (C125(1)).
+                locked(&self.beats).written(hold.beat_sent_at());
+            } else {
+                locked(&self.beats).clear();
             }
             answer
         };
         match answer {
             Ok(Beaten::Is(state, _)) => {
-                self.remember(true);
                 self.failing.store(false, Ordering::SeqCst);
                 // `joining` becomes `active` by the activation alone.
                 if state == MemberState::Draining && *self.state.borrow() != state {
@@ -1235,7 +1216,6 @@ impl Membership {
                 true
             }
             Ok(Beaten::Gone) => {
-                self.remember(true);
                 // The rejoin runs in a task of its own (C120(2)): this
                 // task goes on and sends the heartbeat of the new member
                 // while the rejoin waits to become active. A rejoin that
@@ -1258,7 +1238,6 @@ impl Membership {
                 true
             }
             Err(e) => {
-                self.remember(false);
                 let age = self.age();
                 let first = !self.failing.swap(true, Ordering::SeqCst);
                 if !was_late && age > STOP_WORK_AFTER {
