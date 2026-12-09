@@ -189,6 +189,9 @@ struct LiveState {
     writing: bool,
     /// Whether a task was started to write and has not begun.
     started: bool,
+    /// Whether the writer was closed while events waited: it is
+    /// forgotten once they are written.
+    closed: bool,
 }
 
 /// How far the writing of a log has come.
@@ -213,10 +216,15 @@ struct Live {
     /// the data directory answers late cannot land after a later one.
     held: Arc<AtomicBool>,
     progress: watch::Sender<Progress>,
+    /// The open logs that this one is among, and under which id.
+    home: std::sync::Weak<Lives>,
+    id: DeploymentId,
 }
 
+type Lives = Mutex<HashMap<DeploymentId, Arc<Live>>>;
+
 impl Live {
-    fn new(file: File, last_id: u64, lines: u64) -> Arc<Live> {
+    fn new(home: &Arc<Lives>, id: DeploymentId, file: File, last_id: u64, lines: u64) -> Arc<Live> {
         let (tx, _) = broadcast::channel(1024);
         let (progress, _) = watch::channel(Progress {
             done: last_id,
@@ -235,22 +243,45 @@ impl Live {
                 left_out: 0,
                 writing: false,
                 started: false,
+                closed: false,
             }),
             tx,
             held: Arc::new(AtomicBool::new(false)),
             progress,
+            home: Arc::downgrade(home),
+            id,
         })
     }
 
     fn state(&self) -> MutexGuard<'_, LiveState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// Forgets this writer if it was closed and has nothing left to
+    /// write. Called with no lock held.
+    fn forget_if_closed(self: &Arc<Live>) {
+        {
+            let state = self.state();
+            if !state.closed || !state.queue.is_empty() || state.writing {
+                return;
+            }
+        }
+        if let Some(home) = self.home.upgrade() {
+            let mut lives = home.lock().unwrap_or_else(|e| e.into_inner());
+            if lives
+                .get(&self.id)
+                .is_some_and(|live| Arc::ptr_eq(live, self))
+            {
+                lives.remove(&self.id);
+            }
+        }
+    }
 }
 
 /// The logs of all deployments.
 pub struct DeployLogs {
     dir: PathBuf,
-    live: Mutex<HashMap<DeploymentId, Arc<Live>>>,
+    live: Arc<Lives>,
     /// The deployments whose end this process tried to write and whose
     /// log did not take the result (stage 5, C122(2)).
     unended: Mutex<HashSet<DeploymentId>>,
@@ -263,7 +294,7 @@ impl DeployLogs {
     pub fn new(layout: &Layout) -> Self {
         Self {
             dir: layout.deployment_logs(),
-            live: Mutex::new(HashMap::new()),
+            live: Arc::new(Mutex::new(HashMap::new())),
             unended: Mutex::new(HashSet::new()),
             unread: Mutex::new(HashSet::new()),
         }
@@ -322,7 +353,8 @@ impl DeployLogs {
     /// stands for a full file system.
     #[doc(hidden)]
     pub fn open_on(&self, deployment: DeploymentId, file: File) {
-        self.lives().insert(deployment, Live::new(file, 0, 0));
+        self.lives()
+            .insert(deployment, Live::new(&self.live, deployment, file, 0, 0));
     }
 
     /// The file of a deployment's log.
@@ -342,10 +374,22 @@ impl DeployLogs {
     /// after a crash in the middle of a write, gets one first, so that the
     /// next event is not joined to the partial line.
     pub async fn open(&self, deployment: DeploymentId) -> Result<DeployLog> {
-        if let Some(live) = self.lives().get(&deployment) {
-            return Ok(DeployLog {
-                live: Arc::clone(live),
-            });
+        let open = self.lives().get(&deployment).cloned();
+        if let Some(live) = open {
+            if !live.state().closed {
+                return Ok(DeployLog { live });
+            }
+            // Closed with events still to write: they are written
+            // first, so that the ids of the file are read whole.
+            self.settle(deployment).await;
+            live.forget_if_closed();
+            let mut lives = self.lives();
+            if lives
+                .get(&deployment)
+                .is_some_and(|now| Arc::ptr_eq(now, &live))
+            {
+                lives.remove(&deployment);
+            }
         }
         let dir = self.dir.clone();
         let path = self.path(deployment);
@@ -355,19 +399,23 @@ impl DeployLogs {
             shared_files::long(move || Ok(reopen(&dir, &path)))
                 .await
                 .map_err(|e| io_error("cannot open the deployment log", &e))??;
-        let live = Live::new(file, last_id, lines);
+        let live = Live::new(&self.live, deployment, file, last_id, lines);
         // Another caller may have opened it while the file was read: the
         // first one is kept.
         let live = Arc::clone(self.lives().entry(deployment).or_insert(live));
         Ok(DeployLog { live })
     }
 
-    /// Forgets a finished deployment's writer. Its file stays. What the
-    /// writer was given is written first; after the result, which is
-    /// awaited, that is nothing.
+    /// Forgets a finished deployment's writer. Its file stays. A writer
+    /// that still has events to write, which after the awaited result
+    /// it has not, is forgotten once they are written: nobody waits
+    /// here.
     pub fn close(&self, deployment: DeploymentId) {
-        self.settle_blocking(deployment);
-        self.lives().remove(&deployment);
+        let Some(live) = self.lives().get(&deployment).cloned() else {
+            return;
+        };
+        live.state().closed = true;
+        live.forget_if_closed();
     }
 
     /// The writer of a deployment whose log is open, and the id of the
@@ -1031,6 +1079,7 @@ async fn drain(live: Arc<Live>) {
             && shared_files::call(write_work(&live, &batch)).await.is_ok();
         end_batch(&live, batch, written);
     }
+    live.forget_if_closed();
 }
 
 /// [`drain`] in the caller's thread, for code that is not a task.
@@ -1046,6 +1095,7 @@ fn drain_blocking(live: &Arc<Live>) {
             && shared_files::call_blocking(write_work(live, &batch)).is_ok();
         end_batch(live, batch, written);
     }
+    live.forget_if_closed();
 }
 
 impl DeployLog {
@@ -1638,6 +1688,7 @@ mod tests {
         let (dir, logs) = logs();
         let id = DeploymentId::new();
         let log = long_log(&logs, id, 300).await;
+        logs.settle(id).await;
         logs.close(id);
         drop(log);
         // Damage: a line that is not a record in the middle, and a line
@@ -1745,6 +1796,7 @@ mod tests {
         let id = DeploymentId::new();
         let log = logs.open(id).await.unwrap();
         log.hub("one");
+        logs.settle(id).await;
         logs.close(id);
         drop(log);
         // As after a crash in the middle of a write.

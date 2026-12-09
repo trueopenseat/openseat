@@ -10211,7 +10211,10 @@ only change of behaviour is the refusal below.
      before what follows; the line that begins an end uses it.
   6. A line that comes while more than 8 MiB of lines wait to be
      written is left out, and the log says how many were.
-  7. For tasks: `DeployLogs::tail_of`, `result_of`, `lacks_result` and
+  7. `DeployLogs::close` waits for nothing. A writer that still has
+     events to write is forgotten once they are written, and a log
+     that is opened again meanwhile waits for them first.
+  8. For tasks: `DeployLogs::tail_of`, `result_of`, `lacks_result` and
      `Deployer::error_of`. The forms that wait in the caller's thread
      stay for code that is not a task.
 - No call on the directory from these places holds a thread of the
