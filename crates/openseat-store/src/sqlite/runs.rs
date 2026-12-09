@@ -500,6 +500,17 @@ impl RunRepo for SqliteStore {
         {
             return Ok(Taken::HeldBy(NodeId(holder)));
         }
+        // A take whose answer was lost was made (C41, C129(3)).
+        if let Some(stored) = fetch_opt(
+            sqlx::query("SELECT * FROM runs WHERE id = ?").bind(run.id.to_string()),
+            &mut *tx,
+            run_from,
+        )
+        .await?
+            && Taken::was_made(&stored, run, node)
+        {
+            return Ok(Taken::Yes(stored));
+        }
         let going: Vec<String> = sqlx::query_scalar(
             "SELECT variant FROM runs WHERE space_id = ? AND state = 'running' ORDER BY id",
         )
@@ -542,12 +553,29 @@ impl RunRepo for SqliteStore {
         Ok(Taken::Yes(stored))
     }
 
+    async fn update_run_as(
+        &self,
+        run: &Run,
+        expected: RunState,
+        node: &NodeId,
+    ) -> StoreResult<Run> {
+        let changed = execute(update_as_query(run, expected, node), &self.writer).await?;
+        if changed == 0 {
+            return Err(unmatched(self.run_on(&self.writer, run.id).await?));
+        }
+        self.run_on(&self.writer, run.id)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
     async fn move_run(&self, run: RunId, from: &NodeId, to: &NodeId) -> StoreResult<bool> {
         let moved = execute(
             sqlx::query(
                 "UPDATE runs SET node_id = ?3, revision = revision + 1,
                     updated_at = MAX(updated_at, CAST(unixepoch('subsec') * 1000 AS INTEGER))
-                 WHERE id = ?1 AND node_id = ?2 AND state = 'running'",
+                 WHERE id = ?1 AND node_id = ?2 AND state = 'running'
+                    AND NOT EXISTS (SELECT 1 FROM nodes
+                        WHERE nodes.id = ?2 AND nodes.state IN ('joining', 'active'))",
             )
             .bind(run.to_string())
             .bind(from.as_str())

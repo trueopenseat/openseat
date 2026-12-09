@@ -119,6 +119,8 @@ where
     Box::pin(runs::a_request_passes_the_gate(&open().await)).await;
     Box::pin(runs::a_waiting_run_is_taken_once(&open().await)).await;
     Box::pin(runs::a_run_is_ended_by_its_holder_only(&open().await)).await;
+    Box::pin(runs::a_run_is_changed_by_its_holder_only(&open().await)).await;
+    Box::pin(runs::a_living_member_s_run_is_not_moved(&open().await)).await;
     Box::pin(runs::an_output_is_written_by_its_runs_holder_only(
         &open().await,
     ))

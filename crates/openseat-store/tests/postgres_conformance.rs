@@ -399,6 +399,10 @@ cases! {
     runs_a_request_passes_the_gate => conformance::runs::a_request_passes_the_gate,
     runs_a_waiting_run_is_taken_once => conformance::runs::a_waiting_run_is_taken_once,
     runs_a_run_is_ended_by_its_holder_only => conformance::runs::a_run_is_ended_by_its_holder_only,
+    runs_a_run_is_changed_by_its_holder_only =>
+        conformance::runs::a_run_is_changed_by_its_holder_only,
+    runs_a_living_member_s_run_is_not_moved =>
+        conformance::runs::a_living_member_s_run_is_not_moved,
     runs_an_output_is_written_by_its_runs_holder_only =>
         conformance::runs::an_output_is_written_by_its_runs_holder_only,
     schedules_a_look_reads_only_the_schedules_that_are_due =>
@@ -1593,6 +1597,7 @@ const WRITE_METHODS: &[&str] = &[
     "set_deployment_run",
     "request_run",
     "take_run",
+    "update_run_as",
     "move_run",
     "insert_output",
     "insert_output_as",

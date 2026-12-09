@@ -982,6 +982,17 @@ pub enum Taken {
     HeldBy(NodeId),
 }
 
+impl Taken {
+    /// Whether the stored row shows the take of `run` by `node`: a take
+    /// that was made, and whose answer may have been lost (C129(3)).
+    pub fn was_made(stored: &Run, run: &Run, node: &NodeId) -> bool {
+        stored.state == openseat_types::api::runs::RunState::Running
+            && stored.node_id == node.as_str()
+            && run.instance_id.is_some()
+            && stored.instance_id == run.instance_id
+    }
+}
+
 /// What the store answered the end of a run written as its holder.
 #[derive(Clone, Debug, PartialEq)]
 // One value exists per call, and it is taken apart at once.
