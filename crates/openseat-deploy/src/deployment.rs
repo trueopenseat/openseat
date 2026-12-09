@@ -1456,9 +1456,17 @@ impl<S: Store + 'static> Deployer<S> {
         let bytes = shared_files::read(&project_path, PROJECT_FILE_BYTES)
             .await
             .map_err(|e| {
+                // The text of an error that the guarded read made names the
+                // file's path; the user is told the file, not the path
+                // (C135(5)).
+                let why = if e.kind() == std::io::ErrorKind::InvalidData {
+                    format!("is longer than {PROJECT_FILE_BYTES} bytes")
+                } else {
+                    format!("cannot be read as text: {e}")
+                };
                 Error::new(
                     ErrorCode::PlanInvalidProjectFile,
-                    format!("{} cannot be read as text: {e}", project::FILE_NAME),
+                    format!("{} {why}", project::FILE_NAME),
                 )
             })?;
         let text = String::from_utf8(bytes).map_err(|e| {

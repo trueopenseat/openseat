@@ -10492,6 +10492,15 @@ yet: it gives its dispatcher no placement, so a Hub behaves as before.
 - Not in this round: what C128(8) names; the other direct file calls
   of the executor, which belong to the trees of 5.2b2.
 
+### Stage 5, C135: what the review of the C132 fixes found
+
+- A project file is read, on a request and in the plan, to at most 1 MiB
+  (1 048 576 bytes). A longer file fails the plan with the code
+  `plan.invalid_project_file`, and the text names the file and the limit
+  and no path (C135(5)). Before the C132 fixes a project file had no limit.
+  An error of the executor's `heal_all` that is not "not found" is now
+  reported with the key `envs`; it was not reported before.
+
 ### Stage 5, C132: a result the log did not take, and the remaining file calls
 
 - A result the log did not take is written at the next start, for every

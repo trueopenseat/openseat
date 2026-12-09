@@ -1638,6 +1638,26 @@ async fn faults_of_the_bundle_fail_the_plan_phase_with_their_code() {
     assert_eq!(hub.reload(space.id).await.settings, first.settings);
 }
 
+/// [C135(5)] A project file that is longer than the limit fails the plan with
+/// the code of an invalid project file, and the error names the file and the
+/// limit, not a path of the node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_file_over_the_limit_fails_the_plan_without_naming_a_path() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    let long = project("sales", &format!("# {}\n", "x".repeat(1024 * 1024 + 10)));
+    let begun = hub.begin(space.id, &fastapi_files(&long, MAIN_PY)).await;
+    let ended = hub.finish(begun.id).await;
+    let error = hub
+        .assert_failed(&ended, ErrorCode::PlanInvalidProjectFile, Phase::Plan)
+        .await;
+    assert!(error.message.contains("openseat.toml"), "{}", error.message);
+    assert!(error.message.contains("1048576"), "{}", error.message);
+    let data = hub.layout.data_dir().to_string_lossy().into_owned();
+    assert!(!error.message.contains(&data), "{}", error.message);
+    assert!(!error.message.contains('/'), "{}", error.message);
+}
+
 /// [C132(1)] The task stored the end and the log did not take the result.
 /// The next start writes the result and no second event. A failure and a
 /// success are both that case; a deployment cut off before its task stored
