@@ -567,3 +567,50 @@ async fn a_take_whose_answer_was_lost_is_carried_all_the_same() {
         .count();
     assert_eq!(starts, 1, "started once");
 }
+
+/// [5.2d1b, C92, C116(8), C124(8)] A Hub whose join was refused after
+/// it was declared gone is no member: it stops every run it carries,
+/// removes what is left of each, and writes no row. Before, its runs
+/// went on beside what another member may run now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hub_whose_rejoin_is_refused_stops_the_runs_it_carries() {
+    let hub = Hub::new().await;
+    hub.deployer.start_runner();
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let run = hub
+        .deployer
+        .request_run(space.id, Some(hub.user))
+        .await
+        .unwrap();
+    hub.until("the run to be going", || async {
+        hub.fake.running_runs() == vec![run.id] && hub.backend.looked_at(run.id)
+    })
+    .await;
+    let before = hub.store.inner.run(run.id).await.unwrap().unwrap();
+    assert_eq!(before.state, RunState::Running);
+
+    // The member is declared gone, and no row of the store is read or
+    // written for it from now on.
+    assert!(
+        hub.store
+            .inner
+            .leave_member(&NodeId("node-1".into()), true)
+            .await
+            .unwrap()
+    );
+    let stopped = hub.deployer.stop_carried_runs().await;
+    assert_eq!(stopped, vec![run.id]);
+    assert!(hub.fake.running_runs().is_empty(), "the unit is stopped");
+    hub.until("what is left of the run to be removed", || async {
+        tick(&hub).await;
+        removals_of(&hub, run.id) == 1 && !hub.deployer.run_in_hand(run.id)
+    })
+    .await;
+    assert_eq!(
+        hub.store.inner.run(run.id).await.unwrap().unwrap(),
+        before,
+        "no row is written: the housekeeping of another member ends the run"
+    );
+    assert_eq!(ends_seen(&[&hub], run.id), 0);
+}

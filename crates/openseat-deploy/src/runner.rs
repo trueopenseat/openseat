@@ -100,6 +100,9 @@ struct Watcher {
     /// In [`Jobs::carried`] alone: the task is gone, and it left the
     /// run unfinished because this process had become another member.
     left: bool,
+    /// In [`Jobs::carried`] alone: the unit the run has now, kept here
+    /// for a stop when the store cannot be asked (C124(8)).
+    instance: Option<InstanceId>,
 }
 
 /// How long the taking back of an earlier member's runs waits, for each
@@ -1615,6 +1618,51 @@ impl<S: Store + 'static> Deployer<S> {
         report
     }
 
+    /// Stops every run that a task of this process carries, and removes
+    /// what is left of each, without writing a row (C92, C116(8),
+    /// C124(8)): for a Hub whose join was refused after it was declared
+    /// gone. It is no member, so it can keep no run and write no end;
+    /// what it ran must not go on beside what another member may run
+    /// now. The tasks that carried the runs stop by themselves. Returns
+    /// the runs that were stopped.
+    pub async fn stop_carried_runs(&self) -> Vec<RunId> {
+        let inner = &self.inner;
+        // From now on every task of a run is one of a member that this
+        // process no longer is.
+        inner.jobs.generation.fetch_add(1, Ordering::SeqCst);
+        let carried: Vec<(RunId, Option<InstanceId>)> = locked(&inner.jobs.carried)
+            .iter()
+            .map(|(id, task)| (*id, task.instance.clone()))
+            .collect();
+        let mut stopped = Vec::with_capacity(carried.len());
+        for (id, instance) in carried {
+            let target = instance.map(|instance_id| RunRef {
+                run_id: id,
+                instance_id,
+            });
+            if let Some(target) = &target
+                && let Err(e) = inner.backends.stop_run(target, Duration::ZERO).await
+            {
+                tracing::warn!(
+                    run = %id,
+                    "a run of a Hub that may not rejoin could not be stopped: {}",
+                    e.message
+                );
+            }
+            stopped.push(id);
+            let deployer = self.clone();
+            tokio::spawn(async move {
+                deployer.forget_task(id).await;
+                if let Some(target) = target {
+                    let _ = deployer.inner.backends.finish_run(&target, false).await;
+                    deployer.remove_run(&target).await;
+                }
+                deployer.run_done(id);
+            });
+        }
+        stopped
+    }
+
     /// Moves a run that is going from the member `from` to this member
     /// (C83). `Some(Some(row))` with the stored row when it was moved,
     /// `Some(None)` when its row no longer names `from` or is over,
@@ -2533,6 +2581,7 @@ impl<S: Store + 'static> Deployer<S> {
             holder: run.node_id.clone(),
             generation: self.inner.jobs.generation.load(Ordering::SeqCst),
             left: false,
+            instance: run.instance_id.clone(),
         };
         locked(&self.inner.jobs.carried).insert(run.id, watcher.clone());
         let generation = watcher.generation;
@@ -2649,7 +2698,12 @@ impl<S: Store + 'static> Deployer<S> {
                 .update_run_as(&next, RunState::Running, &self.holder())
                 .await
             {
-                Ok(stored) => return Some(stored),
+                Ok(stored) => {
+                    if let Some(task) = locked(&self.inner.jobs.carried).get_mut(&stored.id) {
+                        task.instance.clone_from(&stored.instance_id);
+                    }
+                    return Some(stored);
+                }
                 Err(StoreError::Conflict) => {}
                 Err(_) => return None,
             }
