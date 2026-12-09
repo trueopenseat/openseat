@@ -720,7 +720,7 @@ fn the_account_page_makes_a_token_after_a_recent_sign_in_and_revokes_it() {
         "/auth/account/connect-tokens",
         Some("label=late&expires=90&space=demo"),
     );
-    assert_ne!(without.status, 201, "{}", without.text());
+    assert_eq!(without.status, 401, "{}", without.text());
     assert!(
         without.text().contains("name=\"password\""),
         "{}",
@@ -734,7 +734,10 @@ fn the_account_page_makes_a_token_after_a_recent_sign_in_and_revokes_it() {
         "/auth/account/connect-tokens",
         Some("label=late&expires=90&space=demo&password=not+it"),
     );
-    assert_ne!(wrong.status, 201, "{}", wrong.text());
+    assert_eq!(wrong.status, 401, "{}", wrong.text());
+    // Neither made a token with that label.
+    let listed = w.api("GET", "/api/v1/tokens", &w.pat, "").text();
+    assert!(!listed.contains("\"late\""), "{listed}");
     let made = browse(
         &w,
         &mut jar,

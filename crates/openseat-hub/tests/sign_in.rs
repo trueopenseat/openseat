@@ -1915,6 +1915,12 @@ fn a_right_code_between_wrong_ones_does_not_spare_the_user_the_delay() {
     assert_eq!(reply.status, 200, "{}", reply.text());
     let reply = browser.post("/auth/device", &[("user_code", "ZZZZ-ZZZZ")]);
     assert_eq!(reply.status, 429, "{}", reply.text());
+    // Ten minutes after the wrong codes the delay still holds. (The
+    // approval above needed a session of the last five minutes, so it
+    // could not be made at this later time.)
+    world.clock.0.fetch_add(5 * 60 * 1000, Ordering::Relaxed);
+    let reply = browser.post("/auth/device", &[("user_code", "ZZZZ-ZZZZ")]);
+    assert_eq!(reply.status, 429, "{}", reply.text());
 }
 
 #[test]
@@ -2898,5 +2904,125 @@ fn an_account_the_local_setting_gives_no_password_is_asked_for_none_and_counts_n
             .any(|k| k == "sign_in.throttled" || k == "sign_in.failed"),
         "{:?}",
         world.event_kinds()
+    );
+}
+
+/// The value of the input of the code on a page.
+fn code_input_value(text: &str) -> String {
+    let (_, rest) = text.split_once("name=\"user_code\"").unwrap();
+    let (_, rest) = rest.split_once("value=\"").unwrap();
+    rest.split_once('"').unwrap().0.to_owned()
+}
+
+#[test]
+fn an_old_session_without_a_password_signs_out_and_in_and_comes_back_to_its_code() {
+    let world = World::start();
+    world.idp.person(ada());
+    let mut browser = world.browser();
+    // Signed in six minutes ago, by the Hub's clock, through the provider
+    // only: no password.
+    world.clock.0.fetch_add(-6 * 60_000, Ordering::Relaxed);
+    assert_eq!(browser.sign_in("corp", "sub-ada").status, 303);
+    world.clock.0.fetch_add(6 * 60_000, Ordering::Relaxed);
+    let (device_code, user_code) = world.device_start(None);
+
+    // A code in the address is ignored, as before.
+    let foreign = browser.get("/auth/device?user_code=ABCD2345");
+    assert_eq!(foreign.status, 200, "{}", foreign.text());
+    assert_eq!(code_input_value(&foreign.text()), "");
+
+    // The page for the request asks to sign out and in again, and keeps the
+    // code in a cookie of its own, not in the address.
+    let page = browser.post("/auth/device", &[("user_code", &user_code)]);
+    let text = page.text();
+    assert!(text.contains("Sign out and sign in again"), "{text}");
+    assert!(!text.contains("value=\"approve\""), "{text}");
+    assert!(!text.contains("user_code=ABCD"), "{text}");
+    let set = page
+        .headers
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case("set-cookie"))
+        .map(|(_, v)| v.as_str())
+        .find(|v| v.starts_with("openseat_device="))
+        .unwrap_or_else(|| panic!("no cookie for the code: {:?}", page.headers));
+    assert!(
+        set.contains("HttpOnly") && set.contains("SameSite=Lax"),
+        "{set}"
+    );
+    // Approving with the old session is refused, with the same page.
+    let reply = browser.post(
+        "/auth/device",
+        &[("user_code", &user_code), ("action", "approve")],
+    );
+    assert_eq!(reply.status, 403, "{}", reply.text());
+    assert!(
+        reply.text().contains("Sign out and sign in again"),
+        "{}",
+        reply.text()
+    );
+    world.clock.0.fetch_add(6_000, Ordering::Relaxed);
+    assert_eq!(
+        world.device_poll(&device_code).json()["error"],
+        "authorization_pending"
+    );
+
+    // Sign out, which goes to the sign-in page with a way back to the
+    // page for codes; sign in again; and the code is there.
+    let out = browser.post("/auth/signout?return=%2Fauth%2Fdevice", &[]);
+    assert_eq!(out.status, 303, "{}", out.text());
+    assert_eq!(
+        out.header("location"),
+        Some("/auth/signin?return=%2Fauth%2Fdevice")
+    );
+    assert_eq!(browser.signed_in_as(), None);
+    assert_eq!(browser.sign_in("corp", "sub-ada").status, 303);
+    let back = browser.get("/auth/device");
+    assert_eq!(back.status, 200, "{}", back.text());
+    assert_eq!(code_input_value(&back.text()), user_code.replace('-', ""));
+    // The code is kept for one visit only.
+    let again = browser.get("/auth/device");
+    assert_eq!(code_input_value(&again.text()), "");
+    // The new session approves, and nothing sends the person round again.
+    let page = browser.post("/auth/device", &[("user_code", &user_code)]);
+    assert!(page.text().contains("value=\"approve\""), "{}", page.text());
+    assert!(!page.text().contains("Sign out and sign in again"));
+    let reply = browser.post(
+        "/auth/device",
+        &[("user_code", &user_code), ("action", "approve")],
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert!(
+        reply.text().contains("The sign-in is approved"),
+        "{}",
+        reply.text()
+    );
+    world.clock.0.fetch_add(6_000, Ordering::Relaxed);
+    assert_eq!(world.device_poll(&device_code).status, 200);
+}
+
+#[test]
+fn when_the_five_minutes_run_out_before_approve_the_page_comes_back_with_the_code() {
+    let world = World::start();
+    world.idp.person(ada());
+    let mut browser = world.browser();
+    assert_eq!(browser.sign_in("corp", "sub-ada").status, 303);
+    let (device_code, user_code) = world.device_start(None);
+    let page = browser.post("/auth/device", &[("user_code", &user_code)]);
+    assert!(page.text().contains("value=\"approve\""), "{}", page.text());
+    // The page stays open for six minutes.
+    world.clock.0.fetch_add(6 * 60_000, Ordering::Relaxed);
+    let reply = browser.post(
+        "/auth/device",
+        &[("user_code", &user_code), ("action", "approve")],
+    );
+    assert_eq!(reply.status, 403, "{}", reply.text());
+    let text = reply.text();
+    assert!(text.contains("Sign out and sign in again"), "{text}");
+    assert!(text.contains("more than five minutes"), "{text}");
+    assert!(text.contains("What it asks for"), "{text}");
+    assert!(!text.contains("<label for=\"user_code\">"), "{text}");
+    assert_eq!(
+        world.device_poll(&device_code).json()["error"],
+        "authorization_pending"
     );
 }

@@ -941,8 +941,15 @@ fn a_person_signs_in_through_keycloak_in_a_browser() {
     let form = hub.browse(&keycloak, "token_form", ANALYST_ONE, json!({}));
     let first = form["first_text"].as_str().unwrap();
     assert!(
-        first.contains("needs a sign-in within the last 15 minutes"),
+        first.contains("needs a sign-in at") && first.contains("Sign in again at"),
         "the form opened without a new sign-in: {form}"
+    );
+    // The button posted, and the answer is the page with the link.
+    assert!(
+        form["link_text"]
+            .as_str()
+            .is_some_and(|t| t.contains("Continue to sign in again")),
+        "{form}"
     );
     let request = authn_request(form["request_address"].as_str().unwrap());
     assert!(request.contains("ForceAuthn=\"true\""), "{request}");
