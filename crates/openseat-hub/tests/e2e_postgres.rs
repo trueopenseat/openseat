@@ -311,7 +311,9 @@ fn declare_gone(db: &TestDatabase, id: &str) {
 /// `storage.database_in_use` naming the first; no row of it is left that
 /// is not ended; the first serves throughout. After a clean stop of the
 /// first the second starts at once. In a build with the feature the
-/// second joins beside the first.
+/// second joins beside the first, on the first's data directory and
+/// with a runtime directory of its own, as nodes of one database must
+/// (piece 5.2b1).
 #[test]
 fn a_second_hub_of_another_name_waits_then_refuses_and_a_clean_stop_lets_it_in_at_once() {
     let Some(server) = server("a_second_hub_of_another_name_waits") else {
@@ -322,6 +324,7 @@ fn a_second_hub_of_another_name_waits_then_refuses_and_a_clean_stop_lets_it_in_a
     first.start();
     let mut second = named(hub_on(&db, server.port, ""), "b");
     if cfg!(feature = "cluster-preview") {
+        let mut second = beside(second, &first);
         second.start();
         let live = live_members(&db);
         assert_eq!(live.len(), 2, "{live:?}");

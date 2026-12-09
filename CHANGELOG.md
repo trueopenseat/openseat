@@ -9657,6 +9657,13 @@ only change of behaviour is the refusal below.
   in `e2e_postgres.rs` gave each node a data directory of its own. A
   second node on another directory is now never seen. The three nodes
   share one data directory, each with a runtime directory of its own.
+  For the same reason the second Hub of
+  `a_second_hub_of_another_name_waits_then_refuses_and_a_clean_stop_lets_it_in_at_once`,
+  in a build with the feature, now uses the first one's data directory
+  and a runtime directory of its own; the part for a build without the
+  feature is unchanged. In `members.rs` the comparison of the list of
+  nodes before and after `check` leaves out `storage` and `warnings`,
+  which are there from a member's first heartbeat on.
 - Not in this round (5.2b1b): the executor's, the deployer's and the
   proxy's work on the data directory through the guarded threads; the
   syncing of logs; putting in place without the no-replace rename and
