@@ -95,28 +95,6 @@ uuid_id! {
     RebuildId;
 }
 
-impl EventId {
-    /// The id of the one event that says the deployment `deployment`
-    /// ended, for an end at `ended_at` milliseconds (stage 5, C125(2)).
-    /// Whoever writes that event gives it this id, so that the event
-    /// is stored once however often and by however many nodes it is
-    /// written, and any node can ask whether it is stored. The id
-    /// sorts where the end was, not where the event was written.
-    pub fn of_end(deployment: DeploymentId, ended_at: i64) -> EventId {
-        let at = u64::try_from(ended_at).unwrap_or(0).to_be_bytes();
-        let mut bytes = *deployment.as_uuid().as_bytes();
-        // The first 48 bits of a UUIDv7 are its time in milliseconds.
-        bytes[..6].copy_from_slice(&at[2..]);
-        EventId(Uuid::from_bytes(bytes))
-    }
-
-    /// The id that sorts directly after this one: every id that is not
-    /// after this one is before it.
-    pub fn next(self) -> EventId {
-        EventId(Uuid::from_u128(self.0.as_u128().saturating_add(1)))
-    }
-}
-
 const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 
 /// An instance id: 12 lower-case base-32 characters, short enough for unit
@@ -283,28 +261,6 @@ mod tests {
         let first = EventId::new();
         std::thread::sleep(std::time::Duration::from_millis(2));
         assert!(EventId::new() > first);
-    }
-
-    #[test]
-    fn the_id_of_a_deployment_s_end_is_the_same_for_every_writer_and_sorts_at_the_end_s_time() {
-        let deployment = DeploymentId::new();
-        let other = DeploymentId::new();
-        let at = 1_600_000_000_000_i64;
-        let id = EventId::of_end(deployment, at);
-        assert_eq!(id, EventId::of_end(deployment, at));
-        assert_ne!(id, EventId::of_end(other, at));
-        assert_ne!(id, EventId::of_end(deployment, at + 1));
-        // Its text is canonical and of version 7, as every id's.
-        assert_eq!(id.to_string().parse::<EventId>().unwrap(), id);
-        assert_eq!(id.as_uuid().get_version_num(), 7);
-        // It sorts by the time of the end, as text too.
-        assert!(EventId::of_end(deployment, at - 1) < id);
-        assert!(EventId::of_end(other, at - 1).to_string() < id.to_string());
-        assert!(id < EventId::new(), "an end in the year 2020");
-        // The id after it: nothing is between the two.
-        assert!(id < id.next());
-        assert_eq!(id.next().as_uuid().as_u128(), id.as_uuid().as_u128() + 1);
-        assert!(id.to_string() < id.next().to_string());
     }
 
     #[test]
