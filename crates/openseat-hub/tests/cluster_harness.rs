@@ -2427,12 +2427,14 @@ fn the_schedules_fire_once_per_firing_across_three_nodes_for_ten_minutes() {
         .find(|node| node.name() == holder)
         .expect("the holder is a node");
     // Between two firings: no run of the schedule is under way, and the
-    // next firing is at least 20 s away. A run that its node left
-    // unfinished is ended only once the runs of an ended member are
-    // taken over, which comes with piece 5.2d1 (the janitor of piece
-    // 5.2a3 ends the member, not its runs); until then it holds every
-    // later firing back (`run.already_active`), whichever node holds the
-    // lease. The stop is in this window.
+    // next firing is at least 20 s away. A run that its node left going
+    // is recorded `lost` by the janitor only once the wait of §4 is over
+    // for the ended member (piece 5.2d1; `run_grace` and its margin after
+    // the member's last heartbeat); until then it holds every later
+    // firing back (`run.already_active`), whichever node holds the lease,
+    // and after it the firings go on. The stop is in this window, so
+    // that no firing is held back at all. The run of a member that went
+    // silent is followed in `cluster_runs.rs`.
     eventually(
         "the run of the last firing to end, well before the next",
         Duration::from_secs(120),

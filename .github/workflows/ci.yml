@@ -471,7 +471,7 @@ jobs:
   # job.
   cluster:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 75
     env:
       OPENSEAT_REQUIRE_CLUSTER: "1"
       OPENSEAT_REQUIRE_POSTGRES: "1"
@@ -651,7 +651,9 @@ jobs:
           cargo test --locked -p openseat-hub --features cluster-preview --test cluster_storage
           -- --test-threads=1
       # The limits of a space's runs with requests at three nodes at once
-      # (piece 5.2d1a, line H1).
+      # (piece 5.2d1a, line H1), and the run of a node that went silent
+      # (round b, lines H2 to H5): three tests that each wait out a node
+      # timeout or the wait of 160 s, about 12 minutes together.
       - name: Test the runs of a cluster
         run: >-
           cargo test --locked -p openseat-hub --features cluster-preview --test cluster_runs

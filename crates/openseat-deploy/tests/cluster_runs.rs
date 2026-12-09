@@ -1,4 +1,4 @@
-//! The runs of a member of a cluster (stage 5, piece 5.2d1, round a):
+//! The runs of a member of a cluster (stage 5, piece 5.2d1, both rounds):
 //! the gate of a space's runs is in the store, so it holds between two
 //! deployers on one database; a run is written by the member its row
 //! names and by no other; `limits.concurrent_runs` counts per node.

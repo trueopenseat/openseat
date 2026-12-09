@@ -140,12 +140,25 @@ cut off. It is the same process, and what it runs is still there. It:
     earlier member left unfinished, and keeps what it runs. A deployment
     whose version had become active is recorded as succeeded; any other
     fails with `deploy.interrupted`, and its space can be deployed again
-    at once;
+    at once. It takes its runs back: each run that was going and still
+    names the earlier member is moved to the new member and goes on,
+    and ends as any run does, with its mail, its retry and its output.
+    A run that is no longer its own, because it was recorded `lost`
+    meanwhile, is stopped at once and what is left of it on the host is
+    removed; its record is not changed;
 4.  is `active` again.
 
 The readiness address `/.openseat-hub/ready` answers as it did before
-throughout: a balancer does not take the node out for a rejoin. A Hub
-that is refused when it rejoins stops its instances and leaves.
+throughout: a balancer does not take the node out for a rejoin.
+
+A Hub that is refused when it rejoins stops its instances and leaves.
+If it was refused before it had a new member row, it also stops every
+run it was running and removes what is left of each; it writes nothing
+to their records, and the janitor records them `lost` after the wait
+below. If it was refused later, the runs it had already taken back are
+left running. They belong to its new member: the next start of the
+node on the same boot takes them back, and otherwise the janitor
+records them `lost` after the wait.
 
 ## The janitor
 
@@ -161,7 +174,12 @@ the lease `janitor`. Every 10 seconds it looks at the members and:
     `deploy.interrupted` (their log gets its last line, and the event
     `deployment.failed` is written), its changes under way fail, and
     its leases end. Its spaces can be deployed again at once;
-3.  removes the rows that ended more than a day ago.
+3.  records as `lost` each run that a member left going, once the wait
+    is over for that member (see below), and ends the waiting run of a
+    deployment whose member is ended: no other node has the version it
+    was to render. Other waiting runs are started by any node;
+4.  removes the rows that ended more than a day ago, once none of
+    their runs is still recorded as going.
 
 A node judges the others only while its own heartbeats are on time: the
 last 6 of them, or the number that covers `cluster.node_timeout` when
@@ -169,15 +187,55 @@ that is longer, each answered in time, and no write of its own held
 back. A database that is slow for every node therefore declares nobody;
 a node whose own way to the database is slow is declared by the others.
 
-The runs of a member that is declared gone are not moved by this
-release: they stay as they are until a later piece takes them over.
+### The runs of a member that is gone
+
+A run is ended by the node that holds it, and by no other. When that
+node is declared gone, or left with runs going on, nobody can see how
+its runs are doing: the node may be cut off and still running them. So
+the janitor waits: `cluster.run_grace`, plus 10 seconds, plus a tenth
+of `cluster.run_grace` or 30 seconds, whichever is longer, after the
+member's last heartbeat by the database's clock, and as long again on
+its own clock since it first saw the member ended. With the default
+`run_grace` of 5 minutes that is 6 minutes.
+
+*   A node that comes back within the wait takes its runs back, as
+    described under [Rejoining](#rejoining) and below. Nothing of them
+    is lost.
+*   After the wait, each run that still names the ended member is
+    recorded `lost` with `run.lost`. The event `run.lost` has
+    `"detail": "may_still_run"` and names the member in `node`. The
+    mail of a failed run is sent. **Such a run is not started again by
+    itself, whatever `retries` says:** it may still be going on its
+    node, and a second copy must not start beside it. Look at what the
+    run changed, then start it again with `openseat run <space>`.
+*   A node that comes back after the wait stops the run at once, before
+    it is `active`, and removes what is left of it. It does not change
+    the run's record, and an output the run stored late is not
+    published.
+
+Until its runs are decided, an ended member's row is kept, and a job
+with `concurrency = "skip"` refuses new runs with `run.already_active`
+while its run is still recorded as going.
 
 On SQLite there is no janitor: the one Hub's start takes over from every
 row that is not ended.
 
 A start that finds earlier rows of its own node ended while the host
 lived (declared gone while it was cut off, or left with runs going on)
-takes back what those rows still run, and says so in its log.
+takes back what those rows still run, and says so in its log. It does
+so before it takes up any other run and before it starts a new one:
+each run that is going and names such a row is moved to the new member
+and looked after again. On the `process` backend, which is for testing
+only, a run whose Hub was killed leaves no result for the next Hub: it
+is taken back all the same, and recorded `lost` when it is over.
+
+Among several nodes each node removes the working directories of its
+own runs. The directory of a run of another node is left to that node.
+Once that node's member is ended, the node of its name removes the
+directory with what the run left on the host, and any other node
+removes the directory alone. A directory under `runs/` that no run's
+record names is left alone unless a file in it says that the run was
+started.
 
 ## Commands that need the database alone
 
@@ -397,7 +455,8 @@ See [`[cluster]`](./configuration.md#cluster). `node_timeout` is the
 age of a heartbeat at which the janitor, or a start of the same name on
 another boot, declares a silent member gone. `run_grace` sets how long a
 command that needs the database alone waits after the last heartbeat of
-a member that went silent.
+a member that went silent, and how long the janitor waits before it
+records that member's runs as `lost`.
 
 ## What must not be done
 
@@ -416,11 +475,14 @@ a member that went silent.
 These parts of stage 5.2 are not built yet:
 
 *   several nodes serving one database at one time;
-*   moving a lost run to another node, and a start that takes back
-    the runs of its node's earlier row. What is built: a space's limits
-    on runs hold across nodes, and a run is ended and its output
-    written only by the node that holds it (see
-    [jobs.md](./jobs.md#the-operators-limits));
+*   a deadline for each run, by which a run of a node that went silent
+    is stopped on that node and can then be started again on another
+    by its `retries`. What is built: a space's limits on runs hold
+    across nodes, a run is ended and its output written only by the
+    node that holds it (see
+    [jobs.md](./jobs.md#the-operators-limits)), a node that comes back
+    takes its runs back, and a run of a node that stays away is
+    recorded `lost` and left for an administrator to start again;
 *   placing instances among nodes, and a browser's session on another
     node ([`node.session_elsewhere`](./troubleshooting.md#nodesession_elsewhere));
 *   the trees of builds, runs and instances through the guarded calls
