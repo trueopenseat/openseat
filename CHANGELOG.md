@@ -10492,6 +10492,47 @@ yet: it gives its dispatcher no placement, so a Hub behaves as before.
 - Not in this round: what C128(8) names; the other direct file calls
   of the executor, which belong to the trees of 5.2b2.
 
+### Dashboard, piece D1: the front page lists your spaces
+
+- The Hub's front page (`/` on the Hub's host) now lists the spaces you may
+  open. It has search by name or title, filters for type and owner, four
+  sorts, and fifty spaces to a page. Everything is in the address, so a
+  result can be linked. The page has no script. Each space is a link to its
+  primary address, in the same tab, with no referrer. A signed-out visitor
+  goes to the sign-in page and comes back to the same list. A Hub with a
+  testing-only backend shows its usual warning here too. The page still
+  says "You are signed in as ..." and has the sign-out button.
+- `GET /api/v1/spaces` takes `sort`: `name` (the default), `-name`,
+  `updated` and `-updated`. Paging holds for each. The `next` of a sort by
+  time holds the time and the name together, so spaces that changed at the
+  same moment keep one order. `after` now means "after this place in the
+  order", so a page after a deleted or changed space goes on, where the
+  list before refused it. A value of `after` that does not fit the sort is
+  refused with `request.invalid`. Because the query refuses fields it does
+  not know, an older Hub refuses `sort`.
+- Each row of the list has `my_role`: the caller's role in the space
+  (`viewer`, `collaborator` or `owner`), left out when only the space's
+  visibility lets the caller open it. The name is not `role`, which is the
+  filter.
+- The API's list and the page are made by one function. It reads the rules
+  of access with one query for the caller and their groups, where it read
+  them space by space. With 4,000 spaces, a page of fifty took 643 ms and
+  now takes 250 ms; all 15 pages of 200 took 11.4 s and now take 4.1 s.
+  How it was measured is in [docs/performance.md](./docs/performance.md#the-list-of-spaces).
+- A test goes over every route of the Hub's host, signed in and signed
+  out, and checks that each answer is marked (`nosniff`, no framing, a
+  policy, no caching and the cross-origin headers). All are. Three kinds of
+  answer are marked less on purpose: the health addresses, the `421` for a
+  host the Hub does not serve, and `/s/<space>/` in the `same-origin` mode.
+  The reason for each is in [docs/spaces-list.md](./docs/spaces-list.md).
+  The test also found seven routes that the Hub mounts and the list
+  `ROUTES` of the types crate does not hold: `DELETE
+  /spaces/{name}/source/follow` and the six routes of the Hub socket's
+  attachments. It lists them itself.
+- New document: [docs/spaces-list.md](./docs/spaces-list.md).
+- Not in this change: a link to the dashboard (there is none yet), the
+  account pages, and a `--sort` option of the `openseat` command.
+
 ### Stage 5, C137: what the review of the C134 fixes found
 
 - An end that stays owed after an unreadable row (C134(1)) is written for
