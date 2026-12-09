@@ -132,9 +132,17 @@ fn create_form(app: &App, admin: bool, proof: &str) -> String {
     )
 }
 
-/// The section that makes a token, by how the account proves who it is.
-async fn create_section(app: &App, p: &Principal) -> String {
-    let admin = p.user.role == ServerRole::Admin;
+/// What a page that makes a token shows in place of its proof, by how the
+/// account proves who it is (DB-17, DB-18): the form with the field for
+/// the proof (`form` is given that field's HTML), a button to sign in again
+/// at the provider, or the command line's way. `to` says which page the
+/// sign-in again comes back to: `tokens` or `connect`.
+pub(super) async fn proof_section(
+    app: &App,
+    p: &Principal,
+    to: &str,
+    form: impl Fn(&str) -> String,
+) -> String {
     let way = match app.auth.fresh_way(&p.user).await {
         Ok(way) => way,
         Err(_) => {
@@ -143,51 +151,54 @@ async fn create_section(app: &App, p: &Principal) -> String {
                 .to_owned();
         }
     };
-    let head = "<h2>Make a token</h2>";
+    let password = |what: &str| {
+        format!(
+            "<label for=\"password\">{what}</label>\
+             <input id=\"password\" name=\"password\" type=\"password\" \
+             autocomplete=\"current-password\" required>"
+        )
+    };
     match way {
         FreshWay::Password => format!(
-            "{head}<p>Making a token asks for your password again.</p>{}",
-            create_form(
-                app,
-                admin,
-                "<label for=\"password\">Your password</label>\
-                 <input id=\"password\" name=\"password\" type=\"password\" \
-                 autocomplete=\"current-password\" required>"
-            )
+            "<p>Making a token asks for your password again.</p>{}",
+            form(&password("Your password"))
         ),
         FreshWay::HostPassword(name) => format!(
-            "{head}<p>Making a token asks for the password of your host account again.</p>{}",
-            create_form(
-                app,
-                admin,
-                &format!(
-                    "<label for=\"password\">The password of your host account \
-                     <code>{}</code></label>\
-                     <input id=\"password\" name=\"password\" type=\"password\" \
-                     autocomplete=\"current-password\" required>",
-                    escape(&name)
-                )
-            )
+            "<p>Making a token asks for the password of your host account again.</p>{}",
+            form(&password(&format!(
+                "The password of your host account <code>{}</code>",
+                escape(&name)
+            )))
         ),
         FreshWay::Provider(name) if p.has_fresh_session_proof(app.auth.now()) => format!(
-            "{head}<p>You signed in again at {} a moment ago. This form works for five \
+            "<p>You signed in again at {} a moment ago. This form works for five \
              minutes after that.</p>{}",
             escape(&name),
-            create_form(app, admin, "")
+            form("")
         ),
         FreshWay::Provider(name) => format!(
-            "{head}<p>Making a token needs a sign-in at {} within the last five minutes.</p>\
+            "<p>Making a token needs a sign-in at {} within the last five minutes.</p>\
              <form method=\"post\" action=\"{SIGN_IN_AGAIN_ROUTE}\">\
+             <input type=\"hidden\" name=\"to\" value=\"{to}\">\
              <button type=\"submit\">Sign in again at {}</button></form>",
             escape(&name),
             escape(&name)
         ),
         FreshWay::Cannot => format!(
-            "{head}<p class=\"state\">This account cannot make a token on this page. It signs \
+            "<p class=\"state\">This account cannot make a token on this page. It signs \
              in with a provider that cannot show the Hub that you signed in just now, or the \
              operator has not set the Hub to ask it to.</p>{CLI_WAY}"
         ),
     }
+}
+
+/// The section that makes a token.
+async fn create_section(app: &App, p: &Principal) -> String {
+    let admin = p.user.role == ServerRole::Admin;
+    format!(
+        "<h2>Make a token</h2>{}",
+        proof_section(app, p, "tokens", |proof| create_form(app, admin, proof)).await
+    )
 }
 
 async fn render(
@@ -365,7 +376,14 @@ pub async fn revoke(
     };
     // Only the user's own tokens, which the page lists: not another
     // user's, which an administrator could revoke through the API.
-    let own = app.auth.list_tokens(&p, None).await.unwrap_or_default();
+    let own = match app.auth.list_tokens(&p, None).await {
+        Ok(own) => own,
+        // A list that could not be read must not make the revoke do
+        // nothing without a word.
+        Err(e) => {
+            return render(&app, &ctx, &p, status_of(e.code), Note::Error(&e.message)).await;
+        }
+    };
     if own.iter().any(|t| t.id == id)
         && let Err(e) = app.auth.revoke_token(&p, id).await
     {
@@ -377,18 +395,35 @@ pub async fn revoke(
 /// Sends a person whose provider gives a fresh sign-in to sign in again
 /// there, and back to the form. A page with a link, since a browser applies
 /// a form's policy to the redirects that follow it.
-pub async fn sign_in_again(State(app): State<Arc<App>>, ctx: Ctx, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+pub struct AgainForm {
+    /// The page to come back to: `connect`, else the tokens page.
+    #[serde(default)]
+    to: String,
+}
+
+pub async fn sign_in_again(
+    State(app): State<Arc<App>>,
+    ctx: Ctx,
+    headers: HeaderMap,
+    Form(form): Form<AgainForm>,
+) -> Response {
     let Some(p) = signed_in(&app, &ctx, &headers).await else {
         return to_sign_in();
     };
+    let back_to = if form.to == "connect" {
+        super::connect_tokens::NEW_ROUTE
+    } else {
+        TOKENS_ROUTE
+    };
     let start = match app
         .auth
-        .begin_page_fresh_sign_in(&p.user, TOKENS_ROUTE, ctx.client)
+        .begin_fresh_sign_in(&p.user, back_to, ctx.client)
         .await
     {
         Ok(Some(start)) => start,
         // No such provider: the page itself says what the account can do.
-        Ok(None) => return redirect(StatusCode::SEE_OTHER, TOKENS_ROUTE),
+        Ok(None) => return redirect(StatusCode::SEE_OTHER, back_to),
         Err(e) => return render(&app, &ctx, &p, status_of(e.code), Note::Error(&e.message)).await,
     };
     let Some(cookie) = app.auth.cookies().start(&start, ctx.https) else {
@@ -407,7 +442,7 @@ pub async fn sign_in_again(State(app): State<Arc<App>>, ctx: Ctx, headers: Heade
         .await;
     };
     let body = format!(
-        "<p>Sign in again at your provider; you come back to your tokens, and can make the \
+        "<p>Sign in again at your provider; you come back to the form, and can make the \
          token for five minutes after that.</p>\
          <a class=\"choice\" href=\"{}\">Continue to sign in again</a>{}",
         escape(&start.redirect),

@@ -1,16 +1,15 @@
 //! The account page's tokens for Posit Connect's clients (stage 3b §7):
 //! the list, a form that creates one, and a revoke button per token.
 //!
-//! The page has only a sign-in session, which the API's check of a recent
-//! sign-in refuses on purpose. Creating a token here needs a session whose
-//! person signed in within the last 15 minutes (C30); an older one is sent
-//! to sign in again and comes back to the form. The forms are protected
-//! as the page's others are: the Hub host refuses a `POST` with a cookie
-//! whose `Origin` is not its own.
+//! Creating a token here asks for the same fresh proof as the tokens page
+//! (DB-17, DB-23): the password typed again, or a sign-in again at a
+//! provider the operator set `fresh_sign_in` on, at most five minutes
+//! old. The forms are protected as the page's others are: the Hub host
+//! refuses a `POST` with a cookie whose `Origin` is not its own.
 
 use super::account::signed_in;
-use super::{Note, SIGNIN_PATH, add_cookie, escape, page, redirect};
-use crate::api::Ctx;
+use super::{Note, SIGNIN_PATH, escape, page, redirect, status_of};
+use crate::api::{Ctx, HostTransport};
 use crate::state::App;
 use axum::extract::{Form, Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -25,6 +24,7 @@ use openseat_types::id::{SpaceName, TokenId};
 use openseat_types::{Error, ErrorCode};
 use serde::Deserialize;
 use std::sync::Arc;
+use zeroize::Zeroize;
 
 /// The form that creates a token.
 pub const NEW_ROUTE: &str = "/auth/account/connect-tokens/new";
@@ -129,46 +129,6 @@ fn listed_tokens(listed: Result<&[Token], &Error>, now: i64) -> String {
     out
 }
 
-/// Sends a person who is signed in, but not recently, to sign in again,
-/// and back to the form. An account linked to an `oidc` provider signs in
-/// again there, with `prompt=login` and `max_age=0` (the re-authentication
-/// of the device flow's `admin` scope): a page with a link, since a
-/// browser applies a form's policy to the redirects that follow it. Any
-/// other signs in again on the sign-in page.
-async fn sign_in_again_as(app: &App, ctx: &Ctx, p: &Principal) -> Response {
-    let start = match app
-        .auth
-        .begin_fresh_sign_in(&p.user, NEW_ROUTE, ctx.client)
-        .await
-    {
-        Ok(Some(start)) => start,
-        Ok(None) => return sign_in_again(),
-        Err(e) => return error_page(app, ctx, &e),
-    };
-    let Some(cookie) = app.auth.cookies().start(&start, ctx.https) else {
-        let error = Error::new(
-            ErrorCode::RequestInvalid,
-            "This Hub was reached over plain HTTP, where it sets no cookies. Use its https \
-             address.",
-        );
-        return error_page(app, ctx, &error);
-    };
-    let body = format!(
-        "<p>A token for Posit Connect's clients needs a sign-in within the last 15 minutes. \
-         Sign in again at your provider; you come back to the form.</p>\
-         <a class=\"choice\" href=\"{}\">Continue to sign in again</a>{}",
-        escape(&start.redirect),
-        back()
-    );
-    let mut response = page(app, ctx, StatusCode::OK, "Sign in again", Note::None, &body);
-    add_cookie(&mut response, Some(cookie));
-    response.headers_mut().insert(
-        axum::http::header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static("no-store"),
-    );
-    response
-}
-
 /// The sign-in page, which comes back to the form.
 fn sign_in_again() -> Response {
     redirect(
@@ -200,7 +160,7 @@ fn error_page(app: &App, ctx: &Ctx, error: &Error) -> Response {
     )
 }
 
-fn form_body(app: &App) -> String {
+fn form_body(app: &App, proof: &str) -> String {
     let offered = expiries(app);
     let chosen = default_expiry(&offered);
     let options: String = offered
@@ -219,14 +179,35 @@ fn form_body(app: &App) -> String {
          <label for=\"expires\">Expires after</label>\
          <select id=\"expires\" name=\"expires\">{options}</select>\
          <label for=\"space\">Only for the space (optional)</label>\
-         <input id=\"space\" name=\"space\">\
-         <button type=\"submit\">Create</button></form>{}",
-        back()
+         <input id=\"space\" name=\"space\">{proof}\
+         <button type=\"submit\">Create</button></form>"
     )
 }
 
-/// The form. A session signed in more than 15 minutes ago signs in again
-/// first.
+/// The form page, with its proof part by how the account proves who it is.
+async fn form_page(
+    app: &App,
+    ctx: &Ctx,
+    p: &Principal,
+    status: StatusCode,
+    note: Note<'_>,
+) -> Response {
+    let body = format!(
+        "{}{}",
+        super::tokens::proof_section(app, p, "connect", |proof| form_body(app, proof)).await,
+        back()
+    );
+    page(
+        app,
+        ctx,
+        status,
+        "A token for Posit Connect's clients",
+        note,
+        &body,
+    )
+}
+
+/// The form.
 pub async fn new(State(app): State<Arc<App>>, ctx: Ctx, headers: HeaderMap) -> Response {
     let Some(p) = signed_in(&app, &ctx, &headers).await else {
         return sign_in_again();
@@ -234,17 +215,7 @@ pub async fn new(State(app): State<Arc<App>>, ctx: Ctx, headers: HeaderMap) -> R
     if !app.config.extensions.connect.enabled {
         return disabled(&app, &ctx);
     }
-    if p.require_recent_session_sign_in(app.auth.now()).is_err() {
-        return sign_in_again_as(&app, &ctx, &p).await;
-    }
-    page(
-        &app,
-        &ctx,
-        StatusCode::OK,
-        "A token for Posit Connect's clients",
-        Note::None,
-        &form_body(&app),
-    )
+    form_page(&app, &ctx, &p, StatusCode::OK, Note::None).await
 }
 
 #[derive(Deserialize)]
@@ -253,11 +224,20 @@ pub struct CreateForm {
     expires: u32,
     #[serde(default)]
     space: String,
+    #[serde(default)]
+    password: String,
+}
+
+impl Drop for CreateForm {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
 }
 
 pub async fn create(
     State(app): State<Arc<App>>,
     ctx: Ctx,
+    HostTransport(transport): HostTransport,
     headers: HeaderMap,
     Form(form): Form<CreateForm>,
 ) -> Response {
@@ -294,9 +274,20 @@ pub async fn create(
         };
         vec![TokenScope::Read, TokenScope::Deploy { space: Some(name) }]
     };
+    let password = (!form.password.is_empty()).then_some(form.password.as_str());
+    let proof = match app
+        .auth
+        .prove_fresh(&p, password, ctx.client, transport)
+        .await
+    {
+        Ok(proof) => proof,
+        Err(e) => {
+            return form_page(&app, &ctx, &p, status_of(e.code), Note::Error(&e.message)).await;
+        }
+    };
     let made = app
         .auth
-        .create_connect_token(
+        .create_connect_token_proved(
             &p,
             NewToken {
                 label: form.label.trim().to_owned(),
@@ -304,14 +295,11 @@ pub async fn create(
                 expires_at: Some(app.auth.now() + i64::from(form.expires) * DAY_MS),
                 user: None,
             },
-            |p, now| p.require_recent_session_sign_in(now),
+            &proof,
         )
         .await;
     let issued = match made {
         Ok(issued) => issued,
-        Err(e) if e.code == ErrorCode::AuthRecentSigninRequired => {
-            return sign_in_again_as(&app, &ctx, &p).await;
-        }
         Err(e) => return error_page(&app, &ctx, &e),
     };
     let hub = &app.hub_origin;

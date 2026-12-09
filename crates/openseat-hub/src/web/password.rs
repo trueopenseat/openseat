@@ -90,14 +90,15 @@ fn others_body() -> String {
 }
 
 /// What the page says to an account that has no password on this Hub.
-const NO_PASSWORD: &str = "<p>This account has no password on this Hub: it signs in with a \
-    provider or with its account on the host. Change that password where it is kept.</p>";
+const NO_PASSWORD: &str = "<p>This account has no password on this Hub that it may sign in \
+    with: it signs in with a provider or with its account on the host, or the operator \
+    allows local passwords for administrators only. Change that password where it is kept.</p>";
 
 pub async fn show(State(app): State<Arc<App>>, ctx: Ctx, headers: HeaderMap) -> Response {
     let Some(p) = signed_in(&app, &ctx, &headers).await else {
         return to_sign_in();
     };
-    let mut body = if p.user.password_hash.is_some() {
+    let mut body = if app.auth.local_password_usable(&p.user) {
         form_body()
     } else {
         NO_PASSWORD.to_owned()
@@ -120,7 +121,7 @@ pub async fn change(
         let body = format!("{}{}{}", form_body(), others_body(), back());
         plain(&app, &ctx, status, Note::Error(note), &body)
     };
-    if p.user.password_hash.is_none() {
+    if !app.auth.local_password_usable(&p.user) {
         let body = format!("{NO_PASSWORD}{}", back());
         return plain(&app, &ctx, StatusCode::BAD_REQUEST, Note::None, &body);
     }

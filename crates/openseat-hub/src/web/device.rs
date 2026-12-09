@@ -8,10 +8,12 @@
 //! Every form is a `POST`, which the origin rule of the Hub host refuses
 //! from any other origin.
 
-use super::{DEVICE_PATH, Note, SIGNIN_PATH, add_cookie, escape, page, redirect, status_of};
+use super::{
+    DEVICE_PATH, Note, SIGNIN_PATH, SIGNOUT_PATH, add_cookie, escape, page, redirect, status_of,
+};
 use crate::api::{Ctx, HostTransport, session_cookie};
 use crate::state::App;
-use axum::extract::{Form, State};
+use axum::extract::{Form, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use openseat_auth::Principal;
@@ -34,14 +36,15 @@ pub struct DeviceForm {
     password: String,
 }
 
-fn code_form() -> String {
+fn code_form(prefill: &str) -> String {
     format!(
         "<p>Type the code that <code>openseat login</code> shows in your terminal.</p>\
          <form method=\"post\" action=\"{DEVICE_PATH}\">\
          <label for=\"user_code\">Code</label>\
          <input id=\"user_code\" name=\"user_code\" autocomplete=\"off\" autocapitalize=\"characters\" \
-         spellcheck=\"false\" required autofocus>\
-         <button type=\"submit\">Continue</button></form>"
+         spellcheck=\"false\" required autofocus value=\"{}\">\
+         <button type=\"submit\">Continue</button></form>",
+        escape(prefill)
     )
 }
 
@@ -105,19 +108,29 @@ fn approval_body(view: &DeviceRequestView, user: &str) -> String {
     let admin = view.scopes.contains(&TokenScope::Admin);
     let needs = if admin {
         "The <code>admin</code> scope needs"
-    } else {
+    } else if view.fresh {
         "A recent sign-in, which this request asks for, needs"
+    } else {
+        "Your sign-in is more than five minutes old, so approving needs"
     };
     match &view.admin {
-        AdminGrant::NotAsked => body.push_str(&approve("")),
+        AdminGrant::SessionRecent => body.push_str(&approve("")),
+        AdminGrant::SignInAgain => body.push_str(&format!(
+            "<p class=\"note\" role=\"alert\">Your sign-in is more than five minutes old, and \
+             this account has no password the Hub can check. To approve, sign out and sign in \
+             again; you come back to this request with its code kept, and can approve then.</p>\
+             <form method=\"post\" action=\"{SIGNOUT_PATH}?return={}\">\
+             <button type=\"submit\">Sign out and sign in again</button></form>",
+            encode_segment(&format!("{DEVICE_PATH}?user_code={}", view.user_code))
+        )),
         AdminGrant::NotAllowed if admin => body.push_str(
             "<p class=\"note\" role=\"alert\">This request asks for the <code>admin</code> \
              scope, which your account cannot grant here. You can only deny it.</p>",
         ),
         AdminGrant::NotAllowed => body.push_str(
             "<p class=\"note\" role=\"alert\">This request asks for a recent sign-in, which \
-             your account cannot prove here: its provider cannot say when you signed in. You \
-             can only deny it.</p>",
+             your account cannot prove here: its provider cannot say when you signed in, or the \
+             operator has not set it to be asked. You can only deny it.</p>",
         ),
         AdminGrant::Password => body.push_str(&approve(&format!(
             "<label for=\"password\">{needs} your password again</label>\
@@ -176,7 +189,18 @@ fn to_sign_in() -> Response {
     )
 }
 
-pub async fn show(State(app): State<Arc<App>>, ctx: Ctx, headers: HeaderMap) -> Response {
+#[derive(Deserialize, Default)]
+pub struct ShowQuery {
+    #[serde(default)]
+    user_code: String,
+}
+
+pub async fn show(
+    State(app): State<Arc<App>>,
+    ctx: Ctx,
+    headers: HeaderMap,
+    Query(query): Query<ShowQuery>,
+) -> Response {
     if signed_in(&app, &ctx, &headers).await.is_none() {
         return to_sign_in();
     }
@@ -186,7 +210,7 @@ pub async fn show(State(app): State<Arc<App>>, ctx: Ctx, headers: HeaderMap) -> 
         StatusCode::OK,
         "Sign in from the command line",
         Note::None,
-        &code_form(),
+        &code_form(&query.user_code.chars().take(32).collect::<String>()),
     )
 }
 
@@ -207,7 +231,7 @@ pub async fn submit(
             status_of(error.code),
             "Sign in from the command line",
             Note::Error(&error.message),
-            &code_form(),
+            &code_form(""),
         )
     };
     let approve = match form.action.as_str() {
