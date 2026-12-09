@@ -62,12 +62,13 @@ pub fn fingerprints(
     put("content.mode", json(&config.content.mode));
     put("content.domain", json(&config.content.domain));
     put("content.host", json(&config.content.host));
-    put("server.hub_host", config.server.hub_host.clone());
+    // `server.hub_host` is not named by §6: it is part of the rest of
+    // the configuration, which is shown and never enforced.
     put("cluster.node_timeout", json(&config.cluster.node_timeout));
     put("cluster.run_grace", json(&config.cluster.run_grace));
     // The kind of the shared file system, and for NFS its major version.
     let (kind, major) = match mount {
-        Some(mount) => (format!("{:?}", mount.kind), mount.nfs_major),
+        Some(mount) => (mount_kind_text(mount.kind.clone()), mount.nfs_major),
         None => ("unknown".to_owned(), None),
     };
     put("filesystem.kind", kind);
@@ -97,6 +98,12 @@ pub fn fingerprints(
         mount
             .map(|mount| mount.options.join(","))
             .unwrap_or_default(),
+    );
+    put(&format!("{SHOWN}images"), images_of(config));
+    put(&format!("{SHOWN}deadlines"), deadlines_of(config));
+    put(
+        &format!("{SHOWN}configuration"),
+        rest_of_configuration(config),
     );
     found
 }
@@ -143,6 +150,116 @@ pub fn mismatch_text(differences: &[Difference], against: &str) -> Option<String
          configuration or the mount), then start it again",
         items.join(", ")
     ))
+}
+
+/// The text of a kind of mount in the fingerprints. It is fixed here,
+/// and is not the `Debug` text of the variant, which a later release may
+/// change: a variant renamed then must not change the fingerprint of a
+/// value that did not change.
+fn mount_kind_text(kind: crate::mounts::Kind) -> String {
+    match kind {
+        crate::mounts::Kind::Local => "local",
+        crate::mounts::Kind::Nfs => "nfs",
+        crate::mounts::Kind::GlusterFs => "glusterfs",
+        crate::mounts::Kind::OtherNetwork => "other-network",
+    }
+    .to_owned()
+}
+
+/// The images of the backends that run content in images, by name and
+/// reference: the ids they are found under. Reported, not enforced: a
+/// node that was given another image still joins, and `admin nodes`
+/// shows the difference (C136(4)).
+fn images_of(config: &HubConfig) -> String {
+    config
+        .images
+        .iter()
+        .map(|image| format!("{} {}", image.name, image.reference))
+        .collect::<Vec<String>>()
+        .join("\n")
+}
+
+/// Whether each backend can set a deadline for a run (§4). Reported,
+/// not enforced.
+fn deadlines_of(config: &HubConfig) -> String {
+    config
+        .backends
+        .iter()
+        .map(|backend| {
+            format!(
+                "{} {}",
+                backend.name,
+                if backend.kind.can_set_deadline() {
+                    "yes"
+                } else {
+                    "no"
+                }
+            )
+        })
+        .collect::<Vec<String>>()
+        .join("\n")
+}
+
+/// The rest of the configuration: the tables that say how the
+/// installation behaves, without the node's own settings and without the
+/// values that have an item of their own. Reported, not enforced.
+fn rest_of_configuration(config: &HubConfig) -> String {
+    let parts = vec![
+        part("access", &config.access, &[]),
+        part("auth", &config.auth, &[]),
+        part("builds", &config.builds, &[]),
+        part("content", &config.content, &["mode", "domain", "host"]),
+        part("content_types", &config.content_types, &[]),
+        part(
+            "database",
+            &config.database,
+            &[
+                "password_file",
+                "tls_ca_file",
+                "tls_client_cert",
+                "tls_client_key",
+            ],
+        ),
+        part("defaults", &config.defaults, &[]),
+        part("dispatch", &config.dispatch, &[]),
+        part("email", &config.email, &[]),
+        part("extensions", &config.extensions, &[]),
+        part("integrations", &config.integrations, &[]),
+        part("isolation", &config.isolation, &["uid_range"]),
+        part("limits", &config.limits, &[]),
+        part("repositories", &config.repositories, &[]),
+        part("retention", &config.retention, &[]),
+        part("safeguards", &config.safeguards, &[]),
+        part(
+            "server",
+            &config.server,
+            &[
+                "listen",
+                "tls_cert",
+                "tls_key",
+                "trusted_proxies",
+                "outbound_proxy",
+                "data_dir",
+                "keys_dir",
+            ],
+        ),
+        part("sources", &config.sources, &[]),
+        part("telemetry", &config.telemetry, &[]),
+        part("cluster", &config.cluster, &["node_timeout", "run_grace"]),
+    ];
+    serde_json::to_string(&parts).unwrap_or_default()
+}
+
+/// One table of the configuration as a JSON value, without the keys that
+/// are the node's own or that have an item of their own.
+fn part<T: Serialize>(name: &str, value: &T, without: &[&str]) -> (String, serde_json::Value) {
+    let mut value = serde_json::to_value(value).unwrap_or(serde_json::Value::Null);
+    if let Some(object) = value.as_object_mut() {
+        for key in without {
+            object.remove(*key);
+        }
+    }
+    (name.to_owned(), value)
 }
 
 #[cfg(test)]
@@ -267,5 +384,96 @@ mod tests {
         let one = map(&[("data_dir", "/srv/secret-place")]);
         assert!(!one["data_dir"].contains("secret"));
         assert_eq!(one["data_dir"].len(), 64);
+    }
+
+    /// [C136(6)] The Low points of the review that are in this file:
+    /// `server.hub_host` is not named by §6, so a node that differs in
+    /// it is shown the difference and joins; and the text of a kind of
+    /// mount is fixed here, not the `Debug` text of the variant.
+    #[test]
+    fn hub_host_is_shown_and_the_text_of_a_mount_kind_is_fixed() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::load_or_create(dir.path()).unwrap();
+        let plain = fingerprints(&config(), &keys, None, "p");
+        let mut other = config();
+        other.server.hub_host = "hub.example".to_owned();
+        let other = fingerprints(&other, &keys, None, "p");
+        assert_eq!(
+            differences(&other, &plain),
+            vec![Difference {
+                item: "shown.configuration".into(),
+                enforced: false
+            }]
+        );
+        assert_eq!(mount_kind_text(crate::mounts::Kind::Local), "local");
+        assert_eq!(mount_kind_text(crate::mounts::Kind::Nfs), "nfs");
+        assert_eq!(mount_kind_text(crate::mounts::Kind::GlusterFs), "glusterfs");
+        assert_eq!(
+            mount_kind_text(crate::mounts::Kind::OtherNetwork),
+            "other-network"
+        );
+    }
+
+    /// [C136(4)] The three items of §6 that are only shown and were not
+    /// recorded: the images, whether each backend can set a deadline, and
+    /// the rest of the configuration. A node that differs in one of them
+    /// joins, and `admin nodes` shows the difference.
+    #[test]
+    fn the_images_the_deadlines_and_the_rest_of_the_configuration_are_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::load_or_create(dir.path()).unwrap();
+        let plain = fingerprints(&config(), &keys, None, "p");
+        for item in ["shown.images", "shown.deadlines", "shown.configuration"] {
+            assert!(plain.contains_key(item), "{item}: {plain:?}");
+        }
+        let shown = |a: &BTreeMap<String, String>, b: &BTreeMap<String, String>| {
+            differences(a, b)
+                .into_iter()
+                .map(|difference| (difference.item, difference.enforced))
+                .collect::<Vec<_>>()
+        };
+
+        // A backend that runs images: one image, and a kind that can set
+        // a deadline.
+        let with_images = HubConfig::parse(
+            "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8080\"\n\
+             data_dir = \"/srv/data\"\nkeys_dir = \"/srv/keys\"\nallow_insecure_cookies = true\n\
+             [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+             [[interpreters.python]]\nversion = \"3.1\"\npath = \"/nonexistent/python3\"\n\
+             [[backends]]\nname = \"testing\"\nkind = \"podman\"\ndefault = true\n\
+             [[images]]\nname = \"default\"\nreference = \"localhost/openseat-base:1\"\n",
+        )
+        .unwrap();
+        let images = fingerprints(&with_images, &keys, None, "p");
+        // The image and the deadline are shown and never enforced; the
+        // backend of another kind is enforced, as it was.
+        assert_eq!(
+            shown(&images, &plain),
+            vec![
+                ("backend.testing".to_owned(), true),
+                ("shown.deadlines".to_owned(), false),
+                ("shown.images".to_owned(), false),
+            ]
+        );
+
+        // A setting that has no item of its own changes the rest of the
+        // configuration, and is shown.
+        let mut other = config();
+        other.access.max_stale = openseat_types::units::Duration::from_mins(10);
+        let other = fingerprints(&other, &keys, None, "p");
+        assert_eq!(
+            shown(&other, &plain),
+            vec![("shown.configuration".to_owned(), false)]
+        );
+
+        // A value that has an item of its own does not change it.
+        let mut slower = config();
+        slower.cluster.node_timeout = openseat_types::units::Duration::from_secs(45);
+        let slower = fingerprints(&slower, &keys, None, "p");
+        assert_eq!(slower["shown.configuration"], plain["shown.configuration"]);
+        assert_eq!(
+            shown(&slower, &plain),
+            vec![("cluster.node_timeout".to_owned(), true)]
+        );
     }
 }

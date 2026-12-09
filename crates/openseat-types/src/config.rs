@@ -643,6 +643,20 @@ impl BackendKind {
         matches!(self, BackendKind::Process)
     }
 
+    /// Whether the kind can set a deadline for a run (stage 5, §4): the
+    /// helper arms a timer for a unit of the service manager, `podman`
+    /// reads a deadline file in the container, and a plain process of the
+    /// Hub's own user cannot. The likeness of the nodes shows it, and
+    /// does not enforce it (C136(4)).
+    pub const fn can_set_deadline(self) -> bool {
+        match self {
+            BackendKind::Systemd | BackendKind::Podman => true,
+            #[cfg(any(test, feature = "test-kind"))]
+            BackendKind::Test => false,
+            BackendKind::Process => false,
+        }
+    }
+
     /// Whether the kind is the one a test gives, which may stand beside
     /// any other entry. Only `test` is; a kind added later must be put on
     /// one side here.
