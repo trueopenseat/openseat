@@ -5131,3 +5131,29 @@ async fn a_run_has_no_deadline_where_none_moves() {
             .any(|call| matches!(call, Call::MoveDeadline { .. }))
     );
 }
+
+/// A run that its backend stopped at its moving deadline ends lost with
+/// the detail `deadline` in the event, and, because it certainly does not
+/// go any more, is tried again under the job's `retries` (C79, C101). A
+/// run that was only given up is not (checked by the tests of the
+/// janitor).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_stopped_at_its_deadline_is_lost_with_the_detail_and_tried_again() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "[job]\nretries = 1\n").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    assert!(hub.fake.end_run(going.id, RunEnd::Deadline, None));
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Lost, "{run:?}");
+    assert_eq!(run.reason, Some(ErrorCode::RunLost));
+    assert!(
+        run.message.unwrap_or_default().contains("its deadline"),
+        "the message names the deadline"
+    );
+    let lost = hub.events.last("run.lost").expect("the event of the end");
+    assert_eq!(lost.detail["detail"], "deadline", "{:?}", lost.detail);
+    let retry = runs_of(&hub, space.id, 2).await[0].clone();
+    assert_eq!(retry.retry_of, Some(run.id));
+}
