@@ -1896,6 +1896,14 @@ async fn rebuilds_are_for_administrators_with_the_admin_scope_and_one_runs_at_a_
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(state, "finished");
+    // The task that drives rebuilds takes up any row that is `running`
+    // and every start or look wakes it: the row stored below would be its
+    // to end, and the cancel would answer `finished` (order 009). The task
+    // is held while the test works on the row.
+    assert!(
+        fixture.app.deployer.hold_rebuild_driver().await,
+        "the task that drives rebuilds did not end"
+    );
 
     // While one runs, another is refused; a cancel ends it.
     let now = fixture.app.now();
@@ -1940,6 +1948,7 @@ async fn rebuilds_are_for_administrators_with_the_admin_scope_and_one_runs_at_a_
     .await;
     assert_eq!(cancelled.status, StatusCode::OK);
     assert_eq!(cancelled.json()["state"], "cancelled");
+    fixture.app.deployer.release_rebuild_driver();
     let all = json(
         &fixture,
         "POST",
