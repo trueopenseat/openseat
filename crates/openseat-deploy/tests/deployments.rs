@@ -1699,6 +1699,21 @@ async fn a_result_the_task_s_log_did_not_take_is_written_at_the_next_start_witho
         let next = Hub::on(hub.host.clone(), config());
         assert_eq!(next.deployer.recover().await.unwrap().ends, vec![begun.id]);
         assert!(log_ends_with_result(&next, begun.id));
+        // C135(3): the failed phase and the mark are written before the
+        // result, as the task's own end would have written them.
+        let text = std::fs::read_to_string(next.deployer.logs().path(begun.id)).unwrap();
+        assert_eq!(
+            text.matches(openseat_deploy::deploy_log::END_BEGUN).count(),
+            1,
+            "{text}"
+        );
+        let failed_phases = text
+            .lines()
+            .filter(|line| line.contains("\"event\":\"phase\"") && line.contains("\"failed\""))
+            .count();
+        assert_eq!(failed_phases, usize::from(exit_at_start), "{text}");
+        let mark = text.find(openseat_deploy::deploy_log::END_BEGUN).unwrap();
+        assert!(mark < text.rfind("\"event\":\"result\"").unwrap(), "{text}");
         assert!(
             !note.is_file(),
             "the note is removed once the result is written"

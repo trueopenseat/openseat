@@ -3409,6 +3409,27 @@ impl<S: Store + 'static> Deployer<S> {
             self.inner.logs.clear_owed_result(id).await;
             return Ok(Some(false));
         }
+        // What the task's own end would have written before its result
+        // (C135(3)): the phase that failed, if the log does not have it,
+        // and the mark. Both were refused with the result, or never tried.
+        let cut = tokio::task::spawn_blocking({
+            let path = self.inner.logs.path(id);
+            move || crate::deploy_log::phase_cut(&path)
+        })
+        .await
+        .unwrap_or_default();
+        if let Some(phase) = owed.error.as_ref().and_then(|body| body.phase)
+            && !cut.is_some_and(|(name, failed)| failed && name == phase)
+        {
+            log.phase(phase, PhaseStatus::Failed, None);
+        }
+        if !log.end_begun().await {
+            release(Some(lock)).await;
+            self.inner.logs.close(id);
+            return Err(internal(
+                "the log did not take the mark of the end of a deployment that was noted",
+            ));
+        }
         let written = log.result(owed.state, owed.error).await;
         release(Some(lock)).await;
         self.inner.logs.close(id);
