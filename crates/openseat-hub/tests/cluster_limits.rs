@@ -293,9 +293,19 @@ fn a_node_that_rejoins_keeps_only_the_instances_there_is_room_for() {
             !over.is_empty()
         },
     );
-    // The limit held throughout, and the space answers on every node.
+    // The limit held throughout, and the space answers on every node that
+    // holds a place of it. A node that holds none, as the one that lost
+    // all its instances may, has no instance to answer with: the cluster
+    // is at its maximum, and the node does not start another (C131(1)).
     assert!(all_places(&cluster) <= 3, "{:?}", places(&cluster));
+    let held = places(&cluster);
     for index in 0..NODES {
-        assert_eq!(ask(cluster.node(index), &token), 200);
+        if held.contains_key(cluster.node(index).name()) {
+            eventually(
+                "a node that holds a place to answer",
+                Duration::from_secs(30),
+                || ask(cluster.node(index), &token) == 200,
+            );
+        }
     }
 }
