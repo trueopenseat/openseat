@@ -313,13 +313,14 @@ pub const LOCAL_SOURCE: &str = "local";
 /// flag in an `INTEGER` column holding 0 or 1; another database may keep
 /// it as a boolean. The schema description reads these, and only these,
 /// as flags.
-pub const FLAG_COLUMNS: [(&str, &str); 16] = [
+pub const FLAG_COLUMNS: [(&str, &str); 17] = [
     ("addresses", "is_primary"),
     ("deployments", "keep_settings"),
     ("device_codes", "fresh"),
     ("rebuilds", "allow_weaker"),
     ("rebuilds", "include_owner_integrations"),
     ("runs", "params_given"),
+    ("runs", "has_deadline"),
     ("saml_requests", "fresh"),
     ("schedules", "paused"),
     ("sources", "follow"),
@@ -890,6 +891,101 @@ pub struct Run {
     /// The variant the run renders (stage 3d); empty for the default
     /// rendering. A retry keeps it.
     pub variant: String,
+    /// Whether the run was started with a deadline that its holder moves
+    /// (stage 5, C79). A run without one is never tried again by the Hub
+    /// itself when its holder is gone: it may still be running.
+    pub has_deadline: bool,
+}
+
+/// What a request for a run must pass, decided in the store over the
+/// space's unfinished runs (stage 5, C84): the same answer whichever
+/// member asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunGate {
+    /// The space's `concurrency`. With `skip`, a request is refused while
+    /// a run of the same variant is queued or running.
+    pub concurrency: openseat_types::settings::Concurrency,
+    /// The most runs of the space that may wait (`limits.run_queue`).
+    pub queue: u32,
+}
+
+/// What the store answered a request for a run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Admitted {
+    /// The run is stored, `queued`.
+    Yes,
+    /// A run of the same variant is not over, and the space skips.
+    /// Nothing is stored.
+    AlreadyActive(RunId, RunState),
+    /// So many runs of the space wait already. Nothing is stored.
+    QueueFull(usize),
+}
+
+impl RunGate {
+    /// The answer for a run of `variant`, given the space's unfinished
+    /// runs, each with its state and variant.
+    pub fn admits(&self, unfinished: &[(RunId, RunState, String)], variant: &str) -> Admitted {
+        if self.concurrency == openseat_types::settings::Concurrency::Skip
+            && let Some((id, state, _)) = unfinished.iter().find(|(_, _, of)| of == variant)
+        {
+            return Admitted::AlreadyActive(*id, *state);
+        }
+        let waiting = unfinished
+            .iter()
+            .filter(|(_, state, _)| *state == RunState::Queued)
+            .count();
+        if waiting >= usize::try_from(self.queue).unwrap_or(usize::MAX) {
+            return Admitted::QueueFull(waiting);
+        }
+        Admitted::Yes
+    }
+}
+
+/// What the take of a waiting run must pass, decided in the store over
+/// the space's running runs (stage 5, C84).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TakeGate {
+    /// The most runs of the space that may be `running` once the run is
+    /// taken (`limits.runs_per_space`); `None` for a run that no limit of
+    /// its space holds, as the render of a deployment.
+    pub per_space: Option<u32>,
+    /// With `allow`, runs of one variant overlap. With `queue` or `skip`,
+    /// the run is taken only while no run of its variant is `running`.
+    pub concurrency: openseat_types::settings::Concurrency,
+}
+
+impl TakeGate {
+    /// Whether one more run of `variant` may be `running`, given the
+    /// variants of the space's running runs.
+    pub fn admits(&self, going: &[String], variant: &str) -> bool {
+        self.per_space
+            .is_none_or(|most| going.len() < usize::try_from(most).unwrap_or(usize::MAX))
+            && (self.concurrency == openseat_types::settings::Concurrency::Allow
+                || !going.iter().any(|of| of == variant))
+    }
+}
+
+/// What the store answered the take of a waiting run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Taken {
+    /// The run is `running` and names the taker. The stored row.
+    Yes(Run),
+    /// The space's limits allow no further run now. Nothing is written.
+    NoRoom,
+    /// The run does not wait any more as the taker read it: it was
+    /// taken, cancelled or changed. Nothing is written.
+    NotQueued,
+    /// The space is held by another member, which alone takes its runs
+    /// (C102). Nothing is written.
+    HeldBy(NodeId),
+}
+
+/// What the store answered the end of a run written as its holder.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ended {
+    Yes(EndedRun),
+    /// The run's row names another member. Nothing is written.
+    NotMine,
 }
 
 /// What a space's schedule holds beside its settings. A space has one

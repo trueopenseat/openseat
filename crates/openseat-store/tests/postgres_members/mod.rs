@@ -1597,7 +1597,9 @@ async fn without_members_a_take_is_as_before() {
     // A schema at 20: a Hub takes the lease before it migrates.
     let mut admin = case.admin().await;
     sqlx::raw_sql(
-        "DROP TABLE space_placement; DROP TABLE node_beats; DROP TABLE nodes;
+        "ALTER TABLE runs DROP COLUMN has_deadline;
+         DELETE FROM schema_migrations WHERE number = 22;
+         DROP TABLE space_placement; DROP TABLE node_beats; DROP TABLE nodes;
          DELETE FROM schema_migrations WHERE number = 21",
     )
     .execute(&mut admin)

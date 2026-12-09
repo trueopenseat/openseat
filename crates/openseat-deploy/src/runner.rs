@@ -704,6 +704,7 @@ impl<S: Store + 'static> Deployer<S> {
                 .then(|| object(version.params.defaults().to_json_value())),
             params_given: false,
             variant: String::new(),
+            has_deadline: false,
         }
     }
 

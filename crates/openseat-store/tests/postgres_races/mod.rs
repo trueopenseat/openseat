@@ -679,3 +679,151 @@ async fn a_deleted_space_s_id_waits_for_the_deletion_of_its_data_row() {
     })
     .await;
 }
+
+/// A job-kind space with two runs that wait.
+async fn two_waiting_runs(store: &PgStore) -> (Space, [openseat_store::model::Run; 2]) {
+    let (owner, space) = owner_and_space(store).await;
+    let files = fx::bundle(&space, &format!("sha256:{}", random_hex()));
+    store.insert_bundle(&files).await.unwrap();
+    let version = store.insert_version(&fx::version(&files)).await.unwrap();
+    let waiting = [runs::run(&version, &owner), runs::run(&version, &owner)];
+    (space, waiting)
+}
+
+/// [5.2d1, C84] Two members take two runs of a space that has room for
+/// one. Under the placement row's lock the second waits and finds no
+/// room; without it both are taken, and the limit is passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_placement_row_guards_the_limit_of_a_space_s_runs() {
+    use openseat_store::model::{NodeId, TakeGate, Taken};
+    use openseat_types::api::runs::RunState;
+    use openseat_types::settings::Concurrency;
+    both_ways(|store, guarded| async move {
+        let (space, waiting) = two_waiting_runs(&store).await;
+        for run in &waiting {
+            store.insert_run(run).await.unwrap();
+        }
+        if !guarded {
+            store.without_guard("take_run");
+        }
+        let room = TakeGate {
+            per_space: Some(1),
+            concurrency: Concurrency::Allow,
+        };
+        let (a, b) = (store.clone(), store.clone());
+        let [one, two] = waiting.map(|run| openseat_store::model::Run {
+            state: RunState::Running,
+            started_at: Some(NOW),
+            ..run
+        });
+        let (x, y, waited) = race(
+            &store,
+            "take_run",
+            Point::BeforeCommit,
+            async move {
+                a.take_run(&one, &NodeId("node-1".to_owned()), room, false)
+                    .await
+            },
+            async move {
+                b.take_run(&two, &NodeId("node-2".to_owned()), room, false)
+                    .await
+            },
+        )
+        .await;
+        assert!(matches!(x.unwrap(), Taken::Yes(row) if row.node_id == "node-1"));
+        let going = store
+            .list_unfinished_runs_of(space.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.state == RunState::Running)
+            .count();
+        if guarded {
+            assert!(waited);
+            assert_eq!(y.unwrap(), Taken::NoRoom);
+            assert_eq!(going, 1);
+        } else {
+            // Two runs going, with room for one.
+            assert!(matches!(y.unwrap(), Taken::Yes(row) if row.node_id == "node-2"));
+            assert_eq!(going, 2);
+        }
+    })
+    .await;
+}
+
+/// [5.2d1, C84] Two requests against a queue with one place. Under the
+/// placement row's lock the second waits and is refused; without it both
+/// are stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_placement_row_guards_the_queue_of_a_space() {
+    use openseat_store::model::{Admitted, RunGate};
+    use openseat_types::settings::Concurrency;
+    both_ways(|store, guarded| async move {
+        let (space, [one, two]) = two_waiting_runs(&store).await;
+        if !guarded {
+            store.without_guard("request_run");
+        }
+        let gate = RunGate {
+            concurrency: Concurrency::Queue,
+            queue: 1,
+        };
+        let (a, b) = (store.clone(), store.clone());
+        let (x, y, waited) = race(
+            &store,
+            "request_run",
+            Point::BeforeCommit,
+            async move { a.request_run(&one, gate).await },
+            async move { b.request_run(&two, gate).await },
+        )
+        .await;
+        assert_eq!(x.unwrap(), Admitted::Yes);
+        let stored = store.list_unfinished_runs_of(space.id).await.unwrap().len();
+        if guarded {
+            assert!(waited);
+            assert_eq!(y.unwrap(), Admitted::QueueFull(1));
+            assert_eq!(stored, 1);
+        } else {
+            // Two runs wait, in a queue of one.
+            assert_eq!(y.unwrap(), Admitted::Yes);
+            assert_eq!(stored, 2);
+        }
+    })
+    .await;
+}
+
+/// [5.2d1, C84] The same with `skip`: of two requests at once one is
+/// admitted, and without the lock both are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_placement_row_guards_a_space_that_skips() {
+    use openseat_store::model::{Admitted, RunGate};
+    use openseat_types::api::runs::RunState;
+    use openseat_types::settings::Concurrency;
+    both_ways(|store, guarded| async move {
+        let (_, [one, two]) = two_waiting_runs(&store).await;
+        if !guarded {
+            store.without_guard("request_run");
+        }
+        let gate = RunGate {
+            concurrency: Concurrency::Skip,
+            queue: 9,
+        };
+        let first = one.id;
+        let (a, b) = (store.clone(), store.clone());
+        let (x, y, waited) = race(
+            &store,
+            "request_run",
+            Point::BeforeCommit,
+            async move { a.request_run(&one, gate).await },
+            async move { b.request_run(&two, gate).await },
+        )
+        .await;
+        assert_eq!(x.unwrap(), Admitted::Yes);
+        if guarded {
+            assert!(waited);
+            assert_eq!(y.unwrap(), Admitted::AlreadyActive(first, RunState::Queued));
+        } else {
+            assert_eq!(y.unwrap(), Admitted::Yes);
+        }
+    })
+    .await;
+}

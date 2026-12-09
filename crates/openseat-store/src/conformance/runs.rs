@@ -1,12 +1,16 @@
 //! Runs, outputs and the pointer to a space's current output.
 
 use super::{T0, bundle, deployment, space, user, version};
-use crate::model::{Bundle, Output, Run, Space, SpaceKind, StrayUnit, User, Version};
+use crate::model::{
+    Admitted, Bundle, EndWrites, Ended, MailKind, NodeId, Output, Run, RunGate, Space, SpaceKind,
+    StrayUnit, TakeGate, Taken, User, Version,
+};
 use crate::repo::{Store, StoreError};
 use openseat_types::ErrorCode;
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::id::{InstanceId, OutputId, RunId};
 use openseat_types::plan::VersionPlan;
+use openseat_types::settings::Concurrency;
 
 pub fn job_plan() -> VersionPlan {
     serde_json::from_value(serde_json::json!({
@@ -52,6 +56,7 @@ pub fn run(of: &Version, by: &User) -> Run {
         params: None,
         params_given: false,
         variant: String::new(),
+        has_deadline: false,
     }
 }
 
@@ -1154,4 +1159,588 @@ pub async fn an_activation_that_changes_no_row_writes_nothing<S: Store>(
     let (next, refresh) = an_activation_of(&w, &read, T0 + 3);
     hold(&next).await;
     refused_with_nothing_written(store, &next, &refresh, &read).await;
+}
+
+// ---------------------------------------------------------------------
+// The gate of a space's runs, and writes as a run's holder (stage 5,
+// piece 5.2d1).
+
+fn node(name: &str) -> NodeId {
+    NodeId(name.to_owned())
+}
+
+fn gate(concurrency: Concurrency, queue: u32) -> RunGate {
+    RunGate { concurrency, queue }
+}
+
+fn room(per_space: u32, concurrency: Concurrency) -> TakeGate {
+    TakeGate {
+        per_space: Some(per_space),
+        concurrency,
+    }
+}
+
+/// `run`, prepared as its taker prepares it.
+fn started(run: &Run, at: i64) -> Run {
+    let mut next = run.clone();
+    next.state = RunState::Running;
+    next.updated_at = at;
+    next.started_at = Some(at);
+    next.instance_id = Some(InstanceId::new());
+    next.time_limit = Some(60_000);
+    next
+}
+
+/// A run stored `queued` and taken by `by`.
+async fn taken<S: Store>(store: &S, w: &World, by: &str) -> Run {
+    let row = run(&w.one, &w.ada);
+    store.insert_run(&row).await.unwrap();
+    let gate = TakeGate {
+        per_space: None,
+        concurrency: Concurrency::Allow,
+    };
+    match store
+        .take_run(&started(&row, T0 + 1), &node(by), gate, false)
+        .await
+        .unwrap()
+    {
+        Taken::Yes(stored) => stored,
+        other => panic!("not taken: {other:?}"),
+    }
+}
+
+/// [5.2d1] A request passes the gate in the store: `skip` refuses while
+/// a run of the same variant is not over and names it; a full queue is
+/// refused with the number waiting; `queue` and `allow` admit. Nothing
+/// is stored with a refusal.
+pub async fn a_request_passes_the_gate<S: Store>(store: &S) {
+    let w = world(store).await;
+    let first = run(&w.one, &w.ada);
+    assert_eq!(
+        store
+            .request_run(&first, gate(Concurrency::Skip, 3))
+            .await
+            .unwrap(),
+        Admitted::Yes
+    );
+    assert_eq!(store.run(first.id).await.unwrap(), Some(first.clone()));
+    // The same request again, as after a lost answer, is the same run.
+    assert_eq!(
+        store
+            .request_run(&first, gate(Concurrency::Skip, 3))
+            .await
+            .unwrap(),
+        Admitted::Yes
+    );
+    // `skip`: a second run of the same variant is refused, by the id of
+    // the one that is not over; another variant is admitted.
+    let second = run(&w.one, &w.ada);
+    assert_eq!(
+        store
+            .request_run(&second, gate(Concurrency::Skip, 3))
+            .await
+            .unwrap(),
+        Admitted::AlreadyActive(first.id, RunState::Queued)
+    );
+    assert_eq!(store.run(second.id).await.unwrap(), None);
+    let mut of_emea = run(&w.one, &w.ada);
+    of_emea.variant = "emea".to_owned();
+    assert_eq!(
+        store
+            .request_run(&of_emea, gate(Concurrency::Skip, 3))
+            .await
+            .unwrap(),
+        Admitted::Yes
+    );
+    // A running run refuses as a waiting one does.
+    let going = match store
+        .take_run(
+            &started(&first, T0 + 1),
+            &node("node-1"),
+            room(2, Concurrency::Skip),
+            false,
+        )
+        .await
+        .unwrap()
+    {
+        Taken::Yes(stored) => stored,
+        other => panic!("not taken: {other:?}"),
+    };
+    assert_eq!(
+        store
+            .request_run(&second, gate(Concurrency::Skip, 3))
+            .await
+            .unwrap(),
+        Admitted::AlreadyActive(first.id, RunState::Running)
+    );
+    // `queue` and `allow` admit beside it, up to the queue's length:
+    // one waits already (the variant's), so two more fit in three.
+    for concurrency in [Concurrency::Queue, Concurrency::Allow] {
+        let next = run(&w.one, &w.ada);
+        assert_eq!(
+            store
+                .request_run(&next, gate(concurrency, 3))
+                .await
+                .unwrap(),
+            Admitted::Yes
+        );
+    }
+    let late = run(&w.one, &w.ada);
+    for concurrency in [Concurrency::Queue, Concurrency::Allow] {
+        assert_eq!(
+            store
+                .request_run(&late, gate(concurrency, 3))
+                .await
+                .unwrap(),
+            Admitted::QueueFull(3)
+        );
+    }
+    assert_eq!(store.run(late.id).await.unwrap(), None);
+    // A run that is over counts no more.
+    let mut over = going.clone();
+    over.state = RunState::Succeeded;
+    over.finished_at = Some(T0 + 9);
+    store.update_run(&over, RunState::Running).await.unwrap();
+    assert_eq!(
+        store
+            .request_run(&late, gate(Concurrency::Queue, 4))
+            .await
+            .unwrap(),
+        Admitted::Yes
+    );
+}
+
+/// [5.2d1] A waiting run is taken once, by one member: the row then
+/// names the taker and says whether it has a deadline. No room at the
+/// space's limit or, unless runs overlap, beside a run of the same
+/// variant; a run that was cancelled or taken is not taken.
+pub async fn a_waiting_run_is_taken_once<S: Store>(store: &S) {
+    let w = world(store).await;
+    let first = run(&w.one, &w.ada);
+    let second = run(&w.one, &w.ada);
+    let third = run(&w.one, &w.ada);
+    for row in [&first, &second, &third] {
+        store.insert_run(row).await.unwrap();
+    }
+    let prepared = started(&first, T0 + 3);
+    let stored = match store
+        .take_run(
+            &prepared,
+            &node("node-2"),
+            room(2, Concurrency::Allow),
+            true,
+        )
+        .await
+        .unwrap()
+    {
+        Taken::Yes(stored) => stored,
+        other => panic!("not taken: {other:?}"),
+    };
+    assert_eq!(stored, store.run(first.id).await.unwrap().unwrap());
+    assert_eq!(stored.state, RunState::Running);
+    // The row was written with the requester's id; it names the taker.
+    assert_eq!(
+        (first.node_id.as_str(), stored.node_id.as_str()),
+        ("node-1", "node-2")
+    );
+    assert!(stored.has_deadline);
+    assert_eq!(stored.revision, first.revision + 1);
+    assert_eq!(
+        (stored.started_at, &stored.instance_id, stored.time_limit),
+        (
+            prepared.started_at,
+            &prepared.instance_id,
+            prepared.time_limit
+        )
+    );
+    // Taken already: a second take of the same run writes nothing.
+    assert_eq!(
+        store
+            .take_run(
+                &prepared,
+                &node("node-1"),
+                room(2, Concurrency::Allow),
+                false
+            )
+            .await
+            .unwrap(),
+        Taken::NotQueued
+    );
+    assert_eq!(store.run(first.id).await.unwrap().unwrap(), stored);
+    // `queue` and `skip`: no room beside a run of the same variant;
+    // another variant has room.
+    for concurrency in [Concurrency::Queue, Concurrency::Skip] {
+        assert_eq!(
+            store
+                .take_run(
+                    &started(&second, T0 + 4),
+                    &node("node-1"),
+                    room(2, concurrency),
+                    false
+                )
+                .await
+                .unwrap(),
+            Taken::NoRoom
+        );
+    }
+    assert_eq!(
+        store.run(second.id).await.unwrap().unwrap().state,
+        RunState::Queued
+    );
+    let mut of_emea = run(&w.one, &w.ada);
+    of_emea.variant = "emea".to_owned();
+    store.insert_run(&of_emea).await.unwrap();
+    assert!(matches!(
+        store
+            .take_run(&started(&of_emea, T0 + 4), &node("node-1"), room(2, Concurrency::Queue), false)
+            .await
+            .unwrap(),
+        Taken::Yes(row) if row.node_id == "node-1" && !row.has_deadline
+    ));
+    // The space's limit holds whatever the concurrency: two are going.
+    assert_eq!(
+        store
+            .take_run(
+                &started(&second, T0 + 5),
+                &node("node-1"),
+                room(2, Concurrency::Allow),
+                false
+            )
+            .await
+            .unwrap(),
+        Taken::NoRoom
+    );
+    // A run that no limit of its space holds, as a deployment's.
+    let free = TakeGate {
+        per_space: None,
+        concurrency: Concurrency::Allow,
+    };
+    assert!(matches!(
+        store
+            .take_run(&started(&second, T0 + 5), &node("node-1"), free, false)
+            .await
+            .unwrap(),
+        Taken::Yes(_)
+    ));
+    // A run cancelled while it waited is not taken, nor one that never
+    // was stored.
+    let mut cancelled = third.clone();
+    cancelled.state = RunState::Cancelled;
+    cancelled.reason = Some(ErrorCode::RunCancelled);
+    let cancelled = store
+        .update_run(&cancelled, RunState::Queued)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .take_run(&started(&third, T0 + 6), &node("node-1"), free, false)
+            .await
+            .unwrap(),
+        Taken::NotQueued
+    );
+    assert_eq!(store.run(third.id).await.unwrap().unwrap(), cancelled);
+    assert_eq!(
+        store
+            .take_run(
+                &started(&run(&w.one, &w.ada), T0 + 6),
+                &node("node-1"),
+                free,
+                false
+            )
+            .await
+            .unwrap(),
+        Taken::NotQueued
+    );
+}
+
+/// [5.2d1] The end of a run, its mail rows and its retry are written
+/// only by the member its row names (C83).
+pub async fn a_run_is_ended_by_its_holder_only<S: Store>(store: &S) {
+    let w = world(store).await;
+    let settings = super::mail::settings(w.report.id, w.ada.id, &[], &["owner"]);
+    store.put_mail_settings(&settings, 0).await.unwrap();
+    let going = taken(store, &w, "node-1").await;
+    let mut failed = going.clone();
+    failed.state = RunState::Failed;
+    failed.reason = Some(ErrorCode::RunFailed);
+    failed.updated_at = T0 + 7;
+    failed.finished_at = Some(T0 + 7);
+    let mut retry = run(&w.one, &w.ada);
+    retry.retry_of = Some(going.id);
+    retry.attempt = 2;
+    let with_retry = EndWrites {
+        mail: Some(MailKind::Failure),
+        retry: Some(retry.clone()),
+    };
+    // Another member: nothing is written, neither end nor retry nor mail.
+    assert_eq!(
+        store
+            .end_run_as(&failed, &with_retry, &node("node-2"))
+            .await
+            .unwrap(),
+        Ended::NotMine
+    );
+    assert_eq!(store.run(going.id).await.unwrap().unwrap(), going);
+    assert_eq!(store.run(retry.id).await.unwrap(), None);
+    assert!(store.mail_of_run(going.id).await.unwrap().is_empty());
+    // A stale revision is a conflict, as for any end.
+    let mut stale = failed.clone();
+    stale.revision += 1;
+    assert_eq!(
+        store
+            .end_run_as(&stale, &with_retry, &node("node-1"))
+            .await
+            .unwrap_err(),
+        StoreError::Conflict
+    );
+    // The holder: the end and the retry in one update.
+    let ended = match store
+        .end_run_as(&failed, &with_retry, &node("node-1"))
+        .await
+        .unwrap()
+    {
+        Ended::Yes(ended) => ended,
+        Ended::NotMine => panic!("the holder's end was refused"),
+    };
+    assert_eq!(ended.run.state, RunState::Failed);
+    assert_eq!(ended.retry, Some(retry.clone()));
+    assert_eq!(store.run(retry.id).await.unwrap(), Some(retry));
+    // A run that is over is not ended again: a conflict for its holder,
+    // and not the other member's either.
+    assert_eq!(
+        store
+            .end_run_as(&failed, &with_retry, &node("node-1"))
+            .await
+            .unwrap_err(),
+        StoreError::Conflict
+    );
+    assert_eq!(
+        store
+            .end_run_as(&failed, &with_retry, &node("node-2"))
+            .await
+            .unwrap(),
+        Ended::NotMine
+    );
+    // Without a retry, the holder's end writes the mail rows.
+    let other = taken(store, &w, "node-2").await;
+    let mut failed = other.clone();
+    failed.state = RunState::Failed;
+    failed.reason = Some(ErrorCode::RunFailed);
+    failed.finished_at = Some(T0 + 8);
+    let mailing = EndWrites {
+        mail: Some(MailKind::Failure),
+        retry: None,
+    };
+    assert_eq!(
+        store
+            .end_run_as(&failed, &mailing, &node("node-1"))
+            .await
+            .unwrap(),
+        Ended::NotMine
+    );
+    assert!(store.mail_of_run(other.id).await.unwrap().is_empty());
+    assert!(matches!(
+        store
+            .end_run_as(&failed, &mailing, &node("node-2"))
+            .await
+            .unwrap(),
+        Ended::Yes(_)
+    ));
+    assert_eq!(store.mail_of_run(other.id).await.unwrap().len(), 1);
+    // No run at all.
+    assert_eq!(
+        store
+            .end_run_as(&run(&w.one, &w.ada), &mailing, &node("node-1"))
+            .await
+            .unwrap_err(),
+        StoreError::NotFound
+    );
+}
+
+/// [5.2d1] An output is recorded and made current only by the member
+/// its run's row names, and only while the run is `running` (C83,
+/// C124(4)); a run moves once, from the member its row names.
+pub async fn an_output_is_written_by_its_runs_holder_only<S: Store>(store: &S) {
+    let w = world(store).await;
+    let mut active = w.report.clone();
+    active.active_version_id = Some(w.one.id);
+    active.updated_at = T0 + 1;
+    store.activate_job_version(&active, None).await.unwrap();
+
+    let going = taken(store, &w, "node-1").await;
+    let made = output(&going);
+    // Another member records nothing.
+    assert!(
+        !store
+            .insert_output_as(&made, &node("node-2"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.output(made.id).await.unwrap(), None);
+    // The holder records it, and a repeat is fine.
+    assert!(
+        store
+            .insert_output_as(&made, &node("node-1"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .insert_output_as(&made, &node("node-1"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.output(made.id).await.unwrap(), Some(made.clone()));
+    // Another member publishes nothing.
+    assert!(
+        !store
+            .publish_output_as(made.id, &node("node-2"), T0 + 5)
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.current_output(w.report.id, "").await.unwrap(), None);
+    // The run moves to another member, once, from the one its row names.
+    assert!(
+        !store
+            .move_run(going.id, &node("node-3"), &node("node-2"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .move_run(going.id, &node("node-1"), &node("node-2"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .move_run(going.id, &node("node-1"), &node("node-2"))
+            .await
+            .unwrap()
+    );
+    let moved = store.run(going.id).await.unwrap().unwrap();
+    assert_eq!(moved.node_id, "node-2");
+    assert_eq!(moved.revision, going.revision + 1);
+    assert_eq!(moved.state, RunState::Running);
+    // The member it left publishes nothing and records nothing more.
+    assert!(
+        !store
+            .publish_output_as(made.id, &node("node-1"), T0 + 6)
+            .await
+            .unwrap()
+    );
+    let mut second = output(&going);
+    second.id = OutputId::new();
+    assert!(
+        !store
+            .insert_output_as(&second, &node("node-1"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.current_output(w.report.id, "").await.unwrap(), None);
+    // Its holder does.
+    assert!(
+        store
+            .publish_output_as(made.id, &node("node-2"), T0 + 7)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.current_output(w.report.id, "").await.unwrap(),
+        Some(made.clone())
+    );
+    // A run that is over is not moved, and nothing is written as its
+    // holder any more.
+    let mut over = moved.clone();
+    over.state = RunState::Succeeded;
+    over.finished_at = Some(T0 + 9);
+    store.update_run(&over, RunState::Running).await.unwrap();
+    assert!(
+        !store
+            .move_run(going.id, &node("node-2"), &node("node-1"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .insert_output_as(&second, &node("node-2"))
+            .await
+            .unwrap()
+    );
+    let late = taken(store, &w, "node-2").await;
+    let newer = output(&late);
+    assert!(
+        store
+            .insert_output_as(&newer, &node("node-2"))
+            .await
+            .unwrap()
+    );
+    let mut over = late.clone();
+    over.state = RunState::Lost;
+    over.finished_at = Some(T0 + 10);
+    store.update_run(&over, RunState::Running).await.unwrap();
+    assert!(
+        !store
+            .publish_output_as(newer.id, &node("node-2"), T0 + 11)
+            .await
+            .unwrap(),
+        "a run that was lost publishes nothing"
+    );
+    assert_eq!(
+        store.current_output(w.report.id, "").await.unwrap(),
+        Some(made)
+    );
+    // An output that is not stored.
+    assert_eq!(
+        store
+            .publish_output_as(OutputId::new(), &node("node-2"), T0 + 12)
+            .await
+            .unwrap_err(),
+        StoreError::NotFound
+    );
+}
+
+/// [5.2d1, C102] A space that one member holds has its runs taken by
+/// that member only: another is told who holds it, and nothing is
+/// written. `hold` writes the holder into the space's placement row,
+/// which piece 5.2c3 does through the store.
+pub async fn a_held_space_s_run_is_taken_by_its_holder<S: Store>(
+    store: &S,
+    hold: impl AsyncFnOnce(openseat_types::id::SpaceId, &str),
+) {
+    let w = world(store).await;
+    let waiting = run(&w.one, &w.ada);
+    store.insert_run(&waiting).await.unwrap();
+    hold(w.report.id, "node-2").await;
+    assert_eq!(
+        store
+            .take_run(
+                &started(&waiting, T0 + 1),
+                &node("node-1"),
+                room(2, Concurrency::Allow),
+                false
+            )
+            .await
+            .unwrap(),
+        Taken::HeldBy(node("node-2"))
+    );
+    assert_eq!(store.run(waiting.id).await.unwrap(), Some(waiting.clone()));
+    assert!(matches!(
+        store
+            .take_run(
+                &started(&waiting, T0 + 1),
+                &node("node-2"),
+                room(2, Concurrency::Allow),
+                false
+            )
+            .await
+            .unwrap(),
+        Taken::Yes(row) if row.node_id == "node-2"
+    ));
+    // The placement row goes with its space.
+    let stored = store.space(w.report.id).await.unwrap().unwrap();
+    store
+        .delete_space_cascade(w.report.id, stored.revision)
+        .await
+        .unwrap();
 }

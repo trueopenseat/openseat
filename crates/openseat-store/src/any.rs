@@ -20,6 +20,7 @@ use crate::model::{
 use crate::model::{
     Activated, GoneVariant, ImageRow, ImageUseCount, PurgedVariant, Remain, StoredUid,
 };
+use crate::model::{Admitted, Ended, RunGate, TakeGate, Taken};
 use crate::model::{
     AtStart, BackendRow, BackendsAtStart, KindClash, ProtectionCheck, RebuildRow, RebuildSpaceRow,
 };
@@ -907,11 +908,16 @@ forward! {
         fn update_run(run: &Run, expected: RunState) -> StoreResult<Run>;
         fn prune_runs(space: SpaceId, keep: u32, now: Millis) -> StoreResult<Vec<RunId>>;
         fn set_deployment_run(deployment: DeploymentId, run: RunId) -> StoreResult<()>;
+        fn request_run(run: &Run, gate: RunGate) -> StoreResult<Admitted>;
+        fn take_run(run: &Run, node: &NodeId, gate: TakeGate, deadline: bool) -> StoreResult<Taken>;
+        fn move_run(run: RunId, from: &NodeId, to: &NodeId) -> StoreResult<bool>;
         fn insert_output(output: &Output) -> StoreResult<()>;
+        fn insert_output_as(output: &Output, node: &NodeId) -> StoreResult<bool>;
         fn output(id: OutputId) -> StoreResult<Option<Output>>;
         fn list_outputs(space: SpaceId) -> StoreResult<Vec<Output>>;
         fn current_output(space: SpaceId, variant: &str) -> StoreResult<Option<Output>>;
         fn publish_output(output: OutputId, now: Millis) -> StoreResult<bool>;
+        fn publish_output_as(output: OutputId, node: &NodeId, now: Millis) -> StoreResult<bool>;
         fn activate_job_version(space: &Space, output: Option<OutputId>) -> StoreResult<Space>;
         fn activate_job_version_with(space: &Space, output: Option<OutputId>, refresh: &[Run]) -> StoreResult<Activated>;
         fn delete_output(id: OutputId) -> StoreResult<()>;
@@ -980,6 +986,7 @@ forward! {
         fn forget_schedule_nexts() -> StoreResult<()>;
         fn set_schedule_paused(space: SpaceId, variant: &str, paused: bool, now: Millis) -> StoreResult<Option<ScheduleRow>>;
         fn fire_schedule(space: SpaceId, firing: &Firing, run: Option<&Run>, now: Millis) -> StoreResult<bool>;
+        fn fire_run(space: SpaceId, firing: &Firing, run: &Run, gate: RunGate, now: Millis) -> StoreResult<Option<Admitted>>;
         fn reset_schedule_mark(space: SpaceId, variant: &str, expected: Millis, now: Millis) -> StoreResult<bool>;
     }
     MailRepo {
@@ -987,6 +994,7 @@ forward! {
         fn variant_mail_settings(space: SpaceId, variant: &str) -> StoreResult<Option<SpaceMail>>;
         fn put_mail_settings(settings: &SpaceMail, expected: i64) -> StoreResult<Option<SpaceMail>>;
         fn end_run(run: &Run, expected: RunState, writes: &EndWrites) -> StoreResult<EndedRun>;
+        fn end_run_as(run: &Run, writes: &EndWrites, node: &NodeId) -> StoreResult<Ended>;
         fn enqueue_follow_mail(space: SpaceId, owner: UserId, commit: &str, reason: ErrorCode, deployment: Option<DeploymentId>, now: Millis) -> StoreResult<()>;
         fn due_mail(now: Millis, limit: u32) -> StoreResult<Vec<OutboxRow>>;
         fn mail_of_run(run: RunId) -> StoreResult<Vec<OutboxRow>>;

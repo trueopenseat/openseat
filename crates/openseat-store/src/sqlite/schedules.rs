@@ -2,7 +2,7 @@
 //! space's settings that hold its fields.
 
 use super::{SqliteStore, execute, fetch_list, fetch_opt, get, map_error, parsed, parsed_opt};
-use crate::model::{Firing, Millis, Run, ScheduleRow, Space};
+use crate::model::{Admitted, Firing, Millis, Run, RunGate, ScheduleRow, Space};
 use crate::repo::{ScheduleRepo, StoreResult};
 use openseat_types::id::SpaceId;
 use sqlx::sqlite::SqliteRow;
@@ -254,6 +254,48 @@ impl ScheduleRepo for SqliteStore {
         }
         tx.commit().await.map_err(map_error)?;
         Ok(true)
+    }
+
+    async fn fire_run(
+        &self,
+        space: SpaceId,
+        firing: &Firing,
+        run: &Run,
+        gate: RunGate,
+        now: Millis,
+    ) -> StoreResult<Option<Admitted>> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        // The gate is asked before the firing's row is touched, as a
+        // request's is: a firing that the gate refuses moves no mark.
+        match super::runs::admitted(&mut tx, run, gate).await? {
+            Admitted::Yes => {}
+            refused => return Ok(Some(refused)),
+        }
+        let moved = execute(
+            sqlx::query(
+                "UPDATE schedules SET mark = ?, next_at = ?, updated_at = ?,
+                    revision = revision + 1, last_fired_at = ?, last_run_id = ?
+                 WHERE space_id = ? AND variant = ? AND key = ? AND mark < ?
+                    AND paused = 0",
+            )
+            .bind(firing.at)
+            .bind(firing.next_at)
+            .bind(now)
+            .bind(firing.at)
+            .bind(run.id.to_string())
+            .bind(space.to_string())
+            .bind(&firing.variant)
+            .bind(&firing.key)
+            .bind(firing.at),
+            &mut *tx,
+        )
+        .await?;
+        if moved == 0 {
+            return Ok(None);
+        }
+        execute(super::runs::insert_query(run), &mut *tx).await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(Some(Admitted::Yes))
     }
 
     async fn reset_schedule_mark(

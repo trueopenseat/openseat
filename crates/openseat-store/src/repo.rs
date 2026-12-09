@@ -24,6 +24,7 @@ use crate::model::{
     StrayUnit, Token, User, Version,
 };
 use crate::model::{Activated, GoneVariant, PurgedVariant, Remain};
+use crate::model::{Admitted, Ended, RunGate, TakeGate, Taken};
 use crate::model::{
     AtStart, BackendRow, BackendsAtStart, ImageRow, ImageUseCount, KindClash, ProtectionCheck,
     RebuildRow, RebuildSpaceRow, StoredUid,
@@ -1316,7 +1317,53 @@ pub trait RunRepo: Send + Sync {
         run: RunId,
     ) -> impl Future<Output = StoreResult<()>> + Send;
 
+    /// Stores a requested run if `gate` admits it (stage 5, C84). One
+    /// transaction: the space's placement row is locked first, then the
+    /// space's unfinished runs are read and the gate decides over them,
+    /// so two requests at two members cannot both find room for one.
+    /// Nothing is stored unless the answer is [`Admitted::Yes`].
+    fn request_run(
+        &self,
+        run: &Run,
+        gate: RunGate,
+    ) -> impl Future<Output = StoreResult<Admitted>> + Send;
+
+    /// Takes the waiting run `run` for the member `node` (stage 5, C84):
+    /// writes it `running` with what `run` holds for its start
+    /// (`updated_at`, `started_at`, `instance_id`, `time_limit`), the
+    /// taker's id and `deadline`, on the condition that the stored row is
+    /// `queued` at `run`'s revision. One transaction under the space's
+    /// placement row: the space is not held by another member, and
+    /// `gate` allows one more over the space's running runs.
+    fn take_run(
+        &self,
+        run: &Run,
+        node: &NodeId,
+        gate: TakeGate,
+        deadline: bool,
+    ) -> impl Future<Output = StoreResult<Taken>> + Send;
+
+    /// Moves a run from the member `from` to the member `to`, on the
+    /// condition that its row names `from` and is `running` (C83).
+    /// Returns whether it was moved; nothing is written otherwise.
+    fn move_run(
+        &self,
+        run: RunId,
+        from: &NodeId,
+        to: &NodeId,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
     fn insert_output(&self, output: &Output) -> impl Future<Output = StoreResult<()>> + Send;
+
+    /// As `insert_output`, written as the holder of the output's run
+    /// (stage 5, C124(4)): the record is stored only while the run's row
+    /// names `node` and is `running`. Returns whether it is stored; a
+    /// record by a member that no longer holds the run is refused.
+    fn insert_output_as(
+        &self,
+        output: &Output,
+        node: &NodeId,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
     fn output(&self, id: OutputId) -> impl Future<Output = StoreResult<Option<Output>>> + Send;
 
     /// The outputs of a space, newest first.
@@ -1349,6 +1396,17 @@ pub trait RunRepo: Send + Sync {
     fn publish_output(
         &self,
         output: OutputId,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    /// As `publish_output`, written as the holder of the output's run
+    /// (stage 5, C83): the output is made current only while its run's
+    /// row names `node` and is `running`. A run that was lost or moved
+    /// publishes nothing through the member that held it before.
+    fn publish_output_as(
+        &self,
+        output: OutputId,
+        node: &NodeId,
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
 
@@ -1789,6 +1847,21 @@ pub trait ScheduleRepo: Send + Sync {
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
 
+    /// As `fire_schedule` with a run, which is stored only if `gate`
+    /// admits it (stage 5, C124(3)): a scheduled firing passes the gate
+    /// of a requested run, in the firing's own transaction, the space's
+    /// placement row locked first. `None` when the firing was dealt with
+    /// already. Nothing is written, and the mark does not move, unless
+    /// the answer is [`Admitted::Yes`].
+    fn fire_run(
+        &self,
+        space: SpaceId,
+        firing: &Firing,
+        run: &Run,
+        gate: RunGate,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Option<Admitted>>> + Send;
+
     /// Sets `mark` to `now` if it is still `expected`: for a mark written
     /// while the clock was wrong. Returns whether it was set.
     fn reset_schedule_mark(
@@ -1848,6 +1921,18 @@ pub trait MailRepo: Send + Sync {
         expected: RunState,
         writes: &EndWrites,
     ) -> impl Future<Output = StoreResult<EndedRun>> + Send;
+
+    /// As `end_run` for a run that is `running`, written as its holder
+    /// (stage 5, C83): the end, its mail rows and its retry are written
+    /// only while the run's row names `node`. [`Ended::NotMine`] when it
+    /// names another member; nothing is written then. A run is never
+    /// written by a member its row does not name.
+    fn end_run_as(
+        &self,
+        run: &Run,
+        writes: &EndWrites,
+        node: &NodeId,
+    ) -> impl Future<Output = StoreResult<Ended>> + Send;
 
     /// Writes one outbox row of the kind `follow_failed`, due at once: to
     /// the source owner `owner`, about `commit`, which following will not

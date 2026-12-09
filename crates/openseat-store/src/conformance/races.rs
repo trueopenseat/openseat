@@ -1216,3 +1216,112 @@ pub async fn backends_recorded_at_once<S: Store + Clone + 'static>(store: &S) {
         }
     }
 }
+
+/// [5.2d1] Round after round, many members ask for a run of one space
+/// that skips, and then all try to take the runs that wait. Exactly one
+/// request is admitted in a round; the others are told which run is
+/// active. With room for two, never more than two runs are `running`,
+/// and each run is taken by one member only (C84).
+pub async fn the_gate_of_a_space_s_runs_holds_among_many<S: Store + Clone + 'static>(store: &S) {
+    use crate::model::{Admitted, NodeId, RunGate, TakeGate, Taken};
+    use openseat_types::settings::Concurrency;
+    let (ada, report) = job_space(store).await;
+    let files = bundle(&report, "sha256:aaaa");
+    store.insert_bundle(&files).await.unwrap();
+    let mut made = version(&files);
+    made.plan = job_plan();
+    let made = store.insert_version(&made).await.unwrap();
+    for round in Rounds::short() {
+        let at = T0 + 1 + round as i64;
+        // Requests at once, the space skipping: one run.
+        let skip = RunGate {
+            concurrency: Concurrency::Skip,
+            queue: 100,
+        };
+        let asked: Vec<_> = (0..WRITERS).map(|_| run(&made, &ada)).collect();
+        let answers = at_once(WRITERS, |n| {
+            let store = store.clone();
+            let wanted = asked[n].clone();
+            async move { store.request_run(&wanted, skip).await }
+        })
+        .await;
+        let admitted: Vec<usize> = (0..WRITERS)
+            .filter(|n| answers[*n] == Ok(Admitted::Yes))
+            .collect();
+        assert_eq!(admitted.len(), 1, "round {round}: {answers:?}");
+        let first = asked[admitted[0]].clone();
+        for (n, answer) in answers.iter().enumerate() {
+            if n != admitted[0] {
+                assert_eq!(
+                    answer,
+                    &Ok(Admitted::AlreadyActive(first.id, RunState::Queued)),
+                    "round {round}"
+                );
+            }
+        }
+        // Three more wait beside it; every member tries to take every
+        // one of the four, with room for two.
+        let allow = RunGate {
+            concurrency: Concurrency::Allow,
+            queue: 100,
+        };
+        let mut waiting = vec![first];
+        for _ in 0..3 {
+            let next = run(&made, &ada);
+            assert_eq!(store.request_run(&next, allow).await, Ok(Admitted::Yes));
+            waiting.push(next);
+        }
+        let room = TakeGate {
+            per_space: Some(2),
+            concurrency: Concurrency::Allow,
+        };
+        let takes = at_once(WRITERS, |n| {
+            let store = store.clone();
+            let waiting = waiting.clone();
+            async move {
+                let node = NodeId(format!("node-{n}"));
+                let mut took = Vec::new();
+                // Each member starts at another run.
+                for k in 0..waiting.len() {
+                    let mut next = waiting[(n + k) % waiting.len()].clone();
+                    next.state = RunState::Running;
+                    next.updated_at = at;
+                    next.started_at = Some(at);
+                    match store.take_run(&next, &node, room, false).await? {
+                        Taken::Yes(stored) => {
+                            assert_eq!(stored.node_id, node.0);
+                            took.push(stored.id);
+                        }
+                        Taken::NoRoom | Taken::NotQueued => {}
+                        Taken::HeldBy(other) => panic!("held by {other:?}"),
+                    }
+                }
+                Ok::<_, StoreError>(took)
+            }
+        })
+        .await;
+        let mut took: Vec<_> = takes
+            .into_iter()
+            .flat_map(|answer| answer.unwrap_or_else(|e| panic!("round {round}: {e}")))
+            .collect();
+        took.sort();
+        let going: Vec<_> = store
+            .list_unfinished_runs_of(report.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.state == RunState::Running)
+            .collect();
+        assert_eq!(going.len(), 2, "round {round}: two fit, and two are taken");
+        let mut ids: Vec<_> = going.iter().map(|row| row.id).collect();
+        ids.sort();
+        assert_eq!(took, ids, "round {round}: each run was taken by one member");
+        // The next round starts from no unfinished run.
+        for row in store.list_unfinished_runs_of(report.id).await.unwrap() {
+            let mut over = row.clone();
+            over.state = RunState::Cancelled;
+            over.finished_at = Some(at);
+            store.update_run(&over, row.state).await.unwrap();
+        }
+    }
+}
