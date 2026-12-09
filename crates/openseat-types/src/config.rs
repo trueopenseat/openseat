@@ -2,6 +2,7 @@
 //! both read it, each for itself.
 
 use crate::api::meta::ContentMode;
+use crate::dashboard::DashboardConfig;
 use crate::domain::{CustomDomains, DEFAULT_RESERVED_LABELS};
 use crate::settings::{Network, OperatorLimits, ServerDefaults, check_env_name};
 use crate::units::{ByteSize, Duration};
@@ -2018,6 +2019,9 @@ pub struct HubConfig {
     pub email: EmailConfig,
     pub sources: SourcesConfig,
     pub extensions: ExtensionsConfig,
+    /// Off without the table. Not written out at its default.
+    #[serde(skip_serializing_if = "DashboardConfig::is_default")]
+    pub dashboard: DashboardConfig,
     /// Without the table: one backend named `default` of kind `systemd`.
     pub backends: Vec<BackendConfig>,
     /// The images of the backends that run content in images (stage 4.3).
@@ -2065,6 +2069,7 @@ impl Default for HubConfig {
             email: EmailConfig::default(),
             sources: SourcesConfig::default(),
             extensions: ExtensionsConfig::default(),
+            dashboard: DashboardConfig::default(),
             backends: one_systemd_backend(),
             images: Vec::new(),
             safeguards: SafeguardsConfig::default(),
@@ -2311,6 +2316,9 @@ impl HubConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.validate_server()?;
         self.validate_content()?;
+        self.dashboard
+            .check(self)
+            .map_err(|(key, why)| fail(key, why))?;
         self.validate_isolation()?;
         self.validate_limits()?;
         self.validate_builds_and_tools()?;
@@ -3945,6 +3953,7 @@ impl HubConfig {
                 }
             }
         }
+        warnings.extend(self.dashboard.warnings(self));
         if let Some(warning) = self.limits.upload_pace_warning() {
             warnings.push(warning);
         }

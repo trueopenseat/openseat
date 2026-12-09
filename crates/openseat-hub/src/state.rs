@@ -55,6 +55,9 @@ pub struct App {
     pub signer: Arc<dyn Signer>,
     /// The Hub's own origin, as browsers see it.
     pub hub_origin: String,
+    /// The dashboard's page and files, when it is on, and the count of
+    /// the violations of its policy that browsers reported.
+    pub dashboard: crate::dashboard::Dashboard,
     /// The certificates of `content.certificates` that could be read at
     /// start. They decide which custom domains can be served.
     pub certificates: Arc<crate::certs::Certificates>,

@@ -119,6 +119,16 @@ impl Certificates {
     }
 }
 
+/// Whether the certificate in `cert` names `name`: `None` when the file
+/// cannot be read that far.
+pub fn file_covers(cert: &Path, name: &str) -> Option<bool> {
+    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert)
+        .and_then(Iterator::collect)
+        .ok()?;
+    let names = dns_names(chain.first()?.as_ref())?;
+    Some(names.iter().any(|pattern| covers(pattern, name)))
+}
+
 /// One element of DER: its tag, its contents, and what follows it.
 fn element(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let (&tag, rest) = input.split_first()?;

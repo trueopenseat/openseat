@@ -12,6 +12,18 @@
 //! having to remember it. A request that carries a bearer token and no
 //! cookie is exempt, because a browser cannot attach a token on its own.
 //!
+//! A browser also states, with `Sec-Fetch-Site`, how the page that made a
+//! request relates to the address it asks for, and no script can change
+//! it. The dashboard is a sibling name of the Hub's: a script there can
+//! make the browser send the Hub's cookie with a simple request, so the
+//! rule has a second guard (decision DB-22). A request that changes
+//! something and carries `Sec-Fetch-Site` with any value but `same-origin`
+//! is refused, whatever its `Origin` says. A client that sends no such
+//! header, the CLI for one, is judged by `Origin` alone. `none`, a
+//! navigation the user typed, matters for `GET` only, which this rule does
+//! not look at: no `GET` of the Hub's pages changes anything a user could
+//! have refused (`docs/security-review.md`).
+//!
 //! One address is exempt by design: `POST /auth/saml/<id>/acs`, where a
 //! SAML provider's page posts its response from the provider's own origin
 //! (stage 3c, §1.5). What binds that post to a browser is the sign-in's
@@ -51,6 +63,7 @@ pub fn is_saml_acs(path: &str) -> bool {
 /// * `POST` to a SAML assertion consumer address ([`is_saml_acs`]) passes.
 /// * A bearer token without any cookie passes: that is a client of the
 ///   API, not a browser on someone's page.
+/// * A `Sec-Fetch-Site` header, if there is one, must say `same-origin`.
 /// * Otherwise an `Origin` header must be there and be the Hub's own,
 ///   with one exception: a request with neither cookie nor `Origin`
 ///   passes. No browser posts a form without `Origin`, and such a request
@@ -73,6 +86,19 @@ pub fn check(
         .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"));
     if has_bearer && !has_cookie {
         return Ok(());
+    }
+    let mut sites = headers.get_all("sec-fetch-site").iter();
+    if let Some(site) = sites.next() {
+        let same_origin = sites.next().is_none()
+            && site
+                .to_str()
+                .is_ok_and(|site| site.trim().eq_ignore_ascii_case("same-origin"));
+        if !same_origin {
+            return Err(refused(
+                "The browser says with `Sec-Fetch-Site` that the request is not from the Hub's \
+                 own origin.",
+            ));
+        }
     }
     let mut origins = headers.get_all(header::ORIGIN).iter();
     let Some(origin) = origins.next() else {
@@ -203,6 +229,72 @@ mod tests {
                 "{origin}"
             );
         }
+    }
+
+    #[test]
+    fn a_change_that_says_it_is_not_from_the_hub_is_refused_whatever_its_origin_says() {
+        for site in ["same-site", "cross-site", "none", "", "Same-Site", "x"] {
+            for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+                let with_cookie =
+                    headers(&[("cookie", "a=b"), ("origin", HUB), ("sec-fetch-site", site)]);
+                let err = check(&method, PATH, &with_cookie, &own()).unwrap_err();
+                assert_eq!(err.code, ErrorCode::AuthOriginRefused, "{method} {site:?}");
+                // Also where there is no cookie: a form of the sign-in page.
+                let no_cookie = headers(&[("origin", HUB), ("sec-fetch-site", site)]);
+                assert!(
+                    check(&method, PATH, &no_cookie, &own()).is_err(),
+                    "{site:?}"
+                );
+            }
+        }
+        // `same-origin` passes, and then `Origin` still has to be the Hub's.
+        let same = headers(&[
+            ("cookie", "a=b"),
+            ("origin", HUB),
+            ("sec-fetch-site", "same-origin"),
+        ]);
+        assert!(check(&Method::POST, PATH, &same, &own()).is_ok());
+        let upper = headers(&[("origin", HUB), ("sec-fetch-site", "Same-Origin")]);
+        assert!(check(&Method::POST, PATH, &upper, &own()).is_ok());
+        let foreign = headers(&[
+            ("cookie", "a=b"),
+            ("origin", "https://dashboard.example.com"),
+            ("sec-fetch-site", "same-origin"),
+        ]);
+        assert!(check(&Method::POST, PATH, &foreign, &own()).is_err());
+        // Two of them are not trusted.
+        let two = headers(&[
+            ("cookie", "a=b"),
+            ("origin", HUB),
+            ("sec-fetch-site", "same-origin"),
+            ("sec-fetch-site", "same-origin"),
+        ]);
+        assert!(check(&Method::POST, PATH, &two, &own()).is_err());
+        // Without the header, `Origin` alone judges (a client that is no
+        // browser).
+        let plain = headers(&[("cookie", "a=b"), ("origin", HUB)]);
+        assert!(check(&Method::POST, PATH, &plain, &own()).is_ok());
+    }
+
+    #[test]
+    fn the_exemptions_stay_exempt_from_the_second_guard() {
+        // The dashboard's calls: a token, no cookie, from a sibling name.
+        let call = headers(&[
+            ("authorization", "Bearer ost_x"),
+            ("origin", "https://dashboard.example.com"),
+            ("sec-fetch-site", "same-site"),
+        ]);
+        assert!(check(&Method::POST, "/api/v1/spaces", &call, &own()).is_ok());
+        // A provider's page posts to a SAML address from another site.
+        let provider = headers(&[
+            ("cookie", "__Host-openseat_saml_x=y"),
+            ("origin", "https://idp.example.test"),
+            ("sec-fetch-site", "cross-site"),
+        ]);
+        assert!(check(&Method::POST, "/auth/saml/corp/acs", &provider, &own()).is_ok());
+        // Reading is never judged.
+        let typed = headers(&[("cookie", "a=b"), ("sec-fetch-site", "none")]);
+        assert!(check(&Method::GET, PATH, &typed, &own()).is_ok());
     }
 
     #[test]

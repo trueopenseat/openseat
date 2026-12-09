@@ -1319,6 +1319,8 @@ async fn build_app(
             socket_backends,
             integrations,
             hub_origin: config::hub_origin(&config),
+            // Refuses a start whose dashboard host is an address of a space.
+            dashboard: crate::dashboard::Dashboard::open(&config, &store).await?,
             certificates,
             config,
             layout,

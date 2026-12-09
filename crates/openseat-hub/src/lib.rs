@@ -15,6 +15,7 @@ pub mod check;
 pub mod config;
 pub mod containers;
 pub mod content_dir;
+pub mod dashboard;
 pub mod database;
 pub mod db_copy;
 pub mod environment;

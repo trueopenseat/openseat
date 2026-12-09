@@ -10606,6 +10606,38 @@ gives none and the dispatcher decides alone, as before.
 - Not in this change: a link to the dashboard (there is none yet), the
   account pages, and a `--sort` option of the `openseat` command.
 
+### Dashboard, piece D3a1: the dashboard's address, its policy and the second guard
+
+- New `[dashboard]` table: `enabled` (default `false`) and `host`. With the
+  dashboard off nothing is served and no cross-origin header is sent; a table
+  with `enabled = false` is still checked for form. The second guard below
+  holds whether the dashboard is on or off. With it on, the Hub serves a placeholder page on
+  `dashboard.host`, with its files embedded in the binary under hashed names
+  kept for a year. The page carries the policy of decision DB-21, never
+  framed, with no referrer and no caching; violations that browsers report
+  to `/csp-report` are counted by rule and blocked origin, in memory and
+  bounded. The real dashboard is a later piece.
+- The Hub refuses to start, and `check` reports, a `dashboard.host` that is
+  the Hub's host, the content host or domain or a name under it, an address
+  of a space, or any host in `same-origin` mode. It warns of a name under
+  the Hub's host. The API refuses to attach the dashboard's host to a space.
+  `check` has a `dashboard:` line and warns when the Hub's certificate does
+  not name the host.
+- With the dashboard on, the API (`/api/...`) allows calls from the
+  dashboard's origin alone: `Access-Control-Allow-Origin` is that origin,
+  never `*`, with no `Access-Control-Allow-Credentials`; a preflight from any
+  other origin is refused. With it off, no `Access-Control-*` header is sent.
+- The origin rule for changes on the Hub's pages has a second guard: a
+  request that carries `Sec-Fetch-Site` with any value but `same-origin` is
+  refused, besides one whose `Origin` is not the Hub's. A request without the
+  header is judged by `Origin` alone. Calls with a token and no cookie, and
+  SAML's response address, stay exempt. A `GET` of the Hub's pages creates
+  only protocol state (a sign-in flow, a one-time code, a pending
+  connection) and changes no setting, password, token or grant.
+- New test program `dashboard_serving`. The configuration example gains the
+  table. Not in this change: the dashboard's code, its token and sign-in
+  (D3a2), and the count's display to administrators.
+
 ### Stage 5, C137: what the review of the C134 fixes found
 
 - An end that stays owed after an unreadable row (C134(1)) is written for
