@@ -186,6 +186,11 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("join_member", Kind::K, Guard::Advisory("schema")),
     ("activate_member", Kind::K, Guard::Advisory("schema")),
     ("witness_member", Kind::K, Guard::Advisory("member")),
+    (
+        "record_member_fingerprints",
+        Kind::K,
+        Guard::Advisory("member"),
+    ),
     ("beat", Kind::R, Guard::First(members::BEAT)),
     ("drain_member", Kind::K, Guard::Advisory("member")),
     ("declare_gone", Kind::K, Guard::Advisory("member")),

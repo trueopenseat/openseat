@@ -165,6 +165,64 @@ impl Keys {
         self.secret.keys().next_back().copied().unwrap_or(0)
     }
 
+    /// What a node publishes to show that its keys equal another node's
+    /// (stage 5, §6): for the signing key and for the key that seals new
+    /// values, a hash of a fixed label and the key. The label differs by
+    /// use, so the value cannot be used to test a guess of anything but
+    /// that key. The newest key's id is part of its label.
+    pub fn likeness(&self) -> BTreeMap<String, String> {
+        use sha2::{Digest, Sha256};
+        let hash = |label: &str, key: &[u8]| {
+            let mut sha = Sha256::new();
+            sha.update(b"openseat likeness\0");
+            sha.update(label.as_bytes());
+            sha.update([0u8]);
+            sha.update(key);
+            sha.finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        let mut found = BTreeMap::new();
+        found.insert("signing_key".to_owned(), hash("signing", &self.signing[..]));
+        if let Some((id, key)) = self.secret.iter().next_back() {
+            found.insert(
+                "secret_key".to_owned(),
+                hash(&format!("secret-{id}"), &key[..]),
+            );
+        }
+        found
+    }
+
+    /// What a node publishes for a value that is not a key, to show that
+    /// it equals another node's (stage 5, §6; C142(3)): a keyed hash
+    /// (HMAC-SHA256) of the item's name and the value under the key that
+    /// seals new values, in 64 hex characters. A table of the
+    /// configuration can hold a secret inline, and a plain hash of it in
+    /// the members' rows could be used to try guesses of it; with the
+    /// key, a reader of the rows cannot. The item's name is part of what
+    /// is hashed, so one value under two items has two fingerprints.
+    /// `None` without a secret-encryption key: nothing is recorded that
+    /// could be tried against.
+    pub fn likeness_of(&self, item: &str, value: &str) -> Option<String> {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+        let (_, key) = self.secret.iter().next_back()?;
+        // HMAC takes a key of any length, so this cannot fail.
+        let mut mac = Hmac::<Sha256>::new_from_slice(&key[..]).ok()?;
+        mac.update(b"openseat likeness\0");
+        mac.update(item.as_bytes());
+        mac.update(&[0u8]);
+        mac.update(value.as_bytes());
+        Some(
+            mac.finalize()
+                .into_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        )
+    }
+
     /// Seals and opens secret values with the secret-encryption keys.
     pub fn sealer(&self) -> Sealer {
         Sealer::new(self.secret.clone())
@@ -377,6 +435,62 @@ mod tests {
 
     fn message(e: Error) -> String {
         e.to_string()
+    }
+
+    #[test]
+    fn the_likeness_of_keys_is_a_hash_that_tells_equal_keys_from_others() {
+        let one = tempfile::tempdir().unwrap();
+        let two = tempfile::tempdir().unwrap();
+        let first = Keys::load_or_create(one.path()).unwrap();
+        let again = Keys::load(one.path()).unwrap();
+        let other = Keys::load_or_create(two.path()).unwrap();
+        assert_eq!(first.likeness(), again.likeness());
+        let (a, b) = (first.likeness(), other.likeness());
+        assert_ne!(a["signing_key"], b["signing_key"]);
+        assert_ne!(a["secret_key"], b["secret_key"]);
+        // Each is a hash, and the two labels give two values.
+        assert_eq!(a["signing_key"].len(), 64);
+        assert_ne!(a["signing_key"], a["secret_key"]);
+        // A newer secret key is another fingerprint of the key that seals.
+        Keys::add_secret_key(one.path()).unwrap();
+        let newer = Keys::load(one.path()).unwrap().likeness();
+        assert_eq!(newer["signing_key"], a["signing_key"]);
+        assert_ne!(newer["secret_key"], a["secret_key"]);
+    }
+
+    /// [C142(3)] The fingerprint of a value that is not a key is keyed
+    /// under the key that seals new values: the same value under other
+    /// keys has another fingerprint, and without a secret-encryption key
+    /// there is none.
+    #[test]
+    fn the_fingerprint_of_a_value_is_keyed_under_the_secret_key() {
+        let one = tempfile::tempdir().unwrap();
+        let two = tempfile::tempdir().unwrap();
+        let first = Keys::load_or_create(one.path()).unwrap();
+        let again = Keys::load(one.path()).unwrap();
+        let other = Keys::load_or_create(two.path()).unwrap();
+        let a = first.likeness_of("data_dir", "/srv/data").unwrap();
+        assert_eq!(
+            Some(&a),
+            again.likeness_of("data_dir", "/srv/data").as_ref()
+        );
+        assert_eq!(a.len(), 64);
+        assert!(!a.contains("srv"), "{a}");
+        // Another value, and another item: two other fingerprints.
+        assert_ne!(a, first.likeness_of("data_dir", "/srv/other").unwrap());
+        assert_ne!(a, first.likeness_of("platform", "/srv/data").unwrap());
+        // Other keys: another fingerprint of the same value.
+        assert_ne!(a, other.likeness_of("data_dir", "/srv/data").unwrap());
+        // The key that seals new values is the one that keys it.
+        Keys::add_secret_key(one.path()).unwrap();
+        let newer = Keys::load(one.path()).unwrap();
+        assert_ne!(a, newer.likeness_of("data_dir", "/srv/data").unwrap());
+        // Without a secret-encryption key there is none.
+        let none = Keys {
+            secret: BTreeMap::new(),
+            signing: first.signing.clone(),
+        };
+        assert_eq!(none.likeness_of("data_dir", "/srv/data"), None);
     }
 
     #[test]

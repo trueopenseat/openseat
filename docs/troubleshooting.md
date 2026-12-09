@@ -1278,10 +1278,19 @@ directory`.
 
 HTTP none. Fault: operator.
 
-A Hub refused to join because a member that is not ended runs a release
-more than one before or after this one. The message gives both serial
-numbers. Upgrade the nodes one release at a time; on a node that is
-behind, install a newer release.
+A Hub refused to join for one of two reasons.
+
+A member that is not ended runs a release more than one before or after
+this one. The message gives both serial numbers. Upgrade the nodes one
+release at a time; on a node that is behind, install a newer release.
+
+Or the node is not like the cluster in something that must be equal
+([Nodes must be alike](./cluster.md#nodes-must-be-alike)). The message
+names each item, for example `signing_key` or `data_dir`, and the node
+that has been a member longest, whose values the cluster has. The node
+stays `joining` and does no work. Make the named items equal on this
+node, then start it again. A node that rejoins after it was declared
+gone is compared again, and is refused the same way.
 
 ### `node.filesystem`
 

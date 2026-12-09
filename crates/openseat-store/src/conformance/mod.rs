@@ -438,6 +438,11 @@ where
     )
     .await;
     boxed(members::one_member_from_join_to_leave, &open().await).await;
+    boxed(
+        members::fingerprints_are_recorded_after_the_join,
+        &open().await,
+    )
+    .await;
     boxed(members::a_host_mark_above_the_signed_range, &open().await).await;
     boxed(members::names_have_a_bound, &open().await).await;
     boxed(members::draining_and_leaving, &open().await).await;

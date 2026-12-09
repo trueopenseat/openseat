@@ -661,6 +661,7 @@ mod tests {
             unprotected: Vec::new(),
             state_detail: None,
             container_uid: None,
+            nodes: Vec::new(),
         }
     }
 

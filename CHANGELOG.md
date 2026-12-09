@@ -10670,6 +10670,34 @@ gives none and the dispatcher decides alone, as before.
   (C134(3)), and the comment on recovery names the event before the
   failed try, as the code does (C134(4)).
 
+### Stage 5, piece 5.2b3: nodes must be alike where it matters
+
+- A member records a fingerprint of each item that must be equal between
+  nodes (`crates/openseat-hub/src/likeness.rs`): the signing key and the
+  key that seals new secrets, the platform, the data directory's path,
+  the content mode and domain and `server.hub_host`,
+  `cluster.node_timeout` and `cluster.run_grace`, each backend's name,
+  kind and id range, and the kind of the shared file system with its NFS
+  major version. A key is hashed with a fixed label
+  (`Keys::likeness`); no fingerprint shows a value.
+- A joining node is compared with the active member that has been one
+  longest, before its shared-directory checks, and again at a rejoin. A
+  difference in an item that must be equal keeps it `joining` and ends
+  the start, or the rejoin, with `node.mismatch` naming the items. The
+  first node has nothing to compare with. A member of an earlier
+  release, which recorded none, is not compared.
+- The interpreters, the tools and the mount's options are recorded and
+  only shown. `GET /api/v1/admin/nodes` lists each node's `differences`
+  (`item`, `enforced`), and `openseat admin nodes` prints a line for
+  each.
+- Not in this piece: `cluster.balancer_cookie` (it comes with the
+  setting, in 5.2c3) and the ids of container images, which need a
+  question to the backend.
+- The key that seals new secrets is compared by its newest id and its
+  value, on purpose: `rotate-keys` runs only while every member is
+  ended and the keys directory is shared, so a node with another newest
+  key missed a rotation or reads another directory.
+
 ### Stage 5, C130: what the review of the C125 and C127 rounds found
 
 - The janitor's own heartbeats are timed by the database (C130(1)).
@@ -10817,6 +10845,78 @@ again in its process left its runs `running` for ever.
   that says what is true now; the case of a schedule whose holder left
   a run going was not added.
 
+### Stage 5, piece 5.2b3, the fix round: what the review of the piece found (C136)
+
+The round answers decision C136 of the specification (the review
+`review-52b3.md`) and message 0021 of the board.
+
+- **The test of the likeness is built and run** (C136(1)): the job
+  `cluster` builds `tests/cluster_likeness.rs` and runs it, and
+  `cargo xtask check-cluster-tests` fails when a test program of the
+  cluster is in no job of the workflow.
+- **A node is compared with the members that record fingerprints**
+  (C136(2)): the reference is the active member that has been one
+  longest among those that record fingerprints. A member of a release
+  before the piece recorded none: it is not compared, and the log and
+  `admin nodes` say so.
+- **`openseat check` shows the likeness** (C136(3)): which node's
+  values are the cluster's, what each other member differs in, and
+  what this host's own configuration differs in. It reads the keys of
+  this host and makes none.
+- **Three shown items** (C136(4)): the images of the backends that run
+  content in images, whether each backend can set a deadline for a
+  run, and a fingerprint of the rest of the configuration.
+- **The join comes first again** (message 0021): the keys for the
+  fingerprint are read after the join, so a start whose keys cannot be
+  read joins, ends what the earlier member left, and is refused by the
+  start itself. The new store method `record_member_fingerprints`
+  writes the fingerprints into the member's row after the join; a node
+  whose keys cannot be read records nothing and says so.
+- **Low points of the review in the files of the round** (C136(6)):
+  `admin nodes` says "stays joining" only of a node that is joining;
+  `server.hub_host` is no longer enforced, since section 6 does not
+  name it, and is part of the shown configuration; the comment of
+  `NodeDifference.item` names `shown.interpreters`; the kind of the
+  file system has a fixed text in the fingerprints; `docs/cluster.md`
+  says that two nodes that join while no member is active are both
+  first. The key that seals secrets is still compared by its newest id
+  (C136(7)).
+- Tests: the unit tests of `xtask`, of the reference, of `admin
+  nodes`, of the shown items, of `check` and of the store's new
+  method (a conformance case); `tests/cluster_members.rs` on
+  PostgreSQL: a node that differs in an enforced item stays `joining`,
+  and a node with an extra R version joins.
+
+### Stage 5, piece 5.2b3, the second fix round: what the review of the first fix round found (C142)
+
+The round answers decision C142 of the specification (the review
+`review-52b3-fix.md`) and messages 0034, 0036 and 0039 of the board.
+
+- **A node records its fingerprints through its own handle** (C142(1)):
+  on PostgreSQL the handle the store was opened with writes nothing but
+  a join once a member is held, so the write was refused and no node
+  recorded its fingerprints. `recorded_fingerprints` takes the member's
+  hold, and the store's guard-first test calls the method.
+- **A write that the store does not take refuses the start** (C142(2)):
+  it is asked again each second for as long as a join waits for a
+  database that does not answer (five seconds), and then the start is
+  refused with `storage.database_unavailable` and the cause. A node
+  whose keys cannot be read still records nothing and says so. The
+  member's row is ended again before the refusal, as far as the store
+  answers.
+- **The fingerprint of a value that is not a key is keyed** (C142(3)):
+  a keyed hash (HMAC-SHA256) of the item's name and the value under the
+  key that seals new secrets (`Keys::likeness_of`), so that a secret
+  written inline in the configuration cannot be guessed from the
+  members' rows. Two nodes with other keys now differ in every item
+  that must be equal; before, they differed in the keys alone.
+- **Low points of the review** (C142(4)): the comments of `check` say
+  that it is `check` that makes no keys, while a Hub that starts makes
+  them where they are absent; `docs/cluster.md` says that the reference
+  changes when it ends.
+- Tests: unit tests of the keyed fingerprint, of the retry and the
+  refusal, and of the likeness with other keys.
+
 ### Stage 5, piece 5.2c2: changes, what the nodes publish, and a user's own instance (C126, C131, C143)
 
 With round b of 5.2c1 a node asks the database for places. This piece
@@ -10916,5 +11016,4 @@ instance on one node.
   the number: such a space has no instance. The
   sealing of secrets, connections, grants, sources,
   `insert_version`, `delete_version` and `insert_address` do not raise
-  the number. L6 and L7 cannot be produced through the dispatcher's
-  public interface and have no test of their own.
+  the number. L6 and L7 have no test of their own.
