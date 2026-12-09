@@ -1617,6 +1617,17 @@ pub async fn heal_held(app: &App) {
     let _healed = app.backends.heal_held().await;
 }
 
+/// Starts what watches this node's data directory (stage 5, piece
+/// 5.2b1): the task that finds the directory stuck, tries a small read
+/// while it is, and reads what the other members publish for `/ready`.
+/// Not on SQLite. The witness of joining members runs since the join;
+/// the tasks end when the member leaves.
+fn start_shared_tasks(app: &App) {
+    if let Some(member) = app.holding.member() {
+        crate::shared::start_tasks(member);
+    }
+}
+
 pub async fn housekeeping(app: &App) {
     // The clean-up removes remains and runs each backend's own clean-up:
     // steps on backends, which a Hub that may not work does not begin
@@ -1928,6 +1939,7 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
     })?;
     let server = server(&app);
     let (stop, stopping) = watch::channel(false);
+    start_shared_tasks(&app);
     let cleaner = {
         let app = Arc::clone(&app);
         tokio::spawn(async move {

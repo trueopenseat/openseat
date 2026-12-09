@@ -311,7 +311,9 @@ fn declare_gone(db: &TestDatabase, id: &str) {
 /// `storage.database_in_use` naming the first; no row of it is left that
 /// is not ended; the first serves throughout. After a clean stop of the
 /// first the second starts at once. In a build with the feature the
-/// second joins beside the first.
+/// second joins beside the first, on the first's data directory and
+/// with a runtime directory of its own, as nodes of one database must
+/// (piece 5.2b1).
 #[test]
 fn a_second_hub_of_another_name_waits_then_refuses_and_a_clean_stop_lets_it_in_at_once() {
     let Some(server) = server("a_second_hub_of_another_name_waits") else {
@@ -322,6 +324,7 @@ fn a_second_hub_of_another_name_waits_then_refuses_and_a_clean_stop_lets_it_in_a
     first.start();
     let mut second = named(hub_on(&db, server.port, ""), "b");
     if cfg!(feature = "cluster-preview") {
+        let mut second = beside(second, &first);
         second.start();
         let live = live_members(&db);
         assert_eq!(live.len(), 2, "{live:?}");
@@ -637,6 +640,46 @@ fn with_keys_of(hub: Hub, of: &Hub) -> Hub {
     hub
 }
 
+/// Makes `hub` a node beside `of`, as the nodes of a cluster are: the
+/// keys directory and the data directory of `of`, and a directory of its
+/// own for its lock (`node.runtime_dir`, C116(3)). A node whose data
+/// directory is not the one the other members use, or whose runtime
+/// directory is inside a data directory that nodes share, is refused
+/// with `node.filesystem` (piece 5.2b1). The Hub must have been
+/// [`named`].
+fn beside(hub: Hub, of: &Hub) -> Hub {
+    let hub = with_keys_of(hub, of);
+    let line = |hub: &Hub| {
+        std::fs::read_to_string(hub.config_path())
+            .unwrap()
+            .lines()
+            .find(|line| line.starts_with("data_dir = "))
+            .expect("the configuration names the data directory")
+            .to_owned()
+    };
+    let (mine, theirs) = (line(&hub), line(of));
+    own_runtime_dir(&hub);
+    let text = std::fs::read_to_string(hub.config_path()).unwrap();
+    std::fs::write(hub.config_path(), text.replace(&mine, &theirs)).unwrap();
+    hub
+}
+
+/// Gives a [`named`] Hub a directory of its own for its lock.
+fn own_runtime_dir(hub: &Hub) {
+    let text = std::fs::read_to_string(hub.config_path()).unwrap();
+    assert!(text.starts_with("[node]\n"), "the Hub was named");
+    let own = hub.dir.path().join("own-run");
+    std::fs::write(
+        hub.config_path(),
+        text.replacen(
+            "[node]\n",
+            &format!("[node]\nruntime_dir = \"{}\"\n", own.display()),
+            1,
+        ),
+    )
+    .unwrap();
+}
+
 /// Whether the Hubs of this build admit several members; if not, one
 /// line says that `test` is skipped.
 fn several_members(test: &str) -> bool {
@@ -650,9 +693,10 @@ fn several_members(test: &str) -> bool {
 }
 
 /// [5.2a2] Three nodes on one database all become `active`, and
-/// `openseat admin nodes` lists them from each. (The nodes here have a
-/// data directory each, so that each has a runtime directory of its own
-/// without root: what one deployed is not served by another here.)
+/// `openseat admin nodes` lists them from each. The nodes share one data
+/// directory, and each has a directory of its own for its lock: since
+/// piece 5.2b1 a node with a data directory of its own is refused, and
+/// each node is seen by another before it is active (C104).
 #[test]
 fn three_nodes_on_one_database_are_all_active_and_each_lists_the_three() {
     let test = "three_nodes_on_one_database_are_all_active";
@@ -664,9 +708,10 @@ fn three_nodes_on_one_database_are_all_active_and_each_lists_the_three() {
     }
     let db = fresh(server);
     let mut a = named(hub_on(&db, server.port, ""), "a");
+    own_runtime_dir(&a);
     let token = admin(&mut a);
-    let mut b = with_keys_of(named(hub_on(&db, server.port, ""), "b"), &a);
-    let mut c = with_keys_of(named(hub_on(&db, server.port, ""), "c"), &a);
+    let mut b = beside(named(hub_on(&db, server.port, ""), "b"), &a);
+    let mut c = beside(named(hub_on(&db, server.port, ""), "c"), &a);
     b.start();
     c.start();
     let live = live_members(&db);

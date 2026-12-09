@@ -172,12 +172,23 @@ pub(crate) async fn open_as(
     let joining = if settles {
         let name = crate::membership::node_name(config)?;
         let lock = crate::membership::RuntimeLock::take(layout).map_err(|e| e.message())?;
-        Some(Joining { name, lock, wait })
+        Some(Joining {
+            name,
+            lock,
+            wait,
+            layout: layout.clone(),
+        })
     } else {
         None
     };
     let opened = match config.database.kind {
         config::DatabaseKind::Sqlite => {
+            // A Hub does not start on a network mount that keeps locks
+            // locally, and warns on any other network mount (C76). A
+            // command is not refused: `db copy` must be able to leave.
+            if settles {
+                crate::shared::sqlite_start(&layout.database())?;
+            }
             refuse_moved(data_dir)?;
             let kept = read_kept(data_dir)?;
             let path = layout.database();
@@ -229,12 +240,22 @@ pub(crate) async fn open_as(
         opened.finish().await;
         return Err(why);
     }
-    // The checks of a start are over: the member is active.
-    if let Some(membership) = opened.holding.member()
-        && let Err(why) = membership.activate().await
-    {
-        opened.finish().await;
-        return Err(why);
+    if let Some(membership) = opened.holding.member() {
+        // The checks of the shared directory (§3, piece 5.2b1): a node
+        // that fails one stays `joining`, and the start is refused with
+        // `node.filesystem`.
+        if let Err(refusal) = membership.check_shared().await {
+            // The row is not ended: the node stays `joining`.
+            membership.stay_joining(&refusal).await;
+            opened.finish().await;
+            return Err(refusal.text());
+        }
+        // The checks of a start are over: the member is active, once
+        // another active member, if there is one, has seen its file.
+        if let Err(why) = membership.activate().await {
+            opened.finish().await;
+            return Err(why);
+        }
     }
     Ok(opened)
 }
@@ -246,6 +267,7 @@ struct Joining {
     name: String,
     lock: crate::membership::RuntimeLock,
     wait: Duration,
+    layout: Layout,
 }
 
 impl Joining {
@@ -262,6 +284,7 @@ impl Joining {
                 platform: crate::api::admin::platform_text(),
                 lock: self.lock,
                 wait: self.wait,
+                layout: self.layout,
             },
         )
         .await

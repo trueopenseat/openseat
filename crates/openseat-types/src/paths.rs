@@ -140,6 +140,14 @@ impl Layout {
         self.data_dir.join("logs/deployments")
     }
 
+    /// Where each member writes its file: `members/<member id>` holds
+    /// the value `proof` of the member's row. A joining node proves by
+    /// it that it sees the directory the other members see (stage 5,
+    /// C68, C104).
+    pub fn members_dir(&self) -> PathBuf {
+        self.data_dir.join("members")
+    }
+
     /// The lock file that a Hub holds locked for its life, in the local
     /// runtime directory (stage 5, C93). Never removed.
     pub fn member_lock(&self) -> PathBuf {

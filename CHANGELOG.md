@@ -9868,3 +9868,91 @@ a test that looked or acted before the thing it waited for had happened.
   log; a late record by a Hub that lost its lease; an older Hub reading
   a record with a tree limit; the build message quoting the shim's
   line.
+
+### Stage 5, piece 5.2b1a: the shared directory, first round (C117)
+
+The first of two rounds of piece 5.2b1. A build without the feature
+`cluster-preview` admits one active member as before; on SQLite the
+only change of behaviour is the refusal below.
+
+- New in `openseat-types`: `shared.rs`. `Guarded` is a set of at most
+  sixteen threads for calls on the data directory. A call has a time
+  limit (5 s on PostgreSQL, none on SQLite); a call that passes it is
+  let go and never waited for, and its thread comes back to the set
+  when the call returns. With all sixteen waiting, a call is refused
+  at once. When no call was answered in time for 30 s the state is
+  `stuck`; one call answered in time ends it. `open_named` opens the
+  parent directory before the name. `Layout::members_dir()`.
+- New in the Hub: `mounts.rs` reads the mount of a path from the
+  mount table: its kind, the NFS version, and the options that are
+  refused (`soft`, `softerr`, `nolock`, `local_lock` other than
+  `none`, read-only) or warned about (`noac`, `actimeo=0`,
+  `acregmax=0`, a network file system that was not tried).
+- New in the Hub: `shared.rs`. On PostgreSQL, before a member becomes
+  active, it checks the mount's options, that the instances' sockets
+  are not on the data directory's network file system, and that the
+  lock's directory is not inside a data directory that is a network
+  mount or that a node of another name uses (C116(3), C117(3)); it
+  writes and syncs `members/<its id>` with the value of its row, and
+  reads the file of the oldest active member. A failed check stops the
+  Hub with `node.filesystem`, which names the check; the row stays
+  `joining` and carries the message. Then the member waits until an
+  active member has read its file: every active member looks every
+  5 s. A member not seen after 15 s logs why and shows it in
+  `admin nodes`, and keeps waiting. A rejoin makes the checks again.
+- A member whose data directory is stuck starts no instance, run or
+  build, logs it, records the event `node.storage_stuck`, and tries a
+  small read every 10 s. While it answers it tries one every 5 s, so
+  that a node without work finds an outage too.
+- A member publishes `{"storage":"answers"|"stuck","warnings":[…]}`
+  with its heartbeat. `GET /api/v1/admin/nodes` has the two new fields
+  `storage` and `warnings` for each node; `openseat admin nodes` has
+  the column `STORAGE` and a line for each warning.
+- `/.openseat-hub/ready` has three answers: `200`; `404` for an active
+  member that is stuck while another active member's directory
+  answers; `503` as before. Another member's heartbeat counts when it
+  is at most three heartbeats old and was written at least 10 s after
+  this node became stuck. With the directory stuck for every node,
+  each answers `200`.
+- A Hub on SQLite whose database file is on a network mount that keeps
+  locks locally refuses to start with `storage.database_unsupported`
+  (C76); on any other network mount it warns at each start.
+- `openseat-hub check` prints `filesystem:` lines: the mount, the
+  findings (a problem on PostgreSQL, a warning on SQLite), the SQLite
+  case as a problem, a file written and synced, the files of the
+  active members, and that the trial as root is not tried.
+- Only in a build with `cluster-preview`, for tests: a stand-in layer
+  in front of the guarded calls, steered by a control file that a
+  variable names (`stand_still`, `slow_ms=N`, `refuse_chown`,
+  `no_noreplace`), and a file of mount-table lines that a second
+  variable names. The Hub logs a warning when either is in use.
+- Tests: unit tests of the set of threads and the state; of the mount
+  table on given texts; of the findings, the three answers, what is
+  published, the SQLite decision and a real SQLite start on a given
+  mount; the member's file and the witness on PostgreSQL; a test that
+  reads the Hub's source and fails when a guarded call is made while a
+  lock is held. New `tests/cluster_storage.rs`, in the CI job
+  `cluster`: a refused mount leaves the node `joining` with
+  `node.filesystem`; a warned one joins and shows the warning; a node
+  on a copy of the directory stays `joining` and is active on the real
+  one; a guarded call of 60 s succeeds on SQLite; a node whose
+  directory stands still is shown as stuck, answers `404`, keeps its
+  heartbeat and answers `200` again within 15 s; with the directory
+  standing still for every node each answers `200` and a run waits.
+- A test changed because what it stated is no longer true:
+  `three_nodes_on_one_database_are_all_active_and_each_lists_the_three`
+  in `e2e_postgres.rs` gave each node a data directory of its own. A
+  second node on another directory is now never seen. The three nodes
+  share one data directory, each with a runtime directory of its own.
+  For the same reason the second Hub of
+  `a_second_hub_of_another_name_waits_then_refuses_and_a_clean_stop_lets_it_in_at_once`,
+  in a build with the feature, now uses the first one's data directory
+  and a runtime directory of its own; the part for a build without the
+  feature is unchanged. In `members.rs` the comparison of the list of
+  nodes before and after `check` leaves out `storage` and `warnings`,
+  which are there from a member's first heartbeat on.
+- Not in this round (5.2b1b): the executor's, the deployer's and the
+  proxy's work on the data directory through the guarded threads; the
+  syncing of logs; putting in place without the no-replace rename and
+  the helper's new protocol version; the helper's trial as root; `503`
+  for published output while stuck.

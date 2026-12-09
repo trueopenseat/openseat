@@ -47,6 +47,35 @@ list is empty. Decision rows (C…) are in the specification repository,
     tests of several nodes at once need no root (the `cluster` job). Only
     the tests of a node in a process-id namespace of its own need root
     (the `host` job).
+*   Piece 5.2b1 (the shared directory) is built in two rounds (C117).
+    Round 5.2b1a is built; its review is not yet made. It has: the
+    guarded threads and the storage state in `openseat-types`
+    (`shared.rs`); the Hub's `shared.rs` (the checks before a member is
+    active, the member's file under `members/`, the witness, the small
+    read while stuck, what a member publishes) and `mounts.rs`; `/ready`
+    with three answers; the refusal of a SQLite database on a mount
+    with local locks; `tests/cluster_storage.rs` in the `cluster` job.
+    A build with `cluster-preview` reads two variables for tests: a
+    control file of a stand-in layer in front of the guarded calls, and
+    a file of mount-table lines.
+*   Left to round 5.2b1b: the executor's, the deployer's and the
+    proxy's work on the data directory through the guarded threads (the
+    source-reading test covers the Hub's `src` and the lock rule only);
+    the syncing of logs; putting a tree in place without the no-replace
+    rename, and the helper's new protocol version; the helper's trial
+    as root (`check` says "not tried"; only the stand-in layer gives
+    the finding `root is root`); `503` for published output while
+    stuck. Not shown yet from the plan's lines: requests to a running
+    instance and the balancer while a directory stands still, sixteen
+    threads after ten minutes, the lines on the no-replace rename and
+    on the syncing of logs, and the line on a real NFS mount, which is
+    run by hand.
+*   A stuck node answers `404` once another member's heartbeat, written
+    at least 10 s after the node became stuck, says "answers". Without
+    that margin two nodes that lose the directory together answered
+    `404` for some seconds, because one finds the outage up to 5 s
+    before the other. So `404` comes up to about 60 s after a
+    directory stands still, not within the plan's 40 s.
 
 ## Reviews not yet made
 

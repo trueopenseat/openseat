@@ -4,6 +4,7 @@
 use crate::api::{Ctx, ErrorMark, StraightFromHere, error_response};
 use crate::certs::{Certificates, certified};
 use crate::origin;
+use crate::shared::Ready;
 use crate::state::App;
 use axum::Router;
 use axum::body::Body;
@@ -124,9 +125,13 @@ pub struct Health {
     max_stale: Duration,
     pinger: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
     /// Also needed for `/ready`: that the Hub is an active member of its
-    /// database's cluster (stage 5, piece 5.2a2).
-    gate: std::sync::Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
+    /// database's cluster (stage 5, piece 5.2a2), and what the state of
+    /// its data directory makes of the answer (piece 5.2b1, C103).
+    gate: std::sync::Mutex<Option<Gate>>,
 }
+
+/// What the Hub's membership says of `/ready`. It reads memory only.
+pub type Gate = Arc<dyn Fn() -> Ready + Send + Sync>;
 
 impl Health {
     /// Starts pinging with `ping` in the background, from now. The store
@@ -181,20 +186,32 @@ impl Health {
         self.answered.store(millis, Ordering::SeqCst);
     }
 
-    /// Makes `/ready` also need `gate` to say yes.
-    pub fn with_gate(self: Arc<Self>, gate: Arc<dyn Fn() -> bool + Send + Sync>) -> Arc<Self> {
+    /// Makes `/ready` also follow `gate`.
+    pub fn with_gate(self: Arc<Self>, gate: Gate) -> Arc<Self> {
         if let Ok(mut held) = self.gate.lock() {
             *held = Some(gate);
         }
         self
     }
 
-    /// Whether the last successful ping is at most `access.max_stale` old,
-    /// and the gate, if any, says yes.
+    /// Whether `/ready` answers `200`: the last successful ping is at
+    /// most `access.max_stale` old, and the gate, if any, says yes.
     pub fn is_ready(&self) -> bool {
+        self.ready() == Ready::Yes
+    }
+
+    /// What `/ready` answers. `503` when the last successful ping is
+    /// older than `access.max_stale`, whatever the gate says; else the
+    /// gate's answer: `200`, or `404` for a node that keeps its browsers
+    /// and gets no new ones (C103), or `503`. No request touches the
+    /// database or the data directory: this reads memory.
+    pub fn ready(&self) -> Ready {
         let last = self.started + Duration::from_millis(self.answered.load(Ordering::SeqCst));
+        if last.elapsed() > self.max_stale {
+            return Ready::No;
+        }
         let gate = self.gate.lock().ok().and_then(|gate| gate.clone());
-        last.elapsed() <= self.max_stale && gate.is_none_or(|gate| gate())
+        gate.map_or(Ready::Yes, |gate| gate())
     }
 
     /// The answer to a request for a health address; `None` for any other
@@ -204,10 +221,12 @@ impl Health {
         let (status, text) = if path == LIVE_PATH {
             (StatusCode::OK, "live\n")
         } else if path == READY_PATH {
-            if self.is_ready() {
-                (StatusCode::OK, "ready\n")
-            } else {
-                (StatusCode::SERVICE_UNAVAILABLE, "not ready\n")
+            match self.ready() {
+                Ready::Yes => (StatusCode::OK, "ready\n"),
+                // The answer that keeps a node's browsers and brings it
+                // no new ones.
+                Ready::KeepOnly => (StatusCode::NOT_FOUND, "no new sessions\n"),
+                Ready::No => (StatusCode::SERVICE_UNAVAILABLE, "not ready\n"),
             }
         } else {
             return None;
@@ -262,8 +281,14 @@ pub fn health_of(app: &App) -> Arc<Health> {
         Duration::from_millis(app.config.access.max_stale.as_millis()),
     )
     // An active member (stage 5, piece 5.2a2): `503` while the node is
-    // joining or draining, and unchanged while it rejoins (C92).
-    .with_gate(Arc::new(move || holding.serves()))
+    // joining or draining, and unchanged while it rejoins (C92). `404`
+    // while its data directory is stuck and another member's answers
+    // (piece 5.2b1, C103).
+    .with_gate(Arc::new(move || match holding.member() {
+        Some(member) => member.readiness(),
+        None if holding.serves() => Ready::Yes,
+        None => Ready::No,
+    }))
 }
 
 /// Chooses the certificate by the server name the client asks for: the
@@ -1150,5 +1175,40 @@ mod tests {
         // When their clients close, the places are given back.
         drop(lingering);
         wait_for("the places were given back", || PLACES.open() == 0).await;
+    }
+
+    /// C103: `/ready` answers `200`, `404` or `503` as the gate says, and
+    /// `503` whatever it says once the database has not answered for
+    /// `access.max_stale`; `/live` answers `200` throughout.
+    #[tokio::test]
+    async fn ready_answers_two_hundred_four_o_four_or_five_o_three() {
+        use std::sync::Mutex;
+        let said = Arc::new(Mutex::new(Ready::Yes));
+        let gate = Arc::clone(&said);
+        let health = Health::start(|| async { true }, Duration::from_secs(60))
+            .with_gate(Arc::new(move || *gate.lock().unwrap()));
+        let status = |path: &str| {
+            let request = Request::builder().uri(path).body(()).unwrap();
+            health.answer(&request).unwrap().status()
+        };
+        for (answer, code) in [
+            (Ready::Yes, StatusCode::OK),
+            (Ready::KeepOnly, StatusCode::NOT_FOUND),
+            (Ready::No, StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            *said.lock().unwrap() = answer;
+            assert_eq!(status(READY_PATH), code, "{answer:?}");
+            assert_eq!(health.is_ready(), answer == Ready::Yes);
+            assert_eq!(status(LIVE_PATH), StatusCode::OK);
+        }
+        // The database did not answer in time: 503, not 404.
+        let stale = Health::start(|| async { false }, Duration::ZERO)
+            .with_gate(Arc::new(|| Ready::KeepOnly));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let request = Request::builder().uri(READY_PATH).body(()).unwrap();
+        assert_eq!(
+            stale.answer(&request).unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 }

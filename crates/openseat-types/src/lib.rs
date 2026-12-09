@@ -34,6 +34,7 @@ pub mod release;
 pub mod requirements;
 pub mod schedule;
 pub mod settings;
+pub mod shared;
 pub mod spec;
 pub mod text;
 pub mod units;
