@@ -1978,12 +1978,28 @@ async fn a_failed_read_after_a_conflict_does_not_let_the_losing_worker_publish_i
     );
 }
 
+/// Held by a test while it shortens the wait between rereads.
+static SHORT_REREAD_WAIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Puts the usual wait between rereads back when it is dropped.
+struct UsualRereadWait;
+
+impl Drop for UsualRereadWait {
+    fn drop(&mut self) {
+        openseat_deploy::set_end_reread_wait(None);
+    }
+}
+
 /// The worker of a deployment loses a conflict, and the row stays
 /// unreadable for every reread: the outcome is unknown, and the worker
 /// writes no end of its own. Another member had ended the row in `state`
 /// with `code`; the end the process writes is what the row says,
 /// late, once (C137(1)).
 async fn unknown_outcome_then_a_start(state: DeploymentState, code: ErrorCode, phase_failed: bool) {
+    // The short wait is the process's: the tests that set it take turns,
+    // and the usual wait is put back also when one of them fails.
+    let _turn = SHORT_REREAD_WAIT.lock().await;
+    let _usual = UsualRereadWait;
     openseat_deploy::set_end_reread_wait(Some(std::time::Duration::from_millis(1)));
     let hub = Hub::new().await;
     let (space, _first) = deployed(&hub, "sales").await;
@@ -2012,7 +2028,7 @@ async fn unknown_outcome_then_a_start(state: DeploymentState, code: ErrorCode, p
     hub.store.arm("deployment", 13);
     hub.backend.hold_prepare(false);
     hub.deployer.wait_deployment(id).await.unwrap();
-    openseat_deploy::set_end_reread_wait(None);
+    drop(_usual);
     assert_eq!(hub.store.fired("deployment"), fired + 13);
     // The worker's own end is not published; what its process writes is
     // the end the row has, late, once.
