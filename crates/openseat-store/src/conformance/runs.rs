@@ -1504,7 +1504,7 @@ pub async fn a_run_is_ended_by_its_holder_only<S: Store>(store: &S) {
     // Another member: nothing is written, neither end nor retry nor mail.
     assert_eq!(
         store
-            .end_run_as(&failed, &with_retry, &node("node-2"))
+            .end_run_as(&failed, &with_retry, &node("node-2"), None)
             .await
             .unwrap(),
         Ended::NotMine
@@ -1517,14 +1517,14 @@ pub async fn a_run_is_ended_by_its_holder_only<S: Store>(store: &S) {
     stale.revision += 1;
     assert_eq!(
         store
-            .end_run_as(&stale, &with_retry, &node("node-1"))
+            .end_run_as(&stale, &with_retry, &node("node-1"), None)
             .await
             .unwrap_err(),
         StoreError::Conflict
     );
     // The holder: the end and the retry in one update.
     let ended = match store
-        .end_run_as(&failed, &with_retry, &node("node-1"))
+        .end_run_as(&failed, &with_retry, &node("node-1"), None)
         .await
         .unwrap()
     {
@@ -1538,14 +1538,14 @@ pub async fn a_run_is_ended_by_its_holder_only<S: Store>(store: &S) {
     // and not the other member's either.
     assert_eq!(
         store
-            .end_run_as(&failed, &with_retry, &node("node-1"))
+            .end_run_as(&failed, &with_retry, &node("node-1"), None)
             .await
             .unwrap_err(),
         StoreError::Conflict
     );
     assert_eq!(
         store
-            .end_run_as(&failed, &with_retry, &node("node-2"))
+            .end_run_as(&failed, &with_retry, &node("node-2"), None)
             .await
             .unwrap(),
         Ended::NotMine
@@ -1562,7 +1562,7 @@ pub async fn a_run_is_ended_by_its_holder_only<S: Store>(store: &S) {
     };
     assert_eq!(
         store
-            .end_run_as(&failed, &mailing, &node("node-1"))
+            .end_run_as(&failed, &mailing, &node("node-1"), None)
             .await
             .unwrap(),
         Ended::NotMine
@@ -1570,7 +1570,7 @@ pub async fn a_run_is_ended_by_its_holder_only<S: Store>(store: &S) {
     assert!(store.mail_of_run(other.id).await.unwrap().is_empty());
     assert!(matches!(
         store
-            .end_run_as(&failed, &mailing, &node("node-2"))
+            .end_run_as(&failed, &mailing, &node("node-2"), None)
             .await
             .unwrap(),
         Ended::Yes(_)
@@ -1579,7 +1579,7 @@ pub async fn a_run_is_ended_by_its_holder_only<S: Store>(store: &S) {
     // No run at all.
     assert_eq!(
         store
-            .end_run_as(&run(&w.one, &w.ada), &mailing, &node("node-1"))
+            .end_run_as(&run(&w.one, &w.ada), &mailing, &node("node-1"), None)
             .await
             .unwrap_err(),
         StoreError::NotFound

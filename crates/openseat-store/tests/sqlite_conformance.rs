@@ -2191,8 +2191,9 @@ mod naive {
             run: &Run,
             writes: &EndWrites,
             node: &openseat_store::model::NodeId,
+            event: Option<&openseat_types::event::Event>,
         ) -> StoreResult<openseat_store::model::Ended> {
-            self.real.end_run_as(run, writes, node).await
+            self.real.end_run_as(run, writes, node, event).await
         }
 
         async fn enqueue_follow_mail(

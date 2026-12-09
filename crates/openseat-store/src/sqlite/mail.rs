@@ -11,6 +11,7 @@ use crate::model::{
 use crate::repo::{MailRepo, StoreError, StoreResult};
 use openseat_types::ErrorCode;
 use openseat_types::api::runs::RunState;
+use openseat_types::event::Event;
 use openseat_types::id::{DeploymentId, MailId, RunId, SpaceId, UserId};
 use sqlx::sqlite::SqliteRow;
 
@@ -174,6 +175,7 @@ impl SqliteStore {
         expected: RunState,
         writes: &EndWrites,
         holder: Option<&NodeId>,
+        event: Option<&Event>,
     ) -> StoreResult<Ended> {
         use sqlx::Acquire;
         let mut tx = self.writer.begin().await.map_err(map_error)?;
@@ -213,6 +215,30 @@ impl SqliteStore {
             && let Some(kind) = writes.mail
         {
             unwritten = enqueue(&mut tx, &stored, kind, stored.updated_at).await?;
+        }
+        if let Some(event) = event
+            && let Some(space) = event.space_id
+        {
+            // The same transaction as the end (C133(3)). A repeat of this
+            // id stores nothing.
+            execute(
+                sqlx::query(
+                    "INSERT INTO events (id, created_at, space_id, actor_id, kind, reason,
+                        detail, source_addr)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                     ON CONFLICT (id) DO NOTHING",
+                )
+                .bind(event.id.to_string())
+                .bind(event.created_at)
+                .bind(space.to_string())
+                .bind(event.actor_id.map(|actor| actor.to_string()))
+                .bind(&event.kind)
+                .bind(event.reason.map(|reason| reason.as_str()))
+                .bind(event.detail.to_string())
+                .bind(event.source_addr.map(|addr| addr.to_string())),
+                &mut *tx,
+            )
+            .await?;
         }
         tx.commit().await.map_err(map_error)?;
         Ok(Ended::Yes(EndedRun {
@@ -314,15 +340,22 @@ impl MailRepo for SqliteStore {
         expected: RunState,
         writes: &EndWrites,
     ) -> StoreResult<EndedRun> {
-        match self.end(run, expected, writes, None).await? {
+        match self.end(run, expected, writes, None, None).await? {
             Ended::Yes(ended) => Ok(ended),
             // Only a write with a holder is answered so.
             Ended::NotMine => Err(StoreError::Conflict),
         }
     }
 
-    async fn end_run_as(&self, run: &Run, writes: &EndWrites, node: &NodeId) -> StoreResult<Ended> {
-        self.end(run, RunState::Running, writes, Some(node)).await
+    async fn end_run_as(
+        &self,
+        run: &Run,
+        writes: &EndWrites,
+        node: &NodeId,
+        event: Option<&Event>,
+    ) -> StoreResult<Ended> {
+        self.end(run, RunState::Running, writes, Some(node), event)
+            .await
     }
 
     async fn enqueue_follow_mail(

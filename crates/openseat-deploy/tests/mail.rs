@@ -1626,23 +1626,23 @@ async fn the_janitor_loses_the_runs_a_gone_member_left_after_both_waits() {
     let view: Arc<dyn MemberView> = Arc::new(JanitorOf(me.clone()));
     let mut janitor = Janitor::with_clock(&hub.deployer, &view, times, own);
 
-    // Declared and cleaned; nothing of its runs is touched.
+    // Declared and cleaned. The waiting run of its deployment is ended
+    // in this pass. A run that is going waits for both clocks.
     tokio::time::sleep(timeout + Duration::from_millis(200)).await;
     store.beat(&me, None).await.unwrap();
     let report = janitor.pass().await;
     assert_eq!(report.declared, vec![gone.clone()], "{report:?}");
     assert_eq!(report.cleaned.len(), 1, "{report:?}");
-    assert!(
-        report.lost.is_empty() && report.stranded.is_empty(),
-        "{report:?}"
-    );
-    // The next pass reads the member cleaned, and ends the waiting run of
-    // its deployment; the wait has nothing to do with that one.
-    let report = janitor.pass().await;
     assert_eq!(report.stranded, vec![stranded.id], "{report:?}");
     assert!(report.lost.is_empty(), "{report:?}");
     let row = hub.deployer.run(stranded.id).await.unwrap();
     assert_eq!(row.state, RunState::Cancelled, "{row:?}");
+    // A further pass changes nothing of that run.
+    let report = janitor.pass().await;
+    assert!(
+        report.lost.is_empty() && report.stranded.is_empty(),
+        "{report:?}"
+    );
 
     // The node comes back in time for one run: it is another member's.
     assert!(store.move_run(taken_back, &gone, &me).await.unwrap());
