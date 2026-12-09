@@ -124,8 +124,15 @@ struct Call<T> {
 
 struct Slot<T> {
     result: Option<Result<T, Panic>>,
-    /// Set by the caller that stopped waiting.
+    /// Set when the call passed its limit without an answer: its
+    /// thread, if one is in it, is counted as stuck until it returns.
     abandoned: bool,
+    /// Set by a caller that dropped the answer before the limit
+    /// (C128(1)): nobody waits for it, and that alone says nothing
+    /// about the directory.
+    dropped: bool,
+    /// Set by the guarded thread when the work has returned.
+    returned: bool,
     /// Set by the thread that keeps time, when the limit of an awaited
     /// call has passed without an answer.
     expired: bool,
@@ -277,6 +284,8 @@ impl Guarded {
             slot: Mutex::new(Slot {
                 result: None,
                 abandoned: false,
+                dropped: false,
+                returned: false,
                 expired: false,
                 waker: None,
             }),
@@ -308,14 +317,21 @@ impl Guarded {
                 {
                     let mut state = locked(&pool.state);
                     state.working -= 1;
+                    slot.returned = true;
                     if slot.abandoned {
                         // The stuck thread has returned: it takes work
                         // again.
                         state.stuck -= 1;
                         unwanted = Some(result);
                     } else {
+                        // Answered in time, also when its caller has
+                        // gone meanwhile.
                         state.unanswered_since = None;
-                        slot.result = Some(result);
+                        if slot.dropped {
+                            unwanted = Some(result);
+                        } else {
+                            slot.result = Some(result);
+                        }
                     }
                 }
                 let waker = slot.waker.take();
@@ -383,6 +399,26 @@ impl Guarded {
         state.unanswered_since.get_or_insert(began);
     }
 
+    /// The caller of the call `id` has gone before the limit, with the
+    /// slot locked (C128(1)). That is the caller giving up, not the
+    /// directory failing: the time since which the directory has not
+    /// answered is not set, and the thread is not counted as stuck. A
+    /// call that then passes its limit without returning is counted by
+    /// the thread that keeps time ([`Guarded::start`]); a call without
+    /// a limit never is. A job that still waits in the queue is taken
+    /// out, as in [`Guarded::abandon`].
+    fn let_go<T>(&self, slot: &mut Slot<T>, id: u64) {
+        slot.dropped = true;
+        slot.waker = None;
+        let mut state = locked(&self.pool.state);
+        if let Some(job) = take_job(&mut state, id) {
+            // It never ran and never will: nothing is left to count.
+            slot.returned = true;
+            state.unwanted.push(Unwanted::Job(job));
+            self.pool.work.notify_one();
+        }
+    }
+
     /// Runs `work` in a guarded thread and waits for it in the caller's
     /// thread, `limit` at most; `None` waits without an end. The time a
     /// call waits for a free thread counts. A call that passes its limit
@@ -436,8 +472,9 @@ impl Guarded {
     /// that fills such threads cannot keep a guarded call from running
     /// or from being given up. `limit` is counted from this call by a
     /// thread of the pool that only keeps time and never touches the
-    /// directory. A future that is dropped before its answer gives the
-    /// call up, as a call past its limit is.
+    /// directory. A future that is dropped before its answer lets the
+    /// call go: it counts as not answered only if it then passes its
+    /// limit without returning (C128(1)).
     pub fn start<T, F>(&self, limit: Option<Duration>, work: F) -> Answer<T>
     where
         T: Send + 'static,
@@ -454,6 +491,7 @@ impl Guarded {
         };
         if let Some(limit) = limit {
             let theirs = Arc::downgrade(&call);
+            let pool = Arc::downgrade(&self.pool);
             let timed = self.at(
                 began + limit,
                 Box::new(move || {
@@ -461,6 +499,21 @@ impl Guarded {
                         return;
                     };
                     let mut slot = locked(&call.slot);
+                    if slot.returned || slot.abandoned {
+                        return;
+                    }
+                    if slot.dropped {
+                        // Its caller went earlier, and the work is
+                        // still in its thread past the limit: now the
+                        // directory has not answered.
+                        slot.abandoned = true;
+                        if let Some(pool) = pool.upgrade() {
+                            let mut state = locked(&pool.state);
+                            state.stuck += 1;
+                            state.unanswered_since.get_or_insert(began);
+                        }
+                        return;
+                    }
                     if slot.result.is_none() {
                         slot.expired = true;
                         let waker = slot.waker.take();
@@ -721,7 +774,8 @@ impl<T: Send + 'static> Drop for Answer<T> {
                     self.pool.drop_in_pool(value);
                 }
                 Some(Err(_panic)) => {}
-                None => self.pool.abandon(&mut slot, self.id, self.began),
+                None if slot.returned => {}
+                None => self.pool.let_go(&mut slot, self.id),
             }
         }
     }
@@ -1543,7 +1597,76 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_that_is_dropped_gives_the_call_up_and_all_stuck_refuses_at_once() {
+    fn an_answer_that_is_dropped_is_not_a_directory_that_did_not_answer() {
+        // C128(1). A pool without a limit, as on SQLite: a caller that
+        // goes away while its call runs leaves the state as it was,
+        // also long after.
+        let tuning = Tuning {
+            stuck_after: Duration::from_millis(100),
+            ..small(1)
+        };
+        let pool = Guarded::tuned(None, tuning);
+        let (release, held) = mpsc::channel::<()>();
+        let (entered_tx, entered) = mpsc::channel::<()>();
+        let answer = pool.answer(move || {
+            entered_tx.send(()).unwrap();
+            let _ = held.recv();
+        });
+        entered.recv().unwrap();
+        drop(answer);
+        assert_eq!(pool.stuck_threads(), 0);
+        assert_eq!(pool.unanswered_for(), None);
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(pool.state(), StorageState::Answers);
+        assert_eq!(pool.stuck_threads(), 0);
+        release.send(()).unwrap();
+        assert_eq!(wait_for(pool.answer(|| 2)), Ok(2));
+        assert_eq!(pool.state(), StorageState::Answers);
+
+        // With a limit, a call that returns before the limit after its
+        // caller went is an answered call.
+        let pool = Guarded::tuned(Some(Duration::from_millis(400)), tuning);
+        let (release, held) = mpsc::channel::<()>();
+        let (entered_tx, entered) = mpsc::channel::<()>();
+        let answer = pool.answer(move || {
+            entered_tx.send(()).unwrap();
+            let _ = held.recv();
+        });
+        entered.recv().unwrap();
+        drop(answer);
+        release.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(pool.unanswered_for(), None);
+        assert_eq!(pool.stuck_threads(), 0);
+        assert_eq!(pool.state(), StorageState::Answers);
+
+        // A job dropped while it waits in the queue counts for nothing.
+        let pool = Guarded::tuned(SHORT, tuning);
+        let (release, held) = mpsc::channel::<()>();
+        let (entered_tx, entered) = mpsc::channel::<()>();
+        let first = pool.clone();
+        let holder = std::thread::spawn(move || {
+            first.run(None, move || {
+                entered_tx.send(()).unwrap();
+                let _ = held.recv();
+            })
+        });
+        entered.recv().unwrap();
+        drop(pool.answer(|| 1));
+        assert_eq!(pool.unanswered_for(), None);
+        release.send(()).unwrap();
+        holder.join().unwrap().unwrap();
+        std::thread::sleep(Duration::from_millis(
+            SHORT.unwrap().as_millis() as u64 + 150,
+        ));
+        assert_eq!(pool.unanswered_for(), None);
+        assert_eq!(pool.stuck_threads(), 0);
+    }
+
+    #[test]
+    fn a_dropped_answer_whose_call_passes_its_limit_counts_and_all_stuck_refuses_at_once() {
+        // The directory did not answer: the call is still in its thread
+        // when the limit passes, whether or not somebody waits.
         let pool = Guarded::tuned(SHORT, small(1));
         let (release, held) = mpsc::channel::<()>();
         let (entered_tx, entered) = mpsc::channel::<()>();
@@ -1553,7 +1676,9 @@ mod tests {
         });
         entered.recv().unwrap();
         drop(answer);
-        assert_eq!(pool.stuck_threads(), 1);
+        assert_eq!(pool.stuck_threads(), 0, "not before the limit");
+        assert!(until(|| pool.stuck_threads() == 1));
+        assert!(pool.unanswered_for().is_some());
         // Every thread is stuck: refused at once, awaited or not.
         let began = Instant::now();
         assert_eq!(wait_for(pool.answer(|| 1)), Err(Stuck { at_once: true }));
@@ -1561,6 +1686,7 @@ mod tests {
         release.send(()).unwrap();
         assert!(until(|| pool.stuck_threads() == 0));
         assert_eq!(wait_for(pool.answer(|| 2)), Ok(2));
+        assert_eq!(pool.unanswered_for(), None);
     }
 
     /// Says in which thread it was dropped.

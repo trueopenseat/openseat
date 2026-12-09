@@ -707,6 +707,12 @@ impl Shared {
         self.guarded.state()
     }
 
+    /// Whether the state of the data directory keeps this node from
+    /// new work: stuck, on PostgreSQL. Never on SQLite (C117, C128(1)).
+    pub fn stops_work(&self) -> bool {
+        stops_work(self.kind, self.state())
+    }
+
     /// Makes one call on the data directory in a guarded thread, and
     /// waits for it without holding a thread of the runtime's own
     /// workers. `work` is one small operation. The caller holds no lock
@@ -1252,6 +1258,11 @@ pub mod witness {
         });
         shared.started("witness", task.abort_handle());
     }
+}
+
+/// See [`Shared::stops_work`].
+pub fn stops_work(kind: DatabaseKind, state: StorageState) -> bool {
+    kind != DatabaseKind::Sqlite && state == StorageState::Stuck
 }
 
 // ---------------------------------------------------------------------
@@ -2735,6 +2746,21 @@ mod tests {
         let quiet = "// std::fs::read(p)\nfn f(o: std::fs::OpenOptions) {}\n\n#[cfg(test)]\nmod tests {\n    \
                      fn t() { std::fs::read(p); }\n}\n";
         assert_eq!(check(quiet), (0, vec![]));
+    }
+
+    #[test]
+    fn on_sqlite_the_state_of_the_directory_never_stops_work() {
+        // C128(1).
+        assert!(stops_work(DatabaseKind::Postgres, StorageState::Stuck));
+        assert!(!stops_work(DatabaseKind::Postgres, StorageState::Answers));
+        assert!(!stops_work(DatabaseKind::Sqlite, StorageState::Stuck));
+        assert!(!stops_work(DatabaseKind::Sqlite, StorageState::Answers));
+        // And the one place that gates work asks this, not the state.
+        let source = include_str!("membership.rs");
+        let from = source.find("pub fn can_work(").unwrap();
+        let body = &source[from..from + 300];
+        assert!(body.contains("!self.shared.stops_work()"), "{body}");
+        assert!(!body.contains("shared.state()"), "{body}");
     }
 
     #[test]
