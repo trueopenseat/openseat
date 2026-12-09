@@ -7,7 +7,7 @@
 //! switched the space's active version.
 
 use crate::bundle::{TEMP_PREFIX, UnpackedBundle};
-use crate::deploy_log::{DeployLog, END_BEGUN, LogEnd};
+use crate::deploy_log::{DeployLog, LogEnd};
 use crate::spec_builder::{effective_settings, install_runtime_scripts};
 use crate::util::{internal, remove_tree, tree_size};
 use crate::{Counters, Deployer, Running, locked};
@@ -2729,16 +2729,21 @@ impl<S: Store + 'static> Deployer<S> {
             Err(e) => return Err(e.into()),
         }
         let log = self.inner.logs.open(row.id).await.ok();
-        self.write_succeeded_late(&row, log.as_ref(), false).await;
+        let written = self.write_succeeded_late(&row, log.as_ref(), false).await;
+        if log.is_some() && !written {
+            // This start has tried this end (C127(1)).
+            inner.logs.note_unended(row.id);
+        }
         Ok(true)
     }
 
     /// What follows the row of a deployment recorded as succeeded late:
     /// its event, the end of its log, and a wake of the jobs. In this
-    /// order (stage 5, C122(1)): the event is written before the log's
-    /// result, which is what says that the end is written. `late` as
-    /// for [`Deployer::write_interrupted`]. Whether the result is in the
-    /// log.
+    /// order (stage 5, C122(1), C127): the Hub's line about the late
+    /// end and the mark in the log, the event, the events flushed, the
+    /// log's result, which is what says that the end is written. `late`
+    /// and what stops the end as for [`Deployer::write_interrupted`].
+    /// Whether the result is in the log.
     async fn write_succeeded_late(
         &self,
         row: &Deployment,
@@ -2749,7 +2754,14 @@ impl<S: Store + 'static> Deployer<S> {
         if let Some(log) = log
             && !late
         {
-            log.hub(END_BEGUN);
+            log.hub(
+                "the version of this deployment is active; its end was written late, after \
+                 the database was out of reach",
+            );
+            if !log.end_begun() {
+                inner.logs.close(row.id);
+                return false;
+            }
         }
         self.event(
             "deployment.succeeded",
@@ -2758,14 +2770,15 @@ impl<S: Store + 'static> Deployer<S> {
             None,
             json!({ "deployment": row.id.to_string(), "written_late": true }),
         );
-        inner.events.flush().await;
-        let written = log.is_some_and(|log| {
-            log.hub(
-                "the version of this deployment is active; its end was written late, after \
-                 the database was out of reach",
+        let stored = inner.events.flush().await;
+        let written = stored && log.is_some_and(|log| log.result(ApiState::Succeeded, None));
+        if !stored {
+            tracing::warn!(
+                deployment = %row.id,
+                "the event of a deployment's end was dropped; the end is written again at \
+                 the next start"
             );
-            log.result(ApiState::Succeeded, None)
-        });
+        }
         inner.logs.close(row.id);
         inner.jobs.wake.notify_one();
         written
@@ -2787,14 +2800,20 @@ impl<S: Store + 'static> Deployer<S> {
             Err(e) => return Err(e.into()),
         }
         let log = inner.logs.open(row.id).await.ok();
-        self.write_interrupted(
-            &last,
-            api_state(expected).phase(),
-            &error,
-            log.as_ref(),
-            false,
-        )
-        .await;
+        let written = self
+            .write_interrupted(
+                &last,
+                api_state(expected).phase(),
+                &error,
+                log.as_ref(),
+                false,
+            )
+            .await;
+        if log.is_some() && !written {
+            // This start has tried this end, and does not write its
+            // event a second time (C127(1)).
+            inner.logs.note_unended(row.id);
+        }
         Ok(true)
     }
 
@@ -2803,11 +2822,18 @@ impl<S: Store + 'static> Deployer<S> {
     /// followed commit, and the failed phase and the result in its log.
     /// In this order (stage 5, C122(1)): the log's result is what says
     /// that the end is written, so it is written last, after the events
-    /// are flushed. Before the event the log gets the line
-    /// [`END_BEGUN`]. A process cut before the result leaves a log that
-    /// ends with that line, and the next start writes the end again;
-    /// `late` says that this is such a repeat, and the event's detail
-    /// says so then. Whether the result is in the log.
+    /// are flushed. Before the event the log gets the failed phase and
+    /// then the mark, the line [`crate::deploy_log::END_BEGUN`], so that the mark is the
+    /// log's last record until the result (C127(3)). A process cut
+    /// before the result leaves a log that ends with the mark, and the
+    /// next start writes the end again; `late` says that this is such a
+    /// repeat: the phase and the mark are there, and the event's detail
+    /// says `written_late`.
+    ///
+    /// Two things stop the end before its result (C127): a mark that
+    /// the log did not take, and then no event is written either; and a
+    /// flush that says an event was dropped, and then the log stays on
+    /// its mark. Whether the result is in the log.
     async fn write_interrupted(
         &self,
         row: &Deployment,
@@ -2824,7 +2850,13 @@ impl<S: Store + 'static> Deployer<S> {
         if let Some(log) = log
             && !late
         {
-            log.hub(END_BEGUN);
+            if let Some(phase) = body.phase {
+                log.phase(phase, PhaseStatus::Failed, None);
+            }
+            if !log.end_begun() {
+                inner.logs.close(row.id);
+                return false;
+            }
         }
         let mut detail = json!({ "deployment": row.id.to_string() });
         if late {
@@ -2841,13 +2873,15 @@ impl<S: Store + 'static> Deployer<S> {
         // as any other: following records it, and gives the commit up
         // after its third try.
         self.source_deployment_failed(row, error).await;
-        inner.events.flush().await;
-        let written = log.is_some_and(|log| {
-            if let Some(phase) = body.phase {
-                log.phase(phase, PhaseStatus::Failed, None);
-            }
-            log.result(ApiState::Failed, Some(body))
-        });
+        let stored = inner.events.flush().await;
+        if !stored {
+            tracing::warn!(
+                deployment = %row.id,
+                "the event of a deployment's end was dropped; the end is written again at \
+                 the next start"
+            );
+        }
+        let written = stored && log.is_some_and(|log| log.result(ApiState::Failed, Some(body)));
         inner.logs.close(row.id);
         written
     }
@@ -2952,7 +2986,7 @@ impl<S: Store + 'static> Deployer<S> {
     /// one its log says began last and did not end. With `earlier`, only
     /// for a row that is this start's work. Whether the end was written.
     ///
-    /// The order is (C122(1)): the line [`END_BEGUN`] in the log, the
+    /// The order is (C122(1)): the line [`crate::deploy_log::END_BEGUN`] in the log, the
     /// event and the failed try, the events flushed, then the
     /// log's result. A start cut before the result leaves the end owed,
     /// and the next start writes the event a second time; the log ends
