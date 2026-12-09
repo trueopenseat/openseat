@@ -44,13 +44,14 @@ ways:
 | `left` | `stopped` | The Hub was stopped by the stop signal, and nothing it started went on running. |
 | `left` | `stopped_running` | The Hub was stopped by the stop signal, and instances or runs went on without it. |
 | `gone` | `succeeded` | A later start on the same host took over from it. |
-| `gone` | `silent` | Its heartbeat stopped for longer than `cluster.node_timeout`, and a start, or a command, declared it gone. In this release any start does so, whatever its node's name: it serves a database with one node. |
+| `gone` | `silent` | Its heartbeat stopped for longer than `cluster.node_timeout`, and the janitor of another member, a start, or a command declared it gone. In this release any start does so, whatever its node's name: it serves a database with one node. |
 
 A Hub that is killed leaves its row as it was. The next start decides
 what becomes of it.
 
-Rows of ended members are kept. A later release removes them a day
-after they ended.
+Rows of ended members are kept for a day after they ended, and longer
+while a command still waits for them; then [the janitor](#the-janitor)
+removes them.
 
 ## The lock in the runtime directory
 
@@ -146,6 +147,61 @@ The readiness address `/.openseat-hub/ready` answers as it did before
 throughout: a balancer does not take the node out for a rejoin. A Hub
 that is refused when it rejoins stops its instances and leaves.
 
+## The janitor
+
+On PostgreSQL one member at a time is the *janitor*: the one that holds
+the lease `janitor`. Every 10 seconds it looks at the members and:
+
+1.  declares `gone`, as `silent`, each other member whose heartbeat is
+    older than `cluster.node_timeout` by the database's clock, and
+    writes the event `node.gone` once for it;
+2.  cleans up after each member that is `gone`, and after each member
+    that `left` as `stopped_running` and whose heartbeat is older than
+    `cluster.node_timeout`: the deployments it left under way fail with
+    `deploy.interrupted` (their log gets its last line, and the event
+    `deployment.failed` is written), its changes under way fail, and
+    its leases end. Its spaces can be deployed again at once;
+3.  removes the rows that ended more than a day ago.
+
+A node judges the others only while its own heartbeats are on time: the
+last 6 of them, or the number that covers `cluster.node_timeout` when
+that is longer, each answered in time, and no write of its own held
+back. A database that is slow for every node therefore declares nobody;
+a node whose own way to the database is slow is declared by the others.
+
+The runs of a member that is declared gone are not moved by this
+release: they stay as they are until a later piece takes them over.
+
+On SQLite there is no janitor: the one Hub's start takes over from every
+row that is not ended.
+
+A start that finds earlier rows of its own node ended while the host
+lived (declared gone while it was cut off, or left with runs going on)
+takes back what those rows still run, and says so in its log.
+
+## Commands that need the database alone
+
+`rotate-keys`, `init-admin`, `backend open`, `backend assign` and
+`db copy` run only while no Hub uses the database. On PostgreSQL every
+member counts:
+
+*   a member whose heartbeat is younger than `cluster.node_timeout`
+    keeps the command out, and the refusal names its node;
+*   a member whose heartbeat stopped may still serve sessions and run
+    jobs where nobody can see it, cut off from the database. The command
+    waits for it: `cluster.run_grace`, plus 10 seconds, plus a tenth of
+    `cluster.run_grace` or 30 seconds, whichever is longer, after its
+    last heartbeat. With the default `run_grace` of 5 minutes that is 6
+    minutes and 10 seconds. The refusal names the node and says how many
+    seconds are left, and the node is declared gone;
+*   a member that `left` while its runs went on does not keep the
+    command out. The command names those runs on its standard error and
+    leaves them running.
+
+The refusal is
+[`storage.database_in_use`](./troubleshooting.md#storagedatabase_in_use).
+Stop the Hub on every node of the database, then run the command.
+
 ## Stopping a Hub
 
 A Hub that gets the stop signal ends its member's row itself, as `left`.
@@ -178,9 +234,11 @@ warns on a host that was suspended since it booted.
 
 Three keys set how nodes watch each other. They are used only with
 PostgreSQL, and every node of one database must have the same values.
-See [`[cluster]`](./configuration.md#cluster). With one node only
-`node_timeout` matters: it is the age at which a start of the same name
-on another boot, or a command, declares a silent member gone.
+See [`[cluster]`](./configuration.md#cluster). `node_timeout` is the
+age of a heartbeat at which the janitor, or a start of the same name on
+another boot, declares a silent member gone. `run_grace` sets how long a
+command that needs the database alone waits after the last heartbeat of
+a member that went silent.
 
 ## What must not be done
 
@@ -199,8 +257,6 @@ on another boot, or a command, declares a silent member gone.
 These parts of stage 5.2 are not built yet:
 
 *   several nodes serving one database at one time;
-*   the janitor that declares a silent member gone without a start or a
-    command, and that cleans up what it left;
 *   moving a lost run to another node;
 *   placing instances among nodes, and a browser's session on another
     node ([`node.session_elsewhere`](./troubleshooting.md#nodesession_elsewhere));

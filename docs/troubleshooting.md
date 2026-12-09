@@ -1189,6 +1189,19 @@ with this code while a Hub runs on the database: stop the Hub first. So
 does `db copy`, while a Hub has the SQLite file open or holds the
 PostgreSQL schema's `hub` lease.
 
+On PostgreSQL these commands count every node of the database. A node
+whose heartbeat is younger than `cluster.node_timeout` is named: stop
+its Hub. A node whose heartbeat stopped, because it was killed, powered
+off or cut off, may still serve sessions and run jobs where nobody can
+see it; the command waits for it `cluster.run_grace`, plus 10 seconds,
+plus a tenth of `cluster.run_grace` or 30 seconds, whichever is longer,
+after its last heartbeat, and the message says how many seconds are
+left ("… s more must pass"). The operator makes sure the node's Hub
+does not run, waits that long and runs the command again. A node
+stopped cleanly while its jobs went on does not keep the command out;
+the command names those runs on its standard error and leaves them
+running. See [cluster.md](./cluster.md#commands-that-need-the-database-alone).
+
 A Hub on PostgreSQL that must settle a pending `database_moved` of a copy
 back to SQLite refuses with this code, and says that the copy still runs,
 while a process holds the lock at the SQLite database's place: the copy
