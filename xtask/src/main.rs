@@ -234,8 +234,17 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("check-cluster-tests") => match check_cluster_tests() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(problems) => {
+                for p in problems {
+                    eprintln!("check-cluster-tests: {p}");
+                }
+                ExitCode::FAILURE
+            }
+        },
         _ => {
-            eprintln!("usage: cargo xtask check-deps | check-kinds");
+            eprintln!("usage: cargo xtask check-deps | check-kinds | check-cluster-tests");
             ExitCode::FAILURE
         }
     }
@@ -1145,5 +1154,183 @@ mod tests {
             vec![dep("openseat-exec", Some("dev"), &["test-kind"])],
         );
         assert!(outside_violations(&g).is_empty());
+    }
+}
+
+/// `cargo xtask check-cluster-tests` enforces that every test program of
+/// the Hub that needs the cluster's server (`tests/cluster_*.rs`) is
+/// built and run by the job `cluster` of the hosted workflow (C136(1)).
+fn check_cluster_tests() -> Result<(), Vec<String>> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| vec!["cannot find the repository".to_owned()])?;
+    let dir = root.join("crates").join("openseat-hub").join("tests");
+    let entries =
+        std::fs::read_dir(&dir).map_err(|e| vec![format!("cannot read the Hub's tests: {e}")])?;
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter_map(|name| name.strip_suffix(".rs").map(str::to_owned))
+        .filter(|name| name.starts_with("cluster_"))
+        .collect();
+    names.sort();
+    let workflow = std::fs::read_to_string(root.join(".github").join("workflows").join("ci.yml"))
+        .map_err(|e| vec![format!("cannot read the workflow: {e}")])?;
+    let problems = cluster_test_problems(&names, &workflow);
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems)
+    }
+}
+
+/// What a workflow text lacks for the test programs `names`: a job
+/// `cluster`, and in it a step that builds and a step that runs each.
+fn cluster_test_problems(names: &[String], workflow: &str) -> Vec<String> {
+    let Some(job) = cluster_job(workflow) else {
+        return vec!["the workflow has no job named `cluster`".to_owned()];
+    };
+    let mut problems = Vec::new();
+    for name in names {
+        let needle = format!("--test {name}");
+        let (mut built, mut run) = (false, false);
+        for step in steps(job) {
+            if !names_test(step, &needle) {
+                continue;
+            }
+            if step.contains("--no-run") {
+                built = true;
+            } else {
+                run = true;
+            }
+        }
+        if !built {
+            problems.push(format!(
+                "the job `cluster` does not build the test `{name}`: add `--test {name}` to \
+                 the step that builds the tests"
+            ));
+        }
+        if !run {
+            problems.push(format!(
+                "the job `cluster` does not run the test `{name}`: add a step that runs it"
+            ));
+        }
+    }
+    problems
+}
+
+/// The text of the job `cluster` in a workflow: from its name to the
+/// next job or the next key of the top level.
+fn cluster_job(workflow: &str) -> Option<&str> {
+    let mut start = None;
+    let mut end = workflow.len();
+    let mut offset = 0;
+    for line in workflow.lines() {
+        if start.is_none() {
+            if line == "  cluster:" {
+                start = Some(offset);
+            }
+        } else if (!line.is_empty() && !line.starts_with(' ')) || is_job_line(line) {
+            end = offset;
+            break;
+        }
+        offset += line.len() + 1;
+    }
+    start.map(|start| &workflow[start..end])
+}
+
+/// Whether the line names a job: two spaces, a name of letters, digits,
+/// `-` and `_`, and a colon.
+fn is_job_line(line: &str) -> bool {
+    let Some(name) = line.strip_prefix("  ") else {
+        return false;
+    };
+    let Some(name) = name.strip_suffix(':') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// The steps of a job: each from its `- name:` or `- run:` to the next.
+fn steps(job: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut offset = 0;
+    for line in job.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("- name:") || trimmed.starts_with("- run:") {
+            if offset > start {
+                out.push(&job[start..offset]);
+            }
+            start = offset;
+        }
+        offset += line.len() + 1;
+    }
+    if offset > start {
+        out.push(&job[start..offset]);
+    }
+    out
+}
+
+/// Whether the text asks for the test `needle` names, as a whole word:
+/// `--test cluster_members` is not `--test cluster_members_extra`.
+fn names_test(text: &str, needle: &str) -> bool {
+    let mut from = 0;
+    while let Some(at) = text[from..].find(needle) {
+        let end = from + at + needle.len();
+        let next = text[end..].chars().next();
+        if !next.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+#[cfg(test)]
+mod cluster_test_checks {
+    use super::*;
+
+    const WORKFLOW: &str = "jobs:\n  checks:\n    steps:\n      - name: Lint\n        run: cargo clippy\n  cluster:\n    steps:\n      - name: Build the tests\n        run: |\n          cargo test -p openseat-hub --test cluster_members --no-run\n      - name: Test the members\n        run: >-\n          cargo test -p openseat-hub --test e2e_postgres\n          --test cluster_members -- --test-threads=1\n  other:\n    steps:\n      - name: Elsewhere\n        run: cargo test -p openseat-hub --test cluster_likeness\n";
+
+    #[test]
+    fn a_test_that_the_job_cluster_neither_builds_nor_runs_is_a_problem() {
+        let names = vec!["cluster_likeness".to_owned(), "cluster_members".to_owned()];
+        let problems = cluster_test_problems(&names, WORKFLOW);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(
+            problems[0].contains("cluster_likeness") && problems[0].contains("build"),
+            "{problems:?}"
+        );
+        assert!(
+            problems[1].contains("cluster_likeness") && problems[1].contains("run"),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn a_longer_name_is_not_taken_for_a_shorter_one() {
+        let names = vec!["cluster_members".to_owned()];
+        let workflow = "  cluster:\n    steps:\n      - run: cargo test --test cluster_members_extra --no-run\n      - run: cargo test --test cluster_members_extra\n";
+        assert_eq!(cluster_test_problems(&names, workflow).len(), 2);
+    }
+
+    #[test]
+    fn a_workflow_without_the_job_is_a_problem() {
+        let names = vec!["cluster_members".to_owned()];
+        let problems = cluster_test_problems(&names, "jobs:\n  checks:\n    steps: []\n");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("no job"), "{problems:?}");
+    }
+
+    /// The repository's own workflow builds and runs every test program
+    /// of the cluster (C136(1)).
+    #[test]
+    fn the_repository_builds_and_runs_every_cluster_test() {
+        assert_eq!(check_cluster_tests(), Ok(()));
     }
 }

@@ -1373,6 +1373,11 @@ async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems:
         "yes".to_owned()
     };
     let _ = writeln!(out, "  a Hub started here now could join: {answer}");
+    // The likeness of the nodes is a matter of a cluster: an
+    // installation on SQLite has one node.
+    if shared {
+        check_likeness(out, config, &rows, problems).await;
+    }
     check_filesystem(
         out,
         &layout,
@@ -1383,6 +1388,129 @@ async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems:
         problems,
     )
     .await;
+}
+
+/// The likeness of the nodes (§6, piece 5.2b3; C136(3)): the member
+/// whose values are the cluster's is the active member that has been one
+/// longest among those that record fingerprints. Every other member is
+/// compared with it, and this host's own configuration is compared with
+/// it too. A member that records no fingerprints is said not to be
+/// compared. `check` creates nothing: it reads the keys and makes none.
+/// A Hub that starts is not the same: it reads the keys with
+/// `load_or_create`, which makes them where they are absent, so the first
+/// start of a host without keys records the fingerprints of keys it has
+/// just made, and `check` on that host says that it cannot read them
+/// (C142(4)).
+async fn check_likeness(
+    out: &mut String,
+    config: &HubConfig,
+    rows: &[(
+        openseat_store::model::Member,
+        Option<openseat_store::model::Beat>,
+    )],
+    problems: &mut u32,
+) {
+    let Some(other) = crate::membership::reference_of(rows, None) else {
+        let _ = writeln!(
+            out,
+            "  likeness: no active member records fingerprints: this node's values are the \
+             cluster's"
+        );
+        return;
+    };
+    let (fingerprints, name) = (other.fingerprints.clone(), other.name.clone());
+    let _ = writeln!(
+        out,
+        "  likeness: the node `{name}` is what every other node must match"
+    );
+    for (member, _) in rows {
+        if member.id == other.id || member.state.is_ended() {
+            continue;
+        }
+        if member.fingerprints.is_empty() {
+            let _ = writeln!(
+                out,
+                "  warning: the member `{}` records no fingerprints (a release before this \
+                 piece): it is not compared",
+                member.name
+            );
+            continue;
+        }
+        for difference in crate::likeness::differences(&member.fingerprints, &fingerprints) {
+            if difference.enforced {
+                *problems += 1;
+                let _ = writeln!(
+                    out,
+                    "  PROBLEM ({}): the member `{}` differs from the node `{name}`'s in this \
+                     item. Every node of a cluster must have the same. A Hub with it stays \
+                     `joining` and is refused with node.mismatch",
+                    difference.item, member.name
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  warning ({}): the member `{}` differs from the node `{name}`'s in this \
+                     item",
+                    difference.item, member.name
+                );
+            }
+        }
+    }
+    // This host's own configuration, as a Hub started here would have
+    // it.
+    match own_fingerprints(config).await {
+        Ok(ours) => {
+            for difference in crate::likeness::differences(&ours, &fingerprints) {
+                if difference.enforced {
+                    *problems += 1;
+                    let _ = writeln!(
+                        out,
+                        "  PROBLEM ({}): this host's configuration differs from the node \
+                         `{name}`'s in this item. Every node of a cluster must have the same. \
+                         A Hub started here stays `joining` and is refused with node.mismatch",
+                        difference.item
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  warning ({}): this host's configuration differs from the node \
+                         `{name}`'s in this item",
+                        difference.item
+                    );
+                }
+            }
+        }
+        Err(why) => {
+            let _ = writeln!(
+                out,
+                "  warning: the likeness of this host is not read: {why}"
+            );
+        }
+    }
+}
+
+/// The fingerprints of this host's own configuration, for the likeness
+/// of §6. `check` reads the keys and makes none; a Hub that starts
+/// makes them where they are absent.
+async fn own_fingerprints(
+    config: &HubConfig,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let config = config.clone();
+    crate::shared::once(
+        move || -> Result<std::collections::BTreeMap<String, String>, String> {
+            let keys = openseat_secrets::Keys::load(&config.server.keys_dir)
+                .map_err(|e| format!("the keys cannot be read: {e}"))?;
+            let mount = crate::mounts::of(&config.server.data_dir);
+            Ok(crate::likeness::fingerprints(
+                &config,
+                &keys,
+                mount.as_ref(),
+                &crate::api::admin::platform_text(),
+            ))
+        },
+    )
+    .await
+    .map_err(|_| "the keys directory and the data directory did not answer".to_owned())?
 }
 
 /// [`report_with`], with the backends found missing `distinct_identity`.
@@ -3192,5 +3320,114 @@ mod tests {
         }
         let expected = include_str!("../tests/fixtures/check-one-systemd-backend.txt");
         assert_eq!(got, expected);
+    }
+
+    /// [C136(3)] `check` shows the likeness of the nodes: which member's
+    /// values are the cluster's, what another member differs in, that a
+    /// member of a release before the piece is not compared, and what
+    /// this host's own configuration differs in. The keys of this host
+    /// are read, never made.
+    #[tokio::test]
+    async fn check_shows_the_likeness_of_the_nodes() {
+        use openseat_store::model::{HostMark, Member, MemberState, Millis, NodeId, Release};
+        let member = |name: &str, created_at: Millis, items: &[(&str, &str)]| Member {
+            id: NodeId(name.into()),
+            name: name.into(),
+            release: Release {
+                text: "1".into(),
+                serial: 1,
+            },
+            platform: "p".into(),
+            fingerprints: items
+                .iter()
+                .map(|(item, value)| ((*item).to_owned(), (*value).to_owned()))
+                .collect(),
+            host: HostMark {
+                boot_id: "b".into(),
+                lock_dev: 1,
+                lock_ino: 1,
+                pid: 1,
+                process_started: 1,
+            },
+            proof: "x".into(),
+            seen_by: None,
+            state: MemberState::Active,
+            created_at,
+            ended_at: None,
+            ended_why: None,
+            last_beat_at: None,
+            cleaned_at: None,
+            drain_deadline: None,
+        };
+        fn items(found: &std::collections::BTreeMap<String, String>) -> Vec<(&str, &str)> {
+            found
+                .iter()
+                .map(|(item, value)| (item.as_str(), value.as_str()))
+                .collect()
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = process_config(dir.path(), "/usr/bin/python3");
+        // The keys of this host exist, as after a start; `check` reads
+        // them and makes nothing.
+        openseat_secrets::Keys::load_or_create(&config.server.keys_dir).unwrap();
+        let ours = own_fingerprints(&config).await.unwrap();
+        assert!(ours.contains_key("data_dir"), "{ours:?}");
+        let mut other = ours.clone();
+        other.insert("data_dir".to_owned(), "another value".to_owned());
+        other.insert("shown.release".to_owned(), "another value".to_owned());
+        // The oldest active member is of a release before the piece: it
+        // is not the reference, and it is said not to be compared.
+        let rows = vec![
+            (member("older", 1, &[]), None),
+            (member("first", 2, &items(&ours)), None),
+            (member("second", 3, &items(&other)), None),
+        ];
+        let mut out = String::new();
+        let mut problems = 0u32;
+        check_likeness(&mut out, &config, &rows, &mut problems).await;
+        assert!(
+            out.contains("likeness: the node `first` is what every other node must match"),
+            "{out}"
+        );
+        assert!(
+            out.contains("warning: the member `older` records no fingerprints"),
+            "{out}"
+        );
+        assert!(
+            out.contains("PROBLEM (data_dir): the member `second` differs"),
+            "{out}"
+        );
+        assert!(
+            out.contains("warning (shown.release): the member `second` differs"),
+            "{out}"
+        );
+        // This host's configuration is the reference's own.
+        assert!(!out.contains("this host's configuration differs"), "{out}");
+        assert_eq!(problems, 1, "{out}");
+
+        // Where no member records fingerprints, nothing is compared.
+        let rows = vec![(member("older", 1, &[]), None)];
+        let mut out = String::new();
+        let mut problems = 0u32;
+        check_likeness(&mut out, &config, &rows, &mut problems).await;
+        assert!(
+            out.contains("likeness: no active member records fingerprints"),
+            "{out}"
+        );
+        assert_eq!(problems, 0, "{out}");
+
+        // A host whose keys are not there says so, and gets no keys.
+        let bare = tempfile::tempdir().unwrap();
+        let config = process_config(bare.path(), "/usr/bin/python3");
+        let rows = vec![(member("first", 2, &items(&ours)), None)];
+        let mut out = String::new();
+        let mut problems = 0u32;
+        check_likeness(&mut out, &config, &rows, &mut problems).await;
+        assert!(
+            out.contains("warning: the likeness of this host is not read"),
+            "{out}"
+        );
+        assert_eq!(problems, 0, "{out}");
+        assert!(!config.server.keys_dir.exists(), "check made keys");
     }
 }
