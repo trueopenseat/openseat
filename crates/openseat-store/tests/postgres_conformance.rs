@@ -946,7 +946,7 @@ async fn a_populated_database_at_17_takes_migration_18() {
             .fetch_all(&mut conn)
             .await
             .unwrap();
-    assert_eq!(applied, [17, 18, 19, 20, 21]);
+    assert_eq!(applied, [17, 18, 19, 20, 21, 23]);
     assert_eq!(
         store.space(space.id).await.unwrap().unwrap().name,
         space.name

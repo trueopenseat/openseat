@@ -562,6 +562,79 @@ mod on_postgres {
         target.close().await;
     }
 
+    /// Stage 5, piece 5.2c1: where instances are placed is not copied, in
+    /// either direction. The entries of members, the rows of users' own
+    /// instances and the spaces' placement rows stay behind; the space
+    /// they are of is copied.
+    #[tokio::test]
+    async fn placement_is_left_out_in_both_directions() {
+        use openseat_store::conformance::members::joined;
+        use openseat_store::model::{ClaimReason, Claimed, PlaceClaim, PlaceLimits};
+        use openseat_store::repo::{MemberRepo, PlacementRepo, SpaceRepo, Store, UserRepo};
+        use openseat_types::id::{SpaceId, UserId, VersionId};
+        let Some(server) = server("placement_is_left_out_in_both_directions").await else {
+            return;
+        };
+        /// A member that claimed a place for a user's own instance and
+        /// left with it running.
+        async fn placed<S: Store>(store: &S) -> (SpaceId, UserId) {
+            let owner = openseat_store::conformance::user("ada");
+            store.insert_user(&owner).await.unwrap();
+            let space = openseat_store::conformance::space("site", &owner);
+            store.insert_space(&space).await.unwrap();
+            let member = joined(store, "node-a").await;
+            let claim = PlaceClaim {
+                node: member.id.clone(),
+                space: space.id,
+                version: VersionId::new(),
+                wanted: 0,
+                limits: PlaceLimits { max: 4, min: 1 },
+                reason: ClaimReason::Demand,
+                user: Some(owner.id),
+            };
+            assert_eq!(store.claim_place(&claim).await.unwrap(), Claimed::Yes);
+            assert!(store.leave_member(&member.id, true).await.unwrap());
+            assert_eq!(store.entries_all().await.unwrap().len(), 1);
+            assert!(store.placement_of(space.id).await.unwrap().is_some());
+            assert!(
+                store
+                    .bound_instance(space.id, owner.id)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            (space.id, owner.id)
+        }
+        async fn nothing_placed<S: Store>(store: &S, space: SpaceId, user: UserId) {
+            assert!(store.space(space).await.unwrap().is_some());
+            assert_eq!(store.entries_all().await.unwrap(), Vec::new());
+            assert_eq!(store.placement_of(space).await.unwrap(), None);
+            assert_eq!(store.bound_instance(space, user).await.unwrap(), None);
+        }
+        let dir = tempfile::tempdir().unwrap();
+
+        // From SQLite to Postgres.
+        let source = dir.path().join("hub.db");
+        let store = SqliteStore::open(&source, NOW).await.unwrap();
+        let (space, user) = placed(&store).await;
+        store.close().await;
+        drop(store);
+        let (_made, target) = fresh(server).await;
+        copy_into(&source, &target).await.unwrap();
+        nothing_placed(&target, space, user).await;
+        target.close().await;
+
+        // From Postgres to SQLite.
+        let (_made, source) = fresh(server).await;
+        let (space, user) = placed(&source).await;
+        let place = dir.path().join("back.db");
+        copy_back(&source, &place).await.unwrap();
+        source.close().await;
+        let back = SqliteStore::open(&place, NOW).await.unwrap();
+        nothing_placed(&back, space, user).await;
+        back.close().await;
+    }
+
     /// The copy keeps the rule of every write on Postgres (C56, C57): it
     /// begins only under the target's `hub` lease, and commits nothing once
     /// the server gives the lease to another holder.
