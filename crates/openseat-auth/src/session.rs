@@ -83,6 +83,10 @@ pub enum CookieKind {
     /// The identities of host accounts that signed in from this browser,
     /// on the Hub host (stage 3c).
     Known,
+    /// The user code of a device request that the person must sign in
+    /// again to approve, on the Hub host. Only the Hub's own approval page
+    /// sets it, so a link from elsewhere cannot give a code to the form.
+    Device,
 }
 
 impl CookieKind {
@@ -96,6 +100,7 @@ impl CookieKind {
             CookieKind::Connect => "openseat_connect",
             CookieKind::Pending => "openseat_pending",
             CookieKind::Known => "openseat_known",
+            CookieKind::Device => "openseat_device",
         }
     }
 }
@@ -154,7 +159,11 @@ impl Cookies {
         }
         let attributes = Self::attributes(https);
         Some(match kind {
-            CookieKind::State | CookieKind::Flow | CookieKind::Connect | CookieKind::Pending => {
+            CookieKind::State
+            | CookieKind::Flow
+            | CookieKind::Connect
+            | CookieKind::Pending
+            | CookieKind::Device => {
                 format!(
                     "{name}={value}; {attributes}; Max-Age={}",
                     STATE_LIFE / SECOND

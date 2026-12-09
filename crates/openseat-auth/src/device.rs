@@ -73,17 +73,23 @@ const MAX_SCOPES: usize = 32;
 /// The letters and digits of a user code: none that look alike.
 const USER_CODE_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
-/// How the user who is looking at a request can prove who they are again,
-/// as its `admin` scope and a request with `fresh` need.
+/// How the user who is looking at a request approves it (DB-17, DB-23).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdminGrant {
-    /// The request asks for neither.
-    NotAsked,
+    /// The request asks for neither the `admin` scope nor a recent
+    /// sign-in, and the session began at most five minutes ago: Approve
+    /// needs nothing more.
+    SessionRecent,
+    /// As above, but the session is older and the account has no password
+    /// the Hub may check: the person signs out and in again, then
+    /// approves.
+    SignInAgain,
     /// The user cannot grant it: they lack the `admin` role, or the Hub
     /// has no way to see them sign in again (an account whose only way
-    /// to sign in is an `oauth2` provider).
+    /// to sign in is an `oauth2` provider, or a provider the operator has
+    /// not set `fresh_sign_in` on).
     NotAllowed,
-    /// With the account's local password.
+    /// With the account's local password, typed again.
     Password,
     /// By signing in again at the provider of this name.
     Provider(String),
@@ -407,18 +413,30 @@ impl<S: Store + Clone + 'static> Auth<S> {
 
     async fn admin_grant(
         &self,
-        user: &User,
+        actor: &Principal,
         scopes: &[TokenScope],
         fresh: bool,
     ) -> Result<AdminGrant> {
+        let user = &actor.user;
         let admin = scopes.contains(&TokenScope::Admin);
         if !admin && !fresh {
-            return Ok(AdminGrant::NotAsked);
+            // Every other approval: a session that began at most five
+            // minutes ago, or the password typed again.
+            if actor.has_recent_session(self.now()) {
+                return Ok(AdminGrant::SessionRecent);
+            }
+            if self.local_password_usable(user) {
+                return Ok(AdminGrant::Password);
+            }
+            return Ok(match self.host_identity_of(user).await? {
+                Some((_, name)) => AdminGrant::HostPassword(name),
+                None => AdminGrant::SignInAgain,
+            });
         }
         if admin && user.role != ServerRole::Admin {
             return Ok(AdminGrant::NotAllowed);
         }
-        if user.password_hash.is_some() && !user.must_change_password {
+        if self.local_password_usable(user) {
             return Ok(AdminGrant::Password);
         }
         if let Some(provider) = self.reauthentication_provider(user).await? {
@@ -443,7 +461,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             user_code,
             label: row.label,
             client_addr: row.client_addr,
-            admin: self.admin_grant(&actor.user, &scopes, row.fresh).await?,
+            admin: self.admin_grant(actor, &scopes, row.fresh).await?,
             fresh: row.fresh,
             scopes,
         })
@@ -515,31 +533,40 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let admin = scopes.contains(&TokenScope::Admin);
         let what = if admin {
             "grant the `admin` scope"
-        } else {
+        } else if row.fresh {
             "approve a request for a recent sign-in"
+        } else {
+            "approve this sign-in"
         };
         // The approver's recent sign-in, which the token takes as its own:
-        // the password typed below, or else the session's own sign-in if it
-        // was within the last 15 minutes. A session from a provider's own
-        // older session has none (see `Auth::create_session`).
-        let signed_in_at = match self.admin_grant(&actor.user, &scopes, row.fresh).await? {
-            AdminGrant::NotAsked => actor
-                .require_recent_session_sign_in(now)
-                .ok()
-                .and(actor.session_signed_in_at),
+        // the password typed below, or else the session's own sign-in, if
+        // it recorded one (a session from an ordinary sign-in through a
+        // provider has none, see `Auth::create_session`).
+        let signed_in_at = match self.admin_grant(actor, &scopes, row.fresh).await? {
+            AdminGrant::SessionRecent => actor.session_signed_in_at,
+            AdminGrant::SignInAgain => {
+                return Err(Error::new(
+                    ErrorCode::AuthRecentSigninRequired,
+                    "Your sign-in is more than five minutes old, and this account has no \
+                     password the Hub can check. Sign out and sign in again, then approve.",
+                ));
+            }
             AdminGrant::NotAllowed if admin => {
                 return Err(Error::new(
                     ErrorCode::AuthForbidden,
                     "This request asks for the `admin` scope, which your account cannot grant \
-                     here. Deny it, and sign in from the CLI without `--admin`.",
+                     here: it needs the `admin` role, and a password the Hub can check or a \
+                     provider the operator set `fresh_sign_in = true` on. Deny it, and sign in \
+                     from the CLI without `--admin`.",
                 ));
             }
             AdminGrant::NotAllowed => {
                 return Err(Error::new(
                     ErrorCode::AuthForbidden,
                     "This request asks for a recent sign-in, which your account cannot prove \
-                     here: its provider cannot say when you signed in. Deny it, and sign in \
-                     from the CLI without `--fresh`.",
+                     here: its provider cannot say when you signed in, or the operator has \
+                     not set `fresh_sign_in = true` on it. Deny it, and sign in from the CLI \
+                     without `--fresh`.",
                 ));
             }
             AdminGrant::Password => {
@@ -647,6 +674,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
             return Err(refused(
                 "This provider cannot say when you signed in, so it cannot prove a recent \
                  sign-in. Nothing was granted.",
+            ));
+        }
+        // The operator's setting is looked at again when the provider
+        // answers: it may have been turned off since the approval began.
+        if !provider.config.fresh_sign_in {
+            return Err(refused(
+                "The operator has not set this provider to be asked to sign you in again \
+                 (`fresh_sign_in = true`). Nothing was granted. Deny the request, and sign \
+                 in from the CLI without `--admin` or `--fresh`.",
             ));
         }
         let now = self.now();

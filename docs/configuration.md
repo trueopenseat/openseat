@@ -544,6 +544,7 @@ accounts only.
 | `create_accounts` | text or list | `"never"` | `"never"`, `"always"` (not with `oauth2`), or a list of provider groups whose members get an account at their first sign-in. |
 | `default_role` | text | `"viewer"` | The role of a created account: `"viewer"` or `"publisher"`. |
 | `group_map` | table | empty | Provider group = Hub group. A Hub group may be named by one provider only. |
+| `fresh_sign_in` | boolean | `false` | `oidc` and `saml` only. Whether the account pages may send a person to this provider to prove who they are again, to make a token (see [account-pages.md](./account-pages.md)). Turn it on only after you tested that the provider signs a person in again when asked (`prompt=login` and `max_age=0`, or `ForceAuthn`) and reports when. Off, an account that signs in only here makes tokens with the command line. Local accounts and `pam` accounts always prove it with their password. |
 
 Addresses must be `https`, without a fragment; `http` is accepted for a
 loopback address only, and an `oidc` issuer may publish such addresses only
@@ -569,6 +570,7 @@ and these keys of its own; the keys of `oidc` and `oauth2` are refused.
 | `username_attribute` | text | none: the subject | The attribute a created account's user name is made from. |
 | `email_attribute`, `display_name_attribute`, `groups_attribute` | text | none | Attribute names. |
 | `trust_email` | boolean | `false` | Whether the e-mail attribute counts as verified, so that the Hub sends mail to it. |
+| `fresh_sign_in` | boolean | `false` | As for `oidc` above. |
 
 The Hub must be served over HTTPS (`tls_cert`, or a proxy that ends TLS
 with `allow_insecure_cookies = false`); otherwise the configuration is

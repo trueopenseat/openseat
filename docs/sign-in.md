@@ -346,8 +346,8 @@ address.
 Some actions need a sign-in in person within the last 15 minutes: in the
 API, setting a space's Git source, attaching or detaching an integration,
 approving a space's use of an integration as its owner and turning on a
-space's own access; and creating a token for Posit Connect's clients. One rule says which sign-ins count,
-for every kind of account:
+space's own access. One rule says which sign-ins count, for every kind of
+account:
 
 *   **The Hub checked the password just now.** A sign-in with the local
     password or the password of a host account, in the browser or with
@@ -360,31 +360,63 @@ for every kind of account:
     provider gives: a provider may answer from its own older session and
     give the time of its answer. An `oauth2` provider cannot say when a
     person signed in, so a sign-in through it is never recent.
+*   **One rule for which providers may be asked.** The operator's setting
+    `fresh_sign_in = true` on an `oidc` or `saml` provider
+    ([configuration.md](./configuration.md#authproviders)) is the only way a
+    provider is asked to sign a person in again: for `openseat login --fresh`
+    and `--admin`, for the account pages, and for the page for Posit
+    Connect's tokens. It is off by default. Every provider linked to the
+    account is looked at, and the first one that is set is used. An account
+    with a password types it instead; an account with neither is told to
+    use the command line.
 *   **A token from `openseat login` through the browser** is recent only
     if its approval proved a recent sign-in: the page asked for the
-    password again or sent the person to sign in again at the provider,
-    as `--admin` and `--fresh` make it do, or the browser's own session
-    was signed in by one of the two ways above within the last 15
-    minutes. Its sign-in time is that proof's, not the approval's. An
-    approval by an older session, such as a session cookie taken from
-    someone's browser, gives a token that is never recent.
+    password again or sent the person to sign in again at the provider
+    (always for `--admin` and `--fresh`), or, for a plain `openseat login`,
+    the browser's session was signed in by one of the ways above within
+    the last five minutes. Its sign-in time is that proof's, not the
+    approval's. A token made by an older session is never recent.
+
+### An ordinary `openseat login`
+
+A plain `openseat login`, without `--admin` or `--fresh`, asks for a little
+more than it did. The approval page asks for your password again, or accepts
+a browser session that is at most five minutes old: a password sign-in, or
+a sign-in at a provider made in the last five minutes. If the session is
+older, an account with a password the Hub can check is asked for it. An
+account without one is told to sign out and sign in again, with a button.
+The code you typed is kept in a short cookie that only the approval page
+sets, not in the address (a `user_code` in the address is ignored), and the
+page for codes shows it once after you sign in. If the five minutes run out
+between opening the page and pressing Approve, the same page comes back
+with the code kept and the reason. `--admin` keeps its own, stronger
+rule: the password typed again or a forced sign-in at the provider, and a
+recent session is not enough.
 
 A token made with `openseat tokens create` never counts, and a browser's
 sign-in session never counts for the API. When an action refuses with
 `auth.recent_signin_required`, run `openseat login --fresh` and try again
 within 15 minutes. The page then asks for your password, or sends you to
-sign in again at your provider. A plain `openseat login` asks for nothing
-more than before.
+sign in again at your provider.
 
 A sign-in session records when its person signed in, by the rule above;
-renewing the session does not change it. The account page's form that
-creates a token for Posit Connect's clients, and only it, takes a session
-signed in within the last 15 minutes. With an older one, or one that does
-not record it, the page sends the person to sign in again and comes back
-to the form. Sessions made before this release do not know when their
-person signed in, so their person signs in again first. The form, like
-every form of the Hub's pages, is refused when it is posted from another
-site.
+renewing the session does not change it. Sessions made before this release
+do not know when their person signed in, so their person signs in again
+first. Every form of the Hub's pages is refused when it is posted from
+another site.
+
+### The account pages and the five minutes
+
+The account pages for [your password and your API
+tokens](./account-pages.md), and the page for Posit Connect's tokens, ask
+for a fresh proof of their own, shorter than the 15 minutes above: the
+password typed again on the page, or a sign-in again at the provider that
+is at most five minutes old. It holds for every scope. A provider counts
+only if the operator set `fresh_sign_in = true` on it; an account that
+cannot give the proof is told so and is pointed to the command line.
+Where a forced sign-in at the provider returns a different account than
+the browser's, the sign-in ends with a page that says so and proves
+nothing.
 
 ## When the provider is down
 
@@ -610,9 +642,10 @@ the time of the response, not the time the person proved who they are,
 and **Keycloak 26.8.2 does so**: a sign-in that Keycloak answers from its
 own session, without asking for a password, carries the time of the
 response. So the first time a person opens the token form after an
-ordinary sign-in, the Hub sends them to the provider once more, with
-`ForceAuthn`, and back to the form; for 15 minutes after that the form
-opens at once. The ordinary sign-in itself never asks for `ForceAuthn`.
+ordinary sign-in, the form page shows a button "Sign in again at ...". The
+button posts, and the answer is a page with a link that sends the person to
+the provider once more, with `ForceAuthn`, and back to the form; for five
+minutes after that the form opens at once. The ordinary sign-in itself never asks for `ForceAuthn`.
 The `admin` scope always asks for it.
 
 `ForceAuthn` is only as good as the provider. One that ignores it and
@@ -835,8 +868,9 @@ Tested against Keycloak:
 
 Not tested against Keycloak: a rollover of Keycloak's key, ECDSA
 signatures, encrypted assertions (refused by design), an attribute
-subject, the token form for Posit Connect's clients (its sign-in again
-needs a session older than 15 minutes), and WebSockets at the session's
+subject, the token form for Posit Connect's clients (its button and link
+for signing in again: the test and the browser script were updated for them and
+have not been run), and WebSockets at the session's
 end (tested in process). Firefox and Safari were not tried.
 
 ### WebSockets end with the session
