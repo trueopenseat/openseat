@@ -10344,8 +10344,9 @@ yet: it gives its dispatcher no placement, so a Hub behaves as before.
 - Migration `0023_placement.sql` on both databases adds the tables
   `placement_entries` (how many instances of a space, a version and a
   `wanted` number a member has) and `bound_instances` (which member has
-  a user's own instance). The number 22 is left to the piece built
-  beside this one. `openseat db copy` leaves both tables out, and
+  a user's own instance). The number 22 is the migration of piece 5.2d1
+  (the column `has_deadline`); the migrations of a database are 17 to
+  23, with no gap. `openseat db copy` leaves both tables out, and
   deleting a space removes its rows.
 - `PlacementRepo` in the store, on both databases: `claim_place`,
   `release_place`, `shrink_place`, `restamp_place`, `declare_place`,
@@ -10367,7 +10368,9 @@ yet: it gives its dispatcher no placement, so a Hub behaves as before.
   `shrink`, `restamp`, `declare`, `compare`.
 - The dispatcher with a `Placement` (`Dispatcher::place_with`): it asks
   for a place before it asks a backend to start an instance, and gives
-  the place back once when the instance has ended. A refusal starts
+  the place back when the instance has ended. A give-back that fails is
+  not tried again; the comparison, which subtracts the give-backs that
+  are queued, sets the count right. A refusal starts
   nothing, counts no crash, and holds new starts of the space for 2 s;
   requests are answered as on a node without room. An idle instance is
   stopped only after the placement said yes, one at a time; after a no
@@ -10376,9 +10379,13 @@ yet: it gives its dispatcher no placement, so a Hub behaves as before.
   restarts nothing. Told that a space is below its minimum
   (`below_minimum`), it waits 500 ms for each instance the node has,
   and up to 500 ms more at random, and then asks. `compare_places`
-  tells the placement what runs, asks again for the place of each
-  instance that has none, oldest first, and stops those that are
-  refused, with the event `space.over_limit`.
+  tells the placement what runs, and asks again for the place of each
+  instance it believes placed and the store has no entry for, oldest
+  first, and stops those that are refused, with the event
+  `space.over_limit`. An instance adopted at a start gets no place from
+  the adoption itself: one of the version the space wants is counted as
+  placed at the spec's number, and the comparison finds out whether the
+  store agrees; one of an earlier version drains and never has one.
 - A call to the placement has 5 s. While it does not answer nothing
   starts, nothing counts as a crash, and open sessions are served.
 - With a placement the event `instance.starting` is written when the
@@ -10396,12 +10403,53 @@ yet: it gives its dispatcher no placement, so a Hub behaves as before.
 - Tests changed because what they stated is no longer true: the tests
   that list the migrations of a database (store conformance on both
   databases, and the Hub's lists of what an upgrade undoes) state the
-  list with 23 after 21.
+  list with 22 and 23 after 21.
 - Not in this round: the Hub's use of all this (its `placement.rs`, the
   look every few seconds, the comparison at a join and a rejoin), the
   number raised by the writes that change a spec, `docs/cluster.md`,
   the harness file `cluster_limits.rs` (round b); a user's own instance
   on one node only (5.2c2).
+
+### Stage 5, piece 5.2c1, round b: the Hub asks for places (C126, C131)
+
+On a database of a cluster (PostgreSQL) the Hub now gives its dispatcher
+a `Placement` over the store, for the member the process is; on SQLite it
+gives none and the dispatcher decides alone, as before.
+
+- `openseat-hub/src/placement.rs`: the port over the store; a look every
+  5 s at the spaces below their minimum, which makes a node that has no
+  spec of such a space, or one built from another number, get the spec
+  from the deployer; a comparison of the node's places with what it runs
+  every 60 s, after the adoption at a start, and after a rejoin has taken
+  back what the earlier member ran. A spec is built with the space's
+  `wanted` number, read from the store (the row is made if there is none).
+- The wait before a start for the minimum is seeded with the node's id as
+  well as the clock, so that two nodes started in the same millisecond
+  draw different waits.
+- C131(1): an idle instance takes work while the question about scaling
+  it down is open; if it took work and the answer was yes, its place is
+  claimed again for demand, and it is stopped only if that is refused.
+- C131(2): a give-back that is queued counts as given up until the store
+  has answered, so a comparison in between does not subtract the place
+  twice.
+- C131(3), (4): a space told that it is short and cannot act waits for
+  its back-off; the wait for the minimum counts the instances of the
+  space, with a cap of 10 s.
+- The store: a handle that writes as a member writes that member's places
+  only (a claim, release, scaling down or restamp that names another node
+  is `Invalid`). The dispatcher claims no place for an instance that has
+  no specification: it is stopped with the others that have none.
+- Tests: the first assertion of "no placement, no place asked" is made on
+  the Hub's own places; the strict order of the migrations (17 to the
+  schema's version, each the last plus one) is asserted again on both
+  databases; the upgrade script checks that migrations 21, 22 and 23 are
+  back and that the schema has the release's own version; the port is
+  shown over PostgreSQL (`tests/placement_port.rs`).
+- Left to the next rounds: the number raised by the writes that change a
+  spec and a place stamped anew with a check of the limit (5.2c2); the
+  binding of a user's own instance counted per claim (5.2c2); the minimum
+  that two nodes with different settings write in turn until 5.2c2 makes
+  one write it.
 
 ### Stage 5: what the review of round 5.2b1b found (C128)
 
