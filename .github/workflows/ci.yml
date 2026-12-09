@@ -553,7 +553,7 @@ jobs:
       - name: Build the tests
         run: |
           cargo build --locked -p openseat-cli
-          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_harness --test e2e_postgres --test members --no-run
+          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_harness --test e2e_postgres --test members --test cluster_storage --no-run
       - name: Wait for the server
         run: |
           for _ in $(seq 60); do
@@ -640,6 +640,14 @@ jobs:
       - name: Test the members
         run: >-
           cargo test --locked -p openseat-hub --features cluster-preview --test e2e_postgres --test members
+          -- --test-threads=1
+      # The shared data directory (piece 5.2b1a): the checks before a
+      # member is active, the node seen by another, and a directory that
+      # stands still behind the stand-in layer of a preview build. Timed
+      # against the 30 seconds of the state "stuck".
+      - name: Test the shared directory
+        run: >-
+          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_storage
           -- --test-threads=1
       - name: The server's log
         if: failure()
