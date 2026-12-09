@@ -95,6 +95,8 @@ pub struct Options {
     pub env: Option<PathBuf>,
     pub log: PathBuf,
     pub deadline: Option<Duration>,
+    /// A file holding the moving deadline and the clock its writer used.
+    pub deadline_file: Option<PathBuf>,
     pub exit: Option<PathBuf>,
     /// For `relay`: the proxy's socket and the port to listen on.
     pub relay: Option<(PathBuf, u16)>,
@@ -113,11 +115,12 @@ pub fn options(args: &[OsString], relaying: bool) -> Result<Options, String> {
     let mode = if relaying { "relay" } else { "exec" };
     let usage = if relaying {
         "`relay` takes --socket <path> --port <port> --log <file> [--env <file>] \
-         [--deadline <secs>] [--exit <file>] [--watch <bytes>:<entries>:<dir>]... \
-         [--watch-every <ms>] -- <command>"
-    } else {
-        "`exec` takes --env <file> --log <file> [--deadline <secs>] [--exit <file>] \
+         [--deadline <secs>] [--deadline-file <file>] [--exit <file>] \
          [--watch <bytes>:<entries>:<dir>]... [--watch-every <ms>] -- <command>"
+    } else {
+        "`exec` takes --env <file> --log <file> [--deadline <secs>] \
+         [--deadline-file <file>] [--exit <file>] [--watch <bytes>:<entries>:<dir>]... \
+         [--watch-every <ms>] -- <command>"
     };
     let Some(dashes) = args.iter().position(|a| a == "--") else {
         return Err(usage.to_owned());
@@ -148,7 +151,10 @@ pub fn options(args: &[OsString], relaying: bool) -> Result<Options, String> {
                 watch.push(Watched::parse(value)?);
                 continue;
             }
-            Some(name @ ("--env" | "--log" | "--deadline" | "--exit" | "--watch-every")) => name,
+            Some(
+                name @ ("--env" | "--log" | "--deadline" | "--deadline-file" | "--exit"
+                | "--watch-every"),
+            ) => name,
             Some(name @ ("--socket" | "--port")) if relaying => name,
             _ => {
                 return Err(format!(
@@ -221,6 +227,7 @@ pub fn options(args: &[OsString], relaying: bool) -> Result<Options, String> {
         env,
         log,
         deadline,
+        deadline_file: path("--deadline-file")?,
         exit: path("--exit")?,
         relay,
         watch,
@@ -773,6 +780,17 @@ pub fn run(options: &Options) -> u8 {
             sweep::signal_all(nix::sys::signal::Signal::SIGKILL);
         }
     }
+    if let Some(file) = options.deadline_file.clone() {
+        let hit = Arc::clone(&deadline_hit);
+        let to = Arc::clone(&group);
+        let started = std::thread::Builder::new()
+            .name("deadline-file".to_owned())
+            .spawn(move || watch_deadline_file(&file, &hit, &to));
+        if started.is_err() {
+            say.line("cannot keep the deadline: the command is ended");
+            sweep::signal_all(nix::sys::signal::Signal::SIGKILL);
+        }
+    }
     // The trees' watch (C140(2)): ended as at the deadline, once, and not
     // after the deadline ended it.
     let tree_hit = Arc::new(AtomicBool::new(false));
@@ -881,9 +899,99 @@ pub fn run(options: &Options) -> u8 {
     status
 }
 
+/// The clock a deadline file names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeadlineClock {
+    /// Counts from boot and goes on in a suspension.
+    Boottime,
+    /// Stops in a suspension.
+    Monotonic,
+}
+
+/// Reads one line `boottime <seconds>` or `monotonic <seconds>`.
+pub fn parse_deadline_file(text: &str) -> Option<(DeadlineClock, u64)> {
+    let mut parts = text.split_whitespace();
+    let clock = match parts.next()? {
+        "boottime" => DeadlineClock::Boottime,
+        "monotonic" => DeadlineClock::Monotonic,
+        _ => return None,
+    };
+    let at = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((clock, at))
+}
+
+/// Whether `at` on `clock` has been reached.
+pub fn deadline_reached(clock: DeadlineClock, at: u64, boot_now: u64, mono_now: u64) -> bool {
+    match clock {
+        DeadlineClock::Boottime => boot_now >= at,
+        DeadlineClock::Monotonic => mono_now >= at,
+    }
+}
+
+fn clock_secs(id: rustix::time::ClockId) -> u64 {
+    u64::try_from(rustix::time::clock_gettime(id).tv_sec).unwrap_or(0)
+}
+
+/// Reads `file` once a second. The first word is the clock its writer
+/// used. When that clock reaches the number, the workload is ended, as
+/// at [`Options::deadline`]. A missing file or a line that is not yet
+/// the form is no deadline: the next read tries again.
+fn watch_deadline_file(file: &Path, hit: &AtomicBool, to: &Arc<Group>) {
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        if hit.load(Ordering::SeqCst) {
+            return;
+        }
+        let Ok(text) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        let Some((clock, at)) = parse_deadline_file(&text) else {
+            continue;
+        };
+        let (boot, mono) = (
+            clock_secs(rustix::time::ClockId::Boottime),
+            clock_secs(rustix::time::ClockId::Monotonic),
+        );
+        if !deadline_reached(clock, at, boot, mono) {
+            continue;
+        }
+        if hit.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        to.send(nix::sys::signal::Signal::SIGTERM);
+        sweep::signal_all(nix::sys::signal::Signal::SIGTERM);
+        std::thread::sleep(GRACE);
+        to.send(nix::sys::signal::Signal::SIGKILL);
+        sweep::signal_all(nix::sys::signal::Signal::SIGKILL);
+        return;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deadline_file_names_the_clock_its_writer_used() {
+        assert_eq!(
+            parse_deadline_file("boottime 40\n"),
+            Some((DeadlineClock::Boottime, 40))
+        );
+        assert_eq!(
+            parse_deadline_file("monotonic 9"),
+            Some((DeadlineClock::Monotonic, 9))
+        );
+        assert!(parse_deadline_file("").is_none());
+        assert!(parse_deadline_file("boottime").is_none());
+        assert!(parse_deadline_file("wall 3").is_none());
+        assert!(deadline_reached(DeadlineClock::Boottime, 40, 40, 10));
+        assert!(!deadline_reached(DeadlineClock::Boottime, 40, 39, 100));
+        assert!(deadline_reached(DeadlineClock::Monotonic, 12, 100, 12));
+        assert!(!deadline_reached(DeadlineClock::Monotonic, 12, 100, 11));
+    }
 
     fn args(list: &[&str]) -> Vec<OsString> {
         list.iter().map(OsString::from).collect()
