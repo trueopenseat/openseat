@@ -186,6 +186,19 @@ impl SqliteStore {
         adopt: Option<&str>,
         pool: impl Fn() -> SqlitePoolOptions,
     ) -> StoreResult<SqliteStore> {
+        Self::open_with_pools_and_readers(path, now, adopt, pool, |options| options).await
+    }
+
+    /// [`SqliteStore::open_with_pools`], with the options of the readers'
+    /// connections passed through `readers`: a test makes the readers'
+    /// open fail before a connection exists (order 020).
+    async fn open_with_pools_and_readers(
+        path: &Path,
+        now: Millis,
+        adopt: Option<&str>,
+        pool: impl Fn() -> SqlitePoolOptions,
+        readers: impl Fn(SqliteConnectOptions) -> SqliteConnectOptions,
+    ) -> StoreResult<SqliteStore> {
         let process_lock = lock_for_this_process(path)?;
         let options = SqliteConnectOptions::new()
             .filename(path)
@@ -204,7 +217,7 @@ impl SqliteStore {
         }
         let readers = match pool()
             .max_connections(8)
-            .connect_with(options.read_only(true))
+            .connect_with(readers(options.read_only(true)))
             .await
         {
             Ok(readers) => readers,
@@ -877,22 +890,23 @@ mod close_tests {
     async fn a_store_that_cannot_open_its_readers_closes_its_writer() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("hub.db");
-        let pools = std::sync::atomic::AtomicUsize::new(0);
-        // The second pool is the readers': its connections fail.
-        let failing_readers = || {
-            let options = SqlitePoolOptions::new();
-            if pools.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                return options;
-            }
-            options
-                .acquire_timeout(Duration::from_millis(500))
-                .after_connect(|_, _| {
-                    Box::pin(async { Err(sqlx::Error::Protocol("a test refused it".into())) })
-                })
-        };
-        let refused = SqliteStore::open_with_pools(&path, 1, None, failing_readers).await;
+        // The readers' connections cannot be opened: they are asked for a
+        // file that is not there, so that none exists to be closed later.
+        // A failure after the connection was made (a hook of the pool that
+        // refuses it) leaves a connection that the pool drops without
+        // waiting; if it closes after the writer, the writer was not the
+        // last and the log stays, which says nothing of the writer (order
+        // 020).
+        let missing = dir.path().join("missing.db");
+        let refused = SqliteStore::open_with_pools_and_readers(
+            &path,
+            1,
+            None,
+            SqlitePoolOptions::new,
+            |options| options.filename(&missing),
+        )
+        .await;
         assert!(refused.is_err());
-        assert_eq!(pools.load(std::sync::atomic::Ordering::SeqCst), 2);
         // The last connection that could write is closed: the write-ahead
         // log is gone, and nothing changes the files afterwards.
         let mut wal = path.clone().into_os_string();
