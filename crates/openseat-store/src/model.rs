@@ -1858,6 +1858,11 @@ pub struct GoneReport {
     /// the order of their ids: the Hub writes what else an interrupted
     /// deployment gets (C118(4)).
     pub deployments: Vec<DeploymentId>,
+    /// The places of instances that were removed with the member's
+    /// entries (stage 5, piece 5.2c1).
+    pub places: u32,
+    /// The rows of users' own instances that were removed.
+    pub bound: u32,
 }
 
 /// A member that left as `stopped_running`, and the runs that were not
@@ -1872,3 +1877,56 @@ pub struct LeftRunning {
 /// The names of the leases that are not a member's to hold: the `hub`
 /// lease of commands, and the mark of a database that was left.
 pub const RESERVED_LEASES: [&str; 2] = ["hub", "database-left"];
+
+// ---------------------------------------------------------------------
+// Placement: where the instances of a space run among the members
+// (stage 5, piece 5.2c1).
+
+pub use openseat_types::ports::{ClaimReason, Claimed, Dropped, PlaceLimits, RunningPlaces};
+
+/// A claim of a place for one more instance, by the member `node`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaceClaim {
+    pub node: NodeId,
+    pub space: SpaceId,
+    pub version: VersionId,
+    /// The `wanted` number the node built its spec from.
+    pub wanted: i64,
+    pub limits: PlaceLimits,
+    pub reason: ClaimReason,
+    /// The user whose own instance it is.
+    pub user: Option<UserId>,
+}
+
+/// One row of `placement_entries`: the instances `owner` has of
+/// `version`, started for the number `wanted`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub space: SpaceId,
+    pub owner: NodeId,
+    pub version: VersionId,
+    pub wanted: i64,
+    pub count: u32,
+}
+
+/// One row of `space_placement`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlacementRow {
+    pub space: SpaceId,
+    /// Rises with every decision that changed something.
+    pub revision: i64,
+    pub wanted: i64,
+    pub minimum: u32,
+    pub holder: Option<NodeId>,
+}
+
+/// A space whose instances of the present number are fewer than its
+/// minimum.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BelowMinimum {
+    pub space: SpaceId,
+    /// The space's present `wanted` number.
+    pub wanted: i64,
+    /// How many instances are missing.
+    pub missing: u32,
+}

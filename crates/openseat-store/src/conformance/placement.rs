@@ -1,0 +1,1104 @@
+//! Where the instances of a space run among the members of a cluster
+//! (stage 5, piece 5.2c1; C84, C99, C111, C126).
+//!
+//! The cases at the top hold on every database. Those under "Several
+//! members" need two members that are not ended at once, which only a
+//! database that several Hubs use can have.
+
+use super::members::{joined, new_member, rule};
+use super::{space, user};
+use crate::model::{
+    Beaten, BelowMinimum, ClaimReason, Claimed, Dropped, Entry, JoinRule, Joined, LeaseHeld,
+    Leased, Member, MemberActivated, NodeId, PlaceClaim, PlaceLimits, RunningPlaces,
+};
+use crate::repo::{Store, StoreError};
+use openseat_types::id::{SpaceId, UserId, VersionId};
+use std::time::Duration;
+
+/// A space named `name`, of a user of the same name.
+async fn a_space<S: Store>(store: &S, name: &str) -> SpaceId {
+    let owner = user(name);
+    store.insert_user(&owner).await.unwrap();
+    let row = space(name, &owner);
+    store.insert_space(&row).await.unwrap();
+    row.id
+}
+
+/// The first member: it needs no witness.
+async fn first<S: Store>(store: &S, name: &str) -> Member {
+    let member = joined(store, name).await;
+    assert_eq!(
+        store.activate_member(&member.id).await.unwrap(),
+        MemberActivated::Yes
+    );
+    member
+}
+
+/// A further member, seen by `witness` and active.
+async fn further<S: Store>(store: &S, name: &str, witness: &Member) -> Member {
+    let member = joined(store, name).await;
+    assert!(store.witness_member(&member.id, &witness.id).await.unwrap());
+    assert_eq!(
+        store.activate_member(&member.id).await.unwrap(),
+        MemberActivated::Yes
+    );
+    member
+}
+
+async fn janitor<S: Store>(store: &S, holder: &Member) -> LeaseHeld {
+    match store
+        .hold_lease("janitor", &holder.id, Duration::from_secs(60))
+        .await
+        .unwrap()
+    {
+        Leased::Held(held) => held,
+        other => panic!("the janitor's lease was not given: {other:?}"),
+    }
+}
+
+/// Declares `member` gone, as the janitor does.
+async fn gone<S: Store>(store: &S, member: &Member, lease: &LeaseHeld) {
+    let Beaten::Is(_, beat_at) = store.beat(&member.id, None).await.unwrap() else {
+        panic!("the member beats");
+    };
+    assert!(
+        store
+            .declare_gone(&member.id, beat_at, lease)
+            .await
+            .unwrap()
+    );
+}
+
+/// A claim of `node` for the number `wanted`.
+fn asked(
+    node: &Member,
+    space: SpaceId,
+    version: VersionId,
+    wanted: i64,
+    (max, min): (u32, u32),
+    reason: ClaimReason,
+) -> PlaceClaim {
+    PlaceClaim {
+        node: node.id.clone(),
+        space,
+        version,
+        wanted,
+        limits: PlaceLimits { max, min },
+        reason,
+        user: None,
+    }
+}
+
+async fn claim<S: Store>(
+    store: &S,
+    node: &Member,
+    space: SpaceId,
+    version: VersionId,
+    wanted: i64,
+    limits: (u32, u32),
+    reason: ClaimReason,
+) -> Claimed {
+    store
+        .claim_place(&asked(node, space, version, wanted, limits, reason))
+        .await
+        .unwrap()
+}
+
+async fn revision<S: Store>(store: &S, space: SpaceId) -> i64 {
+    store
+        .placement_of(space)
+        .await
+        .unwrap()
+        .expect("the space's row")
+        .revision
+}
+
+fn entry(space: SpaceId, owner: &NodeId, version: VersionId, wanted: i64, count: u32) -> Entry {
+    Entry {
+        space,
+        owner: owner.clone(),
+        version,
+        wanted,
+        count,
+    }
+}
+
+// ---------------------------------------------------------------------
+// On every database.
+
+/// A claim adds one. The space's row is made when it is first needed,
+/// and its `revision` moves with every decision that changed something.
+pub async fn a_claim_adds_one<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let site = a_space(store, "site").await;
+    let one = VersionId::new();
+    assert_eq!(store.placement_of(site).await.unwrap(), None);
+    assert_eq!(store.entries_of(site).await.unwrap(), Vec::new());
+
+    let demand = ClaimReason::Demand;
+    assert_eq!(
+        claim(store, &alpha, site, one, 0, (2, 0), demand).await,
+        Claimed::Yes
+    );
+    assert_eq!(
+        store.entries_of(site).await.unwrap(),
+        vec![entry(site, &alpha.id, one, 0, 1)]
+    );
+    let row = store.placement_of(site).await.unwrap().expect("the row");
+    assert_eq!((row.space, row.wanted, row.minimum), (site, 0, 0));
+    assert_eq!(row.holder, None);
+    let after_one = row.revision;
+
+    assert_eq!(
+        claim(store, &alpha, site, one, 0, (2, 0), demand).await,
+        Claimed::Yes
+    );
+    assert_eq!(
+        store.entries_of(site).await.unwrap(),
+        vec![entry(site, &alpha.id, one, 0, 2)]
+    );
+    let after_two = revision(store, site).await;
+    assert!(after_two > after_one);
+
+    // A refusal changes nothing, the revision neither.
+    assert_eq!(
+        claim(store, &alpha, site, one, 0, (2, 0), demand).await,
+        Claimed::Full
+    );
+    assert_eq!(revision(store, site).await, after_two);
+
+    // Another version of the space has a row of its own.
+    let two = VersionId::new();
+    assert_eq!(
+        claim(store, &alpha, site, two, 0, (2, 0), ClaimReason::Candidate).await,
+        Claimed::Yes
+    );
+    let mut expected = vec![
+        entry(site, &alpha.id, one, 0, 2),
+        entry(site, &alpha.id, two, 0, 1),
+    ];
+    expected.sort_by_key(|entry| entry.version.to_string());
+    assert_eq!(store.entries_of(site).await.unwrap(), expected);
+    assert_eq!(store.entries_all().await.unwrap(), expected);
+    let after_three = revision(store, site).await;
+    assert!(after_three > after_two);
+
+    // Giving back subtracts one, and removes the row at none.
+    store
+        .release_place(&alpha.id, site, two, 0, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.entries_of(site).await.unwrap(),
+        vec![entry(site, &alpha.id, one, 0, 2)]
+    );
+    let after_four = revision(store, site).await;
+    assert!(after_four > after_three);
+    // What is not there is given back without a change.
+    store
+        .release_place(&alpha.id, site, two, 0, None)
+        .await
+        .unwrap();
+    assert_eq!(revision(store, site).await, after_four);
+
+    // A space that does not exist has no place, and gets no row.
+    let nowhere = SpaceId::new();
+    assert_eq!(
+        claim(store, &alpha, nowhere, one, 0, (2, 0), demand).await,
+        Claimed::Full
+    );
+    assert_eq!(store.placement_of(nowhere).await.unwrap(), None);
+    // Nor has one that is no member.
+    let stranger = Member {
+        id: NodeId::new(),
+        ..alpha.clone()
+    };
+    let quiet = a_space(store, "quiet").await;
+    assert_eq!(
+        claim(store, &stranger, quiet, one, 0, (2, 0), demand).await,
+        Claimed::Full
+    );
+    assert_eq!(store.entries_of(quiet).await.unwrap(), Vec::new());
+}
+
+/// The maximum (C99): the claim after `max` current entries answers
+/// `Full`; entries that are not current are allowed beside them, up to
+/// twice `max` in all. A claim with a number behind the row's answers
+/// `Stale` with the row's number.
+pub async fn the_maximum_and_a_stale_number<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let site = a_space(store, "site").await;
+    let old = VersionId::new();
+    let new = VersionId::new();
+    let limits = (2, 0);
+    let (demand, candidate) = (ClaimReason::Demand, ClaimReason::Candidate);
+    for _ in 0..2 {
+        assert_eq!(
+            claim(store, &alpha, site, old, 0, limits, demand).await,
+            Claimed::Yes
+        );
+    }
+    assert_eq!(
+        claim(store, &alpha, site, old, 0, limits, demand).await,
+        Claimed::Full
+    );
+    // A candidate is not held to the maximum, only to twice of it.
+    assert_eq!(
+        claim(store, &alpha, site, new, 0, limits, candidate).await,
+        Claimed::Yes
+    );
+    store
+        .release_place(&alpha.id, site, new, 0, None)
+        .await
+        .unwrap();
+
+    // The space's spec changed: its number is raised.
+    assert_eq!(store.raise_wanted(site, 0).await.unwrap(), 1);
+    assert_eq!(store.wanted_of(&[site]).await.unwrap(), vec![(site, 1)]);
+    let before = revision(store, site).await;
+    assert_eq!(
+        claim(store, &alpha, site, old, 0, limits, demand).await,
+        Claimed::Stale { wanted: 1 }
+    );
+    assert_eq!(
+        claim(store, &alpha, site, new, 2, limits, demand).await,
+        Claimed::Stale { wanted: 1 }
+    );
+    assert_eq!(revision(store, site).await, before);
+
+    // The two of the old number are not current: two more are allowed.
+    for _ in 0..2 {
+        assert_eq!(
+            claim(store, &alpha, site, new, 1, limits, demand).await,
+            Claimed::Yes
+        );
+    }
+    assert_eq!(
+        claim(store, &alpha, site, new, 1, limits, demand).await,
+        Claimed::Full
+    );
+    assert_eq!(
+        claim(store, &alpha, site, new, 1, limits, candidate).await,
+        Claimed::Full,
+        "four in all is twice the maximum"
+    );
+    // One of the old is stopped: a candidate has room, demand has not.
+    store
+        .release_place(&alpha.id, site, old, 0, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        claim(store, &alpha, site, new, 1, limits, demand).await,
+        Claimed::Full
+    );
+    assert_eq!(
+        claim(store, &alpha, site, new, 1, limits, candidate).await,
+        Claimed::Yes
+    );
+    let total: u32 = store
+        .entries_of(site)
+        .await
+        .unwrap()
+        .iter()
+        .map(|entry| entry.count)
+        .sum();
+    assert_eq!(total, 4);
+
+    assert!(matches!(
+        store.raise_wanted(SpaceId::new(), 0).await,
+        Err(StoreError::NotFound)
+    ));
+}
+
+/// `restamp_place` moves the entry to the new number and changes no
+/// count (C99); `declare_place` writes the minimum of the row's number.
+pub async fn a_new_number_for_the_same_instances<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let site = a_space(store, "site").await;
+    let one = VersionId::new();
+    for _ in 0..2 {
+        assert_eq!(
+            claim(store, &alpha, site, one, 0, (4, 0), ClaimReason::Demand).await,
+            Claimed::Yes
+        );
+    }
+    // Not the row's number: nothing moves.
+    assert!(
+        !store
+            .restamp_place(&alpha.id, site, one, 0, 1)
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.raise_wanted(site, 0).await.unwrap(), 1);
+    let before = revision(store, site).await;
+    assert!(
+        store
+            .restamp_place(&alpha.id, site, one, 0, 1)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.entries_of(site).await.unwrap(),
+        vec![entry(site, &alpha.id, one, 1, 2)]
+    );
+    assert!(revision(store, site).await > before);
+    // Sent again, and for an entry that is not there: true, no change.
+    let before = revision(store, site).await;
+    assert!(
+        store
+            .restamp_place(&alpha.id, site, one, 0, 1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .restamp_place(&alpha.id, site, VersionId::new(), 0, 1)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.entries_of(site).await.unwrap(),
+        vec![entry(site, &alpha.id, one, 1, 2)]
+    );
+    assert_eq!(revision(store, site).await, before);
+    // Joined to what is there at the new number already.
+    assert_eq!(store.raise_wanted(site, 0).await.unwrap(), 2);
+    assert_eq!(
+        claim(store, &alpha, site, one, 2, (4, 0), ClaimReason::Demand).await,
+        Claimed::Yes
+    );
+    assert!(
+        store
+            .restamp_place(&alpha.id, site, one, 1, 2)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.entries_of(site).await.unwrap(),
+        vec![entry(site, &alpha.id, one, 2, 3)]
+    );
+
+    // The minimum is the row's number's.
+    assert_eq!(store.declare_place(site, 1, 3).await.unwrap(), 2);
+    assert_eq!(store.placement_of(site).await.unwrap().unwrap().minimum, 0);
+    assert_eq!(store.declare_place(site, 2, 3).await.unwrap(), 2);
+    assert_eq!(store.placement_of(site).await.unwrap().unwrap().minimum, 3);
+    // A space with no row yet gets one; one that does not exist, none.
+    let quiet = a_space(store, "quiet").await;
+    assert_eq!(store.declare_place(quiet, 0, 1).await.unwrap(), 0);
+    let row = store.placement_of(quiet).await.unwrap().expect("a row");
+    assert_eq!((row.wanted, row.minimum), (0, 1));
+    let nowhere = SpaceId::new();
+    assert_eq!(store.declare_place(nowhere, 0, 1).await.unwrap(), 0);
+    assert_eq!(store.placement_of(nowhere).await.unwrap(), None);
+    assert_eq!(
+        store.wanted_of(&[quiet, nowhere, site]).await.unwrap(),
+        vec![(quiet, 0), (nowhere, 0), (site, 2)]
+    );
+}
+
+/// `shrink_place` refuses below the minimum, and `below_minimum` lists
+/// the spaces that have less than it with what is missing (F17).
+pub async fn the_minimum<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let site = a_space(store, "site").await;
+    let one = VersionId::new();
+    let limits = (4, 2);
+    assert_eq!(store.below_minimum().await.unwrap(), Vec::new());
+    // A claim for the minimum is given while the minimum is not met.
+    let minimum = ClaimReason::Minimum;
+    assert_eq!(
+        claim(store, &alpha, site, one, 0, limits, minimum).await,
+        Claimed::Yes
+    );
+    assert_eq!(store.placement_of(site).await.unwrap().unwrap().minimum, 2);
+    assert_eq!(
+        store.below_minimum().await.unwrap(),
+        vec![BelowMinimum {
+            space: site,
+            wanted: 0,
+            missing: 1,
+        }]
+    );
+    assert_eq!(
+        claim(store, &alpha, site, one, 0, limits, minimum).await,
+        Claimed::Yes
+    );
+    assert_eq!(store.below_minimum().await.unwrap(), Vec::new());
+    assert_eq!(
+        claim(store, &alpha, site, one, 0, limits, minimum).await,
+        Claimed::Full
+    );
+    // At the minimum nothing is given up.
+    let before = revision(store, site).await;
+    assert!(
+        !store
+            .shrink_place(&alpha.id, site, one, 0, 2)
+            .await
+            .unwrap()
+    );
+    assert_eq!(revision(store, site).await, before);
+    assert_eq!(
+        claim(store, &alpha, site, one, 0, limits, ClaimReason::Demand).await,
+        Claimed::Yes
+    );
+    assert!(
+        store
+            .shrink_place(&alpha.id, site, one, 0, 2)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.entries_of(site).await.unwrap(),
+        vec![entry(site, &alpha.id, one, 0, 2)]
+    );
+    assert!(
+        !store
+            .shrink_place(&alpha.id, site, one, 0, 2)
+            .await
+            .unwrap()
+    );
+    // An entry that is not there keeps no instance.
+    assert!(
+        store
+            .shrink_place(&alpha.id, site, VersionId::new(), 0, 2)
+            .await
+            .unwrap()
+    );
+    // The call writes the minimum it brings: with none, both go.
+    assert!(
+        store
+            .shrink_place(&alpha.id, site, one, 0, 0)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .shrink_place(&alpha.id, site, one, 0, 0)
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.entries_of(site).await.unwrap(), Vec::new());
+    assert_eq!(store.placement_of(site).await.unwrap().unwrap().minimum, 0);
+    assert_eq!(store.below_minimum().await.unwrap(), Vec::new());
+
+    // An entry that is not current counts for no minimum.
+    assert_eq!(
+        claim(store, &alpha, site, one, 0, (4, 1), minimum).await,
+        Claimed::Yes
+    );
+    assert_eq!(store.raise_wanted(site, 1).await.unwrap(), 1);
+    assert_eq!(
+        store.below_minimum().await.unwrap(),
+        vec![BelowMinimum {
+            space: site,
+            wanted: 1,
+            missing: 1,
+        }]
+    );
+    assert!(
+        store
+            .shrink_place(&alpha.id, site, one, 0, 1)
+            .await
+            .unwrap()
+    );
+}
+
+/// `set_own_entries` subtracts what the member does not run, adds
+/// nothing, and answers what the member runs without an entry.
+pub async fn the_comparison_subtracts_and_adds_nothing<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let site = a_space(store, "site").await;
+    let other = a_space(store, "other").await;
+    let (one, two) = (VersionId::new(), VersionId::new());
+    for _ in 0..3 {
+        assert_eq!(
+            claim(store, &alpha, site, one, 0, (4, 0), ClaimReason::Demand).await,
+            Claimed::Yes
+        );
+    }
+    assert_eq!(
+        claim(store, &alpha, other, one, 0, (4, 0), ClaimReason::Demand).await,
+        Claimed::Yes
+    );
+    let runs = |space, version, count| RunningPlaces {
+        space,
+        version,
+        wanted: 0,
+        count,
+    };
+    // As the entries say: no change.
+    let before = (revision(store, site).await, revision(store, other).await);
+    assert_eq!(
+        store
+            .set_own_entries(&alpha.id, &[runs(site, one, 3), runs(other, one, 1)])
+            .await
+            .unwrap(),
+        Vec::new()
+    );
+    assert_eq!(
+        (revision(store, site).await, revision(store, other).await),
+        before
+    );
+    // One of three runs, two of a version that has no entry, and nothing
+    // of the other space.
+    assert_eq!(
+        store
+            .set_own_entries(&alpha.id, &[runs(site, one, 1), runs(site, two, 2)])
+            .await
+            .unwrap(),
+        vec![Dropped {
+            space: site,
+            version: two,
+            wanted: 0,
+            lacking: 2,
+        }]
+    );
+    assert_eq!(
+        store.entries_all().await.unwrap(),
+        vec![entry(site, &alpha.id, one, 0, 1)]
+    );
+    assert!(revision(store, site).await > before.0);
+    assert!(revision(store, other).await > before.1);
+    // More runs than the entry has: the entry stays, the rest is told.
+    assert_eq!(
+        store
+            .set_own_entries(&alpha.id, &[runs(site, one, 3)])
+            .await
+            .unwrap(),
+        vec![Dropped {
+            space: site,
+            version: one,
+            wanted: 0,
+            lacking: 2,
+        }]
+    );
+    assert_eq!(
+        store.entries_all().await.unwrap(),
+        vec![entry(site, &alpha.id, one, 0, 1)]
+    );
+    assert_eq!(
+        store.set_own_entries(&alpha.id, &[]).await.unwrap(),
+        Vec::new()
+    );
+    assert_eq!(store.entries_all().await.unwrap(), Vec::new());
+}
+
+/// A user's own instance is on one member: its row is written with the
+/// claim and removed when the place is given back.
+pub async fn a_user_s_own_instance<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let site = a_space(store, "site").await;
+    let one = VersionId::new();
+    let ada = UserId::new();
+    assert_eq!(store.bound_instance(site, ada).await.unwrap(), None);
+    let own = PlaceClaim {
+        user: Some(ada),
+        ..asked(&alpha, site, one, 0, (4, 0), ClaimReason::Demand)
+    };
+    assert_eq!(store.claim_place(&own).await.unwrap(), Claimed::Yes);
+    assert_eq!(
+        store.bound_instance(site, ada).await.unwrap(),
+        Some(alpha.id.clone())
+    );
+    // Asked again by the member that has it: given.
+    assert_eq!(store.claim_place(&own).await.unwrap(), Claimed::Yes);
+    store
+        .release_place(&alpha.id, site, one, 0, Some(ada))
+        .await
+        .unwrap();
+    assert_eq!(store.bound_instance(site, ada).await.unwrap(), None);
+    assert_eq!(
+        store.entries_of(site).await.unwrap(),
+        vec![entry(site, &alpha.id, one, 0, 1)]
+    );
+}
+
+/// Deleting a space leaves no row of it in the three tables, by either
+/// way of deleting.
+pub async fn deleting_a_space_removes_its_placement<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let kept = a_space(store, "kept").await;
+    let plain = a_space(store, "plain").await;
+    let whole = a_space(store, "whole").await;
+    let one = VersionId::new();
+    let ada = UserId::new();
+    for space in [kept, plain, whole] {
+        let own = PlaceClaim {
+            user: Some(ada),
+            ..asked(&alpha, space, one, 0, (4, 1), ClaimReason::Demand)
+        };
+        assert_eq!(store.claim_place(&own).await.unwrap(), Claimed::Yes);
+    }
+    let stored = store.space(plain).await.unwrap().expect("the space");
+    store.delete_space(plain, stored.revision).await.unwrap();
+    let stored = store.space(whole).await.unwrap().expect("the space");
+    store
+        .delete_space_cascade(whole, stored.revision)
+        .await
+        .unwrap();
+    for space in [plain, whole] {
+        assert_eq!(store.entries_of(space).await.unwrap(), Vec::new());
+        assert_eq!(store.placement_of(space).await.unwrap(), None);
+        assert_eq!(store.bound_instance(space, ada).await.unwrap(), None);
+        // What comes after finds no space.
+        assert_eq!(
+            claim(store, &alpha, space, one, 0, (4, 1), ClaimReason::Demand).await,
+            Claimed::Full
+        );
+        assert_eq!(store.placement_of(space).await.unwrap(), None);
+    }
+    assert_eq!(
+        store.entries_all().await.unwrap(),
+        vec![entry(kept, &alpha.id, one, 0, 1)]
+    );
+    assert!(store.placement_of(kept).await.unwrap().is_some());
+    assert_eq!(
+        store.bound_instance(kept, ada).await.unwrap(),
+        Some(alpha.id.clone())
+    );
+}
+
+/// A member that stops with everything stopped leaves no entry. One that
+/// leaves with instances running keeps its entries, and they count, until
+/// it is cleaned (C111). An ended member is given nothing.
+pub async fn a_member_that_leaves<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let site = a_space(store, "site").await;
+    let one = VersionId::new();
+    let ada = UserId::new();
+    let own = PlaceClaim {
+        user: Some(ada),
+        ..asked(&alpha, site, one, 0, (4, 1), ClaimReason::Demand)
+    };
+    assert_eq!(store.claim_place(&own).await.unwrap(), Claimed::Yes);
+    assert!(store.leave_member(&alpha.id, true).await.unwrap());
+    assert_eq!(
+        store.entries_of(site).await.unwrap(),
+        vec![entry(site, &alpha.id, one, 0, 1)]
+    );
+    assert_eq!(
+        store.below_minimum().await.unwrap(),
+        Vec::new(),
+        "its instance runs on: the minimum is met"
+    );
+    assert_eq!(store.claim_place(&own).await.unwrap(), Claimed::Full);
+
+    // The next start of the Hub of this database, or the janitor of a
+    // cluster, cleans it; here a join that ends it does.
+    let alone = JoinRule {
+        alone: true,
+        ..rule()
+    };
+    let Joined::Member(beta) = store
+        .join_member(&new_member("beta"), &alone)
+        .await
+        .unwrap()
+    else {
+        panic!("the join");
+    };
+    if store
+        .member(&alpha.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .cleaned_at
+        .is_some()
+    {
+        assert_eq!(store.entries_of(site).await.unwrap(), Vec::new());
+        assert_eq!(store.bound_instance(site, ada).await.unwrap(), None);
+        assert_eq!(
+            store.below_minimum().await.unwrap(),
+            vec![BelowMinimum {
+                space: site,
+                wanted: 0,
+                missing: 1,
+            }]
+        );
+    }
+
+    // With everything stopped nothing is left.
+    let beta = *beta;
+    let other = a_space(store, "other").await;
+    let own = PlaceClaim {
+        user: Some(ada),
+        ..asked(&beta, other, one, 0, (4, 0), ClaimReason::Demand)
+    };
+    assert_eq!(store.claim_place(&own).await.unwrap(), Claimed::Yes);
+    assert!(store.leave_member(&beta.id, false).await.unwrap());
+    assert_eq!(store.entries_of(other).await.unwrap(), Vec::new());
+    assert_eq!(store.bound_instance(other, ada).await.unwrap(), None);
+}
+
+/// The succession gives the earlier member's entries, and the rows of
+/// its users' own instances, to its successor (C115(2)).
+pub async fn the_succession_moves_the_places<S: Store>(store: &S) {
+    let earlier = first(store, "alpha").await;
+    let site = a_space(store, "site").await;
+    let one = VersionId::new();
+    let ada = UserId::new();
+    let own = PlaceClaim {
+        user: Some(ada),
+        ..asked(&earlier, site, one, 0, (4, 2), ClaimReason::Demand)
+    };
+    assert_eq!(store.claim_place(&own).await.unwrap(), Claimed::Yes);
+    assert_eq!(
+        claim(store, &earlier, site, one, 0, (4, 2), ClaimReason::Demand).await,
+        Claimed::Yes
+    );
+    let mut new = new_member("alpha");
+    new.host.pid = 4712;
+    let succeeding = JoinRule {
+        succeeds: Some(earlier.id.clone()),
+        ..rule()
+    };
+    let Joined::Member(successor) = store.join_member(&new, &succeeding).await.unwrap() else {
+        panic!("the successor joins");
+    };
+    assert_eq!(
+        store.entries_of(site).await.unwrap(),
+        vec![entry(site, &successor.id, one, 0, 2)]
+    );
+    assert_eq!(
+        store.bound_instance(site, ada).await.unwrap(),
+        Some(successor.id.clone())
+    );
+    assert_eq!(store.below_minimum().await.unwrap(), Vec::new());
+    // The successor's own claims join what it was given.
+    assert_eq!(
+        claim(store, &successor, site, one, 0, (4, 2), ClaimReason::Demand).await,
+        Claimed::Yes
+    );
+    assert_eq!(
+        store.entries_of(site).await.unwrap(),
+        vec![entry(site, &successor.id, one, 0, 3)]
+    );
+    // The ended member is given nothing more.
+    assert_eq!(
+        claim(store, &earlier, site, one, 0, (4, 2), ClaimReason::Demand).await,
+        Claimed::Full
+    );
+}
+
+// ---------------------------------------------------------------------
+// Several members.
+
+/// Two members with one instance each and a minimum of one: one of the
+/// two gives its instance up, the other keeps it.
+pub async fn one_of_two_scales_down<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let beta = further(store, "beta", &alpha).await;
+    let site = a_space(store, "site").await;
+    let one = VersionId::new();
+    for member in [&alpha, &beta] {
+        assert_eq!(
+            claim(store, member, site, one, 0, (4, 1), ClaimReason::Demand).await,
+            Claimed::Yes
+        );
+    }
+    let (first_answer, second_answer) = tokio::join!(
+        store.shrink_place(&alpha.id, site, one, 0, 1),
+        store.shrink_place(&beta.id, site, one, 0, 1),
+    );
+    let answers = [first_answer.unwrap(), second_answer.unwrap()];
+    assert_eq!(answers.iter().filter(|yes| **yes).count(), 1, "{answers:?}");
+    let left = store.entries_of(site).await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].count, 1);
+    assert_eq!(store.below_minimum().await.unwrap(), Vec::new());
+}
+
+/// The maximum is one for all members; a user's own instance is on one
+/// of them.
+pub async fn the_members_share_one_maximum<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let beta = further(store, "beta", &alpha).await;
+    let site = a_space(store, "site").await;
+    let one = VersionId::new();
+    let demand = ClaimReason::Demand;
+    assert_eq!(
+        claim(store, &alpha, site, one, 0, (2, 0), demand).await,
+        Claimed::Yes
+    );
+    assert_eq!(
+        claim(store, &beta, site, one, 0, (2, 0), demand).await,
+        Claimed::Yes
+    );
+    for member in [&alpha, &beta] {
+        assert_eq!(
+            claim(store, member, site, one, 0, (2, 0), demand).await,
+            Claimed::Full
+        );
+    }
+    let mut expected = vec![
+        entry(site, &alpha.id, one, 0, 1),
+        entry(site, &beta.id, one, 0, 1),
+    ];
+    expected.sort_by(|a, b| a.owner.as_str().cmp(b.owner.as_str()));
+    assert_eq!(store.entries_of(site).await.unwrap(), expected);
+
+    let own = a_space(store, "own").await;
+    let ada = UserId::new();
+    let of_alpha = PlaceClaim {
+        user: Some(ada),
+        ..asked(&alpha, own, one, 0, (4, 0), demand)
+    };
+    let of_beta = PlaceClaim {
+        node: beta.id.clone(),
+        ..of_alpha.clone()
+    };
+    assert_eq!(store.claim_place(&of_alpha).await.unwrap(), Claimed::Yes);
+    assert_eq!(
+        store.claim_place(&of_beta).await.unwrap(),
+        Claimed::UserElsewhere(alpha.id.clone())
+    );
+    assert_eq!(
+        store.entries_of(own).await.unwrap(),
+        vec![entry(own, &alpha.id, one, 0, 1)]
+    );
+    // Given back by another member than the one that has it: no change.
+    store
+        .release_place(&beta.id, own, one, 0, Some(ada))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.bound_instance(own, ada).await.unwrap(),
+        Some(alpha.id.clone())
+    );
+    store
+        .release_place(&alpha.id, own, one, 0, Some(ada))
+        .await
+        .unwrap();
+    assert_eq!(store.claim_place(&of_beta).await.unwrap(), Claimed::Yes);
+    assert_eq!(
+        store.bound_instance(own, ada).await.unwrap(),
+        Some(beta.id.clone())
+    );
+}
+
+/// The entries of a `draining` member count for the maximum and not for
+/// the minimum, so that others replace its instances before it stops
+/// them (C111).
+pub async fn a_draining_member_counts_for_no_minimum<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let beta = further(store, "beta", &alpha).await;
+    let site = a_space(store, "site").await;
+    let one = VersionId::new();
+    let limits = (3, 1);
+    let (demand, minimum) = (ClaimReason::Demand, ClaimReason::Minimum);
+    assert_eq!(
+        claim(store, &alpha, site, one, 0, limits, minimum).await,
+        Claimed::Yes
+    );
+    assert_eq!(
+        claim(store, &beta, site, one, 0, limits, minimum).await,
+        Claimed::Full
+    );
+    assert!(store.drain_member(&alpha.id, None).await.unwrap());
+    assert_eq!(
+        store.below_minimum().await.unwrap(),
+        vec![BelowMinimum {
+            space: site,
+            wanted: 0,
+            missing: 1,
+        }]
+    );
+    // A draining member starts nothing for a minimum; it may for demand.
+    assert_eq!(
+        claim(store, &alpha, site, one, 0, limits, minimum).await,
+        Claimed::Full
+    );
+    assert_eq!(
+        claim(store, &beta, site, one, 0, limits, minimum).await,
+        Claimed::Yes
+    );
+    assert_eq!(store.below_minimum().await.unwrap(), Vec::new());
+    assert_eq!(
+        claim(store, &beta, site, one, 0, limits, minimum).await,
+        Claimed::Full
+    );
+    // The other member's one instance is all the minimum has.
+    assert!(!store.shrink_place(&beta.id, site, one, 0, 1).await.unwrap());
+    // The draining member's instance still counts for the maximum.
+    assert_eq!(
+        claim(store, &alpha, site, one, 0, limits, demand).await,
+        Claimed::Yes
+    );
+    assert_eq!(
+        claim(store, &beta, site, one, 0, limits, demand).await,
+        Claimed::Full
+    );
+    // And it gives its own up whatever the minimum.
+    assert!(
+        store
+            .shrink_place(&alpha.id, site, one, 0, 1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .shrink_place(&alpha.id, site, one, 0, 1)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.entries_of(site).await.unwrap(),
+        vec![entry(site, &beta.id, one, 0, 1)]
+    );
+}
+
+/// The entries of a `gone` member count for nothing, and those of a
+/// member that left as `stopped_running` for the maximum and the minimum
+/// until it is cleaned (C111). The cleaning deletes a member's entries
+/// and the rows of its users' own instances and reports them; a second
+/// cleaning changes nothing, and what a member that joined again claimed
+/// since is kept.
+pub async fn entries_of_ended_members<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let beta = further(store, "beta", &alpha).await;
+    let gamma = further(store, "gamma", &alpha).await;
+    let lease = janitor(store, &alpha).await;
+    let site = a_space(store, "site").await;
+    let own = a_space(store, "own").await;
+    let one = VersionId::new();
+    let ada = UserId::new();
+    let limits = (2, 2);
+    let (demand, minimum) = (ClaimReason::Demand, ClaimReason::Minimum);
+    // `beta` has the two instances of the site, and ada's own.
+    for _ in 0..2 {
+        assert_eq!(
+            claim(store, &beta, site, one, 0, limits, minimum).await,
+            Claimed::Yes
+        );
+    }
+    let of_beta = PlaceClaim {
+        user: Some(ada),
+        ..asked(&beta, own, one, 0, (4, 0), demand)
+    };
+    assert_eq!(store.claim_place(&of_beta).await.unwrap(), Claimed::Yes);
+    assert_eq!(store.below_minimum().await.unwrap(), Vec::new());
+
+    // The only entries of the site belong to a member that is gone.
+    gone(store, &beta, &lease).await;
+    assert_eq!(
+        store.below_minimum().await.unwrap(),
+        vec![BelowMinimum {
+            space: site,
+            wanted: 0,
+            missing: 2,
+        }]
+    );
+    assert_eq!(
+        store.entries_of(site).await.unwrap(),
+        vec![entry(site, &beta.id, one, 0, 2)],
+        "its rows stay until it is cleaned"
+    );
+    // Its user's own instance is no one's.
+    let of_alpha = PlaceClaim {
+        node: alpha.id.clone(),
+        ..of_beta.clone()
+    };
+    assert_eq!(store.claim_place(&of_alpha).await.unwrap(), Claimed::Yes);
+    assert_eq!(
+        store.bound_instance(own, ada).await.unwrap(),
+        Some(alpha.id.clone())
+    );
+    store
+        .release_place(&alpha.id, own, one, 0, Some(ada))
+        .await
+        .unwrap();
+    // `gamma` starts the two that are missing, and leaves while they run.
+    for _ in 0..2 {
+        assert_eq!(
+            claim(store, &gamma, site, one, 0, limits, minimum).await,
+            Claimed::Yes
+        );
+    }
+    assert_eq!(
+        claim(store, &gamma, site, one, 0, limits, demand).await,
+        Claimed::Full
+    );
+    assert_eq!(store.claim_place(&of_beta).await.unwrap(), Claimed::Full);
+
+    // The cleaning removes what the gone member had, and says so.
+    let report = store
+        .clean_member(&beta.id, &lease)
+        .await
+        .unwrap()
+        .expect("the member is cleaned");
+    assert_eq!((report.places, report.bound), (3, 0));
+    let of_gamma = vec![entry(site, &gamma.id, one, 0, 2)];
+    assert_eq!(store.entries_all().await.unwrap(), of_gamma);
+    assert_eq!(store.clean_member(&beta.id, &lease).await.unwrap(), None);
+    assert_eq!(store.entries_all().await.unwrap(), of_gamma);
+
+    assert!(store.leave_member(&gamma.id, true).await.unwrap());
+    assert_eq!(store.below_minimum().await.unwrap(), Vec::new());
+    assert_eq!(
+        claim(store, &alpha, site, one, 0, limits, demand).await,
+        Claimed::Full,
+        "what it left running counts for the maximum"
+    );
+    assert_eq!(
+        claim(store, &alpha, site, one, 0, limits, minimum).await,
+        Claimed::Full
+    );
+    let of_gamma_user = PlaceClaim {
+        node: gamma.id.clone(),
+        ..of_beta.clone()
+    };
+    assert_eq!(
+        store.claim_place(&of_gamma_user).await.unwrap(),
+        Claimed::Full,
+        "an ended member is given nothing"
+    );
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let report = store
+        .clean_member(&gamma.id, &lease)
+        .await
+        .unwrap()
+        .expect("the member is cleaned");
+    assert_eq!((report.places, report.bound), (2, 0));
+    assert_eq!(store.entries_all().await.unwrap(), Vec::new());
+    assert_eq!(
+        store.below_minimum().await.unwrap(),
+        vec![BelowMinimum {
+            space: site,
+            wanted: 0,
+            missing: 2,
+        }]
+    );
+
+    // The node of `beta` joins again and claims; a cleaning of its
+    // earlier row that comes late takes nothing of that.
+    let again = further(store, "beta", &alpha).await;
+    let of_again = PlaceClaim {
+        node: again.id.clone(),
+        ..of_beta.clone()
+    };
+    assert_eq!(store.claim_place(&of_again).await.unwrap(), Claimed::Yes);
+    assert_eq!(
+        claim(store, &again, site, one, 0, limits, minimum).await,
+        Claimed::Yes
+    );
+    assert_eq!(store.clean_member(&beta.id, &lease).await.unwrap(), None);
+    let mut expected = vec![
+        entry(own, &again.id, one, 0, 1),
+        entry(site, &again.id, one, 0, 1),
+    ];
+    expected.sort_by_key(|entry| entry.space.to_string());
+    assert_eq!(store.entries_all().await.unwrap(), expected);
+    assert_eq!(
+        store.bound_instance(own, ada).await.unwrap(),
+        Some(again.id.clone())
+    );
+    // A user's own row of a member that is cleaned goes with it.
+    gone(store, &again, &lease).await;
+    let report = store
+        .clean_member(&again.id, &lease)
+        .await
+        .unwrap()
+        .expect("the member is cleaned");
+    assert_eq!((report.places, report.bound), (2, 1));
+    assert_eq!(store.bound_instance(own, ada).await.unwrap(), None);
+}

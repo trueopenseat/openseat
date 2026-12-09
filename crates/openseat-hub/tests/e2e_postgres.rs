@@ -532,7 +532,10 @@ fn schema_version(db: &TestDatabase) -> i64 {
 fn back_to_the_release_before(db: &TestDatabase) {
     as_administrator(
         db,
-        "DROP TABLE space_placement;
+        "DROP TABLE bound_instances;
+         DROP TABLE placement_entries;
+         DELETE FROM schema_migrations WHERE number = 23;
+         DROP TABLE space_placement;
          DROP TABLE node_beats;
          DROP TABLE nodes;
          DELETE FROM schema_migrations WHERE number = 21;",

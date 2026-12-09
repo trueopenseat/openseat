@@ -12,9 +12,13 @@ mod types_dir;
 
 include!("common/safeguards_hub.rs");
 
-/// Undoes the twenty-first migration (stage 5, 5.2a1): the members'
-/// tables go, and their indexes with them; then [`UNDO_20`].
-const UNDO_21: [&str; 4] = [
+/// Undoes the twenty-third migration (stage 5, 5.2c1): the tables of
+/// placement go. Then the twenty-first (5.2a1): the members' tables go,
+/// and their indexes with them; then [`UNDO_20`].
+const UNDO_21: [&str; 7] = [
+    "DROP TABLE bound_instances",
+    "DROP TABLE placement_entries",
+    "DELETE FROM schema_migrations WHERE number = 23",
     "DROP TABLE space_placement",
     "DROP TABLE node_beats",
     "DROP TABLE nodes",

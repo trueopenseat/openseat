@@ -428,6 +428,43 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Guard::First(remains::LOCK_UID_OF_REMAINS),
     ),
     ("update_rebuild_space_remains", Kind::R, Guard::None),
+    // placement.rs: every decision about a space's entries is made under
+    // the lock of the space's placement row, made if absent (C84, C99).
+    (
+        "claim_place",
+        Kind::C,
+        Guard::First(members::PLACE_PLACEMENT),
+    ),
+    (
+        "release_place",
+        Kind::C,
+        Guard::First(members::PLACE_PLACEMENT),
+    ),
+    (
+        "shrink_place",
+        Kind::C,
+        Guard::First(members::PLACE_PLACEMENT),
+    ),
+    (
+        "restamp_place",
+        Kind::C,
+        Guard::First(members::PLACE_PLACEMENT),
+    ),
+    (
+        "declare_place",
+        Kind::C,
+        Guard::First(members::PLACE_PLACEMENT),
+    ),
+    (
+        "raise_wanted",
+        Kind::C,
+        Guard::First(members::PLACE_PLACEMENT),
+    ),
+    (
+        "set_own_entries",
+        Kind::C,
+        Guard::First(members::PLACE_PLACEMENT),
+    ),
 ];
 
 /// The kind and guard of a method; `None` for one the table leaves out.

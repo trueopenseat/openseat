@@ -27,6 +27,9 @@ use crate::model::{
     Beat, Beaten, GoneReport, JoinRefused, JoinRule, Joined, LeaseHeld, Leased, LeftRunning,
     Member, MemberActivated, NewMember, NodeId,
 };
+use crate::model::{
+    BelowMinimum, Claimed, Dropped, Entry, PlaceClaim, PlacementRow, RunningPlaces,
+};
 #[cfg(feature = "postgres")]
 use crate::postgres::{HubLease, MembersRule, PgMemberHold, PgStore};
 use crate::repo::*;
@@ -1063,5 +1066,20 @@ forward! {
         fn note_remain_try(remain: &Remain, at: Millis, error: &str) -> StoreResult<()>;
         fn delete_remain(remain: &Remain) -> StoreResult<bool>;
         fn update_rebuild_space_remains(row: &RebuildSpaceRow, now: Millis, written: &[Remain], ended: &[Remain]) -> StoreResult<()>;
+    }
+    PlacementRepo {
+        fn claim_place(claim: &PlaceClaim) -> StoreResult<Claimed>;
+        fn release_place(node: &NodeId, space: SpaceId, version: VersionId, wanted: i64, user: Option<UserId>) -> StoreResult<()>;
+        fn shrink_place(node: &NodeId, space: SpaceId, version: VersionId, wanted: i64, min: u32) -> StoreResult<bool>;
+        fn restamp_place(node: &NodeId, space: SpaceId, version: VersionId, from: i64, to: i64) -> StoreResult<bool>;
+        fn declare_place(space: SpaceId, wanted: i64, min: u32) -> StoreResult<i64>;
+        fn raise_wanted(space: SpaceId, min: u32) -> StoreResult<i64>;
+        fn set_own_entries(node: &NodeId, running: &[RunningPlaces]) -> StoreResult<Vec<Dropped>>;
+        fn entries_of(space: SpaceId) -> StoreResult<Vec<Entry>>;
+        fn entries_all() -> StoreResult<Vec<Entry>>;
+        fn below_minimum() -> StoreResult<Vec<BelowMinimum>>;
+        fn wanted_of(spaces: &[SpaceId]) -> StoreResult<Vec<(SpaceId, i64)>>;
+        fn placement_of(space: SpaceId) -> StoreResult<Option<PlacementRow>>;
+        fn bound_instance(space: SpaceId, user: UserId) -> StoreResult<Option<NodeId>>;
     }
 }

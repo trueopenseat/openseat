@@ -149,6 +149,9 @@ fn a_hub_on_the_sqlite_database_of_the_release_before_serves_at_its_first_start(
                 .await
                 .unwrap();
             for undo in [
+                "DROP TABLE bound_instances",
+                "DROP TABLE placement_entries",
+                "DELETE FROM schema_migrations WHERE number = 23",
                 "DROP TABLE space_placement",
                 "DROP TABLE node_beats",
                 "DROP TABLE nodes",

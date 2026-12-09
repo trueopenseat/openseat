@@ -466,7 +466,6 @@ impl<'c> Tx<'c> {
     /// also takes the space's own guard takes that one first.
     // No method of piece 5.2a1 decides under it: pieces 5.2c1 and 5.2d1
     // bring them. A test runs it.
-    #[cfg_attr(not(feature = "race-hooks"), allow(dead_code))]
     pub(crate) async fn guard_placement(&mut self, space: &str) -> TxResult<()> {
         if !self.unguarded() {
             self.note(PLACE_PLACEMENT);

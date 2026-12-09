@@ -1,0 +1,628 @@
+//! Placement on Postgres (stage 5, piece 5.2c1): the lock of a space's
+//! placement row, its order among the other locks, and the fence of a
+//! member's handle. Races are shown with the store's hooks and with what
+//! the server says of its locks, not with sleeps.
+
+use super::{Case, NOW, StoreError, case, random_hex};
+use openseat_store::conformance as fx;
+use openseat_store::conformance::members::{joined, new_member, rule};
+use openseat_store::model::{
+    Beaten, ClaimReason, Claimed, Entry, JoinRule, Joined, LeaseHeld, Leased, Member, NodeId,
+    PlaceClaim, PlaceLimits, RunningPlaces,
+};
+use openseat_store::postgres::{LOCK_PLACEMENT, PgStore, Point};
+use openseat_store::repo::{LeaseRepo, MemberRepo, PlacementRepo, SpaceRepo, UserRepo};
+use openseat_types::id::{SpaceId, VersionId};
+use sqlx::postgres::PgConnection;
+use std::time::Duration;
+use tokio::task::JoinHandle;
+
+/// A space of a user of its own.
+async fn a_space(store: &PgStore) -> SpaceId {
+    let name = format!("s{}", &random_hex()[..12]);
+    let owner = fx::user(&name);
+    store.insert_user(&owner).await.unwrap();
+    let space = fx::space(&name, &owner);
+    store.insert_space(&space).await.unwrap();
+    space.id
+}
+
+async fn a_member(store: &PgStore) -> Member {
+    joined(store, &format!("m{}", &random_hex()[..12])).await
+}
+
+fn asked(node: &NodeId, space: SpaceId, version: VersionId, max: u32) -> PlaceClaim {
+    PlaceClaim {
+        node: node.clone(),
+        space,
+        version,
+        wanted: 0,
+        limits: PlaceLimits { max, min: 0 },
+        reason: ClaimReason::Demand,
+        user: None,
+    }
+}
+
+async fn held(store: &PgStore, node: &NodeId) -> LeaseHeld {
+    match store
+        .hold_lease("janitor", node, Duration::from_secs(600))
+        .await
+        .unwrap()
+    {
+        Leased::Held(held) => held,
+        other => panic!("the janitor's lease was not given: {other:?}"),
+    }
+}
+
+fn unavailable<T: std::fmt::Debug>(answer: Result<T, StoreError>) {
+    assert!(
+        matches!(answer, Err(StoreError::Unavailable(_))),
+        "expected Unavailable, got {answer:?}"
+    );
+}
+
+/// How many sessions of the case's role wait for a lock: the server says
+/// so.
+async fn waiting(admin: &mut PgConnection, case: &Case) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity
+         WHERE usename = $1 AND wait_event_type = 'Lock'",
+    )
+    .bind(&case.role)
+    .fetch_one(&mut *admin)
+    .await
+    .unwrap()
+}
+
+/// Waits, for up to 60 s, until `sessions` sessions wait for a lock.
+async fn until_waiting(admin: &mut PgConnection, case: &Case, sessions: i64) {
+    for _ in 0..3000 {
+        if waiting(admin, case).await >= sessions {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{sessions} sessions did not come to wait for a lock");
+}
+
+async fn reached(pause: &mut openseat_store::postgres::Pause, what: &str) {
+    tokio::time::timeout(Duration::from_secs(60), pause.reached())
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+}
+
+fn no_deadlock(stores: &[&PgStore]) {
+    for store in stores {
+        let retried = store.retried();
+        assert!(!retried.contains(&"40P01"), "a deadlock: {retried:?}");
+    }
+}
+
+fn total(entries: &[Entry]) -> u32 {
+    entries.iter().map(|entry| entry.count).sum()
+}
+
+// ---------------------------------------------------------------------
+// The kinds table.
+
+/// Calls the write method `method` of placement once, on rows it makes
+/// first. False for a method that is not one of them.
+pub async fn call(store: &PgStore, method: &str) -> bool {
+    const METHODS: [&str; 7] = [
+        "claim_place",
+        "release_place",
+        "shrink_place",
+        "restamp_place",
+        "declare_place",
+        "raise_wanted",
+        "set_own_entries",
+    ];
+    if !METHODS.contains(&method) {
+        return false;
+    }
+    store.record(false);
+    let member = a_member(store).await;
+    let space = a_space(store).await;
+    let version = VersionId::new();
+    let claim = asked(&member.id, space, version, 4);
+    if method != "claim_place" {
+        assert_eq!(store.claim_place(&claim).await.unwrap(), Claimed::Yes);
+    }
+    if method == "restamp_place" {
+        assert_eq!(store.raise_wanted(space, 0).await.unwrap(), 1);
+    }
+    store.record(true);
+    let id = &member.id;
+    match method {
+        "claim_place" => assert_eq!(store.claim_place(&claim).await.unwrap(), Claimed::Yes),
+        "release_place" => store
+            .release_place(id, space, version, 0, None)
+            .await
+            .unwrap(),
+        "shrink_place" => assert!(store.shrink_place(id, space, version, 0, 0).await.unwrap()),
+        "restamp_place" => assert!(store.restamp_place(id, space, version, 0, 1).await.unwrap()),
+        "declare_place" => assert_eq!(store.declare_place(space, 0, 1).await.unwrap(), 0),
+        "raise_wanted" => assert_eq!(store.raise_wanted(space, 0).await.unwrap(), 1),
+        "set_own_entries" => assert_eq!(
+            store.set_own_entries(id, &[]).await.unwrap(),
+            Vec::new(),
+            "the member runs nothing"
+        ),
+        _ => unreachable!(),
+    }
+    true
+}
+
+/// Every write of placement inserts the space's placement row if it is
+/// absent and locks it, before anything else; the deletion of a space,
+/// which has the space's own guard too, takes that one first (C99, F28).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_placement_row_is_locked_first_and_after_the_space_s_own() {
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    for method in [
+        "claim_place",
+        "release_place",
+        "shrink_place",
+        "restamp_place",
+        "declare_place",
+        "raise_wanted",
+        "set_own_entries",
+    ] {
+        assert!(call(&store, method).await);
+        store.record(false);
+        let sent: Vec<String> = store
+            .recorded()
+            .into_iter()
+            .filter(|s| s.method == method)
+            .map(|s| s.sql)
+            .collect();
+        assert_eq!(sent[0], "BEGIN", "{method}");
+        assert!(
+            sent[1].starts_with("INSERT INTO space_placement"),
+            "{method}: {sent:?}"
+        );
+        assert_eq!(sent[2], LOCK_PLACEMENT, "{method}");
+        assert_eq!(sent.last().map(String::as_str), Some("COMMIT"), "{method}");
+    }
+
+    let member = a_member(&store).await;
+    for method in ["delete_space", "delete_space_cascade"] {
+        let space = a_space(&store).await;
+        let claim = asked(&member.id, space, VersionId::new(), 4);
+        assert_eq!(store.claim_place(&claim).await.unwrap(), Claimed::Yes);
+        let revision = store.space(space).await.unwrap().unwrap().revision;
+        store.record(true);
+        if method == "delete_space" {
+            store.delete_space(space, revision).await.unwrap();
+        } else {
+            store.delete_space_cascade(space, revision).await.unwrap();
+        }
+        store.record(false);
+        let sent: Vec<String> = store
+            .recorded()
+            .into_iter()
+            .filter(|s| s.method == method)
+            .map(|s| s.sql)
+            .collect();
+        let at = |what: &dyn Fn(&str) -> bool| {
+            sent.iter()
+                .position(|sql| what(sql))
+                .unwrap_or_else(|| panic!("{method}: {sent:?}"))
+        };
+        let own = at(&|sql| sql.contains("FROM spaces") && sql.contains("FOR UPDATE"));
+        let placed = at(&|sql| sql.starts_with("INSERT INTO space_placement"));
+        assert!(own < placed, "{method}: {sent:?}");
+        assert_eq!(sent[placed + 1], LOCK_PLACEMENT, "{method}");
+        let first_delete = at(&|sql| {
+            sql.starts_with("DELETE FROM placement_entries")
+                || sql.starts_with("DELETE FROM bound_instances")
+                || sql.starts_with("DELETE FROM space_placement")
+        });
+        assert!(placed < first_delete, "{method}: {sent:?}");
+        assert_eq!(store.entries_of(space).await.unwrap(), Vec::new());
+        assert_eq!(store.placement_of(space).await.unwrap(), None);
+    }
+}
+
+// ---------------------------------------------------------------------
+// The lock of the placement row (C84).
+
+/// Sixteen claims of four members at once for a space with a maximum of
+/// four. Each is held when it has read the entries. With the placement
+/// row's lock one reads at a time, and four are given. Without it all
+/// sixteen read before any wrote, and all sixteen are given: on every
+/// run, since every one is held until all have read.
+async fn sixteen_claims(guarded: bool) {
+    let Some(case) = case().await else { return };
+    let mut settings = case.settings();
+    settings.pool_size = 48;
+    settings.lock_timeout = Duration::from_secs(60);
+    let store = PgStore::open(&settings, NOW)
+        .await
+        .expect("the store opens");
+    let mut admin = case.admin().await;
+    let mut members = Vec::new();
+    for _ in 0..4 {
+        members.push(a_member(&store).await);
+    }
+    let space = a_space(&store).await;
+    let version = VersionId::new();
+    // The row is there: only the lock differs between the two ways.
+    assert_eq!(store.declare_place(space, 0, 0).await.unwrap(), 0);
+    if !guarded {
+        store.without_guard("claim_place");
+    }
+    // After the fourth statement a claim has read the counted entries.
+    let held_at = Point::AfterStatement(4);
+    let mut pauses = Vec::new();
+    for _ in 0..(if guarded { 1 } else { 16 }) {
+        pauses.push(store.pause("claim_place", held_at));
+    }
+    let claims: Vec<JoinHandle<Claimed>> = (0..16)
+        .map(|n| {
+            let store = store.clone();
+            let claim = asked(&members[n % 4].id, space, version, 4);
+            tokio::spawn(async move { store.claim_place(&claim).await.unwrap() })
+        })
+        .collect();
+    for pause in &mut pauses {
+        reached(pause, "a claim read the entries").await;
+    }
+    if guarded {
+        // The others wait for the row the first holds.
+        until_waiting(&mut admin, &case, 15).await;
+    }
+    assert!(claims.iter().all(|claim| !claim.is_finished()));
+    assert_eq!(store.entries_of(space).await.unwrap(), Vec::new());
+    for pause in &pauses {
+        pause.release();
+    }
+    let mut given = 0;
+    for claim in claims {
+        match claim.await.unwrap() {
+            Claimed::Yes => given += 1,
+            Claimed::Full => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    let entries = store.entries_of(space).await.unwrap();
+    if guarded {
+        assert_eq!((given, total(&entries)), (4, 4));
+    } else {
+        assert_eq!((given, total(&entries)), (16, 16));
+    }
+    no_deadlock(&[&store]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sixteen_claims_under_the_lock_keep_the_maximum_of_four() {
+    sixteen_claims(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sixteen_claims_without_the_lock_pass_the_maximum_of_four() {
+    sixteen_claims(false).await;
+}
+
+// ---------------------------------------------------------------------
+// The fence (C96).
+
+/// A claim through the handle of a member that is ended before the claim
+/// commits writes nothing: the server's check of the member's row at the
+/// commit refuses it, though the claim was decided while the member
+/// stood.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_of_a_member_ended_meanwhile_commits_nothing() {
+    let Some(case) = case().await else { return };
+    let store = case
+        .open_patient_as("a5210000000000000000000000000001")
+        .await;
+    let other = case
+        .open_patient_as("b5210000000000000000000000000002")
+        .await;
+    let janitor = a_member(&other).await;
+    let lease = held(&other, &janitor.id).await;
+    let member = a_member(&store).await;
+    let handle = store.as_member(&member.id);
+    let space = a_space(&store).await;
+    let version = VersionId::new();
+    let claim = asked(&member.id, space, version, 4);
+    assert_eq!(handle.claim_place(&claim).await.unwrap(), Claimed::Yes);
+    let Beaten::Is(_, beat_at) = other.beat(&member.id, None).await.unwrap() else {
+        panic!("the member beats");
+    };
+
+    let mut pause = store.pause("claim_place", Point::BeforeCommit);
+    let claiming = {
+        let (handle, claim) = (handle.clone(), claim.clone());
+        tokio::spawn(async move { handle.claim_place(&claim).await })
+    };
+    reached(&mut pause, "the claim came to its commit").await;
+    // The claim has not asked for the member's lock yet: the declaration
+    // does not wait.
+    assert!(
+        other
+            .declare_gone(&member.id, beat_at, &lease)
+            .await
+            .unwrap()
+    );
+    pause.release();
+    unavailable(claiming.await.unwrap());
+    let entries = other.entries_of(space).await.unwrap();
+    assert_eq!(total(&entries), 1, "{entries:?}");
+    // Nor does any later call through the handle.
+    unavailable(
+        handle
+            .release_place(&member.id, space, version, 0, None)
+            .await,
+    );
+    unavailable(handle.set_own_entries(&member.id, &[]).await);
+    unavailable(handle.raise_wanted(space, 0).await);
+    assert_eq!(total(&other.entries_of(space).await.unwrap()), 1);
+    assert_eq!(other.wanted_of(&[space]).await.unwrap(), vec![(space, 0)]);
+    // What it claimed before goes when it is cleaned.
+    let report = other
+        .clean_member(&member.id, &lease)
+        .await
+        .unwrap()
+        .expect("the member is cleaned");
+    assert_eq!((report.places, report.bound), (1, 0));
+    assert_eq!(other.entries_of(space).await.unwrap(), Vec::new());
+    no_deadlock(&[&store, &other]);
+}
+
+// ---------------------------------------------------------------------
+// The order of the locks (C115(2)).
+
+/// A claim holds the row of the member's entry before its commit asks
+/// for the member's lock. The succession, which ends the member under
+/// that lock held alone, takes the member's entries first: whichever of
+/// the two is held with its locks taken, the other waits for the first
+/// of them, and none meets a deadlock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_and_the_member_s_succession_meet_no_deadlock() {
+    let Some(case) = case().await else { return };
+    let store = case
+        .open_patient_as("a5210000000000000000000000000003")
+        .await;
+    let other = case
+        .open_patient_as("b5210000000000000000000000000004")
+        .await;
+    let mut watcher = case.admin().await;
+    for claim_first in [true, false] {
+        let name = format!("node-{claim_first}");
+        let member = joined(&store, &name).await;
+        let handle = store.as_member(&member.id);
+        let space = a_space(&store).await;
+        let version = VersionId::new();
+        let claim = asked(&member.id, space, version, 4);
+        assert_eq!(handle.claim_place(&claim).await.unwrap(), Claimed::Yes);
+        let successor = new_member(&name);
+        let succeeding = JoinRule {
+            succeeds: Some(member.id.clone()),
+            ..rule()
+        };
+        let claiming = async move { handle.claim_place(&claim).await };
+        let joining = {
+            let (other, successor) = (other.clone(), successor.clone());
+            async move { other.join_member(&successor, &succeeding).await }
+        };
+        let (claimed, joined) = if claim_first {
+            let mut pause = store.pause("claim_place", Point::BeforeCommit);
+            let claiming = tokio::spawn(claiming);
+            reached(&mut pause, "the claim came to its commit").await;
+            let joining = tokio::spawn(joining);
+            // The succession waits for the entry's row.
+            until_waiting(&mut watcher, &case, 1).await;
+            assert!(!joining.is_finished());
+            pause.release();
+            (claiming.await.unwrap(), joining.await.unwrap())
+        } else {
+            let mut pause = other.pause("join_member", Point::BeforeCommit);
+            let joining = tokio::spawn(joining);
+            reached(&mut pause, "the succession came to its commit").await;
+            let claiming = tokio::spawn(claiming);
+            // The claim waits for the entry's row.
+            until_waiting(&mut watcher, &case, 1).await;
+            assert!(!claiming.is_finished());
+            pause.release();
+            (claiming.await.unwrap(), joining.await.unwrap())
+        };
+        assert!(matches!(joined.unwrap(), Joined::Member(_)));
+        let entries = other.entries_of(space).await.unwrap();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].owner, successor.id, "{entries:?}");
+        if claim_first {
+            // The claim was the member's while it stood, and moved.
+            assert_eq!(claimed.unwrap(), Claimed::Yes);
+            assert_eq!(entries[0].count, 2);
+        } else {
+            unavailable(claimed);
+            assert_eq!(entries[0].count, 1);
+        }
+    }
+    no_deadlock(&[&store, &other]);
+}
+
+/// The cleaning of a member takes no lock of the member: it waits for a
+/// claim of the member that holds an entry's row, and the claim, which
+/// then finds its member ended, writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_and_the_member_s_cleaning_meet_no_deadlock() {
+    let Some(case) = case().await else { return };
+    let store = case
+        .open_patient_as("a5210000000000000000000000000005")
+        .await;
+    let other = case
+        .open_patient_as("b5210000000000000000000000000006")
+        .await;
+    let mut watcher = case.admin().await;
+    let janitor = a_member(&other).await;
+    let as_janitor = other.as_member(&janitor.id);
+    let lease = held(&as_janitor, &janitor.id).await;
+    for claim_first in [true, false] {
+        let member = a_member(&store).await;
+        let handle = store.as_member(&member.id);
+        let space = a_space(&store).await;
+        let version = VersionId::new();
+        let claim = asked(&member.id, space, version, 4);
+        assert_eq!(handle.claim_place(&claim).await.unwrap(), Claimed::Yes);
+        let Beaten::Is(_, beat_at) = other.beat(&member.id, None).await.unwrap() else {
+            panic!("the member beats");
+        };
+        let claiming = async move { handle.claim_place(&claim).await };
+        let cleaning = {
+            let (by, id, lease) = (as_janitor.clone(), member.id.clone(), lease.clone());
+            async move { by.clean_member(&id, &lease).await }
+        };
+        let declared = async |by: &PgStore| {
+            assert!(by.declare_gone(&member.id, beat_at, &lease).await.unwrap());
+        };
+        let (claimed, cleaned) = if claim_first {
+            let mut pause = store.pause("claim_place", Point::BeforeCommit);
+            let claiming = tokio::spawn(claiming);
+            reached(&mut pause, "the claim came to its commit").await;
+            declared(&as_janitor).await;
+            let cleaning = tokio::spawn(cleaning);
+            // The cleaning waits for the entry's row.
+            until_waiting(&mut watcher, &case, 1).await;
+            assert!(!cleaning.is_finished());
+            pause.release();
+            (claiming.await.unwrap(), cleaning.await.unwrap())
+        } else {
+            declared(&as_janitor).await;
+            let mut pause = other.pause("clean_member", Point::BeforeCommit);
+            let cleaning = tokio::spawn(cleaning);
+            reached(&mut pause, "the cleaning came to its commit").await;
+            // A claim of a member that is gone is refused under the
+            // placement row's lock, which the cleaning does not hold.
+            let claimed = tokio::time::timeout(Duration::from_secs(30), claiming)
+                .await
+                .expect("the claim waits for the cleaning");
+            pause.release();
+            (claimed, cleaning.await.unwrap())
+        };
+        if claim_first {
+            unavailable(claimed);
+        } else {
+            assert_eq!(claimed.unwrap(), Claimed::Full);
+        }
+        let report = cleaned.unwrap().expect("the member is cleaned");
+        assert_eq!(report.places, 1);
+        assert_eq!(other.entries_of(space).await.unwrap(), Vec::new());
+    }
+    no_deadlock(&[&store, &other]);
+}
+
+/// A member's orderly stop holds the member's lock alone, and a claim of
+/// the member that holds an entry's row will ask for that lock: the stop
+/// does not wait for the row. It leaves it; the row counts for nothing,
+/// and goes with the member's own row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_and_the_member_s_orderly_stop_meet_no_deadlock() {
+    let Some(case) = case().await else { return };
+    let store = case
+        .open_patient_as("a5210000000000000000000000000007")
+        .await;
+    let other = case
+        .open_patient_as("b5210000000000000000000000000008")
+        .await;
+    let mut watcher = case.admin().await;
+    let janitor = a_member(&other).await;
+    let lease = held(&other, &janitor.id).await;
+    for claim_first in [true, false] {
+        let member = a_member(&store).await;
+        let handle = store.as_member(&member.id);
+        let space = a_space(&store).await;
+        let version = VersionId::new();
+        let claim = asked(&member.id, space, version, 1);
+        assert_eq!(handle.claim_place(&claim).await.unwrap(), Claimed::Yes);
+        let again = PlaceClaim {
+            limits: PlaceLimits { max: 4, min: 0 },
+            ..claim.clone()
+        };
+        let claiming = {
+            let handle = handle.clone();
+            async move { handle.claim_place(&again).await }
+        };
+        let leaving = {
+            let (handle, id) = (handle.clone(), member.id.clone());
+            async move { handle.leave_member(&id, false).await }
+        };
+        if claim_first {
+            let mut pause = store.pause("claim_place", Point::BeforeCommit);
+            let claiming = tokio::spawn(claiming);
+            reached(&mut pause, "the claim came to its commit").await;
+            let left = tokio::time::timeout(Duration::from_secs(30), leaving)
+                .await
+                .expect("the stop waits for a row a claim holds");
+            assert!(left.unwrap());
+            pause.release();
+            unavailable(claiming.await.unwrap());
+            // The row the claim held is left, and counts for nothing.
+            let entries = other.entries_of(space).await.unwrap();
+            assert_eq!(total(&entries), 1, "{entries:?}");
+            let late = asked(&janitor.id, space, version, 1);
+            assert_eq!(other.claim_place(&late).await.unwrap(), Claimed::Yes);
+            // It goes with the member's row.
+            let ended = other.member(&member.id).await.unwrap().unwrap();
+            let removed = other
+                .delete_ended_members(ended.ended_at.unwrap() + 1, &lease)
+                .await
+                .unwrap();
+            assert!(removed >= 1);
+            let entries = other.entries_of(space).await.unwrap();
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            assert_eq!(entries[0].owner, janitor.id);
+        } else {
+            let mut pause = store.pause("leave_member", Point::BeforeCommit);
+            let leaving = tokio::spawn(leaving);
+            reached(&mut pause, "the stop came to its commit").await;
+            let claiming = tokio::spawn(claiming);
+            // The claim waits for the entry's row, which the stop removed.
+            until_waiting(&mut watcher, &case, 1).await;
+            assert!(!claiming.is_finished());
+            pause.release();
+            assert!(leaving.await.unwrap().unwrap());
+            unavailable(claiming.await.unwrap());
+            assert_eq!(other.entries_of(space).await.unwrap(), Vec::new());
+        }
+    }
+    no_deadlock(&[&store, &other]);
+}
+
+/// The comparison of a member that runs nothing of a space it has no
+/// entry of leaves no row behind, and one for a space that was deleted
+/// writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_comparison_that_changes_nothing_keeps_no_row() {
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    let member = a_member(&store).await;
+    let space = a_space(&store).await;
+    let version = VersionId::new();
+    let runs = [RunningPlaces {
+        space,
+        version,
+        wanted: 0,
+        count: 1,
+    }];
+    let dropped = store.set_own_entries(&member.id, &runs).await.unwrap();
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(dropped[0].lacking, 1);
+    assert_eq!(store.placement_of(space).await.unwrap(), None);
+    let nowhere = [RunningPlaces {
+        space: SpaceId::new(),
+        ..runs[0]
+    }];
+    assert_eq!(
+        store
+            .set_own_entries(&member.id, &nowhere)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(store.placement_of(nowhere[0].space).await.unwrap(), None);
+}
