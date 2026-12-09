@@ -106,6 +106,18 @@ pub struct StartupSpecs {
 /// The most a project file is read as. A longer file is refused.
 const PROJECT_FILE_BYTES: u64 = 1024 * 1024;
 
+/// Who ended a deployment whose end this task could not store.
+enum Ended {
+    /// Another writer: the row is over, in another state or at another
+    /// time than this task's own end.
+    Another,
+    /// This task: its own write landed and only its answer was lost, or
+    /// the row is not over.
+    Own,
+    /// The row could not be read: the outcome is not known.
+    Unknown,
+}
+
 fn api_state(state: DeploymentState) -> ApiState {
     match state {
         DeploymentState::Queued => ApiState::Queued,
@@ -967,17 +979,34 @@ impl<S: Store + 'static> Deployer<S> {
         }
         // The refresh runs of the space waited for this (C18).
         inner.jobs.wake.notify_one();
-        if conflict && self.ended_by_another(&last).await {
-            // This member was declared gone while its task went on, and
-            // the cleaning ended the deployment: whoever writes the end
-            // of that row writes its event and the log's result, once
-            // (C130(3)). This task adds no second end.
-            tracing::warn!(
-                deployment = %last.id,
-                "the deployment was ended by another member while this one drove it; its end \
-                 is not written a second time"
-            );
-            return true;
+        if conflict {
+            match self.who_ended(&last).await {
+                // This member was declared gone while its task went on,
+                // and the cleaning ended the deployment: whoever writes
+                // the end of that row writes its event and the log's
+                // result, once (C130(3)). This task adds no second end.
+                Ended::Another => {
+                    tracing::warn!(
+                        deployment = %last.id,
+                        "the deployment was ended by another member while this one drove it; \
+                         its end is not written a second time"
+                    );
+                    return true;
+                }
+                // An unreadable row is an unknown outcome (C134(1)). The
+                // end this task computed may not be the one the row has,
+                // so none is published; the end stays owed, and the
+                // writer of owed ends writes what the row says.
+                Ended::Unknown => {
+                    tracing::warn!(
+                        deployment = %last.id,
+                        "the row of the deployment could not be read after its end conflicted; \
+                         no end is written by this task, and the end stays owed"
+                    );
+                    return true;
+                }
+                Ended::Own => {}
+            }
         }
 
         let result = match state {
@@ -1049,19 +1078,34 @@ impl<S: Store + 'static> Deployer<S> {
         false
     }
 
-    /// Whether the row of a deployment that this task could not end,
-    /// because the row was not in the state the task left it in, was
-    /// ended by another writer. `mine` is what the task tried to store.
-    /// A try whose commit landed and whose answer was lost conflicts as
-    /// well: the row then has the task's own end, which is not
-    /// another's. A row that cannot be read is taken as the task's own.
-    async fn ended_by_another(&self, mine: &Deployment) -> bool {
-        match self.inner.store.deployment(mine.id).await {
-            Ok(Some(row)) => {
-                row.state.is_terminal()
-                    && !(row.state == mine.state && row.finished_at == mine.finished_at)
+    /// Who ended the row of a deployment that this task could not end,
+    /// because the row was not in the state the task left it in. `mine`
+    /// is what the task tried to store. A try whose commit landed and
+    /// whose answer was lost conflicts as well: the row then has the
+    /// task's own end, which is not another's ([`Ended::Own`]). A row
+    /// that cannot be read is read again, as the write was (C134(1)); one
+    /// that stays unreadable is [`Ended::Unknown`], not the task's own.
+    async fn who_ended(&self, mine: &Deployment) -> Ended {
+        let mut unreadable = 0;
+        loop {
+            match self.inner.store.deployment(mine.id).await {
+                Ok(Some(row)) => {
+                    return if row.state.is_terminal()
+                        && !(row.state == mine.state && row.finished_at == mine.finished_at)
+                    {
+                        Ended::Another
+                    } else {
+                        Ended::Own
+                    };
+                }
+                // The row is gone: nobody else ended it.
+                Ok(None) => return Ended::Own,
+                Err(_) if unreadable < crate::util::REREADS => {
+                    unreadable += 1;
+                    tokio::time::sleep(crate::util::AFTER_UNAVAILABLE).await;
+                }
+                Err(_) => return Ended::Unknown,
             }
-            _ => false,
         }
     }
 
@@ -3247,8 +3291,9 @@ impl<S: Store + 'static> Deployer<S> {
     /// is gone. An end has two parts, and each is asked for by itself:
     ///
     /// *   In the database, the event `deployment.failed` or
-    ///     `deployment.succeeded` and, before it, the failed try of a
-    ///     followed commit. Whether it is written is asked of the
+    ///     `deployment.succeeded` and, after it, the failed try of a
+    ///     followed commit (recorded once the event is stored, as the
+    ///     order below says). Whether it is written is asked of the
     ///     database, which every node reads: the store takes one
     ///     event of an end for a deployment (C130(2)). Two writers at
     ///     once, on one node or two, store one event, and the one
@@ -3374,6 +3419,11 @@ impl<S: Store + 'static> Deployer<S> {
     /// janitor of another node may both come here for one deployment.
     /// The second waits, reads the end again, and finds what the first
     /// wrote. A writer that cannot get the lock writes nothing now.
+    ///
+    /// A log that went away between the look at it and the lock on it
+    /// is looked at again, once: the decision whether the log is here,
+    /// and with it whose file is locked, is made again, and nothing is
+    /// appended to a file that no lock holds (C134(2)).
     async fn write_end_of(
         &self,
         row: &Deployment,
@@ -3381,17 +3431,36 @@ impl<S: Store + 'static> Deployer<S> {
         janitor: bool,
         ended_here: bool,
     ) -> Result<bool> {
+        for _ in 0..2 {
+            if let Some(written) = self.write_end_once(row, was, janitor, ended_here).await? {
+                return Ok(written);
+            }
+        }
+        Err(internal(
+            "the deployment log went away while its end was written; a later try asks again",
+        ))
+    }
+
+    /// One look and one write of [`Deployer::write_end_of`]. `Ok(None)`
+    /// when the log went away before it could be locked.
+    async fn write_end_once(
+        &self,
+        row: &Deployment,
+        was: Option<DeploymentState>,
+        janitor: bool,
+        ended_here: bool,
+    ) -> Result<Option<bool>> {
         let inner = &self.inner;
         let id = row.id;
         let interrupted_row = match row.state {
             DeploymentState::Succeeded => false,
             DeploymentState::Failed if row.error_code == Some(ErrorCode::DeployInterrupted) => true,
             // Not ended, or ended otherwise: what ends it writes its end.
-            _ => return Ok(false),
+            _ => return Ok(Some(false)),
         };
         let mut end = inner.logs.end(id).await;
         if end == LogEnd::Result {
-            return Ok(false);
+            return Ok(Some(false));
         }
         if end == LogEnd::NotRead {
             // The log may end with its result (C128(3)): nothing is
@@ -3413,7 +3482,7 @@ impl<S: Store + 'static> Deployer<S> {
             // The database has the end, and no log here waits for one.
             // A start that was given the deployment by its join makes
             // the log only together with the event.
-            return Ok(false);
+            return Ok(Some(false));
         }
         // The log is opened before anything is written: an end whose log
         // cannot be opened is not written in part.
@@ -3430,6 +3499,13 @@ impl<S: Store + 'static> Deployer<S> {
             }
             if here || log.is_some() {
                 lock = self.lock_end(id).await?;
+                if lock.is_none() && here {
+                    // The file went away between the look and the lock
+                    // (C134(2)). Nothing is appended to a file that no
+                    // lock holds: the look is made again.
+                    inner.logs.close(id);
+                    return Ok(None);
+                }
             }
             if here {
                 // Opened under the lock: it counts what is in the file
@@ -3465,7 +3541,7 @@ impl<S: Store + 'static> Deployer<S> {
             if end == LogEnd::Result {
                 release(lock).await;
                 inner.logs.close(id);
-                return Ok(false);
+                return Ok(Some(false));
             }
         }
         // A writer that was cut after the mark may have stored the
@@ -3508,7 +3584,7 @@ impl<S: Store + 'static> Deployer<S> {
                  the mark or the result, or the event could not be stored",
             ));
         }
-        Ok(true)
+        Ok(Some(true))
     }
 
     /// The lock of the log of the deployment `id`, see
