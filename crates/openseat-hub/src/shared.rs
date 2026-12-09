@@ -556,6 +556,12 @@ impl Shared {
         layer: Layer,
         guarded: Guarded,
     ) -> Arc<Shared> {
+        // Every call of the pool passes the layer, whoever makes it: the
+        // executor, the deployer and the proxy use the same pool.
+        guarded.set_before({
+            let layer = layer.clone();
+            move || layer.before_call()
+        });
         Arc::new(Shared {
             kind,
             guarded,
@@ -598,14 +604,7 @@ impl Shared {
         F: FnOnce() -> T + Send + 'static,
     {
         let guarded = self.guarded.clone();
-        let layer = self.layer.clone();
-        let waited = tokio::task::spawn_blocking(move || {
-            guarded.call(move || {
-                layer.before_call();
-                work()
-            })
-        })
-        .await;
+        let waited = tokio::task::spawn_blocking(move || guarded.call(work)).await;
         match waited {
             Ok(answer) => answer,
             Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
@@ -728,13 +727,8 @@ where
 {
     let guarded = Guarded::new(Some(CALL_LIMIT));
     let layer = Layer::from_env();
-    let waited = tokio::task::spawn_blocking(move || {
-        guarded.call(move || {
-            layer.before_call();
-            work()
-        })
-    })
-    .await;
+    guarded.set_before(move || layer.before_call());
+    let waited = tokio::task::spawn_blocking(move || guarded.call(work)).await;
     match waited {
         Ok(answer) => answer,
         Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),

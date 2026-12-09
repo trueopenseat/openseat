@@ -29,7 +29,7 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How many guarded threads a Hub has at most, stuck ones included
@@ -156,7 +156,12 @@ struct Pool {
     tuning: Tuning,
     state: Mutex<State>,
     work: Condvar,
+    /// What runs at the start of every call, in the guarded thread; see
+    /// [`Guarded::set_before`].
+    before: OnceLock<Before>,
 }
+
+type Before = Box<dyn Fn() + Send + Sync + 'static>;
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -204,8 +209,18 @@ impl Guarded {
                     unanswered_since: None,
                 }),
                 work: Condvar::new(),
+                before: OnceLock::new(),
             }),
         }
+    }
+
+    /// Has `before` run at the start of every call of this pool, in the
+    /// guarded thread, whoever makes the call. The Hub's stand-in for a
+    /// file system that misbehaves is put here, in a build for tests, so
+    /// that the calls of the executor, the deployer and the proxy pass it
+    /// as the Hub's own do. Only the first one set is kept.
+    pub fn set_before(&self, before: impl Fn() + Send + Sync + 'static) {
+        let _ = self.pool.before.set(Box::new(before));
     }
 
     /// The limit of this pool's calls.
@@ -255,7 +270,12 @@ impl Guarded {
             state.queue.push_back(Job {
                 id,
                 run: Box::new(move || {
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if let Some(before) = pool.before.get() {
+                            before();
+                        }
+                        work()
+                    }));
                     // The call's lock, then the pool's, as everywhere.
                     // The pool knows that the thread is free before the
                     // caller knows the result.

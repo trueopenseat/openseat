@@ -34,13 +34,18 @@ use std::path::{Component, Path, PathBuf};
 /// added `start_resolve`, the resolution of a Python package file (stage
 /// 3b). Version 4 added the three operations of a move:
 /// `space_data_empty`, `hand_over_space` and `take_space` (stage 4, C78).
-pub const PROTOCOL_VERSION: u32 = 4;
+/// Version 5 added `probe_shared`, the trial as root on the data
+/// directory (stage 5, piece 5.2b1).
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// The version that added `start_resolve`.
 pub const RESOLVE_PROTOCOL_VERSION: u32 = 3;
 
 /// The version that added the three operations of a move.
 pub const MOVE_PROTOCOL_VERSION: u32 = 4;
+
+/// The version that added `probe_shared`.
+pub const PROBE_SHARED_PROTOCOL_VERSION: u32 = 5;
 
 /// The version the Hub names in a request of every operation that version
 /// 2 has, so that a helper of an earlier release still answers them;
@@ -259,6 +264,25 @@ pub enum Operation {
     /// data directory must be absent or empty. Repeatable. Answered with
     /// `Reply::Path`, the data directory's path.
     TakeSpace { space_id: SpaceId },
+    /// The trial "root is root" on the data directory (version 5; stage
+    /// 5, C68): in the directory `probes/shared-<scratch>` of the data
+    /// directory the helper makes a directory, gives it to a user of the
+    /// id range and to an id without an account, closes it and writes
+    /// inside, takes it back, and puts a tree and a file in place with
+    /// the calls a move uses. `scratch` is a name of 1 to 32 lower-case
+    /// letters and digits that the Hub chooses. Everything is removed
+    /// again. Answered with `Reply::Done`; a step that fails is a
+    /// refusal that names the step.
+    ProbeShared { scratch: String },
+}
+
+/// Whether `scratch` is a name `probe_shared` takes: 1 to 32 lower-case
+/// letters and digits.
+pub fn is_scratch_name(scratch: &str) -> bool {
+    (1..=32).contains(&scratch.len())
+        && scratch
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
 /// What a probe was the sandbox of.
@@ -793,6 +817,7 @@ impl Operation {
             Operation::SpaceDataEmpty { .. } => "space_data_empty",
             Operation::HandOverSpace { .. } => "hand_over_space",
             Operation::TakeSpace { .. } => "take_space",
+            Operation::ProbeShared { .. } => "probe_shared",
         }
     }
 
@@ -813,6 +838,7 @@ impl Operation {
     pub fn version(&self) -> u32 {
         match self {
             Operation::StartResolve { .. } => RESOLVE_PROTOCOL_VERSION,
+            Operation::ProbeShared { .. } => PROBE_SHARED_PROTOCOL_VERSION,
             op if op.is_move() => MOVE_PROTOCOL_VERSION,
             _ => PREVIOUS_PROTOCOL_VERSION,
         }
@@ -823,6 +849,7 @@ impl Operation {
     pub fn introduced_in(&self) -> u32 {
         match self {
             Operation::StartResolve { .. } => RESOLVE_PROTOCOL_VERSION,
+            Operation::ProbeShared { .. } => PROBE_SHARED_PROTOCOL_VERSION,
             op if op.is_move() => MOVE_PROTOCOL_VERSION,
             _ => OLDEST_PROTOCOL_VERSION,
         }
@@ -1053,6 +1080,16 @@ impl Operation {
             | Operation::SpaceDataEmpty { .. }
             | Operation::HandOverSpace { .. }
             | Operation::TakeSpace { .. } => Ok(()),
+            Operation::ProbeShared { scratch } => {
+                if is_scratch_name(scratch) {
+                    Ok(())
+                } else {
+                    Err(
+                        "the scratch name is not 1 to 32 lower-case letters and digits"
+                            .to_owned(),
+                    )
+                }
+            }
         }
     }
 }
@@ -2070,7 +2107,7 @@ mod tests {
         assert_eq!(names.len(), 16, "one of every operation before version 4");
         assert_eq!(OLDEST_PROTOCOL_VERSION, 1);
         assert_eq!(PREVIOUS_PROTOCOL_VERSION, 2);
-        assert_eq!(PROTOCOL_VERSION, 4);
+        assert_eq!(PROTOCOL_VERSION, 5);
         for (op, version, introduced) in operations {
             let name = op.name();
             assert_eq!(op.version(), version, "{name}");
@@ -2151,6 +2188,44 @@ mod tests {
             serde_json::to_string(&Reply::Empty { empty: true }).unwrap(),
             r#"{"kind":"empty","empty":true}"#
         );
+    }
+
+    /// Version 5 adds the trial as root on the data directory, and changes
+    /// no operation that was there before (stage 5, piece 5.2b1).
+    #[test]
+    fn the_trial_on_the_data_directory_is_of_version_five_and_round_trips() {
+        let op = Operation::ProbeShared {
+            scratch: "a1b2c3".into(),
+        };
+        assert_eq!(op.name(), "probe_shared");
+        assert!(!op.is_move());
+        assert_eq!((op.version(), op.introduced_in()), (5, 5));
+        assert_eq!(PROBE_SHARED_PROTOCOL_VERSION, PROTOCOL_VERSION);
+        op.validate(&ctx()).unwrap();
+        let request = Request {
+            version: op.version(),
+            id: 9,
+            operation: op,
+        };
+        let text = serde_json::to_string(&request).unwrap();
+        assert_eq!(
+            text,
+            r#"{"version":5,"id":9,"operation":{"op":"probe_shared","scratch":"a1b2c3"}}"#
+        );
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
+        // The scratch name is one plain name, and nothing rides along.
+        for bad in ["", "..", "a/b", "A", "a b", "a.b", &"a".repeat(33)] {
+            let op = Operation::ProbeShared {
+                scratch: bad.to_owned(),
+            };
+            assert!(op.validate(&ctx()).is_err(), "{bad:?}");
+        }
+        for bad in [
+            r#"{"version":5,"id":9,"operation":{"op":"probe_shared"}}"#,
+            r#"{"version":5,"id":9,"operation":{"op":"probe_shared","scratch":"a","uid":0}}"#,
+        ] {
+            assert!(decode_body::<Request>(bad.as_bytes()).is_err(), "{bad}");
+        }
     }
 
     /// Busy is its own answer, apart from a refusal by a rule (C117(4)).

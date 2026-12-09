@@ -51,6 +51,7 @@ pub mod network;
 pub mod output;
 pub mod probe;
 mod probe_run;
+mod probe_shared;
 pub mod relay;
 pub mod request;
 pub mod run;
