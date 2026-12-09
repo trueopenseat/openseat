@@ -405,7 +405,7 @@ impl Dispatcher {
             };
             // The entry has places for the oldest; the newest are the
             // ones without.
-            let without: Vec<(InstanceId, PlaceLimits)> = {
+            let without: Vec<(InstanceId, Option<PlaceLimits>)> = {
                 let core = shared.lock();
                 let mut held: Vec<_> = core
                     .instances
@@ -416,13 +416,9 @@ impl Dispatcher {
                             && !i.state.is_terminal()
                     })
                     .map(|i| {
-                        let limits = core.spec_of(i).map_or(
-                            PlaceLimits {
-                                max: u32::MAX,
-                                min: 0,
-                            },
-                            |spec| limits_of(spec),
-                        );
+                        // An instance with no specification has no limits
+                        // to claim by (C131 round b): it gets no claim.
+                        let limits = core.spec_of(i).map(|spec| limits_of(spec));
                         ((i.started_wall, i.id.clone()), limits)
                     })
                     .collect();
@@ -437,6 +433,17 @@ impl Dispatcher {
             };
             let mut stopped = Vec::new();
             for (id, limits) in without {
+                let Some(limits) = limits else {
+                    let mut core = shared.lock();
+                    let now = ctx.clock.now();
+                    if let Some(instance) = core.instances.get_mut(&id) {
+                        instance.place = Place::None;
+                    }
+                    if core.stop(&id, "over_limit", now) {
+                        stopped.push(id);
+                    }
+                    continue;
+                };
                 let claim = placed.placement.claim(
                     lack.space,
                     lack.version,

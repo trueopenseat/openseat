@@ -298,12 +298,12 @@ mod tests {
     fn migrations_are_in_order_from_the_baseline() {
         assert!(MIGRATIONS.windows(2).all(|pair| pair[0].0 < pair[1].0));
         assert_eq!(next(&[]).unwrap().map(|(n, _)| n), Some(BASELINE));
-        // Each migration after the baseline follows the one before it in
-        // the list (5.1-C2 added the twentieth), and none follows the
-        // last. The numbers need not be consecutive: two pieces built at
-        // the same time each took a number (C124, C126).
+        // Each migration after the baseline is the one after the last that
+        // was applied, with no gap (22 and 23 are both here), and none
+        // follows the last.
         let mut applied = vec![BASELINE];
         while let Some((n, _)) = next(&applied).unwrap() {
+            assert_eq!(n, applied.last().unwrap() + 1);
             assert_eq!(n, MIGRATIONS[applied.len()].0);
             applied.push(n);
         }

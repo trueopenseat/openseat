@@ -918,6 +918,20 @@ impl Dispatcher {
             .map_or(0, |shared| shared.lock().backs_owed.values().sum())
     }
 
+    /// How many instances of `space` hold a place or have a claim under
+    /// way: the Hub's own account of its places. For tests.
+    #[doc(hidden)]
+    pub fn places_held(&self, space: SpaceId) -> usize {
+        self.find(space).map_or(0, |shared| {
+            shared
+                .lock()
+                .instances
+                .values()
+                .filter(|i| !matches!(i.place, crate::place::Place::None))
+                .count()
+        })
+    }
+
     /// The backend and placement calls that are under way. For tests.
     #[doc(hidden)]
     pub fn calls_in_flight(&self) -> usize {

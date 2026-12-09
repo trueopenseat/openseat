@@ -88,6 +88,10 @@ async fn without_a_placement_no_place_is_asked_for() {
     assert_eq!(h.d.compare_places().await.unwrap().stopped, Vec::new());
     assert_eq!(h.d.below_minimum(app.space, 0, 1), Noted::Waits);
     h.run(secs(3)).await;
+    // The Hub's own places: no instance holds or asks for one. (The
+    // store's double is joined to no Hub here, so it could not have been
+    // asked either way.)
+    assert_eq!(h.d.places_held(app.space), 0);
     assert_eq!(places.asked(), Vec::new());
     assert_eq!(h.starts(), 1);
 }
