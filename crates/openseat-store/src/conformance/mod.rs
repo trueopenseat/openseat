@@ -65,343 +65,429 @@ pub struct Expectations {
     pub several_members: bool,
 }
 
+/// Boxes a case's future, made in this function's frame.
+#[inline(never)]
+fn boxed<'a, S, C, Fut>(case: C, store: &'a S) -> std::pin::Pin<Box<Fut>>
+where
+    C: FnOnce(&'a S) -> Fut,
+    Fut: Future<Output = ()> + 'a,
+{
+    Box::pin(case(store))
+}
+
 /// Runs every case, each on a store of its own.
 // Each case is boxed: together their futures are larger than a test
-// thread's stack in an unoptimised build.
+// thread's stack in an unoptimised build. `boxed` makes the future in a
+// frame of its own: made here, each would keep its place in this
+// function's frame, and the frame alone was 1.6 MiB of a test thread's
+// 2 MiB.
 pub async fn run<S, F, Fut>(open: F, expect: Expectations)
 where
     S: Store + Clone + 'static,
     F: Fn() -> Fut,
     Fut: Future<Output = S>,
 {
-    Box::pin(crud::users(&open().await)).await;
-    Box::pin(crud::spaces(&open().await)).await;
-    Box::pin(crud::addresses(&open().await)).await;
-    Box::pin(crud::content_sessions_of_addresses(&open().await)).await;
-    Box::pin(crud::leases(&open().await)).await;
-    Box::pin(crud::events(&open().await)).await;
-    Box::pin(crud::groups_and_identities(&open().await)).await;
-    Box::pin(crud::groups_of_a_source(&open().await)).await;
-    Box::pin(crud::provider_records(&open().await)).await;
-    Box::pin(crud::device_codes(&open().await)).await;
-    Box::pin(crud::device_code_starts(&open().await)).await;
-    Box::pin(crud::tokens(&open().await)).await;
-    Box::pin(crud::login_attempts(&open().await)).await;
-    Box::pin(crud::reserved_login_attempts(&open().await)).await;
-    Box::pin(crud::sessions(&open().await)).await;
-    Box::pin(crud::access_rules(&open().await)).await;
-    Box::pin(crud::secrets(&open().await)).await;
-    Box::pin(crud::bundles_and_deployments(&open().await)).await;
-    Box::pin(crud::changes(&open().await)).await;
-    Box::pin(crud::versions(&open().await)).await;
-    Box::pin(crud::typeless_spaces_and_external_names(&open().await)).await;
-    Box::pin(crud::foreign_bundles(&open().await)).await;
-    Box::pin(crud::secrets_changed_together(&open().await)).await;
-    Box::pin(runs::runs(&open().await)).await;
-    Box::pin(runs::a_runs_values_are_kept(&open().await)).await;
-    Box::pin(runs::outputs_and_the_pointer(&open().await)).await;
-    Box::pin(runs::an_old_run_never_replaces_newer_output(&open().await)).await;
-    Box::pin(runs::a_job_plan_is_stored_as_it_is(&open().await)).await;
-    Box::pin(runs::pruning_runs(&open().await)).await;
-    Box::pin(runs::a_cancelled_runs_output_is_not_published(
+    boxed(crud::users, &open().await).await;
+    boxed(crud::spaces, &open().await).await;
+    boxed(crud::addresses, &open().await).await;
+    boxed(crud::content_sessions_of_addresses, &open().await).await;
+    boxed(crud::leases, &open().await).await;
+    boxed(crud::events, &open().await).await;
+    boxed(crud::groups_and_identities, &open().await).await;
+    boxed(crud::groups_of_a_source, &open().await).await;
+    boxed(crud::provider_records, &open().await).await;
+    boxed(crud::device_codes, &open().await).await;
+    boxed(crud::device_code_starts, &open().await).await;
+    boxed(crud::tokens, &open().await).await;
+    boxed(crud::login_attempts, &open().await).await;
+    boxed(crud::reserved_login_attempts, &open().await).await;
+    boxed(crud::sessions, &open().await).await;
+    boxed(crud::access_rules, &open().await).await;
+    boxed(crud::secrets, &open().await).await;
+    boxed(crud::bundles_and_deployments, &open().await).await;
+    boxed(crud::changes, &open().await).await;
+    boxed(crud::versions, &open().await).await;
+    boxed(crud::typeless_spaces_and_external_names, &open().await).await;
+    boxed(crud::foreign_bundles, &open().await).await;
+    boxed(crud::secrets_changed_together, &open().await).await;
+    boxed(runs::runs, &open().await).await;
+    boxed(runs::a_runs_values_are_kept, &open().await).await;
+    boxed(runs::outputs_and_the_pointer, &open().await).await;
+    boxed(runs::an_old_run_never_replaces_newer_output, &open().await).await;
+    boxed(runs::a_job_plan_is_stored_as_it_is, &open().await).await;
+    boxed(runs::pruning_runs, &open().await).await;
+    boxed(
+        runs::a_cancelled_runs_output_is_not_published,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(runs::stray_units(&open().await)).await;
-    Box::pin(runs::a_variant_publishes_only_with_its_present_values(
+    boxed(runs::stray_units, &open().await).await;
+    boxed(
+        runs::a_variant_publishes_only_with_its_present_values,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(runs::an_activation_refreshes_and_keeps_a_removed_variant(
+    boxed(
+        runs::an_activation_refreshes_and_keeps_a_removed_variant,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(schedules::the_row_follows_the_settings(&open().await)).await;
-    Box::pin(runs::a_request_passes_the_gate(&open().await)).await;
-    Box::pin(runs::a_waiting_run_is_taken_once(&open().await)).await;
-    Box::pin(runs::a_run_is_ended_by_its_holder_only(&open().await)).await;
-    Box::pin(runs::a_run_is_changed_by_its_holder_only(&open().await)).await;
-    Box::pin(runs::a_living_member_s_run_is_not_moved(&open().await)).await;
-    Box::pin(runs::an_output_is_written_by_its_runs_holder_only(
+    boxed(schedules::the_row_follows_the_settings, &open().await).await;
+    boxed(runs::a_request_passes_the_gate, &open().await).await;
+    boxed(runs::a_waiting_run_is_taken_once, &open().await).await;
+    boxed(runs::a_run_is_ended_by_its_holder_only, &open().await).await;
+    boxed(runs::a_run_is_changed_by_its_holder_only, &open().await).await;
+    boxed(runs::a_living_member_s_run_is_not_moved, &open().await).await;
+    boxed(
+        runs::an_output_is_written_by_its_runs_holder_only,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(schedules::a_firing_moves_the_mark_once(&open().await)).await;
-    Box::pin(schedules::a_firing_passes_the_gate(&open().await)).await;
-    Box::pin(schedules::a_look_reads_only_the_schedules_that_are_due(
+    boxed(schedules::a_firing_moves_the_mark_once, &open().await).await;
+    boxed(schedules::a_firing_passes_the_gate, &open().await).await;
+    boxed(
+        schedules::a_look_reads_only_the_schedules_that_are_due,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(schedules::each_variant_has_a_schedule_of_its_own(
+    boxed(
+        schedules::each_variant_has_a_schedule_of_its_own,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(mail::settings_and_the_outbox_written_with_a_run_s_end(
+    boxed(
+        mail::settings_and_the_outbox_written_with_a_run_s_end,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(mail::a_follow_mail_has_no_run(&open().await)).await;
-    Box::pin(mail::a_space_with_a_full_outbox_gets_no_more_rows(
+    boxed(mail::a_follow_mail_has_no_run, &open().await).await;
+    boxed(
+        mail::a_space_with_a_full_outbox_gets_no_more_rows,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(mail::hourly_counts_and_the_switch_of_a_user(&open().await)).await;
-    Box::pin(mail::a_variant_has_mail_settings_of_its_own(&open().await)).await;
-    Box::pin(crud::environments(&open().await)).await;
-    Box::pin(integrations::integrations_and_connections(&open().await)).await;
-    Box::pin(integrations::sources_and_removal(&open().await)).await;
-    Box::pin(integrations::following_a_source(&open().await)).await;
-    Box::pin(integrations::attachments_and_grants(&open().await)).await;
-    Box::pin(integrations::what_removes_grants_and_attachments(
+    boxed(mail::hourly_counts_and_the_switch_of_a_user, &open().await).await;
+    boxed(mail::a_variant_has_mail_settings_of_its_own, &open().await).await;
+    boxed(crud::environments, &open().await).await;
+    boxed(integrations::integrations_and_connections, &open().await).await;
+    boxed(integrations::sources_and_removal, &open().await).await;
+    boxed(integrations::following_a_source, &open().await).await;
+    boxed(integrations::attachments_and_grants, &open().await).await;
+    boxed(
+        integrations::what_removes_grants_and_attachments,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(integrations::self_access_and_approval(&open().await)).await;
-    Box::pin(crud::deleting_a_space_with_all_it_owns(&open().await)).await;
-    Box::pin(crud::deleting_a_user(&open().await)).await;
-    Box::pin(backends::backends_and_their_states(&open().await)).await;
-    Box::pin(backends::the_backend_of_a_space_version_run_and_environment(&open().await)).await;
-    Box::pin(backends::assigning_what_has_no_backend(&open().await)).await;
-    Box::pin(backends::one_running_rebuild(&open().await)).await;
-    Box::pin(backends::deleting_what_a_rebuild_names(&open().await)).await;
-    Box::pin(backends::a_move_activates_and_changes_the_backend_at_once(
+    boxed(integrations::self_access_and_approval, &open().await).await;
+    boxed(crud::deleting_a_space_with_all_it_owns, &open().await).await;
+    boxed(crud::deleting_a_user, &open().await).await;
+    boxed(backends::backends_and_their_states, &open().await).await;
+    boxed(
+        backends::the_backend_of_a_space_version_run_and_environment,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(backends::queued_runs_follow_a_move(&open().await)).await;
-    Box::pin(backends::a_rebuild_locks_a_space_as_a_request_does(
+    boxed(backends::assigning_what_has_no_backend, &open().await).await;
+    boxed(backends::one_running_rebuild, &open().await).await;
+    boxed(backends::deleting_what_a_rebuild_names, &open().await).await;
+    boxed(
+        backends::a_move_activates_and_changes_the_backend_at_once,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(backends::ending_a_rebuild_with_its_waiting_spaces(
+    boxed(backends::queued_runs_follow_a_move, &open().await).await;
+    boxed(
+        backends::a_rebuild_locks_a_space_as_a_request_does,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(backends::the_next_rebuild_by_creation_time_and_id(
+    boxed(
+        backends::ending_a_rebuild_with_its_waiting_spaces,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(crud::user_numbers_token_forms_and_sign_in_times(
+    boxed(
+        backends::the_next_rebuild_by_creation_time_and_id,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(host_accounts::several_counts_in_one_step(&open().await)).await;
-    Box::pin(host_accounts::identities_sharing_a_uid_or_a_name(
+    boxed(
+        crud::user_numbers_token_forms_and_sign_in_times,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(concurrency::one_lease_two_holders(&open().await)).await;
-    Box::pin(concurrency::one_row_two_writers(&open().await)).await;
-    Box::pin(concurrency::a_retry_after_a_conflict_succeeds(
+    boxed(host_accounts::several_counts_in_one_step, &open().await).await;
+    boxed(
+        host_accounts::identities_sharing_a_uid_or_a_name,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(concurrency::a_write_repeated_after_an_unknown_outcome(
+    boxed(concurrency::one_lease_two_holders, &open().await).await;
+    boxed(concurrency::one_row_two_writers, &open().await).await;
+    boxed(
+        concurrency::a_retry_after_a_conflict_succeeds,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(concurrency::two_deployments_to_one_space(&open().await)).await;
-    Box::pin(concurrency::one_code_used_twice(&open().await)).await;
-    Box::pin(concurrency::one_alias_claimed_for_many_spaces(
+    boxed(
+        concurrency::a_write_repeated_after_an_unknown_outcome,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(concurrency::aliases_added_at_one_moment_stay_within_the_limit(&open().await)).await;
-    Box::pin(concurrency::a_name_claimed_as_a_space_and_as_an_alias(
+    boxed(concurrency::two_deployments_to_one_space, &open().await).await;
+    boxed(concurrency::one_code_used_twice, &open().await).await;
+    boxed(
+        concurrency::one_alias_claimed_for_many_spaces,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(concurrency::one_device_code_decided_and_polled_by_many(
+    boxed(
+        concurrency::aliases_added_at_one_moment_stay_within_the_limit,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(concurrency::device_codes_started_at_one_moment_stay_within_the_limit(&open().await))
-        .await;
-    Box::pin(concurrency::version_numbers_are_distinct_and_consecutive(
+    boxed(
+        concurrency::a_name_claimed_as_a_space_and_as_an_alias,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(concurrency::users_created_at_once_get_distinct_numbers(
+    boxed(
+        concurrency::one_device_code_decided_and_polled_by_many,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(concurrency::no_failed_sign_in_is_lost(&open().await)).await;
-    Box::pin(concurrency::attempts_at_one_moment_pass_only_while_free(
+    boxed(
+        concurrency::device_codes_started_at_one_moment_stay_within_the_limit,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(concurrency::every_secret_change_raises_the_revision(
+    boxed(
+        concurrency::version_numbers_are_distinct_and_consecutive,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(concurrency::two_schedulers_one_firing(&open().await)).await;
-    Box::pin(concurrency::one_external_name_claimed_by_many(
+    boxed(
+        concurrency::users_created_at_once_get_distinct_numbers,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(concurrency::one_held_bundle_under_many_uploads(
+    boxed(concurrency::no_failed_sign_in_is_lost, &open().await).await;
+    boxed(
+        concurrency::attempts_at_one_moment_pass_only_while_free,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(saml::waiting_requests_and_their_caps(&open().await)).await;
-    Box::pin(saml::refusals_of_a_request_are_counted(&open().await)).await;
-    Box::pin(saml::a_finished_sign_in_is_one_transaction(&open().await)).await;
-    Box::pin(saml::one_request_and_one_assertion_finished_by_many(
+    boxed(
+        concurrency::every_secret_change_raises_the_revision,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(saml::starts_at_one_moment_stay_within_the_caps(
+    boxed(concurrency::two_schedulers_one_firing, &open().await).await;
+    boxed(
+        concurrency::one_external_name_claimed_by_many,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(types::values_come_back_as_written(&open().await)).await;
-    Box::pin(types::every_flag_both_ways(&open().await)).await;
-    Box::pin(types::names_are_ordered_by_bytes(&open().await)).await;
+    boxed(
+        concurrency::one_held_bundle_under_many_uploads,
+        &open().await,
+    )
+    .await;
+    boxed(saml::waiting_requests_and_their_caps, &open().await).await;
+    boxed(saml::refusals_of_a_request_are_counted, &open().await).await;
+    boxed(saml::a_finished_sign_in_is_one_transaction, &open().await).await;
+    boxed(
+        saml::one_request_and_one_assertion_finished_by_many,
+        &open().await,
+    )
+    .await;
+    boxed(
+        saml::starts_at_one_moment_stay_within_the_caps,
+        &open().await,
+    )
+    .await;
+    boxed(types::values_come_back_as_written, &open().await).await;
+    boxed(types::every_flag_both_ways, &open().await).await;
+    boxed(types::names_are_ordered_by_bytes, &open().await).await;
     Box::pin(types::a_text_with_nul(&open().await, expect.nul_in_text)).await;
     Box::pin(types::long_texts_in_indexed_columns(
         &open().await,
         expect.long_indexed_text,
     ))
     .await;
-    Box::pin(mail::the_hubs_hourly_count_under_many_writers(
+    boxed(
+        mail::the_hubs_hourly_count_under_many_writers,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(concurrency::sign_in_failures_for_one_name_and_for_the_hub(
+    boxed(
+        concurrency::sign_in_failures_for_one_name_and_for_the_hub,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(concurrency::a_space_s_foreign_bundles_raced_at_their_limit(
+    boxed(
+        concurrency::a_space_s_foreign_bundles_raced_at_their_limit,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(concurrency::version_numbers_round_after_round(
+    boxed(
+        concurrency::version_numbers_round_after_round,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(races::one_deployment_at_a_time_round_after_round(
+    boxed(
+        races::one_deployment_at_a_time_round_after_round,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(races::a_device_grant_is_given_once_round_after_round(
+    boxed(
+        races::a_device_grant_is_given_once_round_after_round,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(races::device_codes_from_many_networks_stay_within_every_limit(&open().await)).await;
-    Box::pin(races::saml_sign_ins_from_many_networks_stay_within_every_cap(&open().await)).await;
-    Box::pin(races::an_activation_and_a_change_of_settings_at_once(
+    boxed(
+        races::device_codes_from_many_networks_stay_within_every_limit,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(races::a_space_never_serves_an_output_that_is_gone(
+    boxed(
+        races::saml_sign_ins_from_many_networks_stay_within_every_cap,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(races::an_active_version_is_never_deleted(&open().await)).await;
-    Box::pin(crud::a_deleted_version_is_never_made_active(&open().await)).await;
-    Box::pin(runs::a_stale_activation_writes_nothing(&open().await)).await;
-    Box::pin(races::a_purge_and_a_variant_coming_back_at_once(
+    boxed(
+        races::an_activation_and_a_change_of_settings_at_once,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(races::following_and_an_owner_attachment_at_once(
+    boxed(
+        races::a_space_never_serves_an_output_that_is_gone,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(races::a_grant_and_a_detach_or_a_disconnect_at_once(
+    boxed(races::an_active_version_is_never_deleted, &open().await).await;
+    boxed(crud::a_deleted_version_is_never_made_active, &open().await).await;
+    boxed(runs::a_stale_activation_writes_nothing, &open().await).await;
+    boxed(
+        races::a_purge_and_a_variant_coming_back_at_once,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(races::a_delete_and_an_insert_that_refers_to_it(
+    boxed(
+        races::following_and_an_owner_attachment_at_once,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(races::replacements_of_members_at_once(&open().await)).await;
-    Box::pin(races::a_removal_and_a_content_session_at_once(
+    boxed(
+        races::a_grant_and_a_detach_or_a_disconnect_at_once,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(races::a_pruning_and_a_retry_at_once(&open().await)).await;
-    Box::pin(races::a_delete_and_a_deployment_at_once(&open().await)).await;
-    Box::pin(races::mail_settings_written_at_once(&open().await)).await;
-    Box::pin(races::the_gate_of_a_space_s_runs_holds_among_many(
+    boxed(
+        races::a_delete_and_an_insert_that_refers_to_it,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(races::an_activation_and_a_publication_at_once(
+    boxed(races::replacements_of_members_at_once, &open().await).await;
+    boxed(
+        races::a_removal_and_a_content_session_at_once,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(races::one_rebuild_of_many_started_at_once(&open().await)).await;
-    Box::pin(races::backends_recorded_at_once(&open().await)).await;
-    Box::pin(images::container_uids_are_the_lowest_free(&open().await)).await;
-    Box::pin(images::a_deleted_space_s_id_is_held_until_it_is_released(
+    boxed(races::a_pruning_and_a_retry_at_once, &open().await).await;
+    boxed(races::a_delete_and_a_deployment_at_once, &open().await).await;
+    boxed(races::mail_settings_written_at_once, &open().await).await;
+    boxed(
+        races::the_gate_of_a_space_s_runs_holds_among_many,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(images::container_uids_allocated_at_once_are_distinct(
+    boxed(
+        races::an_activation_and_a_publication_at_once,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(images::one_space_allocated_at_once_gets_one_id(
+    boxed(races::one_rebuild_of_many_started_at_once, &open().await).await;
+    boxed(races::backends_recorded_at_once, &open().await).await;
+    boxed(images::container_uids_are_the_lowest_free, &open().await).await;
+    boxed(
+        images::a_deleted_space_s_id_is_held_until_it_is_released,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(images::images_are_recorded_and_counted(&open().await)).await;
-    Box::pin(images::images_gone_and_unused_are_forgotten(&open().await)).await;
-    Box::pin(remains::a_deletion_leaves_its_rows_in_one_step(
+    boxed(
+        images::container_uids_allocated_at_once_are_distinct,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(remains::a_move_writes_and_ends_its_rows_with_its_phase(
+    boxed(
+        images::one_space_allocated_at_once_gets_one_id,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(members::one_member_from_join_to_leave(&open().await)).await;
-    Box::pin(members::a_host_mark_above_the_signed_range(&open().await)).await;
-    Box::pin(members::names_have_a_bound(&open().await)).await;
-    Box::pin(members::draining_and_leaving(&open().await)).await;
-    Box::pin(members::the_succession(&open().await)).await;
-    Box::pin(members::leases_of_members(&open().await)).await;
+    boxed(images::images_are_recorded_and_counted, &open().await).await;
+    boxed(images::images_gone_and_unused_are_forgotten, &open().await).await;
+    boxed(
+        remains::a_deletion_leaves_its_rows_in_one_step,
+        &open().await,
+    )
+    .await;
+    boxed(
+        remains::a_move_writes_and_ends_its_rows_with_its_phase,
+        &open().await,
+    )
+    .await;
+    boxed(members::one_member_from_join_to_leave, &open().await).await;
+    boxed(members::a_host_mark_above_the_signed_range, &open().await).await;
+    boxed(members::names_have_a_bound, &open().await).await;
+    boxed(members::draining_and_leaving, &open().await).await;
+    boxed(members::the_succession, &open().await).await;
+    boxed(members::leases_of_members, &open().await).await;
     if expect.several_members {
-        Box::pin(members::a_cleaning_names_the_deployments_it_failed(
+        boxed(
+            members::a_cleaning_names_the_deployments_it_failed,
             &open().await,
-        ))
+        )
         .await;
-        Box::pin(members::a_member_is_seen_declared_gone_and_cleaned(
+        boxed(
+            members::a_member_is_seen_declared_gone_and_cleaned,
             &open().await,
-        ))
+        )
         .await;
-        Box::pin(members::joining_beside_other_members(&open().await)).await;
+        boxed(members::joining_beside_other_members, &open().await).await;
     } else {
-        Box::pin(members::one_hub_on_its_database(&open().await)).await;
+        boxed(members::one_hub_on_its_database, &open().await).await;
     }
-    Box::pin(placement::a_claim_adds_one(&open().await)).await;
-    Box::pin(placement::the_maximum_and_a_stale_number(&open().await)).await;
-    Box::pin(placement::a_new_number_for_the_same_instances(
+    boxed(placement::a_claim_adds_one, &open().await).await;
+    boxed(placement::the_maximum_and_a_stale_number, &open().await).await;
+    boxed(
+        placement::a_new_number_for_the_same_instances,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(placement::the_minimum(&open().await)).await;
-    Box::pin(placement::the_comparison_subtracts_and_adds_nothing(
+    boxed(placement::the_minimum, &open().await).await;
+    boxed(
+        placement::the_comparison_subtracts_and_adds_nothing,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(placement::a_user_s_own_instance(&open().await)).await;
-    Box::pin(placement::deleting_a_space_removes_its_placement(
+    boxed(placement::a_user_s_own_instance, &open().await).await;
+    boxed(
+        placement::deleting_a_space_removes_its_placement,
         &open().await,
-    ))
+    )
     .await;
-    Box::pin(placement::a_member_that_leaves(&open().await)).await;
-    Box::pin(placement::the_succession_moves_the_places(&open().await)).await;
+    boxed(placement::a_member_that_leaves, &open().await).await;
+    boxed(placement::the_succession_moves_the_places, &open().await).await;
     if expect.several_members {
-        Box::pin(placement::one_of_two_scales_down(&open().await)).await;
-        Box::pin(placement::the_members_share_one_maximum(&open().await)).await;
-        Box::pin(placement::a_draining_member_counts_for_no_minimum(
+        boxed(placement::one_of_two_scales_down, &open().await).await;
+        boxed(placement::the_members_share_one_maximum, &open().await).await;
+        boxed(
+            placement::a_draining_member_counts_for_no_minimum,
             &open().await,
-        ))
+        )
         .await;
-        Box::pin(placement::entries_of_ended_members(&open().await)).await;
+        boxed(placement::entries_of_ended_members, &open().await).await;
     }
 }
 
