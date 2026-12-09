@@ -33,7 +33,7 @@ pub const CREATE_ROUTE: &str = "/auth/account/connect-tokens";
 /// Revoking one token.
 pub const REVOKE_ROUTE: &str = "/auth/account/connect-tokens/{id}/revoke";
 
-const DAY_MS: i64 = 24 * 3600 * 1000;
+pub(super) const DAY_MS: i64 = 24 * 3600 * 1000;
 
 /// The expiries the form offers, in days, where the operator's
 /// `auth.token_max_lifetime` allows them.
@@ -41,12 +41,12 @@ const EXPIRIES: [u32; 3] = [30, 90, 365];
 /// The expiry chosen unless the person chooses another, in days.
 const DEFAULT_EXPIRY: u32 = 90;
 /// The longest label, in bytes, as the Hub's API takes it.
-const MAX_LABEL_BYTES: usize = 200;
+pub(super) const MAX_LABEL_BYTES: usize = 200;
 
 /// The expiries the form offers, in days: those of [`EXPIRIES`] within the
 /// maximum, and the maximum itself (in whole days, at least one) when it
 /// is none of them.
-fn expiries(app: &App) -> Vec<u32> {
+pub(super) fn expiries(app: &App) -> Vec<u32> {
     expiries_within(u128::from(app.config.auth.token_max_lifetime.as_millis()))
 }
 
@@ -72,7 +72,7 @@ fn default_expiry(offered: &[u32]) -> u32 {
         .unwrap_or(DEFAULT_EXPIRY)
 }
 
-fn shown_time(at: i64) -> String {
+pub(super) fn shown_time(at: i64) -> String {
     escape(&openseat_types::api::Timestamp::from_millis(at).to_string())
 }
 

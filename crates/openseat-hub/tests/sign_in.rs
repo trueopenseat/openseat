@@ -2523,3 +2523,135 @@ fn login_fresh_signs_in_again_at_the_provider_for_a_recent_token() {
         form.text()
     );
 }
+
+/// The form of the page that makes a token, for an account that proves
+/// itself at its provider: no password.
+const PROVIDER_TOKEN_FORM: &[(&str, &str)] = &[
+    ("label", "by provider"),
+    ("expires", "30"),
+    ("space", ""),
+    ("read", "on"),
+];
+
+#[test]
+fn an_account_whose_provider_is_not_set_for_it_is_told_to_use_the_command_line_and_is_not_sent_round()
+ {
+    // The default: `fresh_sign_in` is off.
+    let world = World::start();
+    world.idp.person(ada());
+    let mut browser = world.browser();
+    assert_eq!(browser.sign_in("corp", "sub-ada").status, 303);
+    let before = world.idp.discovery_fetches();
+    for _ in 0..3 {
+        let page = browser.get("/auth/account/tokens");
+        assert_eq!(page.status, 200, "{}", page.text());
+        let text = page.text();
+        assert!(text.contains("cannot make a token on this page"), "{text}");
+        assert!(text.contains("<code>openseat login</code>"), "{text}");
+        assert!(text.contains("openseat tokens create"), "{text}");
+        assert!(
+            !text.contains("name=\"password\"")
+                && !text.contains("<form method=\"post\" action=\"/auth/account/tokens\">"),
+            "{text}"
+        );
+        assert!(!text.contains("Sign in again at"), "{text}");
+    }
+    // Nothing started a sign-in at the provider.
+    assert_eq!(world.idp.asked("prompt"), None);
+    assert_eq!(world.idp.discovery_fetches(), before);
+    // A post of the form is refused, with a reason, not redirected.
+    let made = browser.post("/auth/account/tokens", PROVIDER_TOKEN_FORM);
+    assert_eq!(made.status, 403, "{}", made.text());
+    assert!(
+        made.text().contains("openseat tokens create"),
+        "{}",
+        made.text()
+    );
+    // The button that would send the person to the provider leads back to
+    // the page, not to the provider.
+    let again = browser.post("/auth/account/tokens/sign-in-again", &[]);
+    assert_eq!(again.status, 303, "{}", again.text());
+    assert_eq!(again.header("location"), Some("/auth/account/tokens"));
+    assert!(!browser.jar.has("openseat_flow"));
+    // The password page says the account has no password here.
+    let page = browser.get("/auth/account/password");
+    assert_eq!(page.status, 200);
+    assert!(
+        page.text().contains("has no password on this Hub"),
+        "{}",
+        page.text()
+    );
+    assert!(!page.text().contains("name=\"current_password\""));
+    // No token was made.
+    let tokens = world.runtime.block_on(async {
+        let ada = world.app.store.user_by_name("ada").await.unwrap().unwrap();
+        world.app.store.list_tokens(Some(ada.id)).await.unwrap()
+    });
+    assert!(tokens.is_empty(), "{tokens:?}");
+}
+
+#[test]
+fn a_provider_set_for_it_gives_the_proof_of_the_page_within_five_minutes() {
+    let world = World::start_with("", |issuer, secret| {
+        oidc_provider("corp", issuer, secret).replace(
+            "create_accounts = [\"data-team\"]\n",
+            "create_accounts = [\"data-team\"]\nfresh_sign_in = true\n",
+        )
+    });
+    world.idp.person(ada());
+    let mut browser = world.browser();
+    assert_eq!(browser.sign_in("corp", "sub-ada").status, 303);
+    // An ordinary sign-in is no proof: the page offers a sign-in again,
+    // and no password.
+    let page = browser.get("/auth/account/tokens");
+    let text = page.text();
+    assert!(text.contains("Sign in again at Example Corp"), "{text}");
+    assert!(!text.contains("name=\"password\""), "{text}");
+    assert!(!text.contains("name=\"label\""), "{text}");
+    let made = browser.post("/auth/account/tokens", PROVIDER_TOKEN_FORM);
+    assert_eq!(made.status, 403, "{}", made.text());
+
+    // The button leads to a page with a link: no redirect from a form.
+    let start = browser.post("/auth/account/tokens/sign-in-again", &[]);
+    assert_eq!(start.status, 200, "{}", start.text());
+    let text = start.text();
+    let (_, rest) = text.split_once("<a class=\"choice\" href=\"").unwrap();
+    let address = rest.split_once('"').unwrap().0.replace("&amp;", "&");
+    // An old sign-in at the provider grants nothing.
+    world.idp.signed_in_seconds_ago(Some(600));
+    let callback = browser.at_provider(&address, "sub-ada");
+    assert_eq!(world.idp.asked("prompt").as_deref(), Some("login"));
+    assert_eq!(world.idp.asked("max_age").as_deref(), Some("0"));
+    refused(&browser.get(&callback), 403, "auth.forbidden");
+    let made = browser.post("/auth/account/tokens", PROVIDER_TOKEN_FORM);
+    assert_eq!(made.status, 403, "{}", made.text());
+    // One made just now does, and leads back to the page.
+    world.idp.signed_in_seconds_ago(None);
+    let start = browser.post("/auth/account/tokens/sign-in-again", &[]);
+    let text = start.text();
+    let (_, rest) = text.split_once("<a class=\"choice\" href=\"").unwrap();
+    let address = rest.split_once('"').unwrap().0.replace("&amp;", "&");
+    let callback = browser.at_provider(&address, "sub-ada");
+    let back = browser.get(&callback);
+    assert_eq!(back.status, 303, "{}", back.text());
+    assert_eq!(back.header("location"), Some("/auth/account/tokens"));
+    let page = browser.get("/auth/account/tokens");
+    let text = page.text();
+    assert!(text.contains("signed in again at Example Corp"), "{text}");
+    assert!(text.contains("name=\"label\""), "{text}");
+    assert!(!text.contains("name=\"password\""), "{text}");
+    let made = browser.post("/auth/account/tokens", PROVIDER_TOKEN_FORM);
+    assert_eq!(made.status, 201, "{}", made.text());
+    assert!(made.text().contains("class=\"value\""), "{}", made.text());
+
+    // Six minutes later the proof is old: the page asks again.
+    world.clock.0.fetch_add(6 * 60_000, Ordering::Relaxed);
+    let page = browser.get("/auth/account/tokens");
+    assert!(
+        page.text().contains("Sign in again at Example Corp"),
+        "{}",
+        page.text()
+    );
+    let made = browser.post("/auth/account/tokens", PROVIDER_TOKEN_FORM);
+    assert_eq!(made.status, 403, "{}", made.text());
+}
