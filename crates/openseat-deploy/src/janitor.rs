@@ -610,10 +610,11 @@ impl<S: Store + 'static> Janitor<S> {
                 {
                     continue;
                 }
-                if inner.logs.result(*id).is_none()
+                if inner.logs.lacks_result(*id).await
                     && let Ok(log) = inner.logs.open(*id).await
                 {
-                    log.result(ApiState::Failed, Some(ErrorBody::from(error.clone())));
+                    log.result(ApiState::Failed, Some(ErrorBody::from(error.clone())))
+                        .await;
                 }
                 inner.logs.close(*id);
                 deployer.event(

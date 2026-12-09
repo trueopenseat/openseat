@@ -26,9 +26,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 /// The longest line kept; a longer one is cut.
 pub const MAX_LINE_BYTES: usize = 8 * 1024;
@@ -162,24 +163,88 @@ fn decode(line: &str) -> Option<LogRecord> {
     })
 }
 
+/// An event that waits to be written to the file and sent.
+struct Queued {
+    record: LogRecord,
+    /// The event as one line of the file.
+    line: Vec<u8>,
+}
+
 struct LiveState {
     /// Closed by a guarded thread when the log is forgotten.
     file: shared_files::Handle,
-    /// When a write was last not answered by the data directory. For
-    /// [`WRITE_PAUSE`] after it nothing is written to the file, so that
-    /// a deployment whose log stands still is held once, not at each
-    /// line. Followers get every event all the same.
-    unanswered: Option<Instant>,
     next_id: u64,
     lines: u64,
     tail: VecDeque<String>,
-    /// Whether the result was asked for, and whether it was written.
-    finished: Option<bool>,
+    /// Whether the result was asked for: nothing is taken after it.
+    asked: bool,
+    /// The events not yet written, in the order of their ids. Whoever
+    /// writes takes them from the front ([`drain`]).
+    queue: VecDeque<Queued>,
+    /// The bytes of the lines in the queue.
+    queued_bytes: usize,
+    /// Lines that came while the queue was full and were left out.
+    left_out: u64,
+    /// Whether somebody writes what the queue holds now.
+    writing: bool,
+    /// Whether a task was started to write and has not begun.
+    started: bool,
+}
+
+/// How far the writing of a log has come.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Progress {
+    /// The id of the last event that was written or given up, and sent.
+    done: u64,
+    /// Whether the result is in the file and the file was synced, once
+    /// the result was tried.
+    result: Option<bool>,
+    /// The id of the last event that is not in the file: its write
+    /// failed or was not begun. 0 when every event was written.
+    lost: u64,
 }
 
 struct Live {
     state: Mutex<LiveState>,
     tx: broadcast::Sender<LogRecord>,
+    /// Set while a write of this log is in a guarded thread or waits for
+    /// one, also after its caller gave it up (stage 5, C128(3)): no
+    /// other write of the log is begun meanwhile, so that a write that
+    /// the data directory answers late cannot land after a later one.
+    held: Arc<AtomicBool>,
+    progress: watch::Sender<Progress>,
+}
+
+impl Live {
+    fn new(file: File, last_id: u64, lines: u64) -> Arc<Live> {
+        let (tx, _) = broadcast::channel(1024);
+        let (progress, _) = watch::channel(Progress {
+            done: last_id,
+            result: None,
+            lost: 0,
+        });
+        Arc::new(Live {
+            state: Mutex::new(LiveState {
+                file: shared_files::Handle::new(file),
+                next_id: last_id + 1,
+                lines,
+                tail: VecDeque::new(),
+                asked: false,
+                queue: VecDeque::new(),
+                queued_bytes: 0,
+                left_out: 0,
+                writing: false,
+                started: false,
+            }),
+            tx,
+            held: Arc::new(AtomicBool::new(false)),
+            progress,
+        })
+    }
+
+    fn state(&self) -> MutexGuard<'_, LiveState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// The logs of all deployments.
@@ -189,6 +254,9 @@ pub struct DeployLogs {
     /// The deployments whose end this process tried to write and whose
     /// log did not take the result (stage 5, C122(2)).
     unended: Mutex<HashSet<DeploymentId>>,
+    /// The deployments whose log's end is answered as not read. For
+    /// tests ([`DeployLogs::fail_reads_of_end`]).
+    unread: Mutex<HashSet<DeploymentId>>,
 }
 
 impl DeployLogs {
@@ -197,7 +265,39 @@ impl DeployLogs {
             dir: layout.deployment_logs(),
             live: Mutex::new(HashMap::new()),
             unended: Mutex::new(HashSet::new()),
+            unread: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// Makes every read of the end of a deployment's log answer as a
+    /// data directory that does not answer does, or stops that. For
+    /// tests.
+    #[doc(hidden)]
+    pub fn fail_reads_of_end(&self, deployment: DeploymentId, fail: bool) {
+        let mut unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
+        if fail {
+            unread.insert(deployment);
+        } else {
+            unread.remove(&deployment);
+        }
+    }
+
+    /// How the log of a deployment ends (stage 5, C128(3)). Only the
+    /// end of the file is read, in a guarded call that is awaited.
+    pub(crate) async fn end(&self, deployment: DeploymentId) -> LogEnd {
+        self.settle(deployment).await;
+        if self
+            .unread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&deployment)
+        {
+            return LogEnd::NotRead;
+        }
+        let path = self.path(deployment);
+        shared_files::call(move || try_read_tail(&path, 1))
+            .await
+            .map_or(LogEnd::NotRead, |tail| end_from(&tail))
     }
 
     /// Notes that the end of a deployment was tried by this process and
@@ -222,19 +322,7 @@ impl DeployLogs {
     /// stands for a full file system.
     #[doc(hidden)]
     pub fn open_on(&self, deployment: DeploymentId, file: File) {
-        let (tx, _) = broadcast::channel(1024);
-        let live = Arc::new(Live {
-            state: Mutex::new(LiveState {
-                file: shared_files::Handle::new(file),
-                unanswered: None,
-                next_id: 1,
-                lines: 0,
-                tail: VecDeque::new(),
-                finished: None,
-            }),
-            tx,
-        });
-        self.lives().insert(deployment, live);
+        self.lives().insert(deployment, Live::new(file, 0, 0));
     }
 
     /// The file of a deployment's log.
@@ -267,32 +355,64 @@ impl DeployLogs {
             shared_files::long(move || Ok(reopen(&dir, &path)))
                 .await
                 .map_err(|e| io_error("cannot open the deployment log", &e))??;
-        let (tx, _) = broadcast::channel(1024);
-        let live = Arc::new(Live {
-            state: Mutex::new(LiveState {
-                file: shared_files::Handle::new(file),
-                unanswered: None,
-                next_id: last_id + 1,
-                lines,
-                tail: VecDeque::new(),
-                finished: None,
-            }),
-            tx,
-        });
+        let live = Live::new(file, last_id, lines);
         // Another caller may have opened it while the file was read: the
         // first one is kept.
         let live = Arc::clone(self.lives().entry(deployment).or_insert(live));
         Ok(DeployLog { live })
     }
 
-    /// Forgets a finished deployment's writer. Its file stays.
+    /// Forgets a finished deployment's writer. Its file stays. What the
+    /// writer was given is written first; after the result, which is
+    /// awaited, that is nothing.
     pub fn close(&self, deployment: DeploymentId) {
+        self.settle_blocking(deployment);
         self.lives().remove(&deployment);
     }
 
+    /// The writer of a deployment whose log is open, and the id of the
+    /// last event it was given.
+    fn given(&self, deployment: DeploymentId) -> Option<(Arc<Live>, u64)> {
+        let live = Arc::clone(self.lives().get(&deployment)?);
+        let last = live.state().next_id - 1;
+        Some((live, last))
+    }
+
+    /// Waits until what the deployment's writer was given so far is in
+    /// the file, or was given up: a reader sees what was logged before
+    /// it asked. Not for a task: it waits in the caller's thread.
+    fn settle_blocking(&self, deployment: DeploymentId) {
+        let Some((live, last)) = self.given(deployment) else {
+            return;
+        };
+        let began = Instant::now();
+        while live.progress.borrow().done < last && began.elapsed() < SETTLE_LIMIT {
+            // Nobody writes: this thread does.
+            drain_blocking(&live);
+            if live.progress.borrow().done < last {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    /// [`DeployLogs::settle_blocking`] for a task: awaited.
+    async fn settle(&self, deployment: DeploymentId) {
+        let Some((live, last)) = self.given(deployment) else {
+            return;
+        };
+        let mut progress = live.progress.subscribe();
+        let _ = tokio::time::timeout(
+            SETTLE_LIMIT,
+            progress.wait_for(|progress| progress.done >= last),
+        )
+        .await;
+    }
+
     /// The events with an id greater than `after` that exist now. All of
-    /// them: for tests and short logs; the API reads in pages.
+    /// them: for tests and short logs; the API reads in pages. Not for
+    /// a task: it waits in the caller's thread.
     pub fn read(&self, deployment: DeploymentId, after: u64) -> Vec<LogRecord> {
+        self.settle_blocking(deployment);
         let path = self.path(deployment);
         guarded(move || read_file(&path, after)).unwrap_or_default()
     }
@@ -300,13 +420,14 @@ impl DeployLogs {
     /// As [`DeployLogs::read`], up to the event at which the events read
     /// reach `max_bytes` as the file stores them. A reader that wants the
     /// rest asks again after the last id it got; an empty answer is the
-    /// end of what exists now.
+    /// end of what exists now. Not for a task.
     pub fn read_bounded(
         &self,
         deployment: DeploymentId,
         after: u64,
         max_bytes: usize,
     ) -> Vec<LogRecord> {
+        self.settle_blocking(deployment);
         let path = self.path(deployment);
         guarded(move || read_file_bounded(&path, after, max_bytes)).unwrap_or_default()
     }
@@ -320,19 +441,35 @@ impl DeployLogs {
         after: u64,
         max_bytes: usize,
     ) -> Result<Vec<LogRecord>> {
+        self.settle(deployment).await;
         read_page(self.path(deployment), after, max_bytes).await
     }
 
     /// At most the last `n` events, read from the end of the file, so that
-    /// a long log is not read whole.
+    /// a long log is not read whole. Not for a task: it waits in the
+    /// caller's thread; a task awaits [`DeployLogs::tail_of`].
     pub fn tail(&self, deployment: DeploymentId, n: usize) -> Vec<LogRecord> {
+        self.settle_blocking(deployment);
         let path = self.path(deployment);
         guarded(move || read_tail(&path, n)).unwrap_or_default()
     }
 
+    /// [`DeployLogs::tail`] for a task (stage 5, C128(4)): the guarded
+    /// call is awaited, and no thread of the runtime waits for it.
+    /// `None` when the data directory did not answer or the file could
+    /// not be read: that is not a log without events.
+    pub async fn tail_of(&self, deployment: DeploymentId, n: usize) -> Option<Vec<LogRecord>> {
+        self.settle(deployment).await;
+        let path = self.path(deployment);
+        shared_files::call(move || try_read_tail(&path, n))
+            .await
+            .ok()
+    }
+
     /// The error of a deployment that has ended, as its log records it:
     /// its last event, since nothing is written after the result. Only the
-    /// end of the file is read.
+    /// end of the file is read. Not for a task; a task awaits
+    /// [`DeployLogs::result_of`].
     pub fn result(&self, deployment: DeploymentId) -> Option<ResultEvent> {
         self.tail(deployment, 1)
             .into_iter()
@@ -340,6 +477,26 @@ impl DeployLogs {
                 DeploymentLogEvent::Result(result) => Some(result),
                 _ => None,
             })
+    }
+
+    /// [`DeployLogs::result`] for a task: awaited.
+    pub async fn result_of(&self, deployment: DeploymentId) -> Option<ResultEvent> {
+        self.tail_of(deployment, 1)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .find_map(|record| match record.event {
+                DeploymentLogEvent::Result(result) => Some(result),
+                _ => None,
+            })
+    }
+
+    /// Whether the log of a deployment was read and does not end with
+    /// its result (stage 5, C128(3)). `false` also when the data
+    /// directory did not answer or the file could not be read: nobody
+    /// writes an end on that, since the log may hold one. Awaited.
+    pub async fn lacks_result(&self, deployment: DeploymentId) -> bool {
+        matches!(self.end(deployment).await, LogEnd::Open | LogEnd::Begun)
     }
 
     /// The events with an id greater than `after`, then, while the
@@ -376,9 +533,20 @@ impl DeployLogs {
     }
 }
 
-/// How long nothing is written to a log's file after a write that the
-/// data directory did not answer.
-const WRITE_PAUSE: Duration = Duration::from_secs(10);
+/// The most bytes of lines that wait to be written to one log. A line
+/// that comes while more wait is left out, and the log says how many
+/// were.
+const QUEUE_BYTES: usize = 8 * 1024 * 1024;
+
+/// The most bytes one write of a log holds.
+const WRITE_BYTES: usize = 1024 * 1024;
+
+/// How long a reader waits for what was logged before it asked.
+const SETTLE_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long the result waits for a write of its log that was given up
+/// and has not returned, where the pool has no limit of its own.
+const RESULT_WAIT: Duration = Duration::from_secs(5);
 
 /// One guarded call of code that is not a task (C74): `read` is a
 /// bounded read of a log. `None` when the data directory does not
@@ -659,15 +827,25 @@ pub(crate) enum LogEnd {
     Result,
     /// The last record is the line [`END_BEGUN`].
     Begun,
-    /// Anything else: also a log that is not there or cannot be read.
+    /// Anything else: also a log that is not there.
     Open,
+    /// The end was not read (stage 5, C128(3)): the data directory did
+    /// not answer, or the file is there and could not be read. The log
+    /// may end with its result, so nothing is written on this answer.
+    NotRead,
 }
 
-/// How the log at `path` ends. Only the end of the file is read.
-/// Blocking work.
-pub(crate) fn end_of(path: &Path) -> LogEnd {
-    let path = path.to_owned();
-    let tail = guarded(move || read_tail(&path, 1)).unwrap_or_default();
+/// [`read_tail`], with an error where the file is there and cannot be
+/// opened. A file that is not there has no events. Blocking work.
+fn try_read_tail(path: &Path, n: usize) -> std::io::Result<Vec<LogRecord>> {
+    match File::open(path) {
+        Ok(_) => Ok(read_tail(path, n)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+fn end_from(tail: &[LogRecord]) -> LogEnd {
     match tail.last().map(|record| &record.event) {
         Some(DeploymentLogEvent::Result(_)) => LogEnd::Result,
         Some(DeploymentLogEvent::Line(line))
@@ -676,6 +854,16 @@ pub(crate) fn end_of(path: &Path) -> LogEnd {
             LogEnd::Begun
         }
         _ => LogEnd::Open,
+    }
+}
+
+/// How the log at `path` ends. Only the end of the file is read.
+/// Blocking work, not for a task.
+pub(crate) fn end_of(path: &Path) -> LogEnd {
+    let path = path.to_owned();
+    match shared_files::call_blocking(move || try_read_tail(&path, 1)) {
+        Ok(tail) => end_from(&tail),
+        Err(_) => LogEnd::NotRead,
     }
 }
 
@@ -702,13 +890,172 @@ pub struct DeployLog {
     live: Arc<Live>,
 }
 
+/// Clears the mark of a log's write when the write returns, or is
+/// dropped without having run.
+struct Held(Arc<AtomicBool>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// What one write of a log takes from its queue.
+struct Batch {
+    events: Vec<Queued>,
+    file: shared_files::Handle,
+    /// The batch is the result alone: it is synced, and it waits for a
+    /// write that was given up.
+    result: bool,
+}
+
+/// Takes the next events to write, if nobody writes now. The result is
+/// written alone.
+fn take_batch(live: &Live, begins: bool) -> Option<Batch> {
+    let mut state = live.state();
+    if begins {
+        state.started = false;
+    }
+    if state.writing {
+        return None;
+    }
+    let mut events = Vec::new();
+    let mut bytes = 0;
+    let mut result = false;
+    while let Some(next) = state.queue.front() {
+        let is_result = matches!(next.record.event, DeploymentLogEvent::Result(_));
+        if !events.is_empty() && (is_result || bytes + next.line.len() > WRITE_BYTES) {
+            break;
+        }
+        let Some(next) = state.queue.pop_front() else {
+            break;
+        };
+        bytes += next.line.len();
+        state.queued_bytes = state.queued_bytes.saturating_sub(next.line.len());
+        events.push(next);
+        if is_result {
+            result = true;
+            break;
+        }
+    }
+    if events.is_empty() {
+        return None;
+    }
+    state.writing = true;
+    Some(Batch {
+        events,
+        file: state.file.clone(),
+        result,
+    })
+}
+
+/// The guarded work of one write: the lines, and for the result the
+/// sync. It carries the log's mark, which is cleared when the work
+/// returns, however late.
+fn write_work(live: &Live, batch: &Batch) -> impl FnOnce() -> std::io::Result<()> + Send + 'static {
+    live.held.store(true, Ordering::SeqCst);
+    let held = Held(Arc::clone(&live.held));
+    let file = batch.file.clone();
+    let sync = batch.result;
+    let mut bytes = Vec::new();
+    for event in &batch.events {
+        bytes.extend_from_slice(&event.line);
+    }
+    move || {
+        let _held = held;
+        let mut file = file.file();
+        file.write_all(&bytes)?;
+        if sync {
+            file.sync_all()?;
+        }
+        Ok(())
+    }
+}
+
+/// Sends the events of a write and says how far the log has come. In
+/// the order of the ids: under the log's lock.
+fn end_batch(live: &Live, batch: Batch, written: bool) {
+    let mut state = live.state();
+    state.writing = false;
+    let mut done = live.progress.borrow().done;
+    let mut result = None;
+    let mut lost = 0;
+    for event in batch.events {
+        done = done.max(event.record.id);
+        if !written {
+            lost = lost.max(event.record.id);
+        }
+        if matches!(event.record.event, DeploymentLogEvent::Result(_)) {
+            result = Some(written);
+        }
+        let _ = live.tx.send(event.record);
+    }
+    live.progress.send_modify(|progress| {
+        progress.done = done;
+        progress.lost = progress.lost.max(lost);
+        if result.is_some() {
+            progress.result = result;
+        }
+    });
+}
+
+/// How long the result waits for a write that was given up.
+fn result_wait() -> Duration {
+    openseat_types::shared::pool()
+        .limit()
+        .unwrap_or(RESULT_WAIT)
+}
+
+/// Writes what the queue of a log holds, a write at a time, until it is
+/// empty: the task of a log (stage 5, C128(4)). Each write is one
+/// guarded call that is awaited, so no thread of the runtime waits on
+/// the data directory, and the log's lock is not held meanwhile.
+///
+/// A write that the directory does not answer is given up after the
+/// limit of one call. While it has not returned, nothing else is
+/// written to the file (C128(3)): the events go to the followers only.
+/// The result waits for it, at most the limit of one call more; a
+/// result that still cannot be begun is not written, and the next start
+/// writes the end.
+async fn drain(live: Arc<Live>) {
+    let mut begins = true;
+    while let Some(batch) = take_batch(&live, begins) {
+        begins = false;
+        if batch.result {
+            let began = Instant::now();
+            while live.held.load(Ordering::SeqCst) && began.elapsed() < result_wait() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        let written = !live.held.load(Ordering::SeqCst)
+            && shared_files::call(write_work(&live, &batch)).await.is_ok();
+        end_batch(&live, batch, written);
+    }
+}
+
+/// [`drain`] in the caller's thread, for code that is not a task.
+fn drain_blocking(live: &Arc<Live>) {
+    while let Some(batch) = take_batch(live, false) {
+        if batch.result {
+            let began = Instant::now();
+            while live.held.load(Ordering::SeqCst) && began.elapsed() < result_wait() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let written = !live.held.load(Ordering::SeqCst)
+            && shared_files::call_blocking(write_work(live, &batch)).is_ok();
+        end_batch(live, batch, written);
+    }
+}
+
 impl DeployLog {
     fn state(&self) -> MutexGuard<'_, LiveState> {
-        self.live.state.lock().unwrap_or_else(|e| e.into_inner())
+        self.live.state()
     }
 
-    /// Whether the event was written to the file.
-    fn write(&self, state: &mut LiveState, event: DeploymentLogEvent) -> bool {
+    /// Gives the event its id and puts it in the queue. The caller
+    /// calls [`DeployLog::pump`] once the log's lock is released.
+    fn write(&self, state: &mut LiveState, event: DeploymentLogEvent) {
         let frame = event.to_frame();
         let stored = Stored {
             id: state.next_id,
@@ -716,58 +1063,67 @@ impl DeployLog {
             data: serde_json::from_str(&frame.data).unwrap_or(serde_json::Value::Null),
         };
         // A log that cannot be written must not stop the deployment.
-        // One guarded call for a line (C74). The log's own lock is held
-        // meanwhile, which keeps the lines in the order of their ids;
-        // a write that the data directory does not answer is given up
-        // after the limit of one call, and the file is left alone for a
-        // while.
-        let mut written = false;
-        if let Ok(mut line) = serde_json::to_vec(&stored)
-            && state
-                .unanswered
-                .is_none_or(|at| at.elapsed() >= WRITE_PAUSE)
-        {
+        let mut line = serde_json::to_vec(&stored).unwrap_or_default();
+        if !line.is_empty() {
             line.push(b'\n');
-            let file = state.file.clone();
-            let answer = shared_files::call_blocking(move || {
-                let mut file = file.file();
-                file.write_all(&line)
-            });
-            written = answer.is_ok();
-            state.unanswered = answer
-                .err()
-                .filter(shared_files::is_stuck)
-                .map(|_| Instant::now());
         }
         let record = LogRecord {
             id: state.next_id,
             event,
         };
         state.next_id += 1;
-        let _ = self.live.tx.send(record);
-        written
+        state.queued_bytes += line.len();
+        state.queue.push_back(Queued { record, line });
+    }
+
+    /// Sees that what the queue holds is written: by the log's task,
+    /// started here if none runs, or, where no runtime is, in this
+    /// thread. Never with the log's lock held.
+    fn pump(&self) {
+        {
+            let mut state = self.state();
+            if state.queue.is_empty() || state.writing || state.started {
+                return;
+            }
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                state.started = true;
+                runtime.spawn(drain(Arc::clone(&self.live)));
+                return;
+            }
+        }
+        drain_blocking(&self.live);
     }
 
     /// A phase began, succeeded or failed.
     pub fn phase(&self, name: Phase, status: PhaseStatus, duration_ms: Option<u64>) {
-        let mut state = self.state();
-        if state.finished.is_some() {
-            return;
+        {
+            let mut state = self.state();
+            if state.asked {
+                return;
+            }
+            self.write(
+                &mut state,
+                DeploymentLogEvent::Phase(PhaseEvent {
+                    name,
+                    status,
+                    duration_ms,
+                }),
+            );
         }
-        self.write(
-            &mut state,
-            DeploymentLogEvent::Phase(PhaseEvent {
-                name,
-                status,
-                duration_ms,
-            }),
-        );
+        self.pump();
     }
 
     /// One line of output. A line break ends the line; a long line is cut.
+    /// The line is written by the log's task: the caller does not wait
+    /// for the file.
     pub fn line(&self, stream: LogStream, text: &str) {
+        self.lines_of(stream, text);
+        self.pump();
+    }
+
+    fn lines_of(&self, stream: LogStream, text: &str) {
         let mut state = self.state();
-        if state.finished.is_some() {
+        if state.asked {
             return;
         }
         let text = text.strip_suffix('\n').unwrap_or(text);
@@ -785,6 +1141,26 @@ impl DeployLog {
                     );
                 }
                 return;
+            }
+            if state.queued_bytes > QUEUE_BYTES {
+                // The file takes the lines slower than they come: this
+                // one is left out, rather than held in memory or waited
+                // for.
+                state.left_out += 1;
+                continue;
+            }
+            if state.left_out > 0 {
+                let left_out = std::mem::take(&mut state.left_out);
+                self.write(
+                    &mut state,
+                    DeploymentLogEvent::Line(LineEvent {
+                        stream: LogStream::Hub,
+                        text: format!(
+                            "{left_out} lines are left out here: the log could not be written \
+                             as fast as they came"
+                        ),
+                    }),
+                );
             }
             let mut end = text.len().min(MAX_LINE_BYTES);
             while !text.is_char_boundary(end) {
@@ -813,6 +1189,25 @@ impl DeployLog {
         self.line(LogStream::Hub, text);
     }
 
+    /// [`DeployLog::hub`], awaited until the line is in the file:
+    /// whether it is. For a line that must be in the log before what
+    /// follows it is done, as the line that begins an end (C122(1)).
+    pub async fn hub_written(&self, text: &str) -> bool {
+        let mut progress = self.live.progress.subscribe();
+        let first = self.state().next_id;
+        self.lines_of(LogStream::Hub, text);
+        let last = self.state().next_id - 1;
+        self.pump();
+        if last < first {
+            // Not taken: the result was asked for.
+            return false;
+        }
+        progress
+            .wait_for(|progress| progress.done >= last)
+            .await
+            .is_ok_and(|progress| progress.lost < first)
+    }
+
     /// The latest lines of output that are not the Hub's own, and forgets
     /// them: each phase's error carries the output of that phase.
     pub fn take_tail(&self) -> Vec<String> {
@@ -824,20 +1219,30 @@ impl DeployLog {
     /// that could not be written is no result, and whoever asks the log
     /// later finds none. A second call writes nothing and answers what
     /// the first did.
-    pub fn result(&self, state: DeploymentState, error: Option<ErrorBody>) -> bool {
-        let mut live = self.state();
-        if let Some(written) = live.finished {
-            return written;
+    ///
+    /// The result is always tried (C128(3)): it waits its turn behind
+    /// the events given before it, and for a write of this log that was
+    /// given up and has not returned, at most the limit of one call.
+    /// Awaited: no thread of the runtime waits on the data directory.
+    pub async fn result(&self, state: DeploymentState, error: Option<ErrorBody>) -> bool {
+        let mut progress = self.live.progress.subscribe();
+        {
+            let mut live = self.state();
+            if !live.asked {
+                live.asked = true;
+                self.write(
+                    &mut live,
+                    DeploymentLogEvent::Result(ResultEvent { state, error }),
+                );
+            }
         }
-        let written = self.write(
-            &mut live,
-            DeploymentLogEvent::Result(ResultEvent { state, error }),
-        ) && {
-            let file = live.file.clone();
-            shared_files::call_blocking(move || file.file().sync_all()).is_ok()
-        };
-        live.finished = Some(written);
-        written
+        self.pump();
+        progress
+            .wait_for(|progress| progress.result.is_some())
+            .await
+            .ok()
+            .and_then(|progress| progress.result)
+            .unwrap_or(false)
     }
 }
 
@@ -1010,7 +1415,7 @@ mod tests {
         let log = logs.open(id).await.unwrap();
         log.phase(Phase::Plan, PhaseStatus::Started, None);
         log.line(LogStream::Stdout, "first\nsecond\r\n");
-        log.result(DeploymentState::Succeeded, None);
+        log.result(DeploymentState::Succeeded, None).await;
         let all = logs.read(id, 0);
         assert_eq!(
             all.iter().map(|r| r.id).collect::<Vec<_>>(),
@@ -1036,7 +1441,7 @@ mod tests {
         }
         drop(first);
         log.hub("line 5");
-        log.result(DeploymentState::Succeeded, None);
+        log.result(DeploymentState::Succeeded, None).await;
         let rest = logs.follow(id, seen).collect().await.unwrap();
         assert_eq!(texts(&rest), vec!["line 3", "line 4", "line 5"]);
         assert_eq!(rest.first().unwrap().id, seen + 1);
@@ -1059,7 +1464,7 @@ mod tests {
         let error = ErrorBody::from(Error::new(ErrorCode::RestoreTimeout, "too slow"))
             .phase(Phase::Restore)
             .log_tail(log.take_tail());
-        log.result(DeploymentState::Failed, Some(error));
+        log.result(DeploymentState::Failed, Some(error)).await;
         log.hub("after the result is not written");
         let all = reading.await.unwrap().unwrap();
         assert_eq!(texts(&all), vec!["before", "during"]);
@@ -1079,7 +1484,7 @@ mod tests {
         let id = DeploymentId::new();
         let log = logs.open(id).await.unwrap();
         log.hub("only");
-        log.result(DeploymentState::Cancelled, None);
+        log.result(DeploymentState::Cancelled, None).await;
         logs.close(id);
         drop(log);
         let all = logs.follow(id, 0).collect().await.unwrap();
@@ -1142,7 +1547,7 @@ mod tests {
         for n in 0..1000 {
             log.hub(&format!("line {n} {}", "x".repeat(100)));
         }
-        log.result(DeploymentState::Succeeded, None);
+        log.result(DeploymentState::Succeeded, None).await;
         let all = logs.read(id, 0);
         let mut got = Vec::new();
         let mut after = 0;
@@ -1161,6 +1566,11 @@ mod tests {
         let log = logs.open(id).await.unwrap();
         for i in 0..n {
             log.line(LogStream::Stdout, &format!("line {i} {}", "y".repeat(200)));
+            if i % 1000 == 999 {
+                // The log's task writes while the source of the lines
+                // waits, as a process's output does.
+                logs.settle(id).await;
+            }
         }
         log
     }
@@ -1191,7 +1601,7 @@ mod tests {
         let (_dir, logs) = logs();
         let id = DeploymentId::new();
         let log = long_log(&logs, id, 50_000).await;
-        log.result(DeploymentState::Succeeded, None);
+        log.result(DeploymentState::Succeeded, None).await;
         let started = std::time::Instant::now();
         DECODED.with(|n| n.set(0));
         let mut got = Vec::new();
@@ -1264,11 +1674,12 @@ mod tests {
         // first, so that it also falls behind the channel.
         let writer = {
             let log = log.clone();
+            let runtime = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
                 for i in 0..5000 {
                     log.hub(&format!("live {i}"));
                 }
-                log.result(DeploymentState::Succeeded, None);
+                runtime.block_on(log.result(DeploymentState::Succeeded, None));
             })
         };
         let mut got = Vec::new();
@@ -1293,6 +1704,8 @@ mod tests {
         let id = DeploymentId::new();
         let log = logs.open(id).await.unwrap();
         log.hub("one");
+        // Written and sent before the follower begins.
+        logs.settle(id).await;
         let mut follower = logs.follow(id, 0);
         assert_eq!(follower.next().await.unwrap().unwrap().id, 1);
         // The file is read to its end; what follows comes by the channel.
@@ -1305,7 +1718,7 @@ mod tests {
         assert_eq!(rx.recv().await.unwrap().id, 2);
         assert_eq!(follower.next().await.unwrap().unwrap().id, 2);
         assert_eq!(follower.next().await.unwrap().unwrap().id, 3);
-        log.result(DeploymentState::Succeeded, None);
+        log.result(DeploymentState::Succeeded, None).await;
         assert_eq!(follower.next().await.unwrap().unwrap().id, 4);
         assert!(follower.next().await.is_none());
     }
@@ -1341,7 +1754,7 @@ mod tests {
         std::fs::write(&path, &text).unwrap();
         let log = logs.open(id).await.unwrap();
         log.hub("two");
-        log.result(DeploymentState::Succeeded, None);
+        log.result(DeploymentState::Succeeded, None).await;
         let all = logs.read(id, 0);
         assert_eq!(texts(&all), vec!["one", "two"]);
         assert_eq!(all.iter().map(|r| r.id).collect::<Vec<_>>(), vec![1, 2, 3]);
@@ -1381,16 +1794,16 @@ mod tests {
         let (_dir, logs) = logs();
         let whole = DeploymentId::new();
         let log = logs.open(whole).await.unwrap();
-        assert!(log.result(DeploymentState::Succeeded, None));
-        assert!(log.result(DeploymentState::Succeeded, None));
+        assert!(log.result(DeploymentState::Succeeded, None).await);
+        assert!(log.result(DeploymentState::Succeeded, None).await);
         assert_eq!(end_of(&logs.path(whole)), LogEnd::Result);
 
         let full = DeploymentId::new();
         let file = OpenOptions::new().append(true).open("/dev/full").unwrap();
         logs.open_on(full, file);
         let log = logs.open(full).await.unwrap();
-        assert!(!log.result(DeploymentState::Succeeded, None));
-        assert!(!log.result(DeploymentState::Succeeded, None));
+        assert!(!log.result(DeploymentState::Succeeded, None).await);
+        assert!(!log.result(DeploymentState::Succeeded, None).await);
         assert_eq!(end_of(&logs.path(full)), LogEnd::Open);
     }
 
@@ -1403,11 +1816,20 @@ mod tests {
         let log = logs.open(id).await.unwrap();
         assert_eq!(end_of(&logs.path(id)), LogEnd::Open);
         log.hub(END_BEGUN);
+        assert_eq!(logs.end(id).await, LogEnd::Begun);
         assert_eq!(end_of(&logs.path(id)), LogEnd::Begun);
         log.line(LogStream::Stdout, END_BEGUN);
-        assert_eq!(end_of(&logs.path(id)), LogEnd::Open, "not the Hub's line");
+        assert_eq!(logs.end(id).await, LogEnd::Open, "not the Hub's line");
         log.hub(END_BEGUN);
         log.hub("more");
+        assert_eq!(logs.end(id).await, LogEnd::Open);
         assert_eq!(end_of(&logs.path(id)), LogEnd::Open);
+        // [C128(3)] An end that was not read is neither: the log may
+        // hold a result.
+        logs.fail_reads_of_end(id, true);
+        assert_eq!(logs.end(id).await, LogEnd::NotRead);
+        assert!(!logs.lacks_result(id).await);
+        logs.fail_reads_of_end(id, false);
+        assert!(logs.lacks_result(id).await);
     }
 }
