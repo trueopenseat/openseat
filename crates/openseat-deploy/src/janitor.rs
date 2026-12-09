@@ -145,11 +145,11 @@ pub type OwnClock = Arc<dyn Fn() -> Duration + Send + Sync>;
 /// A member that was succeeded, or that left with nothing running, left
 /// nothing to wait for.
 pub fn counted(member: &Member) -> bool {
-    match (member.state, member.ended_why) {
-        (MemberState::Gone, Some(EndedWhy::Silent)) => true,
-        (MemberState::Left, Some(EndedWhy::StoppedRunning)) => true,
-        _ => false,
-    }
+    matches!(
+        (member.state, member.ended_why),
+        (MemberState::Gone, Some(EndedWhy::Silent))
+            | (MemberState::Left, Some(EndedWhy::StoppedRunning))
+    )
 }
 
 /// Per ended member, when this holder of the lease first saw it ended,

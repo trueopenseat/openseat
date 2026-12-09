@@ -186,7 +186,10 @@ async fn init_admin(config: ConfigArg, username: &str, email: Option<&str>) -> R
     // The database belongs to one process. A running Hub holds it, and
     // this refuses at once (C44).
     let app = startup::build_for_command(config).await.map_err(|e| {
-        format!("{e}\nRun `init-admin` while the Hub service is stopped, then start it.")
+        format!(
+            "{e}\nRun `init-admin` while the Hub service is stopped on every node of this \
+             database, then start the Hubs."
+        )
     })?;
     let made = app.auth.init_admin(username, email).await;
     app.events.flush().await;

@@ -228,10 +228,11 @@ async fn to_postgres(from: &HubConfig, to: &HubConfig, seams: &Seams) -> Result<
     };
     let hub_store = HubStore::from(target.clone());
     // No wait for another holder; a stalled writer is waited for (C59(8)).
-    let hold = match database::take(
+    let hold = match database::take_alone(
         &hub_store,
         &database::holder(HOLDER),
         std::time::Duration::ZERO,
+        &to.cluster,
     )
     .await
     {
@@ -240,7 +241,7 @@ async fn to_postgres(from: &HubConfig, to: &HubConfig, seams: &Seams) -> Result<
             let _ = export.finish().await;
             target.close().await;
             return Err(format!(
-                "{why}. The copy goes into a database no Hub uses: stop the Hub on it"
+                "{why}. The copy goes into a database no Hub uses: stop the Hub on every node of it"
             ));
         }
     };
@@ -571,10 +572,11 @@ async fn to_sqlite(from: &HubConfig, to: &HubConfig, seams: &Seams) -> Result<St
         }
     };
     let hub_store = HubStore::from(source.clone());
-    let hold = match database::take(
+    let hold = match database::take_alone(
         &hub_store,
         &database::holder(HOLDER),
         std::time::Duration::ZERO,
+        &from.cluster,
     )
     .await
     {
@@ -583,7 +585,7 @@ async fn to_sqlite(from: &HubConfig, to: &HubConfig, seams: &Seams) -> Result<St
             source.close().await;
             target.release();
             return Err(format!(
-                "{why}. The copy back reads a database no Hub uses: stop the Hub on it"
+                "{why}. The copy back reads a database no Hub uses: stop the Hub on every node of it"
             ));
         }
     };

@@ -27,7 +27,8 @@ use openseat_types::event::Event;
 use serde_json::json;
 
 /// The offline commands' note for a database that a running Hub holds.
-const STOP_FIRST: &str = "Run it while the Hub service is stopped, then start the Hub.";
+const STOP_FIRST: &str =
+    "Run it while the Hub service is stopped on every node of this database, then start the Hubs.";
 
 /// Records the configured backends, as (name, kind), and puts right what
 /// the database records about them, before anything else of the Hub

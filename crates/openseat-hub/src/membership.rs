@@ -63,8 +63,10 @@ pub const NAME_WAIT: Duration = Duration::from_secs(45);
 /// How long a node that rejoins keeps asking a database that does not
 /// answer.
 const REJOIN_PATIENCE: Duration = Duration::from_secs(3600);
-/// How many heartbeats the rule of the janitor looks back on.
-pub const BEATS_REMEMBERED: usize = 6;
+/// The fewest heartbeats the rule of the janitor looks back on. It looks
+/// back on as many as cover `cluster.node_timeout`
+/// ([`openseat_deploy::janitor::beats_needed`], C118(1)).
+pub const BEATS_REMEMBERED: usize = openseat_deploy::janitor::FEWEST_BEATS;
 
 /// Whether this build joins with the rule "alone" (C90): every build but
 /// one made with the feature `cluster-preview`, which only the tests and
@@ -73,10 +75,9 @@ pub const ALONE: bool = !cfg!(feature = "cluster-preview");
 
 /// The wait of §4 for a run grace: after it, what a node that went silent
 /// ran has been stopped by its deadlines. A row that ended as `silent`
-/// longer ago is not taken back at a start (C100).
-pub fn wait_of(run_grace: Duration) -> Duration {
-    run_grace + Duration::from_secs(10) + Duration::from_secs(30).max(run_grace / 10)
-}
+/// longer ago is not taken back at a start (C100). It is the deployer's
+/// (C118(8)).
+pub use openseat_deploy::janitor::wait_of;
 
 // ---------------------------------------------------------------------
 // The lock in the runtime directory.
@@ -965,11 +966,18 @@ impl Membership {
         )
     }
 
-    /// Whether the last six heartbeats each were answered within their
-    /// timeout: what the janitor needs before it judges another node.
+    /// Whether the last heartbeats were each answered within their
+    /// timeout, as many as cover `cluster.node_timeout` and six at least:
+    /// what the janitor needs before it judges another node (C4,
+    /// C118(1)).
     pub fn beats_on_time(&self) -> bool {
         let beats = locked(&self.beats);
-        beats.len() >= BEATS_REMEMBERED && beats.iter().all(|beat| beat.on_time)
+        beats.len() >= self.beats_needed() && beats.iter().all(|beat| beat.on_time)
+    }
+
+    /// How many heartbeats the rule of the janitor looks back on.
+    fn beats_needed(&self) -> usize {
+        openseat_deploy::janitor::beats_needed(self.node_timeout).max(BEATS_REMEMBERED)
     }
 
     /// What the next heartbeats publish.
@@ -988,8 +996,9 @@ impl Membership {
     }
 
     fn remember(&self, on_time: bool) {
+        let needed = self.beats_needed();
         let mut beats = locked(&self.beats);
-        if beats.len() == BEATS_REMEMBERED {
+        while beats.len() >= needed {
             beats.pop_front();
         }
         beats.push_back(BeatSeen { on_time });
@@ -1168,6 +1177,21 @@ impl Membership {
         }
         self.state.send_replace(MemberState::Left);
         self.lock.unlock();
+    }
+}
+
+/// What the janitor asks of the member this process is (C118(1)).
+impl openseat_deploy::janitor::MemberView for Membership {
+    fn id(&self) -> NodeId {
+        Membership::id(self)
+    }
+
+    fn beats_on_time(&self) -> bool {
+        Membership::beats_on_time(self)
+    }
+
+    fn can_work(&self) -> bool {
+        Membership::can_work(self)
     }
 }
 
