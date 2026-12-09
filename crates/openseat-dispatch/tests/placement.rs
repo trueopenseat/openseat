@@ -353,6 +353,55 @@ async fn a_stale_number_is_asked_again_and_a_new_number_restarts_nothing() {
     assert_eq!(places.of(&node.id, app.space), 0);
 }
 
+/// A number that could not be moved when the spec came is moved by the
+/// next comparison, and nothing restarts.
+#[tokio::test]
+async fn a_number_that_could_not_be_moved_is_moved_by_the_comparison() {
+    let places = Places::default();
+    let h = Hub::new();
+    let app = service(4);
+    let node = h.join(&places, Some((&app, "h1")));
+    wanted(&h, &app, "h1").await;
+    let waiting = asking(&h, &app);
+    h.run(secs(1)).await;
+    let Acquired::Granted(lease) = waiting.await.unwrap() else {
+        panic!("the request got no instance");
+    };
+    assert_eq!(places.current(app.space), 1);
+
+    assert_eq!(places.raise(app.space), 1);
+    places.answer(Answers::Fails);
+    let mut spec = app.spec("h1");
+    spec.wanted = 1;
+    h.d.set_spec(app.space, spec, Gate::ReadyFirst)
+        .wait()
+        .await
+        .unwrap();
+    h.run(secs(2)).await;
+    let moved = |places: &Places| {
+        count(places, |asked| {
+            matches!(asked, Asked::Restamp { from: 0, to: 1, .. })
+        })
+    };
+    assert_eq!(moved(&places), 0);
+    assert_eq!(places.current(app.space), 0);
+    assert_eq!(places.all(app.space), 1);
+
+    places.answer(Answers::Yes);
+    let compared = h.d.compare_places().await.unwrap();
+    assert_eq!(
+        (compared.claimed, compared.stopped),
+        (Vec::new(), Vec::new())
+    );
+    h.run(secs(2)).await;
+    assert_eq!(moved(&places), 1);
+    assert_eq!(places.current(app.space), 1);
+    assert_eq!(places.of(&node.id, app.space), 1);
+    assert_eq!(h.starts(), 1, "an instance was replaced");
+    assert_eq!(h.events.count("instance.draining"), 0);
+    drop(lease);
+}
+
 /// An idle instance drains only after the question was answered yes; a
 /// refusal keeps it and is not asked again at every pass.
 #[tokio::test]
@@ -618,9 +667,12 @@ async fn while_the_places_do_not_answer_nothing_starts_and_sessions_are_served()
         let places = Places::default();
         let h = Hub::new();
         let node = h.join(&places, None);
+        // The time an instance has to start is shorter than the time a
+        // question may take: no time runs while the place is asked for.
         let app = App::session().tune(|s| {
             s.capacity.slots_per_instance = Some(1);
             s.capacity.max_instances = Some(4);
+            s.capacity.startup_timeout = Some(units::Duration::from_secs(3));
         });
         deployed(&h, &app, "h1").await;
         let page = || {
