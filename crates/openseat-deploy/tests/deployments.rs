@@ -418,6 +418,111 @@ async fn a_slow_start_fails_with_a_readiness_timeout_and_the_previous_version_ke
     assert_eq!(hub.reload(space.id).await.settings, first.settings);
 }
 
+/// [C120(3)] The restart of a Hub: the next process joins as a new member
+/// that succeeds the earlier one, and that join ends the earlier member's
+/// deployment in the database. The recovery then finds no unfinished
+/// deployment and writes nothing; `write_ends`, given what the join
+/// answered, writes what the recovery wrote in 5.1: the failed phase and
+/// the result in the deployment's log, and the event `deployment.failed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_that_the_next_start_s_join_ended_gets_its_log_s_end_and_its_event() {
+    use openseat_store::model::{
+        EndedDeployment, HostMark, JoinRule, Joined, NewMember, NodeId, Release,
+    };
+    use openseat_store::repo::MemberRepo;
+    let hub = Hub::new().await;
+    let (space, _first) = deployed(&hub, "sales").await;
+    hub.backend.hold_prepare(true);
+    let project = project("sales", "");
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_V2)).await;
+    hub.until_state(begun.id, DeploymentState::Restoring).await;
+    let failures_before = hub.events.kinds("deployment.failed").len();
+
+    // The next Hub process: a new member that succeeds the earlier one.
+    let mut config = config();
+    let earlier = NodeId(config.node_id.clone());
+    config.node_id = "node-1-again".into();
+    let (joined, ended) = hub
+        .store
+        .inner
+        .join_member_ending(
+            &NewMember {
+                id: NodeId(config.node_id.clone()),
+                name: "node-1".to_owned(),
+                release: Release {
+                    text: "test".to_owned(),
+                    serial: openseat_types::release::SERIAL,
+                },
+                platform: "test".to_owned(),
+                fingerprints: Default::default(),
+                host: HostMark {
+                    boot_id: "test".to_owned(),
+                    lock_dev: 0,
+                    lock_ino: 0,
+                    pid: std::process::id(),
+                    process_started: 0,
+                },
+                proof: "test".to_owned(),
+            },
+            &JoinRule {
+                node_timeout: Duration::from_secs(30),
+                alone: true,
+                succeeds: Some(earlier),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(joined, Joined::Member(_)), "{joined:?}");
+    assert_eq!(
+        ended,
+        vec![EndedDeployment {
+            id: begun.id,
+            was: DeploymentState::Restoring,
+        }]
+    );
+    let next = Hub::on(hub.host.clone(), config);
+    // The join ended the row, and nothing else of the end is written yet:
+    // the recovery finds nothing to end.
+    let row = next.deployment(begun.id).await;
+    assert_eq!(row.state, DeploymentState::Failed);
+    assert_eq!(row.error_code, Some(ErrorCode::DeployInterrupted));
+    assert_eq!(next.deployer.recover().await.unwrap().deployments, vec![]);
+    assert!(next.events.last("deployment.failed").is_none());
+    assert_eq!(hub.events.kinds("deployment.failed").len(), failures_before);
+    let log_before = next.deployer.logs().read(begun.id, 0);
+    assert!(
+        !log_before
+            .iter()
+            .any(|record| matches!(record.event, DeploymentLogEvent::Result(_))),
+        "the log has a result already"
+    );
+
+    assert_eq!(
+        next.deployer.write_ends(&ended).await.unwrap(),
+        vec![begun.id]
+    );
+    let error = next
+        .assert_failed(&row, ErrorCode::DeployInterrupted, Phase::Restore)
+        .await;
+    assert_eq!(error.fault, Fault::Hub);
+    let log = next.deployer.logs().read(begun.id, 0);
+    assert!(
+        matches!(
+            log.last().map(|record| &record.event),
+            Some(DeploymentLogEvent::Result(_))
+        ),
+        "the log does not end with the result"
+    );
+    assert!(
+        log.iter().any(|record| matches!(
+            &record.event,
+            DeploymentLogEvent::Phase(phase)
+                if phase.name == Phase::Restore && phase.status == PhaseStatus::Failed
+        )),
+        "the log has no failed phase"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deployment_cut_off_by_a_hub_stop_is_marked_interrupted_at_the_next_start() {
     let hub = Hub::new().await;
