@@ -581,6 +581,10 @@ fn misdirected() -> Response<Body> {
         Some(StatusCode::MISDIRECTED_REQUEST),
     );
     finish(&mut response, &id);
+    // Marked like the health answers: no guessing of the type, no keeping.
+    let headers = response.headers_mut();
+    set(headers, header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    set(headers, header::CACHE_CONTROL, "no-store");
     response
 }
 
