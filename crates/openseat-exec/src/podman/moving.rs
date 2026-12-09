@@ -2136,9 +2136,11 @@ mod tests {
         std::fs::create_dir(&a).unwrap();
         std::fs::create_dir(&b).unwrap();
         assert_eq!(room_in(&[(&a, 1), (&b, 1)]).unwrap(), Ok(()));
-        // Two halves that each fit, together on one file system, do not.
+        // Two parts that each fit, together on one file system, do not.
+        // Each is three quarters of what is free, so that what other
+        // tests write and remove meanwhile does not decide the answer.
         let (free, _) = free_on(&a).unwrap();
-        let half = free / 2 + 1;
+        let half = free / 4 * 3;
         assert!(room_in(&[(&a, half)]).unwrap().is_ok());
         let why = room_in(&[(&a, half), (&b, half)]).unwrap().unwrap_err();
         assert!(why.contains(&a.display().to_string()), "{why}");
