@@ -51,7 +51,7 @@ use openseat_types::paths::Layout;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -94,7 +94,7 @@ pub const LAYER_VARIABLE: &str = "OPENSEAT_TEST_STORAGE_LAYER";
 #[derive(Clone, Debug, Default)]
 pub struct Layer {
     #[cfg(feature = "cluster-preview")]
-    control: Option<Arc<PathBuf>>,
+    control: Option<Arc<std::path::PathBuf>>,
 }
 
 impl Layer {
@@ -105,7 +105,7 @@ impl Layer {
 
     /// The layer whose control file is at `path`.
     #[cfg(feature = "cluster-preview")]
-    pub fn at(path: impl Into<PathBuf>) -> Layer {
+    pub fn at(path: impl Into<std::path::PathBuf>) -> Layer {
         Layer {
             control: Some(Arc::new(path.into())),
         }
@@ -121,7 +121,7 @@ impl Layer {
                  by the file {}",
                 Path::new(&path).display()
             );
-            return Layer::at(PathBuf::from(path));
+            return Layer::at(std::path::PathBuf::from(path));
         }
         Layer::default()
     }
@@ -1850,7 +1850,7 @@ mod tests {
     /// of the piece, with this test's reach.
     #[test]
     fn no_guarded_call_is_made_while_a_lock_is_held() {
-        fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+        fn files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap().flatten() {
                 let path = entry.path();
                 if path.is_dir() {
