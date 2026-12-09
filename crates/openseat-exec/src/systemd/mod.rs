@@ -740,6 +740,24 @@ impl Backend for SystemdBackend {
         error
     }
 
+    fn move_run_deadline(
+        &self,
+        run: &RunRef,
+        deadline: Duration,
+        grace: Duration,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let unit = run_unit(&run.instance_id);
+        let client = Arc::clone(&self.client);
+        let deadline_ms = u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX);
+        async move {
+            client
+                .set_deadline(unit, deadline_ms, grace)
+                .await
+                .map(|_| ())
+                .map_err(Error::from)
+        }
+    }
+
     async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
         let run = RunRef {
             run_id: spec.run_id,

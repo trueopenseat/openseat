@@ -350,6 +350,15 @@ impl DynBackend for SocketBackend {
     fn unreadable_notes(&self) -> BoxFuture<'_, Vec<String>> {
         self.inner.unreadable_notes()
     }
+
+    fn move_run_deadline<'a>(
+        &'a self,
+        run: &'a RunRef,
+        deadline: Duration,
+        grace: Duration,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.inner.move_run_deadline(run, deadline, grace)
+    }
 }
 
 /// Environments are the wrapped backend's: nothing of a socket is in them.

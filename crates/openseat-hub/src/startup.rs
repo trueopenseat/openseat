@@ -1536,6 +1536,13 @@ async fn start_janitor(app: &App) {
                 run_grace: app.config.cluster.run_grace.as_std(),
             },
         );
+        let beat = Arc::clone(&member);
+        openseat_deploy::deadlines::start(
+            &app.deployer,
+            member.id().as_str().to_owned(),
+            Arc::new(move || beat.beat_sent_at()),
+            app.config.cluster.run_grace.as_std(),
+        );
     }
 }
 
