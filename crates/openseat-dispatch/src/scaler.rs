@@ -128,11 +128,6 @@ impl Budgets {
         self.host.instances()
     }
 
-    /// The instances counted against any budget: what the node has.
-    pub fn all_instances(&self) -> u64 {
-        self.host.instances() + self.own.values().map(HostBudget::instances).sum::<u64>()
-    }
-
     pub fn hold(&mut self, backend: &str) {
         self.held.insert(backend.to_owned());
     }
