@@ -288,9 +288,35 @@ impl Live {
     }
 }
 
+/// The deployments that have a note in `dir`, in the order of their ids.
+/// The listing is one guarded call; one that fails or stands still
+/// finds none, as a directory that is not there.
+pub(crate) async fn noted_in(dir: PathBuf) -> Vec<DeploymentId> {
+    let mut found: Vec<DeploymentId> = shared_files::call(move || {
+        Ok(std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                name.to_str()?.strip_suffix(".owed")?.parse().ok()
+            })
+            .collect())
+    })
+    .await
+    .unwrap_or_default();
+    found.sort();
+    found
+}
+
 /// The logs of all deployments.
 pub struct DeployLogs {
     dir: PathBuf,
+    /// Where the notes of results the log did not take are kept: in the
+    /// node's runtime directory, which is the node's own and not the
+    /// directory of the logs, so that a note can be written where the log
+    /// could not (stage 5, C135(1)).
+    notes: PathBuf,
     live: Arc<Lives>,
     /// The deployments whose end this process tried to write and whose
     /// log did not take the result (stage 5, C122(2)).
@@ -308,6 +334,7 @@ impl DeployLogs {
     pub fn new(layout: &Layout) -> Self {
         Self {
             dir: layout.deployment_logs(),
+            notes: layout.run_dir().join("owed-results"),
             live: Arc::new(Mutex::new(HashMap::new())),
             unended: Mutex::new(HashSet::new()),
             unread: Mutex::new(HashSet::new()),
@@ -406,19 +433,29 @@ impl DeployLogs {
     }
 
     /// The note that the task's own end was stored and the log did not
-    /// take the result (stage 5, C132(1)). The next start reads it and
-    /// writes the result alone.
+    /// take the result (stage 5, C132(1), C135(1)). The next start of
+    /// this node reads it and writes the result alone. It is in the
+    /// node's runtime directory: a directory of the logs that is stuck or
+    /// full takes no note either.
     fn owed_path(&self, deployment: DeploymentId) -> PathBuf {
-        self.dir.join(format!("{deployment}.owed"))
+        self.notes.join(format!("{deployment}.owed"))
+    }
+
+    /// Where the note of a deployment is. For tests.
+    #[doc(hidden)]
+    pub fn note_path(&self, deployment: DeploymentId) -> PathBuf {
+        self.owed_path(deployment)
+    }
+
+    /// The directory of the notes.
+    pub(crate) fn notes_dir(&self) -> PathBuf {
+        self.notes.clone()
     }
 
     /// Writes the note of a result the log did not take. The new text is
     /// renamed into place. Whether the note is on the disk.
-    pub(crate) async fn note_owed_result(
-        &self,
-        deployment: DeploymentId,
-        result: &ResultEvent,
-    ) -> bool {
+    #[doc(hidden)]
+    pub async fn note_owed_result(&self, deployment: DeploymentId, result: &ResultEvent) -> bool {
         let path = self.owed_path(deployment);
         let Ok(text) = serde_json::to_vec(result) else {
             return false;
@@ -427,10 +464,21 @@ impl DeployLogs {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
+            // The text is on the disk before the name is: a cut must not
+            // leave a note that is a part of one (C135(2)).
             let temporary = path.with_extension("tmp");
-            std::fs::write(&temporary, &text)?;
-            std::fs::rename(&temporary, &path)?;
-            Ok(())
+            let made = (|| {
+                let mut file = std::fs::File::create(&temporary)?;
+                std::io::Write::write_all(&mut file, &text)?;
+                file.sync_all()?;
+                drop(file);
+                std::fs::rename(&temporary, &path)
+            })();
+            if made.is_err() {
+                // A write that fails leaves no temporary file (C135(4)).
+                let _ = std::fs::remove_file(&temporary);
+            }
+            made
         })
         .await
         .is_ok()
