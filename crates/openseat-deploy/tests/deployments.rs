@@ -925,6 +925,28 @@ async fn a_log_whose_last_record_is_half_written_gets_its_end_on_lines_of_its_ow
     assert_eq!(failures_of(&next, id), 1);
 }
 
+/// [C128(3)] A log whose end could not be read is not a log without a
+/// result: it may hold one. Nothing is written on that answer, no line,
+/// no event and no result, and this start may ask again; once the end
+/// is read, the end is written once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_end_is_not_written_while_the_end_of_the_log_cannot_be_read() {
+    let hub = Hub::new().await;
+    let (next, id) = cut_and_joined(&hub).await;
+    let before = log_lines(&next, id);
+    next.deployer.logs().fail_reads_of_end(id, true);
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![]);
+    assert_eq!(failures_of(&next, id), 0, "no event of an end");
+    assert_eq!(log_lines(&next, id), before, "nothing in the log");
+
+    next.deployer.logs().fail_reads_of_end(id, false);
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![id]);
+    assert_eq!(failures_of(&next, id), 1);
+    assert!(log_ends_with_result(&next, id));
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![]);
+    assert_eq!(failures_of(&next, id), 1);
+}
+
 /// [C122(2), C127(3)] The log opens and its write fails, as on a full
 /// file system. The mark is not written, so no event is written either
 /// and the end is not counted as written; the same start does not try

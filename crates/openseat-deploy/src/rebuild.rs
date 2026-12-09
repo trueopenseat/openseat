@@ -850,7 +850,7 @@ impl<S: Store + 'static> Deployer<S> {
             }
             Some(deployment) if deployment.state.is_terminal() => {
                 space.state = RebuildSpaceState::Failed;
-                space.reason = self.deployment_error(&deployment).map(|e| e.message);
+                space.reason = self.error_of(&deployment).await.map(|e| e.message);
             }
             // None began, and the rebuild was cancelled before.
             None if space.deployment_id.is_none() && over == Some(RebuildState::Cancelled) => {
@@ -1223,7 +1223,7 @@ impl<S: Store + 'static> Deployer<S> {
                 }
                 Ok(ended) => {
                     next.state = RebuildSpaceState::Failed;
-                    next.reason = self.deployment_error(&ended).map(|e| e.message);
+                    next.reason = self.error_of(&ended).await.map(|e| e.message);
                 }
                 // The space was deleted, and its deployment with it.
                 Err(_) if inner.store.space(next.space_id).await?.is_none() => return Ok(()),
@@ -1280,7 +1280,8 @@ impl<S: Store + 'static> Deployer<S> {
                         if ended.state != DeploymentState::Succeeded =>
                     {
                         crate::moving::MoveEnd::Undone(
-                            self.deployment_error(ended)
+                            self.error_of(ended)
+                                .await
                                 .map(|e| format!("the move was undone: {}", e.message))
                                 .unwrap_or_else(|| next.reason.clone().unwrap_or_default()),
                         )
@@ -1297,7 +1298,7 @@ impl<S: Store + 'static> Deployer<S> {
                     }
                     Ok(ended) => {
                         next.state = RebuildSpaceState::Failed;
-                        next.reason = self.deployment_error(&ended).map(|e| e.message);
+                        next.reason = self.error_of(&ended).await.map(|e| e.message);
                     }
                     Err(_) if self.inner.store.space(next.space_id).await?.is_none() => {
                         return Ok(());

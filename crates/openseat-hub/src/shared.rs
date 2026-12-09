@@ -494,11 +494,29 @@ fn scratch_name() -> String {
 /// What the helper's answer to the trial means.
 fn trial_of(answer: Result<(), openseat_exec::systemd::helper_client::HelperError>) -> Trial {
     use openseat_exec::systemd::helper_client::HelperError;
+    use openseat_types::helper_protocol::HelperErrorCode;
     match answer {
         Ok(()) => Trial::Passed,
-        Err(HelperError::Refused { message, .. }) => {
-            Trial::Failed(Finding::refused(checks::ROOT_IS_ROOT, message))
-        }
+        // A step of the trial did not do what root does: only this
+        // refuses the node (C128(5)).
+        Err(HelperError::Refused {
+            code: HelperErrorCode::Refused,
+            message,
+        }) => Trial::Failed(Finding::refused(checks::ROOT_IS_ROOT, message)),
+        Err(
+            e @ HelperError::Refused {
+                code: HelperErrorCode::Busy,
+                ..
+            },
+        ) => Trial::NotTried(format!(
+            "openseat-helper was busy each of the {TRIAL_TRIES} times it was asked ({e}); the \
+             trial is made at the next start"
+        )),
+        // A fault of the helper or of the node itself, not an answer
+        // of the data directory.
+        Err(e @ HelperError::Refused { .. }) => Trial::NotTried(format!(
+            "openseat-helper could not make the trial ({e}); the trial is made at the next start"
+        )),
         Err(HelperError::OlderHelper(why)) => Trial::NotTried(format!(
             "openseat-helper is of an earlier release and does not know the trial ({why}). \
              Upgrade the helper together with the Hub, and restart it"
@@ -525,7 +543,36 @@ pub async fn root_trial(layer: &Layer, helper: Option<&Path>) -> Trial {
         );
     };
     let client = openseat_exec::systemd::helper_client::HelperClient::new(socket);
-    trial_of(client.probe_shared(&scratch_name()).await)
+    ask_trial(
+        || async { client.probe_shared(&scratch_name()).await },
+        TRIAL_PAUSE,
+    )
+    .await
+}
+
+/// How often the helper is asked for the trial while it answers that it
+/// is busy, and how long between two times. The helper is busy while the
+/// unit that puts the accounts back at boot holds its lock.
+const TRIAL_TRIES: u32 = 5;
+const TRIAL_PAUSE: Duration = Duration::from_secs(2);
+
+/// Asks for the trial, again while the helper answers that it is busy
+/// (C128(5)), and says what the last answer means.
+async fn ask_trial<F, Asked>(mut ask: F, pause: Duration) -> Trial
+where
+    F: FnMut() -> Asked,
+    Asked: Future<Output = Result<(), openseat_exec::systemd::helper_client::HelperError>>,
+{
+    let mut tries = 1;
+    loop {
+        let answer = ask().await;
+        if tries < TRIAL_TRIES && answer.as_ref().is_err_and(|e| e.is_busy()) {
+            tries += 1;
+            tokio::time::sleep(pause).await;
+            continue;
+        }
+        return trial_of(answer);
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -705,6 +752,12 @@ impl Shared {
     /// Whether the data directory answers. Reads memory only.
     pub fn state(&self) -> StorageState {
         self.guarded.state()
+    }
+
+    /// Whether the state of the data directory keeps this node from
+    /// new work: stuck, on PostgreSQL. Never on SQLite (C117, C128(1)).
+    pub fn stops_work(&self) -> bool {
+        stops_work(self.kind, self.state())
     }
 
     /// Makes one call on the data directory in a guarded thread, and
@@ -1254,6 +1307,11 @@ pub mod witness {
     }
 }
 
+/// See [`Shared::stops_work`].
+pub fn stops_work(kind: DatabaseKind, state: StorageState) -> bool {
+    kind != DatabaseKind::Sqlite && state == StorageState::Stuck
+}
+
 // ---------------------------------------------------------------------
 // The logs that this node writes, synced for readers on other nodes.
 
@@ -1264,17 +1322,32 @@ const WRITTEN_LOOK: Duration = Duration::from_secs(5);
 /// this time.
 const WRITTEN_WITHIN: Duration = Duration::from_secs(30);
 
+/// The most names of a directory that one look reads (C128(6)). A
+/// directory with more is read over several looks.
+const LOOK_NAMES: usize = 4096;
+
+/// Whether the logs of this node are synced each second (C128(6)): only
+/// for a reader on another node. That is where the data directory is on
+/// a network file system, or another member exists. A one-node
+/// installation on a local disk has no such reader.
+pub fn syncs_logs(network: bool, another_member: bool) -> bool {
+    network || another_member
+}
+
 /// Starts the syncing of the logs that this node writes (C72): each
 /// second, every open log is synced, so that a node that reads it finds
-/// the lines. Not on SQLite, where one node reads its own files.
+/// the lines. Not on SQLite, where one node reads its own files, and not
+/// while [`syncs_logs`] says that nobody reads from another node.
 ///
 /// `instances` gives the logs of the instances of this node, from
 /// memory. The logs of builds and runs are those in `written` that were
 /// written in the last [`WRITTEN_WITHIN`]: nothing in memory names the
 /// builds and runs of this node in one place, and a sync of a file that
 /// another node writes sends nothing. They are looked for every
-/// [`WRITTEN_LOOK`], in one guarded call for each directory, and not
-/// while the data directory does not answer.
+/// [`WRITTEN_LOOK`], in one guarded call for each directory that reads
+/// [`LOOK_NAMES`] names at most, never while the look before has not
+/// returned ([`Looking`]), and not while the data directory does not
+/// answer.
 pub fn start_log_syncer(
     membership: &Arc<Membership>,
     instances: impl Fn() -> Vec<std::path::PathBuf> + Send + 'static,
@@ -1289,8 +1362,14 @@ pub fn start_log_syncer(
     let task = tokio::spawn(async move {
         // The syncer ends with this task: it is stopped when dropped.
         let _syncer = openseat_exec::logs::Syncer::start(rx);
-        let mut lately: Vec<std::path::PathBuf> = Vec::new();
+        let looking: Vec<Looking> = written.into_iter().map(Looking::new).collect();
+        let mut lately: Vec<Vec<std::path::PathBuf>> = vec![Vec::new(); looking.len()];
         let mut looked: Option<std::time::Instant> = None;
+        // Whether the directory is a network one: asked once. Not known
+        // counts as a network one.
+        let mut network: Option<bool> = None;
+        let mut another = true;
+        let mut syncing: Option<bool> = None;
         let mut tick = tokio::time::interval(openseat_exec::logs::SYNC_EVERY);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -1301,17 +1380,65 @@ pub fn start_log_syncer(
             if membership.is_lost() {
                 return;
             }
-            let stuck = membership.shared().state() == StorageState::Stuck;
+            let shared = membership.shared();
+            let stuck = shared.state() == StorageState::Stuck;
+            let due = looked.is_none_or(|at| at.elapsed() >= WRITTEN_LOOK);
+            if due {
+                // Another member that is not ended: asked as often as
+                // the logs are looked for. Not known leaves it as it was.
+                let (store, own) = (membership.following(), membership.id());
+                if let Ok(rows) = store.members().await {
+                    another = rows
+                        .iter()
+                        .any(|(row, _)| row.id != own && row.ended_at.is_none());
+                }
+            }
             drop(membership);
-            if !stuck && looked.is_none_or(|at| at.elapsed() >= WRITTEN_LOOK) {
+            if network.is_none() && !stuck {
+                let data = shared.layout.data_dir().to_owned();
+                network = shared
+                    .guarded
+                    .answer(move || mounts::of(&data).is_none_or(|facts| facts.is_network()))
+                    .await
+                    .ok();
+            }
+            let syncs = syncs_logs(network.unwrap_or(true), another);
+            if syncing != Some(syncs) {
+                // Said when it changes, not at each round.
+                syncing = Some(syncs);
+                if syncs {
+                    tracing::info!(
+                        "this node syncs its open logs each second, for readers on other nodes"
+                    );
+                } else {
+                    tracing::info!(
+                        "this node does not sync its open logs: no other member is there, and \
+                         the data directory is on a local file system"
+                    );
+                }
+            }
+            if !syncs {
+                if due {
+                    looked = Some(std::time::Instant::now());
+                }
+                tx.send_if_modified(|now| {
+                    let changed = !now.is_empty();
+                    now.clear();
+                    changed
+                });
+                continue;
+            }
+            if !stuck && due {
                 looked = Some(std::time::Instant::now());
-                lately.clear();
-                for dir in &written {
-                    lately.extend(written_lately(dir, WRITTEN_WITHIN).await);
+                for (looking, lately) in looking.iter().zip(&mut lately) {
+                    // A look that was not made leaves what is known.
+                    if let Some(found) = looking.look(&shared.guarded, WRITTEN_WITHIN).await {
+                        *lately = found;
+                    }
                 }
             }
             let mut open = instances();
-            open.extend(lately.iter().cloned());
+            open.extend(lately.iter().flatten().cloned());
             open.sort();
             open.dedup();
             // Only a changed list is sent.
@@ -1327,32 +1454,111 @@ pub fn start_log_syncer(
     shared.started("log syncer", task.abort_handle());
 }
 
-/// The files of the directory `dir` whose name ends in `.log` and that
-/// were written within `within`: one guarded call. A directory that is
-/// not there, or that does not answer, has none.
-async fn written_lately(dir: &Path, within: Duration) -> Vec<std::path::PathBuf> {
-    let dir = dir.to_owned();
-    openseat_types::shared::files::call(move || {
-        let now = std::time::SystemTime::now();
-        let mut found = Vec::new();
-        for entry in std::fs::read_dir(&dir)?.flatten() {
-            let path = entry.path();
-            if path.extension().is_none_or(|e| e != "log") {
-                continue;
-            }
-            let Ok(written) = entry.metadata().and_then(|meta| meta.modified()) else {
-                continue;
-            };
-            // A time in the future is a clock that differs: written now.
-            if now.duration_since(written).is_ok_and(|age| age > within) {
-                continue;
-            }
-            found.push(path);
+/// The look for the logs of one directory that were written lately
+/// (C128(6)). One look is one guarded call that reads [`LOOK_NAMES`]
+/// names at most; a directory with more names is read on over the next
+/// looks, and what a whole pass found stays known until the next pass
+/// has ended. No look is begun while the one before has not returned:
+/// a look that the directory does not answer in time goes on in its
+/// thread, and a second one beside it would take one more thread at
+/// each try.
+struct Looking {
+    dir: std::path::PathBuf,
+    pass: Arc<Mutex<Pass>>,
+    /// Set while a look is in a guarded thread or waits for one.
+    busy: Arc<AtomicBool>,
+    names: usize,
+}
+
+#[derive(Default)]
+struct Pass {
+    /// Where the pass under way is in the directory.
+    rest: Option<std::fs::ReadDir>,
+    /// What the pass under way has found.
+    found: Vec<std::path::PathBuf>,
+    /// What the last whole pass found.
+    last: Vec<std::path::PathBuf>,
+}
+
+/// Says that a look has returned, also when it is dropped unrun.
+struct Looked(Arc<AtomicBool>);
+
+impl Drop for Looked {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Looking {
+    fn new(dir: std::path::PathBuf) -> Looking {
+        Looking {
+            dir,
+            pass: Arc::new(Mutex::new(Pass::default())),
+            busy: Arc::new(AtomicBool::new(false)),
+            names: LOOK_NAMES,
         }
-        Ok(found)
-    })
-    .await
-    .unwrap_or_default()
+    }
+
+    /// One look. The files whose name ends in `.log` and that were
+    /// written within `within`, as far as known. `None` when the look
+    /// was not made: the one before has not returned, or the directory
+    /// did not answer. A directory that is not there has none.
+    async fn look(&self, guarded: &Guarded, within: Duration) -> Option<Vec<std::path::PathBuf>> {
+        if self.busy.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        let looked = Looked(Arc::clone(&self.busy));
+        let (dir, pass, names) = (self.dir.clone(), Arc::clone(&self.pass), self.names);
+        guarded
+            .answer(move || {
+                let _looked = looked;
+                let mut pass = locked(&pass);
+                let now = std::time::SystemTime::now();
+                if pass.rest.is_none() {
+                    pass.found.clear();
+                    pass.rest = std::fs::read_dir(&dir).ok();
+                }
+                let mut read = 0;
+                let mut ended = true;
+                while let Some(rest) = pass.rest.as_mut() {
+                    if read == names {
+                        ended = false;
+                        break;
+                    }
+                    let Some(entry) = rest.next() else {
+                        break;
+                    };
+                    read += 1;
+                    let Ok(entry) = entry else {
+                        continue;
+                    };
+                    let path = entry.path();
+                    if path.extension().is_none_or(|e| e != "log") {
+                        continue;
+                    }
+                    let Ok(written) = entry.metadata().and_then(|meta| meta.modified()) else {
+                        continue;
+                    };
+                    // A time in the future is a clock that differs:
+                    // written now.
+                    if now.duration_since(written).is_ok_and(|age| age > within) {
+                        continue;
+                    }
+                    pass.found.push(path);
+                }
+                if ended {
+                    pass.rest = None;
+                    pass.last = std::mem::take(&mut pass.found);
+                }
+                let mut known = pass.last.clone();
+                known.extend(pass.found.iter().cloned());
+                known.sort();
+                known.dedup();
+                known
+            })
+            .await
+            .ok()
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1845,11 +2051,108 @@ mod tests {
         opened.finish().await;
     }
 
+    /// [C128(6)] One look reads a bounded number of names, a directory
+    /// with more is read over several looks, and what a whole pass found
+    /// stays known while the next pass is under way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_look_for_logs_reads_a_bounded_number_of_names() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..25 {
+            std::fs::write(dir.path().join(format!("{n:02}.log")), b"x").unwrap();
+        }
+        std::fs::write(dir.path().join("other.txt"), b"x").unwrap();
+        let guarded = pool(2000, 30_000);
+        let mut looking = Looking::new(dir.path().to_owned());
+        looking.names = 10;
+        let within = Duration::from_secs(30);
+        let first = looking.look(&guarded, within).await.unwrap();
+        assert!(first.len() <= 10, "{}", first.len());
+        let second = looking.look(&guarded, within).await.unwrap();
+        assert!(second.len() <= 20 && second.len() >= first.len());
+        let third = looking.look(&guarded, within).await.unwrap();
+        assert_eq!(third.len(), 25, "the pass has ended: every log is known");
+        assert!(third.iter().all(|path| path.extension().unwrap() == "log"));
+        // The next pass begins; what the last one found stays known.
+        std::fs::write(dir.path().join("new.log"), b"x").unwrap();
+        let fourth = looking.look(&guarded, within).await.unwrap();
+        assert!(fourth.len() >= 25, "{}", fourth.len());
+        let _ = looking.look(&guarded, within).await.unwrap();
+        let sixth = looking.look(&guarded, within).await.unwrap();
+        assert_eq!(sixth.len(), 26);
+        // A log that was not written lately is not one.
+        assert_eq!(
+            Looking::new(dir.path().to_owned())
+                .look(&guarded, Duration::ZERO)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+        // A directory that is not there has none.
+        let none = Looking::new(dir.path().join("none"));
+        assert_eq!(none.look(&guarded, within).await, Some(Vec::new()));
+    }
+
+    /// [C128(6)] No look is begun while the one before has not returned.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_look_for_logs_does_not_overlap_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.log"), b"x").unwrap();
+        let guarded = pool(100, 30_000);
+        let still = Arc::new(AtomicBool::new(true));
+        let begun = Arc::new(AtomicU64::new(0));
+        let (held, counted) = (Arc::clone(&still), Arc::clone(&begun));
+        guarded.set_before(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            while held.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let looking = Looking::new(dir.path().to_owned());
+        let within = Duration::from_secs(30);
+        assert_eq!(looking.look(&guarded, within).await, None, "not answered");
+        for _ in 0..5 {
+            assert_eq!(looking.look(&guarded, within).await, None);
+        }
+        assert_eq!(begun.load(Ordering::SeqCst), 1, "one look, in one thread");
+        assert_eq!(guarded.stuck_threads(), 1);
+        still.store(false, Ordering::SeqCst);
+        let began = std::time::Instant::now();
+        loop {
+            if let Some(found) = looking.look(&guarded, within).await {
+                assert_eq!(found.len(), 1);
+                break;
+            }
+            assert!(began.elapsed() < Duration::from_secs(5));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// [C128(6)] The logs are synced for a reader on another node: not
+    /// on a one-node installation whose directory is a local one.
+    #[test]
+    fn logs_are_synced_only_where_another_node_can_read_them() {
+        assert!(!syncs_logs(false, false));
+        assert!(syncs_logs(true, false));
+        assert!(syncs_logs(false, true));
+        let source = include_str!("shared.rs");
+        let from = source.find("pub fn start_log_syncer(").unwrap();
+        let body = &source[from..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("let syncs = syncs_logs(network.unwrap_or(true), another);"));
+        assert!(body.contains("if !syncs {"));
+        assert!(
+            body.contains("looking.look(&shared.guarded"),
+            "the bounded look"
+        );
+    }
+
     fn pool(limit_ms: u64, stuck_after_ms: u64) -> Guarded {
         Guarded::tuned(
             Some(Duration::from_millis(limit_ms)),
             openseat_types::shared::Tuning {
                 threads: 4,
+                long: 2,
                 stuck_after: Duration::from_millis(stuck_after_ms),
                 idle_for: Duration::from_secs(30),
             },
@@ -2360,6 +2663,65 @@ mod tests {
         let refusal = finding.refusal();
         assert_eq!(refusal.code, ErrorCode::NodeFilesystem);
         assert!(refusal.message.contains("space's user"), "{refusal:?}");
+        // [C128(5)] Only a step of the trial refuses the node. A fault
+        // of the helper itself, and a helper that is busy, do not.
+        for code in [HelperErrorCode::Failed, HelperErrorCode::Busy] {
+            let own = trial_of(Err(HelperError::Refused {
+                code,
+                message: "every id of the range is in use".into(),
+            }));
+            let Trial::NotTried(why) = own else {
+                panic!("{own:?}");
+            };
+            assert!(why.contains("every id of the range is in use"), "{why}");
+        }
+        // A busy helper is asked again, a few times.
+        let busy = || HelperError::Refused {
+            code: HelperErrorCode::Busy,
+            message: "the accounts are locked".into(),
+        };
+        let asked = std::sync::atomic::AtomicU32::new(0);
+        let pause = Duration::from_millis(1);
+        let then_free = ask_trial(
+            || {
+                let n = asked.fetch_add(1, Ordering::SeqCst);
+                let busy = busy();
+                async move { if n < 2 { Err(busy) } else { Ok(()) } }
+            },
+            pause,
+        )
+        .await;
+        assert_eq!(then_free, Trial::Passed);
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        asked.store(0, Ordering::SeqCst);
+        let always = ask_trial(
+            || {
+                asked.fetch_add(1, Ordering::SeqCst);
+                let busy = busy();
+                async move { Err(busy) }
+            },
+            pause,
+        )
+        .await;
+        assert!(matches!(always, Trial::NotTried(_)), "{always:?}");
+        assert_eq!(asked.load(Ordering::SeqCst), TRIAL_TRIES);
+        // A step that failed is not asked again.
+        asked.store(0, Ordering::SeqCst);
+        let step = ask_trial(
+            || {
+                asked.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Err(HelperError::Refused {
+                        code: HelperErrorCode::Refused,
+                        message: "root squashing".into(),
+                    })
+                }
+            },
+            pause,
+        )
+        .await;
+        assert!(matches!(step, Trial::Failed(_)), "{step:?}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
         let older = trial_of(Err(HelperError::OlderHelper("version 4".into())));
         let Trial::NotTried(why) = older else {
             panic!("{older:?}");
@@ -2561,6 +2923,7 @@ mod tests {
                     "read_file_bounded",
                     "count_file",
                     "read_tail",
+                    "try_read_tail",
                 ],
             ),
             (
@@ -2612,7 +2975,11 @@ mod tests {
             "files::long(",
             ".answer(",
         ];
-        const PLAIN: [&str; 7] = [
+        // The last five (C128(7)): the looks that a path makes itself.
+        // What is asked of the facts of a file that were read before
+        // (`meta.is_dir()`), and the awaited look of an open file
+        // (`file.metadata().await`, a guarded call), are not such.
+        const PLAIN: [&str; 12] = [
             "tokio::fs::",
             "File::open(",
             "File::create(",
@@ -2620,6 +2987,11 @@ mod tests {
             "rustix::fs::open(",
             "openat(",
             "read_dir(",
+            ".is_dir()",
+            ".is_file()",
+            ".exists()",
+            ".symlink_metadata()",
+            ".metadata()",
         ];
         let source = match source.find("\n#[cfg(test)]\nmod tests") {
             Some(end) => &source[..end],
@@ -2697,6 +3069,23 @@ mod tests {
             let next = bytes.get(at + token.len())?;
             next.is_ascii_lowercase().then_some(at)
         }));
+        found.retain(|at| {
+            let rest = &source[*at..];
+            let of_facts = source[..*at].ends_with("meta")
+                && (rest.starts_with(".is_dir()") || rest.starts_with(".is_file()"));
+            !of_facts && !rest.starts_with(".metadata().await")
+        });
+        // A file opened with options (C128(7)): the options, where the
+        // same statement opens the file with them.
+        found.extend(
+            source
+                .match_indices("OpenOptions::new(")
+                .filter(|(at, _)| {
+                    let rest = &source[*at..];
+                    rest[..rest.find(';').unwrap_or(rest.len())].contains(".open(")
+                })
+                .map(|(at, _)| at),
+        );
         let mut faults: Vec<usize> = found
             .into_iter()
             .filter(|at| code[*at] && !inside[*at])
@@ -2726,6 +3115,21 @@ mod tests {
         let opened =
             "fn f() {\n    let f = File::open(p);\n    for e in std::fs::read_dir(d) {}\n}\n";
         assert_eq!(check(opened), (0, vec![2, 3]));
+        // [C128(7)] A file opened with options, and the looks that a
+        // path makes itself.
+        let options = "fn f() {\n    let f = OpenOptions::new()\n        .append(true)\n        \
+                       .open(p);\n    let g = std::fs::OpenOptions::new().read(true).open(p);\n}\n";
+        assert_eq!(check(options), (0, vec![2, 5]));
+        let looks = "fn f(p: &Path) {\n    if p.is_dir() {}\n    if p.exists() {}\n    \
+                     let _ = p.symlink_metadata();\n    let _ = p.metadata();\n    \
+                     let _ = p.is_file();\n    guarded(move || p.exists());\n}\n";
+        assert_eq!(check(looks), (1, vec![2, 3, 4, 5, 6]));
+        // Options that are handed on, the facts of a file that were
+        // read, and the awaited look of an open file are no calls here.
+        let handed = "fn f() {\n    let o = std::fs::OpenOptions::new().read(true).clone();\n    \
+                      if meta.is_dir() || meta.is_file() {}\n    \
+                      let len = file.metadata().await?.len();\n}\n";
+        assert_eq!(check(handed), (0, vec![]));
         // A function that is the work of a guarded call, and one that
         // is not.
         let work = "use x;\nfn work(p: &Path) {\n    std::fs::read(p);\n}\n\nfn other(p: &Path) {\n    \
@@ -2735,6 +3139,21 @@ mod tests {
         let quiet = "// std::fs::read(p)\nfn f(o: std::fs::OpenOptions) {}\n\n#[cfg(test)]\nmod tests {\n    \
                      fn t() { std::fs::read(p); }\n}\n";
         assert_eq!(check(quiet), (0, vec![]));
+    }
+
+    #[test]
+    fn on_sqlite_the_state_of_the_directory_never_stops_work() {
+        // C128(1).
+        assert!(stops_work(DatabaseKind::Postgres, StorageState::Stuck));
+        assert!(!stops_work(DatabaseKind::Postgres, StorageState::Answers));
+        assert!(!stops_work(DatabaseKind::Sqlite, StorageState::Stuck));
+        assert!(!stops_work(DatabaseKind::Sqlite, StorageState::Answers));
+        // And the one place that gates work asks this, not the state.
+        let source = include_str!("membership.rs");
+        let from = source.find("pub fn can_work(").unwrap();
+        let body = &source[from..from + 300];
+        assert!(body.contains("!self.shared.stops_work()"), "{body}");
+        assert!(!body.contains("shared.state()"), "{body}");
     }
 
     #[test]
