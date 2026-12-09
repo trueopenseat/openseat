@@ -34,6 +34,10 @@ pub mod release;
 pub mod requirements;
 pub mod schedule;
 pub mod settings;
+// The Hub's use of its data directory: only ever on unix, and written
+// with what unix gives (a read at an offset, names as bytes). The CLI,
+// which is also built for Windows, uses nothing of it.
+#[cfg(unix)]
 pub mod shared;
 pub mod spec;
 pub mod text;
