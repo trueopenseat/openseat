@@ -344,6 +344,18 @@ What happens, and what the test checks:
         with the same runtime directory is refused at once with
         `node.name_taken`, where the release before answered with the
         database's code.
+    *   *The data directory is checked.* On PostgreSQL a Hub checks
+        its data directory before it serves (see [The data directory
+        of a member](./cluster.md#the-data-directory-of-a-member)). An
+        installation with one Hub on a local disk passes without any
+        change. An installation whose data directory is on a network
+        mount can now be refused with `node.filesystem`, where the
+        release before started: a mount with `soft`, `nolock`,
+        `local_lock` other than `none` or `ro`; a lock directory inside
+        the mounted data directory (set `[node] runtime_dir`); and,
+        with the `systemd` backend, a storage on which root is not
+        root. Run `openseat-hub check` with the new release before the
+        upgrade: it reports each of these under `filesystem:`.
     *   *The node's name.* On SQLite the node is named `local`. On
         PostgreSQL the name is made from the host's name, in lower case
         with `-` for every other character, unless `[node] name` sets
@@ -485,7 +497,12 @@ What happens, and what the test checks:
     work, and a Hub with an older helper only does not move spaces (its
     message says to upgrade `openseat-helper`). The package also adds
     `/var/lib/openseat/moving` (`openseat:openseat`, 0700), where a space's
-    data waits while it moves between backends.
+    data waits while it moves between backends. From stage 5 the helper
+    speaks protocol 5, which adds the trial as root on the data
+    directory (`probe_shared`). Upgrade the helper together with the
+    Hub. A new Hub with an older helper works as before; only the trial
+    is not made, and the Hub warns at each start that it was not, with
+    the words "Upgrade the helper together with the Hub".
 *   **`hidepid` (stage 4, C124(12)).** From stage 4 the helper reads every
     process of the host before it starts a unit of a space, as it already
     did before a move, a new space or build, and a removal. On a host whose

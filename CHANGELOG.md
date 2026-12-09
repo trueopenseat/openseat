@@ -10094,3 +10094,84 @@ only change of behaviour is the refusal below.
   keys of an error's detail; `file://` with a host name before the
   path; the busy answer's original is logged at level info only.
 
+
+### Stage 5, piece 5.2b1b: the shared directory, second round (C117, C123)
+
+- Published output is served through the guarded threads. While the
+  data directory does not answer, a request for a space's output gets
+  `503` with `Retry-After` and the code `node.filesystem` within about
+  5 s, and a read that is not answered in the middle of a file ends the
+  response. No new error code.
+- Logs. A reader of an instance's, a build's or a run's log opens the
+  file again for each look, its directory first, in guarded calls. On
+  PostgreSQL each Hub syncs once a second the logs that are written on
+  its node (`logs::Syncer` in `openseat-exec`), so that a run's log can
+  be followed through another node. Rotation and the Hub's own lines in
+  a log are guarded calls.
+- The deployer stores, measures and removes an output, puts a bundle in
+  place and reads a deployment's log in guarded threads. A line of a
+  deployment's log is one guarded call; after a write that was not
+  answered the file is left alone for 10 s, so a deployment is held
+  once and not at each line.
+- The record of a finished environment is opened from the directory
+  that holds the environment, in one guarded call.
+- The helper puts a space's data in place without the rename that
+  refuses to replace, where the file system does not know it
+  (`files::place_new`): it opens the target's directory, sees that the
+  name is free and renames; a file is placed by a hard link. A target
+  that holds something is an error and nothing is removed.
+- The helper's protocol is version 5. It adds `probe_shared`, the trial
+  as root on the data directory: in a directory of its own under
+  `probes/` the helper makes a directory, gives it to a space's user
+  and to an id without an account, writes into it again, takes it back,
+  and puts a tree and a file in place both ways. On PostgreSQL a Hub
+  with a `systemd` backend asks for it before it becomes active and is
+  refused with `node.filesystem` (check `root is root`) when it fails;
+  `openseat-hub check` asks for it too. An older helper does not know
+  it: the trial is then "not tried", a warning that says to upgrade the
+  helper together with the Hub. Every older operation is sent in the
+  version that has it. The kind `systemd` now gives `helper protocol 5`
+  as its version.
+- What the review of the first round found (C123):
+  1. A node that no member has seen for 60 s, while another member's
+     directory answers, ends its start with `node.filesystem`; its row
+     stays `joining`. Before, it waited without end.
+  2. A Hub that rejoins makes the checks of its data directory again
+     and waits for them, asking every 5 s for up to an hour; it is not
+     ended for a directory that does not answer.
+  3. A guarded call is answered by the guarded threads alone: no thread
+     of the runtime waits for it.
+  4. The trial of a stuck node is a small write with a sync, to
+     `members/<id>.try`, not a read.
+  5. An abandoned call's work, its answer and its open files are
+     dropped by a guarded thread, outside the pool's lock.
+  6. The test that reads the source for a guarded call under a lock
+     sees a guard held in the value of an `if let`, `while let`,
+     `match` or `for`. The harness reads which node started a run, and
+     shows the bound of sixteen threads on a Hub under more requests
+     than that.
+  7. `fuse.ceph` is no longer taken for a tried file system; an unknown
+     FUSE file system gets the warning "not tried"; a member that
+     cannot read a joining member's file says so once.
+- Tests: the pool's awaited calls and what is dropped where; the trial
+  and `place_new` in the helper (as root); `tests/output_stuck.rs`
+  (proxy) and `tests/log_stuck.rs` (deployer), each a program of its own
+  with a pool that stands still; the syncer; a test that reads the
+  source of the converted files and fails on a call on a file outside a
+  guarded call, and names what it does not cover. In
+  `tests/cluster_storage.rs`: output `503` within 6 s, the balancer
+  sends a stuck node no new browser and keeps its own, sixteen guarded
+  threads under load and two minutes later, which node started a run,
+  a run's line read through another node within 3 s.
+- Tests changed because what they stated is no longer true:
+  `a_node_on_a_copy_of_the_data_directory_stays_joining_and_is_active_on_the_real_one`
+  expected the node to wait without end; it now ends after 60 s with
+  its row `joining`. Two assertions of the helper's protocol version
+  (`PROTOCOL_VERSION == 4` in `openseat-types`, `helper protocol 4` in
+  the `systemd` kind's tests) state 5.
+- Not in this round: the trees of builds, runs and instances and the
+  unpacking of an upload through the guarded threads (5.2b2); requests
+  to a running instance while a directory stands still, and an
+  instance's line read through another node, which need a service on a
+  chosen node (5.2c); `/serving` (5.2e1); the line on a real NFS mount,
+  run by hand.

@@ -69,6 +69,9 @@ const REJOIN_PATIENCE: Duration = Duration::from_secs(3600);
 /// back on as many as cover `cluster.node_timeout`
 /// ([`openseat_deploy::janitor::beats_needed`], C118(1)).
 pub const BEATS_REMEMBERED: usize = openseat_deploy::janitor::FEWEST_BEATS;
+/// How often a rejoin makes the checks of the shared directory again
+/// while the directory does not answer (C123(2)).
+const CHECK_AGAIN: Duration = Duration::from_secs(5);
 
 /// Whether this build joins with the rule "alone" (C90): every build but
 /// one made with the feature `cluster-preview`, which only the tests and
@@ -743,6 +746,11 @@ impl Membership {
             tasks: Mutex::new(Vec::new()),
             shared: crate::shared::Shared::new(store.kind(), facts.layout),
         });
+        // The trial as root is made by the helper, where a backend
+        // works with it (C68, C117(8)).
+        membership
+            .shared
+            .set_helper(crate::shared::helper_socket(config));
         *locked(&membership.joined_as) = Some(membership.note_case(&case));
         // On SQLite no heartbeat is written and nobody judges the one
         // member: nothing runs every five seconds.
@@ -811,19 +819,42 @@ impl Membership {
     /// stays `joining`, and the refusal has the code `node.filesystem`
     /// and names the check. Nothing is checked on SQLite.
     pub async fn check_shared(&self) -> Result<(), Refusal> {
+        let (id, proof) = self.own_row().await?;
+        crate::shared::before_active(&self.shared, &self.base, &id, &self.name, &proof).await
+    }
+
+    /// This member's id and the value `proof` of its row.
+    async fn own_row(&self) -> Result<(NodeId, String), Refusal> {
         // The hold's lock is given up before any call on the directory.
         let found = {
             let hold = self.hold.lock().await;
             hold.as_ref()
                 .map(|hold| (hold.id().clone(), hold.member().proof.clone()))
         };
-        let Some((id, proof)) = found else {
-            return Err(Refusal::new(
+        found.ok_or_else(|| {
+            Refusal::new(
                 ErrorCode::StorageDatabaseInUse,
                 "the Hub is no member of its database's cluster any more",
-            ));
-        };
-        crate::shared::before_active(&self.shared, &self.base, &id, &self.name, &proof).await
+            )
+        })
+    }
+
+    /// The checks of the shared directory at a rejoin (C123(2)). After a
+    /// cut the directory often answers later than the database. A check
+    /// that failed only because the directory did not answer in time is
+    /// made again, every [`CHECK_AGAIN`], until `patience` is over; any
+    /// other finding is a refusal at once.
+    pub async fn check_shared_patiently(&self, patience: Duration) -> Result<(), Refusal> {
+        let (id, proof) = self.own_row().await?;
+        crate::shared::before_active_patiently(
+            &self.shared,
+            &self.base,
+            (&id, &self.name, &proof),
+            patience,
+            CHECK_AGAIN,
+            || self.left.load(Ordering::SeqCst),
+        )
+        .await
     }
 
     /// A node that failed a check of the shared directory stays
@@ -879,7 +910,17 @@ impl Membership {
     /// is never seen. After [`REJOIN_PATIENCE`] it gives up and says what
     /// it waited for (C120(2)): a start is refused with that, and a
     /// rejoin is refused as any other refused rejoin.
+    ///
+    /// A start does not wait that long where it would have been seen
+    /// (C123(1)): unseen for [`crate::shared::UNSEEN_LIMIT`] while an
+    /// active member with a fresh heartbeat has a directory that
+    /// answers, it ends with `node.filesystem`, and its row stays
+    /// `joining`.
     pub async fn activate(&self) -> Result<(), String> {
+        self.activate_as(false).await
+    }
+
+    async fn activate_as(&self, rejoin: bool) -> Result<(), String> {
         let started = tokio::time::Instant::now();
         let mut said = false;
         let mut said_unanswered = false;
@@ -923,9 +964,29 @@ impl Membership {
                         self.shared.set_not_seen(true);
                         tracing::error!(node = %self.name, "{}", crate::shared::not_seen_text());
                     }
+                    if crate::shared::unseen_ends(started.elapsed(), rejoin, true)
+                        && self.another_answers().await
+                    {
+                        // A node on a copy does not wait for its chance.
+                        let refusal = Refusal::new(
+                            ErrorCode::NodeFilesystem,
+                            format!(
+                                "{}. This start ends after {} s: an active member whose data \
+                                 directory answers would have seen this node by now",
+                                crate::shared::not_seen_text(),
+                                crate::shared::UNSEEN_LIMIT.as_secs()
+                            ),
+                        );
+                        self.stay_joining(&refusal).await;
+                        return Err(refusal.text());
+                    }
                     Refusal::new(
-                        ErrorCode::StorageDatabaseInUse,
-                        "an active member of the cluster to see this node, and none did",
+                        ErrorCode::NodeFilesystem,
+                        format!(
+                            "an active member of the cluster to see this node, and none did \
+                             (the check `{}` of the data directory)",
+                            crate::shared::checks::SEEN
+                        ),
                     )
                 }
                 Ok(MemberActivated::Ended) => {
@@ -979,6 +1040,24 @@ impl Membership {
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
+    }
+
+    /// Whether another member is `active` with a fresh heartbeat that
+    /// says that its data directory answers. "No" when the database
+    /// does not say.
+    async fn another_answers(&self) -> bool {
+        let read = tokio::time::timeout(Duration::from_secs(5), async {
+            let rows = self.base.members().await?;
+            let now = self.base.database_now().await?;
+            Ok::<_, openseat_store::repo::StoreError>(crate::shared::another_answers(
+                &rows,
+                &self.id(),
+                now,
+                0,
+            ))
+        })
+        .await;
+        matches!(read, Ok(Ok(true)))
     }
 
     /// The member's id: a new one after a rejoin.
@@ -1264,7 +1343,7 @@ impl Membership {
         // member writes its file, reads the oldest member's, and waits
         // to be seen again (C117(12)). The checks of likeness come with
         // piece 5.2b3.
-        if let Err(refusal) = self.check_shared().await {
+        if let Err(refusal) = self.check_shared_patiently(REJOIN_PATIENCE).await {
             tracing::error!("this Hub could not rejoin and leaves: {}", refusal.text());
             if let Some(steps) = self.steps.get() {
                 (steps.refused)().await;
@@ -1275,7 +1354,7 @@ impl Membership {
             return;
         }
         // Step 5: active, and only then work.
-        if let Err(why) = self.activate().await {
+        if let Err(why) = self.activate_as(true).await {
             tracing::error!("this Hub could not become active again and leaves: {why}");
             if let Some(steps) = self.steps.get() {
                 (steps.refused)().await;

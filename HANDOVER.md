@@ -66,29 +66,55 @@ list is empty. Decision rows (C…) are in the specification repository,
     tests of several nodes at once need no root (the `cluster` job). Only
     the tests of a node in a process-id namespace of its own need root
     (the `host` job).
-*   Piece 5.2b1 (the shared directory) is built in two rounds (C117).
-    Round 5.2b1a is built; its review is not yet made. It has: the
-    guarded threads and the storage state in `openseat-types`
-    (`shared.rs`); the Hub's `shared.rs` (the checks before a member is
-    active, the member's file under `members/`, the witness, the small
-    read while stuck, what a member publishes) and `mounts.rs`; `/ready`
-    with three answers; the refusal of a SQLite database on a mount
-    with local locks; `tests/cluster_storage.rs` in the `cluster` job.
-    A build with `cluster-preview` reads two variables for tests: a
+*   Piece 5.2b1 (the shared directory) is built, in two rounds (C117);
+    the second also built what the review of the first found (C123,
+    points 1 to 7). The review of the second round is not yet made. It
+    has: the guarded threads and the storage state in `openseat-types`
+    (`shared.rs`), with the pool of the process (`shared::install`,
+    `shared::pool`) and the calls on files that the executor, the
+    deployer and the proxy use (`shared::files`); the Hub's `shared.rs`
+    (the checks before a member is active, the member's file under
+    `members/`, the witness, the small write while stuck, what a member
+    publishes, the trial as root through the helper, the log syncer)
+    and `mounts.rs`; `/ready` with three answers; `503` for published
+    output while the directory does not answer; `logs::Syncer` in
+    `openseat-exec`; the helper's `place_new` and `probe_shared`
+    (protocol 5); the refusal of a SQLite database on a mount with
+    local locks; `tests/cluster_storage.rs` in the `cluster` job. A
+    build with `cluster-preview` reads two variables for tests: a
     control file of a stand-in layer in front of the guarded calls, and
     a file of mount-table lines.
-*   Left to round 5.2b1b: the executor's, the deployer's and the
-    proxy's work on the data directory through the guarded threads (the
-    source-reading test covers the Hub's `src` and the lock rule only);
-    the syncing of logs; putting a tree in place without the no-replace
-    rename, and the helper's new protocol version; the helper's trial
-    as root (`check` says "not tried"; only the stand-in layer gives
-    the finding `root is root`); `503` for published output while
-    stuck. Not shown yet from the plan's lines: requests to a running
-    instance and the balancer while a directory stands still, sixteen
-    threads after ten minutes, the lines on the no-replace rename and
-    on the syncing of logs, and the line on a real NFS mount, which is
-    run by hand.
+*   The pool is one for the process, installed by the Hub, and not an
+    argument handed to the executor, the deployer and the proxy as the
+    brief of 5.2b1 recommended: their functions on files are free
+    functions with many callers. A test that needs a pool of its own
+    is a test program of its own (`tests/output_stuck.rs` of the proxy,
+    `tests/log_stuck.rs` of the deployer).
+*   Not yet through the guarded threads, and named in the test
+    `no_file_of_the_data_directory_is_touched_outside_a_guarded_call`
+    (Hub, `shared.rs`): the thread that unpacks an upload; the trees of
+    builds, runs and instances (`env/mod.rs` but for an environment's
+    record, `runs.rs`, `process.rs`, the deployer's `deployment.rs`,
+    `foreign.rs`, `runner.rs`); removals of trees run in a guarded
+    thread without a time limit (`files::long`). A line of a
+    deployment's log is written in a guarded call while the log's own
+    lock is held, to keep the lines in order; after a write that was
+    not answered the file is left alone for 10 s. The key lock of an
+    environment is held while its record is read in a guarded call.
+    Piece 5.2b2 names these trees anew and is the place to finish this.
+*   Not shown from the plan's lines of 5.2b1: requests to a running
+    instance while a directory stands still (the harness runs no
+    service without packages from the network; the proxy's path to an
+    instance makes no call on the directory); `/serving` (5.2e1; `/live`
+    stands in); the ten minutes are two in the harness; a line of an
+    instance read through another node (a run's line is, since the log
+    API of instances lists the asked node's own instances until 5.2c);
+    the no-replace rename is shown in the helper's tests, which need
+    root (the `host` job); the line on a real NFS mount is run by hand.
+*   The log syncer takes the logs of instances from the dispatcher and
+    the logs of builds and runs from their directories (files written
+    in the last 30 s, looked for every 5 s): nothing names the builds
+    and runs of one node in one place before 5.2b2 and 5.2d.
 *   A stuck node answers `404` once another member's heartbeat, written
     at least 10 s after the node became stuck, says "answers". Without
     that margin two nodes that lose the directory together answered

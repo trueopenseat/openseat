@@ -876,9 +876,12 @@ instances' sockets would be, a lock's directory inside a shared data
 directory, whether a file can be written and synced, and on PostgreSQL the
 files of the active members. On PostgreSQL a finding that would refuse a
 start is a problem; on SQLite it is a warning. A SQLite database on a
-network file system is a problem. The trial as root on the data directory is
-not made by this release, and `check` says so. For the trial `check` writes
-a small file in the data directory and removes it. See
+network file system is a problem. `check` writes a small file in the data
+directory and removes it. With a backend of the kind `systemd` it asks the
+helper for the trial as root on the data directory and prints `root is root:
+passed`, or the problem; without such a backend, or when the helper cannot
+be asked or is of an earlier release, it prints `root is root: not tried`
+and why. See
 [cluster.md](./cluster.md#the-data-directory-of-a-member).
 
 On the `systemd` backend the helper attempts each forbidden action in probe

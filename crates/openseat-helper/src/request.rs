@@ -348,6 +348,10 @@ pub struct Helper {
     /// Since when a space's user has been held only by units that are
     /// stopping (busy), by id; see [`Helper::refuse_while_in_use`].
     settling_since: Mutex<HashMap<u32, std::time::SystemTime>>,
+    /// Set by a test: the no-replace rename answers "invalid", as on a
+    /// file system that does not have it; see
+    /// [`Helper::without_noreplace_rename`].
+    no_noreplace: std::sync::atomic::AtomicBool,
 }
 
 type MoveHook = Arc<dyn Fn(MoveStep, &Helper) + Send + Sync>;
@@ -441,6 +445,7 @@ fn subject(operation: &Operation) -> Option<String> {
         | Operation::RunStatus { instance_id, .. }
         | Operation::FinishRun { instance_id, .. }
         | Operation::RemoveRun { instance_id, .. } => run_unit(instance_id),
+        Operation::ProbeShared { scratch } => format!("trial {scratch}"),
         Operation::List | Operation::Probe {} => return None,
     })
 }
@@ -483,6 +488,31 @@ impl Helper {
             spaces: Mutex::new(HashMap::new()),
             move_hook: Mutex::new(None),
             settling_since: Mutex::new(HashMap::new()),
+            no_noreplace: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// From now on the no-replace rename answers "invalid" to this
+    /// helper, as on NFS or GlusterFS: for tests of putting in place
+    /// without it (C70).
+    #[doc(hidden)]
+    pub fn without_noreplace_rename(&self) {
+        self.no_noreplace
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// [`files::place_new`], for a tree or a file of the data directory.
+    pub(crate) fn place_new(
+        &self,
+        from: impl AsFd,
+        name: &OsStr,
+        to: impl AsFd,
+        to_name: &OsStr,
+    ) -> files::Result<()> {
+        if self.no_noreplace.load(std::sync::atomic::Ordering::SeqCst) {
+            files::place_new_with(&files::rename_noreplace_unknown, from, name, to, to_name)
+        } else {
+            files::place_new(from, name, to, to_name)
         }
     }
 
@@ -665,6 +695,7 @@ impl Helper {
             Operation::SpaceDataEmpty { space_id } => self.space_data_empty(*space_id),
             Operation::HandOverSpace { space_id } => self.hand_over_space(*space_id, stop),
             Operation::TakeSpace { space_id } => self.take_space(*space_id, stop),
+            Operation::ProbeShared { scratch } => self.probe_shared(scratch),
         }
     }
 
@@ -2372,7 +2403,7 @@ impl Helper {
             if let Some(user) = user {
                 self.refuse_while_in_use(user)?;
             }
-            files::rename_new(&home, OsStr::new("data"), &moving, OsStr::new(&name))?;
+            self.place_new(&home, OsStr::new("data"), &moving, OsStr::new(&name))?;
             renamed.set(true);
             // A take that stopped half way marked the space; its data is
             // now the neutral form, which this hand-over finishes.
@@ -2501,7 +2532,7 @@ impl Helper {
                     files::replace_with_own_file(&home, OsStr::new(TAKING), b"")?;
                     self.move_step(MoveStep::BeforeTakeRename);
                     if let Err(e) =
-                        files::rename_new(&moving, OsStr::new(&name), &home, OsStr::new("data"))
+                        self.place_new(&moving, OsStr::new(&name), &home, OsStr::new("data"))
                     {
                         files::remove_own_file(&home, OsStr::new(TAKING))?;
                         return Err(e.into());
@@ -2516,12 +2547,8 @@ impl Helper {
                         placed.st_dev == walked.st_dev && placed.st_ino == walked.st_ino
                     });
                     if !same {
-                        let back = files::rename_new(
-                            &home,
-                            OsStr::new("data"),
-                            &moving,
-                            OsStr::new(&name),
-                        );
+                        let back =
+                            self.place_new(&home, OsStr::new("data"), &moving, OsStr::new(&name));
                         if back.is_ok() {
                             files::remove_own_file(&home, OsStr::new(TAKING))?;
                         }

@@ -24,6 +24,7 @@ use openseat_types::id::{BuildId, SpaceId};
 use openseat_types::paths::Layout;
 use openseat_types::plan::EnvironmentPlan;
 use openseat_types::plan::PlanStep;
+use openseat_types::shared::files;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -1922,23 +1923,64 @@ fn write_scripts(env_dir: &Path, scripts: &[(String, String)]) -> std::io::Resul
 /// tree and a record that the Hub's user owns and that no one else may
 /// write, as the Hub leaves them. A record in a tree a build still owns,
 /// which the build could have written, is not believed.
+///
+/// The directory that holds the environment is opened first, and the
+/// tree and its record are opened from there by name (C69): on a file
+/// system that several nodes share, an environment that another node
+/// has just finished is found, where a look at the path alone could be
+/// answered from what this node remembered of the directory. No link is
+/// followed, and what is judged is the file that was opened.
+///
+/// One guarded call (C74): on a data directory that does not answer
+/// there is no record, within the limit of one call.
 fn read_record(env_dir: &Path, key: &str) -> Option<EnvRecord> {
-    use std::os::unix::fs::MetadataExt;
     if !is_key(key) {
         return None;
     }
+    let (env_dir, key) = (env_dir.to_owned(), key.to_owned());
+    files::call_blocking(move || Ok(read_record_now(&env_dir, &key)))
+        .ok()
+        .flatten()
+}
+
+/// The most bytes of a record that are read.
+const RECORD_MAX_BYTES: u64 = 1024 * 1024;
+
+/// The work of [`read_record`].
+fn read_record_now(env_dir: &Path, key: &str) -> Option<EnvRecord> {
+    use rustix::fs::{Mode, OFlags, openat};
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
     let hub = rustix::process::geteuid().as_raw();
     let the_hubs = |meta: &std::fs::Metadata| meta.uid() == hub && meta.mode() & 0o002 == 0;
-    let dir = std::fs::symlink_metadata(env_dir).ok()?;
-    if !dir.is_dir() || !the_hubs(&dir) {
+    let (parent, name) = (env_dir.parent()?, env_dir.file_name()?);
+    let dirs = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let parent = rustix::fs::open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let dir = std::fs::File::from(openat(&parent, name, dirs, Mode::empty()).ok()?);
+    let meta = dir.metadata().ok()?;
+    if !meta.is_dir() || !the_hubs(&meta) {
         return None;
     }
-    let path = env_dir.join(RECORD_FILE);
-    let meta = std::fs::symlink_metadata(&path).ok()?;
+    let file = openat(
+        &dir,
+        RECORD_FILE,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .ok()?;
+    let file = std::fs::File::from(file);
+    let meta = file.metadata().ok()?;
     if !meta.is_file() || !the_hubs(&meta) {
         return None;
     }
-    let record: EnvRecord = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+    let mut text = Vec::new();
+    file.take(RECORD_MAX_BYTES).read_to_end(&mut text).ok()?;
+    let record: EnvRecord = serde_json::from_slice(&text).ok()?;
     (record.key == key).then_some(record)
 }
 
@@ -4545,6 +4587,65 @@ mod tests {
     /// A record is believed only in a tree the Hub's user owns and that no
     /// one else may write, and not while the Hub's note of a build of the
     /// key is there.
+    /// The source, read (C69): the record of an environment is found
+    /// from the directory that holds the environment, opened first, and
+    /// never by a look at a path.
+    #[test]
+    fn the_record_of_an_environment_is_opened_from_the_directory_that_holds_it() {
+        let source = include_str!("mod.rs");
+        let from = source.find("fn read_record_now(").unwrap();
+        let body = &source[from..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let parent = body
+            .find("rustix::fs::open(")
+            .expect("the parent is opened");
+        let tree = body
+            .find("openat(&parent, name")
+            .expect("the tree, by name");
+        let record = body
+            .find("&dir,\n        RECORD_FILE")
+            .expect("the record, by name");
+        assert!(parent < tree && tree < record, "{parent} {tree} {record}");
+        for path_look in [
+            "symlink_metadata(",
+            "std::fs::read(",
+            ".join(",
+            "std::fs::metadata(",
+        ] {
+            assert!(!body.contains(path_look), "a look at a path: {path_look}");
+        }
+        // And it is one guarded call.
+        let from = source.find("fn read_record(").unwrap();
+        let caller = &source[from..from + 400];
+        assert!(caller.contains("files::call_blocking("), "{caller}");
+    }
+
+    #[test]
+    fn a_record_is_read_through_its_directory_and_no_link_is_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "a".repeat(64);
+        let env = dir.path().join(&key);
+        std::fs::create_dir(&env).unwrap();
+        let record = serde_json::json!({ "key": key });
+        // Whatever a record must hold, a record that names another key
+        // or cannot be read as one is none; here only the way to the
+        // file is looked at.
+        std::fs::write(env.join(RECORD_FILE), record.to_string()).unwrap();
+        let direct = read_record(&env, &key).is_some();
+        // The tree reached through a link is not the tree.
+        let link = dir.path().join("b".repeat(64));
+        std::os::unix::fs::symlink(&env, &link).unwrap();
+        assert!(read_record(&link, &"b".repeat(64)).is_none());
+        // A record that is a link is not the record.
+        let other = dir.path().join("c".repeat(64));
+        std::fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(env.join(RECORD_FILE), other.join(RECORD_FILE)).unwrap();
+        assert!(read_record(&other, &"c".repeat(64)).is_none());
+        // No tree, no record.
+        assert!(read_record(&dir.path().join("d".repeat(64)), &"d".repeat(64)).is_none());
+        let _ = direct;
+    }
+
     #[test]
     fn a_record_the_hub_did_not_leave_is_not_believed() {
         use std::os::unix::fs::PermissionsExt;

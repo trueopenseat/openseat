@@ -17,6 +17,7 @@ use openseat_types::id::{BundleId, SpaceId};
 use openseat_types::paths::Layout;
 use openseat_types::ports::{BundleFacts, FileEntry};
 use openseat_types::project;
+use openseat_types::shared::files as shared_files;
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
@@ -775,15 +776,22 @@ impl<S: DeploymentRepo + 'static> Bundles<S> {
             Err(e) => return Err(e.into()),
         }
         let dir = self.layout.bundle(space, bundle);
-        tokio::task::spawn_blocking(move || remove_tree(&dir))
+        shared_files::long(move || remove_tree(&dir))
             .await
-            .map_err(|e| internal(e.to_string()))?
             .map_err(|e| io_error("cannot remove a bundle", &e))
     }
 
     /// Begins an upload to a space. The archive is unpacked while it
     /// arrives, on a thread of its own. Must be called inside a tokio
     /// runtime.
+    ///
+    /// That thread is one of the runtime's threads for blocking work,
+    /// not a guarded one: it waits for the client's bytes, and a guarded
+    /// thread must never wait for anything but the data directory. Its
+    /// writes of the unpacked files are therefore not guarded calls
+    /// (stage 5, C74): on a data directory that stands still an upload
+    /// in progress holds its thread, and the bound on uploads in
+    /// progress bounds how many.
     pub fn begin(&self, space: SpaceId) -> Upload<'_, S> {
         self.begin_holding(space, ())
     }
@@ -919,9 +927,20 @@ impl<S: DeploymentRepo + 'static> Upload<'_, S> {
                 // Retention may have removed the files of an old bundle
                 // that no version used; the upload brings them back.
                 let dir = bundles.layout.bundle(space, bundle.id);
-                if !dir.is_dir() {
-                    tmp.keep_as(&dir)
+                let there = shared_files::is_dir(&dir)
+                    .await
+                    .map_err(|e| io_error("cannot look for the bundle", &e))?;
+                if !there {
+                    shared_files::call(move || tmp.keep_as(&dir))
+                        .await
                         .map_err(|e| io_error("cannot put the bundle in place", &e))?;
+                } else {
+                    // What was unpacked is removed in a guarded thread.
+                    let _ = shared_files::long(move || {
+                        drop(tmp);
+                        Ok(())
+                    })
+                    .await;
                 }
                 StoredBundle {
                     bundle,
@@ -938,15 +957,19 @@ impl<S: DeploymentRepo + 'static> Upload<'_, S> {
                     file_count,
                 };
                 let dir = bundles.layout.bundle(space, bundle.id);
-                tmp.keep_as(&dir)
-                    .map_err(|e| io_error("cannot put the bundle in place", &e))?;
+                {
+                    let dir = dir.clone();
+                    shared_files::call(move || tmp.keep_as(&dir))
+                        .await
+                        .map_err(|e| io_error("cannot put the bundle in place", &e))?;
+                }
                 match bundles.store.insert_bundle(&bundle).await {
                     Ok(()) => StoredBundle {
                         bundle,
                         existing: false,
                     },
                     Err(error) => {
-                        let _ = remove_tree(&dir);
+                        let _ = shared_files::long(move || remove_tree(&dir)).await;
                         if error != StoreError::NameTaken {
                             return Err(error.into());
                         }

@@ -48,7 +48,7 @@ pub struct MountFacts {
 
 /// The types of network file systems. A type that is not here counts as
 /// local.
-const NETWORK_TYPES: [&str; 27] = [
+const NETWORK_TYPES: [&str; 26] = [
     "nfs",
     "nfs4",
     "fuse.glusterfs",
@@ -57,7 +57,6 @@ const NETWORK_TYPES: [&str; 27] = [
     "smb3",
     "smbfs",
     "ceph",
-    "fuse.ceph",
     "9p",
     "afs",
     "lustre",
@@ -354,6 +353,16 @@ impl MountFacts {
                  NFS 3, NFS 4 and GlusterFS). The trials of the start still decide"
             ));
         }
+        // A file system in user space of a type the Hub does not know
+        // (C123(7)): it may be a network one, and the Hub cannot tell.
+        if self.kind == Kind::Local && self.fs_type.starts_with("fuse.") {
+            out.push(format!(
+                "{at} is a file system in user space of a type the Hub does not know \
+                 (`{}`). It is taken for a local one: its options are not checked. If it \
+                 reaches another machine, it was not tried with several nodes",
+                self.fs_type
+            ));
+        }
         out
     }
 }
@@ -464,6 +473,33 @@ mod tests {
         // Attribute times of directories alone are not those of files.
         let found = facts("rw", "nfs4", &format!("{NFS4},acdirmin=0,acdirmax=0"));
         assert!(found.warnings().is_empty());
+    }
+
+    /// C123(7): `fuse.ceph` is no type the kernel shows, and a file
+    /// system in user space that the Hub does not know is named in a
+    /// warning, not taken for a local one without a word.
+    #[test]
+    fn an_unknown_file_system_in_user_space_is_named_in_a_warning() {
+        for fs_type in ["fuse.ceph", "fuse.ceph-fuse", "fuse.mystery"] {
+            let found = facts("rw", fs_type, "rw,user_id=0");
+            assert_eq!(found.kind, Kind::Local, "{fs_type}");
+            assert!(found.refusals().is_empty(), "{fs_type}");
+            let warnings = found.warnings();
+            assert_eq!(warnings.len(), 1, "{fs_type}: {warnings:?}");
+            assert!(
+                warnings[0].contains(&format!("`{fs_type}`")),
+                "{warnings:?}"
+            );
+            assert!(warnings[0].contains("does not know"), "{warnings:?}");
+        }
+        // Types it knows, and a local file system, are not.
+        for fs_type in ["fuse.glusterfs", "ext4", "fuseblk", "fuse.sshfs"] {
+            let warnings = facts("rw", fs_type, "rw").warnings();
+            assert!(
+                warnings.iter().all(|w| !w.contains("does not know")),
+                "{fs_type}: {warnings:?}"
+            );
+        }
     }
 
     #[test]

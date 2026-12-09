@@ -237,7 +237,10 @@ it prints the mount of the data directory and what the checks of [The
 data directory of a member](#the-data-directory-of-a-member) find
 there: a problem on PostgreSQL, a warning on SQLite, where they stop no
 start. It writes and syncs a file, and reads the files of the active
-members. It says that the trial as root is not tried.
+members. With a backend of the kind `systemd` it asks the helper for
+the trial as root (the check `root is root` below) and prints whether
+it passed; without one, or with a helper that cannot be asked, it says
+that the trial is not tried, and why.
 
 ## The data directory of a member
 
@@ -261,10 +264,11 @@ secrets.
 | `sockets` | The instances' sockets on the data directory's network file system. A socket belongs to one machine. |
 | `runtime directory` | The lock's directory inside the data directory, when that directory is a network mount or when a node of another name uses it. Set [`node.runtime_dir`](./configuration.md#node) to a directory on the node's own machine. |
 | `write and sync` | The member's file cannot be written and synced under `members/` in the data directory, or the directory does not answer within 5 s. |
+| `root is root` | The helper, as root, cannot do in the data directory what the Hub needs of it: make a directory, give it to a space's user and to an id that has no account, write into it again, take it back, and put a tree and a file in place without replacing anything. It tries all of that in a directory of its own under `probes/` and removes it. Only where a backend of the kind `systemd` is configured. |
 | `member's file` | The file of the oldest active member is missing here, or holds something else than its row says. |
 | `not seen by another member` | No active member has read this node's file. |
 
-A Hub that fails one of the first five stops with
+A Hub that fails one of the first six stops with
 [`node.filesystem`](./troubleshooting.md#nodefilesystem), which names
 the check. Its row stays `joining`, with the message, for `admin nodes`
 to show; a later start of the node takes the row over.
@@ -273,7 +277,11 @@ to show; a later start of the node takes the row over.
 (attributes of files are then asked from the server every time, which
 is slow, not wrong), and a network file system other than NFS 3, NFS 4
 and GlusterFS ("not tried"). The warnings are logged at each start and
-shown by `check` and by `admin nodes`.
+shown by `check` and by `admin nodes`. A FUSE file system that the
+Hub does not know is taken for a network one and gets the same
+warning. A trial as root that could not be made is a warning too: the
+helper does not answer, or it is of an earlier release and does not
+know the trial (upgrade the helper together with the Hub).
 
 **Recommended, and not checked**, because nothing on one node shows
 them: mount with `hard`; use one protocol version on all nodes; make the
@@ -292,9 +300,16 @@ in its own directory, and records itself in the row when the content
 is right. Only then does the node become `active`. A node on a copy of
 the directory, even one made a moment ago, is never seen. After 15 s
 it logs that, and `admin nodes` shows the same text as a warning on
-its row; it keeps waiting, and it becomes active when its directory is
-the real one. The first node of a database has nobody to wait for.
-The files of ended members stay for now.
+its row. After 60 s without being seen, while another active member
+says that its directory answers, the start ends with
+[`node.filesystem`](./troubleshooting.md#nodefilesystem) and its row
+stays `joining`: start it again with the real directory. While no
+other member's directory answers it keeps waiting, because then nobody
+could have seen it. A Hub that rejoins is never ended for this: it
+waits, and asks again every 5 s, for up to an hour. The first node of
+a database has nobody to wait for. An active member that cannot read
+the file of a joining one says so once in its log. The files of ended
+members stay for now.
 
 **A directory that stands still.** A network file system that is not
 reachable makes whoever calls it wait, sometimes without end. The Hub
@@ -314,14 +329,44 @@ call returns. When no call was answered in time for 30 s, the node is
     directory answers. A balancer that reads `404` as "keep its
     browsers, send no new ones" then sends new browsers elsewhere.
     When the directory is stuck for every node, each answers `200`;
-*   it tries a small read every 10 s, and takes work again when one
-    is answered.
+*   it tries a small write with a sync every 10 s, to a file of its own
+    (`members/<its id>.try`), and takes work again when one is
+    answered. A read alone could be answered from the node's memory
+    while the server is away.
+
+While the directory does not answer, a request for a space's published
+output gets `503` with `Retry-After` within about 5 s, and a request
+to an instance, the API and the heartbeat do not touch the directory
+at all. A deployment that writes its log there is held for 5 s once,
+and then goes on without the file for 10 s at a time.
 
 On SQLite a call has no time limit and nothing of this runs.
 
-In this release only the checks, the member's file and the small read
-go through these threads. The rest of the Hub's work on the data
-directory follows.
+**What goes through these threads.** The checks, the member's file
+and the small write; published output; the logs of instances, builds,
+runs and deployments, read and written; putting an output or a bundle
+in place and removing it; the record of a finished environment. Still
+outside them, on the Hub's ordinary threads for slow work: unpacking
+an upload while it arrives, and the trees of builds, runs and
+instances that the backends make. On a directory that stands still
+such a step waits until the directory answers. The next pieces of
+stage 5.2 bring them in.
+
+**Logs across nodes.** A file that one node writes is on the file
+server only once it is synced. On PostgreSQL each Hub therefore syncs,
+once a second, the logs that are being written on its node: those of
+its instances, and those of builds and runs written in the last 30 s.
+A reader opens a log again each time it looks, so a run's log can be
+followed through any node, at most about a second behind. Nothing is
+sent from node to node. On SQLite nothing is synced: one node reads
+its own files.
+
+**Putting a tree in place.** When the helper moves a space's data, it
+never replaces what is at the target. Where the file system does not
+know the rename that refuses to replace (some network file systems),
+the helper opens the target's directory, sees that the name is free,
+and renames; a single file is put in place by a hard link. A target
+that holds something is an error, and nothing is removed.
 
 **How slow a network file system is.** These are measurements on one
 machine with an added delay, not a promise. With the client's caches
@@ -374,10 +419,9 @@ These parts of stage 5.2 are not built yet:
 *   moving a lost run to another node;
 *   placing instances among nodes, and a browser's session on another
     node ([`node.session_elsewhere`](./troubleshooting.md#nodesession_elsewhere));
-*   the Hub's work on a shared data directory through the guarded
-    calls of [The data directory of a
-    member](#the-data-directory-of-a-member): today only the checks, the
-    member's file and the small read use them, so a deployment or a log
-    on a directory that stands still can still wait there;
-*   the trial as root on the data directory, and the refusal of a node
-    whose file system is of another kind than the other nodes'.
+*   the trees of builds, runs and instances through the guarded calls
+    of [The data directory of a
+    member](#the-data-directory-of-a-member): a build or a start on a
+    directory that stands still can still wait there;
+*   the refusal of a node whose file system is of another kind than
+    the other nodes'.

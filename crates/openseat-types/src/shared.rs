@@ -29,7 +29,7 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How many guarded threads a Hub has at most, stuck ones included
@@ -39,9 +39,9 @@ pub const THREADS: usize = 16;
 pub const CALL_LIMIT: Duration = Duration::from_secs(5);
 /// After how long without an answer the directory counts as stuck (C74).
 pub const STUCK_AFTER: Duration = Duration::from_secs(30);
-/// How often a node whose directory is stuck tries one small read.
+/// How often a node whose directory is stuck tries one small write.
 pub const PROBE_EVERY: Duration = Duration::from_secs(10);
-/// How often a node whose directory answers tries one small read, so that
+/// How often a node whose directory answers tries one small write, so that
 /// a node that does no work on the directory still learns that it stands
 /// still.
 pub const PROBE_EVERY_WELL: Duration = Duration::from_secs(5);
@@ -126,6 +126,11 @@ struct Slot<T> {
     result: Option<Result<T, Panic>>,
     /// Set by the caller that stopped waiting.
     abandoned: bool,
+    /// Set by the thread that keeps time, when the limit of an awaited
+    /// call has passed without an answer.
+    expired: bool,
+    /// Who to wake with the answer of an awaited call.
+    waker: Option<std::task::Waker>,
 }
 
 struct Job {
@@ -149,6 +154,21 @@ struct State {
     /// When the earliest call began that was not answered in time, since
     /// the last call that was.
     unanswered_since: Option<Instant>,
+    /// What the guarded threads drop, outside this lock (C123(5)).
+    unwanted: Vec<Unwanted>,
+}
+
+/// Something nobody wants any more, whose drop may wait on the
+/// directory.
+enum Unwanted {
+    Job(#[allow(dead_code)] Job),
+    Value(#[allow(dead_code)] Box<dyn Send + 'static>),
+}
+
+/// What the thread that keeps time has to do, and when.
+struct Timer {
+    due: Vec<(Instant, Box<dyn FnOnce() + Send + 'static>)>,
+    running: bool,
 }
 
 struct Pool {
@@ -156,7 +176,14 @@ struct Pool {
     tuning: Tuning,
     state: Mutex<State>,
     work: Condvar,
+    /// What runs at the start of every call, in the guarded thread; see
+    /// [`Guarded::set_before`].
+    before: OnceLock<Before>,
+    timer: Mutex<Timer>,
+    tick: Condvar,
 }
+
+type Before = Box<dyn Fn() + Send + Sync + 'static>;
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -202,10 +229,26 @@ impl Guarded {
                     stuck: 0,
                     most: 0,
                     unanswered_since: None,
+                    unwanted: Vec::new(),
                 }),
+                timer: Mutex::new(Timer {
+                    due: Vec::new(),
+                    running: false,
+                }),
+                tick: Condvar::new(),
                 work: Condvar::new(),
+                before: OnceLock::new(),
             }),
         }
+    }
+
+    /// Has `before` run at the start of every call of this pool, in the
+    /// guarded thread, whoever makes the call. The Hub's stand-in for a
+    /// file system that misbehaves is put here, in a build for tests, so
+    /// that the calls of the executor, the deployer and the proxy pass it
+    /// as the Hub's own do. Only the first one set is kept.
+    pub fn set_before(&self, before: impl Fn() + Send + Sync + 'static) {
+        let _ = self.pool.before.set(Box::new(before));
     }
 
     /// The limit of this pool's calls.
@@ -223,13 +266,9 @@ impl Guarded {
         self.run(self.pool.limit, work)
     }
 
-    /// Runs `work` in a guarded thread and waits for it, `limit` at most;
-    /// `None` waits without an end. The time a call waits for a free
-    /// thread counts. A call that passes its limit is abandoned: `work`
-    /// may still run to its end later, and nothing waits for it. `work`
-    /// must be one small operation and must hold no lock that others
-    /// wait for. A panic in `work` is the caller's.
-    pub fn run<T, F>(&self, limit: Option<Duration>, work: F) -> Result<T, Stuck>
+    /// Puts `work` in the queue and makes a thread for it when one is
+    /// needed and allowed.
+    fn enqueue<T, F>(&self, work: F) -> Result<(Arc<Call<T>>, u64), Stuck>
     where
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
@@ -238,69 +277,128 @@ impl Guarded {
             slot: Mutex::new(Slot {
                 result: None,
                 abandoned: false,
+                expired: false,
+                waker: None,
             }),
             done: Condvar::new(),
         });
-        let began = Instant::now();
-        let id = {
-            let mut state = locked(&self.pool.state);
-            if state.stuck >= self.pool.tuning.threads {
-                // Every thread waits on the directory: no thread is made.
-                return Err(Stuck { at_once: true });
-            }
-            let id = state.next;
-            state.next += 1;
-            let theirs = Arc::clone(&call);
-            let pool = Arc::clone(&self.pool);
-            state.queue.push_back(Job {
-                id,
-                run: Box::new(move || {
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
-                    // The call's lock, then the pool's, as everywhere.
-                    // The pool knows that the thread is free before the
-                    // caller knows the result.
-                    let mut slot = locked(&theirs.slot);
-                    slot.result = Some(result);
-                    {
-                        let mut state = locked(&pool.state);
-                        state.working -= 1;
-                        if slot.abandoned {
-                            // The stuck thread has returned: it takes
-                            // work again.
-                            state.stuck -= 1;
-                        } else {
-                            state.unanswered_since = None;
-                        }
+        let mut state = locked(&self.pool.state);
+        if state.stuck >= self.pool.tuning.threads {
+            // Every thread waits on the directory: no thread is made.
+            return Err(Stuck { at_once: true });
+        }
+        let id = state.next;
+        state.next += 1;
+        let theirs = Arc::clone(&call);
+        let pool = Arc::clone(&self.pool);
+        state.queue.push_back(Job {
+            id,
+            run: Box::new(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if let Some(before) = pool.before.get() {
+                        before();
                     }
-                    drop(slot);
-                    theirs.done.notify_all();
-                }),
-            });
-            // A thread that is in no call takes one from the queue.
-            let free = state.threads - state.working;
-            if state.queue.len() > free && state.threads < self.pool.tuning.threads {
-                let pool = Arc::clone(&self.pool);
-                let made = std::thread::Builder::new()
-                    .name("openseat-guarded".to_owned())
-                    .spawn(move || worker(&pool));
-                match made {
-                    // Never joined: a thread that waits on a mount that
-                    // does not answer cannot be waited for.
-                    Ok(_detached) => {
-                        state.threads += 1;
-                        state.most = state.most.max(state.threads);
-                    }
-                    Err(_) if state.threads > 0 => {}
-                    Err(_) => {
-                        // No thread at all will take it.
-                        state.queue.retain(|job| job.id != id);
-                        return Err(Stuck { at_once: true });
+                    work()
+                }));
+                // The call's lock, then the pool's, as everywhere. The
+                // pool knows that the thread is free before the caller
+                // knows the result.
+                let mut slot = locked(&theirs.slot);
+                let mut unwanted = None;
+                {
+                    let mut state = locked(&pool.state);
+                    state.working -= 1;
+                    if slot.abandoned {
+                        // The stuck thread has returned: it takes work
+                        // again.
+                        state.stuck -= 1;
+                        unwanted = Some(result);
+                    } else {
+                        state.unanswered_since = None;
+                        slot.result = Some(result);
                     }
                 }
+                let waker = slot.waker.take();
+                drop(slot);
+                // Nobody waits for the answer of a call that was given
+                // up: what it holds, an open file perhaps, is closed
+                // here, in the guarded thread and under no lock.
+                drop(unwanted);
+                theirs.done.notify_all();
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            }),
+        });
+        // A thread that is in no call takes one from the queue.
+        let free = state.threads - state.working;
+        if state.queue.len() > free && state.threads < self.pool.tuning.threads {
+            let pool = Arc::clone(&self.pool);
+            let made = std::thread::Builder::new()
+                .name("openseat-guarded".to_owned())
+                .spawn(move || worker(&pool));
+            match made {
+                // Never joined: a thread that waits on a mount that does
+                // not answer cannot be waited for.
+                Ok(_detached) => {
+                    state.threads += 1;
+                    state.most = state.most.max(state.threads);
+                }
+                Err(_) if state.threads > 0 => {}
+                Err(_) => {
+                    // No thread at all will take it. The job is the
+                    // caller's own, with nothing opened yet.
+                    let own = take_job(&mut state, id);
+                    drop(state);
+                    drop(own);
+                    return Err(Stuck { at_once: true });
+                }
             }
-            self.pool.work.notify_one();
-            id
-        };
+        }
+        self.pool.work.notify_one();
+        Ok((call, id))
+    }
+
+    /// Gives up the call `id`, with its slot locked. The order of the
+    /// two locks is this one everywhere: the call's, then the pool's.
+    ///
+    /// A job that still waits in the queue is taken out and handed to
+    /// the guarded threads to be dropped (C123(5)): what its closure
+    /// owns may be an open file, and closing a file on a mount that does
+    /// not answer may never return. So it is dropped neither under the
+    /// pool's lock, which every reader of the state takes, nor in the
+    /// caller's thread.
+    fn abandon<T>(&self, slot: &mut Slot<T>, id: u64, began: Instant) {
+        slot.abandoned = true;
+        slot.waker = None;
+        let mut state = locked(&self.pool.state);
+        match take_job(&mut state, id) {
+            Some(job) => {
+                state.unwanted.push(Unwanted::Job(job));
+                self.pool.work.notify_one();
+            }
+            // A thread is in the call, and stays there.
+            None => state.stuck += 1,
+        }
+        state.unanswered_since.get_or_insert(began);
+    }
+
+    /// Runs `work` in a guarded thread and waits for it in the caller's
+    /// thread, `limit` at most; `None` waits without an end. The time a
+    /// call waits for a free thread counts. A call that passes its limit
+    /// is abandoned: `work` may still run to its end later, and nothing
+    /// waits for it. `work` must be one small operation and must hold no
+    /// lock that others wait for. A panic in `work` is the caller's.
+    ///
+    /// A task does not call this: it would hold a thread of its runtime.
+    /// It awaits [`Guarded::start`].
+    pub fn run<T, F>(&self, limit: Option<Duration>, work: F) -> Result<T, Stuck>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let began = Instant::now();
+        let (call, id) = self.enqueue(work)?;
         let mut slot = locked(&call.slot);
         loop {
             if let Some(result) = slot.result.take() {
@@ -328,18 +426,118 @@ impl Guarded {
                 }
             }
         }
-        // Past its limit. The order of the two locks is this one
-        // everywhere: the call's, then the pool's.
-        slot.abandoned = true;
-        let mut state = locked(&self.pool.state);
-        let before = state.queue.len();
-        state.queue.retain(|job| job.id != id);
-        if state.queue.len() == before {
-            // A thread is in the call, and stays there.
-            state.stuck += 1;
-        }
-        state.unanswered_since.get_or_insert(began);
+        self.abandon(&mut slot, id, began);
         Err(Stuck { at_once: false })
+    }
+
+    /// Puts `work` in a guarded thread and gives its answer as a future
+    /// (C123(3)). The answer comes from the guarded threads alone: no
+    /// thread of the caller's runtime waits for it, so work elsewhere
+    /// that fills such threads cannot keep a guarded call from running
+    /// or from being given up. `limit` is counted from this call by a
+    /// thread of the pool that only keeps time and never touches the
+    /// directory. A future that is dropped before its answer gives the
+    /// call up, as a call past its limit is.
+    pub fn start<T, F>(&self, limit: Option<Duration>, work: F) -> Answer<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let began = Instant::now();
+        let Ok((call, id)) = self.enqueue(work) else {
+            return Answer {
+                pool: self.clone(),
+                call: None,
+                id: 0,
+                began,
+            };
+        };
+        if let Some(limit) = limit {
+            let theirs = Arc::downgrade(&call);
+            let timed = self.at(
+                began + limit,
+                Box::new(move || {
+                    let Some(call) = theirs.upgrade() else {
+                        return;
+                    };
+                    let mut slot = locked(&call.slot);
+                    if slot.result.is_none() {
+                        slot.expired = true;
+                        let waker = slot.waker.take();
+                        drop(slot);
+                        if let Some(waker) = waker {
+                            waker.wake();
+                        }
+                    }
+                }),
+            );
+            if !timed {
+                // Nothing would ever give the call up.
+                self.abandon(&mut locked(&call.slot), id, began);
+                return Answer {
+                    pool: self.clone(),
+                    call: None,
+                    id: 0,
+                    began,
+                };
+            }
+        }
+        Answer {
+            pool: self.clone(),
+            call: Some(call),
+            id,
+            began,
+        }
+    }
+
+    /// [`Guarded::start`] with this pool's limit.
+    pub fn answer<T, F>(&self, work: F) -> Answer<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        self.start(self.pool.limit, work)
+    }
+
+    /// Has `expire` run at `when`, in the pool's thread that keeps time.
+    /// False when there is no such thread and none can be made.
+    fn at(&self, when: Instant, expire: Box<dyn FnOnce() + Send + 'static>) -> bool {
+        let mut timer = locked(&self.pool.timer);
+        if !timer.running {
+            let pool = Arc::clone(&self.pool);
+            let made = std::thread::Builder::new()
+                .name("openseat-timer".to_owned())
+                .spawn(move || keep_time(&pool));
+            if made.is_err() {
+                return false;
+            }
+            timer.running = true;
+        }
+        timer.due.push((when, expire));
+        drop(timer);
+        self.pool.tick.notify_one();
+        true
+    }
+
+    /// Has `value` dropped in a guarded thread, without waiting for it.
+    /// An open file of the data directory is closed this way: a close on
+    /// a mount that does not answer may never return, and must not hold
+    /// a thread that serves requests.
+    pub fn drop_in_pool<V: Send + 'static>(&self, value: V) {
+        let mut state = locked(&self.pool.state);
+        state.unwanted.push(Unwanted::Value(Box::new(value)));
+        if state.threads == state.working && state.threads < self.pool.tuning.threads {
+            let pool = Arc::clone(&self.pool);
+            let made = std::thread::Builder::new()
+                .name("openseat-guarded".to_owned())
+                .spawn(move || worker(&pool));
+            if made.is_ok() {
+                state.threads += 1;
+                state.most = state.most.max(state.threads);
+            }
+        }
+        drop(state);
+        self.pool.work.notify_one();
     }
 
     /// How many guarded threads live now: idle, working and stuck.
@@ -378,31 +576,158 @@ impl Guarded {
     }
 }
 
+/// Takes the job `id` out of the queue, if it still waits there.
+fn take_job(state: &mut State, id: u64) -> Option<Job> {
+    let at = state.queue.iter().position(|job| job.id == id)?;
+    state.queue.remove(at)
+}
+
 fn worker(pool: &Arc<Pool>) {
     loop {
-        let job = {
+        let (job, unwanted) = {
             let mut state = locked(&pool.state);
             loop {
+                let unwanted = std::mem::take(&mut state.unwanted);
                 if let Some(job) = state.queue.pop_front() {
                     state.working += 1;
-                    break job;
+                    break (Some(job), unwanted);
+                }
+                if !unwanted.is_empty() {
+                    // Dropping may wait on the directory as a call does.
+                    state.working += 1;
+                    break (None, unwanted);
                 }
                 let (woken, timeout) = pool
                     .work
                     .wait_timeout(state, pool.tuning.idle_for)
                     .unwrap_or_else(|e| e.into_inner());
                 state = woken;
-                if timeout.timed_out() && state.queue.is_empty() {
+                if timeout.timed_out() && state.queue.is_empty() && state.unwanted.is_empty() {
                     state.threads -= 1;
                     return;
                 }
             }
         };
-        (job.run)();
+        // Outside the pool's lock.
+        drop(unwanted);
+        match job {
+            Some(job) => (job.run)(),
+            None => locked(&pool.state).working -= 1,
+        }
     }
 }
 
-/// When the next small read is tried (C74): every [`PROBE_EVERY`] while
+/// The thread of a pool that keeps time for the calls that are awaited
+/// ([`Guarded::start`]). It never touches the directory, so it is not
+/// one of the guarded threads and is not counted among them.
+fn keep_time(pool: &Arc<Pool>) {
+    let mut timer = locked(&pool.timer);
+    loop {
+        let now = Instant::now();
+        let mut due = Vec::new();
+        let mut at = 0;
+        while at < timer.due.len() {
+            if timer.due[at].0 <= now {
+                due.push(timer.due.swap_remove(at).1);
+            } else {
+                at += 1;
+            }
+        }
+        if !due.is_empty() {
+            drop(timer);
+            for expire in due {
+                expire();
+            }
+            timer = locked(&pool.timer);
+            continue;
+        }
+        let next = timer.due.iter().map(|(when, _)| *when).min();
+        let wait = match next {
+            Some(when) => when.saturating_duration_since(now),
+            None => pool.tuning.idle_for,
+        };
+        let (woken, timeout) = pool
+            .tick
+            .wait_timeout(timer, wait)
+            .unwrap_or_else(|e| e.into_inner());
+        timer = woken;
+        if next.is_none() && timeout.timed_out() && timer.due.is_empty() {
+            timer.running = false;
+            return;
+        }
+    }
+}
+
+/// The answer of a call that [`Guarded::start`] put in a guarded thread.
+/// It is a future that needs no runtime of its own kind.
+#[must_use = "a call whose answer is dropped is given up"]
+pub struct Answer<T: Send + 'static> {
+    pool: Guarded,
+    /// `None` when the call was refused at once, and after the answer.
+    call: Option<Arc<Call<T>>>,
+    id: u64,
+    began: Instant,
+}
+
+impl<T: Send + 'static> Unpin for Answer<T> {}
+
+impl<T: Send + 'static> std::fmt::Debug for Answer<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Answer").field("id", &self.id).finish()
+    }
+}
+
+impl<T: Send + 'static> std::future::Future for Answer<T> {
+    type Output = Result<T, Stuck>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        use std::task::Poll;
+        let Some(call) = self.call.clone() else {
+            return Poll::Ready(Err(Stuck { at_once: true }));
+        };
+        let mut slot = locked(&call.slot);
+        if let Some(result) = slot.result.take() {
+            drop(slot);
+            self.call = None;
+            return match result {
+                Ok(value) => Poll::Ready(Ok(value)),
+                Err(panic) => std::panic::resume_unwind(panic),
+            };
+        }
+        if slot.expired {
+            self.pool.abandon(&mut slot, self.id, self.began);
+            drop(slot);
+            self.call = None;
+            return Poll::Ready(Err(Stuck { at_once: false }));
+        }
+        slot.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+impl<T: Send + 'static> Drop for Answer<T> {
+    fn drop(&mut self) {
+        // Dropped before its answer: nobody waits for the call.
+        if let Some(call) = self.call.take() {
+            let mut slot = locked(&call.slot);
+            match slot.result.take() {
+                // Answered, and not read: what it holds is closed by a
+                // guarded thread.
+                Some(Ok(value)) => {
+                    drop(slot);
+                    self.pool.drop_in_pool(value);
+                }
+                Some(Err(_panic)) => {}
+                None => self.pool.abandon(&mut slot, self.id, self.began),
+            }
+        }
+    }
+}
+
+/// When the next small write is tried (C74): every [`PROBE_EVERY`] while
 /// the directory is stuck, every [`PROBE_EVERY_WELL`] while it answers,
 /// and never while the try before has not returned.
 #[derive(Debug, Default)]
@@ -490,6 +815,314 @@ pub fn open_named_with(
     let opened = options.open(parent.join(name));
     drop(held);
     opened
+}
+
+/// [`open_named_with`] for a name that need not be UTF-8.
+pub fn open_named_os(
+    parent: &Path,
+    name: &std::ffi::OsStr,
+    options: &std::fs::OpenOptions,
+) -> io::Result<File> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "`{}` is not one name in a directory",
+                name.to_string_lossy()
+            ),
+        ));
+    }
+    // The parent first, and held open while the name is opened.
+    let held = File::open(parent)?;
+    let opened = options.open(parent.join(name));
+    drop(held);
+    opened
+}
+
+// ---------------------------------------------------------------------
+// The pool of this process.
+
+static POOL: Mutex<Option<Guarded>> = Mutex::new(None);
+
+/// Makes `guarded` the pool of this process: the one that [`pool`]
+/// gives, and so the one that the executor, the deployer and the proxy
+/// make their calls on the data directory with ([`files`]). A Hub does
+/// this once when it starts, with the limit of its database's kind. A
+/// later one takes the place of the one before.
+pub fn install(guarded: Guarded) {
+    *locked(&POOL) = Some(guarded);
+}
+
+/// The pool of this process. Before a Hub has installed its own it is a
+/// pool without a time limit, as on SQLite: a command or a test that
+/// works on a directory fails nothing that succeeded before.
+pub fn pool() -> Guarded {
+    locked(&POOL)
+        .get_or_insert_with(|| Guarded::new(None))
+        .clone()
+}
+
+/// Whether the data directory of this process's Hub answers. Reads
+/// memory only.
+pub fn state() -> StorageState {
+    pool().state()
+}
+
+/// Calls on the data directory, each one small operation in a guarded
+/// thread of this process's pool ([`pool`]).
+///
+/// The executor, the deployer and the proxy do their work on the data
+/// directory with these and with nothing else, so that a directory that
+/// stands still makes a call fail with [`Stuck`] (an error of the kind
+/// `TimedOut`) after the pool's limit, and never holds a thread that
+/// serves requests. A test reads their source for an open made any
+/// other way.
+///
+/// Each function waits in the caller's thread, at most the pool's limit.
+/// A task calls them from a thread that may wait
+/// (`tokio::task::spawn_blocking`). The caller holds no lock that others
+/// wait for.
+pub mod files {
+    use super::{Stuck, open_named_os, pool};
+    use std::ffi::OsString;
+    use std::fs::{File, FileType, Metadata, OpenOptions};
+    use std::io;
+    use std::os::unix::fs::FileExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    /// The most bytes one call reads or one listing names.
+    pub const CHUNK: usize = 1024 * 1024;
+
+    /// Whether `error` says that the directory did not answer in time.
+    pub fn is_stuck(error: &io::Error) -> bool {
+        error.kind() == io::ErrorKind::TimedOut
+            && error.get_ref().is_some_and(|inner| inner.is::<Stuck>())
+    }
+
+    /// One call of the caller's own, awaited: `work` must be one small
+    /// operation. No thread of the caller's runtime waits (C123(3)).
+    pub async fn call<T, F>(work: F) -> io::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> io::Result<T> + Send + 'static,
+    {
+        pool()
+            .answer(work)
+            .await
+            .unwrap_or_else(|stuck| Err(stuck.into()))
+    }
+
+    /// A piece of long work on the data directory: a tree removed,
+    /// measured or copied. It runs in a guarded thread, so that all the
+    /// work of a Hub on the directory stays within the pool's threads,
+    /// but without the limit of one call: the caller waits until it is
+    /// done. While the directory does not answer, the thread is held;
+    /// when every thread is held, the answer is [`Stuck`] at once.
+    ///
+    /// It is for work that a later piece of the plan (5.2b2) decides
+    /// from the database; new code makes small calls.
+    pub async fn long<T, F>(work: F) -> io::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> io::Result<T> + Send + 'static,
+    {
+        pool()
+            .start(None, work)
+            .await
+            .unwrap_or_else(|stuck| Err(stuck.into()))
+    }
+
+    /// [`call`] for code that is not a task: it waits in the caller's
+    /// thread, at most the pool's limit.
+    pub fn call_blocking<T, F>(work: F) -> io::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> io::Result<T> + Send + 'static,
+    {
+        pool().call(work).unwrap_or_else(|stuck| Err(stuck.into()))
+    }
+
+    /// An open file of the data directory. It is closed by a guarded
+    /// thread when the last copy goes: a close on a mount that does not
+    /// answer may never return (C123(5)).
+    #[derive(Clone, Debug)]
+    pub struct Handle(Arc<Closing>);
+
+    #[derive(Debug)]
+    struct Closing(Option<File>);
+
+    impl Drop for Closing {
+        fn drop(&mut self) {
+            if let Some(file) = self.0.take() {
+                pool().drop_in_pool(file);
+            }
+        }
+    }
+
+    impl Handle {
+        pub fn new(file: File) -> Handle {
+            Handle(Arc::new(Closing(Some(file))))
+        }
+
+        /// The file, for the work of a guarded call.
+        pub fn file(&self) -> &File {
+            // Only `drop` takes it out.
+            self.0.0.as_ref().expect("an open file")
+        }
+
+        pub async fn metadata(&self) -> io::Result<Metadata> {
+            let file = self.clone();
+            call(move || file.file().metadata()).await
+        }
+
+        /// Reads at most `max` bytes, and at most [`CHUNK`], from
+        /// `offset`. An empty answer is the end of the file.
+        pub async fn read_at(&self, offset: u64, max: usize) -> io::Result<Vec<u8>> {
+            let file = self.clone();
+            call(move || {
+                let mut chunk = vec![0u8; max.min(CHUNK)];
+                let read = file.file().read_at(&mut chunk, offset)?;
+                chunk.truncate(read);
+                Ok(chunk)
+            })
+            .await
+        }
+
+        /// Writes all of `bytes` where the file stands (at its end, for
+        /// a file opened for appending).
+        pub async fn write_all(&self, bytes: Vec<u8>) -> io::Result<()> {
+            let file = self.clone();
+            call(move || io::Write::write_all(&mut file.file(), &bytes)).await
+        }
+
+        /// Syncs the file's content and its facts to the storage.
+        pub async fn sync(&self) -> io::Result<()> {
+            let file = self.clone();
+            call(move || file.file().sync_all()).await
+        }
+
+        pub async fn set_len(&self, len: u64) -> io::Result<()> {
+            let file = self.clone();
+            call(move || file.file().set_len(len)).await
+        }
+    }
+
+    fn parts(path: &Path) -> io::Result<(PathBuf, OsString)> {
+        match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => {
+                let parent = if parent.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    parent.to_owned()
+                };
+                Ok((parent, name.to_owned()))
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("`{}` names no file in a directory", path.display()),
+            )),
+        }
+    }
+
+    /// Opens `path` for reading, its parent directory first (C69).
+    pub async fn open(path: &Path) -> io::Result<Handle> {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        open_with(path, &options).await
+    }
+
+    /// Opens `path` the caller's way, its parent directory first (C69).
+    pub async fn open_with(path: &Path, options: &OpenOptions) -> io::Result<Handle> {
+        let (parent, name) = parts(path)?;
+        let options = options.clone();
+        call(move || open_named_os(&parent, &name, &options).map(Handle::new)).await
+    }
+
+    pub async fn metadata(path: &Path) -> io::Result<Metadata> {
+        let path = path.to_owned();
+        call(move || std::fs::metadata(path)).await
+    }
+
+    pub async fn symlink_metadata(path: &Path) -> io::Result<Metadata> {
+        let path = path.to_owned();
+        call(move || std::fs::symlink_metadata(path)).await
+    }
+
+    /// Whether `path` is a directory. A directory that does not answer
+    /// is an error, not "no".
+    pub async fn is_dir(path: &Path) -> io::Result<bool> {
+        match metadata(path).await {
+            Ok(meta) => Ok(meta.is_dir()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The whole of the file at `path`, read in calls of [`CHUNK`] at
+    /// most; refused when it is longer than `limit`.
+    pub async fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+        let file = open(path).await?;
+        let mut all = Vec::new();
+        loop {
+            let chunk = file.read_at(all.len() as u64, CHUNK).await?;
+            if chunk.is_empty() {
+                return Ok(all);
+            }
+            all.extend_from_slice(&chunk);
+            if all.len() as u64 > limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("`{}` is longer than {limit} bytes", path.display()),
+                ));
+            }
+        }
+    }
+
+    pub async fn rename(from: &Path, to: &Path) -> io::Result<()> {
+        let (from, to) = (from.to_owned(), to.to_owned());
+        call(move || std::fs::rename(from, to)).await
+    }
+
+    pub async fn remove_file(path: &Path) -> io::Result<()> {
+        let path = path.to_owned();
+        call(move || std::fs::remove_file(path)).await
+    }
+
+    pub async fn remove_dir(path: &Path) -> io::Result<()> {
+        let path = path.to_owned();
+        call(move || std::fs::remove_dir(path)).await
+    }
+
+    /// Makes the directory `path` and those above it that are missing.
+    pub async fn create_dir_all(path: &Path) -> io::Result<()> {
+        let path = path.to_owned();
+        call(move || std::fs::create_dir_all(path)).await
+    }
+
+    /// The names in the directory `path` with what each is, at most
+    /// [`CHUNK`] / 256 of them in one call; a longer directory is an
+    /// error.
+    pub async fn names(path: &Path) -> io::Result<Vec<(OsString, FileType)>> {
+        let path = path.to_owned();
+        call(move || {
+            let mut out = Vec::new();
+            for entry in std::fs::read_dir(&path)? {
+                let entry = entry?;
+                out.push((entry.file_name(), entry.file_type()?));
+                if out.len() > CHUNK / 256 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("`{}` holds too many names", path.display()),
+                    ));
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -767,6 +1400,243 @@ mod tests {
         assert!(
             body.find("drop(held)").expect("the parent is held") > name,
             "the parent stays open until the name is opened"
+        );
+    }
+
+    #[test]
+    fn what_is_set_runs_before_every_call_in_the_guarded_thread() {
+        let pool = Guarded::tuned(None, small(2));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let theirs = Arc::clone(&seen);
+        pool.set_before(move || {
+            locked(&theirs).push(std::thread::current().name().map(str::to_owned));
+        });
+        // A second one is not taken.
+        pool.set_before(|| panic!("only the first is kept"));
+        for n in 0..3 {
+            assert_eq!(pool.call(move || n), Ok(n));
+        }
+        let seen = locked(&seen);
+        assert_eq!(seen.len(), 3);
+        assert!(
+            seen.iter()
+                .all(|name| name.as_deref() == Some("openseat-guarded"))
+        );
+    }
+
+    #[test]
+    fn the_files_of_a_directory_are_worked_on_in_guarded_calls() {
+        let dir = std::env::temp_dir().join(format!(
+            "openseat-shared-files-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        wait_for(async {
+            files::create_dir_all(&dir.join("a/b")).await.unwrap();
+            assert!(files::is_dir(&dir.join("a/b")).await.unwrap());
+            assert!(!files::is_dir(&dir.join("a/none")).await.unwrap());
+            let path = dir.join("a/file");
+            let mut options = std::fs::OpenOptions::new();
+            options.append(true).create(true);
+            let file = files::open_with(&path, &options).await.unwrap();
+            file.write_all(b"one\n".to_vec()).await.unwrap();
+            file.write_all(b"two\n".to_vec()).await.unwrap();
+            file.sync().await.unwrap();
+            assert_eq!(file.metadata().await.unwrap().len(), 8);
+            assert_eq!(files::read(&path, 100).await.unwrap(), b"one\ntwo\n");
+            assert_eq!(
+                files::read(&path, 4).await.unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            let read = files::open(&path).await.unwrap();
+            assert_eq!(read.read_at(4, 2).await.unwrap(), b"tw");
+            assert!(read.read_at(8, 2).await.unwrap().is_empty());
+            files::rename(&path, &dir.join("a/moved")).await.unwrap();
+            let names: Vec<_> = files::names(&dir.join("a"))
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(name, kind)| (name.into_string().unwrap(), kind.is_dir()))
+                .collect();
+            assert_eq!(names.len(), 2);
+            assert!(names.contains(&("b".to_owned(), true)));
+            assert!(names.contains(&("moved".to_owned(), false)));
+            assert_eq!(
+                files::open(&path).await.unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+            files::remove_file(&dir.join("a/moved")).await.unwrap();
+            files::remove_dir(&dir.join("a/b")).await.unwrap();
+            // A name that is no name in a directory is refused before
+            // any call.
+            assert_eq!(
+                files::open(Path::new("/")).await.unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                files::call_blocking(|| std::fs::read_dir("/").map(|_| 1)).unwrap(),
+                1
+            );
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_call_on_a_pool_that_is_stuck_is_an_error_that_says_so() {
+        let stuck: io::Error = Stuck { at_once: true }.into();
+        assert!(files::is_stuck(&stuck));
+        assert!(!files::is_stuck(&io::Error::from(io::ErrorKind::TimedOut)));
+        assert!(!files::is_stuck(&io::Error::from(io::ErrorKind::NotFound)));
+    }
+
+    /// Waits for a future in this thread, without a runtime.
+    fn wait_for<F: std::future::Future>(future: F) -> F::Output {
+        struct Unpark(std::thread::Thread);
+        impl std::task::Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = std::task::Waker::from(Arc::new(Unpark(std::thread::current())));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut future = std::pin::pin!(future);
+        loop {
+            if let std::task::Poll::Ready(out) = future.as_mut().poll(&mut cx) {
+                return out;
+            }
+            std::thread::park_timeout(Duration::from_secs(20));
+        }
+    }
+
+    #[test]
+    fn an_awaited_call_is_answered_and_given_up_by_the_pool_alone() {
+        // C123(3): nothing but the pool's own threads is needed.
+        let pool = Guarded::tuned(SHORT, small(2));
+        assert_eq!(wait_for(pool.answer(|| 7)), Ok(7));
+        assert_eq!(pool.state(), StorageState::Answers);
+        // Past its limit: given up, the thread counted as stuck, and
+        // back when the call returns.
+        let (release, held) = mpsc::channel::<()>();
+        let began = Instant::now();
+        let answer = wait_for(pool.answer(move || {
+            let _ = held.recv();
+        }));
+        assert_eq!(answer, Err(Stuck { at_once: false }));
+        assert!(began.elapsed() < Duration::from_secs(5));
+        assert_eq!(pool.stuck_threads(), 1);
+        assert!(pool.unanswered_for().is_some());
+        release.send(()).unwrap();
+        assert!(until(|| pool.stuck_threads() == 0));
+        // Without a limit a slow call is waited for.
+        let slow = Guarded::tuned(None, small(1));
+        let answer = wait_for(slow.answer(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            1
+        }));
+        assert_eq!(answer, Ok(1));
+        // A panic in the work is the caller's.
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wait_for(pool.answer(|| -> u8 { panic!("the work's own") }))
+        }));
+        assert!(caught.is_err());
+    }
+
+    #[test]
+    fn an_answer_that_is_dropped_gives_the_call_up_and_all_stuck_refuses_at_once() {
+        let pool = Guarded::tuned(SHORT, small(1));
+        let (release, held) = mpsc::channel::<()>();
+        let (entered_tx, entered) = mpsc::channel::<()>();
+        let answer = pool.answer(move || {
+            entered_tx.send(()).unwrap();
+            let _ = held.recv();
+        });
+        entered.recv().unwrap();
+        drop(answer);
+        assert_eq!(pool.stuck_threads(), 1);
+        // Every thread is stuck: refused at once, awaited or not.
+        let began = Instant::now();
+        assert_eq!(wait_for(pool.answer(|| 1)), Err(Stuck { at_once: true }));
+        assert!(began.elapsed() < Duration::from_millis(80));
+        release.send(()).unwrap();
+        assert!(until(|| pool.stuck_threads() == 0));
+        assert_eq!(wait_for(pool.answer(|| 2)), Ok(2));
+    }
+
+    /// Says in which thread it was dropped.
+    struct Dropped(mpsc::Sender<Option<String>>);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            let _ = self
+                .0
+                .send(std::thread::current().name().map(str::to_owned));
+        }
+    }
+
+    #[test]
+    fn a_job_given_up_while_it_waits_is_dropped_by_a_guarded_thread_outside_the_lock() {
+        // C123(5): one thread, held by a first call; a second call waits
+        // in the queue and owns something whose drop may hang.
+        for awaited in [false, true] {
+            let pool = Guarded::tuned(SHORT, small(1));
+            let (release, held) = mpsc::channel::<()>();
+            let (entered_tx, entered) = mpsc::channel::<()>();
+            let first = pool.clone();
+            let holder = std::thread::spawn(move || {
+                first.run(None, move || {
+                    entered_tx.send(()).unwrap();
+                    let _ = held.recv();
+                })
+            });
+            entered.recv().unwrap();
+            let (said, where_dropped) = mpsc::channel();
+            let owned = Dropped(said);
+            let work = move || drop(owned);
+            let given_up = if awaited {
+                wait_for(pool.answer(work))
+            } else {
+                pool.call(work)
+            };
+            assert_eq!(given_up, Err(Stuck { at_once: false }));
+            // Not dropped by the caller, here: it waits for a guarded
+            // thread, and the pool's state can be read meanwhile.
+            assert!(where_dropped.try_recv().is_err(), "awaited: {awaited}");
+            assert_eq!(pool.threads(), 1);
+            release.send(()).unwrap();
+            holder.join().unwrap().unwrap();
+            assert_eq!(
+                where_dropped.recv_timeout(Duration::from_secs(10)).unwrap(),
+                Some("openseat-guarded".to_owned()),
+                "awaited: {awaited}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_is_handed_over_is_dropped_by_a_guarded_thread() {
+        let pool = Guarded::tuned(SHORT, small(2));
+        let (said, where_dropped) = mpsc::channel();
+        pool.drop_in_pool(Dropped(said));
+        assert_eq!(
+            where_dropped.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Some("openseat-guarded".to_owned())
+        );
+        assert!(until(|| pool.threads() <= 1));
+        // An answer that nobody read is dropped there too.
+        let (said, where_dropped) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel::<()>();
+        let answer = pool.answer(move || {
+            let owned = Dropped(said);
+            done_tx.send(()).unwrap();
+            owned
+        });
+        done.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        drop(answer);
+        assert_eq!(
+            where_dropped.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Some("openseat-guarded".to_owned())
         );
     }
 }

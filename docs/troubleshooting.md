@@ -1300,16 +1300,29 @@ and says what was found:
 *   `member's file`: the file `members/<id>` of the oldest active member
     is not in this node's data directory, or holds something else. This
     node does not mount the directory that the other nodes use.
-*   `root is root`: a change of a file's owner was refused: the storage
-    maps root to another user, and cannot be used. This release does
-    not make the trial yet, so no Hub of it gives this check.
+*   `root is root`: the helper, as root, could not do in the data
+    directory what the Hub needs: the message names the step, such as
+    a change of a file's owner that was refused. The storage maps root
+    to another user ("root squash") or refuses root something else,
+    and cannot be used as it is. The trial is made where a backend of
+    the kind `systemd` is configured. A helper of an earlier release
+    does not know it: the Hub then warns that the trial was not made,
+    and says to upgrade the helper together with the Hub.
 *   `not seen by another member`: no active member has read this node's
-    file in its own data directory after 15 s. The node keeps waiting
-    and becomes active when it is seen. Its data directory is not the
-    one the other nodes use (a copy, a replica, another export), or the
-    other nodes' directory does not answer.
+    file in its own data directory. After 15 s the node says so and
+    keeps waiting. After 60 s, when another member says that its own
+    directory answers, the start ends with this code: the data
+    directory of this node is not the one the other nodes use (a copy,
+    a replica, another export). While no other member's directory
+    answers, the node waits on. A Hub that rejoins waits and is not
+    ended.
 
-After any of the others the Hub has stopped. Its row stays `joining`
+While the Hub runs, the same code is in the answer `503` to a request
+for a space's published output when the data directory did not answer
+within 5 s. The answer has `Retry-After`. See "A directory that stands
+still" in [cluster.md](./cluster.md#the-data-directory-of-a-member).
+
+After a failed check the Hub has stopped. Its row stays `joining`
 and `openseat admin nodes` shows the message with it. Put the cause
 right and start the Hub again. `openseat-hub check` makes the same
 checks without starting anything. See
@@ -1483,8 +1496,6 @@ A build of the Hub made without the feature `postgres` refuses
 `database.kind = "postgres"` with this code as well, and so does `db
 copy` given two configurations of the same database kind.
 
-## Integrations and Git sources
-
 The same code refuses a Hub on SQLite whose database file is on a
 network file system mounted with `nolock`, or with `local_lock` other
 than `none`. Such a mount keeps locks on each machine alone, so a
@@ -1492,6 +1503,8 @@ second Hub on another machine could open the same file and destroy the
 database. Keep the data directory on a local disk, mount it with
 working locks, or use PostgreSQL. On any other network mount the Hub
 starts and warns; `openseat-hub check` reports both as a problem.
+
+## Integrations and Git sources
 
 ### `integration.not_found`
 

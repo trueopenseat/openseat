@@ -20,13 +20,12 @@ use openseat_types::api::runs::{
 use openseat_types::api::tokens::Needed;
 use openseat_types::api::{LogStream, Page, PageQuery, Timestamp, page_limit};
 use openseat_types::id::{OutputId, RunId, SpaceName};
+use openseat_types::shared::files;
 use openseat_types::{Error, ErrorCode};
 use std::collections::BTreeMap;
-use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 /// How often a followed log is looked at for more.
 const POLL: Duration = Duration::from_millis(300);
@@ -362,17 +361,18 @@ impl LogReader {
     /// come. `false` when the client has gone.
     async fn drain(&mut self, sender: &Sender, whole: bool) -> bool {
         // A log that is not there yet, or cannot be read, has no lines.
-        if let Ok(mut file) = tokio::fs::File::open(&self.path).await
-            && file.seek(SeekFrom::Start(self.offset)).await.is_ok()
-        {
-            let mut chunk = vec![0u8; 64 * 1024];
+        // The file is opened again for each look, and each step is one
+        // guarded call (C72, C74): a run of another node is read as far
+        // as that node has synced it, and a data directory that does
+        // not answer holds no request.
+        if let Ok(file) = files::open(&self.path).await {
             loop {
-                let read = match file.read(&mut chunk).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => read,
+                let chunk = match file.read_at(self.offset, 64 * 1024).await {
+                    Ok(chunk) if !chunk.is_empty() => chunk,
+                    Ok(_) | Err(_) => break,
                 };
-                self.partial.extend_from_slice(&chunk[..read]);
-                self.offset += read as u64;
+                self.offset += chunk.len() as u64;
+                self.partial.extend_from_slice(&chunk);
                 if !self.send_lines(sender, false).await {
                     return false;
                 }
