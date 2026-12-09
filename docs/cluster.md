@@ -264,7 +264,7 @@ secrets.
 | `sockets` | The instances' sockets on the data directory's network file system. A socket belongs to one machine. |
 | `runtime directory` | The lock's directory inside the data directory, when that directory is a network mount or when a node of another name uses it. Set [`node.runtime_dir`](./configuration.md#node) to a directory on the node's own machine. |
 | `write and sync` | The member's file cannot be written and synced under `members/` in the data directory, or the directory does not answer within 5 s. |
-| `root is root` | The helper, as root, cannot do in the data directory what the Hub needs of it: make a directory, give it to a space's user and to an id that has no account, write into it again, take it back, and put a tree and a file in place without replacing anything. It tries all of that in a directory of its own under `probes/` and removes it. Only where a backend of the kind `systemd` is configured. |
+| `root is root` | The helper, as root, cannot do in the data directory what the Hub needs of it: make a directory, give it to a space's user and to an id that has no account, write into it again, take it back, and put a tree and a file in place without replacing anything. It tries all of that in a directory of its own under `probes/` and removes it. Only where a backend of the kind `systemd` is configured. A helper that answers that it is busy is asked again, five times at most, 2 s apart. Only a step of the trial that failed refuses the node; a helper that stays busy, or a fault of the helper itself, is a warning that the trial was not made. |
 | `member's file` | The file of the oldest active member is missing here, or holds something else than its row says. |
 | `not seen by another member` | No active member has read this node's file. |
 
@@ -316,8 +316,13 @@ reachable makes whoever calls it wait, sometimes without end. The Hub
 makes its calls on the data directory in a set of at most sixteen
 threads of their own, gives each call 5 s on PostgreSQL, and lets go
 of a call that takes longer; the thread goes back to the set when the
-call returns. When no call was answered in time for 30 s, the node is
-*stuck*:
+call returns. A call that its caller gave up before the 5 s, as when
+a download is cancelled, is not a call that was not answered. Long
+work on the directory, such as removing or measuring a tree, has no
+limit of time; at most eight of the sixteen threads do long work at
+one time, and no long work is begun while a call waits for an answer
+longer than 5 s. When no call was answered in time for 30 s, the node
+is *stuck*:
 
 *   it logs that and records the event `node.storage_stuck`;
 *   it starts no instance, run or build, and its heartbeat goes on, so
@@ -337,10 +342,17 @@ call returns. When no call was answered in time for 30 s, the node is
 While the directory does not answer, a request for a space's published
 output gets `503` with `Retry-After` within about 5 s, and a request
 to an instance, the API and the heartbeat do not touch the directory
-at all. A deployment that writes its log there is held for 5 s once,
-and then goes on without the file for 10 s at a time.
+at all. A deployment is not held by its log: the lines go to a queue,
+and one writer for each log puts them in the file. While a write of a
+log is not answered, the lines that follow are not written to that
+file; whoever follows the deployment still gets them. The result of
+the deployment waits up to 5 s for such a write. If it still cannot
+be written, the log has no result, and the next start of the Hub
+writes the end. An end is never written to a log whose end could not
+be read, because that log may hold its result already.
 
-On SQLite a call has no time limit and nothing of this runs.
+On SQLite a call has no time limit, nothing of this runs, and the
+state of the directory never stops the node's work.
 
 **What goes through these threads.** The checks, the member's file
 and the small write; published output; the logs of instances, builds,
@@ -356,6 +368,12 @@ stage 5.2 bring them in.
 server only once it is synced. On PostgreSQL each Hub therefore syncs,
 once a second, the logs that are being written on its node: those of
 its instances, and those of builds and runs written in the last 30 s.
+It does so only where a Hub on another node can read them: where
+another member exists, or the data directory is on a network file
+system. A single node on a local disk syncs nothing, and says so once
+in its log. The look for the logs of builds and runs reads at most
+4096 names of a directory at a time, and a new look waits until the
+one before has returned.
 A reader opens a log again each time it looks, so a run's log can be
 followed through any node, at most about a second behind. Nothing is
 sent from node to node. On SQLite nothing is synced: one node reads

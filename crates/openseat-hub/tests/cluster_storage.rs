@@ -659,12 +659,18 @@ fn a_node_whose_directory_stands_still_is_shown_stuck_and_answers_404() {
 }
 
 /// [5.2b1] A line written on one node is returned by the log API of
-/// another within 3 s, on a local directory. The line is a run's: a
+/// another within 3 s, on a local directory, and the node that writes
+/// says that it syncs its open logs. On a local directory the file
+/// system itself carries the line to the other Hub, so this test does
+/// not show that the sync carried it (C128(7)): that the syncer syncs
+/// each log it is given, and that the look finds the logs written
+/// lately, have tests of their own (`openseat-exec` `logs`, the Hub's
+/// `shared`). The line is a run's: a
 /// run's log is read by any node, by the run's id, while the log API of
 /// instances lists the instances of the node that is asked, and where
 /// an instance runs is decided by a later piece (5.2c).
 #[test]
-fn a_line_of_a_run_on_one_node_is_returned_by_the_log_api_of_another() {
+fn a_line_of_a_run_on_one_node_is_returned_by_another_on_a_local_directory_and_the_writer_syncs() {
     if !can_run("a_line_of_a_run_on_one_node") {
         return;
     }
@@ -718,9 +724,16 @@ fn a_line_of_a_run_on_one_node_is_returned_by_the_log_api_of_another() {
         "the other node did not return the line within {:?}: {other}",
         began.elapsed()
     );
-    // On PostgreSQL the node that writes syncs its open logs: its Hub
-    // has the task.
     assert!(writer.log().contains("this node starts a run"));
+    // With another member there, the node that writes syncs its open
+    // logs: its Hub says so.
+    assert!(
+        writer
+            .log()
+            .contains("this node syncs its open logs each second"),
+        "{}",
+        writer.log()
+    );
     runs_done(&cluster);
 }
 

@@ -1369,6 +1369,7 @@ pub fn start_log_syncer(
         // counts as a network one.
         let mut network: Option<bool> = None;
         let mut another = true;
+        let mut syncing: Option<bool> = None;
         let mut tick = tokio::time::interval(openseat_exec::logs::SYNC_EVERY);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -1401,7 +1402,22 @@ pub fn start_log_syncer(
                     .await
                     .ok();
             }
-            if !syncs_logs(network.unwrap_or(true), another) {
+            let syncs = syncs_logs(network.unwrap_or(true), another);
+            if syncing != Some(syncs) {
+                // Said when it changes, not at each round.
+                syncing = Some(syncs);
+                if syncs {
+                    tracing::info!(
+                        "this node syncs its open logs each second, for readers on other nodes"
+                    );
+                } else {
+                    tracing::info!(
+                        "this node does not sync its open logs: no other member is there, and \
+                         the data directory is on a local file system"
+                    );
+                }
+            }
+            if !syncs {
                 if due {
                     looked = Some(std::time::Instant::now());
                 }
@@ -2123,7 +2139,8 @@ mod tests {
         let from = source.find("pub fn start_log_syncer(").unwrap();
         let body = &source[from..];
         let body = &body[..body.find("\n}\n").unwrap()];
-        assert!(body.contains("if !syncs_logs(network.unwrap_or(true), another)"));
+        assert!(body.contains("let syncs = syncs_logs(network.unwrap_or(true), another);"));
+        assert!(body.contains("if !syncs {"));
         assert!(
             body.contains("looking.look(&shared.guarded"),
             "the bounded look"
