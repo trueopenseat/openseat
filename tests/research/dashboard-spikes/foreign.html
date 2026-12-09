@@ -1,0 +1,8 @@
+<!doctype html><html><body><script>
+window.spike = {
+  async call(url, init) {
+    try { const r = await fetch(url, init); return {ok: true, status: r.status}; }
+    catch (e) { return {ok: false, error: String(e.name)}; }
+  },
+};
+</script></body></html>
