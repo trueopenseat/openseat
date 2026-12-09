@@ -650,6 +650,8 @@ pub enum Claims {
     ByTheRules,
     /// Every claim is refused as full.
     Full,
+    /// Every claim is refused as stale, with the row's number.
+    Stale,
     /// Every claim fails, as while the database cannot be reached.
     Fail,
 }
@@ -675,15 +677,24 @@ pub enum Asked {
         node: NodeId,
         wanted: i64,
         reason: ClaimReason,
+        /// The user the instance is started for, if any (piece 5.2c2).
+        user: Option<UserId>,
         answer: Claimed,
     },
     GiveBack {
         node: NodeId,
         wanted: i64,
+        user: Option<UserId>,
     },
     Shrink {
         node: NodeId,
         answer: bool,
+    },
+    /// The row of a user's own instance is deleted when it names this
+    /// node (piece 5.2c2).
+    Unbind {
+        node: NodeId,
+        user: UserId,
     },
     Restamp {
         from: i64,
@@ -711,6 +722,9 @@ struct PlacesInner {
     asked: Vec<Asked>,
     /// The most current entries a space had after any claim.
     peak: BTreeMap<SpaceId, u32>,
+    /// Whose each user's own instance is, by space and user (piece
+    /// 5.2c2).
+    bound: BTreeMap<(SpaceId, UserId), NodeId>,
 }
 
 impl PlacesInner {
@@ -823,12 +837,24 @@ impl Places {
         self.lock().asked.clone()
     }
 
+    /// The row of `user` in `space`: whose their own instance is.
+    pub fn bound_of(&self, space: SpaceId, user: UserId) -> Option<NodeId> {
+        self.lock().bound.get(&(space, user)).cloned()
+    }
+
+    /// Puts the row of `user` in `space` on `node`, as a start on
+    /// another node does.
+    pub fn bind(&self, space: SpaceId, user: UserId, node: &NodeId) {
+        self.lock().bound.insert((space, user), node.clone());
+    }
+
     /// Removes the entries of `node`, as the cleaning of a member that
     /// was declared gone does.
     pub fn clean(&self, node: &NodeId) {
-        self.lock()
-            .entries
-            .retain(|(_, n, ..), _| n != node.as_str());
+        let mut inner = self.lock();
+        inner.entries.retain(|(_, n, ..), _| n != node.as_str());
+        // The rows of its users' own instances go with it.
+        inner.bound.retain(|_, n| n != node);
     }
 }
 
@@ -872,7 +898,7 @@ impl Placement for NodePlaces {
         wanted: i64,
         limits: PlaceLimits,
         reason: ClaimReason,
-        _user: Option<UserId>,
+        user: Option<UserId>,
     ) -> PortFuture<'a, Result<Claimed>> {
         Box::pin(async move {
             self.seen.lock().unwrap().push((self.starts)());
@@ -885,10 +911,23 @@ impl Placement for NodePlaces {
                 ));
             }
             let row = inner.wanted.get(&space).copied().unwrap_or(0);
+            // The user's row on another node is answered before there is
+            // any question of room.
+            let elsewhere = user.and_then(|user| {
+                inner
+                    .bound
+                    .get(&(space, user))
+                    .filter(|other| **other != self.id)
+                    .cloned()
+            });
             let answer = if inner.claims == Claims::Full {
                 Claimed::Full
-            } else if wanted != row {
+            } else if inner.claims == Claims::Stale || wanted != row {
+                // The test says that every claim is stale, or the number
+                // the claim was made for is not the row's.
                 Claimed::Stale { wanted: row }
+            } else if let Some(other) = elsewhere {
+                Claimed::UserElsewhere(other)
             } else {
                 inner.minimum.insert(space, limits.min);
                 let (current, all) = (inner.current(space), inner.all(space));
@@ -905,6 +944,10 @@ impl Placement for NodePlaces {
                         .entries
                         .entry((space, self.id.as_str().to_owned(), version, wanted))
                         .or_default() += 1;
+                    if let Some(user) = user {
+                        // The row is bound with the entry.
+                        inner.bound.insert((space, user), self.id.clone());
+                    }
                     let now = inner.current(space);
                     let peak = inner.peak.entry(space).or_default();
                     *peak = (*peak).max(now);
@@ -917,6 +960,7 @@ impl Placement for NodePlaces {
                 node: self.id.clone(),
                 wanted,
                 reason,
+                user,
                 answer: answer.clone(),
             });
             Ok(answer)
@@ -928,7 +972,7 @@ impl Placement for NodePlaces {
         space: SpaceId,
         version: VersionId,
         wanted: i64,
-        _user: Option<UserId>,
+        user: Option<UserId>,
     ) -> PortFuture<'a, Result<()>> {
         Box::pin(async move {
             self.reached().await?;
@@ -940,9 +984,30 @@ impl Placement for NodePlaces {
                     inner.entries.remove(&key);
                 }
             }
+            if let Some(user) = user
+                && inner.bound.get(&(space, user)) == Some(&self.id)
+            {
+                inner.bound.remove(&(space, user));
+            }
             inner.asked.push(Asked::GiveBack {
                 node: self.id.clone(),
                 wanted,
+                user,
+            });
+            Ok(())
+        })
+    }
+
+    fn unbind<'a>(&'a self, space: SpaceId, user: UserId) -> PortFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.reached().await?;
+            let mut inner = self.places.lock();
+            if inner.bound.get(&(space, user)) == Some(&self.id) {
+                inner.bound.remove(&(space, user));
+            }
+            inner.asked.push(Asked::Unbind {
+                node: self.id.clone(),
+                user,
             });
             Ok(())
         })

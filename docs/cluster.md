@@ -537,7 +537,7 @@ instances there are. On SQLite the Hub is alone and decides by itself.
 *   **The maximum.** At most `max_instances` of the space's current
     version run among the members. While a change replaces the version,
     the new version's first instance may bring the total up to twice the
-    maximum.
+    maximum, and never further: see **A change** below.
 *   **The minimum.** A node does not keep a minimum of its own: the
     minimum is the cluster's. Every few seconds each node looks for the
     spaces that have fewer instances than their minimum, waits half a
@@ -555,9 +555,69 @@ instances there are. On SQLite the Hub is alone and decides by itself.
     are stopped, and the event `space.over_limit` names them. An
     instance of an earlier version of a space, found at a start, has no
     place and drains.
-*   **Two nodes with different settings** of one space write the
-    minimum in turn, until a change of the settings writes it once for
-    the cluster. Keep the settings alike on every node.
+*   **A change.** Every write that changes what an instance's
+    specification is built from raises the space's number in the
+    database, in the same transaction: a version made active, a change
+    of settings, a secret set or removed, an attachment or an
+    integration changed, a backend assigned. Each node reads the numbers
+    of the spaces it has instances of every `cluster.poll_interval`
+    (2 seconds by default) and builds the specification again when the
+    number moved. It then replaces its own instances as a single node
+    does: a new instance is ready before the old ones are drained. The
+    old instances keep their places at the old number until they end,
+    the new ones are counted at the new number. So the total never
+    passes twice the maximum, and is back at the maximum when the change
+    is over. A node with no instance of the space does nothing until it
+    needs one. The write that raised the number also writes the space's
+    minimum, once for the cluster, when the space's own settings set
+    one.
+*   **A node that lacks what the version needs** keeps the instances it
+    runs, records the event `node.version_unavailable` once for the
+    version, and publishes the version among those it cannot start. The
+    other nodes serve the space. It builds the specification again when
+    it finds that it can start the version.
+*   **A node that is cut off** keeps running the old version, and an old
+    secret, until it returns: for at most `access.max_stale`, after
+    which it serves nothing that needs authorisation.
+*   **What each node publishes.** With every heartbeat a node publishes,
+    for each space it has instances of, the instances counted per
+    version and the free slots of its ready instances; whether it can
+    still start an instance within its host limits; and the versions it
+    cannot start. A published value is at most 256 KB: a node with more
+    to say leaves its spaces out. Readers ignore a value older than three
+    heartbeats, and a member that is not `active`. It is used for
+    `spare_slots` and for display, and by nothing that must be exact.
+*   **Spare slots.** When the free slots the nodes publish for a space
+    sum to less than its `spare_slots`, a node may add an instance, as
+    for a request that waits. What is published is a few seconds old, so
+    the cluster may briefly have an instance more than it needs, which
+    scaling down removes.
+*   **Where the instances run** is shown on the space's page, under "On
+    the nodes", and in the `nodes` field of the space in the API: per
+    node, the instances of each version, the free slots, whether the node
+    can start more, and whether it cannot start the active version.
+    `openseat admin nodes` shows, per node, the number of instances it
+    published.
+*   **A user's own instance** (`identity = "start"`) runs on one node.
+    The node writes the user's row in the database in the same
+    transaction as the place, before it starts the instance, and deletes
+    it when the instance has stopped or failed to start. A node that
+    receives a request for a user whose row names another member starts
+    nothing for that user and answers `503` with
+    [`node.session_elsewhere`](./troubleshooting.md#nodesession_elsewhere);
+    nobody else is affected. With a balancer that keeps browsers on their
+    node this happens when the same user arrives a second way, from
+    another device. When the member that holds the row is declared gone,
+    its rows go with it: if its instance is in fact still running, the
+    user may get a second one on another node, and the first node stops
+    its own when it comes back and finds that the row is another's. The
+    limits per user, the waiting limit and the back-off after crashes
+    are counted by each node for itself: with N nodes the effective limit
+    is up to N times the setting.
+*   **Two nodes with different settings** of one space build different
+    specifications, and each node's claims write the minimum of the
+    specification it was built from. Keep the settings alike on every
+    node.
 *   A node that cannot reach the database starts no instance, counts
     no crash, and serves the sessions it has.
 
@@ -597,8 +657,6 @@ These parts of stage 5.2 are not built yet:
     [jobs.md](./jobs.md#the-operators-limits)), a node that comes back
     takes its runs back, and a run of a node that stays away is
     recorded `lost` and left for an administrator to start again;
-*   a user's own instance on one node, and a browser's session on another
-    node ([`node.session_elsewhere`](./troubleshooting.md#nodesession_elsewhere));
 *   the trees of builds, runs and instances through the guarded calls
     of [The data directory of a
     member](#the-data-directory-of-a-member): a build or a start on a
