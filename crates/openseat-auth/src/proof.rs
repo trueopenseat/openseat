@@ -16,7 +16,6 @@ use openseat_types::event::Event;
 use openseat_types::id::UserId;
 use openseat_types::{Error, ErrorCode, Result};
 use std::net::IpAddr;
-use std::sync::Arc;
 
 /// How old a proof may be: five minutes.
 pub const FRESH_PROOF: Millis = crate::device::FRESH_SIGN_IN;
@@ -53,6 +52,19 @@ impl Principal {
                 .is_some_and(|at| at <= now + crate::MINUTE && now - at <= FRESH_PROOF)
     }
 
+    /// Whether the credential is a sign-in session that began at most five
+    /// minutes ago, by proof or by an ordinary sign-in through a provider.
+    /// This is the rule for approving a command-line sign-in below the
+    /// `admin` scope (DB-23): a thief of the cookie does not hold the
+    /// provider's.
+    pub fn has_recent_session(&self, now: Millis) -> bool {
+        self.session.is_some()
+            && self
+                .session_signed_in_at
+                .or(self.session_started_at)
+                .is_some_and(|at| at <= now + crate::MINUTE && now - at <= FRESH_PROOF)
+    }
+
     /// Refuses, with `auth.recent_signin_required`, unless the credential
     /// is a sign-in session whose person signed in at most five minutes
     /// ago.
@@ -74,10 +86,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// the device flow's approval. A provider counts only when the
     /// operator set `fresh_sign_in` on it.
     pub async fn fresh_way(&self, user: &User) -> Result<FreshWay> {
-        if user.password_hash.is_some() && !user.must_change_password {
+        if self.local_password_usable(user) {
             return Ok(FreshWay::Password);
         }
-        if let Some(provider) = self.fresh_provider(user, true).await? {
+        if let Some(provider) = self.reauthentication_provider(user).await? {
             return Ok(FreshWay::Provider(provider.config.name.clone()));
         }
         Ok(match self.host_identity_of(user).await? {
@@ -182,26 +194,32 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Ok(())
     }
 
-    /// As [`Auth::begin_fresh_sign_in`], for a page that wants a fresh
-    /// sign-in: only at a provider the operator set `fresh_sign_in` on.
-    pub async fn begin_page_fresh_sign_in(
-        &self,
-        user: &User,
-        return_to: &str,
-        client_addr: IpAddr,
-    ) -> Result<Option<crate::accounts::ProviderStart>> {
-        self.begin_fresh_at(user, return_to, client_addr, true)
-            .await
+    /// Whether the account has a local password the Hub may check: it has
+    /// one, it is not a one-time password, and `auth.local` lets the
+    /// account sign in with it. Without this the account is treated as
+    /// having no password (DB-24).
+    pub fn local_password_usable(&self, user: &User) -> bool {
+        user.password_hash.is_some()
+            && !user.must_change_password
+            && (self.inner.config.local == openseat_types::config::LocalSignIn::All
+                || user.role == openseat_store::model::ServerRole::Admin)
     }
 
-    pub(crate) async fn fresh_provider(
+    /// As [`Auth::create_connect_token`], for a page that checked the
+    /// proof with [`Auth::prove_fresh`].
+    pub async fn create_connect_token_proved(
         &self,
-        user: &User,
-        only_set: bool,
-    ) -> Result<Option<Arc<crate::provider::External>>> {
-        Ok(self
-            .reauthentication_provider(user)
-            .await?
-            .filter(|p| !only_set || p.config.fresh_sign_in))
+        actor: &Principal,
+        new: crate::token::NewToken,
+        proof: &FreshProof,
+    ) -> Result<crate::token::IssuedToken> {
+        if proof.user != actor.user.id {
+            return Err(Error::new(
+                ErrorCode::AuthForbidden,
+                "A token is made on a page for the person who proved who they are, and no one \
+                 else.",
+            ));
+        }
+        self.create_connect_token(actor, new, |_, _| Ok(())).await
     }
 }

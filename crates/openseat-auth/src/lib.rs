@@ -212,11 +212,17 @@ pub struct Principal {
     /// For an interactive token, issued by `openseat login`: when its
     /// person signed in. `None` for any other credential.
     pub signed_in_at: Option<Millis>,
-    /// For a sign-in session: when its person signed in (C30). `None` for
-    /// a token, and for a session made before stage 3b. Only the account
-    /// page's form for Connect-form tokens reads it, through
-    /// [`Principal::require_recent_session_sign_in`].
+    /// For a sign-in session: when its person signed in by proof (the
+    /// password checked, or a provider asked to sign them in again). `None`
+    /// for a token, and for a session from an ordinary sign-in through a
+    /// provider. Read by [`Principal::has_fresh_session_proof`] (the rule
+    /// for a token made with a session) and by the approval of a
+    /// command-line sign-in, which gives it to the token.
     pub session_signed_in_at: Option<Millis>,
+    /// For a sign-in session: when the session began. `None` for a token.
+    /// An ordinary sign-in through a provider has this and no
+    /// `session_signed_in_at`.
+    pub session_started_at: Option<Millis>,
     /// The address the request came from, for the event log.
     pub source_addr: Option<IpAddr>,
 }
@@ -255,10 +261,9 @@ impl Principal {
     }
 
     /// Refuses, with `auth.recent_signin_required`, unless the credential
-    /// is a sign-in session whose person signed in within the last 15
-    /// minutes (C30). Only the account page's form that creates a token of
-    /// Posit Connect's form calls it; every other check of a recent sign-in
-    /// is [`Principal::require_recent_sign_in`], which refuses sessions.
+    /// is a sign-in session whose person signed in by proof within the last
+    /// 15 minutes (C30). No page uses it now: the pages that make a token
+    /// ask for the proof of [`crate::proof`] (DB-17, DB-23).
     pub fn require_recent_session_sign_in(&self, now: Millis) -> Result<()> {
         let recent = self.session.is_some()
             && self
@@ -476,6 +481,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             token: None,
             signed_in_at: None,
             session_signed_in_at: session.signed_in_at,
+            session_started_at: Some(session.created_at),
             source_addr,
         })
     }
@@ -542,6 +548,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     .then_some(found.token.signed_in_at)
                     .flatten(),
                 session_signed_in_at: None,
+                session_started_at: None,
                 source_addr,
             }),
             TokenLookup::Unknown => Err(Error::new(

@@ -318,8 +318,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// `deploy:<space>` together; never `run` or `admin`. It may be created
     /// only while the extension is on, only for oneself, and only by a
     /// person who signed in within 15 minutes: `caller_signed_in` is the
-    /// check of the caller (a token from `openseat login`, or the account
-    /// page's session), run here after the cheaper refusals.
+    /// check of the caller (a token from `openseat login`), run here after
+    /// the cheaper refusals. The account page does not come here: it uses
+    /// `create_connect_token_proved`, with a fresh proof.
     pub async fn create_connect_token(
         &self,
         actor: &Principal,

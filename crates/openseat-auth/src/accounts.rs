@@ -318,20 +318,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         return_to: &str,
         client_addr: IpAddr,
     ) -> Result<Option<ProviderStart>> {
-        self.begin_fresh_at(user, return_to, client_addr, false)
-            .await
-    }
-
-    /// [`Auth::begin_fresh_sign_in`], and with `only_set` only at a
-    /// provider the operator set `fresh_sign_in` on.
-    pub(crate) async fn begin_fresh_at(
-        &self,
-        user: &User,
-        return_to: &str,
-        client_addr: IpAddr,
-        only_set: bool,
-    ) -> Result<Option<ProviderStart>> {
-        let Some(provider) = self.fresh_provider(user, only_set).await? else {
+        let Some(provider) = self.reauthentication_provider(user).await? else {
             return Ok(None);
         };
         if !self
@@ -370,8 +357,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .await
     }
 
-    /// An `oidc` or `saml` provider that the account is linked to and that
-    /// can be used. An `oauth2` provider cannot say when the person signed
+    /// An `oidc` or `saml` provider that the account is linked to, that
+    /// can be used, and that the operator set `fresh_sign_in` on (DB-18,
+    /// DB-24: the one rule of the whole Hub). Every linked provider is
+    /// looked at. An `oauth2` provider cannot say when the person signed
     /// in.
     pub(crate) async fn reauthentication_provider(
         &self,
@@ -389,6 +378,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .iter()
             .find(|p| {
                 matches!(p.config.kind, ProviderKind::Oidc | ProviderKind::Saml)
+                    && p.config.fresh_sign_in
                     && p.fault().is_none()
                     && identities.iter().any(|i| i.provider == p.id())
             })
@@ -474,6 +464,25 @@ impl<S: Store + Clone + 'static> Auth<S> {
                      account page and sign in at the provider when asked.",
             )),
             None => {
+                if flow.fresh {
+                    // The proof is for the account that asked for it. If
+                    // the provider signed in another one, nothing is
+                    // proved and no one is signed in.
+                    let asked = match callback.session {
+                        Some(value) => self.live_session(value).await?.map(|(_, user)| user.id),
+                        None => None,
+                    };
+                    let signed = self.linked_account(provider, &identity).await?;
+                    if asked.is_none() || signed.map(|u| u.id) != asked {
+                        return Err(Error::new(
+                            ErrorCode::AuthForbidden,
+                            "You signed in at the provider as someone else than the account \
+                             that asked to sign in again, or you are no longer signed in here. \
+                             Nothing was proved. Go back to the page, and sign in with the same \
+                             account.",
+                        ));
+                    }
+                }
                 let user = self
                     .account_of(provider, &identity, callback.client_addr)
                     .await?;
