@@ -44,6 +44,21 @@ const DECLARE_AGAIN_MS: u64 = 10_000;
 /// each instance it has, and up to this long more at random (C126(5)).
 const MINIMUM_WAIT_MS: u64 = 500;
 
+/// The most the wait before a start for the minimum counts for the
+/// instances a node has, in milliseconds: the spreading between nodes
+/// needs no more, and a node that holds many must not miss the minute the
+/// cluster has to reach its minimum (C131(4)).
+const MINIMUM_WAIT_CAP_MS: u64 = 10_000;
+
+/// The wait before a start for the minimum: half a second for each
+/// instance of the space the node has, at most [`MINIMUM_WAIT_CAP_MS`],
+/// and `random` more (C126(5), C131(4)).
+fn minimum_wait_ms(has: u64, random: u64) -> u64 {
+    has.saturating_mul(MINIMUM_WAIT_MS)
+        .min(MINIMUM_WAIT_CAP_MS)
+        .saturating_add(random)
+}
+
 /// Called when a claim was refused as stale, with the space and the
 /// number its row has now: the Hub builds the space's spec again and
 /// gives it to [`Dispatcher::set_spec`].
@@ -294,10 +309,11 @@ impl Dispatcher {
                 Some(spec) if spec.wanted != wanted => Noted::Stale,
                 Some(_) => {
                     if core.short.is_none_or(|short| short.wanted != wanted) {
-                        let has = self.ctx.budgets().all_instances();
-                        let wait = has
-                            .saturating_mul(MINIMUM_WAIT_MS)
-                            .saturating_add(self.ctx.random_below(MINIMUM_WAIT_MS));
+                        // The instances of this space, not of the node: a
+                        // node that holds many of others must not wait
+                        // for them (C131(4)).
+                        let has = core.instances.len() as u64;
+                        let wait = minimum_wait_ms(has, self.ctx.random_below(MINIMUM_WAIT_MS));
                         core.short = Some(Short {
                             wanted,
                             due: now.saturating_add(wait),
@@ -737,14 +753,32 @@ impl SpaceCore {
     /// How long until the wait before a start for the minimum is over.
     pub(crate) fn place_wake(&self) -> Option<Duration> {
         let now = self.ctx.clock.now();
+        // Only a time in the future wakes the space: a wait that is over
+        // and that the space cannot act on (a crash loop, a database that
+        // is out of reach) is told again by the poll, and must not make
+        // the space pass every 10 ms meanwhile (C131(3)).
+        let ahead = |at: u64| (at > now).then_some(at);
         let at = [
-            self.short.map(|short| short.due),
-            self.declare_again,
-            (self.unplaced_until > now).then_some(self.unplaced_until),
+            self.short.and_then(|short| ahead(short.due)),
+            self.declare_again.and_then(ahead),
+            ahead(self.unplaced_until),
         ];
         at.into_iter()
             .flatten()
             .min()
             .map(|at| Duration::from_millis(at.saturating_sub(now)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wait_before_a_start_for_the_minimum_has_a_cap() {
+        assert_eq!(minimum_wait_ms(0, 100), 100);
+        assert_eq!(minimum_wait_ms(3, 0), 1_500);
+        assert_eq!(minimum_wait_ms(200, 0), 10_000);
+        assert_eq!(minimum_wait_ms(200, 499), 10_499);
     }
 }

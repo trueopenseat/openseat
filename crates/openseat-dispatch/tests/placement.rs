@@ -513,8 +513,8 @@ async fn a_space_below_its_minimum_gets_an_instance_after_the_wait() {
     assert_eq!(h.d.below_minimum(app.space, 7, 1), Noted::Stale);
     assert_eq!(h.d.below_minimum(app.space, 0, 1), Noted::Waits);
     h.settle().await;
-    // Half a second for the instance it has, and up to as much more.
-    h.advance(Duration::from_millis(450)).await;
+    // The instance it has is of another space and costs no wait (C131(4));
+    // there is up to half a second of random wait.
     assert_eq!(minimum(&places), Vec::new(), "asked before the wait");
     // Told again meanwhile: the wait is not begun anew.
     assert_eq!(h.d.below_minimum(app.space, 0, 1), Noted::Waits);
