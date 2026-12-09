@@ -729,13 +729,13 @@ impl<S: Store + 'static> Janitor<S> {
             .collect();
         // A member cleaned in this pass is cleaned, by the same test the
         // writer of owed ends uses (C133(4)). The snapshot was read
-        // before that cleaning.
+        // before the declaration, so that member is not ended in it yet.
+        let cleaned_now = |id: &NodeId| report.cleaned.iter().any(|(found, _)| found == id);
         let cleaned: Vec<&NodeId> = members
             .iter()
             .filter(|(member, _)| {
-                member.state.is_ended()
-                    && (member.cleaned_at.is_some()
-                        || report.cleaned.iter().any(|(id, _)| *id == member.id))
+                cleaned_now(&member.id)
+                    || (member.state.is_ended() && member.cleaned_at.is_some())
             })
             .map(|(member, _)| &member.id)
             .collect();
