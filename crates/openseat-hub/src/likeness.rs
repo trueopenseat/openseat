@@ -490,4 +490,70 @@ mod tests {
             vec![("cluster.node_timeout".to_owned(), true)]
         );
     }
+
+    /// The items of a configuration whose first backend is of `kind`,
+    /// after `change`.
+    fn items_with(
+        keys: &Keys,
+        kind: openseat_types::config::BackendKind,
+        change: impl Fn(&mut HubConfig),
+    ) -> BTreeMap<String, String> {
+        let mut config = config();
+        config.backends[0].kind = kind;
+        change(&mut config);
+        fingerprints(&config, keys, None, "p")
+    }
+
+    fn enforced_names(a: &BTreeMap<String, String>, b: &BTreeMap<String, String>) -> Vec<String> {
+        differences(a, b)
+            .into_iter()
+            .filter(|d| d.enforced)
+            .map(|d| d.item)
+            .collect()
+    }
+
+    #[test]
+    fn the_id_range_of_a_systemd_backend_is_in_its_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::load_or_create(dir.path()).unwrap();
+        use openseat_types::config::BackendKind::Systemd;
+        let one = items_with(&keys, Systemd, |c| c.isolation.uid_range = [61184, 65519]);
+        let two = items_with(&keys, Systemd, |c| c.isolation.uid_range = [200000, 299999]);
+        assert_eq!(enforced_names(&one, &two), vec!["backend.testing"]);
+        // The range is not also in the rest of the configuration.
+        assert_eq!(one["shown.configuration"], two["shown.configuration"]);
+    }
+
+    #[test]
+    fn the_subordinate_id_ranges_of_a_podman_backend_are_in_its_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::load_or_create(dir.path()).unwrap();
+        use openseat_types::config::BackendKind::Podman;
+        let ranges = |spaces: (u32, u32), builds: (u32, u32)| {
+            items_with(&keys, Podman, move |c| {
+                let podman = c.backends[0].podman.get_or_insert_with(Default::default);
+                podman.space_uids = spaces;
+                podman.build_uids = builds;
+            })
+        };
+        let one = ranges((10000, 19999), (30000, 30999));
+        let spaces = ranges((10000, 24999), (30000, 30999));
+        let builds = ranges((10000, 19999), (40000, 40999));
+        assert_eq!(enforced_names(&one, &spaces), vec!["backend.testing"]);
+        assert_eq!(enforced_names(&one, &builds), vec!["backend.testing"]);
+        assert!(enforced_names(&one, &ranges((10000, 19999), (30000, 30999))).is_empty());
+    }
+
+    #[test]
+    fn a_process_backend_has_no_id_range_in_any_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::load_or_create(dir.path()).unwrap();
+        use openseat_types::config::BackendKind::Process;
+        let one = items_with(&keys, Process, |c| c.isolation.uid_range = [61184, 65519]);
+        let two = items_with(&keys, Process, |c| c.isolation.uid_range = [200000, 299999]);
+        assert_eq!(
+            one, two,
+            "the range is the backend's alone, and a process backend has none"
+        );
+    }
 }

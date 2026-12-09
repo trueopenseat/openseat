@@ -444,7 +444,8 @@ fn set_mode(path: &std::path::Path, mode: u32) {
 
 /// The configuration of the node `index`: the `[cluster]` table the
 /// harness wrote is taken out, the name of the node is `name`, the text
-/// is changed by `changes`, and `extra` is added at the end.
+/// is changed by `changes`, and `extra` is added at the end. The text
+/// is always the one the harness wrote, not the one of an earlier call.
 fn config_with(
     cluster: &Cluster,
     index: usize,
@@ -452,8 +453,15 @@ fn config_with(
     extra: &str,
     changes: &[(&str, &str)],
 ) -> String {
+    // The first call keeps the configuration the harness wrote, and every
+    // call starts from that copy: a node that was refused at the start has
+    // the changed file of the call before.
     let path = cluster.node(index).config_path();
-    let mut text = std::fs::read_to_string(&path).unwrap();
+    let original = path.with_extension("toml.original");
+    if !original.exists() {
+        std::fs::copy(&path, &original).unwrap();
+    }
+    let mut text = std::fs::read_to_string(&original).unwrap();
     text = text.replace(CLUSTER, "");
     text = text.replace(
         &format!("name = \"n{index}\""),
@@ -548,19 +556,10 @@ fn a_node_that_differs_from_the_cluster_stays_joining_and_the_difference_is_show
     assert!(log.contains("cluster.run_grace"), "{log}");
     assert_eq!(state_of_name(&cluster, "n1-grace"), "joining");
 
-    // Another id range: the ids of the instances of a space have one
-    // owner. §6 puts the range in the item of the backend.
-    let config = config_with(
-        &cluster,
-        1,
-        "n1-ids",
-        &format!("{CLUSTER}[isolation]\nuid_range = [200000, 299999]\n"),
-        &[],
-    );
-    let log = refused_at_start(&cluster, 1, &config);
-    assert!(log.contains("node.mismatch"), "{log}");
-    assert!(log.contains("backend."), "{log}");
-    assert_eq!(state_of_name(&cluster, "n1-ids"), "joining");
+    // Another id range is not tried here: the backend of the harness is
+    // of kind `process`, which has no id range. The range is part of the
+    // item of a `systemd` or a `podman` backend, and the unit tests in
+    // `src/likeness.rs` show it.
 
     // Another data directory: the environments hold absolute paths.
     let config = config_with(
