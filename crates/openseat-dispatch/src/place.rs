@@ -44,6 +44,21 @@ const DECLARE_AGAIN_MS: u64 = 10_000;
 /// each instance it has, and up to this long more at random (C126(5)).
 const MINIMUM_WAIT_MS: u64 = 500;
 
+/// The most the wait before a start for the minimum counts for the
+/// instances a node has, in milliseconds: the spreading between nodes
+/// needs no more, and a node that holds many must not miss the minute the
+/// cluster has to reach its minimum (C131(4)).
+const MINIMUM_WAIT_CAP_MS: u64 = 10_000;
+
+/// The wait before a start for the minimum: half a second for each
+/// instance of the space the node has, at most [`MINIMUM_WAIT_CAP_MS`],
+/// and `random` more (C126(5), C131(4)).
+fn minimum_wait_ms(has: u64, random: u64) -> u64 {
+    has.saturating_mul(MINIMUM_WAIT_MS)
+        .min(MINIMUM_WAIT_CAP_MS)
+        .saturating_add(random)
+}
+
 /// Called when a claim was refused as stale, with the space and the
 /// number its row has now: the Hub builds the space's spec again and
 /// gives it to [`Dispatcher::set_spec`].
@@ -210,6 +225,23 @@ pub(crate) async fn call(
             PlaceCall::Restamp { version, from, to } => {
                 placed.placement.restamp(space, *version, *from, *to).await
             }
+            PlaceCall::Reclaim {
+                version,
+                wanted,
+                limits,
+                ..
+            } => placed
+                .placement
+                .claim(space, *version, *wanted, *limits, ClaimReason::Demand, None)
+                .await
+                .map(|claimed| match claimed {
+                    Claimed::Yes => true,
+                    Claimed::Stale { wanted } => {
+                        (placed.stale)(space, wanted);
+                        false
+                    }
+                    Claimed::Full | Claimed::HeldBy(_) | Claimed::UserElsewhere(_) => false,
+                }),
             PlaceCall::Declare { wanted, min } => placed
                 .placement
                 .declare(space, *wanted, *min)
@@ -243,6 +275,15 @@ pub(crate) enum PlaceCall {
         wanted: i64,
         min: u32,
     },
+    /// The place of an instance that took work while the question whether
+    /// it may be stopped was open: the store freed it, and it is asked for
+    /// again as a claim for demand (C131(1)).
+    Reclaim {
+        instance: InstanceId,
+        version: VersionId,
+        wanted: i64,
+        limits: PlaceLimits,
+    },
     /// The space's number changed and its spec did not.
     Restamp {
         version: VersionId,
@@ -274,6 +315,22 @@ impl Dispatcher {
         let _ = self.ctx.placement.set(Placed { placement, stale });
     }
 
+    /// Mixes `salt`, the node's own, into the random part of the wait, so
+    /// that two nodes started in the same millisecond draw different
+    /// waits (C131 round b).
+    pub fn mix_wait_seed(&self, salt: u64) {
+        let seed = self.ctx.jitter.load(Ordering::Relaxed);
+        self.ctx.jitter.store(
+            seed ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Whether [`Dispatcher::shutdown`] was called.
+    pub fn is_shut_down(&self) -> bool {
+        self.ctx.stopped.load(Ordering::SeqCst)
+    }
+
     /// Told by the Hub's poll that `space` has `missing` instances less
     /// than its minimum, counted for the number `wanted`. The node waits
     /// half a second for each instance it has and up to half a second
@@ -294,10 +351,11 @@ impl Dispatcher {
                 Some(spec) if spec.wanted != wanted => Noted::Stale,
                 Some(_) => {
                     if core.short.is_none_or(|short| short.wanted != wanted) {
-                        let has = self.ctx.budgets().all_instances();
-                        let wait = has
-                            .saturating_mul(MINIMUM_WAIT_MS)
-                            .saturating_add(self.ctx.random_below(MINIMUM_WAIT_MS));
+                        // The instances of this space, not of the node: a
+                        // node that holds many of others must not wait
+                        // for them (C131(4)).
+                        let has = core.instances.len() as u64;
+                        let wait = minimum_wait_ms(has, self.ctx.random_below(MINIMUM_WAIT_MS));
                         core.short = Some(Short {
                             wanted,
                             due: now.saturating_add(wait),
@@ -338,6 +396,12 @@ impl Dispatcher {
                         .or_default() += 1;
                 }
             }
+            // A place that was given up and is not yet given back is
+            // still in the store's entry: it counts as running, or the
+            // comparison would take it off a second time (C131(2)).
+            for ((version, wanted), owed) in &core.backs_owed {
+                *running.entry((shared.id, *version, *wanted)).or_default() += *owed;
+            }
         }
         let running: Vec<RunningPlaces> = running
             .into_iter()
@@ -357,7 +421,7 @@ impl Dispatcher {
             };
             // The entry has places for the oldest; the newest are the
             // ones without.
-            let without: Vec<(InstanceId, PlaceLimits)> = {
+            let without: Vec<(InstanceId, Option<PlaceLimits>)> = {
                 let core = shared.lock();
                 let mut held: Vec<_> = core
                     .instances
@@ -368,13 +432,9 @@ impl Dispatcher {
                             && !i.state.is_terminal()
                     })
                     .map(|i| {
-                        let limits = core.spec_of(i).map_or(
-                            PlaceLimits {
-                                max: u32::MAX,
-                                min: 0,
-                            },
-                            |spec| limits_of(spec),
-                        );
+                        // An instance with no specification has no limits
+                        // to claim by (C131 round b): it gets no claim.
+                        let limits = core.spec_of(i).map(|spec| limits_of(spec));
                         ((i.started_wall, i.id.clone()), limits)
                     })
                     .collect();
@@ -389,6 +449,19 @@ impl Dispatcher {
             };
             let mut stopped = Vec::new();
             for (id, limits) in without {
+                let Some(limits) = limits else {
+                    let mut core = shared.lock();
+                    let now = ctx.clock.now();
+                    if let Some(instance) = core.instances.get_mut(&id) {
+                        instance.place = Place::None;
+                    }
+                    // No limit was reached: the cause says what is
+                    // missing (C139(3), L4).
+                    if core.stop(&id, "no_spec", now) {
+                        stopped.push(id);
+                    }
+                    continue;
+                };
                 let claim = placed.placement.claim(
                     lack.space,
                     lack.version,
@@ -430,6 +503,100 @@ impl Dispatcher {
                 report.stopped.extend(stopped);
             }
             shared.poke();
+        }
+        // An instance that runs and has no place (one whose claim for demand
+        // was refused or not answered, or one adopted from an earlier
+        // spec) asks for one, the oldest first; one that gets none is
+        // stopped (C139(2)). It is in no entry of the store, so the
+        // comparison above does not see it.
+        for shared in &spaces {
+            let unplaced: Vec<(InstanceId, VersionId, i64, PlaceLimits)> = {
+                let core = shared.lock();
+                let mut found: Vec<_> = core
+                    .instances
+                    .values()
+                    .filter(|i| i.place == Place::None && i.state == InstanceState::Ready)
+                    .filter_map(|i| {
+                        let spec = core.spec_of(i)?;
+                        Some((
+                            (i.started_wall, i.id.clone()),
+                            i.version_id,
+                            spec.wanted,
+                            limits_of(spec),
+                        ))
+                    })
+                    .collect();
+                found.sort_by(|a, b| a.0.cmp(&b.0));
+                found
+                    .into_iter()
+                    .map(|((_, id), version, wanted, limits)| (id, version, wanted, limits))
+                    .collect()
+            };
+            let mut stopped = Vec::new();
+            let mut version_stopped = None;
+            for (id, version, wanted, limits) in unplaced {
+                let claim = placed.placement.claim(
+                    shared.id,
+                    version,
+                    wanted,
+                    limits,
+                    ClaimReason::Demand,
+                    None,
+                );
+                match timed(ctx, CALL_LIMIT, claim).await {
+                    Some(Ok(Claimed::Yes)) => {
+                        // Only an instance that still has none and still
+                        // runs holds what was claimed; any other gives it
+                        // back.
+                        let kept = {
+                            let mut core = shared.lock();
+                            match core.instances.get_mut(&id) {
+                                Some(instance)
+                                    if instance.place == Place::None
+                                        && instance.state == InstanceState::Ready =>
+                                {
+                                    instance.place = Place::Held(wanted);
+                                    true
+                                }
+                                _ => false,
+                            }
+                        };
+                        if kept {
+                            report.claimed.push(id);
+                        } else {
+                            let _ = placed
+                                .placement
+                                .give_back(shared.id, version, wanted, None)
+                                .await;
+                        }
+                    }
+                    Some(Ok(Claimed::Full | Claimed::HeldBy(_) | Claimed::UserElsewhere(_))) => {
+                        let mut core = shared.lock();
+                        let now = ctx.clock.now();
+                        if core.stop(&id, "over_limit", now) {
+                            version_stopped = Some(version);
+                            stopped.push(id);
+                        }
+                    }
+                    Some(Ok(Claimed::Stale { wanted })) => (placed.stale)(shared.id, wanted),
+                    // No answer: it runs on, and the next comparison asks.
+                    Some(Err(_)) | None => {}
+                }
+            }
+            if let Some(version) = version_stopped {
+                let core = shared.lock();
+                core.event(
+                    "space.over_limit",
+                    Some(ErrorCode::NodeAtCapacity),
+                    json!({
+                        "instances": stopped.iter().map(InstanceId::as_str).collect::<Vec<_>>(),
+                        "version_id": version,
+                    }),
+                );
+                drop(core);
+                report.stopped.extend(stopped);
+                shared.poke();
+            }
         }
         // A number that could not be moved before is moved now.
         for shared in &spaces {
@@ -541,7 +708,15 @@ impl SpaceCore {
     pub(crate) fn on_place_answer(&mut self, answered: PlaceAnswer, now: u64) {
         let PlaceAnswer { call, answer } = answered;
         match call {
-            PlaceCall::GiveBack { .. } => {}
+            PlaceCall::GiveBack { version, wanted } => {
+                // Answered, or given up on: it counts no longer.
+                if let Some(owed) = self.backs_owed.get_mut(&(version, wanted)) {
+                    *owed = owed.saturating_sub(1);
+                    if *owed == 0 {
+                        self.backs_owed.remove(&(version, wanted));
+                    }
+                }
+            }
             PlaceCall::Shrink {
                 instance,
                 version,
@@ -551,11 +726,34 @@ impl SpaceCore {
                 self.shrinking = None;
                 let gone = std::mem::take(&mut self.shrunk_gone);
                 if answer == Some(true) {
+                    // It took work while the question was open (it is not
+                    // set aside meanwhile, C131(1)): it is kept, and its
+                    // place, which the store freed, is asked for again.
+                    let busy = self.instances.get(&instance).is_some_and(|found| {
+                        found.state == InstanceState::Ready && found.in_use > 0
+                    });
+                    let limits = self
+                        .instances
+                        .get(&instance)
+                        .and_then(|found| self.spec_of(found))
+                        .map(|spec| limits_of(spec));
                     if let Some(found) = self.instances.get_mut(&instance) {
                         // Its place is given up: it has none to give back.
                         found.place = Place::None;
                     }
-                    self.drain(&instance, "idle", now);
+                    match (busy, limits) {
+                        (true, Some(limits)) => {
+                            self.effects.push(Effect::Place(PlaceCall::Reclaim {
+                                instance,
+                                version,
+                                wanted,
+                                limits,
+                            }));
+                        }
+                        // Busy, and with no specification to claim by.
+                        (true, None) => self.drain(&instance, "no_spec", now),
+                        _ => self.drain(&instance, "idle", now),
+                    }
                 } else {
                     let idle = self
                         .current
@@ -567,10 +765,40 @@ impl SpaceCore {
                         // its place was not subtracted.
                         self.effects
                             .push(Effect::Place(PlaceCall::GiveBack { version, wanted }));
+                        *self.backs_owed.entry((version, wanted)).or_default() += 1;
                     }
                 }
                 self.moved();
             }
+            PlaceCall::Reclaim {
+                instance,
+                version,
+                wanted,
+                ..
+            } => match answer {
+                Some(true) => {
+                    if let Some(found) = self.instances.get_mut(&instance) {
+                        found.place = Place::Held(wanted);
+                    }
+                }
+                // Refused: there is no room for it, and the maximum is a
+                // promise of the cluster as a whole (C139(2)): it is
+                // stopped, and the event `space.over_limit` says so.
+                Some(false) if self.stop(&instance, "over_limit", now) => {
+                    self.event(
+                        "space.over_limit",
+                        Some(ErrorCode::NodeAtCapacity),
+                        json!({
+                            "instances": [instance.as_str()],
+                            "version_id": version,
+                        }),
+                    );
+                }
+                Some(false) => {}
+                // No answer: it has no place, and the next comparison
+                // asks for one again.
+                None => {}
+            },
             PlaceCall::Restamp { version, from, to } => {
                 if answer == Some(true) {
                     for instance in self.instances.values_mut() {
@@ -679,6 +907,7 @@ impl SpaceCore {
         }
         self.effects
             .push(Effect::Place(PlaceCall::GiveBack { version, wanted }));
+        *self.backs_owed.entry((version, wanted)).or_default() += 1;
     }
 
     /// Asks whether the idle instance `id` may be stopped. False when it
@@ -737,14 +966,32 @@ impl SpaceCore {
     /// How long until the wait before a start for the minimum is over.
     pub(crate) fn place_wake(&self) -> Option<Duration> {
         let now = self.ctx.clock.now();
+        // Only a time in the future wakes the space: a wait that is over
+        // and that the space cannot act on (a crash loop, a database that
+        // is out of reach) is told again by the poll, and must not make
+        // the space pass every 10 ms meanwhile (C131(3)).
+        let ahead = |at: u64| (at > now).then_some(at);
         let at = [
-            self.short.map(|short| short.due),
-            self.declare_again,
-            (self.unplaced_until > now).then_some(self.unplaced_until),
+            self.short.and_then(|short| ahead(short.due)),
+            self.declare_again.and_then(ahead),
+            ahead(self.unplaced_until),
         ];
         at.into_iter()
             .flatten()
             .min()
             .map(|at| Duration::from_millis(at.saturating_sub(now)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wait_before_a_start_for_the_minimum_has_a_cap() {
+        assert_eq!(minimum_wait_ms(0, 100), 100);
+        assert_eq!(minimum_wait_ms(3, 0), 1_500);
+        assert_eq!(minimum_wait_ms(200, 0), 10_000);
+        assert_eq!(minimum_wait_ms(200, 499), 10_499);
     }
 }

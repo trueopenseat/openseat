@@ -2718,10 +2718,12 @@ name = "openseat-dispatch"
 version = "0.1.0"
 dependencies = [
  "openseat-exec",
+ "openseat-store",
  "openseat-telemetry",
  "openseat-types",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "uuid",
 ]

@@ -586,6 +586,12 @@ impl Dispatcher {
         self.registry().values().cloned().collect()
     }
 
+    /// The passes the task of `space` has made. For tests.
+    #[doc(hidden)]
+    pub fn passes_of(&self, space: SpaceId) -> u64 {
+        self.find(space).map_or(0, |shared| shared.passes())
+    }
+
     pub(crate) fn find(&self, space: SpaceId) -> Option<Arc<Shared>> {
         self.registry().get(&space).cloned()
     }
@@ -899,6 +905,34 @@ impl Dispatcher {
         for shared in spaces {
             shared.poke();
         }
+    }
+
+    /// The places of `space` that were given up and are not yet given
+    /// back to the store. For tests.
+    #[doc(hidden)]
+    pub fn backs_owed(&self, space: SpaceId) -> u32 {
+        self.find(space)
+            .map_or(0, |shared| shared.lock().backs_owed.values().sum())
+    }
+
+    /// How many instances of `space` hold a place or have a claim under
+    /// way: the Hub's own account of its places. For tests.
+    #[doc(hidden)]
+    pub fn places_held(&self, space: SpaceId) -> usize {
+        self.find(space).map_or(0, |shared| {
+            shared
+                .lock()
+                .instances
+                .values()
+                .filter(|i| !matches!(i.place, crate::place::Place::None))
+                .count()
+        })
+    }
+
+    /// The backend and placement calls that are under way. For tests.
+    #[doc(hidden)]
+    pub fn calls_in_flight(&self) -> usize {
+        self.ctx.in_flight.load(Ordering::SeqCst)
     }
 
     /// Whether nothing is in progress: no backend call in flight and no

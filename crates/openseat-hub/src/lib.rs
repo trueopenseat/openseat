@@ -28,6 +28,7 @@ pub mod listener;
 pub mod membership;
 pub mod mounts;
 pub mod origin;
+pub mod placement;
 pub mod rotate_keys;
 pub mod safeguards;
 pub mod shared;
