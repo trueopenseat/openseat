@@ -3291,8 +3291,9 @@ impl<S: Store + 'static> Deployer<S> {
     /// is gone. An end has two parts, and each is asked for by itself:
     ///
     /// *   In the database, the event `deployment.failed` or
-    ///     `deployment.succeeded` and, before it, the failed try of a
-    ///     followed commit. Whether it is written is asked of the
+    ///     `deployment.succeeded` and, after it, the failed try of a
+    ///     followed commit (recorded once the event is stored, as the
+    ///     order below says). Whether it is written is asked of the
     ///     database, which every node reads: the store takes one
     ///     event of an end for a deployment (C130(2)). Two writers at
     ///     once, on one node or two, store one event, and the one
