@@ -134,8 +134,13 @@ marked less, on purpose:
 | Answer | What it lacks | Why |
 | --- | --- | --- |
 | `/.openseat-hub/live` and `/.openseat-hub/ready` | The frame, referrer, policy and cross-origin headers. It has `nosniff` and `no-store`. | A load balancer asks for them on any host, before the Hub knows which host it is. The answer is one plain word. |
-| `421`, for a host the Hub does not serve | All of them. | It is given before the Hub knows whose request it is. It is a short error, with no page and no one's data. |
-| `/s/<space>/` with `content.mode = "same-origin"` | The frame and policy headers, and the cross-origin headers. | The answer is the application's own, and an application has to run. This mode is for a development machine only. |
+| `421`, for a host the Hub does not serve | The frame, referrer, policy and cross-origin headers. It has `nosniff` and `no-store`. | It is given before the Hub knows whose request it is. It is a short error, with no page and no one's data. |
+| `/s/<space>/` with `content.mode = "same-origin"` | The frame and policy headers, and the cross-origin headers. It has `nosniff`, `no-store` and `no-referrer`. | The answer is the application's own, and an application has to run. This mode is for a development machine only. |
+
+Answers that carry what a publisher wrote (a deployment's log, a space's
+logs and outputs, and a file of a bundle) are checked on a real space with
+a real deployment, so each is a `200`. Where a handler sets a header itself,
+as the log stream sets its type and `no-store`, its own value stays.
 
 ## See also
 

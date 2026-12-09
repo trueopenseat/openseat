@@ -107,6 +107,11 @@ impl PlainHub {
         panic!("the Hub does not listen");
     }
 
+    /// Starts what a Hub starts after it is built (deployments need it).
+    pub fn recover(&self) {
+        self.runtime.block_on(startup::recover(&self.app)).unwrap();
+    }
+
     pub fn host(&self) -> String {
         format!("localhost:{}", self.port)
     }

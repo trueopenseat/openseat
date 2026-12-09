@@ -139,12 +139,17 @@ fn the_page_has_no_script_carries_its_policy_and_escapes_what_users_wrote() {
         assert!(!lower.contains(" style="), "{path}");
         assert!(!lower.contains(" onclick="), "{path}");
         let policy = page.header("content-security-policy").unwrap();
-        assert!(
-            policy.starts_with(
+        // The whole policy: the page's own rules, and the hosts of spaces
+        // that a sign-in may return to (`form-action` follows redirects).
+        let content_domain = hub.app.config.content.domain.clone().unwrap();
+        assert_eq!(
+            policy,
+            format!(
                 "default-src 'none'; style-src 'self'; frame-ancestors 'none'; \
-                 form-action 'self'"
+                 form-action 'self' http://*.{content_domain}:{}",
+                hub.port
             ),
-            "{policy}"
+            "{path}"
         );
         assert!(!policy.contains("script-src"), "{policy}");
         assert!(!policy.contains("unsafe"), "{policy}");
@@ -247,6 +252,18 @@ fn the_page_filters_by_search_type_and_owner_and_says_when_nothing_matches() {
     let page = hub.page(Some(&admin.cookie), "/?sort=newest");
     assert_eq!(page.status, 400);
     assert!(page.text().contains("sort order"), "{}", page.text());
+    // The way out of that refusal does not lead to it again: the link
+    // keeps the search and leaves the bad sort out.
+    let page = hub.page(Some(&admin.cookie), "/?q=sales&sort=newest&after=x");
+    assert_eq!(page.status, 400);
+    let text = page.text();
+    assert!(
+        text.contains("<a href=\"/?q=sales\">Start again from the first page</a>"),
+        "{text}"
+    );
+    let again = hub.page(Some(&admin.cookie), "/?q=sales");
+    assert_eq!(again.status, 200);
+    assert_eq!(names_on(&again), ["sales-app", "sales-board", "tools"]);
     // The last-changed sorts.
     hub.add_space("newest", "bob", Visibility::AllUsers, None, "", T0 + 5000);
     assert_eq!(get("/?sort=-updated")[0], "newest");
@@ -450,6 +467,90 @@ fn a_viewer_sees_only_what_it_may_open_and_not_that_the_rest_exists() {
             .unwrap()
             .iter()
             .all(|r| r["my_role"] == "owner")
+    );
+}
+
+/// A token of `who` with these scopes, made through the API.
+fn token_with(hub: &PlainHub, who: &plain_hub::Person, scopes: &[&str]) -> String {
+    let body = serde_json::json!({"label": "scoped", "scopes": scopes}).to_string();
+    let made = hub.api("POST", "/api/v1/tokens", Some(&who.token), Some(&body));
+    assert_eq!(made.status, 201, "{scopes:?}: {}", made.text());
+    made.json()["value"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn a_token_sees_the_list_its_scopes_cover_and_one_limited_to_a_space_is_refused() {
+    let hub = PlainHub::start("");
+    let alice = hub.person("alice", "publisher");
+    hub.add_space("alpha", "alice", Visibility::Private, None, "fastapi", T0);
+    hub.add_space(
+        "beta",
+        "alice",
+        Visibility::Private,
+        None,
+        "fastapi",
+        T0 + 1,
+    );
+    hub.add_space(
+        "gamma",
+        "alice",
+        Visibility::AllUsers,
+        None,
+        "static",
+        T0 + 2,
+    );
+
+    // The scopes that cover reading everywhere list what the user may open.
+    for scopes in [
+        &["read"][..],
+        &["deploy"],
+        &["run"],
+        &["read", "deploy:alpha"],
+    ] {
+        let token = token_with(&hub, &alice, scopes);
+        let answer = hub.api("GET", "/api/v1/spaces", Some(&token), None);
+        assert_eq!(answer.status, 200, "{scopes:?}: {}", answer.text());
+        assert_eq!(api_names(&answer), ["alpha", "beta", "gamma"], "{scopes:?}");
+    }
+
+    // A token limited to one space has no scope that reads the list. It is
+    // refused outright, as the code does for a token without `read`; it
+    // does not see that one space.
+    for scopes in [
+        &["deploy:alpha"][..],
+        &["run:alpha"],
+        &["deploy:alpha", "run:beta"],
+    ] {
+        let token = token_with(&hub, &alice, scopes);
+        let answer = hub.api("GET", "/api/v1/spaces", Some(&token), None);
+        assert_eq!(answer.status, 403, "{scopes:?}: {}", answer.text());
+        assert_eq!(answer.json()["code"], "auth.forbidden", "{scopes:?}");
+        assert!(!answer.text().contains("alpha"), "{}", answer.text());
+        // The same with a filter that names the space, and with `role`.
+        for path in [
+            "/api/v1/spaces?name=alpha",
+            "/api/v1/spaces?role=collaborator",
+        ] {
+            let answer = hub.api("GET", path, Some(&token), None);
+            assert_eq!(answer.status, 403, "{scopes:?} {path}: {}", answer.text());
+        }
+        // Reading that one space itself is still allowed: the limit works
+        // on the space it names.
+        let one = hub.api("GET", "/api/v1/spaces/alpha", Some(&token), None);
+        let wanted = if scopes.contains(&"deploy:alpha") || scopes.contains(&"run:alpha") {
+            200
+        } else {
+            403
+        };
+        assert_eq!(one.status, wanted, "{scopes:?}: {}", one.text());
+    }
+
+    // No token at all, and a token that is not one.
+    assert_eq!(hub.api("GET", "/api/v1/spaces", None, None).status, 401);
+    assert_eq!(
+        hub.api("GET", "/api/v1/spaces", Some("ost_not-a-token"), None)
+            .status,
+        401
     );
 }
 

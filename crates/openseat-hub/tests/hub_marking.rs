@@ -66,21 +66,6 @@ fn concrete(template: &str) -> String {
     out
 }
 
-/// The routes the Hub mounts that `ROUTES` of the types crate does not
-/// list. They are counted with it below, so that none is left out here.
-fn more_api_routes() -> Vec<&'static openseat_types::api::Route> {
-    use openseat_types::api::{hub_socket, sources};
-    vec![
-        &sources::UNFOLLOW,
-        &hub_socket::LIST_ATTACHMENTS,
-        &hub_socket::ATTACH,
-        &hub_socket::DETACH,
-        &hub_socket::APPROVE,
-        &hub_socket::MY_GRANTS,
-        &hub_socket::WITHDRAW_GRANT,
-    ]
-}
-
 /// The routes of the pages of the Hub host, as `web::routes` mounts them.
 const WEB_ROUTES: &[&str] = &[
     "/",
@@ -169,7 +154,7 @@ fn send(hub: &PlainHub, who: &Who<'_>, method: &str, path: &str) -> Reply {
 /// The requests that go over every route: method and path.
 fn every_request() -> Vec<(String, String)> {
     let mut requests = Vec::new();
-    let api: Vec<_> = ROUTES.iter().chain(more_api_routes()).collect();
+    let api: Vec<_> = ROUTES.iter().collect();
     for route in &api {
         requests.push((route.method.as_str().to_owned(), concrete(route.path)));
     }
@@ -191,6 +176,55 @@ fn every_request() -> Vec<(String, String)> {
     requests
 }
 
+/// How many routes a router source adds, counted as the lines that start
+/// a `.route(` or a `.mount(` call, at any indent. The source must hold
+/// nothing the count would miss: every `.route(` and `.mount(` of the text
+/// is at the start of such a line (but for the one of the `Mount` trait),
+/// and there is no `.nest(`, no `.route_service(`, no `.nest_service(` and
+/// no `.merge(` other than the one that joins the pages to the API.
+fn mounted_in(source: &str, name: &str) -> usize {
+    let mut counted = 0;
+    let mut other = 0;
+    for line in source.lines() {
+        let line = line.trim_start();
+        let starts = line.starts_with(".route(") || line.starts_with(".mount(");
+        let calls = line.matches(".route(").count() + line.matches(".mount(").count();
+        if starts {
+            counted += 1;
+            assert_eq!(calls, 1, "{name}: two routes on a line: {line}");
+        } else if line.starts_with("self.route(route.path") {
+            // The body of `Mount::mount`, which is the call counted at its
+            // users.
+        } else if calls > 0 && !line.starts_with("//") {
+            other += 1;
+            eprintln!("{name}: a route the count does not see: {line}");
+        }
+    }
+    assert_eq!(
+        other, 0,
+        "{name}: a route is mounted in a way the count does not see"
+    );
+    for call in [
+        ".nest(",
+        ".nest_service(",
+        ".route_service(",
+        ".fallback_service(",
+    ] {
+        assert!(
+            !source.contains(call),
+            "{name}: `{call}` is not counted by this test"
+        );
+    }
+    for line in source.lines().filter(|l| l.contains(".merge(")) {
+        assert_eq!(
+            line.trim(),
+            ".merge(crate::web::routes())",
+            "{name}: a `.merge(` this test does not count"
+        );
+    }
+    counted
+}
+
 #[test]
 fn the_tables_of_this_test_hold_every_route_the_hub_mounts() {
     // A route added to the Hub and not to the tables above would be
@@ -198,17 +232,35 @@ fn the_tables_of_this_test_hold_every_route_the_hub_mounts() {
     // them, and so are the pages'.
     let pages = include_str!("../src/web/mod.rs");
     assert_eq!(
-        pages.matches("\n        .route(").count() + pages.matches("\n            .route(").count(),
+        mounted_in(pages, "src/web/mod.rs"),
         WEB_ROUTES.len(),
         "a route of src/web/mod.rs is missing from WEB_ROUTES, or the other way round"
     );
+    // The API's source joins the pages' router, which is counted above.
     let api = include_str!("../src/api/mod.rs");
     assert_eq!(
-        api.matches("\n        .mount(").count() + api.matches("\n        .route(").count(),
-        ROUTES.len() + more_api_routes().len(),
-        "a route of src/api/mod.rs is missing from ROUTES and from `more_api_routes`"
+        api.lines()
+            .filter(|l| l.trim() == ".merge(crate::web::routes())")
+            .count(),
+        1
+    );
+    assert_eq!(
+        mounted_in(api, "src/api/mod.rs"),
+        ROUTES.len(),
+        "a route of src/api/mod.rs is missing from ROUTES, or the other way round"
     );
     assert!(ROUTES.iter().any(|r| r.method == Method::Get));
+
+    // The counter itself sees what it must refuse.
+    let refused =
+        |source: &'static str| std::panic::catch_unwind(|| mounted_in(source, "probe")).is_err();
+    assert!(refused("x\n  .nest(\"/a\", b)\n"));
+    assert!(refused("x.merge(other())\n"));
+    assert!(refused("let r = base.route(\"/a\", get(h));\n"));
+    assert_eq!(
+        mounted_in("x\n    .route(\"/a\", get(h))\n  .mount(&A, h)\n", "probe"),
+        2
+    );
 }
 
 #[test]
@@ -254,6 +306,188 @@ fn every_answer_of_a_route_of_the_hub_host_is_marked() {
     assert!(statuses.len() >= 6, "{statuses:?}");
 }
 
+/// A `tar.gz` of regular files.
+fn archive(files: &[(&str, &str)]) -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    for (path, text) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(text.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, path, text.as_bytes())
+            .unwrap();
+    }
+    builder.into_inner().unwrap().finish().unwrap()
+}
+
+/// A request of the API as the administrator, with a body and headers.
+fn as_admin(
+    hub: &PlainHub,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    content_type: &str,
+) -> Reply {
+    let bearer = format!("Bearer {}", hub.admin);
+    let headers = [
+        ("Authorization", bearer.as_str()),
+        ("Content-Type", content_type),
+    ];
+    common::http(hub.port, method, &hub.host(), path, &headers, body)
+}
+
+/// Makes the space `site` of the `static` type with a real bundle and a
+/// real deployment, and waits until the deployment has ended. Returns the
+/// deployment's id.
+fn deployed_site(hub: &PlainHub) -> String {
+    hub.recover();
+    let made = as_admin(
+        hub,
+        "POST",
+        "/api/v1/spaces",
+        Some(br#"{"name":"site"}"#),
+        "application/json",
+    );
+    assert_eq!(made.status, 201, "{}", made.text());
+    let bundle = archive(&[
+        (
+            "openseat.toml",
+            "schema_version = 1\n[space]\nname = \"site\"\ntype = \"static\"\n\
+             [runtime]\ndirectory = \"public\"\nindex = \"home.html\"\n",
+        ),
+        ("public/home.html", "<p>BUNDLE-PAGE</p>\n"),
+        ("public/notes.txt", "BUNDLE-NOTES\n"),
+    ]);
+    let uploaded = as_admin(
+        hub,
+        "POST",
+        "/api/v1/spaces/site/bundles",
+        Some(&bundle),
+        "application/gzip",
+    );
+    assert!(
+        matches!(uploaded.status, 200 | 201),
+        "{}: {}",
+        uploaded.status,
+        uploaded.text()
+    );
+    let bundle_id = uploaded.json()["id"].as_str().unwrap().to_owned();
+    let body = serde_json::json!({ "bundle_id": bundle_id }).to_string();
+    let started = as_admin(
+        hub,
+        "POST",
+        "/api/v1/spaces/site/deployments",
+        Some(body.as_bytes()),
+        "application/json",
+    );
+    assert_eq!(started.status, 202, "{}", started.text());
+    let id = started.json()["id"].as_str().unwrap().to_owned();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        let shown = as_admin(
+            hub,
+            "GET",
+            &format!("/api/v1/deployments/{id}"),
+            None,
+            "application/json",
+        )
+        .json();
+        match shown["state"].as_str().unwrap_or_default() {
+            "succeeded" => return id,
+            "failed" | "cancelled" => panic!("the deployment did not succeed: {shown}"),
+            _ => {}
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the deployment did not end: {shown}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// The answers that carry what a publisher wrote are marked too, and where
+/// a handler sets a header itself, its own wins. The answers here are real:
+/// a space with a bundle and a finished deployment, so each is a `200`.
+#[test]
+fn the_answers_with_a_publishers_bytes_are_marked_when_they_are_real() {
+    let hub = PlainHub::start("");
+    let id = deployed_site(&hub);
+
+    // The deployment's log: a stream the handler marks itself (its type,
+    // and no caching), and the Hub adds the rest.
+    let log = as_admin(
+        &hub,
+        "GET",
+        &format!("/api/v1/deployments/{id}/log"),
+        None,
+        "application/json",
+    );
+    assert_eq!(log.status, 200, "{}", log.text());
+    assert!(log.text().contains("id:"), "{}", log.text());
+    eprintln!("MARKING real deployment log: {:?}", log.headers);
+    assert_eq!(
+        log.header("content-type"),
+        Some(openseat_types::api::EVENT_STREAM)
+    );
+    // The handler's own `no-store` and its proxy hint stay as it set them.
+    assert_eq!(log.header("cache-control"), Some("no-store"));
+    assert_eq!(log.header("x-accel-buffering"), Some("no"));
+    assert_eq!(missing_marks(&log), Vec::<&str>::new(), "{:?}", log.headers);
+
+    // The space's own log and its events (empty or not, they are answers
+    // of the same kind), and the deployment and the space as records.
+    for path in [
+        "/api/v1/spaces/site/logs".to_owned(),
+        "/api/v1/spaces/site/events".to_owned(),
+        "/api/v1/spaces/site/outputs".to_owned(),
+        format!("/api/v1/deployments/{id}"),
+        "/api/v1/spaces/site".to_owned(),
+        "/api/v1/spaces".to_owned(),
+    ] {
+        let answer = as_admin(&hub, "GET", &path, None, "application/json");
+        assert_eq!(answer.status, 200, "{path}: {}", answer.text());
+        assert_eq!(
+            missing_marks(&answer),
+            Vec::<&str>::new(),
+            "{path}: {:?}",
+            answer.headers
+        );
+    }
+
+    // A file of the bundle, as the space's address serves it. It is the
+    // space's answer, not the Hub's page: it has the marks of an output
+    // (`nosniff`, kept only by the viewer) and its own type.
+    let bearer = format!("Bearer {}", hub.admin);
+    let space_host = format!("site.{}", hub.app.config.content.domain.clone().unwrap());
+    for (path, text, kind) in [
+        ("/", "BUNDLE-PAGE", "text/html"),
+        ("/notes.txt", "BUNDLE-NOTES", "text/plain"),
+    ] {
+        let file = common::http(
+            hub.port,
+            "GET",
+            &space_host,
+            path,
+            &[("Authorization", bearer.as_str())],
+            None,
+        );
+        assert_eq!(file.status, 200, "{path}: {}", file.text());
+        assert!(file.text().contains(text), "{path}: {}", file.text());
+        eprintln!("MARKING real bundle file {path}: {:?}", file.headers);
+        assert!(
+            file.header("content-type")
+                .is_some_and(|t| t.starts_with(kind)),
+            "{path}: {:?}",
+            file.headers
+        );
+        assert_eq!(file.header("x-content-type-options"), Some("nosniff"));
+        assert_eq!(file.header("cache-control"), Some("private, no-cache"));
+    }
+}
+
 /// What an answer that is marked less is marked with, and why it is not
 /// marked like the rest.
 struct Exception {
@@ -297,6 +531,10 @@ fn the_answers_that_are_not_marked_like_the_rest_are_these_and_here_is_why() {
     let reply = common::http(hub.port, "GET", "other.invalid", "/", &[], None);
     assert_eq!(reply.status, 421, "{}", reply.text());
     assert_eq!(reply.json()["code"], "request.invalid");
+    // What it does carry: the type is not guessed and nothing is kept.
+    assert_eq!(reply.header("content-type"), Some("application/json"));
+    assert_eq!(reply.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(reply.header("cache-control"), Some("no-store"));
     seen.push(("421 for another host".to_owned(), missing_marks(&reply)));
 
     let table = [
@@ -337,16 +575,15 @@ fn the_answers_that_are_not_marked_like_the_rest_are_these_and_here_is_why() {
         Exception {
             what: "421 for another host",
             lacks: &[
-                "x-content-type-options",
                 "x-frame-options",
                 "referrer-policy",
-                "cache-control",
                 "content-security-policy",
                 "cross-origin-resource-policy",
                 "cross-origin-opener-policy",
             ],
             why: "given before the Hub knows whose request it is: a JSON error with no page and \
-                  no bytes of anyone's, for a host that is not this Hub's",
+                  no bytes of anyone's, for a host that is not this Hub's; it has the type and \
+                  cache marks, like the health answers",
         },
     ];
     for (what, lacks) in &seen {
@@ -384,8 +621,42 @@ fn in_the_same_origin_mode_the_paths_of_spaces_are_the_spaces_to_mark() {
     // and the reason it is for a development machine only.
     let reply = send(&hub, &nobody, "GET", "/s/nothing-here/");
     assert_eq!(reply.status, 404, "{}", reply.text());
+    // The exact set: what it lacks, and what it carries and with which
+    // value. The marks are those of the proxy's own error answer.
     let lacks = missing_marks(&reply);
     eprintln!("MARKING exception `GET /s/<space>/` lacks {lacks:?}");
-    assert!(lacks.contains(&"content-security-policy"), "{lacks:?}");
-    assert!(lacks.contains(&"x-frame-options"), "{lacks:?}");
+    assert_eq!(
+        lacks,
+        [
+            "x-frame-options",
+            "content-security-policy",
+            "cross-origin-resource-policy",
+            "cross-origin-opener-policy"
+        ]
+    );
+    for lacked in lacks {
+        assert_eq!(reply.header(lacked), None, "{lacked}");
+    }
+    assert_eq!(reply.header("content-type"), Some("application/json"));
+    assert_eq!(reply.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(reply.header("referrer-policy"), Some("no-referrer"));
+    assert_eq!(reply.header("cache-control"), Some("no-store"));
+    let names: std::collections::BTreeSet<&str> =
+        reply.headers.iter().map(|(n, _)| n.as_str()).collect();
+    let allowed = [
+        "content-type",
+        "content-length",
+        "x-content-type-options",
+        "referrer-policy",
+        "cache-control",
+        "x-openseat-request-id",
+        "connection",
+        "date",
+    ];
+    for name in names {
+        assert!(
+            allowed.contains(&name),
+            "a header this test does not know: {name}"
+        );
+    }
 }

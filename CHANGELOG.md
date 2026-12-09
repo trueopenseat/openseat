@@ -10514,6 +10514,11 @@ yet: it gives its dispatcher no placement, so a Hub behaves as before.
   (`viewer`, `collaborator` or `owner`), left out when only the space's
   visibility lets the caller open it. The name is not `role`, which is the
   filter.
+- A change of what `role=collaborator` returns: the filter now also applies
+  to the caller's own spaces. Before, an owner got every space they own
+  under `role=collaborator`. Now an owner whose server role is `viewer` no
+  longer gets their own spaces there, because a viewer may not deploy. This
+  holds for the Connect-compatible lookups, which use the same list.
 - The API's list and the page are made by one function. It reads the rules
   of access with one query for the caller and their groups, where it read
   them space by space. With 4,000 spaces, a page of fifty took 643 ms and
@@ -10526,9 +10531,13 @@ yet: it gives its dispatcher no placement, so a Hub behaves as before.
   host the Hub does not serve, and `/s/<space>/` in the `same-origin` mode.
   The reason for each is in [docs/spaces-list.md](./docs/spaces-list.md).
   The test also found seven routes that the Hub mounts and the list
-  `ROUTES` of the types crate does not hold: `DELETE
+  `ROUTES` of the types crate did not hold: `DELETE
   /spaces/{name}/source/follow` and the six routes of the Hub socket's
-  attachments. It lists them itself.
+  attachments. They are now in `ROUTES`, which holds 99 routes. The `421`
+  answer now carries `nosniff` and `no-store`, as the health answers do.
+  A second test makes a real space with a bundle and a deployment and
+  checks the marks of the answers that carry a publisher's bytes: the
+  deployment's log, the space's logs and outputs, and a file of the bundle.
 - New document: [docs/spaces-list.md](./docs/spaces-list.md).
 - Not in this change: a link to the dashboard (there is none yet), the
   account pages, and a `--sort` option of the `openseat` command.
