@@ -17,7 +17,7 @@ use openseat_types::api::spaces::SpaceState;
 use openseat_types::error::{ErrorCode, Result};
 use openseat_types::event::{Event, EventSink};
 use openseat_types::id::{InstanceId, SpaceId};
-use openseat_types::ports::Signer;
+use openseat_types::ports::{ClaimReason, Signer};
 use openseat_types::spec::InstanceMetadata;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -64,6 +64,16 @@ pub(crate) struct Ctx {
     /// answers no, as while a Hub may not work for want of its database's
     /// lease (stage 5, C57(3)). What runs keeps running and is served.
     pub start_gate: std::sync::OnceLock<crate::api::StartGate>,
+    /// Where places among the nodes of a cluster are asked for (stage 5,
+    /// C126(7)). Not set on a database of one Hub: the dispatcher then
+    /// decides alone.
+    pub placement: std::sync::OnceLock<crate::place::Placed>,
+    /// Held shared by a call of the placement that is under way, and
+    /// alone by the comparison with what runs.
+    pub place_ops: Arc<tokio::sync::RwLock<()>>,
+    /// The state of the random part of the wait before a start for the
+    /// minimum.
+    pub jitter: AtomicU64,
 }
 
 impl Ctx {
@@ -90,6 +100,9 @@ impl Ctx {
             in_flight: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
             start_gate: std::sync::OnceLock::new(),
+            placement: std::sync::OnceLock::new(),
+            place_ops: Arc::new(tokio::sync::RwLock::new(())),
+            jitter: AtomicU64::new(0),
         }
     }
 
@@ -206,7 +219,11 @@ pub(crate) enum Effect {
         started_at: i64,
         /// The user the instance is for (`identity = "start"`).
         bound: Option<Bound>,
+        /// Why a place is asked for it, where places are asked for.
+        reason: ClaimReason,
     },
+    /// A call of the placement (stage 5, piece 5.2c1).
+    Place(crate::place::PlaceCall),
     /// Ask for the status, and with `probe` also make a readiness check.
     Check {
         instance: InstanceRef,
@@ -236,6 +253,13 @@ pub(crate) enum Outcome {
         result: Result<()>,
         tail: Vec<String>,
     },
+    /// The start got no place: the backend was not asked.
+    Unplaced {
+        instance: InstanceId,
+        reason: ClaimReason,
+    },
+    /// What a call of the placement answered.
+    Placed(crate::place::PlaceAnswer),
 }
 
 /// The data of one space.
@@ -284,6 +308,21 @@ pub(crate) struct SpaceCore {
     /// counted apart once the spec has been seen to work. See
     /// [`SpaceCore::crash_is_the_user_s`].
     pub user_backoff: HashMap<openseat_types::id::UserId, Backoff>,
+    /// Places (stage 5, piece 5.2c1). No start for demand is tried
+    /// before this, after one that got no place.
+    pub unplaced_until: u64,
+    /// The instance whose stop for being idle is being asked about.
+    pub shrinking: Option<InstanceId>,
+    /// That instance ended before the answer came.
+    pub shrunk_gone: bool,
+    /// A scaling down is not asked about again before this.
+    pub shrink_again: u64,
+    /// The number and the minimum last declared.
+    pub declared: Option<(i64, u32)>,
+    /// When a declaration that failed is made again.
+    pub declare_again: Option<u64>,
+    /// The space was told to be below its minimum.
+    pub short: Option<crate::place::Short>,
     /// Counts the events written, which is to say the transitions made.
     transitions: std::cell::Cell<u64>,
 }
@@ -323,7 +362,29 @@ impl SpaceCore {
             arrivals: Vec::new(),
             start_failures: HashMap::new(),
             user_backoff: HashMap::new(),
+            unplaced_until: 0,
+            shrinking: None,
+            shrunk_gone: false,
+            shrink_again: 0,
+            declared: None,
+            declare_again: None,
+            short: None,
             transitions: std::cell::Cell::new(0),
+        }
+    }
+
+    /// Says that something moved without an event, so that the pass
+    /// looks again.
+    pub(crate) fn moved(&self) {
+        self.transitions.set(self.transitions.get() + 1);
+    }
+
+    /// Forgets an instance that never ran: its start got no place. The
+    /// budget's room is given back, and no line is kept for the status.
+    pub(crate) fn forget(&mut self, id: &InstanceId) {
+        if let Some(instance) = self.instances.remove(id) {
+            self.ctx.release(&instance.backend, instance.memory);
+            self.moved();
         }
     }
 
@@ -356,6 +417,7 @@ impl SpaceCore {
             self.expire_sessions(now);
             self.advance_instances(now);
             self.advance_rollout(now);
+            self.advance_places(now);
             if self.per_user() {
                 self.scale_per_user(now);
                 self.grant_user_waiters(now);
@@ -382,7 +444,9 @@ impl SpaceCore {
             && self.rollout.is_none()
             && !self.backoff.is_active()
             && !self.node_blocked
-            && self.refused.is_none();
+            && self.refused.is_none()
+            && self.short.is_none()
+            && self.declare_again.is_none();
         if at_rest {
             return None;
         }
@@ -396,6 +460,9 @@ impl SpaceCore {
             .map(|spec| crate::instance::probe_interval(&spec.readiness))
             .min();
         let tick = self.ctx.options.tick;
+        // The wait before a start for the minimum may end before the
+        // next tick.
+        let tick = self.place_wake().map_or(tick, |at| at.min(tick));
         Some(
             probe
                 .map_or(tick, |p| p.min(tick))
@@ -520,6 +587,7 @@ impl SpaceCore {
         instance.state = state;
         instance.in_use = 0;
         self.ctx.release(&instance.backend, instance.memory);
+        self.give_back(id, instance.version_id, instance.place);
         let status = self.instance_status(&instance, self.slots_per_instance());
         self.recent.push_back(status);
         while self.recent.len() > RECENT {
@@ -656,7 +724,7 @@ pub(crate) async fn drive(shared: Arc<Shared>, ctx: Arc<Ctx>, registry: Weak<Reg
                     }
                     None
                 }
-                Effect::Start { .. } => None,
+                Effect::Start { .. } | Effect::Place(_) => None,
             };
             let task = tokio::spawn(run_effect(flying, effect));
             if let Some(instance) = checked {
@@ -718,19 +786,50 @@ async fn run_effect(flying: InFlight, effect: Effect) {
         Effect::Check { instance, .. } => Some(instance.instance_id.clone()),
         _ => None,
     };
+    // A call of the placement is applied under the guard it was made
+    // under, so that the comparison with what runs sees none half done.
+    let mut place_guard = None;
     let outcome = match effect {
         Effect::Start {
             instance,
             spec,
             started_at,
             bound,
+            reason,
         } => {
-            let result = match build_spec(&spec, shared.id, &instance, started_at, bound) {
-                Ok(built) => ctx.backend.start_on(&spec.backend, built).await.map(|_| ()),
-                Err(e) => Err(e),
+            // The place first, where places are asked for: the backend
+            // is asked only for an instance that has one.
+            let may = match ctx.placement.get() {
+                Some(placed) => {
+                    place_guard = crate::place::claim_for_start(
+                        &ctx, &shared, placed, &instance, &spec, reason,
+                    )
+                    .await;
+                    place_guard.is_some()
+                }
+                None => true,
             };
-            Outcome::Started { instance, result }
+            if may {
+                // The place is held from here; the start is not made
+                // under the guard.
+                place_guard = None;
+                let result = match build_spec(&spec, shared.id, &instance, started_at, bound) {
+                    Ok(built) => ctx.backend.start_on(&spec.backend, built).await.map(|_| ()),
+                    Err(e) => Err(e),
+                };
+                Outcome::Started { instance, result }
+            } else {
+                Outcome::Unplaced { instance, reason }
+            }
         }
+        Effect::Place(call) => match ctx.placement.get() {
+            Some(placed) => {
+                let (answer, guard) = crate::place::call(&ctx, shared.id, placed, call).await;
+                place_guard = guard;
+                Outcome::Placed(answer)
+            }
+            None => Outcome::Placed(crate::place::PlaceAnswer { call, answer: None }),
+        },
         Effect::Check { instance, probe } => {
             let status = ctx.backend.status(&instance).await;
             let probe = match (&status, probe) {
@@ -775,6 +874,7 @@ async fn run_effect(flying: InFlight, effect: Effect) {
         let now = ctx.clock.now();
         core.apply(outcome, now);
     }
+    drop(place_guard);
     drop(flying);
 }
 

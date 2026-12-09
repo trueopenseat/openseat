@@ -612,6 +612,7 @@ impl App {
                 Ok(test_spec(vec!["app".to_owned()], BTreeMap::new()))
             }),
             backend: DEFAULT.to_owned(),
+            wanted: 0,
         }
     }
 }

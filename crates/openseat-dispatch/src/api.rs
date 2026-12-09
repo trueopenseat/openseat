@@ -75,6 +75,10 @@ pub struct WantedSpec {
     /// The backend the instances run on, as the store records it for the
     /// version (stage 4). Their budget is that backend's.
     pub backend: String,
+    /// The space's `wanted` number that the spec was built from (stage
+    /// 5, C99). A place among the nodes of a cluster is asked for with
+    /// it; it restarts nothing. Zero where no places are asked for.
+    pub wanted: i64,
 }
 
 impl fmt::Debug for WantedSpec {
@@ -576,6 +580,10 @@ impl Dispatcher {
 
     fn registry(&self) -> MutexGuard<'_, HashMap<SpaceId, Arc<Shared>>> {
         self.spaces.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn all_spaces(&self) -> Vec<Arc<Shared>> {
+        self.registry().values().cloned().collect()
     }
 
     pub(crate) fn find(&self, space: SpaceId) -> Option<Arc<Shared>> {
