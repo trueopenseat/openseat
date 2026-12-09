@@ -38,7 +38,7 @@ impl MemberView for View {
     fn id(&self) -> NodeId {
         self.id.clone()
     }
-    fn beats_on_time(&self) -> bool {
+    fn beats_on_time(&self, _database_now: i64) -> bool {
         if let Some(clock) = self.clock.lock().unwrap().as_ref() {
             clock.fetch_add(self.jump.load(Ordering::SeqCst), Ordering::SeqCst);
         }

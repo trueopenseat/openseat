@@ -1145,12 +1145,14 @@ impl Membership {
     }
 
     /// Whether this node's own heartbeats cover `cluster.node_timeout`
-    /// now: they were written one after the other, no two further apart
-    /// than two beats, over the node timeout and up to now. It is what
-    /// the janitor needs before it judges another node (C4, C118(1),
-    /// C125(1)).
-    pub fn beats_on_time(&self) -> bool {
-        locked(&self.beats).cover(lease_clock(), self.node_timeout)
+    /// at `database_now`, the database's time: they were written one
+    /// after the other, no two further apart than two beats, over the
+    /// node timeout and up to then. It is what the janitor needs before
+    /// it judges another node (C4, C118(1), C125(1)). All the times are
+    /// the database's (C130(1)): the node's own clock may have stood
+    /// still while the node was paused.
+    pub fn beats_on_time(&self, database_now: Millis) -> bool {
+        locked(&self.beats).cover(database_time(database_now), self.node_timeout)
     }
 
     /// What the next heartbeats publish, in place of the state of the
@@ -1194,11 +1196,14 @@ impl Membership {
             if matches!(answer, Ok(Beaten::Is(..))) {
                 self.beat_sent_at
                     .store(ms(hold.beat_sent_at()), Ordering::SeqCst);
-                // When it was sent, not that it was answered: the
-                // janitor asks what time its heartbeats cover (C125(1)).
-                locked(&self.beats).written(hold.beat_sent_at());
-            } else {
-                locked(&self.beats).clear();
+            }
+            if note_beat(&mut locked(&self.beats), &answer, self.node_timeout) {
+                tracing::info!(
+                    node = %self.name,
+                    "this node's heartbeats were not written one after the other: one was \
+                     late or was not accepted. The node judges no other node until its \
+                     heartbeats cover `cluster.node_timeout` again"
+                );
             }
             answer
         };
@@ -1394,14 +1399,39 @@ impl Membership {
     }
 }
 
+/// The database's time `at` as the time of a heartbeat
+/// ([`openseat_deploy::janitor::OwnBeats`]).
+fn database_time(at: Millis) -> Duration {
+    Duration::from_millis(u64::try_from(at).unwrap_or(0))
+}
+
+/// Notes the answer to a heartbeat in the node's row of heartbeats
+/// (C125(1), C130(1)). A heartbeat that was accepted counts at the
+/// time the database gave it, which its answer carries: the janitor
+/// judges the other nodes by that clock, and this node's own clock
+/// stands still while a hypervisor holds the node. Any other answer
+/// begins the row again. Whether a row that covered `node_timeout`
+/// begins again.
+fn note_beat(
+    beats: &mut openseat_deploy::janitor::OwnBeats,
+    answer: &Result<Beaten, StoreError>,
+    node_timeout: Duration,
+) -> bool {
+    let at = match answer {
+        Ok(Beaten::Is(_, database_now)) => Some(database_time(*database_now)),
+        _ => None,
+    };
+    beats.answered(at, node_timeout)
+}
+
 /// What the janitor asks of the member this process is (C118(1)).
 impl openseat_deploy::janitor::MemberView for Membership {
     fn id(&self) -> NodeId {
         Membership::id(self)
     }
 
-    fn beats_on_time(&self) -> bool {
-        Membership::beats_on_time(self)
+    fn beats_on_time(&self, database_now: Millis) -> bool {
+        Membership::beats_on_time(self, database_now)
     }
 
     fn can_work(&self) -> bool {
@@ -1661,6 +1691,41 @@ fn random_proof() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [C130(1)] The row of the node's own heartbeats is timed by the
+    /// database: each accepted heartbeat counts at the time its answer
+    /// carries. Two guests that their hypervisor pauses wake with clocks
+    /// that stood still; the database's time of the next heartbeat is
+    /// later by the whole pause, so the row begins again and does not
+    /// cover the node timeout. An answer that is not an accepted
+    /// heartbeat begins the row again as well.
+    #[test]
+    fn the_node_s_heartbeats_are_timed_by_the_database_s_clock() {
+        use openseat_deploy::janitor::OwnBeats;
+        let timeout = Duration::from_secs(30);
+        let at = |s: i64| 1_700_000_000_000 + 1000 * s;
+        let beat = |s: i64| Ok(Beaten::Is(MemberState::Active, at(s)));
+        let mut beats = OwnBeats::default();
+        for s in (0..=30).step_by(5) {
+            assert!(!note_beat(&mut beats, &beat(s), timeout));
+        }
+        assert!(beats.cover(database_time(at(31)), timeout));
+        // Paused for 100 s: the next heartbeat is sent five seconds
+        // after the last one by the node's clock, and the database
+        // writes it 105 s after the last one.
+        assert!(!beats.cover(database_time(at(135)), timeout));
+        assert!(note_beat(&mut beats, &beat(135), timeout), "not told");
+        assert!(!beats.cover(database_time(at(135)), timeout));
+        for s in (140..=165).step_by(5) {
+            assert!(!note_beat(&mut beats, &beat(s), timeout));
+        }
+        assert!(beats.cover(database_time(at(165)), timeout));
+        // The member is gone, or the database did not answer.
+        assert!(note_beat(&mut beats, &Ok(Beaten::Gone), timeout));
+        assert!(!beats.cover(database_time(at(165)), timeout));
+        let refused = Err(StoreError::Unavailable("a test".to_owned()));
+        assert!(!note_beat(&mut beats, &refused, timeout));
+    }
 
     /// [C120(2), L2] A member that cannot become active does not ask for
     /// ever: after `REJOIN_PATIENCE` the wait ends with a message that

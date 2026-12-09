@@ -96,6 +96,19 @@ impl EventSink for EventWriter {
     fn flush(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
         Box::pin(EventWriter::flush(self))
     }
+
+    /// Nothing: the event log has the event, and this queue would only
+    /// write it there again. A full queue has dropped nothing then
+    /// (stage 5, C130(4)).
+    fn record_stored(&self, _event: Event) {}
+}
+
+/// The pattern that the detail of an event of the deployment's end
+/// matches (stage 5, C130(2)): the detail is written without spaces, and
+/// a quotation mark inside a text of it is written with a backslash
+/// before it, so only the member `deployment` itself can match.
+pub(crate) fn end_of(deployment: openseat_types::id::DeploymentId) -> String {
+    format!("%\"deployment\":\"{deployment}\"%")
 }
 
 #[cfg(test)]
@@ -134,6 +147,22 @@ mod tests {
         async fn delete_events_before(&self, _cutoff: Millis) -> StoreResult<u64> {
             Ok(0)
         }
+
+        async fn insert_end_event(
+            &self,
+            _deployment: openseat_types::id::DeploymentId,
+            _event: &Event,
+        ) -> StoreResult<bool> {
+            Ok(false)
+        }
+
+        async fn end_event_stored(
+            &self,
+            _deployment: openseat_types::id::DeploymentId,
+            _kind: &str,
+        ) -> StoreResult<bool> {
+            Ok(false)
+        }
     }
 
     /// [C127(2)] The flush says whether an event was dropped since the
@@ -169,5 +198,28 @@ mod tests {
         assert_eq!(writer.dropped(), 2);
         assert!(!writer.flush().await);
         assert!(writer.flush().await);
+    }
+
+    /// [C130(4)] A copy of an event that the caller stored itself is
+    /// not counted as dropped when the queue has no room for it: the
+    /// store has the event.
+    #[tokio::test]
+    async fn a_copy_of_a_stored_event_is_not_counted_as_dropped() {
+        let store = Refusing::default();
+        let writer = EventWriter::start(store.clone());
+        // The queue is full: this test's thread is the runtime's only
+        // one, so the writing task takes nothing meanwhile.
+        for at in 0..EventWriter::QUEUE {
+            writer.record(Event::new("test.many", i64::try_from(at).unwrap()));
+        }
+        assert_eq!(writer.dropped(), 0);
+        writer.record_stored(Event::new("deployment.failed", 1));
+        assert_eq!(writer.dropped(), 0, "the copy was counted as dropped");
+        assert!(writer.flush().await);
+        // It is not written a second time either.
+        assert_eq!(
+            store.stored.load(Ordering::SeqCst),
+            EventWriter::QUEUE as u64
+        );
     }
 }

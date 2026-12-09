@@ -5,7 +5,7 @@ use super::{PgStore, corrupt, get, parsed, parsed_opt, sql};
 use crate::model::Millis;
 use crate::repo::{EventRepo, StoreResult};
 use openseat_types::event::Event;
-use openseat_types::id::{EventId, SpaceId};
+use openseat_types::id::{DeploymentId, EventId, SpaceId};
 use sqlx::postgres::PgRow;
 
 /// The one statement of `insert_events` (kind N): every event at once.
@@ -13,6 +13,19 @@ pub(crate) const INSERT_EVENTS: &str = "INSERT INTO events (id, created_at, spac
         kind, reason, detail, source_addr)
     SELECT * FROM UNNEST($1::text[], $2::bigint[], $3::text[], $4::text[], $5::text[],
         $6::text[], $7::text[], $8::text[])
+    ON CONFLICT (id) DO NOTHING";
+
+/// The guard of `insert_end_event` (kind O): the deployment's row.
+pub(crate) const LOCK_DEPLOYMENT_OF_END: &str =
+    "SELECT 1 FROM deployments WHERE id = $1 FOR NO KEY UPDATE";
+
+/// The event of a deployment's end, stored unless one is stored.
+const INSERT_END_EVENT: &str = "INSERT INTO events (id, created_at, space_id, actor_id, kind,
+        reason, detail, source_addr)
+    SELECT $1, $2, d.space_id, $3, $4, $5, $6, $7 FROM deployments d
+    WHERE d.id = $8 AND NOT EXISTS (
+        SELECT 1 FROM events e WHERE e.space_id = d.space_id
+            AND e.kind = $4 AND e.detail LIKE $9)
     ON CONFLICT (id) DO NOTHING";
 
 fn event_from(row: &PgRow) -> StoreResult<Event> {
@@ -98,6 +111,50 @@ impl EventRepo for PgStore {
                 .await?;
             Ok(End::Commit(n))
         })
+    }
+
+    async fn insert_end_event(&self, deployment: DeploymentId, event: &Event) -> StoreResult<bool> {
+        let id = deployment.to_string();
+        let like = crate::events::end_of(deployment);
+        with_retry!(self, "insert_end_event", |tx| {
+            // The deployment's row owns the decision: of two writers at
+            // once, the second waits here, and its next statement sees
+            // the event of the first.
+            tx.guard_row(sql(LOCK_DEPLOYMENT_OF_END).bind(&id)).await?;
+            let stored = tx
+                .execute(
+                    sql(INSERT_END_EVENT)
+                        .bind(event.id.to_string())
+                        .bind(event.created_at)
+                        .bind(event.actor_id.map(|a| a.to_string()))
+                        .bind(&event.kind)
+                        .bind(event.reason.map(|r| r.as_str().to_owned()))
+                        .bind(event.detail.to_string())
+                        .bind(event.source_addr.map(|a| a.to_string()))
+                        .bind(&id)
+                        .bind(&like),
+                )
+                .await?;
+            Ok(End::Commit(stored == 1))
+        })
+    }
+
+    async fn end_event_stored(&self, deployment: DeploymentId, kind: &str) -> StoreResult<bool> {
+        let found = self
+            .fetch_list(
+                sql(
+                    "SELECT 1 AS found FROM deployments d JOIN events e ON e.space_id = d.space_id
+                     WHERE d.id = $1
+                        AND e.kind = $3 AND e.detail LIKE $2
+                     LIMIT 1",
+                )
+                .bind(deployment.to_string())
+                .bind(crate::events::end_of(deployment))
+                .bind(kind.to_owned()),
+                |_| Ok(()),
+            )
+            .await?;
+        Ok(!found.is_empty())
     }
 }
 

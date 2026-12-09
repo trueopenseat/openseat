@@ -424,6 +424,55 @@ impl DeployLogs {
         Ok(DeployLog { live })
     }
 
+    /// Takes the lock on the file of a deployment's log under which
+    /// its end is read and written (stage 5, C130(3)): with a shared
+    /// data directory a start of one node and the janitor of another
+    /// may both find the end owed, and only one of them may read how
+    /// the log ends and append to it at a time. The lock is `flock`'s
+    /// on an open of the file made for it, so it also holds between two
+    /// tasks of one process, and it goes when its holder dies.
+    ///
+    /// Another holder is waited for, for [`END_LOCK_WAIT`] at most; an
+    /// error after that, and the caller writes nothing now. `None` when
+    /// the log has no file at its place: nothing is there to share.
+    #[doc(hidden)]
+    pub async fn lock_end(&self, deployment: DeploymentId) -> Result<Option<EndLock>> {
+        let path = self.path(deployment);
+        // To append, not to read: on a file system of the network an
+        // exclusive lock needs a file that is open for writing.
+        let opened = shared_files::call(move || OpenOptions::new().append(true).open(&path)).await;
+        let file = match opened {
+            Ok(file) => shared_files::Handle::new(file),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_error("cannot open the deployment log", &e)),
+        };
+        let waited = Instant::now();
+        loop {
+            let asked = file.clone();
+            let held = shared_files::call(move || {
+                match rustix::fs::flock(
+                    asked.file(),
+                    rustix::fs::FlockOperation::NonBlockingLockExclusive,
+                ) {
+                    Ok(()) => Ok(true),
+                    Err(rustix::io::Errno::WOULDBLOCK) => Ok(false),
+                    Err(e) => Err(e.into()),
+                }
+            })
+            .await
+            .map_err(|e| io_error("cannot lock the deployment log", &e))?;
+            if held {
+                return Ok(Some(EndLock { file }));
+            }
+            if waited.elapsed() >= END_LOCK_WAIT {
+                return Err(internal(
+                    "another writer holds the deployment log to write its end",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// Forgets a finished deployment's writer. Its file stays. A writer
     /// that still has events to write, which after the awaited result
     /// it has not, is forgotten once they are written: nobody waits
@@ -596,6 +645,32 @@ impl DeployLogs {
     pub fn remove(&self, deployment: DeploymentId) {
         let path = self.path(deployment);
         let _ = shared_files::call_blocking(move || std::fs::remove_file(path));
+    }
+}
+
+/// How long a writer of a deployment's end waits for another one that
+/// holds the log's lock ([`DeployLogs::lock_end`]).
+const END_LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// The lock of [`DeployLogs::lock_end`], held until it is released or
+/// dropped.
+#[doc(hidden)]
+pub struct EndLock {
+    /// Closed by a guarded thread when the lock is dropped, which also
+    /// gives the lock up.
+    file: shared_files::Handle,
+}
+
+impl EndLock {
+    /// Gives the lock up now, and not only when a guarded thread has
+    /// closed the file.
+    pub async fn release(self) {
+        let file = self.file.clone();
+        let _ = shared_files::call(move || {
+            rustix::fs::flock(file.file(), rustix::fs::FlockOperation::Unlock)
+                .map_err(std::io::Error::from)
+        })
+        .await;
     }
 }
 
@@ -939,10 +1014,12 @@ pub(crate) fn end_of(path: &Path) -> LogEnd {
 /// succeed: the phase a deployment was in when it was cut. A phase that
 /// began and did not end is one; so is a phase that failed, which is
 /// what the Hub writes before the line [`END_BEGUN`], so that an end
-/// written again names the same phase (stage 5, C127(3)). `None` where
+/// written again names the same phase (stage 5, C127(3)). With it,
+/// whether the log says already that the phase failed: the writer of
+/// the end does not say it a second time then (C130(5)). `None` where
 /// the last phase succeeded, or none began. The whole file is read.
 /// Blocking work.
-pub(crate) fn phase_cut(path: &Path) -> Option<Phase> {
+pub(crate) fn phase_cut(path: &Path) -> Option<(Phase, bool)> {
     let path = path.to_owned();
     guarded(move || read_file(&path, 0))
         .unwrap_or_default()
@@ -953,7 +1030,7 @@ pub(crate) fn phase_cut(path: &Path) -> Option<Phase> {
             _ => None,
         })
         .filter(|phase| phase.status != PhaseStatus::Succeeded)
-        .map(|phase| phase.name)
+        .map(|phase| (phase.name, phase.status == PhaseStatus::Failed))
 }
 
 /// The writer of one deployment's log. Cheap to clone.
@@ -2029,9 +2106,31 @@ mod tests {
         assert_eq!(phase_cut(&logs.path(id)), None);
         log.phase(Phase::Restore, PhaseStatus::Started, None);
         logs.settle(id).await;
-        assert_eq!(phase_cut(&logs.path(id)), Some(Phase::Restore));
+        assert_eq!(phase_cut(&logs.path(id)), Some((Phase::Restore, false)));
         log.phase(Phase::Restore, PhaseStatus::Failed, None);
         assert!(log.end_begun().await);
-        assert_eq!(phase_cut(&logs.path(id)), Some(Phase::Restore));
+        // The log says already that it failed (C130(5)).
+        assert_eq!(phase_cut(&logs.path(id)), Some((Phase::Restore, true)));
+    }
+
+    /// [C130(3)] The lock of a log's end is held by one at a time, also
+    /// by two tasks of one process, and a log without a file has none.
+    #[tokio::test]
+    async fn the_lock_of_a_log_s_end_is_held_by_one_at_a_time() {
+        let (_dir, logs) = logs();
+        let id = DeploymentId::new();
+        assert!(logs.lock_end(id).await.unwrap().is_none(), "no file yet");
+        logs.open(id).await.unwrap().hub("a line");
+        logs.settle(id).await;
+        let first = logs.lock_end(id).await.unwrap().expect("the file is there");
+        let began = Instant::now();
+        assert!(logs.lock_end(id).await.is_err(), "the lock was held twice");
+        assert!(began.elapsed() >= END_LOCK_WAIT);
+        // A waiting writer gets it when the first gives it up.
+        let (second, ()) = tokio::join!(logs.lock_end(id), async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            first.release().await;
+        });
+        drop(second.unwrap().expect("the file is there"));
     }
 }

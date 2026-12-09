@@ -10491,3 +10491,54 @@ yet: it gives its dispatcher no placement, so a Hub behaves as before.
   system carries the line, and asserts that the writer says it syncs.
 - Not in this round: what C128(8) names; the other direct file calls
   of the executor, which belong to the trees of 5.2b2.
+
+### Stage 5, C130: what the review of the C125 and C127 rounds found
+
+- The janitor's own heartbeats are timed by the database (C130(1)).
+  The row of heartbeats (`OwnBeats`) was timed by the node's clock that
+  counts through a suspension. A guest that its hypervisor pauses has a
+  clock that stands still, so two guests paused together woke with a
+  row that still covered the timeout. Each accepted heartbeat now counts
+  at the database's time, which its answer carries
+  (`Beaten::Is(_, now)`), and the janitor asks
+  `MemberView::beats_on_time(database_now)` with the database's time
+  that its pass read. A row that spanned the node timeout and begins
+  again is logged at `info` (`OwnBeats::answered`).
+- The event of an end sorts where it is written (C130(2)). Its id is of
+  the time it is written. The key that keeps it single is the
+  deployment and the event's kind: `EventRepo::insert_end_event` stores
+  the event unless an event of that kind of the deployment's space
+  names the deployment in its detail, and answers whether it stored
+  it; `EventRepo::end_event_stored` asks the same. On PostgreSQL the
+  deployment's row is locked first (kind O), so of two writers at once
+  the second sees the first's event. No migration: the key is read from
+  what the tables hold. An event of that kind that an ordinary writer
+  or an earlier build stored counts as well. `EventId::of_end` and `EventId::next`
+  are removed.
+- One writer for the log and the failed try as well (C130(3)).
+  `Deployer::write_end` and the two paths that end a row themselves go
+  through one function, which reads a log's end and appends to it under
+  an exclusive `flock` on the file (`DeployLogs::lock_end`), and reads
+  the end again once it holds the lock. A writer that does not get the
+  lock within five seconds writes nothing now. The failed try of a
+  followed commit is recorded by the writer whose event the store took,
+  after the event; a writer cut between the two loses the try. A task
+  that drove a deployment and finds it ended by another member writes
+  no event and no result of its own; the one writer adds the log's
+  result.
+- An event dropped that is not the end's does not hold the end back
+  (C130(4)): the flush's answer is logged. The copy of the end's event
+  goes to the sink by `EventSink::record_stored`, which the store's
+  queue ignores, so a full queue counts no drop for it.
+- A failed phase is not written a second time (C130(5)): the writer of
+  an end skips the phase when the log's last phase record says already
+  that it failed.
+- Tests (C130(6)): each point has one that fails without its fix. The
+  upper bound of the declaration in `tests/cluster_members.rs` is
+  ninety seconds. A late success with a refused mark, and with a
+  refused result.
+- Changed tests: the test of C127(2) said that a dropped event leaves
+  the end on its mark; it now says that the end is written.
+- Left (C130(7)): no end by the janitor for a deployment the cleaning
+  recorded as succeeded late; no index on the deployments' node; two
+  flushes at the same moment. Also left: see `HANDOVER.md`.

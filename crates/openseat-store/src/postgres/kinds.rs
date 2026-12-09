@@ -207,6 +207,11 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Guard::First(events::INSERT_EVENTS),
     ),
     ("delete_events_before", Kind::R, Guard::None),
+    (
+        "insert_end_event",
+        Kind::O,
+        Guard::First(events::LOCK_DEPLOYMENT_OF_END),
+    ),
     // environments.rs
     ("insert_environment", Kind::R, Guard::None),
     ("set_environment_state", Kind::R, Guard::None),

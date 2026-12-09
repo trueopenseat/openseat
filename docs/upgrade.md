@@ -415,8 +415,9 @@ What happens, and what the test checks:
         the event and before the result leaves only the result to be
         written. A start that was cut before the event was stored
         leaves both, and the detail of the event has `written_late`
-        then. The event stands in the list of events at the time the
-        deployment was ended, not at the time the event was written.
+        then. The event stands in the list of events at the time it
+        was written. An event that the queue of events dropped
+        meanwhile does not hold the end back.
 *   **The configuration (stage 4).** A configuration that stage 3d
     accepted is refused in two cases. Run `openseat-hub check` with the
     new program before the upgrade: it names the key and what to change.

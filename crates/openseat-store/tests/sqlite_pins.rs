@@ -159,8 +159,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/events.rs",
-        4,
-        "6849eca8314e75559eadeb6b47c530394a687b6969c9bc2a7c230ab4a9449bf0",
+        6,
+        "801d9799ee6b2d9276b1eca9150d0fe6ddcf01fe016958a260576792d35148a0",
     ),
     (
         "src/sqlite/foreign.rs",

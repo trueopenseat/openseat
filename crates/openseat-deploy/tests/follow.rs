@@ -955,6 +955,88 @@ async fn a_followed_deployment_cut_off_by_a_restart_counts_as_a_failed_try() {
     assert!(f.git.fetched().is_empty());
 }
 
+/// [C130(3)] The failed try of a followed commit is part of what the
+/// stored event of the end marks as done. Two writers end one
+/// deployment at once, as a start of its node and the janitor of
+/// another node do without a shared data directory: both found no event
+/// stored. The store takes the event of one of them, and that one
+/// records the failed try. This writer, whose event the store did not
+/// take, records none: the commit has one failed try for one
+/// deployment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_failed_try_of_an_end_is_recorded_by_the_writer_whose_event_the_store_took() {
+    use openseat_store::repo::EventRepo;
+    use openseat_types::event::Event;
+    let f = following().await;
+    f.git.point_at(COMMIT_A, good("sales", MAIN_PY));
+    f.tried(COMMIT_A, 1).await;
+    let project = project("sales", "");
+    let bundle = f
+        .hub
+        .upload(f.space.id, &fastapi_files(&project, MAIN_PY))
+        .await;
+    let now = f.hub.now();
+    let row = Deployment {
+        id: DeploymentId::new(),
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+        space_id: f.space.id,
+        bundle_id: Some(bundle),
+        foreign_bundle_id: None,
+        keep_settings: false,
+        user_id: f.hub.user,
+        state: DeploymentState::Restoring,
+        error_code: None,
+        fault: None,
+        version_id: None,
+        finished_at: None,
+        node_id: f.hub.deployer.config().node_id.clone(),
+        run_id: None,
+        source: Some(DeploymentSource {
+            repository: "acme/sales".into(),
+            git_ref: "main".into(),
+            commit: COMMIT_A.into(),
+        }),
+        trigger: DeploymentTrigger::Follow,
+    };
+    f.hub.store.lock_space(&row).await.unwrap();
+    let before = f.hub.events.kinds("source.follow_failed").len();
+    // This writer is held as it stores its event.
+    f.hub.store.hold("insert_end_event", 1);
+    let recovering = {
+        let deployer = f.hub.deployer.clone();
+        tokio::spawn(async move { deployer.recover().await.unwrap() })
+    };
+    f.hub
+        .until("the end's event to be stored", || async {
+            f.hub.store.held("insert_end_event") == 1
+        })
+        .await;
+    // The other writer stores its event first.
+    let other = Event::new("deployment.failed", now)
+        .detail(serde_json::json!({ "deployment": row.id.to_string() }));
+    assert!(
+        f.hub
+            .store
+            .inner
+            .insert_end_event(row.id, &other)
+            .await
+            .unwrap()
+    );
+    f.hub.store.let_go("insert_end_event");
+    assert_eq!(recovering.await.unwrap().deployments, [row.id]);
+    assert_eq!(
+        f.hub.events.kinds("source.follow_failed").len(),
+        before,
+        "a second failed try for one deployment"
+    );
+    assert_eq!(f.hub.events.kinds("deployment.failed").len(), 0);
+    assert!(!f.source().await.tried_given_up);
+    // The log has its result all the same.
+    assert!(f.hub.deployer.logs().result(row.id).is_some());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_service_that_refuses_for_an_hour_is_recorded_once() {
     let f = following().await;
