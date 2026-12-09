@@ -19,6 +19,8 @@ use openseat_types::config::HubConfig;
 use openseat_types::id::AddressId;
 use plain_hub::PlainHub;
 
+/// What a post to the address of a provider the Hub does not have answers.
+const SAML_STATUS: u16 = 404;
 const ON: &str = "[dashboard]\nenabled = true\nhost = \"dash.test\"\n";
 const CONTENT: &str = "mode = \"subdomain\"\ndomain = \"apps.test\"\n";
 
@@ -426,6 +428,8 @@ fn the_api_allows_the_dashboards_origin_alone_and_never_credentials() {
         &[("Access-Control-Request-Method", "GET")],
         None,
     );
+    assert_eq!(bare.status, 403, "{}", bare.text());
+    assert!(bare.text().contains("auth.origin_refused"));
     assert_eq!(bare.header("access-control-allow-origin"), None);
     // The call itself, with a token and without a cookie.
     let bearer = format!("Bearer {}", hub.admin);
@@ -540,6 +544,16 @@ fn no_page_that_changes_something_takes_a_request_from_the_dashboards_origin() {
     // Every route of the pages that takes a `POST` is in the list below,
     // and the one exemption is SAML's.
     let source = include_str!("../src/web/mod.rs");
+    // No other method changes anything here, so a route that takes one
+    // would have to be handled first.
+    for other in ["put(", "patch(", "delete("] {
+        assert!(
+            !source
+                .lines()
+                .any(|l| l.contains(&format!(".{other}")) || l.contains(&format!(" {other}"))),
+            "the pages have a route with `{other}`: add it to `changing_pages`"
+        );
+    }
     let posting = source.lines().filter(|l| l.contains("post(")).count();
     assert_eq!(
         posting,
@@ -650,9 +664,9 @@ fn a_saml_post_from_the_dashboards_origin_signs_nobody_in() {
         ],
         Some(b"SAMLResponse=AAAA"),
     );
-    assert!(answer.status >= 400, "{}", answer.status);
+    assert_eq!(answer.status, SAML_STATUS, "{}", answer.text());
     assert!(
-        answer.set_cookies().iter().all(|c| !c.contains("session")),
+        answer.set_cookies().is_empty(),
         "{:?}",
         answer.set_cookies()
     );

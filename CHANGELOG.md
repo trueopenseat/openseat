@@ -10608,8 +10608,10 @@ gives none and the dispatcher decides alone, as before.
 
 ### Dashboard, piece D3a1: the dashboard's address, its policy and the second guard
 
-- New `[dashboard]` table: `enabled` (default `false`) and `host`. With it
-  off nothing changes. With it on, the Hub serves a placeholder page on
+- New `[dashboard]` table: `enabled` (default `false`) and `host`. With the
+  dashboard off nothing is served and no cross-origin header is sent; a table
+  with `enabled = false` is still checked for form. The second guard below
+  holds whether the dashboard is on or off. With it on, the Hub serves a placeholder page on
   `dashboard.host`, with its files embedded in the binary under hashed names
   kept for a year. The page carries the policy of decision DB-21, never
   framed, with no referrer and no caching; violations that browsers report

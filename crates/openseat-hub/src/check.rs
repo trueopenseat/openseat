@@ -612,8 +612,6 @@ async fn check_sign_in(out: &mut String, config: &HubConfig, db: &DbRead, proble
     }
 }
 
-/// What the Hub would do with mail. The server is not contacted: `openseat
-/// admin mail test` does that.
 /// The `dashboard:` lines: whether it is served and where, that no space
 /// has its host as an address (a start refuses that), and whether the
 /// Hub's certificate names it. The count of reported policy violations is
@@ -661,6 +659,8 @@ async fn check_dashboard(out: &mut String, config: &HubConfig, db: &DbRead, prob
     }
 }
 
+/// What the Hub would do with mail. The server is not contacted: `openseat
+/// admin mail test` does that.
 async fn check_mail(out: &mut String, config: &HubConfig, db: &DbRead, problems: &mut u32) {
     let _ = writeln!(out, "mail:");
     let email = &config.email;

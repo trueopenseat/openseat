@@ -296,11 +296,12 @@ What the Hub does for the host:
     `Access-Control-Allow-Credentials` is never sent. A preflight from any
     other origin is refused with `auth.origin_refused`. The Hub's pages get
     no such header.
-*   A request that changes something on the Hub's own pages is refused when
-    its `Origin` is not the Hub's, and also when it carries
-    `Sec-Fetch-Site` with any value but `same-origin`. A request without
-    that header, such as the CLI's, is judged by `Origin` alone. A call with
-    a token and no cookie is exempt from both, as before.
+
+A `[dashboard]` table with `enabled = false` is still checked for form: a
+`host` that is not a host name, or that is the Hub's host or under the
+content domain, is refused even though nothing is served. The rule for
+changes on the Hub's own pages is not part of this table; it holds with the
+dashboard on or off, see [addresses.md](./addresses.md#changes-on-the-hubs-own-pages).
 
 ## `[isolation]`
 

@@ -874,8 +874,11 @@ Decisions DB-19 to DB-22. Not yet read by a second person.
     preflight from another origin is refused. It is off with the dashboard.
 *   **The dashboard's host.** It serves the page, hashed files and
     `/csp-report` only, with no cookie. The report endpoint takes bodies up
-    to 16 KiB from anyone and counts into at most 256 kinds, with names
-    from a fixed list, so a sender cannot make memory grow or names.
+    to 16 KiB from anyone: anyone can send these reports, so the count is
+    only a hint. It keeps at most eight blocked origins for each of the
+    fixed list of rules and counts the rest of that rule under `other`, so
+    a flood of made-up origins cannot grow memory or hide another rule's
+    count.
     Nothing is written to the event log. The host cannot be the Hub's, the
     content domain's, a space's address or a custom domain, at start and
     when a domain is attached.

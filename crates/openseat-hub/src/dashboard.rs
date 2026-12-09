@@ -64,9 +64,10 @@ const ASSETS: &str = "/assets/";
 const REPORT_LIMIT: usize = 16 * 1024;
 /// The most reports one request is counted for.
 const REPORTS_PER_REQUEST: usize = 20;
-/// The most different (rule, blocked origin) pairs counted apart. Others
-/// are counted under `other`.
-const MAX_KEYS: usize = 256;
+/// The most blocked origins counted apart for each rule. Others are counted
+/// under `other` of the same rule, so a flood of made-up origins for one
+/// rule never takes the place of another rule's count.
+const MAX_BLOCKED_PER_DIRECTIVE: usize = 8;
 /// The longest a blocked origin is kept.
 const MAX_BLOCKED: usize = 100;
 
@@ -144,7 +145,7 @@ pub struct Violation {
 #[derive(Default)]
 pub struct Dashboard {
     served: Option<Served>,
-    /// The reported violations, bounded to [`MAX_KEYS`] kinds. They are
+    /// The reported violations, bounded to [`MAX_BLOCKED_PER_DIRECTIVE`] origins for each rule. They are
     /// kept in memory and are not written to the event log: anyone can
     /// send a report.
     violations: Mutex<BTreeMap<(String, String), u64>>,
@@ -211,12 +212,15 @@ impl Dashboard {
         let Ok(mut counted) = self.violations.lock() else {
             return;
         };
-        let key = if counted.contains_key(&(directive.clone(), blocked.clone()))
-            || counted.len() < MAX_KEYS
-        {
+        let known = counted.contains_key(&(directive.clone(), blocked.clone()));
+        let kept = counted
+            .keys()
+            .filter(|(d, b)| *d == directive && b != "other")
+            .count();
+        let key = if known || blocked == "other" || kept < MAX_BLOCKED_PER_DIRECTIVE {
             (directive, blocked)
         } else {
-            ("other".to_owned(), "other".to_owned())
+            (directive, "other".to_owned())
         };
         let n = counted.entry(key).or_insert(0);
         *n = n.saturating_add(1);
@@ -656,9 +660,9 @@ mod tests {
     }
 
     #[test]
-    fn the_count_is_bounded() {
+    fn the_count_is_bounded_for_each_rule_apart() {
         let state = Dashboard::default();
-        for n in 0..(MAX_KEYS + 50) {
+        for n in 0..(MAX_BLOCKED_PER_DIRECTIVE + 50) {
             state.count(
                 "script-src".to_owned(),
                 format!("https://h{n}.example.test"),
@@ -668,12 +672,27 @@ mod tests {
             "script-src".to_owned(),
             "https://h0.example.test".to_owned(),
         );
+        // Another rule still has all its own places.
+        for n in 0..MAX_BLOCKED_PER_DIRECTIVE {
+            state.count(
+                "connect-src".to_owned(),
+                format!("https://c{n}.example.test"),
+            );
+        }
         let counted = state.violations();
-        assert_eq!(counted.len(), MAX_KEYS + 1, "the kinds, and `other`");
-        let other = counted.iter().find(|v| v.blocked == "other").unwrap();
+        fn rule<'a>(
+            counted: &'a [Violation],
+            directive: &'a str,
+        ) -> impl Iterator<Item = &'a Violation> {
+            counted.iter().filter(move |v| v.directive == directive)
+        }
+        let of = |directive| rule(&counted, directive);
+        assert_eq!(of("script-src").count(), MAX_BLOCKED_PER_DIRECTIVE + 1);
+        assert_eq!(of("connect-src").count(), MAX_BLOCKED_PER_DIRECTIVE);
+        assert!(of("connect-src").all(|v| v.blocked != "other" && v.count == 1));
+        let other = of("script-src").find(|v| v.blocked == "other").unwrap();
         assert_eq!(other.count, 50);
-        let first = counted
-            .iter()
+        let first = of("script-src")
             .find(|v| v.blocked == "https://h0.example.test")
             .unwrap();
         assert_eq!(first.count, 2);
