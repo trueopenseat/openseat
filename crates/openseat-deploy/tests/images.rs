@@ -658,6 +658,7 @@ async fn a_rebuild_that_cannot_take_its_second_look_cancels_and_looks_again() {
     // queued is the rebuild's second look: it is held. The deployment
     // itself waits in its preparation.
     hub.backend.hold_prepare(true);
+    let builds = hub.backend.prepares_begun();
     let once = std::sync::atomic::AtomicBool::new(false);
     let store = hub.store.clone();
     hub.events.on_event(Some(Box::new(move |event| {
@@ -690,9 +691,18 @@ async fn a_rebuild_that_cannot_take_its_second_look_cancels_and_looks_again() {
     };
     let first = rebuilds(&hub).await;
     assert_eq!(first.len(), 1, "{first:?}");
-    // The read fails.
-    hub.store.arm("space", 1);
-    hub.store.let_go("space");
+    // The deployment stands in its preparation when it is cancelled.
+    hub.until(
+        "the rebuild's deployment to wait in its preparation",
+        || async { hub.backend.prepares_begun() > builds },
+    )
+    .await;
+    // The read fails: the one that is held, and no other. The
+    // deployment's own task reads the space too, and so does this test
+    // when it asks for the rebuild; a fault set for the next read that
+    // succeeds can be taken by one of those while the held read is still
+    // on its way.
+    hub.store.let_go_and_lose("space");
     hub.until("the rebuild's deployment to be cancelled", || async {
         hub.store
             .deployment(first[0].id)

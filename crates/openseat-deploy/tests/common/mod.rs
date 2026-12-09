@@ -1243,9 +1243,31 @@ impl Hub {
         panic!("the deployment did not end");
     }
 
+    /// Waits until the deployment is in `state` and has begun its phase.
+    /// The state is stored first, and the phase's `started` event is
+    /// written to the deployment's log after it: a test that acts between
+    /// the two (a second Hub that ends the deployment, a cancellation) had
+    /// that event written after its own, and a log whose last event is
+    /// not the result names no phase.
     pub async fn until_state(&self, id: DeploymentId, state: DeploymentState) {
+        use openseat_types::api::Phase;
+        use openseat_types::api::deployments::PhaseStatus;
+        let phase = match state {
+            DeploymentState::Converting => Some(Phase::Convert),
+            DeploymentState::Planning => Some(Phase::Plan),
+            DeploymentState::Restoring => Some(Phase::Restore),
+            DeploymentState::Starting => Some(Phase::Start),
+            DeploymentState::Activating => Some(Phase::Activate),
+            _ => None,
+        };
         self.until("the deployment's state", || async {
             self.deployment(id).await.state == state
+                && phase.is_none_or(|phase| {
+                    self.deployer.logs().read(id, 0).iter().any(|record| {
+                        matches!(&record.event, DeploymentLogEvent::Phase(event)
+                            if event.name == phase && event.status == PhaseStatus::Started)
+                    })
+                })
         })
         .await;
     }

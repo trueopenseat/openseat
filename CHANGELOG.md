@@ -9632,3 +9632,62 @@ Test code only.
   `a_neutral_form_beside_data_with_no_note_is_kept_and_named` asserted
   that the errors name the neutral form's path; it now asserts that
   they name the space and no path of the host.
+
+### Tests on slow machines: a log written after its result, and faults taken by the wrong reader (51D1)
+
+No fault of the product was found in this round. Each failure below was
+a test that looked or acted before the thing it waited for had happened.
+
+- Hosted failure on PostgreSQL 19:
+  `a_deployment_cut_off_by_a_hub_stop_is_marked_interrupted_at_the_next_start`
+  found no phase in the error of the interrupted deployment. The test
+  plays a stopped Hub by holding the build of the first process; that
+  process still runs in the test and writes to the same log file. The
+  helper `Hub::until_state` returned once the state was stored, before
+  the phase's `started` event was written. The next Hub then wrote the
+  result, the first process wrote its events after it, and a log whose
+  last event is not the result names no phase. A Hub that has really
+  stopped writes nothing. `Hub::until_state` now also waits for the
+  phase's `started` event, for all its callers. This test also waits
+  until the build has begun; the first process writes nothing after
+  that.
+- Hosted failure on SQLite:
+  `a_rebuild_that_cannot_take_its_second_look_cancels_and_looks_again`
+  timed out waiting for the cancel of the rebuild's deployment. The test
+  held the rebuild's second read of the space, and then set a fault for
+  the next read of a space that succeeded. Other tasks read the space
+  too (the deployment's own task, the move's), and on a slow database
+  one of them took the fault while the held read was still on its way.
+  The faulty store has a new call, `Faulty::let_go_and_lose`: the calls
+  held now go on and lose their answers, and no other call does. This
+  test and its twin for a move,
+  `a_move_that_cannot_take_its_second_look_is_cancelled_and_undone`, use
+  it. The test also waits until the deployment stands in its build
+  before it lets the read go.
+- The twin for a move failed once more in the sweep, with the move
+  finished on `b` where it should be undone. The test let the move's
+  take go on once the move's row named its deployment. The move's first
+  phase stores that name already, so the wait ended at once. When the
+  read that was let go took longer than the test's own reads, the take
+  ended and the move passed its last step before the rebuild asked the
+  deployment to stop, and nothing was left to see the cancel. That is
+  the intended order: a cancel is seen between the steps of a move
+  (C114). The test now waits until the rebuild has asked the
+  deployment to stop. For this, the deployer has an addition that only
+  tests use: `cancel_asked` says whether a deployment that this process
+  drives was asked to stop.
+- Found by the sweep, before this round's last change:
+  - `a_failed_run_is_retried_after_a_wait_that_doubles` moved the clock
+    by 28 seconds after it had waited for the first run to end. That
+    wait moves the clock too, so on a slow machine the retry's time had
+    passed already. The clock is now moved to two seconds before the
+    retry's time, measured from the failure.
+  - `test_starts_that_decide_nothing_spend_at_most_their_own_attempt`
+    counted the test starts before the start of the last run, which the
+    runner makes at a later look. It now waits for that start.
+  - `a_run_that_does_not_fit_keeps_its_turn_before_smaller_runs` and
+    nine other waits of the `jobs`, `mail` and `moving` suites gave up
+    after 20 to 400 short pauses. They now give up after 4000 (2000 in
+    `mail`), as the harness's own waits do.
+  - `two_starts_racing_the_end_of_a_rebuild_leave_one_driven` now says
+    what each start left when it fails. It did not fail again.

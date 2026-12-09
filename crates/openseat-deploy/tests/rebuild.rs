@@ -847,7 +847,14 @@ async fn two_starts_racing_the_end_of_a_rebuild_leave_one_driven() {
                 assert_eq!(refused.code, ErrorCode::RebuildInProgress, "round {round}");
                 started
             }
-            other => panic!("round {round}: {other:?}"),
+            other => {
+                // What each start left, for the one who reads the failure.
+                let mut now = Vec::new();
+                for started in [&other.0, &other.1].into_iter().flatten() {
+                    now.push(hub.deployer.rebuild(started.id).await);
+                }
+                panic!("round {round}: {other:?}; the rebuilds now: {now:?}")
+            }
         };
     }
     let rebuild = ended(&hub, last.id).await;
