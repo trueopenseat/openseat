@@ -290,6 +290,11 @@ pub struct Capabilities {
     pub file_work: FileWork,
     #[serde(default)]
     pub capacity: Capacity,
+    /// The kind stops a run at a deadline that the Hub moves (C91):
+    /// `move_run_deadline` does something. A run on a kind without it
+    /// has no deadline and is never stopped by one (C79).
+    #[serde(default)]
+    pub moving_deadline: bool,
     /// What content runs on: empty for the host itself, or the images.
     #[serde(default)]
     pub platforms: Vec<String>,
@@ -320,6 +325,7 @@ impl Capabilities {
             output: Output::File,
             file_work: FileWork::Backend,
             capacity: Capacity::Host,
+            moving_deadline: false,
             platforms: Vec::new(),
             testing_only: false,
         }

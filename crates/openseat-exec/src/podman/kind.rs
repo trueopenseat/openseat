@@ -3570,6 +3570,7 @@ impl Backend for PodmanBackend {
         let mut caps = Capabilities::uniform(KIND, &Established::pending("not established yet"));
         caps.protections = state.protections.clone();
         caps.location = Location::Node;
+        caps.moving_deadline = true;
         caps.listen_modes = vec![ListenMode::Unix];
         caps.storage = Storage::Path;
         caps.output = Output::File;

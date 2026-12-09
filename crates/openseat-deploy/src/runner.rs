@@ -2684,14 +2684,20 @@ impl<S: Store + 'static> Deployer<S> {
                 next.instance_id = Some(InstanceId::new());
                 next.time_limit = Some(millis(context.settings.run_timeout.as_std()));
                 let gate = take_gate(&run, context.settings.concurrency, limits.per_space);
-                // No run has a deadline yet: piece 5.2d2 brings it.
-                let mut answer = inner.store.take_run(&next, &me, gate, false).await;
+                // A run has a deadline where the loop that moves it runs
+                // (PostgreSQL) and its backend stops at one (C79). The
+                // row says so, and a run without one is never retried by
+                // itself after its node is gone.
+                let deadline = inner.deadlines.get().is_some()
+                    && backend_of(&context.version)
+                        .is_ok_and(|name| inner.backends.moves_deadline(name));
+                let mut answer = inner.store.take_run(&next, &me, gate, deadline).await;
                 if answer.is_err() {
                     // The take may have been made and its answer lost
                     // (C41). Asked again as it was, the store answers a
                     // take that was made with the stored row (C129(3)):
                     // else the run were going with no task to carry it.
-                    answer = inner.store.take_run(&next, &me, gate, false).await;
+                    answer = inner.store.take_run(&next, &me, gate, deadline).await;
                 }
                 let taken = match answer {
                     Ok(Taken::Yes(stored)) => Ok(stored),
@@ -3646,6 +3652,40 @@ impl<S: Store + 'static> Deployer<S> {
         }
     }
 
+    /// Gives a run that has a deadline its first one as soon as its unit
+    /// is started, so that it does not go until the next round of the
+    /// loop with none (C79). Before the first heartbeat there is nothing
+    /// to count from: the loop gives it one then. A failure is logged;
+    /// the next round tries again.
+    async fn arm_first_deadline(&self, run: &Run, name: &str) {
+        let inner = &self.inner;
+        let (Some(source), true, Some(instance_id)) = (
+            inner.deadlines.get(),
+            run.has_deadline,
+            run.instance_id.clone(),
+        ) else {
+            return;
+        };
+        let Some(deadline) = source.now() else {
+            return;
+        };
+        let target = RunRef {
+            run_id: run.id,
+            instance_id,
+        };
+        if let Err(error) = inner
+            .backends
+            .move_run_deadline(name, &target, deadline, source.grace)
+            .await
+        {
+            tracing::warn!(
+                run = %run.id,
+                "the first deadline of the run could not be set; the next round sets it: {}",
+                error.message
+            );
+        }
+    }
+
     /// Asks the backend `name` to start the run, again while it answers
     /// busy: the helper answers busy before it has made anything for the
     /// run (the space taken by a move, its account locked by another
@@ -3663,6 +3703,7 @@ impl<S: Store + 'static> Deployer<S> {
             match inner.backends.start_run_on(name, spec.clone()).await {
                 Ok(_) => {
                     locked(&inner.jobs.earlier).remove(&run.id);
+                    self.arm_first_deadline(run, name).await;
                     return Ok(());
                 }
                 Err(error)

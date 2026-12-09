@@ -34,6 +34,22 @@ pub fn deadline_at(beat_sent: Duration, grace: Duration) -> Duration {
     beat_sent.saturating_add(grace)
 }
 
+/// What a deadline is made from: when the last good heartbeat was sent,
+/// on the boot clock (zero before the first), and the grace.
+pub struct Source {
+    pub beat_sent: Arc<dyn Fn() -> Duration + Send + Sync>,
+    pub grace: Duration,
+}
+
+impl Source {
+    /// The deadline a run that starts now has, or `None` before the
+    /// first heartbeat was sent: the loop gives it one at its next round.
+    pub fn now(&self) -> Option<Duration> {
+        let sent = (self.beat_sent)();
+        (!sent.is_zero()).then(|| deadline_at(sent, self.grace))
+    }
+}
+
 /// One run this member still holds.
 pub struct HeldRun {
     pub run_id: RunId,
@@ -70,6 +86,18 @@ where
 }
 
 impl<S: Store> Deployer<S> {
+    /// Says where a run's deadline comes from: from now on a run on a
+    /// backend that stops at one has a deadline from its start (C79).
+    /// Set once; [`start`] does it. Public for tests that run no loop.
+    #[doc(hidden)]
+    pub fn set_deadline_source(
+        &self,
+        beat_sent: Arc<dyn Fn() -> Duration + Send + Sync>,
+        grace: Duration,
+    ) {
+        let _ = self.inner.deadlines.set(Source { beat_sent, grace });
+    }
+
     /// The runs this member still has going, with the backend of their
     /// space. A run with no instance, or a space with no backend, is
     /// left out.
@@ -152,6 +180,7 @@ pub fn start<S: Store + 'static>(
 ) {
     let every = extend_every(grace);
     let deployer = deployer.clone();
+    deployer.set_deadline_source(Arc::clone(&beat_sent), grace);
     tokio::spawn(async move {
         loop {
             if deployer.inner.jobs.released() {

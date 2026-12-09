@@ -5064,3 +5064,70 @@ async fn admin_status_says_only_the_store_s_own_words_of_a_run_it_cannot_read() 
     assert!(!said.contains("`run`"), "{said}");
     assert!(!said.contains("the answer was lost"), "{said}");
 }
+
+/// [C79, C91] On a Hub with a moving deadline, a run on a backend that
+/// stops at one has a deadline from the moment its unit starts: its row
+/// says so, and the backend is given the deadline at once, on the boot
+/// clock, from the last heartbeat that was sent plus the grace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_has_a_deadline_from_its_start_where_the_backend_stops_at_one() {
+    use openseat_exec::backend::Backend;
+    let hub = Hub::new().await;
+    let mut caps = Backend::capabilities(&hub.fake);
+    caps.moving_deadline = true;
+    hub.fake.set_capabilities(caps);
+    hub.deployer.set_deadline_source(
+        std::sync::Arc::new(|| Duration::from_secs(1_000)),
+        Duration::from_secs(120),
+    );
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "");
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one")]));
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    let run = until_running(&hub, going.id).await;
+    assert!(run.has_deadline, "{run:?}");
+    let moved: Vec<_> = hub
+        .fake
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            Call::MoveDeadline {
+                run,
+                deadline,
+                grace,
+            } if run == going.id => Some((deadline, grace)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        moved,
+        vec![(Duration::from_secs(1_120), Duration::from_secs(120))]
+    );
+}
+
+/// [C79] Without a moving deadline (SQLite, or a backend that does not
+/// stop at one) a run has none, and none is set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_has_no_deadline_where_none_moves() {
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "");
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one")]));
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    let run = until_running(&hub, going.id).await;
+    assert!(!run.has_deadline, "{run:?}");
+    assert!(
+        !hub.fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::MoveDeadline { .. }))
+    );
+}

@@ -448,6 +448,7 @@ impl Backend for SystemdBackend {
             None => UNVERIFIED.to_owned(),
         });
         caps.location = Location::Node;
+        caps.moving_deadline = true;
         caps.listen_modes = vec![ListenMode::Unix];
         caps.storage = Storage::Path;
         caps.output = Output::File;

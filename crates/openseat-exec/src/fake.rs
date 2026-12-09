@@ -163,6 +163,12 @@ pub enum Call {
     StopRun {
         run: RunId,
     },
+    /// `move_run_deadline` (C91).
+    MoveDeadline {
+        run: RunId,
+        deadline: Duration,
+        grace: Duration,
+    },
     FinishRun {
         run: RunId,
         keep_output: bool,
@@ -1985,6 +1991,20 @@ impl Backend for FakeBackend {
     fn runtime_test(&self) -> bool {
         let inner = self.lock();
         inner.runtime_refusal.is_some() && inner.runtime_test
+    }
+
+    async fn move_run_deadline(
+        &self,
+        run: &RunRef,
+        deadline: Duration,
+        grace: Duration,
+    ) -> Result<()> {
+        self.lock().calls.push(Call::MoveDeadline {
+            run: run.run_id,
+            deadline,
+            grace,
+        });
+        Ok(())
     }
 
     async fn stop_run(&self, run: &RunRef, _grace: Duration) -> Result<()> {
