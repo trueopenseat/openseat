@@ -1340,3 +1340,155 @@ async fn a_variants_runs_are_mailed_by_its_own_lists_with_its_name_and_address()
     assert_eq!(facts.variant, None);
     assert_eq!(facts.url, "https://report.apps.example.com/");
 }
+
+/// [5.2d1b, C129(1)] A Hub that rejoins in its process takes its runs
+/// back: the member it was is ended, it joins as a new member, and the
+/// runs it carried are moved to that member and carried on. A run that
+/// then fails is ended once, with its retry; a run that then succeeds is
+/// ended once, with its mail row, its output's record and the
+/// publication. Each row names the new member. Before the take-back was
+/// built, both runs stayed `running` until the Hub was started again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hub_that_rejoins_in_its_process_ends_the_runs_it_carried() {
+    use openseat_store::model::NodeId;
+    use openseat_store::repo::MemberRepo;
+    let mail = with_mail(200, 2000).await;
+    let hub = &mail.hub;
+    let nightly = script(hub, "nightly", "[job]\nretries = 1\n").await;
+    let pages = hub
+        .deployer
+        .ensure_space(&"pages".parse().unwrap(), "quarto", None, None, hub.user)
+        .await
+        .unwrap()
+        .0;
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one")]));
+    hub.deploy(
+        pages.id,
+        &[
+            (
+                "openseat.toml",
+                "schema_version = 1\n\n[space]\nname = \"pages\"\ntype = \"quarto\"\n",
+            ),
+            ("report.qmd", "# One\n"),
+        ],
+    )
+    .await;
+    let first = hub
+        .store
+        .current_output(pages.id, "")
+        .await
+        .unwrap()
+        .unwrap();
+    set_lists(hub, pages.id, &lists(&["viewers"], &["owner"]))
+        .await
+        .unwrap();
+
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let failing = hub
+        .deployer
+        .request_run(nightly.id, Some(hub.user))
+        .await
+        .unwrap();
+    let rendering = hub
+        .deployer
+        .request_run(pages.id, Some(hub.user))
+        .await
+        .unwrap();
+    hub.until("both runs to be going", || async {
+        hub.fake.running_runs().len() == 2
+            && hub.backend.looked_at(failing.id)
+            && hub.backend.looked_at(rendering.id)
+    })
+    .await;
+    for id in [failing.id, rendering.id] {
+        assert_eq!(hub.deployer.run(id).await.unwrap().node_id, "node-1");
+    }
+
+    // The member is ended while its process lives, as a command that
+    // tries the lease ends a silent member; the Hub joins again, and
+    // does what a rejoin does: it is the new member, and takes back
+    // what the earlier one ran.
+    assert!(
+        hub.store
+            .leave_member(&NodeId("node-1".to_owned()), true)
+            .await
+            .unwrap()
+    );
+    join_member_as(&hub.store.inner, "node-1b", "node-1", true).await;
+    hub.deployer.set_member("node-1b");
+    let taking = {
+        let deployer = hub.deployer.clone();
+        tokio::spawn(async move { deployer.take_back_member("node-1").await })
+    };
+    // The earlier member's tasks stop at their next look.
+    hub.until("the runs to be taken back", || async {
+        hub.clock.advance(Duration::from_millis(500));
+        taking.is_finished()
+    })
+    .await;
+    let back = taking.await.unwrap();
+    let mut kept = back.kept.clone();
+    kept.sort();
+    let mut both = vec![failing.id, rendering.id];
+    both.sort();
+    assert_eq!(kept, both, "{back:?}");
+    assert!(back.stopped.is_empty(), "{back:?}");
+    for id in [failing.id, rendering.id] {
+        let row = hub.deployer.run(id).await.unwrap();
+        assert_eq!(row.state, RunState::Running, "{row:?}");
+        assert_eq!(row.node_id, "node-1b", "{row:?}");
+        assert!(hub.deployer.run_in_hand(id), "carried by a new task");
+    }
+    assert_eq!(hub.fake.running_runs().len(), 2, "no unit was stopped");
+
+    // The runs end after the rejoin.
+    assert!(hub.fake.set_run_output(
+        rendering.id,
+        FakeOutput::Files(vec![("index.html".to_owned(), "two".to_owned())])
+    ));
+    assert!(hub.fake.end_run(rendering.id, RunEnd::Success, Some(0)));
+    assert!(hub.fake.end_run(failing.id, RunEnd::Failed, Some(1)));
+    let failed = ended(hub, failing.id).await;
+    let rendered = ended(hub, rendering.id).await;
+
+    assert_eq!(failed.state, RunState::Failed, "{failed:?}");
+    assert_eq!(failed.node_id, "node-1b");
+    let retries: Vec<Run> = hub
+        .store
+        .list_runs(nightly.id, None, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.retry_of == Some(failing.id))
+        .collect();
+    assert_eq!(retries.len(), 1, "the retry is stored with the end");
+    assert!(outbox(hub, failing.id).await.is_empty());
+
+    assert_eq!(rendered.state, RunState::Succeeded, "{rendered:?}");
+    assert_eq!(rendered.node_id, "node-1b");
+    let rows = outbox(hub, rendering.id).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].entry, "viewers");
+    let outputs = hub.store.list_outputs(pages.id).await.unwrap();
+    assert_eq!(outputs.len(), 2, "the output is recorded: {outputs:?}");
+    let current = hub
+        .store
+        .current_output(pages.id, "")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(current.id, first.id, "the output is published");
+    assert_eq!(current.run_id, rendering.id);
+
+    for id in [failing.id, rendering.id] {
+        let ends = hub
+            .events
+            .all()
+            .into_iter()
+            .filter(|event| event.kind == "run.failed" || event.kind == "run.succeeded")
+            .filter(|event| event.detail["run"] == id.to_string())
+            .count();
+        assert_eq!(ends, 1, "run {id} is ended once");
+    }
+}

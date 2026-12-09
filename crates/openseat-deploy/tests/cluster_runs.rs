@@ -457,3 +457,60 @@ async fn a_run_that_names_another_member_is_not_written_by_its_old_task() {
         "nothing of the run is removed"
     );
 }
+
+/// [5.2d1b, C129(1)] The task of an earlier member that is writing a
+/// run's end while the store does not answer it returns once this
+/// process is another member: it does not ask again for ever. Its
+/// handle is refused from then on (C96), so an answer would never come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_task_of_an_earlier_member_stops_asking_for_the_end_it_was_writing() {
+    let hub = Hub::new().await;
+    hub.deployer.start_runner();
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let run = hub
+        .deployer
+        .request_run(space.id, Some(hub.user))
+        .await
+        .unwrap();
+    hub.until("the run to be going", || async {
+        hub.fake.running_runs() == vec![run.id] && hub.backend.looked_at(run.id)
+    })
+    .await;
+    let before = hub.store.inner.run(run.id).await.unwrap().unwrap();
+
+    // From now on no read of a run's row is answered, as the handle of
+    // an ended member answers none.
+    hub.store.arm("run", 1_000_000);
+    assert!(hub.fake.end_run(run.id, RunEnd::Success, Some(0)));
+    hub.until("the run's end to be read", || async {
+        tick(&hub).await;
+        hub.fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::FinishRun { run: id, .. } if *id == run.id))
+    })
+    .await;
+    let asked = hub.store.fired("run");
+    hub.until("the task to ask for the row", || async {
+        hub.store.fired("run") > asked
+    })
+    .await;
+    assert!(hub.deployer.run_in_hand(run.id), "the task asks again");
+
+    hub.deployer.set_member("node-1b");
+    // The task waits 5 s between two tries.
+    let started = std::time::Instant::now();
+    while hub.deployer.run_in_hand(run.id) {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the task of the earlier member still asks"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        hub.store.inner.run(run.id).await.unwrap().unwrap(),
+        before,
+        "it wrote nothing"
+    );
+}

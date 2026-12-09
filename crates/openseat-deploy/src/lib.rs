@@ -345,17 +345,6 @@ impl<S> Deployer<S> {
             .collect()
     }
 
-    /// Takes back what the earlier member `from` of this node still runs
-    /// (C92, C100): each run is moved to this member on the condition
-    /// that its row still names `from` and is `running`, and a run that
-    /// cannot be moved is stopped at once. Piece 5.2d1 brings the
-    /// conditional move; until then nothing is moved and nothing stopped,
-    /// and the runs this process watches end as they did before.
-    pub async fn take_back_member(&self, from: &str) -> TakeBackReport {
-        tracing::debug!(from, "nothing is taken back yet: the runs stay as they are");
-        TakeBackReport::default()
-    }
-
     /// Sets what is asked before work starts: while it answers no, no
     /// waiting run is started, no schedule fires, no mail is sent, the
     /// dispatcher starts no instance and no step on a backend begins; what

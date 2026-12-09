@@ -97,7 +97,20 @@ fn is_the_end_sent(row: &Run, sent: &Run) -> bool {
 struct Watcher {
     holder: String,
     generation: u64,
+    /// In [`Jobs::carried`] alone: the task is gone, and it left the
+    /// run unfinished because this process had become another member.
+    left: bool,
 }
+
+/// How long the taking back of an earlier member's runs waits, for each
+/// run, for the task that carried it to be gone. A run whose task takes
+/// longer is taken up again as soon as the task is gone, after the
+/// taking back has returned.
+const TAKE_BACK_WAIT: Duration = Duration::from_secs(5);
+
+/// How often the taking back of an earlier member's runs asks a store
+/// that does not answer.
+const TAKE_BACK_TRIES: u32 = 6;
 
 tokio::task_local! {
     /// Set for the task that carries a run, and for no other.
@@ -123,6 +136,13 @@ pub(crate) struct Jobs {
     versions: Mutex<HashMap<RunId, Version>>,
     /// Runs a task of this process is watching.
     watched: Mutex<HashSet<RunId>>,
+    /// The task of each watched run: the member it carries the run for.
+    /// The entry of a task that stopped because this process became
+    /// another member stays, marked, until that member's runs are taken
+    /// back (stage 5, C129(1)).
+    carried: Mutex<HashMap<RunId, Watcher>>,
+    /// Woken each time a task that carried a run is gone.
+    left: Notify,
     /// The space whose run was started last, for taking turns.
     turn: Mutex<Option<SpaceId>>,
     started: AtomicBool,
@@ -204,6 +224,36 @@ impl Jobs {
                 .unwrap_or(false)
     }
 
+    /// Whether the task that asks carries a run for a member that this
+    /// process no longer is (C124(9)).
+    fn superseded(&self) -> bool {
+        WATCHER
+            .try_with(|watcher| watcher.generation != self.generation.load(Ordering::SeqCst))
+            .unwrap_or(false)
+    }
+
+    /// The task that carried `id` with the number `generation` is gone.
+    /// With `unfinished`, it left the run to the taking back of its
+    /// member's runs, and its entry stays for that.
+    fn task_gone(&self, id: RunId, generation: u64, unfinished: bool) {
+        {
+            let mut carried = locked(&self.carried);
+            if carried
+                .get(&id)
+                .is_some_and(|task| task.generation == generation)
+            {
+                if unfinished {
+                    if let Some(task) = carried.get_mut(&id) {
+                        task.left = true;
+                    }
+                } else {
+                    carried.remove(&id);
+                }
+            }
+        }
+        self.left.notify_waiters();
+    }
+
     pub fn new() -> Self {
         Self {
             generation: std::sync::atomic::AtomicU64::new(0),
@@ -212,6 +262,8 @@ impl Jobs {
             done: Mutex::new(HashMap::new()),
             versions: Mutex::new(HashMap::new()),
             watched: Mutex::new(HashSet::new()),
+            carried: Mutex::new(HashMap::new()),
+            left: Notify::new(),
             turn: Mutex::new(None),
             started: AtomicBool::new(false),
             released: AtomicBool::new(false),
@@ -1434,65 +1486,345 @@ impl<S: Store + 'static> Deployer<S> {
                 continue;
             }
             match run.state {
-                RunState::Running => {
-                    // A run of a stopped backend is ended as the stop ends
-                    // it (C59), as the instances of that backend are at
-                    // adoption: its cancel may have failed at the stop, or
-                    // the Hub was down then. A state that cannot be read
-                    // fails the start, as a run list that cannot be read
-                    // does: read as "not stopped" it would let the run go
-                    // on on a stopped backend with nothing to say so.
-                    let on_backend = self.on_backend(&run).await.map_err(|e| {
-                        Error::new(
-                            e.code,
-                            format!(
-                                "whether the backend of run `{}` is stopped cannot be read: {}",
-                                run.id, e.message
-                            ),
-                        )
-                    })?;
-                    let (backend, memory) = match self.context(&run).await {
-                        Ok(context) => (
-                            budget_of(&context.version).to_owned(),
-                            context.settings.memory.as_bytes(),
-                        ),
-                        Err(_) => (String::new(), 0),
-                    };
-                    let reservation = inner.dispatcher.count_run(&backend, memory);
-                    self.watch(run.clone(), reservation, false);
-                    report.watched.push(run.id);
-                    match on_backend {
-                        OnBackend::Stopped(backend) => {
-                            self.cancel_on_stopped(&run, backend, &mut report).await;
-                        }
-                        OnBackend::Unknown(backend) => {
-                            tracing::warn!(
-                                run = %run.id,
-                                backend = %backend,
-                                "a run is going on a backend whose state is not known; it is \
-                                 watched, and cancelled only if the backend is found stopped"
-                            );
-                            locked(&inner.jobs.unknown).insert(
-                                run.id,
-                                Uncancelled {
-                                    space: run.space_id,
-                                    backend,
-                                    tries: 0,
-                                    error: String::new(),
-                                    at: self.now(),
-                                },
-                            );
-                            report.unknown.push(run.id);
-                        }
-                        OnBackend::Going => {}
-                    }
-                }
+                RunState::Running => self.take_up(&run, &mut report).await?,
                 _ => report.waiting += 1,
             }
         }
         self.abandon_runs(of_deployments, &mut report).await?;
         inner.jobs.wake.notify_one();
         Ok(report)
+    }
+
+    /// Takes back what the earlier member `from` of this node still runs
+    /// (C92, C100, C129(1)). Each run that is going and whose row names
+    /// `from` is moved to this member, on that condition; a run that was
+    /// moved is carried again by a new task, as a run found going at a
+    /// start is. A run that cannot be moved, because its row is over or
+    /// names another member, is stopped at once, what is left of it is
+    /// removed, and its row is not written.
+    ///
+    /// The tasks that carried runs for `from` in this process stop by
+    /// themselves when the process becomes another member
+    /// ([`Self::set_member`]); a run is carried again once its earlier
+    /// task is gone. Call it after [`Self::set_member`].
+    pub async fn take_back_member(&self, from: &str) -> crate::TakeBackReport {
+        let inner = &self.inner;
+        let mut report = crate::TakeBackReport::default();
+        let (earlier, me) = (NodeId(from.to_owned()), NodeId(self.node_id()));
+        if earlier == me {
+            return report;
+        }
+        // The runs that tasks of this process carried for that member.
+        // Each task stops by itself: it wrote as that member, which is
+        // ended (C116(8)).
+        let mut carried: HashSet<RunId> = locked(&inner.jobs.carried)
+            .iter()
+            .filter(|(_, task)| task.holder == from)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut rows = None;
+        for attempt in 0..TAKE_BACK_TRIES {
+            match inner.store.list_unfinished_runs().await {
+                Ok(read) => {
+                    rows = Some(read);
+                    break;
+                }
+                Err(e) if attempt + 1 == TAKE_BACK_TRIES => tracing::warn!(
+                    "the runs of the member `{from}` could not be read, and none was taken \
+                     back: {e}"
+                ),
+                Err(_) => tokio::time::sleep(crate::util::AFTER_UNAVAILABLE).await,
+            }
+        }
+        let Some(rows) = rows else {
+            return report;
+        };
+        let mut resumed = ResumeReport::default();
+        for run in rows {
+            if run.state != RunState::Running {
+                continue;
+            }
+            let was_carried = carried.remove(&run.id);
+            if run.node_id == me.0 {
+                // The join already moved it to this member (the
+                // succession): the run needs a task of this member.
+                if was_carried {
+                    self.carry_again(run.clone(), &mut resumed).await;
+                    report.kept.push(run.id);
+                }
+                continue;
+            }
+            if run.node_id != from {
+                if was_carried {
+                    self.stop_left(&run).await;
+                    report.stopped.push(run.id);
+                }
+                continue;
+            }
+            match self.move_to_me(&run, &earlier, &me).await {
+                Some(Some(moved)) => {
+                    self.carry_again(moved, &mut resumed).await;
+                    report.kept.push(run.id);
+                }
+                // The row no longer names that member or is over: the
+                // run is not this node's any more, and is stopped at
+                // once (C92). Its row is not written.
+                Some(None) => {
+                    self.stop_left(&run).await;
+                    report.stopped.push(run.id);
+                }
+                // The store did not say. The run is left as it is: its
+                // row still names the earlier member, whose runs are
+                // lost after the wait.
+                None => {}
+            }
+        }
+        // What a task of this process carried and no row says is going:
+        // lost, ended or removed while this node was away.
+        for id in carried {
+            match inner.store.run(id).await {
+                Ok(Some(row)) => {
+                    self.stop_left(&row).await;
+                    report.stopped.push(id);
+                }
+                Ok(None) => {
+                    self.forget_task(id).await;
+                    self.run_done(id);
+                }
+                Err(e) => tracing::warn!(
+                    run = %id,
+                    "a run that the member `{from}` carried could not be read, and is left as \
+                     it is: {e}"
+                ),
+            }
+        }
+        if !resumed.stopped.is_empty() || !resumed.uncancelled.is_empty() {
+            tracing::warn!(
+                stopped = resumed.stopped.len(),
+                uncancelled = resumed.uncancelled.len(),
+                "runs taken back from the member `{from}` are on a stopped backend"
+            );
+        }
+        inner.jobs.wake.notify_one();
+        report
+    }
+
+    /// Moves a run that is going from the member `from` to this member
+    /// (C83). `Some(Some(row))` with the stored row when it was moved,
+    /// `Some(None)` when its row no longer names `from` or is over,
+    /// `None` when the store did not say.
+    async fn move_to_me(&self, run: &Run, from: &NodeId, me: &NodeId) -> Option<Option<Run>> {
+        let store = &self.inner.store;
+        for _ in 0..TAKE_BACK_TRIES {
+            match store.move_run(run.id, from, me).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    // A move whose answer was lost was made (C41).
+                    match store.run(run.id).await {
+                        Ok(Some(row)) if row.state == RunState::Running && row.node_id == me.0 => {
+                            return Some(Some(row));
+                        }
+                        Ok(_) => return Some(None),
+                        Err(_) => {
+                            tokio::time::sleep(crate::util::AFTER_UNAVAILABLE).await;
+                            continue;
+                        }
+                    }
+                }
+                Err(_) => {
+                    tokio::time::sleep(crate::util::AFTER_UNAVAILABLE).await;
+                    continue;
+                }
+            }
+            match store.run(run.id).await {
+                Ok(Some(row)) if row.state == RunState::Running && row.node_id == me.0 => {
+                    return Some(Some(row));
+                }
+                Ok(_) => return Some(None),
+                Err(_) => tokio::time::sleep(crate::util::AFTER_UNAVAILABLE).await,
+            }
+        }
+        tracing::warn!(
+            run = %run.id,
+            "a run of the member `{from}` could not be moved to this member now: the store \
+             did not answer"
+        );
+        None
+    }
+
+    /// Waits until the task that carried `id` for an earlier member is
+    /// gone, and forgets it.
+    async fn forget_task(&self, id: RunId) {
+        let jobs = &self.inner.jobs;
+        loop {
+            let left = jobs.left.notified();
+            tokio::pin!(left);
+            left.as_mut().enable();
+            {
+                let mut carried = locked(&jobs.carried);
+                let current = jobs.generation.load(Ordering::SeqCst);
+                match carried.get(&id) {
+                    Some(task) if task.left => {
+                        carried.remove(&id);
+                        return;
+                    }
+                    // No task, or one of the member this process is now.
+                    Some(task) if task.generation == current => return,
+                    None => return,
+                    Some(_) => {}
+                }
+            }
+            left.await;
+        }
+    }
+
+    /// Carries a run again that was taken back for this member: once
+    /// the task of the earlier member is gone, a new task watches the
+    /// run, as at a start. A run of a deployment or rollback is ended,
+    /// as at a start: its deployment was ended with the earlier member.
+    async fn carry_again(&self, run: Run, report: &mut ResumeReport) {
+        if tokio::time::timeout(TAKE_BACK_WAIT, self.forget_task(run.id))
+            .await
+            .is_err()
+        {
+            let deployer = self.clone();
+            tokio::spawn(async move {
+                deployer.forget_task(run.id).await;
+                deployer.carry_now(run, &mut ResumeReport::default()).await;
+            });
+            return;
+        }
+        self.carry_now(run, report).await;
+    }
+
+    async fn carry_now(&self, run: Run, report: &mut ResumeReport) {
+        if matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback) {
+            let id = run.id;
+            if let Err(e) = self.abandon_runs(vec![run], report).await {
+                tracing::warn!(
+                    run = %id,
+                    "the run of a deployment that ended with its member could not be ended \
+                     now: {}",
+                    e.message
+                );
+            }
+            return;
+        }
+        if let Err(e) = self.take_up(&run, report).await {
+            // The run is watched all the same: nothing else would end it.
+            tracing::warn!(run = %run.id, "{}", e.message);
+            self.watch_again(&run).await;
+        }
+    }
+
+    /// Stops at once a run that this node ran for an earlier member and
+    /// cannot keep (C92), and removes what is left of it once the task
+    /// that carried it is gone. The run's row is not written: it is
+    /// another member's, or over.
+    async fn stop_left(&self, run: &Run) {
+        let inner = &self.inner;
+        tracing::warn!(
+            run = %run.id,
+            "a run that an earlier member of this node ran is not this node's any more: it is \
+             stopped, and its record is left as it is"
+        );
+        let target = run.instance_id.clone().map(|instance_id| RunRef {
+            run_id: run.id,
+            instance_id,
+        });
+        if let Some(target) = &target {
+            if inner
+                .backends
+                .stop_run(target, Duration::ZERO)
+                .await
+                .is_err()
+            {
+                let timeout = self
+                    .context(run)
+                    .await
+                    .ok()
+                    .map(|context| context.settings.run_timeout.as_std());
+                self.stray(run, target, timeout, false).await;
+            }
+            let _ = inner.backends.finish_run(target, false).await;
+        }
+        let (deployer, id) = (self.clone(), run.id);
+        tokio::spawn(async move {
+            deployer.forget_task(id).await;
+            if let Some(target) = target {
+                deployer.remove_run(&target).await;
+            }
+            // Those who wait for the run here read its row again.
+            deployer.run_done(id);
+        });
+    }
+
+    /// Takes up a run that is going and that no task of this process
+    /// carries: it is watched again, wherever it has got to.
+    ///
+    /// A run of a stopped backend is ended as the stop ends it (C59),
+    /// as the instances of that backend are at adoption. A state that
+    /// cannot be read is an error, and the run is not watched.
+    async fn take_up(&self, run: &Run, report: &mut ResumeReport) -> Result<()> {
+        let inner = &self.inner;
+        // A run of a stopped backend is ended as the stop ends
+        // it (C59), as the instances of that backend are at
+        // adoption: its cancel may have failed at the stop, or
+        // the Hub was down then. A state that cannot be read
+        // fails the start, as a run list that cannot be read
+        // does: read as "not stopped" it would let the run go
+        // on on a stopped backend with nothing to say so.
+        let on_backend = self.on_backend(run).await.map_err(|e| {
+            Error::new(
+                e.code,
+                format!(
+                    "whether the backend of run `{}` is stopped cannot be read: {}",
+                    run.id, e.message
+                ),
+            )
+        })?;
+        self.watch_again(run).await;
+        report.watched.push(run.id);
+        match on_backend {
+            OnBackend::Stopped(backend) => {
+                self.cancel_on_stopped(run, backend, report).await;
+            }
+            OnBackend::Unknown(backend) => {
+                tracing::warn!(
+                    run = %run.id,
+                    backend = %backend,
+                    "a run is going on a backend whose state is not known; it is \
+                     watched, and cancelled only if the backend is found stopped"
+                );
+                locked(&inner.jobs.unknown).insert(
+                    run.id,
+                    Uncancelled {
+                        space: run.space_id,
+                        backend,
+                        tries: 0,
+                        error: String::new(),
+                        at: self.now(),
+                    },
+                );
+                report.unknown.push(run.id);
+            }
+            OnBackend::Going => {}
+        }
+        Ok(())
+    }
+
+    /// Starts a task that carries a run that is going, counted against
+    /// the limits of its backend.
+    async fn watch_again(&self, run: &Run) {
+        let (backend, memory) = match self.context(run).await {
+            Ok(context) => (
+                budget_of(&context.version).to_owned(),
+                context.settings.memory.as_bytes(),
+            ),
+            Err(_) => (String::new(), 0),
+        };
+        let reservation = self.inner.dispatcher.count_run(&backend, memory);
+        self.watch(run.clone(), reservation, false);
     }
 
     /// Ends the runs of deployments that the Hub before this one was
@@ -2186,7 +2518,10 @@ impl<S: Store + 'static> Deployer<S> {
         let watcher = Watcher {
             holder: run.node_id.clone(),
             generation: self.inner.jobs.generation.load(Ordering::SeqCst),
+            left: false,
         };
+        locked(&self.inner.jobs.carried).insert(run.id, watcher.clone());
+        let generation = watcher.generation;
         tokio::spawn(WATCHER.scope(watcher.clone(), async move {
             let id = run.id;
             let worker = {
@@ -2202,6 +2537,7 @@ impl<S: Store + 'static> Deployer<S> {
             // now: a later start of the run may be under way (C150(1)).
             if matches!(carried, Ok(Carried::WaitsAgain)) {
                 drop(reservation);
+                deployer.inner.jobs.task_gone(id, generation, false);
                 deployer.inner.jobs.wake.notify_one();
                 return;
             }
@@ -2221,6 +2557,15 @@ impl<S: Store + 'static> Deployer<S> {
             }
             drop(reservation);
             locked(&deployer.inner.jobs.watched).remove(&id);
+            // This process became another member while the task carried
+            // the run (C124(9)): the run is not over. It is taken back
+            // for the new member and carried by a new task, or stopped
+            // (C129(1)), and those who wait for its end go on waiting.
+            if deployer.inner.jobs.superseded() {
+                deployer.inner.jobs.task_gone(id, generation, true);
+                return;
+            }
+            deployer.inner.jobs.task_gone(id, generation, false);
             deployer.run_done(id);
         }));
     }
@@ -3614,6 +3959,12 @@ impl<S: Store + 'static> Deployer<S> {
                 // A row that cannot be read ends the loop with the run's
                 // failure to be recorded, not a loop for ever (C56(7)).
                 Err(e) if e.is_corrupt() => return Err(e.into()),
+                // The task of a member that this process no longer is
+                // asks in vain for ever: its handle is refused. The run
+                // is the new member's to end (C129(1)).
+                Err(StoreError::Unavailable(_)) if inner.jobs.superseded() => {
+                    return Err(not_this_members(id));
+                }
                 Err(StoreError::Unavailable(_)) => {
                     tokio::time::sleep(crate::util::AFTER_UNAVAILABLE).await;
                     continue;
@@ -3719,6 +4070,10 @@ impl<S: Store + 'static> Deployer<S> {
                     return Ok(Some(ended));
                 }
                 Err(StoreError::Conflict) => conflicts += 1,
+                // As above: an earlier member's task does not ask again.
+                Err(StoreError::Unavailable(_)) if inner.jobs.superseded() => {
+                    return Err(not_this_members(id));
+                }
                 // The outcome is unknown: read the row again in a while,
                 // as long as this process runs (C41).
                 Err(StoreError::Unavailable(_)) => {
