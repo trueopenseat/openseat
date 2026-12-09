@@ -203,9 +203,11 @@ const DEPLOYMENTS_TO_END: &str = "SELECT id, state FROM deployments
     WHERE node_id = $1 AND state NOT IN ('succeeded', 'failed', 'cancelled')
     ORDER BY id";
 
-/// Whether an unfinished run or deployment names the member `$1`.
+/// Whether a run that is going or an unfinished deployment names the
+/// member `$1`. A run that waits is not left running: any node starts it
+/// (C124(5)).
 const UNFINISHED_OF: &str = "SELECT 1 AS named
-    WHERE EXISTS (SELECT 1 FROM runs WHERE node_id = $1 AND state IN ('queued', 'running'))
+    WHERE EXISTS (SELECT 1 FROM runs WHERE node_id = $1 AND state = 'running')
        OR EXISTS (SELECT 1 FROM deployments
                   WHERE node_id = $1 AND state NOT IN ('succeeded', 'failed', 'cancelled'))";
 
@@ -251,12 +253,13 @@ const SET_CLEANED: &str = "UPDATE nodes
     WHERE id = $1 AND cleaned_at IS NULL";
 
 /// Removes the ended, cleaned members that ended before `$1` and that no
-/// unfinished run or deployment names. No writer of an ended member
-/// commits, so no such run or deployment can come after the look.
+/// run that is going and no unfinished deployment names. No writer of an
+/// ended member commits, so no such run or deployment can come after the
+/// look. A run that waits keeps no row: any node starts it (C124(5)).
 pub(crate) const DELETE_ENDED: &str = "DELETE FROM nodes
     WHERE ended_at IS NOT NULL AND ended_at < $1 AND cleaned_at IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM runs
-                      WHERE runs.node_id = nodes.id AND runs.state IN ('queued', 'running'))
+                      WHERE runs.node_id = nodes.id AND runs.state = 'running')
       AND NOT EXISTS (SELECT 1 FROM deployments
                       WHERE deployments.node_id = nodes.id
                         AND deployments.state NOT IN ('succeeded', 'failed', 'cancelled'))";
