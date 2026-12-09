@@ -614,3 +614,79 @@ async fn a_hub_whose_rejoin_is_refused_stops_the_runs_it_carries() {
     );
     assert_eq!(ends_seen(&[&hub], run.id), 0);
 }
+
+/// [5.2d1b, C118(9), C119(1), C124] Among several members each node
+/// sweeps the run directories that are its own. The directory of a run
+/// that is over is left by a node while the member its row names lives,
+/// and removed by that member with the run's unit. Once the member is
+/// ended, a node of another name removes the directory alone and asks
+/// no backend. A directory that no row names, and in which the helper
+/// left nothing, stays: it cannot be told to be nobody's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_member_sweeps_the_run_directories_of_its_own_runs() {
+    use openseat_store::testing_postgres::StoreAt;
+    let one = Hub::with(member("node-1", RunLimits::default())).await;
+    if matches!(&*one.host.at, StoreAt::Sqlite(_)) {
+        eprintln!(
+            "SKIPPED on SQLite (two members that are not ended at once): \
+             each_member_sweeps_the_run_directories_of_its_own_runs"
+        );
+        return;
+    }
+    let two = Hub::on(one.host.clone(), member("node-2", RunLimits::default()));
+    join_member_as(&one.store.inner, "node-2", "node-2", false).await;
+    one.deployer.start_runner();
+    let space = script(&one, "nightly", "").await;
+    one.fake.set_run_behaviour(RunBehaviour::succeeds(&[]));
+    let run = one
+        .deployer
+        .request_run(space.id, Some(one.user))
+        .await
+        .unwrap();
+    let over = one.run_ended(run.id).await;
+    assert_eq!(over.state, RunState::Succeeded);
+    assert_eq!(over.node_id, "node-1");
+    one.until("the run's task to be gone", || async {
+        !one.deployer.run_in_hand(run.id) && removals_of(&one, run.id) == 1
+    })
+    .await;
+
+    // What a removal that failed leaves, and a directory nobody knows.
+    let unknown = RunId::new();
+    let dir = |id: RunId| one.layout.run_scratch(id);
+    let leave = |id: RunId| {
+        std::fs::create_dir_all(dir(id).join("output")).unwrap();
+        std::fs::write(dir(id).join("output/index.html"), "left").unwrap();
+    };
+    leave(run.id);
+    leave(unknown);
+
+    // The other node leaves both.
+    let swept = two.deployer.sweep_runs().await.unwrap();
+    assert!(swept.removed.is_empty(), "{swept:?}");
+    assert!(dir(run.id).exists() && dir(unknown).exists());
+    assert_eq!(removals_of(&one, run.id), 1, "no backend was asked");
+
+    // The run's member removes its own, with the unit.
+    let swept = one.deployer.sweep_runs().await.unwrap();
+    assert_eq!(swept.removed, vec![run.id], "{swept:?}");
+    assert!(!dir(run.id).exists());
+    assert!(dir(unknown).exists(), "nobody's, as far as anyone can tell");
+    assert_eq!(removals_of(&one, run.id), 2);
+
+    // Once the member is ended, a node of another name removes the
+    // directory, and asks no backend for a unit of another host.
+    leave(run.id);
+    assert!(
+        one.store
+            .inner
+            .leave_member(&NodeId("node-1".into()), true)
+            .await
+            .unwrap()
+    );
+    let swept = two.deployer.sweep_runs().await.unwrap();
+    assert_eq!(swept.removed, vec![run.id], "{swept:?}");
+    assert!(!dir(run.id).exists());
+    assert!(dir(unknown).exists());
+    assert_eq!(removals_of(&one, run.id), 2, "no backend was asked");
+}

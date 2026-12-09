@@ -1337,6 +1337,13 @@ impl<S: Store + 'static> Deployer<S> {
     /// directories that cannot be removed, however many, do not keep a
     /// sweep from reaching the others.
     ///
+    /// Among several members each node sweeps what is its own (stage 5,
+    /// C118(9), C124): the directory of a run that is over is removed by
+    /// the member its row names, with the run's unit; once that member is
+    /// ended, by the node of its name in the same way, and by any other
+    /// node through the directory alone. A directory that no row names
+    /// stays unless the helper's file says its unit was started.
+    ///
     /// Call it at start, after [`Deployer::resume_runs`], and from time
     /// to time.
     pub async fn sweep_runs(&self) -> Result<SweepReport> {
@@ -1362,6 +1369,14 @@ impl<S: Store + 'static> Deployer<S> {
         let batch = inner.config.runs.sweep_batch;
         let mut stopped_at = None;
         let mut tried = None;
+        // Among several members each sweeps what is its own (stage 5,
+        // C118(9), C124): the members are read once for the sweep.
+        let me = self.node_id();
+        let members = if inner.config.one_member || found.is_empty() {
+            None
+        } else {
+            Some(inner.store.members().await?)
+        };
         for id in found {
             // A run this process looks after is removed by its task.
             if locked(&inner.jobs.watched).contains(&id) {
@@ -1370,6 +1385,44 @@ impl<S: Store + 'static> Deployer<S> {
             let row = inner.store.run(id).await?;
             if row.as_ref().is_some_and(|row| !row.state.is_terminal()) {
                 continue;
+            }
+            // Whose the directory is, among several members.
+            let mut on_this_host = true;
+            let mut started = None;
+            if let Some(members) = &members {
+                match &row {
+                    // A run that is over is removed by the member its row
+                    // names: only that node can ask its backend for the
+                    // unit. One of a member that is ended is removed by
+                    // the node of that name with its unit, and by any
+                    // other through the directory alone.
+                    Some(row) if row.node_id != me => {
+                        let mine = members
+                            .iter()
+                            .find(|(member, _)| member.id.as_str() == me)
+                            .map(|(member, _)| member.name.as_str());
+                        match members
+                            .iter()
+                            .find(|(member, _)| member.id.as_str() == row.node_id)
+                        {
+                            Some((holder, _)) if !holder.state.is_ended() => continue,
+                            Some((holder, _)) => on_this_host = Some(holder.name.as_str()) == mine,
+                            // A row that names no member that is known:
+                            // nobody else can be asked.
+                            None => on_this_host = false,
+                        }
+                    }
+                    Some(_) => {}
+                    // A directory that no row names is removed only when
+                    // the helper's file says that its unit was started:
+                    // what cannot be told to be nobody's stays (C119(1)).
+                    None => {
+                        started = openseat_exec::runs::started_instance(&inner.layout, id);
+                        if started.is_none() {
+                            continue;
+                        }
+                    }
+                }
             }
             if report.removed.len() >= batch || report.failed.len() >= batch {
                 report.postponed += 1;
@@ -1382,13 +1435,19 @@ impl<S: Store + 'static> Deployer<S> {
             // run with neither was never started, and any id will do.
             let instance_id = row
                 .and_then(|row| row.instance_id)
+                .or(started)
                 .or_else(|| openseat_exec::runs::started_instance(&inner.layout, id))
                 .unwrap_or_else(InstanceId::new);
             let target = RunRef {
                 run_id: id,
                 instance_id,
             };
-            let removed = match inner.backends.remove_left_run(&target).await {
+            let unit = if on_this_host {
+                inner.backends.remove_left_run(&target).await
+            } else {
+                Ok(())
+            };
+            let removed = match unit {
                 Ok(()) => openseat_exec::runs::remove_scratch(&inner.layout, id)
                     .map_err(|e| e.to_string()),
                 Err(error) => Err(error.message),

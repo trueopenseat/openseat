@@ -1539,7 +1539,8 @@ async fn start_janitor(app: &App) {
     }
 }
 
-/// Binds the Hub socket of every run the store says is running. Returns
+/// Binds the Hub socket of every run the store says is running, other
+/// than those of another member that lives. Returns
 /// the units of runs that could not be placed on a configured backend:
 /// their directories are kept by the sweeps, as the runs may still go.
 ///
@@ -1556,7 +1557,29 @@ async fn bind_running_runs(app: &App) -> HashSet<InstanceId> {
             return unplaced;
         }
     };
+    // Among several members the socket of a run is bound by the member
+    // its row names: the run is on that node (C124). The runs of ended
+    // members are looked at as before: this node may take them back.
+    let elsewhere: HashSet<String> = if crate::membership::ALONE {
+        HashSet::new()
+    } else {
+        let me = app.holding.member().map(|member| member.id());
+        match openseat_store::repo::MemberRepo::members(&app.store).await {
+            Ok(members) => members
+                .into_iter()
+                .filter(|(member, _)| !member.state.is_ended() && Some(&member.id) != me.as_ref())
+                .map(|(member, _)| member.id.as_str().to_owned())
+                .collect(),
+            Err(e) => {
+                tracing::warn!("the members cannot be read, so no run's Hub socket is bound: {e}");
+                return unplaced;
+            }
+        }
+    };
     for run in runs {
+        if elsewhere.contains(&run.node_id) {
+            continue;
+        }
         if run.state == openseat_types::api::runs::RunState::Running
             && let Some(instance) = &run.instance_id
         {
