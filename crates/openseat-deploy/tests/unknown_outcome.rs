@@ -340,6 +340,65 @@ async fn a_late_success_whose_result_the_log_does_not_take_gets_it_at_the_next_s
     assert!(result.error.is_none(), "{result:?}");
 }
 
+/// [C130(6), C134(3)] A late success whose mark lands in the log and whose
+/// event insert answers an error: the end stays owed. The next start finds
+/// the log on its mark, writes the one event that the database holds once,
+/// and the result, and no second event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_success_whose_mark_lands_and_whose_event_insert_fails_ends_with_one_event_and_one_result()
+ {
+    use openseat_deploy::deploy_log::END_BEGUN;
+    let hub = Hub::new().await;
+    let id = active_and_unended(&hub).await;
+    hub.store.arm("insert_end_event", 1);
+    assert_eq!(hub.deployer.release_undriven_locks().await.unwrap(), 1);
+    assert_eq!(
+        hub.store.fired("insert_end_event"),
+        1,
+        "the insert did not fail"
+    );
+    assert!(
+        !ends_with_result(&hub, id),
+        "the result waits for the event"
+    );
+    let text = std::fs::read_to_string(hub.deployer.logs().path(id)).unwrap();
+    assert_eq!(
+        text.matches(END_BEGUN).count(),
+        1,
+        "the mark landed: {text}"
+    );
+    assert_eq!(hub.deployer.recover().await.unwrap().ends, vec![]);
+
+    let next = Hub::on(hub.host.clone(), config());
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![id]);
+    let events = stored_successes_of(&next, id).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(ends_with_result(&next, id));
+    let text = std::fs::read_to_string(next.deployer.logs().path(id)).unwrap();
+    assert_eq!(text.matches(END_BEGUN).count(), 1, "{text}");
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![]);
+    assert_eq!(stored_successes_of(&next, id).await.len(), 1);
+}
+
+/// [C134(2)] A log that goes away between the look at it and the lock on
+/// it is not written to without a lock: the look is made again, and the
+/// file that receives the end is the one that is locked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_removed_before_its_lock_is_not_appended_to_without_the_lock() {
+    let hub = Hub::new().await;
+    let id = active_and_unended(&hub).await;
+    hub.deployer.logs().remove_before_lock(id);
+    assert_eq!(hub.deployer.release_undriven_locks().await.unwrap(), 1);
+    assert!(ends_with_result(&hub, id), "the end is written");
+    assert_eq!(
+        hub.deployer.logs().locks_taken(id),
+        1,
+        "the end was written to a file that no lock held"
+    );
+    assert_eq!(stored_successes_of(&hub, id).await.len(), 1);
+    assert_eq!(hub.deployer.recover().await.unwrap().ends, vec![]);
+}
+
 /// [G6, stage 5 C57(4)] An activation that landed although its answer
 /// said otherwise is found by the next attempt's read, and is not sent a
 /// second time: no job's refresh runs are made twice.

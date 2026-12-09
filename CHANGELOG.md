@@ -10510,6 +10510,21 @@ yet: it gives its dispatcher no placement, so a Hub behaves as before.
   direct file calls stay, and belong to the trees of piece 5.2b2: scratch
   files, `spawn`, run directories, and the listing in `write_owed_ends`.
 
+### Stage 5, C134: what the review of the C130 round found
+
+- A worker whose end lost a conflict, and whose read of the row then
+  fails, publishes no end of its own (C134(1)). The read is made again,
+  as the write was. A row that stays unreadable is an unknown outcome:
+  the worker writes no event and no result, and the end stays owed. The
+  case where the worker's own commit landed and only the answer was lost
+  is kept: the row read again has the worker's own end.
+- A log that goes away between the look at it and the lock on it is not
+  appended to without the lock (C134(2)). The look is made again, once,
+  and the file that receives the end is the file that is locked.
+- A test of a late success whose mark lands and whose event insert fails
+  (C134(3)), and the comment on recovery names the event before the
+  failed try, as the code does (C134(4)).
+
 ### Stage 5, C130: what the review of the C125 and C127 rounds found
 
 - The janitor's own heartbeats are timed by the database (C130(1)).
