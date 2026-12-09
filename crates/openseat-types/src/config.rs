@@ -736,6 +736,21 @@ impl BackendConfig {
     pub fn podman_settings(&self) -> Option<PodmanConfig> {
         (self.kind == BackendKind::Podman).then(|| self.podman.clone().unwrap_or_default())
     }
+
+    /// The ids that own a space's files under this backend, as text, for
+    /// the likeness of nodes (stage 5, §6): the subordinate ranges of a
+    /// `podman` entry, the helper's range of a `systemd` entry, and
+    /// nothing for a kind that does not separate users.
+    pub fn id_range_text(&self, isolation: &IsolationConfig) -> String {
+        match self.kind {
+            BackendKind::Podman => {
+                let podman = self.podman.clone().unwrap_or_default();
+                format!("{:?} {:?}", podman.space_uids, podman.build_uids)
+            }
+            BackendKind::Systemd => format!("{:?}", isolation.uid_range),
+            _ => String::new(),
+        }
+    }
 }
 
 /// `[backends.podman]`: how the Hub reaches the runtime of a `podman`
