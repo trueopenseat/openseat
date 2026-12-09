@@ -19,6 +19,10 @@ uuid.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
+# The store's own rules, which the in-memory places of the tests are
+# checked against (tests/rules_agree.rs).
+openseat-store = { path = "../openseat-store", default-features = false }
+tempfile.workspace = true
 
 [lints]
 workspace = true
