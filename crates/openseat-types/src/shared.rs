@@ -512,6 +512,247 @@ pub fn open_named_with(
     opened
 }
 
+/// [`open_named_with`] for a name that need not be UTF-8.
+pub fn open_named_os(
+    parent: &Path,
+    name: &std::ffi::OsStr,
+    options: &std::fs::OpenOptions,
+) -> io::Result<File> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("`{}` is not one name in a directory", name.to_string_lossy()),
+        ));
+    }
+    // The parent first, and held open while the name is opened.
+    let held = File::open(parent)?;
+    let opened = options.open(parent.join(name));
+    drop(held);
+    opened
+}
+
+// ---------------------------------------------------------------------
+// The pool of this process.
+
+static POOL: Mutex<Option<Guarded>> = Mutex::new(None);
+
+/// Makes `guarded` the pool of this process: the one that [`pool`]
+/// gives, and so the one that the executor, the deployer and the proxy
+/// make their calls on the data directory with ([`files`]). A Hub does
+/// this once when it starts, with the limit of its database's kind. A
+/// later one takes the place of the one before.
+pub fn install(guarded: Guarded) {
+    *locked(&POOL) = Some(guarded);
+}
+
+/// The pool of this process. Before a Hub has installed its own it is a
+/// pool without a time limit, as on SQLite: a command or a test that
+/// works on a directory fails nothing that succeeded before.
+pub fn pool() -> Guarded {
+    locked(&POOL)
+        .get_or_insert_with(|| Guarded::new(None))
+        .clone()
+}
+
+/// Whether the data directory of this process's Hub answers. Reads
+/// memory only.
+pub fn state() -> StorageState {
+    pool().state()
+}
+
+/// Calls on the data directory, each one small operation in a guarded
+/// thread of this process's pool ([`pool`]).
+///
+/// The executor, the deployer and the proxy do their work on the data
+/// directory with these and with nothing else, so that a directory that
+/// stands still makes a call fail with [`Stuck`] (an error of the kind
+/// `TimedOut`) after the pool's limit, and never holds a thread that
+/// serves requests. A test reads their source for an open made any
+/// other way.
+///
+/// Each function waits in the caller's thread, at most the pool's limit.
+/// A task calls them from a thread that may wait
+/// (`tokio::task::spawn_blocking`). The caller holds no lock that others
+/// wait for.
+pub mod files {
+    use super::{Stuck, open_named_os, pool};
+    use std::ffi::OsString;
+    use std::fs::{File, FileType, Metadata, OpenOptions};
+    use std::io;
+    use std::os::unix::fs::FileExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    /// The most bytes one call reads or one listing names.
+    pub const CHUNK: usize = 1024 * 1024;
+
+    /// Whether `error` says that the directory did not answer in time.
+    pub fn is_stuck(error: &io::Error) -> bool {
+        error.kind() == io::ErrorKind::TimedOut
+            && error.get_ref().is_some_and(|inner| inner.is::<Stuck>())
+    }
+
+    /// One call of the caller's own: `work` must be one small operation.
+    pub fn call<T, F>(work: F) -> io::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> io::Result<T> + Send + 'static,
+    {
+        pool().call(work).unwrap_or_else(|stuck| Err(stuck.into()))
+    }
+
+    fn parts(path: &Path) -> io::Result<(PathBuf, OsString)> {
+        match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => {
+                let parent = if parent.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    parent.to_owned()
+                };
+                Ok((parent, name.to_owned()))
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("`{}` names no file in a directory", path.display()),
+            )),
+        }
+    }
+
+    /// Opens `path` for reading, its parent directory first (C69).
+    pub fn open(path: &Path) -> io::Result<File> {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        open_with(path, &options)
+    }
+
+    /// Opens `path` the caller's way, its parent directory first (C69).
+    pub fn open_with(path: &Path, options: &OpenOptions) -> io::Result<File> {
+        let (parent, name) = parts(path)?;
+        let options = options.clone();
+        call(move || open_named_os(&parent, &name, &options))
+    }
+
+    pub fn metadata(path: &Path) -> io::Result<Metadata> {
+        let path = path.to_owned();
+        call(move || std::fs::metadata(path))
+    }
+
+    pub fn symlink_metadata(path: &Path) -> io::Result<Metadata> {
+        let path = path.to_owned();
+        call(move || std::fs::symlink_metadata(path))
+    }
+
+    /// Whether `path` is a directory. A directory that does not answer
+    /// is an error, not "no".
+    pub fn is_dir(path: &Path) -> io::Result<bool> {
+        match metadata(path) {
+            Ok(meta) => Ok(meta.is_dir()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn metadata_of(file: &Arc<File>) -> io::Result<Metadata> {
+        let file = Arc::clone(file);
+        call(move || file.metadata())
+    }
+
+    /// Reads at most `max` bytes, and at most [`CHUNK`], of `file` from
+    /// `offset`. An empty answer is the end of the file.
+    pub fn read_at(file: &Arc<File>, offset: u64, max: usize) -> io::Result<Vec<u8>> {
+        let file = Arc::clone(file);
+        call(move || {
+            let mut chunk = vec![0u8; max.min(CHUNK)];
+            let read = file.read_at(&mut chunk, offset)?;
+            chunk.truncate(read);
+            Ok(chunk)
+        })
+    }
+
+    /// The whole of the file at `path`, read in calls of [`CHUNK`] at
+    /// most; refused when it is longer than `limit`.
+    pub fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+        let file = Arc::new(open(path)?);
+        let mut all = Vec::new();
+        loop {
+            let chunk = read_at(&file, all.len() as u64, CHUNK)?;
+            if chunk.is_empty() {
+                return Ok(all);
+            }
+            all.extend_from_slice(&chunk);
+            if all.len() as u64 > limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("`{}` is longer than {limit} bytes", path.display()),
+                ));
+            }
+        }
+    }
+
+    /// Writes all of `bytes` to `file` where it stands (at its end, for
+    /// a file opened for appending), in one write where the system
+    /// takes it in one.
+    pub fn write_all(file: &Arc<File>, bytes: Vec<u8>) -> io::Result<()> {
+        let file = Arc::clone(file);
+        call(move || io::Write::write_all(&mut &*file, &bytes))
+    }
+
+    /// Syncs the file's content and its facts to the storage.
+    pub fn sync(file: &Arc<File>) -> io::Result<()> {
+        let file = Arc::clone(file);
+        call(move || file.sync_all())
+    }
+
+    pub fn set_len(file: &Arc<File>, len: u64) -> io::Result<()> {
+        let file = Arc::clone(file);
+        call(move || file.set_len(len))
+    }
+
+    pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+        let (from, to) = (from.to_owned(), to.to_owned());
+        call(move || std::fs::rename(from, to))
+    }
+
+    pub fn remove_file(path: &Path) -> io::Result<()> {
+        let path = path.to_owned();
+        call(move || std::fs::remove_file(path))
+    }
+
+    pub fn remove_dir(path: &Path) -> io::Result<()> {
+        let path = path.to_owned();
+        call(move || std::fs::remove_dir(path))
+    }
+
+    /// Makes the directory `path` and those above it that are missing.
+    pub fn create_dir_all(path: &Path) -> io::Result<()> {
+        let path = path.to_owned();
+        call(move || std::fs::create_dir_all(path))
+    }
+
+    /// The names in the directory `path` with what each is, at most
+    /// [`CHUNK`] / 256 of them in one call; a longer directory is an
+    /// error.
+    pub fn names(path: &Path) -> io::Result<Vec<(OsString, FileType)>> {
+        let path = path.to_owned();
+        call(move || {
+            let mut out = Vec::new();
+            for entry in std::fs::read_dir(&path)? {
+                let entry = entry?;
+                out.push((entry.file_name(), entry.file_type()?));
+                if out.len() > CHUNK / 256 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("`{}` holds too many names", path.display()),
+                    ));
+                }
+            }
+            Ok(out)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -788,5 +1029,85 @@ mod tests {
             body.find("drop(held)").expect("the parent is held") > name,
             "the parent stays open until the name is opened"
         );
+    }
+
+    #[test]
+    fn what_is_set_runs_before_every_call_in_the_guarded_thread() {
+        let pool = Guarded::tuned(None, small(2));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let theirs = Arc::clone(&seen);
+        pool.set_before(move || {
+            locked(&theirs).push(std::thread::current().name().map(str::to_owned));
+        });
+        // A second one is not taken.
+        pool.set_before(|| panic!("only the first is kept"));
+        for n in 0..3 {
+            assert_eq!(pool.call(move || n), Ok(n));
+        }
+        let seen = locked(&seen);
+        assert_eq!(seen.len(), 3);
+        assert!(
+            seen.iter()
+                .all(|name| name.as_deref() == Some("openseat-guarded"))
+        );
+    }
+
+    #[test]
+    fn the_files_of_a_directory_are_worked_on_in_guarded_calls() {
+        let dir = std::env::temp_dir().join(format!(
+            "openseat-shared-files-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        files::create_dir_all(&dir.join("a/b")).unwrap();
+        assert!(files::is_dir(&dir.join("a/b")).unwrap());
+        assert!(!files::is_dir(&dir.join("a/none")).unwrap());
+        let path = dir.join("a/file");
+        let mut options = std::fs::OpenOptions::new();
+        options.append(true).create(true);
+        let file = Arc::new(files::open_with(&path, &options).unwrap());
+        files::write_all(&file, b"one\n".to_vec()).unwrap();
+        files::write_all(&file, b"two\n".to_vec()).unwrap();
+        files::sync(&file).unwrap();
+        assert_eq!(files::metadata_of(&file).unwrap().len(), 8);
+        assert_eq!(files::read(&path, 100).unwrap(), b"one\ntwo\n");
+        assert_eq!(
+            files::read(&path, 4).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let read = Arc::new(files::open(&path).unwrap());
+        assert_eq!(files::read_at(&read, 4, 2).unwrap(), b"tw");
+        assert!(files::read_at(&read, 8, 2).unwrap().is_empty());
+        files::rename(&path, &dir.join("a/moved")).unwrap();
+        let names: Vec<_> = files::names(&dir.join("a"))
+            .unwrap()
+            .into_iter()
+            .map(|(name, kind)| (name.into_string().unwrap(), kind.is_dir()))
+            .collect();
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&("b".to_owned(), true)));
+        assert!(names.contains(&("moved".to_owned(), false)));
+        assert_eq!(
+            files::open(&path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        files::remove_file(&dir.join("a/moved")).unwrap();
+        files::remove_dir(&dir.join("a/b")).unwrap();
+        // A name that is no name in a directory is refused before any
+        // call.
+        assert_eq!(
+            files::open(Path::new("/")).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_call_on_a_pool_that_is_stuck_is_an_error_that_says_so() {
+        let stuck: io::Error = Stuck { at_once: true }.into();
+        assert!(files::is_stuck(&stuck));
+        assert!(!files::is_stuck(&io::Error::from(io::ErrorKind::TimedOut)));
+        assert!(!files::is_stuck(&io::Error::from(io::ErrorKind::NotFound)));
     }
 }
