@@ -318,7 +318,20 @@ impl<S: Store + Clone + 'static> Auth<S> {
         return_to: &str,
         client_addr: IpAddr,
     ) -> Result<Option<ProviderStart>> {
-        let Some(provider) = self.reauthentication_provider(user).await? else {
+        self.begin_fresh_at(user, return_to, client_addr, false)
+            .await
+    }
+
+    /// [`Auth::begin_fresh_sign_in`], and with `only_set` only at a
+    /// provider the operator set `fresh_sign_in` on.
+    pub(crate) async fn begin_fresh_at(
+        &self,
+        user: &User,
+        return_to: &str,
+        client_addr: IpAddr,
+        only_set: bool,
+    ) -> Result<Option<ProviderStart>> {
+        let Some(provider) = self.fresh_provider(user, only_set).await? else {
             return Ok(None);
         };
         if !self

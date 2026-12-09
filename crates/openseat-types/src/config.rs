@@ -1555,6 +1555,13 @@ pub struct ProviderConfig {
     /// the Hub sends mail to it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub trust_email: bool,
+    /// `oidc` and `saml`: whether the account pages may ask this provider
+    /// for a fresh sign-in (to make a token). Off by default: the Hub
+    /// cannot see whether a provider really signs a person in again when
+    /// asked to, so the operator says so after testing it. Local accounts
+    /// and `pam` accounts always can prove one with the password.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fresh_sign_in: bool,
     /// `pam`: the socket of `openseat-pam`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket: Option<PathBuf>,
@@ -3117,6 +3124,13 @@ impl HubConfig {
                     &key("type"),
                     "only a provider of type \"pam\" takes `socket` and `failure_budget`",
                 )?;
+                ensure(
+                    !provider.fresh_sign_in
+                        || matches!(provider.kind, ProviderKind::Oidc | ProviderKind::Saml),
+                    &key("fresh_sign_in"),
+                    "only a provider of type \"oidc\" or \"saml\" can be set to give a fresh \
+                     sign-in: a plain OAuth 2.0 service cannot say when the person signed in",
+                )?;
                 if provider.kind == ProviderKind::Saml {
                     self.validate_saml_provider(provider)?;
                 } else {
@@ -3360,6 +3374,7 @@ impl HubConfig {
         )?;
         unused("groups_attribute", provider.groups_attribute.is_some())?;
         unused("trust_email", provider.trust_email)?;
+        unused("fresh_sign_in", provider.fresh_sign_in)?;
         let pams = self
             .auth
             .providers
@@ -6607,6 +6622,31 @@ mod pam_provider_tests {
         for extra in ["client_id = \"\"\n", "client_secret_file = \"/etc/x\"\n"] {
             let message = refused(&hub("", &[&format!("{saml}{extra}")]));
             assert!(message.contains("saml"), "{extra}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_fresh_sign_in_is_off_unless_the_operator_sets_it_on_an_oidc_or_saml_provider() {
+        let oidc = "id = \"corp\"\nname = \"Corp\"\ntype = \"oidc\"\n\
+            issuer = \"https://login.example.com\"\nclient_id = \"openseat\"\n\
+            client_secret_file = \"/etc/openseat/corp.secret\"\n";
+        let saml = "id = \"idp\"\nname = \"Single sign-on\"\ntype = \"saml\"\n\
+            idp_metadata_file = \"/etc/openseat/saml/idp.xml\"\n";
+        let oauth2 = "id = \"code\"\nname = \"Code\"\ntype = \"oauth2\"\n\
+            authorize_url = \"https://code.example.com/authorize\"\n\
+            token_url = \"https://code.example.com/token\"\n\
+            userinfo_url = \"https://code.example.com/user\"\nclient_id = \"openseat\"\n\
+            client_secret_file = \"/etc/openseat/code.secret\"\nscopes = [\"read:user\"]\n";
+        let off = HubConfig::parse(&hub("", &[oidc, saml])).unwrap();
+        assert!(off.auth.providers.iter().all(|p| !p.fresh_sign_in));
+        for kind in [oidc, saml] {
+            let on =
+                HubConfig::parse(&hub("", &[&format!("{kind}fresh_sign_in = true\n")])).unwrap();
+            assert!(on.auth.providers[0].fresh_sign_in);
+        }
+        for kind in [oauth2, PAM] {
+            let message = refused(&hub("", &[&format!("{kind}fresh_sign_in = true\n")]));
+            assert!(message.contains("fresh_sign_in"), "{message}");
         }
     }
 

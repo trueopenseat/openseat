@@ -202,7 +202,20 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// Creates a token for the actor, or as an administrator for another
     /// user. A token cannot create one with a scope it lacks, and `admin`
     /// is only for accounts with the `admin` role.
+    ///
+    /// A caller that is a sign-in session (a cookie) needs a proof from
+    /// the last five minutes (DB-17), for every scope; see
+    /// [`Principal::require_fresh_session_proof`]. A page makes its token
+    /// with [`Auth::create_token_proved`] instead, after it checked the
+    /// proof itself. A caller that is a token is not asked for it.
     pub async fn create_token(&self, actor: &Principal, new: NewToken) -> Result<IssuedToken> {
+        if actor.session.is_some() {
+            actor.require_fresh_session_proof(self.now())?;
+        }
+        self.make_token(actor, new).await
+    }
+
+    pub(crate) async fn make_token(&self, actor: &Principal, new: NewToken) -> Result<IssuedToken> {
         let now = self.now();
         let label = new.label.trim();
         if label.is_empty() || label.len() > MAX_LABEL_BYTES || label.chars().any(is_invisible) {
