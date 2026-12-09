@@ -549,8 +549,23 @@ async fn compare_in(
     Ok(End::Commit(dropped))
 }
 
+impl PgStore {
+    /// A handle that writes as a member writes the places of that member
+    /// only (C131 round b): the fence is the handle's member, and a `node`
+    /// that is another is refused. The base handle names any.
+    fn writes_for(&self, node: &NodeId) -> StoreResult<()> {
+        match self.fence.member() {
+            Some((own, _)) if own != node.as_str() => Err(StoreError::Invalid(
+                "a handle that writes as a member writes the places of that member only",
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
 impl PlacementRepo for PgStore {
     async fn claim_place(&self, claim: &PlaceClaim) -> StoreResult<Claimed> {
+        self.writes_for(&claim.node)?;
         with_retry!(self, "claim_place", |tx| { claim_in(tx, claim).await })
     }
 
@@ -562,6 +577,7 @@ impl PlacementRepo for PgStore {
         wanted: i64,
         user: Option<UserId>,
     ) -> StoreResult<()> {
+        self.writes_for(node)?;
         let (space, version) = (space.to_string(), version.to_string());
         let user = user.map(|user| user.to_string());
         with_retry!(self, "release_place", |tx| {
@@ -577,6 +593,7 @@ impl PlacementRepo for PgStore {
         wanted: i64,
         min: u32,
     ) -> StoreResult<bool> {
+        self.writes_for(node)?;
         let (space, version) = (space.to_string(), version.to_string());
         with_retry!(self, "shrink_place", |tx| {
             shrink_in(tx, node.as_str(), &space, &version, wanted, min).await
@@ -591,6 +608,7 @@ impl PlacementRepo for PgStore {
         from: i64,
         to: i64,
     ) -> StoreResult<bool> {
+        self.writes_for(node)?;
         let (space, version) = (space.to_string(), version.to_string());
         with_retry!(self, "restamp_place", |tx| {
             restamp_in(tx, node.as_str(), &space, &version, from, to).await

@@ -86,6 +86,10 @@ pub struct App {
     /// What makes the database this Hub's: the `hub` lease on PostgreSQL,
     /// renewed in the background, or the lock on the SQLite file (C44).
     pub holding: Arc<crate::database::Holding>,
+    /// What the poll for spaces below their minimum and the comparison of
+    /// places use; set where places are asked for among the nodes of a
+    /// cluster.
+    pub placing: Option<(HubStore, crate::placement::Respec)>,
     /// Set at start when the Hub's user can change the configuration file
     /// on a Hub whose content runs as that user
     /// ([`crate::check::writable_config_warning`]).

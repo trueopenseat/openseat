@@ -173,6 +173,8 @@ pub(crate) struct Shared {
     /// Pokes made, and pokes the task has acted on.
     pokes: AtomicU64,
     handled: AtomicU64,
+    /// The passes the space's task has made, for tests.
+    passes: AtomicU64,
     /// Becomes true when a removed space has no instance left.
     pub gone: watch::Sender<bool>,
     /// The checks that are under way, by instance: a stop of the
@@ -188,6 +190,7 @@ impl Shared {
             wake: Notify::new(),
             pokes: AtomicU64::new(0),
             handled: AtomicU64::new(0),
+            passes: AtomicU64::new(0),
             gone: watch::channel(false).0,
             checks: Mutex::default(),
         })
@@ -203,6 +206,12 @@ impl Shared {
     pub fn poke(&self) {
         self.pokes.fetch_add(1, Ordering::SeqCst);
         self.wake.notify_one();
+    }
+
+    /// The passes the space's task has made.
+    #[doc(hidden)]
+    pub fn passes(&self) -> u64 {
+        self.passes.load(Ordering::SeqCst)
     }
 
     pub fn is_settled(&self) -> bool {
@@ -317,6 +326,9 @@ pub(crate) struct SpaceCore {
     pub shrinking: Option<InstanceId>,
     /// That instance ended before the answer came.
     pub shrunk_gone: bool,
+    /// The places given up and not yet given back to the store, by version
+    /// and number: the comparison counts them as running (C131(2)).
+    pub backs_owed: BTreeMap<(openseat_types::id::VersionId, i64), u32>,
     /// A scaling down is not asked about again before this.
     pub shrink_again: u64,
     /// The number and the minimum last declared.
@@ -367,6 +379,7 @@ impl SpaceCore {
             unplaced_until: 0,
             shrinking: None,
             shrunk_gone: false,
+            backs_owed: BTreeMap::new(),
             shrink_again: 0,
             declared: None,
             declare_again: None,
@@ -701,6 +714,7 @@ pub(crate) async fn drive(shared: Arc<Shared>, ctx: Arc<Ctx>, registry: Weak<Reg
             shared.handled.store(seen, Ordering::SeqCst);
             break;
         }
+        shared.passes.fetch_add(1, Ordering::SeqCst);
         let (effects, wake, gone) = {
             let mut core = shared.lock();
             let wake = core.step(ctx.clock.now());

@@ -525,6 +525,42 @@ when the mount keeps locks on each machine alone (`nolock`, or
 `local_lock` other than `none`), and warns at each start on any other
 network mount. `openseat-hub check` reports both as a problem.
 
+## Where instances run
+
+On PostgreSQL a space's limits hold for the cluster as a whole. Before a
+node starts an instance it asks the database for a place, and gives the
+place back when the instance ends. The database decides with the space's
+`max_instances` and `min_instances`; a node that is refused starts
+nothing, as a host without room, and visitors are served by the
+instances there are. On SQLite the Hub is alone and decides by itself.
+
+*   **The maximum.** At most `max_instances` of the space's current
+    version run among the members. While a change replaces the version,
+    the new version's first instance may bring the total up to twice the
+    maximum.
+*   **The minimum.** A node does not keep a minimum of its own: the
+    minimum is the cluster's. Every few seconds each node looks for the
+    spaces that have fewer instances than their minimum, waits half a
+    second for each instance of the space it has (at most ten seconds)
+    and up to half a second more, at random, and then asks for a place.
+    After a node is lost, the other nodes make up the number within
+    about a minute. A member that is `draining` does not count towards
+    the minimum, so that others start before it stops.
+*   **An instance that is not busy** is stopped to scale down only after
+    the database has said yes, and never below the minimum. It goes on
+    taking work while the question is open.
+*   **After a start or a rejoin** a node compares the places it holds
+    with what it runs, and then every minute. An instance it runs
+    without a place is given one if there is room; otherwise the newest
+    are stopped, and the event `space.over_limit` names them. An
+    instance of an earlier version of a space, found at a start, has no
+    place and drains.
+*   **Two nodes with different settings** of one space write the
+    minimum in turn, until a change of the settings writes it once for
+    the cluster. Keep the settings alike on every node.
+*   A node that cannot reach the database starts no instance, counts
+    no crash, and serves the sessions it has.
+
 ## `[cluster]`
 
 Three keys set how nodes watch each other. They are used only with
@@ -561,7 +597,7 @@ These parts of stage 5.2 are not built yet:
     [jobs.md](./jobs.md#the-operators-limits)), a node that comes back
     takes its runs back, and a run of a node that stays away is
     recorded `lost` and left for an administrator to start again;
-*   placing instances among nodes, and a browser's session on another
+*   a user's own instance on one node, and a browser's session on another
     node ([`node.session_elsewhere`](./troubleshooting.md#nodesession_elsewhere));
 *   the trees of builds, runs and instances through the guarded calls
     of [The data directory of a

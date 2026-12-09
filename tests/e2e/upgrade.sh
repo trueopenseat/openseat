@@ -603,6 +603,8 @@ SQL
     if [ "$(pg_sql -c 'SELECT count(*) FROM openseat.schema_migrations WHERE number = 21')" = 1 ]; then
         say "a Hub on the PostgreSQL schema of the release before serves at its first start"
         sudo systemctl stop openseat-hub.service
+        # The release's own schema version, to be seen again below.
+        schema_before=$(pg_sql -c 'SELECT max(number) FROM openseat.schema_migrations')
         pg_sql <<'SQL' || fail "the schema could not be put back to migration 20"
 DROP TABLE openseat.bound_instances;
 DROP TABLE openseat.placement_entries;
@@ -619,8 +621,10 @@ SQL
         since=$(date '+%Y-%m-%d %H:%M:%S')
         sudo systemctl start openseat-hub.service
         wait_for 60 "the Hub answers on the schema it migrated" hub_answers
-        [ "$(pg_sql -c 'SELECT count(*) FROM openseat.schema_migrations WHERE number = 21')" = 1 ] ||
-            fail "the Hub did not migrate the schema of the release before"
+        [ "$(pg_sql -c 'SELECT count(*) FROM openseat.schema_migrations WHERE number IN (21, 22, 23)')" = 3 ] ||
+            fail "the Hub did not migrate the schema of the release before as far as 23"
+        [ "$(pg_sql -c 'SELECT max(number) FROM openseat.schema_migrations')" = "$schema_before" ] ||
+            fail "the schema the Hub migrated to is not the release's own version"
         first_start=$(sudo journalctl --no-pager --unit=openseat-hub.service --since="$since")
         if grep -qE 'could not join|Main process exited|Scheduled restart job' <<<"$first_start"; then
             fail "the Hub did not serve at its first start on the schema of the release before: $first_start"

@@ -940,8 +940,9 @@ fn migration_18_is_sqlite_s_translated() {
     assert!(postgres.iter().all(|s| !s.contains("STRICT")));
 }
 
-/// Undoes migrations 23, 21 and 20 on Postgres: the tables of placement
-/// of 5.2c1 first, then the members' tables of 5.2a1, then the
+/// Undoes migrations 23, 22, 21 and 20 on Postgres: the tables of
+/// placement of 5.2c1 first, then the deadline column and the table of
+/// the spaces' rows, then the members' tables of 5.2a1, then the
 /// installation's id.
 const UNDO_20: &str = "DROP TABLE bound_instances;
     DROP TABLE placement_entries;
@@ -955,7 +956,7 @@ const UNDO_20: &str = "DROP TABLE bound_instances;
     DROP TABLE installation;
     DELETE FROM schema_migrations WHERE number = 20;";
 
-/// Undoes migrations 23, 21, 20, 19 and 18 on Postgres, as `UNDO_20`,
+/// Undoes migrations 23, 22, 21, 20, 19 and 18 on Postgres, as `UNDO_20`,
 /// `UNDO_19` and `UNDO_18` of the SQLite tests do there: what the
 /// baseline at 17 had is left.
 const UNDO_18: &str = "DROP TABLE bound_instances;
@@ -1169,9 +1170,13 @@ async fn two_stores_opened_at_once_migrate_once() {
             .fetch_all(&mut conn)
             .await
             .unwrap();
-    // The baseline, 17, and each migration after it, once (5.1-C2 added
-    // the twentieth). The numbers need not be consecutive (C124, C126).
+    // The baseline, 17, and each migration after it, once, with no gap up
+    // to the schema's version.
     assert_eq!(applied.first(), Some(&17));
+    assert_eq!(
+        applied,
+        (17..=PgStore::SCHEMA_VERSION).collect::<Vec<i64>>()
+    );
     assert_eq!(applied, PgStore::migration_numbers());
 }
 
