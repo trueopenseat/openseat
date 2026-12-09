@@ -289,13 +289,18 @@ impl Live {
 }
 
 /// The deployments that have a note in `dir`, in the order of their ids.
-/// The listing is one guarded call; one that fails or stands still
-/// finds none, as a directory that is not there.
+/// The listing is one guarded call. A directory that is not there has
+/// none. A listing that fails or stands still finds none too, and is
+/// logged, so that it is seen (L6 of the review of C135).
 pub(crate) async fn noted_in(dir: PathBuf) -> Vec<DeploymentId> {
-    let mut found: Vec<DeploymentId> = shared_files::call(move || {
-        Ok(std::fs::read_dir(&dir)
-            .into_iter()
-            .flatten()
+    let listed = dir.clone();
+    let mut found: Vec<DeploymentId> = match shared_files::call(move || {
+        let entries = match std::fs::read_dir(&listed) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        Ok(entries
             .flatten()
             .filter_map(|entry| {
                 let name = entry.file_name();
@@ -304,7 +309,17 @@ pub(crate) async fn noted_in(dir: PathBuf) -> Vec<DeploymentId> {
             .collect())
     })
     .await
-    .unwrap_or_default();
+    {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::warn!(
+                "the notes of results the log did not take could not be listed in {}; none are \
+                 read at this start: {e}",
+                dir.display()
+            );
+            Vec::new()
+        }
+    };
     found.sort();
     found
 }
@@ -2334,5 +2349,68 @@ mod tests {
             first.release().await;
         });
         drop(second.unwrap().expect("the file is there"));
+    }
+
+    /// Keeps the level and the text of each event that it sees.
+    struct Seen(Arc<Mutex<Vec<(tracing::Level, String)>>>);
+
+    struct Text(String);
+
+    impl tracing::field::Visit for Text {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    impl tracing::Subscriber for Seen {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut text = Text(String::new());
+            event.record(&mut text);
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), text.0));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// L6: a listing that fails is logged; a directory that is not there is
+    /// not, and neither finds a note.
+    #[test]
+    fn a_listing_of_notes_that_fails_is_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a-file");
+        std::fs::write(&file, b"x").unwrap();
+        let missing = dir.path().join("not-there");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (failed, absent) = tracing::subscriber::with_default(Seen(seen.clone()), || {
+            runtime.block_on(async {
+                let failed = noted_in(file.clone()).await;
+                let logged = seen.lock().unwrap().len();
+                assert_eq!(logged, 1, "{:?}", seen.lock().unwrap());
+                let absent = noted_in(missing.clone()).await;
+                (failed, absent)
+            })
+        });
+        assert!(failed.is_empty() && absent.is_empty());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "a missing directory is not logged: {seen:?}");
+        assert_eq!(seen[0].0, tracing::Level::WARN);
+        assert!(seen[0].1.contains("could not be listed"), "{seen:?}");
     }
 }
