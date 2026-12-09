@@ -527,15 +527,17 @@ fn schema_version(db: &TestDatabase) -> i64 {
     })
 }
 
-/// Undoes the migration that made the members' tables: the schema is as
-/// the release before this piece left it, at migration 20.
+/// Undoes the migrations of stage 5.2, the members' tables (21) and the
+/// flag of a run's deadline (22): the schema is as the release before
+/// left it, at migration 20.
 fn back_to_the_release_before(db: &TestDatabase) {
     as_administrator(
         db,
-        "DROP TABLE space_placement;
+        "ALTER TABLE runs DROP COLUMN has_deadline;
+         DROP TABLE space_placement;
          DROP TABLE node_beats;
          DROP TABLE nodes;
-         DELETE FROM schema_migrations WHERE number = 21;",
+         DELETE FROM schema_migrations WHERE number IN (21, 22);",
     );
     assert_eq!(schema_version(db), 20, "the schema of the release before");
 }
