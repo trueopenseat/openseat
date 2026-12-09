@@ -635,6 +635,7 @@ impl<S: Store + 'static> Deployer<S> {
             .environment(environment_id)
             .await?
             .ok_or_else(gone)?;
+        let tree = self.tree_of(&environment).await?;
         let inputs = spec_builder::SpecInputs {
             space_id: space.id,
             space_name: space.name.to_string(),
@@ -653,8 +654,8 @@ impl<S: Store + 'static> Deployer<S> {
             })?,
             plan,
             bundle_path: inner.layout.bundle(space.id, version.bundle_id),
-            env_path: inner.layout.environment(&environment.key),
-            environment_key: environment.key,
+            env_path: inner.layout.environment(&tree),
+            environment_key: tree,
             interpreter_path: version.interpreter_path.clone().unwrap_or_default().into(),
             space_data_path: inner.layout.space_data(space.id),
             secrets,

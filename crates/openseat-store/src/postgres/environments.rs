@@ -396,6 +396,23 @@ impl EnvironmentRepo for PgStore {
         .await
     }
 
+    async fn held_builds(&self) -> StoreResult<Vec<(EnvironmentId, NodeId, i64)>> {
+        self.fetch_list(
+            sql(
+                "SELECT environment_id, claimed_by, claim_number FROM environment_builds
+                 ORDER BY environment_id",
+            ),
+            |row| {
+                Ok((
+                    parsed(row, "environment_id")?,
+                    NodeId(get(row, "claimed_by")?),
+                    get(row, "claim_number")?,
+                ))
+            },
+        )
+        .await
+    }
+
     async fn recorded_trees(&self) -> StoreResult<Vec<String>> {
         self.fetch_list(sql(RECORDED), |row| get(row, "name")).await
     }

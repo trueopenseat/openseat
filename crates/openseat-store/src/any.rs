@@ -880,6 +880,7 @@ forward! {
         fn finish_environment_claim(id: EnvironmentId, end: &ClaimEnd<'_>, now: Millis) -> StoreResult<Environment>;
         fn release_environment_claim(id: EnvironmentId, number: i64, member: &NodeId, state: EnvironmentState, now: Millis) -> StoreResult<bool>;
         fn claims_of(member: &NodeId) -> StoreResult<Vec<(EnvironmentId, i64)>>;
+        fn held_builds() -> StoreResult<Vec<(EnvironmentId, NodeId, i64)>>;
         fn recorded_trees() -> StoreResult<Vec<String>>;
         fn removable_old_trees(cutoff: Millis) -> StoreResult<Vec<OldTree>>;
         fn forget_old_tree(name: &str) -> StoreResult<()>;

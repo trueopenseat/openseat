@@ -91,7 +91,8 @@ async fn a_first_deployment_goes_through_every_state_and_serves() {
         .unwrap();
     assert_eq!(environment.state, EnvironmentState::Ready);
     assert_eq!(environment.private_space_id, None);
-    assert_eq!(hub.fake.prepared()[0].key, environment.key);
+    // The tree is named by the claim that built it (C97).
+    assert_eq!(hub.fake.prepared()[0].key, format!("{}.1", environment.key));
 
     // The space took its settings and title from the project file, and
     // its access too, because it had never served.
@@ -312,7 +313,9 @@ async fn a_broken_build_fails_the_restore_and_the_previous_version_keeps_serving
     // that failed is marked so.
     assert_eq!(hub.starts(), starts);
     assert_eq!(hub.store.list_versions(space.id).await.unwrap().len(), 1);
-    let failed_key = &hub.fake.prepared().last().unwrap().key.clone();
+    let failed_tree = hub.fake.prepared().last().unwrap().key.clone();
+    let failed_key = openseat_types::paths::parse_tree_name(&failed_tree)
+        .map_or(failed_tree.as_str(), |(key, _)| key);
     let environment = hub
         .store
         .environment_by_key(failed_key)

@@ -15,14 +15,14 @@ use openseat_content::SpaceInfo;
 use openseat_dispatch::{Gate, WantedSpec};
 use openseat_exec::{EnvKind, EnvironmentSpec, LogSink, ReplaceCheck};
 use openseat_store::model::{
-    ChangeState, Deployment, DeploymentState, Environment, EnvironmentKind, EnvironmentState,
-    NodeId, Space, SpaceKind, Version,
+    ChangeState, ClaimEnd, Deployment, DeploymentState, Environment, EnvironmentClaimed,
+    EnvironmentKind, EnvironmentState, NodeId, Space, SpaceKind, Version,
 };
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::deployments::{
     DeploymentState as ApiState, DeploymentTrigger, PhaseStatus, ResultEvent,
 };
-use openseat_types::api::runs::{RunState, RunTrigger};
+use openseat_types::api::runs::RunTrigger;
 use openseat_types::api::{ErrorBody, LogStream, Phase};
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::event::Event;
@@ -47,6 +47,23 @@ use tokio::sync::watch;
 
 /// How often a compare-and-set that lost to another writer is tried again.
 const CAS_ATTEMPTS: usize = 8;
+
+/// How often a deployment that waits for another member's build reads
+/// the environment's row (C97).
+const CLAIM_POLL: Duration = Duration::from_millis(200);
+
+/// What a restore found: a tree that the row records and that is usable,
+/// or a build it holds the claim for.
+enum Claimed {
+    Reuse(String),
+    Build {
+        number: i64,
+        /// The tree the new one replaces.
+        replaced: Option<String>,
+        /// The row was `ready` when the claim was made.
+        was_ready: bool,
+    },
+}
 
 /// What a deployment deploys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1923,6 +1940,21 @@ impl<S: Store + 'static> Deployer<S> {
         self.event("variants.changed", space, actor, None, detail);
     }
 
+    /// The name of the tree the row `environment` records: the name a
+    /// claim gave it, else the key of the releases before claims (C97).
+    /// Everything that uses the environment reads the name from here.
+    pub(crate) async fn tree_of(&self, environment: &Environment) -> Result<String> {
+        Ok(self
+            .inner
+            .store
+            .environment_claim(environment.id)
+            .await?
+            .map_or_else(
+                || environment.key.clone(),
+                |claim| claim.tree_name(&environment.key),
+            ))
+    }
+
     /// Stores a new state of an environment, whoever else writes to it.
     async fn set_environment_state(
         &self,
@@ -2155,47 +2187,91 @@ impl<S: Store + 'static> Deployer<S> {
         };
         // Used from now on, so that the clean-up leaves it alone.
         inner.store.touch_environment(row.id, now).await?;
-        if row.state != EnvironmentState::Ready && row.state != EnvironmentState::Building {
-            self.set_environment_state(row.id, EnvironmentState::Building, None)
-                .await?;
-        }
-
-        // An environment built for another platform is built again in its
-        // place, which takes it from whatever still runs from it. Nothing
-        // starts from it on this node until the build has ended and the
-        // environment at its place is whole again (starts wait; the builder
-        // keeps the hold that long, also after a cancel), and nothing may
-        // use it: checked now, and again under the key's lock right before
-        // it is moved aside. A deployment that waited for the hold asks
-        // again: another one may have built it meanwhile.
-        // The backend that builds is asked, not the one recorded for the
-        // key, which is the same one or none.
+        let content_key = spec.key.clone();
         let mut spec = spec;
-        // Taken up under the key's lock, right before the builder reads
-        // whether it is there and whole (C129(2)): a removal by the
-        // clean-up reads, under the same lock, whether it is still unused.
-        // One that finds it being removed, or removed, builds it anew.
-        spec.taking_up = Some(self.taking_up(&row));
-        if building.platform_changed(&spec.key) == Some(true) {
-            let hold = inner.backends.hold_environment(&backend, &spec.key).await?;
-            if building.platform_changed(&spec.key) == Some(true) {
-                self.refuse_while_used(row.id, &spec.key).await?;
-                let (deployer, environment, key) = (self.clone(), row.id, spec.key.clone());
-                spec.before_replacing = Some(
-                    ReplaceCheck::new(move || {
-                        let (deployer, key) = (deployer.clone(), key.clone());
-                        Box::pin(async move { deployer.refuse_while_used(environment, &key).await })
-                    })
-                    .holding(hold),
-                );
-            }
-        }
-
         let sink = {
             let log = log.clone();
             LogSink::new(move |line| log.line(LogStream::Stdout, line))
         };
+
+        // The tree: a finished one that the row records, or a build under
+        // a claim of this member (C97). Nothing is built in place, and
+        // nobody looks at a directory to learn whether another member is
+        // building: the row says (C69).
         let began = inner.clock.now();
+        let node = NodeId(self.node_id());
+        let mut told = false;
+        let claimed = loop {
+            // A row that the clean-up marked for removal is `building`
+            // again, and one it deleted is stored again (C129(2)).
+            self.taking_up(&row).run().await?;
+            let current = inner.store.environment(row.id).await?;
+            let tree_row = inner.store.environment_claim(row.id).await?;
+            let recorded = tree_row
+                .as_ref()
+                .map(|claim| claim.tree_name(&content_key))
+                .unwrap_or_else(|| content_key.clone());
+            let was_ready = current
+                .as_ref()
+                .is_some_and(|row| row.state == EnvironmentState::Ready);
+            let mut replaced = None;
+            if was_ready {
+                // The record of the tree the row names is on its backend:
+                // a name the row records exists, so looking is safe.
+                match building.platform_changed(&recorded) {
+                    Some(false) => break Claimed::Reuse(recorded),
+                    // Built for another platform: a rebuild, a new tree
+                    // beside it; instances run on from the old one.
+                    Some(true) => replaced = Some(recorded),
+                    None => {}
+                }
+            }
+            match inner
+                .store
+                .claim_environment(row.id, &node, self.now())
+                .await?
+            {
+                EnvironmentClaimed::Yes(number) => {
+                    break Claimed::Build {
+                        number,
+                        replaced,
+                        was_ready,
+                    };
+                }
+                EnvironmentClaimed::Held(by, number) => {
+                    if !told {
+                        told = true;
+                        log.hub(&format!(
+                            "the environment is being built under claim {number} of member \
+                             {}; this deployment waits for it",
+                            by.as_str()
+                        ));
+                    }
+                    tokio::time::sleep(CLAIM_POLL).await;
+                }
+            }
+        };
+        if let Claimed::Build { was_ready, .. } = &claimed
+            && !was_ready
+        {
+            let state = inner.store.environment(row.id).await?.map(|row| row.state);
+            if state != Some(EnvironmentState::Ready) && state != Some(EnvironmentState::Building) {
+                self.set_environment_state(row.id, EnvironmentState::Building, None)
+                    .await?;
+            }
+        }
+        let tree = match &claimed {
+            Claimed::Reuse(tree) => tree.clone(),
+            Claimed::Build { number, .. } => {
+                openseat_types::paths::tree_name(&content_key, Some(*number))
+            }
+        };
+        spec.key = tree.clone();
+        // A reused tree is taken up under the tree's lock, as before; a
+        // new one is nobody else's.
+        if matches!(claimed, Claimed::Reuse(_)) {
+            spec.taking_up = Some(self.taking_up(&row));
+        }
         let built = match &planned.moving {
             Some(ends) => {
                 inner
@@ -2205,12 +2281,25 @@ impl<S: Store + 'static> Deployer<S> {
             }
             None => inner.backends.prepare(spec.clone(), sink).await,
         };
-        // The hold, when the builder did not take it over: a copy of the
-        // spec may outlive the call.
-        if let Some(check) = spec.before_replacing.take() {
-            drop(check.take_hold());
-        }
         let took = Duration::from_millis(inner.clock.now().saturating_sub(began));
+        // Let go of the claim when the build did not finish: the row is
+        // `ready` again where it had a tree, else `failed`.
+        let let_go = async |this: &Self| {
+            if let Claimed::Build {
+                number, was_ready, ..
+            } = &claimed
+            {
+                let state = if *was_ready {
+                    EnvironmentState::Ready
+                } else {
+                    EnvironmentState::Failed
+                };
+                let _ = inner
+                    .store
+                    .release_environment_claim(row.id, *number, &node, state, this.now())
+                    .await;
+            }
+        };
         // The space may have been deleted while its environment was built:
         // the deletion made the environment's row of remains from its row
         // and may have removed the environment before this build ended.
@@ -2221,6 +2310,7 @@ impl<S: Store + 'static> Deployer<S> {
             && inner.store.space(space_id).await?.is_none()
         {
             self.left_by_build(space, &backend, &spec.key).await;
+            let_go(self).await;
             return Err(Error::new(
                 ErrorCode::RequestNotFound,
                 format!(
@@ -2233,13 +2323,7 @@ impl<S: Store + 'static> Deployer<S> {
         let environment = match built {
             Ok(environment) => environment,
             Err(error) => {
-                // Only a build that this deployment waited for failed; an
-                // environment that was ready before stays ready.
-                if row.state != EnvironmentState::Ready {
-                    let _ = self
-                        .set_environment_state(row.id, EnvironmentState::Failed, None)
-                        .await;
-                }
+                let_go(self).await;
                 if let Some(metrics) = &inner.metrics {
                     metrics.build(kind_name, "failed", took);
                 }
@@ -2269,13 +2353,55 @@ impl<S: Store + 'static> Deployer<S> {
             Ok::<_, Error>(tree_size(&env_dir))
         })
         .await
-        .map_err(|e| internal(format!("finishing the environment failed: {e}")))??;
-        self.set_environment_state(
-            row.id,
-            EnvironmentState::Ready,
-            i64::try_from(size).ok().filter(|size| *size > 0),
-        )
-        .await?;
+        .map_err(|e| internal(format!("finishing the environment failed: {e}")))
+        .and_then(|done| done);
+        let size = match size {
+            Ok(size) => size,
+            Err(error) => {
+                let_go(self).await;
+                return Err(error);
+            }
+        };
+        let size = i64::try_from(size).ok().filter(|size| *size > 0);
+        match &claimed {
+            Claimed::Reuse(_) => {
+                self.set_environment_state(row.id, EnvironmentState::Ready, size)
+                    .await?;
+            }
+            Claimed::Build {
+                number, replaced, ..
+            } => {
+                // One transaction: the row records the tree, the tree it
+                // replaces is old, the spaces that use the environment
+                // have their number raised (C97).
+                let end = ClaimEnd {
+                    number: *number,
+                    member: &node,
+                    tree: &tree,
+                    replaced: replaced.as_deref(),
+                    size,
+                };
+                match inner
+                    .store
+                    .finish_environment_claim(row.id, &end, self.now())
+                    .await
+                {
+                    Ok(_) => {}
+                    // The claim is not this member's any more: it was
+                    // declared gone and cleaned. What this build made has
+                    // a name no row records, and is removed by the
+                    // holder of `retention`.
+                    Err(StoreError::Conflict) => {
+                        return Err(Error::new(
+                            ErrorCode::DeployInterrupted,
+                            "this member's claim on the environment's build ended while it \
+                             was built: the member was declared gone",
+                        ));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
         Ok(Restored {
             backend,
             environment_id: Some(row.id),
@@ -3717,6 +3843,45 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(Some(true))
     }
 
+    /// Lets go of the claims on builds that members whose work this start
+    /// takes held (C97, C116(2)): the process that made them has ended,
+    /// so nothing is being built. The tree such a build was making,
+    /// `<key>.<number>`, is removed on its backend; a row that has a tree
+    /// is `ready` again, one without is `failed`. How many were let go.
+    async fn release_earlier_builds(&self, earlier: &Earlier) -> Result<usize> {
+        let inner = &self.inner;
+        let mut released = 0;
+        for (id, by, number) in inner.store.held_builds().await? {
+            if !earlier.takes(by.as_str()) {
+                continue;
+            }
+            let Some(row) = inner.store.environment(id).await? else {
+                continue;
+            };
+            let had_tree = row.state == EnvironmentState::Ready
+                || inner
+                    .store
+                    .environment_claim(id)
+                    .await?
+                    .is_some_and(|claim| claim.tree.is_some());
+            let state = if had_tree {
+                EnvironmentState::Ready
+            } else {
+                EnvironmentState::Failed
+            };
+            if inner
+                .store
+                .release_environment_claim(id, number, &by, state, self.now())
+                .await?
+            {
+                let tree = openseat_types::paths::tree_name(&row.key, Some(number));
+                let _ = inner.backends.remove_environment(&tree, None).await;
+                released += 1;
+            }
+        }
+        Ok(released)
+    }
+
     /// The lock of the log of the deployment `id`, see
     /// [`crate::deploy_log::DeployLogs::lock_end`].
     async fn lock_end(&self, id: DeploymentId) -> Result<Option<crate::deploy_log::EndLock>> {
@@ -3831,6 +3996,9 @@ impl<S: Store + 'static> Deployer<S> {
         // Deployments that something else ended in the database, and
         // whose log has no result: the rest of their end (C121(1)).
         report.ends = self.write_owed_ends(&earlier).await;
+        // The builds that members of this start's work were making are not
+        // being made (C97).
+        report.environments += self.release_earlier_builds(&earlier).await?;
         if !earlier.others.is_empty() {
             // Build directories of deployments that no living member
             // drives: this node's own cut-off builds among them.
@@ -4130,81 +4298,6 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(specs)
     }
 
-    /// Refuses to build an environment again in its place while an
-    /// instance or a run on this node uses it. On `process` they use its
-    /// directory as it is; under `systemd` they keep the earlier tree bound
-    /// into their units, but the Hub cannot tell when they end, and spaces
-    /// sharing it could not start until the new one is finished. Only a
-    /// record changed while the Hub ran leaves them running: a Hub that
-    /// starts does not start spaces whose environment was built for
-    /// another platform.
-    async fn refuse_while_used(&self, environment: EnvironmentId, key: &str) -> Result<()> {
-        let inner = &self.inner;
-        let mut users = std::collections::BTreeSet::new();
-        let mut uses = std::collections::HashMap::new();
-        let mut used_by = async |version: VersionId| -> Result<bool> {
-            if let Some(used) = uses.get(&version) {
-                return Ok(*used);
-            }
-            let used = inner
-                .store
-                .version(version)
-                .await?
-                .is_some_and(|v| v.environment_id == Some(environment));
-            uses.insert(version, used);
-            Ok(used)
-        };
-        let mut instances = false;
-        for space in inner.dispatcher.spaces() {
-            let Some(status) = inner.dispatcher.status(space) else {
-                continue;
-            };
-            for instance in status.instances {
-                if !instance.state.is_terminal() && used_by(instance.version_id).await? {
-                    instances = true;
-                    users.insert(space);
-                }
-            }
-        }
-        let mut runs = false;
-        for run in inner.store.list_unfinished_runs().await? {
-            if run.state == RunState::Running && used_by(run.version_id).await? {
-                runs = true;
-                users.insert(run.space_id);
-            }
-        }
-        if users.is_empty() {
-            return Ok(());
-        }
-        let mut names = Vec::new();
-        for space in users {
-            match inner.store.space(space).await? {
-                Some(space) => names.push(space.name.to_string()),
-                None => names.push(space.to_string()),
-            }
-        }
-        let mut ways = Vec::new();
-        if instances {
-            ways.push(
-                "restart the Hub, which does not start spaces whose environment was built for \
-                 another platform",
-            );
-        }
-        if runs {
-            ways.push("cancel their runs under way (`openseat runs cancel`)");
-        }
-        Err(Error::new(
-            ErrorCode::DeployCancelled,
-            format!(
-                "environment {} was built for another platform and must be built again in its \
-                 place, but it is still in use on this node by {}: {}, then deploy again",
-                &key[..key.len().min(12)],
-                names.join(", "),
-                ways.join(", or ")
-            ),
-        ))
-    }
-
     /// Whether the space's active version has an environment that was
     /// built for another platform than this host's: the space's state is
     /// then `platform_changed` until it is deployed again. So is a space
@@ -4264,7 +4357,8 @@ impl<S: Store + 'static> Deployer<S> {
         let Some(environment) = inner.store.environment(environment_id).await? else {
             return Ok(false);
         };
-        Ok(inner.backends.platform_changed(&environment.key).await? == Some(true))
+        let tree = self.tree_of(&environment).await?;
+        Ok(inner.backends.platform_changed(&tree).await? == Some(true))
     }
 }
 

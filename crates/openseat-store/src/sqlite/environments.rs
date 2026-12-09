@@ -419,6 +419,24 @@ impl EnvironmentRepo for SqliteStore {
         .await
     }
 
+    async fn held_builds(&self) -> StoreResult<Vec<(EnvironmentId, NodeId, i64)>> {
+        fetch_list(
+            sqlx::query(
+                "SELECT environment_id, claimed_by, claim_number FROM environment_builds
+                 ORDER BY environment_id",
+            ),
+            &self.readers,
+            |row| {
+                Ok((
+                    parsed(row, "environment_id")?,
+                    NodeId(get(row, "claimed_by")?),
+                    get(row, "claim_number")?,
+                ))
+            },
+        )
+        .await
+    }
+
     async fn recorded_trees(&self) -> StoreResult<Vec<String>> {
         fetch_list(
             sqlx::query(

@@ -277,6 +277,8 @@ struct Inner {
     /// Paths whose probes are not answered until they are let go.
     held_paths: Vec<String>,
     prepared: Vec<EnvironmentSpec>,
+    /// Trees whose build finished and that are not removed.
+    built: Vec<String>,
     spaces: Vec<SpaceId>,
     run_behaviour: RunBehaviour,
     queued_runs: VecDeque<RunBehaviour>,
@@ -458,6 +460,7 @@ impl FakeBackend {
                 failing_paths: Vec::new(),
                 held_paths: Vec::new(),
                 prepared: Vec::new(),
+                built: Vec::new(),
                 spaces: Vec::new(),
                 run_behaviour: RunBehaviour::succeeds(&[("index.html", "<p>fake</p>")]),
                 queued_runs: VecDeque::new(),
@@ -1469,6 +1472,9 @@ impl Backend for FakeBackend {
             return Err(error);
         }
         log.line("fake build finished");
+        if !inner.built.contains(&spec.key) {
+            inner.built.push(spec.key.clone());
+        }
         Ok(EnvironmentRef {
             path: PathBuf::from("/fake/envs").join(&spec.key),
             key: spec.key,
@@ -2425,11 +2431,18 @@ impl Environments for FakeBackend {
     }
 
     fn platform_changed(&self, key: &str) -> Option<bool> {
-        self.environments()?.platform_changed(key)
+        match self.environments() {
+            Some(environments) => environments.platform_changed(key),
+            // A finished tree of this host's platform.
+            None => self.lock().built.iter().any(|b| b == key).then_some(false),
+        }
     }
 
     fn remove(&self, key: &str, still_unused: Option<ReplaceCheck>) -> BoxFuture<'_, Result<()>> {
         let mut inner = self.lock();
+        if self.environments().is_none() {
+            inner.built.retain(|b| b != key);
+        }
         inner.calls.push(Call::RemoveEnvironment {
             key: key.to_owned(),
         });

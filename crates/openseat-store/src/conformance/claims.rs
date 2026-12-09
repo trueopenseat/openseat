@@ -41,6 +41,10 @@ pub async fn a_build_is_claimed_by_one_member_at_a_time<S: Store>(store: &S) {
         vec!["0123".to_owned(), "0123.1".to_owned()]
     );
     assert_eq!(store.claims_of(&a).await.unwrap(), vec![(env.id, 1)]);
+    assert_eq!(
+        store.held_builds().await.unwrap(),
+        vec![(env.id, a.clone(), 1)]
+    );
     // Only the holder ends it, and only by its number.
     assert!(matches!(
         store

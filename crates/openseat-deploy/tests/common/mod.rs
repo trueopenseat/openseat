@@ -452,6 +452,7 @@ impl Environments for Scripted {
     }
     fn platform_changed(&self, key: &str) -> Option<bool> {
         Environments::platform_changed(&*self.envs(), key)
+            .or_else(|| Environments::platform_changed(&self.fake, key))
     }
     fn remove(
         &self,

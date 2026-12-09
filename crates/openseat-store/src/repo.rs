@@ -1065,6 +1065,12 @@ pub trait EnvironmentRepo: Send + Sync {
         member: &NodeId,
     ) -> impl Future<Output = StoreResult<Vec<(EnvironmentId, i64)>>> + Send;
 
+    /// Every build that is claimed now: the environment, the member that
+    /// holds the claim and its number.
+    fn held_builds(
+        &self,
+    ) -> impl Future<Output = StoreResult<Vec<(EnvironmentId, NodeId, i64)>>> + Send;
+
     /// The names of every tree that a row records or a claim is making:
     /// per environment its recorded name (else its key), `<key>.<number>`
     /// of a held claim, and the old trees. What lies under the
