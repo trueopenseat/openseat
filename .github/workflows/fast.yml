@@ -20,6 +20,10 @@ on:
       - "docs/**"
       - "**/*.md"
   workflow_dispatch:
+  # The `podman` job, once a night and by hand: it takes over an hour of
+  # the machine that also runs the test gate.
+  schedule:
+    - cron: "17 2 * * *"
 
 permissions:
   contents: read
@@ -33,6 +37,7 @@ jobs:
   # What ci.yml's `lint` runs, less the licence check, which needs nothing
   # this machine keeps.
   lint:
+    if: github.event_name != 'schedule'
     runs-on: [self-hosted, linux, x64, openseat-host]
     timeout-minutes: 60
     concurrency:
@@ -65,6 +70,7 @@ jobs:
   # it. One at a time on the machine, whatever the branch: the suites use
   # the machine's users and its Podman.
   podman:
+    if: github.event_name != 'push'
     runs-on: [self-hosted, linux, x64, openseat-host]
     timeout-minutes: 240
     concurrency:

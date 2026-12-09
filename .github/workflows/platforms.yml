@@ -2,20 +2,22 @@ name: platforms
 
 # The platforms the specification names beside Ubuntu 24.04 on x86_64:
 # aarch64, Debian 13 and RHEL 9 (as Rocky Linux 9). Kept apart from ci.yml,
-# which runs on each change: this workflow runs after a push to `main`, and
+# which runs on each change: this workflow runs twice a day on `main`, and
 # when it is asked for, and so checks a change once it is merged, not
 # before. A failure of a job that is not allowed to fail, such as `podman`,
 # fails the workflow run (C148(5)).
 on:
-  push:
-    branches: [main]
+  # Twice a day, and when it is asked for. Not for a push: it took an hour
+  # for every merge to `main` and was cancelled by the next one.
+  schedule:
+    - cron: "41 1,13 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: platforms-${{ github.ref }}
+  group: platforms-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 env:
@@ -30,7 +32,7 @@ jobs:
   # OPENSEAT_TEST_BACKEND=podman and CUJ-C3 through a running Hub (piece
   # 4.3-L), on a normally booted Ubuntu 24.04 on both architectures. The
   # job is not allowed to fail (C145(6), C148(5)): a failure on either
-  # architecture fails the workflow run, after a push to `main` or when it
+  # architecture fails the workflow run, on its schedule or when it
   # is asked for; it is not a check run before a merge.
   podman:
     strategy:
