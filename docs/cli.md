@@ -64,8 +64,10 @@ it fails and names `access_denied`.
 
 Without `--admin` or `--fresh`, the approval page asks you to type your
 password again, or accepts a browser session that is at most five minutes
-old. With an older session it says to sign out and sign in again, with a
-button, and keeps the code you typed.
+old. With an older session, an account that has a password the Hub can
+check is asked for it. Only an account without one is told to sign out and
+sign in again, with a button; the page keeps the code in a short cookie of
+its own, not in the address, and shows it again after you sign in.
 
 When the server has no provider, or with `--password`, `--password-stdin`
 or `--provider`, the command asks for a user name and password instead.

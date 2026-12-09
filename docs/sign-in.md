@@ -383,10 +383,13 @@ A plain `openseat login`, without `--admin` or `--fresh`, asks for a little
 more than it did. The approval page asks for your password again, or accepts
 a browser session that is at most five minutes old: a password sign-in, or
 a sign-in at a provider made in the last five minutes. If the session is
-older, the page says to sign out and sign in again, with a button, and the
-code you typed is kept: after you sign in, the page shows the request
-again. An account with no password and no provider session newer than five
-minutes signs in again at its provider. `--admin` keeps its own, stronger
+older, an account with a password the Hub can check is asked for it. An
+account without one is told to sign out and sign in again, with a button.
+The code you typed is kept in a short cookie that only the approval page
+sets, not in the address (a `user_code` in the address is ignored), and the
+page for codes shows it once after you sign in. If the five minutes run out
+between opening the page and pressing Approve, the same page comes back
+with the code kept and the reason. `--admin` keeps its own, stronger
 rule: the password typed again or a forced sign-in at the provider, and a
 recent session is not enough.
 
@@ -639,9 +642,10 @@ the time of the response, not the time the person proved who they are,
 and **Keycloak 26.8.2 does so**: a sign-in that Keycloak answers from its
 own session, without asking for a password, carries the time of the
 response. So the first time a person opens the token form after an
-ordinary sign-in, the Hub sends them to the provider once more, with
-`ForceAuthn`, and back to the form; for five minutes after that the form
-opens at once. The ordinary sign-in itself never asks for `ForceAuthn`.
+ordinary sign-in, the form page shows a button "Sign in again at ...". The
+button posts, and the answer is a page with a link that sends the person to
+the provider once more, with `ForceAuthn`, and back to the form; for five
+minutes after that the form opens at once. The ordinary sign-in itself never asks for `ForceAuthn`.
 The `admin` scope always asks for it.
 
 `ForceAuthn` is only as good as the provider. One that ignores it and
@@ -864,8 +868,9 @@ Tested against Keycloak:
 
 Not tested against Keycloak: a rollover of Keycloak's key, ECDSA
 signatures, encrypted assertions (refused by design), an attribute
-subject, the token form for Posit Connect's clients (its sign-in again
-needs a session older than 15 minutes), and WebSockets at the session's
+subject, the token form for Posit Connect's clients (its button and link
+for signing in again: the test and the browser script were updated for them and
+have not been run), and WebSockets at the session's
 end (tested in process). Firefox and Safari were not tried.
 
 ### WebSockets end with the session

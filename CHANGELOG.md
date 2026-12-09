@@ -10642,7 +10642,9 @@ gives none and the dispatcher decides alone, as before.
   sign-in at an `oidc` provider that returns another account ends with a
   page and proves nothing. The page that shows a new token is sent with
   `Cache-Control: no-store`. A failed list of tokens before a revoke gives
-  an error page.
+  an error page. A `user_code` in the address of the page for codes is
+  ignored; a code kept through sign-out and sign-in travels in a short
+  cookie that the approval page sets. `FreshProof` is taken by value.
 - Changing the password keeps the session it is made in, ends the other
   sessions and revokes every API token, as the API's change of the password
   did; the page now says so. No migration.

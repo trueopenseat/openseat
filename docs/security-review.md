@@ -886,9 +886,11 @@ token and "Sign out everywhere else" ask for none.
     is set, no usable password and no host account cannot give a proof; it
     is told so and pointed to the command line.
 *   **The type.** `FreshProof` can be made only by `Auth::prove_fresh`,
-    names one user, and is used up by the call that makes the token
-    (`create_token_proved`, `create_connect_token_proved`); both refuse a
-    proof of another user.
+    names one user, and is taken by value by the call that makes the token
+    (`create_token_proved`, `create_connect_token_proved`), so one proof
+    makes one token; both refuse a proof of another user. When the provider
+    answers a device approval that needed a forced sign-in, the Hub looks
+    at the provider's `fresh_sign_in` again before it grants anything.
 *   **No password where the Hub does not accept one.** With
     `auth.local = "admin_only"`, an account that is not an administrator
     has no password for the Hub, whatever hash is stored. No page shows a
@@ -914,6 +916,15 @@ token and "Sign out everywhere else" ask for none.
     ordinary provider sign-in has no sign-in time, so a recent *session*
     (used only for an ordinary device approval) is told apart from a
     recent *sign-in* (used for tokens).
+*   **The code of a request through a sign-out.** An account with no
+    usable password and an old session approves a plain `openseat login`
+    only after it signs out and in again. The approval page then sets a
+    cookie with the code (`HttpOnly`, `SameSite=Lax` like the other flow
+    cookies of the Hub, since the sign-in comes back from the provider's
+    site; ten minutes). The page for codes shows it once and clears it. A
+    `user_code` in the address is ignored, so a link from elsewhere cannot
+    fill the form. The cookie is set only for the code the person typed
+    themselves.
 *   **The password change** is the existing `Auth::change_password`: it
     checks the current password, ends the user's other sessions, keeps the
     session of the request, and revokes every API token of the user.
@@ -953,6 +964,10 @@ token and "Sign out everywhere else" ask for none.
     redirects and the button page is not shown.
 *   A failed list of tokens before a revoke gives an error page instead of
     doing nothing; no test can make the list fail, so this is read, not run.
+*   The Keycloak test (`sign_in_keycloak.rs`) and its browser script
+    (`saml_keycloak.cjs`) were changed for the button and link of the
+    Connect page and have not been run: they skip on the machine they were
+    written on. They were checked by reading and `node --check`.
 *   The "someone else signed in" check is tested for `oidc` only.
 *   A provider that really honours `prompt=login`, `max_age=0` and
     `ForceAuthn` was not run; the tests use a stand-in provider.
