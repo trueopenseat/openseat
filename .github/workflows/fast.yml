@@ -63,6 +63,8 @@ jobs:
         run: cargo xtask check-deps
       - name: Kind-neutral code
         run: cargo xtask check-kinds
+      - name: The cluster's tests are in the workflow
+        run: cargo xtask check-cluster-tests
       - name: The example configuration is the packaged one
         run: cmp packaging/hub.toml.example crates/openseat-types/hub.example.toml
 
