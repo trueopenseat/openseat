@@ -353,6 +353,8 @@ fn a_token_is_made_on_the_page_only_with_the_password_typed_again() {
         Some(&token_form("one", "read=on&deploy=on", PASSWORD)),
     );
     assert_eq!(made.status, 201, "{}", made.text());
+    // The page with the token in it is never kept by a cache.
+    assert_eq!(made.header("cache-control"), Some("no-store"));
     let value = shown_value(&made);
     assert!(made.text().contains("read deploy"), "{}", made.text());
     let by_value = w.api("GET", "/api/v1/tokens", &value, None);

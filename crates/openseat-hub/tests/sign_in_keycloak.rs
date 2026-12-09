@@ -385,7 +385,7 @@ fn hub_toml(dir: &Path, port: u16, create_accounts: &str) -> String {
          [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
          [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\n[safeguards]\nallow_unprotected = true\n\
          [extensions.connect]\nenabled = true\n\
-         [[auth.providers]]\nid = \"{PROVIDER}\"\nname = \"{PROVIDER_NAME}\"\ntype = \"saml\"\n\
+         [[auth.providers]]\nid = \"{PROVIDER}\"\nname = \"{PROVIDER_NAME}\"\ntype = \"saml\"\nfresh_sign_in = true\n\
          idp_metadata_file = \"{root}/idp.xml\"\nsubject = \"name_id\"\n\
          username_attribute = \"username\"\nemail_attribute = \"email\"\n\
          groups_attribute = \"groups\"\ncreate_accounts = {create_accounts}\n\

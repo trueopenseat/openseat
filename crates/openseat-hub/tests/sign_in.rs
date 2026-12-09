@@ -47,7 +47,7 @@ impl Clock for MovedClock {
 /// accounts created for members of `data-team` and two mapped groups.
 fn oidc_provider(id: &str, issuer: &str, secret: &Path) -> String {
     format!(
-        "[[auth.providers]]\nid = \"{id}\"\nname = \"Example Corp\"\ntype = \"oidc\"\n\
+        "[[auth.providers]]\nid = \"{id}\"\nname = \"Example Corp\"\ntype = \"oidc\"\nfresh_sign_in = true\n\
          issuer = \"{issuer}\"\nclient_id = \"{}\"\nclient_secret_file = \"{}\"\n\
          create_accounts = [\"data-team\"]\n\
          [auth.providers.group_map]\n\"data-team\" = \"analysts\"\n\"traders-eu\" = \"traders\"\n",
@@ -1903,7 +1903,10 @@ fn a_right_code_between_wrong_ones_does_not_spare_the_user_the_delay() {
     assert_eq!(reply.status, 200, "{}", reply.text());
     let reply = browser.post("/auth/device", &[("user_code", "ZZZZ-ZZZZ")]);
     assert_eq!(reply.status, 429, "{}", reply.text());
-    world.clock.0.fetch_add(5 * 60 * 1000, Ordering::Relaxed);
+    // The session is now five minutes old; a new sign-in approves (DB-23).
+    let again = browser.sign_in("corp", "sub-ada");
+    assert_eq!(again.status, 303, "{}", again.text());
+    world.clock.0.fetch_add(5_000, Ordering::Relaxed);
     let (_, second) = world.device_start(None);
     let reply = browser.post(
         "/auth/device",
@@ -2229,10 +2232,18 @@ fn a_connect_token_from_the_account_page_needs_a_new_provider_sign_in() {
     world.clock.0.fetch_add(16 * 60_000, Ordering::Relaxed);
 
     let sign_in_again = |browser: &mut Browser| -> String {
+        // The form page offers the sign-in again as a button; no GET starts
+        // a sign-in at the provider.
         let reply = browser.get("/auth/account/connect-tokens/new");
         assert_eq!(reply.status, 200, "{}", reply.text());
         let text = reply.text();
-        assert!(text.contains("Sign in again at your provider"), "{text}");
+        assert!(text.contains("Sign in again at Example Corp"), "{text}");
+        assert!(!text.contains("name=\"expires\""), "{text}");
+        assert!(!browser.jar.has("openseat_flow"));
+        let reply = browser.post("/auth/account/tokens/sign-in-again", &[("to", "connect")]);
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        let text = reply.text();
+        assert!(text.contains("Continue to sign in again"), "{text}");
         assert!(browser.jar.has("openseat_flow"));
         let (_, rest) = text.split_once("<a class=\"choice\" href=\"").unwrap();
         rest.split_once('"').unwrap().0.replace("&amp;", "&")
@@ -2351,34 +2362,21 @@ fn a_device_token_is_recent_only_when_its_approval_proved_a_recent_sign_in() {
     let mut old = world.browser();
     assert_eq!(old.sign_in_with_password("admin", PASSWORD).status, 303);
     world.clock.0.store(0, Ordering::Relaxed);
-    // `openseat login`: approved without a password, but the token does
-    // not count as a recent sign-in.
+    // `openseat login` from a session older than five minutes: the page asks
+    // for the password again (DB-23), and nothing is approved without it.
     let (device_code, user_code) = device_start_fresh(&world, false);
     let page = old.post("/auth/device", &[("user_code", &user_code)]);
-    assert!(
-        !page.text().contains("name=\"password\""),
-        "{}",
-        page.text()
-    );
-    let reply = approve(&mut old, &user_code, None);
+    let text = page.text();
+    assert!(text.contains("name=\"password\""), "{text}");
+    assert!(text.contains("more than five minutes old"), "{text}");
+    assert_eq!(approve(&mut old, &user_code, None).status, 401);
+    assert_eq!(world.device_poll(&device_code).status, 400);
+    let reply = approve(&mut old, &user_code, Some(PASSWORD));
     assert_eq!(reply.status, 200, "{}", reply.text());
+    // The password typed was a proof of that moment: the token is recent.
     let token = device_token(&world, &device_code);
-    for (what, reply) in [
-        ("attach", attach(&token)),
-        ("connect token", connect_token_with(&world, &token)),
-    ] {
-        assert_eq!(
-            (reply.status, reply.json()["code"].clone()),
-            (403, serde_json::json!("auth.recent_signin_required")),
-            "{what}: {}",
-            reply.text()
-        );
-        assert!(
-            reply.text().contains("openseat login --fresh"),
-            "{what}: {}",
-            reply.text()
-        );
-    }
+    assert_eq!(attach(&token).status, 200);
+    assert_eq!(connect_token_with(&world, &token).status, 201);
 
     // `openseat login --fresh` from the same browser: the page asks for
     // the password, and the token is recent.
@@ -2518,7 +2516,7 @@ fn login_fresh_signs_in_again_at_the_provider_for_a_recent_token() {
     assert_eq!(browser.signed_in_as().as_deref(), Some("ada"));
     let form = browser.get("/auth/account/connect-tokens/new");
     assert!(
-        form.text().contains("Sign in again at your provider"),
+        form.text().contains("Sign in again at Example Corp"),
         "{}",
         form.text()
     );
@@ -2537,7 +2535,9 @@ const PROVIDER_TOKEN_FORM: &[(&str, &str)] = &[
 fn an_account_whose_provider_is_not_set_for_it_is_told_to_use_the_command_line_and_is_not_sent_round()
  {
     // The default: `fresh_sign_in` is off.
-    let world = World::start();
+    let world = World::start_with("", |issuer, secret| {
+        oidc_provider("corp", issuer, secret).replace("fresh_sign_in = true\n", "")
+    });
     world.idp.person(ada());
     let mut browser = world.browser();
     assert_eq!(browser.sign_in("corp", "sub-ada").status, 303);
@@ -2592,12 +2592,7 @@ fn an_account_whose_provider_is_not_set_for_it_is_told_to_use_the_command_line_a
 
 #[test]
 fn a_provider_set_for_it_gives_the_proof_of_the_page_within_five_minutes() {
-    let world = World::start_with("", |issuer, secret| {
-        oidc_provider("corp", issuer, secret).replace(
-            "create_accounts = [\"data-team\"]\n",
-            "create_accounts = [\"data-team\"]\nfresh_sign_in = true\n",
-        )
-    });
+    let world = World::start();
     world.idp.person(ada());
     let mut browser = world.browser();
     assert_eq!(browser.sign_in("corp", "sub-ada").status, 303);
@@ -2643,6 +2638,8 @@ fn a_provider_set_for_it_gives_the_proof_of_the_page_within_five_minutes() {
     let made = browser.post("/auth/account/tokens", PROVIDER_TOKEN_FORM);
     assert_eq!(made.status, 201, "{}", made.text());
     assert!(made.text().contains("class=\"value\""), "{}", made.text());
+    // The page with the token in it is never kept by a cache.
+    assert_eq!(made.header("cache-control"), Some("no-store"));
 
     // Six minutes later the proof is old: the page asks again.
     world.clock.0.fetch_add(6 * 60_000, Ordering::Relaxed);
@@ -2654,4 +2651,252 @@ fn a_provider_set_for_it_gives_the_proof_of_the_page_within_five_minutes() {
     );
     let made = browser.post("/auth/account/tokens", PROVIDER_TOKEN_FORM);
     assert_eq!(made.status, 403, "{}", made.text());
+}
+
+/// A provider entry as `oidc_provider` writes it, with another name, and
+/// with the setting `fresh_sign_in` as the test says.
+fn provider_named(id: &str, name: &str, fresh: bool, issuer: &str, secret: &Path) -> String {
+    let entry = oidc_provider(id, issuer, secret).replace("Example Corp", name);
+    if fresh {
+        entry
+    } else {
+        entry.replace("fresh_sign_in = true\n", "")
+    }
+}
+
+#[test]
+fn the_admin_scope_through_a_provider_that_is_not_set_for_it_is_refused_with_the_reason() {
+    let world = World::start_with("", |issuer, secret| {
+        provider_named("corp", "Example Corp", false, issuer, secret)
+    });
+    world
+        .idp
+        .person(Person::new("sub-root", 1010, "root", &["data-team"]));
+    let mut browser = world.browser();
+    assert_eq!(browser.sign_in("corp", "sub-root").status, 303);
+    world
+        .admin_cli(&["admin", "users", "update", "root", "--role", "admin"])
+        .ok();
+    let (device_code, user_code) = world.device_start(Some(WITH_ADMIN));
+    // The page offers no way on: it says so, and only Deny is there.
+    let page = browser.post("/auth/device", &[("user_code", &user_code)]);
+    let text = page.text();
+    assert!(text.contains("cannot grant here"), "{text}");
+    assert!(!text.contains("value=\"approve\""), "{text}");
+    // Approving is refused, and nothing is sent to the provider.
+    let reply = browser.post(
+        "/auth/device",
+        &[("user_code", &user_code), ("action", "approve")],
+    );
+    assert_eq!(reply.status, 403, "{}", reply.text());
+    assert!(
+        reply.text().contains("fresh_sign_in = true") && reply.text().contains("without `--admin`"),
+        "{}",
+        reply.text()
+    );
+    assert_eq!(world.idp.asked("prompt"), None);
+    world.clock.0.fetch_add(6_000, Ordering::Relaxed);
+    assert_eq!(
+        world.device_poll(&device_code).json()["error"],
+        "authorization_pending"
+    );
+}
+
+#[test]
+fn every_linked_provider_is_looked_at_and_the_second_one_set_for_it_is_used() {
+    let world = World::start_with("", |issuer, secret| {
+        format!(
+            "{}{}",
+            provider_named("corp", "Example Corp", false, issuer, secret),
+            provider_named("other", "Second Corp", true, issuer, secret)
+                .replace("\"analysts\"", "\"other-analysts\"")
+                .replace("\"traders\"", "\"other-traders\"")
+        )
+    });
+    world
+        .idp
+        .person(Person::new("sub-root", 1010, "root", &["data-team"]));
+    world
+        .idp
+        .person(Person::new("sub-root-b", 1011, "rootb", &["data-team"]));
+    let mut browser = world.browser();
+    // The account is made through the first provider, and the second is
+    // linked to it afterwards.
+    assert_eq!(browser.sign_in("corp", "sub-root").status, 303);
+    world
+        .admin_cli(&["admin", "users", "update", "root", "--role", "admin"])
+        .ok();
+    world
+        .admin_cli(&[
+            "admin",
+            "users",
+            "link",
+            "root",
+            "--provider",
+            "other",
+            "--subject",
+            "sub-root-b",
+        ])
+        .ok();
+    let (device_code, user_code) = world.device_start(Some(WITH_ADMIN));
+    let page = browser.post("/auth/device", &[("user_code", &user_code)]);
+    assert!(
+        page.text().contains("sign in again at Second Corp"),
+        "{}",
+        page.text()
+    );
+    let reply = browser.post(
+        "/auth/device",
+        &[("user_code", &user_code), ("action", "approve")],
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let text = reply.text();
+    let (_, rest) = text.split_once("<a class=\"choice\" href=\"").unwrap();
+    let address = rest.split_once('"').unwrap().0.replace("&amp;", "&");
+    let callback = browser.at_provider(&address, "sub-root-b");
+    assert_eq!(world.idp.asked("prompt").as_deref(), Some("login"));
+    let reply = browser.get(&callback);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    world.clock.0.fetch_add(6_000, Ordering::Relaxed);
+    let poll = world.device_poll(&device_code);
+    assert_eq!(poll.status, 200, "{}", poll.text());
+    assert!(poll.json()["scopes"].to_string().contains("admin"));
+    // The browser session is the one of before.
+    assert_eq!(browser.signed_in_as().as_deref(), Some("root"));
+}
+
+#[test]
+fn a_forced_sign_in_that_returns_another_account_ends_the_flow_and_gives_no_proof() {
+    let world = World::start();
+    world
+        .idp
+        .person(Person::new("sub-root", 1010, "root", &["data-team"]));
+    world.idp.person(ada());
+    let mut browser = world.browser();
+    assert_eq!(browser.sign_in("corp", "sub-root").status, 303);
+    world
+        .admin_cli(&["admin", "users", "update", "root", "--role", "admin"])
+        .ok();
+    // Ada has an account of her own at the same provider.
+    let mut other = world.browser();
+    assert_eq!(other.sign_in("corp", "sub-ada").status, 303);
+    let (device_code, user_code) = world.device_start(Some(WITH_ADMIN));
+    let reply = browser.post(
+        "/auth/device",
+        &[("user_code", &user_code), ("action", "approve")],
+    );
+    let text = reply.text();
+    let (_, rest) = text.split_once("<a class=\"choice\" href=\"").unwrap();
+    let address = rest.split_once('"').unwrap().0.replace("&amp;", "&");
+    // The provider's session is ada's: the answer is for another account.
+    let callback = browser.at_provider(&address, "sub-ada");
+    let reply = browser.get(&callback);
+    refused(&reply, 403, "auth.forbidden");
+    // The browser stays the session of root: no session was made for
+    // ada, and nothing was granted.
+    assert_eq!(browser.signed_in_as().as_deref(), Some("root"));
+    world.clock.0.fetch_add(6_000, Ordering::Relaxed);
+    assert_eq!(
+        world.device_poll(&device_code).json()["error"],
+        "authorization_pending"
+    );
+    let page = browser.get("/auth/account/tokens");
+    assert!(!page.text().contains("name=\"label\""), "{}", page.text());
+}
+
+#[test]
+fn an_account_the_local_setting_gives_no_password_is_asked_for_none_and_counts_no_failures() {
+    let world = World::start_with("local = \"admin_only\"", |issuer, secret| {
+        provider_named("corp", "Example Corp", true, issuer, secret)
+    });
+    // A publisher with a password in the store, which the Hub may not use.
+    world
+        .admin_cli(&["admin", "users", "create", "erin", "--role", "publisher"])
+        .ok();
+    world
+        .admin_cli(&[
+            "admin",
+            "users",
+            "link",
+            "erin",
+            "--provider",
+            "corp",
+            "--subject",
+            "sub-erin",
+        ])
+        .ok();
+    world
+        .idp
+        .person(Person::new("sub-erin", 1020, "erin", &["data-team"]));
+    let mut browser = world.browser();
+    assert_eq!(browser.sign_in("corp", "sub-erin").status, 303);
+    let hash_before = world.runtime.block_on(async {
+        let erin = world.app.store.user_by_name("erin").await.unwrap().unwrap();
+        erin.password_hash
+    });
+    assert!(hash_before.is_some());
+    // The password page has no form, and a post to it changes nothing.
+    let page = browser.get("/auth/account/password");
+    assert_eq!(page.status, 200);
+    assert!(
+        page.text().contains("has no password on this Hub"),
+        "{}",
+        page.text()
+    );
+    assert!(!page.text().contains("name=\"current_password\""));
+    for _ in 0..8 {
+        let reply = browser.post(
+            "/auth/account/password",
+            &[
+                ("current_password", "a wrong password"),
+                ("new_password", "a new password of the test"),
+                ("new_password_again", "a new password of the test"),
+            ],
+        );
+        assert_eq!(reply.status, 400, "{}", reply.text());
+        assert!(
+            reply.text().contains("has no password on this Hub"),
+            "{}",
+            reply.text()
+        );
+    }
+    // The tokens page asks for a sign-in at the provider and no password;
+    // a password sent to it is not looked at.
+    let page = browser.get("/auth/account/tokens");
+    assert!(
+        !page.text().contains("name=\"password\""),
+        "{}",
+        page.text()
+    );
+    for _ in 0..8 {
+        let reply = browser.post(
+            "/auth/account/tokens",
+            &[
+                ("label", "x"),
+                ("expires", "30"),
+                ("space", ""),
+                ("read", "on"),
+                ("password", "a wrong password"),
+            ],
+        );
+        assert_eq!(reply.status, 403, "{}", reply.text());
+    }
+    // No failed sign-in was counted for the account, and the password in
+    // the store is the one it was.
+    let (attempt, hash_after) = world.runtime.block_on(async {
+        let ip: std::net::IpAddr = [127, 0, 0, 1].into();
+        let attempt = world.app.store.login_attempt("erin", ip).await.unwrap();
+        let erin = world.app.store.user_by_name("erin").await.unwrap().unwrap();
+        (attempt, erin.password_hash)
+    });
+    assert!(attempt.is_none(), "{attempt:?}");
+    assert_eq!(hash_after, hash_before);
+    assert!(
+        !world
+            .event_kinds()
+            .iter()
+            .any(|k| k == "sign_in.throttled" || k == "sign_in.failed"),
+        "{:?}",
+        world.event_kinds()
+    );
 }
