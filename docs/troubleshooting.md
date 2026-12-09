@@ -900,8 +900,10 @@ The output holds more bytes than `limits.output_size` or more files than
 On the `podman` backend the run's working copy and output are also
 measured while it runs, every 5 seconds: past those limits (and, for the
 working copy, the bundle's limits added), the run is ended with this
-reason, and its log names the tree. A run that exits with status 251
-itself is read the same way.
+reason, and its log names the tree. A run that exits with status 251 by
+itself fails with `run.failed` and exit code 251 where the Hub can read
+the shim's exit record; where it cannot, the run is read as past its
+limits, and its log then has no line that names a tree.
 
 ### `run.timed_out`
 

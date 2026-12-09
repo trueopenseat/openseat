@@ -2313,11 +2313,43 @@ fn a_watched_tree_past_its_limit_ends_the_workload() {
     );
     let record = b.record();
     assert!(!record.deadline);
+    // C157(3): the record claims the tree limit; the workload's own end
+    // (here a signal of the shim's) stays in it.
+    assert_eq!(record.tree_limit, Some(true), "{record:?}");
+    assert_ne!(
+        record.status,
+        Some(i32::from(openseat_shim::watch::TREE_LIMIT_STATUS))
+    );
     let log = b.log();
     assert!(
         log.contains("past its limit") && log.contains("more than 1000 bytes"),
         "{log}"
     );
+}
+
+/// [C157(3)] A workload that exits with the tree limit's status by itself,
+/// its trees within their limits, gives that status, and the record makes
+/// no claim of the limit: the status alone is no proof. Mutation caught:
+/// the claim set from the status.
+#[test]
+fn a_workload_that_exits_251_itself_claims_no_tree_limit() {
+    let b = Run::new(&[]);
+    let tree = b.run.join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    let watch = format!("100000:100:{}", tree.display());
+    let code = openseat_shim::watch::TREE_LIMIT_STATUS;
+    let output = b
+        .command(
+            &["--watch", &watch, "--watch-every", "50"],
+            &["/bin/sh", "-c", &format!("sleep 0.2; exit {code}")],
+        )
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(i32::from(code)));
+    let record = b.record();
+    assert_eq!(record.tree_limit, Some(false), "{record:?}");
+    assert_eq!(record.status, Some(i32::from(code)));
+    assert!(!b.log().contains("past its limit"), "{}", b.log());
 }
 
 /// [C140(2)] Within its limits, a watched tree changes nothing: the

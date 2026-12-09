@@ -12,11 +12,11 @@ use crate::{Deployer, locked};
 use openseat_store::model::{Millis, Output, Run, SpaceKind};
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::error::{ErrorCode, Result};
-use openseat_types::id::{OutputId, SpaceId};
+use openseat_types::id::{OutputId, RunId, SpaceId};
 use openseat_types::plan::is_plain_relative;
 use openseat_types::ports::{OutputDir, OutputLocator, StaticContent};
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -205,7 +205,8 @@ impl<S: Store + 'static> Deployer<S> {
     /// space serves.
     ///
     /// Safe to repeat: a tree that was moved already is found where it
-    /// was moved to.
+    /// was moved to. A record the database refused leaves the tree in its
+    /// place for the repeat (C157(2)).
     pub(crate) async fn store_output(
         &self,
         run: &Run,
@@ -279,10 +280,11 @@ impl<S: Store + 'static> Deployer<S> {
                 Some(stored) => Ok(Ok(stored)),
                 None => Err(StoreError::Conflict.into()),
             },
-            Err(e) => {
-                let _ = remove_tree(&dest);
-                Err(e.into())
-            }
+            // An error of the database says nothing about the output
+            // (C157(2)): the tree stays in its place. The repeat, by this
+            // Hub or the next, finds it there and records it; what no
+            // record ever names is removed by [`Deployer::sweep_outputs`].
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -374,7 +376,9 @@ impl<S: Store + 'static> Deployer<S> {
     ) -> Result<u64> {
         let inner = &self.inner;
         let mut renderings: BTreeMap<String, Vec<Output>> = BTreeMap::new();
-        for output in inner.store.list_outputs(space).await? {
+        let listed = inner.store.list_outputs(space).await?;
+        let named: HashSet<OutputId> = listed.iter().map(|output| output.id).collect();
+        for output in listed {
             renderings
                 .entry(output.variant.clone())
                 .or_default()
@@ -399,7 +403,54 @@ impl<S: Store + 'static> Deployer<S> {
         for run in inner.store.prune_runs(space, runs_kept.max(1), now).await? {
             let _ = std::fs::remove_file(openseat_exec::runs::run_log(&inner.layout, run));
         }
+        self.sweep_outputs(space, &named).await?;
         Ok(deleted)
+    }
+
+    /// Removes the output directories of a space that no record names
+    /// (C157(2)): a tree moved into place whose record the database
+    /// refused, of a run that then ended without it, or a directory whose
+    /// removal failed after its record was deleted. `named` holds the ids
+    /// the records named when they were read, before the directory is.
+    /// A directory of a run that is not over is kept: its record may
+    /// still be stored. One whose run is over is asked about once more,
+    /// since its record may have been stored after `named` was read.
+    /// Returns how many were removed.
+    pub(crate) async fn sweep_outputs(
+        &self,
+        space: SpaceId,
+        named: &HashSet<OutputId>,
+    ) -> Result<u64> {
+        let inner = &self.inner;
+        let Ok(entries) = std::fs::read_dir(inner.layout.outputs(space)) else {
+            return Ok(0);
+        };
+        let ids: Vec<OutputId> = entries
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+            .filter(|id| !named.contains(id))
+            .collect();
+        let mut removed = 0;
+        for id in ids {
+            let Ok(run) = id.to_string().parse::<RunId>() else {
+                continue;
+            };
+            let over = inner
+                .store
+                .run(run)
+                .await?
+                .is_none_or(|row| row.state.is_terminal());
+            if !over || inner.store.output(id).await?.is_some() {
+                continue;
+            }
+            let dir = inner.layout.output(space, id);
+            tracing::info!(%space, output = %id, "an output that no record names is removed");
+            let gone = tokio::task::spawn_blocking(move || remove_tree(&dir))
+                .await
+                .map_err(|e| internal(e.to_string()))?;
+            gone.map_err(|e| io_error("cannot remove an output that no record names", &e))?;
+            removed += 1;
+        }
+        Ok(removed)
     }
 
     /// Deletes the outputs of one rendering, newest first in `outputs`,

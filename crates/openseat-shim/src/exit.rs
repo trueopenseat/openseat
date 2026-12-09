@@ -9,6 +9,7 @@
 //! signal=15         the signal that ended it, when one did
 //! oom_kills=1       kills for memory in the container's cgroup while it ran
 //! deadline=true     whether the shim ended it at its deadline
+//! tree_limit=false  whether the shim ended it for a tree past its limits
 //! failed=env        what failed before the command started: `log`, `env`,
 //!                   `relay` or `start`; only then
 //! ```
@@ -49,6 +50,12 @@ pub struct ExitRecord {
     pub signal: Option<i32>,
     pub oom_kills: u64,
     pub deadline: bool,
+    /// Whether the shim ended it for a tree past its limits (C140(2)),
+    /// and so gave the status [`crate::watch::TREE_LIMIT_STATUS`], which
+    /// a workload can also give itself (C157(3)). This release's shim
+    /// always says it; `None` is a record without it, an older shim's,
+    /// which says nothing either way.
+    pub tree_limit: Option<bool>,
     /// What failed before the command started, if anything did.
     pub failed: Option<Failure>,
 }
@@ -111,6 +118,9 @@ impl ExitRecord {
         }
         out.push_str(&format!("oom_kills={}\n", self.oom_kills));
         out.push_str(&format!("deadline={}\n", self.deadline));
+        if let Some(tree_limit) = self.tree_limit {
+            out.push_str(&format!("tree_limit={tree_limit}\n"));
+        }
         if let Some(failed) = self.failed {
             out.push_str(&format!("failed={}\n", failed.as_str()));
         }
@@ -136,6 +146,7 @@ impl ExitRecord {
                 "signal" => record.signal = Some(value.parse().map_err(|_| bad())?),
                 "oom_kills" => record.oom_kills = value.parse().map_err(|_| bad())?,
                 "deadline" => record.deadline = value.parse().map_err(|_| bad())?,
+                "tree_limit" => record.tree_limit = Some(value.parse().map_err(|_| bad())?),
                 "failed" => record.failed = Some(Failure::parse(value).ok_or_else(bad)?),
                 _ => return Err(invalid("the exit record has a key it may not have")),
             }
@@ -152,7 +163,7 @@ impl ExitRecord {
 }
 
 /// The size of a reserved record: every record fits (the longest is
-/// under 100 bytes), so writing it never needs more room.
+/// under 128 bytes), so writing it never needs more room.
 pub const RESERVED_SIZE: usize = 256;
 
 /// A record's place, taken before the command starts (C115): a new file
@@ -377,6 +388,7 @@ mod tests {
                 signal: None,
                 oom_kills: 2,
                 deadline: false,
+                tree_limit: Some(false),
                 failed: None,
             },
             ExitRecord {
@@ -384,7 +396,13 @@ mod tests {
                 signal: Some(15),
                 oom_kills: 0,
                 deadline: true,
+                tree_limit: None,
                 failed: None,
+            },
+            ExitRecord {
+                status: Some(0),
+                tree_limit: Some(true),
+                ..ExitRecord::default()
             },
             ExitRecord {
                 status: Some(126),
@@ -398,6 +416,11 @@ mod tests {
             );
         }
         assert!(ExitRecord::default().to_text().contains("deadline=false\n"));
+        // C157(3): a record without the field (an older shim's) says
+        // nothing of the tree limit either way.
+        let older = ExitRecord::parse(b"status=251\noom_kills=0\ndeadline=false\n").unwrap();
+        assert_eq!(older.tree_limit, None);
+        assert_eq!(older.status, Some(251));
     }
 
     #[test]
@@ -407,9 +430,10 @@ mod tests {
             signal: Some(i32::MIN),
             oom_kills: u64::MAX,
             deadline: false,
+            tree_limit: Some(false),
             failed: Some(Failure::Relay),
         };
-        assert!(longest.to_text().len() < 100, "{}", longest.to_text());
+        assert!(longest.to_text().len() < 128, "{}", longest.to_text());
         assert!(longest.to_text().len() <= RESERVED_SIZE);
     }
 
@@ -420,6 +444,8 @@ mod tests {
             b"status=1\nstatus=2\n",
             b"exitcode=1\n",
             b"deadline=yes\n",
+            b"tree_limit=1\n",
+            b"tree_limit=true\ntree_limit=true\n",
             b"oom_kills=-1\n",
             b"no equals\n",
             b"failed=other\n",

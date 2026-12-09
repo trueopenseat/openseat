@@ -451,12 +451,16 @@ pub const LIMIT_TOLERANCE: Duration = Duration::from_secs(1);
 ///     cannot be read, the limit is never believed and the status decides;
 /// 3.  stopped by the Hub: the Hub asked, and the status is 143 or 137 or
 ///     the record names a signal that the status carries;
-/// 4.  success: status 0, on every kind;
-/// 5.  stopped by a clean signal (`TERM`, `INT`, `HUP`, `PIPE`) that the
+/// 4.  ended for a tree past its limits: the shim's status 251, unless
+///     its record is read and says that the limit did not end it; then
+///     it is a failure with 251 (8.). A record without the field (an
+///     older shim's) or none read leaves the status's reading (C157(3));
+/// 5.  success: status 0, on every kind;
+/// 6.  stopped by a clean signal (`TERM`, `INT`, `HUP`, `PIPE`) that the
 ///     status carries and the record names, whoever sent it;
-/// 6.  failed before the command started: 126 and the record says what
+/// 7.  failed before the command started: 126 and the record says what
 ///     failed;
-/// 7.  failed, with Podman's status.
+/// 8.  failed, with Podman's status.
 ///
 /// The limit's end, a kill for memory and a stop carry no exit status, as
 /// the helper answers them for the `systemd` kind.
@@ -498,9 +502,16 @@ pub fn run_end(
     if notes.stopped && (matches!(code, Some(143 | 137)) || signalled.is_some()) {
         return without(RunEnd::Stopped);
     }
-    // The shim ended it for a tree past its limits (C140(2)). A workload
-    // that exits with that status itself reads the same.
-    if code == Some(i32::from(openseat_shim::watch::TREE_LIMIT_STATUS)) {
+    // The shim ended it for a tree past its limits (C140(2)): its status.
+    // A workload can give itself that status too (C157(3)): where the
+    // shim's record is read and says that the limit did not end it, the
+    // run failed with its own status. A record that says nothing of it
+    // (an older shim's), or none read (on a real host the Hub usually
+    // cannot read it), leaves the status's reading. A record a workload
+    // changed only blames the workload itself.
+    if code == Some(i32::from(openseat_shim::watch::TREE_LIMIT_STATUS))
+        && claim.and_then(|c| c.tree_limit) != Some(false)
+    {
         return without(RunEnd::TreeLimit);
     }
     if code == Some(0) {
@@ -2359,6 +2370,51 @@ mod tests {
             end,
             exit_code: None,
         }
+    }
+
+    /// [C157(3)] The status of the tree limit is the end `tree_limit`
+    /// unless the shim's record says that the limit did not end it: a
+    /// workload that exits 251 by itself fails with 251, its own code
+    /// kept. A record without the field (an older shim's), or none read,
+    /// leaves the status's reading. Mutation caught: 251 read as the tree
+    /// limit by the status alone.
+    #[test]
+    fn the_tree_limit_is_not_the_status_alone_where_the_record_says_no() {
+        let limit = EndNotes {
+            timeout: Some(Duration::from_secs(5)),
+            ..EndNotes::default()
+        };
+        let code = i32::from(openseat_shim::watch::TREE_LIMIT_STATUS);
+        let own = claim(|r| {
+            r.status = Some(code);
+            r.tree_limit = Some(false);
+        });
+        assert_eq!(
+            run_end(&exited(code, false, SHORT), own, limit),
+            ended(RunEnd::Failed, code)
+        );
+        let hit = claim(|r| {
+            r.status = Some(0);
+            r.tree_limit = Some(true);
+        });
+        let older = Some(
+            openseat_shim::exit::ExitRecord::parse(
+                format!("status={code}\noom_kills=0\ndeadline=false\n").as_bytes(),
+            )
+            .unwrap(),
+        );
+        for record in [hit, older, None] {
+            assert_eq!(
+                run_end(&exited(code, false, SHORT), record, limit),
+                without(RunEnd::TreeLimit),
+                "{record:?}"
+            );
+        }
+        // The claim with any other status is no tree limit.
+        assert_eq!(
+            run_end(&exited(3, false, SHORT), hit, limit),
+            ended(RunEnd::Failed, 3)
+        );
     }
 
     /// [4.3-H, C139(6)] How a run's container ended, decided from Podman's

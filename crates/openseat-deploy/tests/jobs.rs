@@ -4625,6 +4625,66 @@ async fn a_fault_of_finishing_a_run_is_tried_again_and_its_output_is_kept() {
     assert!(log.contains("kept in the fake's tree"), "{log}");
 }
 
+/// [C157(2)] The database refuses the record of a good output once, after
+/// its tree was moved into place: the tree is not removed and the run is
+/// not recorded lost; the next look finds the stored tree and records it,
+/// and the space serves it. Mutation caught: the tree removed when
+/// `insert_output` fails (the run is then recorded lost, its output gone).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_record_of_an_output_keeps_it_for_the_next_look() {
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "");
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one")]));
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    hub.fake
+        .set_run_behaviour(RunBehaviour::succeeds(&[("index.html", "two")]));
+    std::fs::create_dir_all(hub.layout.run_logs()).unwrap();
+    hub.host.store.arm("insert_output", 1);
+    let id = request(&hub, space.id).await.id;
+    let run = ended(&hub, id).await;
+    assert_eq!(hub.host.store.fired("insert_output"), 1);
+    assert_eq!(run.state, RunState::Succeeded, "{:?}", run.message);
+    assert_eq!(page(&hub, space.id, "index.html"), "two");
+    assert_eq!(current(&hub, space.id).await.unwrap().run_id, id);
+}
+
+/// [C157(2)] The sweep of outputs: a directory among a space's outputs
+/// that no record names is removed once its run is over or its run's
+/// record is gone; one of a run that still goes is kept, since its record
+/// may still be stored, and so are the outputs records name. Mutation
+/// caught: the sweep not called (the stray directory stays).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outputs_no_record_names_are_swept_once_their_run_is_over() {
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "");
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one")]));
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    let first = current(&hub, space.id).await.unwrap();
+    std::fs::create_dir_all(hub.layout.run_logs()).unwrap();
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    let going = until_running(&hub, going.id).await;
+    let dir = |id: String| hub.layout.output(space.id, id.parse().unwrap());
+    let of_going = dir(going.id.to_string());
+    let of_nothing = dir(openseat_types::id::RunId::new().to_string());
+    for stray in [&of_going, &of_nothing] {
+        std::fs::create_dir_all(stray).unwrap();
+        std::fs::write(stray.join("index.html"), "stray").unwrap();
+    }
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(!of_nothing.exists(), "no run names it");
+    assert!(of_going.exists(), "its run still goes");
+    assert!(dir(first.id.to_string()).is_dir(), "a record names it");
+    assert_eq!(page(&hub, space.id, "index.html"), "one");
+}
+
 /// [5.1-D1, joined with 4.3-H; C58(2), C139(1)] A run whose output is kept
 /// and that ends while the Hub may not work (its database's lease not
 /// renewed) is not finished: its backend is not asked, its output is not
