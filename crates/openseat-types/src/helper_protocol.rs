@@ -35,8 +35,9 @@ use std::path::{Component, Path, PathBuf};
 /// 3b). Version 4 added the three operations of a move:
 /// `space_data_empty`, `hand_over_space` and `take_space` (stage 4, C78).
 /// Version 5 added `probe_shared`, the trial as root on the data
-/// directory (stage 5, piece 5.2b1).
-pub const PROTOCOL_VERSION: u32 = 5;
+/// directory (stage 5, piece 5.2b1). Version 6 added `set_deadline`
+/// (stage 5, piece 5.2d2, C91).
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// The version that added `start_resolve`.
 pub const RESOLVE_PROTOCOL_VERSION: u32 = 3;
@@ -46,6 +47,15 @@ pub const MOVE_PROTOCOL_VERSION: u32 = 4;
 
 /// The version that added `probe_shared`.
 pub const PROBE_SHARED_PROTOCOL_VERSION: u32 = 5;
+
+/// The version that added `set_deadline`.
+pub const DEADLINE_PROTOCOL_VERSION: u32 = 6;
+
+/// The shortest grace `set_deadline` accepts: two minutes (C91).
+pub const MIN_DEADLINE_GRACE_MS: u64 = 120_000;
+
+/// The longest grace `set_deadline` accepts: one day.
+pub const MAX_DEADLINE_GRACE_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// The version the Hub names in a request of every operation that version
 /// 2 has, so that a helper of an earlier release still answers them;
@@ -274,6 +284,16 @@ pub enum Operation {
     /// again. Answered with `Reply::Done`; a step that fails is a
     /// refusal that names the step.
     ProbeShared { scratch: String },
+    /// Arm the moving deadline of a unit of the Hub (version 6; C91).
+    /// `deadline_ms` is a time on the clock that counts from boot and
+    /// goes on in a suspension. `grace_ms` is `cluster.run_grace`: the
+    /// helper refuses a deadline further ahead than that. The helper
+    /// reads that clock itself and arms a timer for what is left.
+    SetDeadline {
+        unit: String,
+        deadline_ms: u64,
+        grace_ms: u64,
+    },
 }
 
 /// Whether `scratch` is a name `probe_shared` takes: 1 to 32 lower-case
@@ -818,6 +838,7 @@ impl Operation {
             Operation::HandOverSpace { .. } => "hand_over_space",
             Operation::TakeSpace { .. } => "take_space",
             Operation::ProbeShared { .. } => "probe_shared",
+            Operation::SetDeadline { .. } => "set_deadline",
         }
     }
 
@@ -839,6 +860,7 @@ impl Operation {
         match self {
             Operation::StartResolve { .. } => RESOLVE_PROTOCOL_VERSION,
             Operation::ProbeShared { .. } => PROBE_SHARED_PROTOCOL_VERSION,
+            Operation::SetDeadline { .. } => DEADLINE_PROTOCOL_VERSION,
             op if op.is_move() => MOVE_PROTOCOL_VERSION,
             _ => PREVIOUS_PROTOCOL_VERSION,
         }
@@ -850,6 +872,7 @@ impl Operation {
         match self {
             Operation::StartResolve { .. } => RESOLVE_PROTOCOL_VERSION,
             Operation::ProbeShared { .. } => PROBE_SHARED_PROTOCOL_VERSION,
+            Operation::SetDeadline { .. } => DEADLINE_PROTOCOL_VERSION,
             op if op.is_move() => MOVE_PROTOCOL_VERSION,
             _ => OLDEST_PROTOCOL_VERSION,
         }
@@ -1086,6 +1109,21 @@ impl Operation {
                 } else {
                     Err("the scratch name is not 1 to 32 lower-case letters and digits".to_owned())
                 }
+            }
+            Operation::SetDeadline {
+                unit,
+                deadline_ms: _,
+                grace_ms,
+            } => {
+                if !is_hub_unit(unit) {
+                    return Err(
+                        "the unit is not a run, a build or an instance of the Hub".to_owned()
+                    );
+                }
+                if !(MIN_DEADLINE_GRACE_MS..=MAX_DEADLINE_GRACE_MS).contains(grace_ms) {
+                    return Err("the grace is not between two minutes and one day".to_owned());
+                }
+                Ok(())
             }
         }
     }
@@ -2104,7 +2142,7 @@ mod tests {
         assert_eq!(names.len(), 16, "one of every operation before version 4");
         assert_eq!(OLDEST_PROTOCOL_VERSION, 1);
         assert_eq!(PREVIOUS_PROTOCOL_VERSION, 2);
-        assert_eq!(PROTOCOL_VERSION, 5);
+        assert_eq!(PROTOCOL_VERSION, 6);
         for (op, version, introduced) in operations {
             let name = op.name();
             assert_eq!(op.version(), version, "{name}");
@@ -2197,7 +2235,7 @@ mod tests {
         assert_eq!(op.name(), "probe_shared");
         assert!(!op.is_move());
         assert_eq!((op.version(), op.introduced_in()), (5, 5));
-        assert_eq!(PROBE_SHARED_PROTOCOL_VERSION, PROTOCOL_VERSION);
+        assert_eq!(PROBE_SHARED_PROTOCOL_VERSION, 5);
         op.validate(&ctx()).unwrap();
         let request = Request {
             version: op.version(),
@@ -2236,5 +2274,45 @@ mod tests {
         assert_eq!(text, r#"{"status":"error","code":"busy","message":"x"}"#);
         assert_eq!(serde_json::from_str::<Outcome>(&text).unwrap(), busy);
         assert_ne!(HelperErrorCode::Busy, HelperErrorCode::Refused);
+    }
+
+    /// Version 6 adds the moving deadline. It changes no earlier operation.
+    #[test]
+    fn set_deadline_is_of_version_six_and_names_a_unit_of_the_hub() {
+        let unit = instance_unit(&InstanceId::new());
+        let op = Operation::SetDeadline {
+            unit: unit.clone(),
+            deadline_ms: 1_000_000,
+            grace_ms: MIN_DEADLINE_GRACE_MS,
+        };
+        assert_eq!(op.name(), "set_deadline");
+        assert_eq!((op.version(), op.introduced_in()), (6, 6));
+        assert_eq!(DEADLINE_PROTOCOL_VERSION, PROTOCOL_VERSION);
+        op.validate(&ctx()).unwrap();
+        let request = Request {
+            version: op.version(),
+            id: 4,
+            operation: op.clone(),
+        };
+        let text = serde_json::to_string(&request).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
+        assert!(
+            Operation::SetDeadline {
+                unit: "not-a-unit.service".into(),
+                deadline_ms: 1,
+                grace_ms: MIN_DEADLINE_GRACE_MS,
+            }
+            .validate(&ctx())
+            .is_err()
+        );
+        assert!(
+            Operation::SetDeadline {
+                unit,
+                deadline_ms: 1,
+                grace_ms: MIN_DEADLINE_GRACE_MS - 1,
+            }
+            .validate(&ctx())
+            .is_err()
+        );
     }
 }

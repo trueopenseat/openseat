@@ -41,6 +41,7 @@
 //! The binary is `src/main.rs`. This library exists so that the tests in
 //! `tests/` can reach the same code.
 
+pub mod deadline;
 pub mod files;
 pub mod host;
 pub mod ids;

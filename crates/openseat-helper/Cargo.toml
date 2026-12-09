@@ -12,7 +12,7 @@ publish.workspace = true
 openseat-types.workspace = true
 openseat-shim.workspace = true
 listenfd.workspace = true
-rustix = { workspace = true, features = ["net"] }
+rustix = { workspace = true, features = ["net", "time"] }
 serde.workspace = true
 serde_json.workspace = true
 zbus.workspace = true

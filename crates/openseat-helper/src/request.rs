@@ -446,6 +446,13 @@ fn subject(operation: &Operation) -> Option<String> {
         | Operation::FinishRun { instance_id, .. }
         | Operation::RemoveRun { instance_id, .. } => run_unit(instance_id),
         Operation::ProbeShared { scratch } => format!("trial {scratch}"),
+        Operation::SetDeadline { unit, .. } => {
+            if is_hub_unit(unit) {
+                unit.clone()
+            } else {
+                format!("(not a unit of the Hub, {} bytes)", unit.len())
+            }
+        }
         Operation::List | Operation::Probe {} => return None,
     })
 }
@@ -696,7 +703,36 @@ impl Helper {
             Operation::HandOverSpace { space_id } => self.hand_over_space(*space_id, stop),
             Operation::TakeSpace { space_id } => self.take_space(*space_id, stop),
             Operation::ProbeShared { scratch } => self.probe_shared(scratch),
+            Operation::SetDeadline {
+                unit,
+                deadline_ms,
+                grace_ms,
+            } => self.set_deadline(unit, *deadline_ms, *grace_ms),
         }
+    }
+
+    /// Arms the moving deadline of a unit of the Hub (C91). The time is
+    /// on the clock that goes on in a suspension. This process reads
+    /// that clock itself. A deadline further ahead than the grace is
+    /// refused. The timer is armed by [`crate::deadline::arm_deadline`].
+    fn set_deadline(&self, unit: &str, deadline_ms: u64, grace_ms: u64) -> Done<Reply> {
+        let now_ms = u64::try_from(crate::deadline::boot_now().as_millis()).unwrap_or(u64::MAX);
+        let grace = Duration::from_millis(grace_ms);
+        if !crate::deadline::within_grace(deadline_ms, now_ms, grace) {
+            return Err(Refusal::invalid(
+                "the deadline is further ahead than the grace",
+            ));
+        }
+        let left = crate::deadline::time_left(deadline_ms, now_ms);
+        crate::deadline::arm_deadline(&crate::deadline::SystemdTimers, unit, left).map_err(
+            |message| {
+                Refusal::new(
+                    HelperErrorCode::Failed,
+                    format!("the deadline of `{unit}` was not armed: {message}"),
+                )
+            },
+        )?;
+        Ok(Reply::Done)
     }
 
     /// The helper's lock: a mutex that serialises its own threads' work

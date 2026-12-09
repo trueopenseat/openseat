@@ -166,6 +166,25 @@ impl HelperClient {
         self.call_within(operation, self.timeout).await
     }
 
+    /// Gives the helper a deadline on the clock that counts from boot
+    /// and goes on in a suspension (C91). `grace` is `cluster.run_grace`.
+    /// The helper reads that clock itself and arms a timer for what is
+    /// left.
+    pub async fn set_deadline(
+        &self,
+        unit: String,
+        deadline_ms: u64,
+        grace: Duration,
+    ) -> std::result::Result<Reply, HelperError> {
+        let grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+        self.call(Operation::SetDeadline {
+            unit,
+            deadline_ms,
+            grace_ms,
+        })
+        .await
+    }
+
     async fn call_within(
         &self,
         operation: Operation,
