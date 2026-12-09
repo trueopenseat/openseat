@@ -3128,6 +3128,7 @@ async fn an_exit_record_that_is_not_the_spaces_is_ignored() {
         signal: Some(9),
         oom_kills: 0,
         deadline: false,
+        moved_deadline: false,
         tree_limit: None,
         failed: None,
     }

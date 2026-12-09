@@ -466,6 +466,8 @@ pub const LIMIT_TOLERANCE: Duration = Duration::from_secs(1);
 ///     [`LIMIT_TOLERANCE`] of it and ended by `TERM` or `KILL` (143, 137)
 ///     or with the shim's claim of the deadline. Where Podman's times
 ///     cannot be read, the limit is never believed and the status decides;
+///     (a run the shim ended at its moving deadline is [`RunEnd::Deadline`],
+///     after this and before 3.);
 /// 3.  stopped by the Hub: the Hub asked, and the status is 143 or 137 or
 ///     the record names a signal that the status carries;
 /// 4.  ended for a tree past its limits: the shim's status 251, unless
@@ -515,6 +517,15 @@ pub fn run_end(
     };
     if notes.limit || at_limit {
         return without(RunEnd::TimedOut);
+    }
+    // The moving deadline (C112): the shim ended it at the deadline file's
+    // time, which the Hub keeps on its own clock; a claim of the record
+    // alone, read with the status the kill gives.
+    if claim.is_some_and(|c| c.moved_deadline)
+        && ended.deadline
+        && (matches!(code, Some(143 | 137)) || signalled.is_some())
+    {
+        return without(RunEnd::Deadline);
     }
     if notes.stopped && (matches!(code, Some(143 | 137)) || signalled.is_some()) {
         return without(RunEnd::Stopped);
@@ -2433,6 +2444,49 @@ mod tests {
         assert_eq!(
             run_end(&exited(3, false, SHORT), hit, limit),
             ended(RunEnd::Failed, 3)
+        );
+    }
+
+    /// [C112] A run the shim ended at the moving deadline is `Deadline`,
+    /// only with the claim, the Hub's own agreement and a kill's status;
+    /// the fixed deadline's end stays the time limit's.
+    #[test]
+    fn the_moving_deadline_ends_a_run_as_deadline() {
+        let limit = EndNotes {
+            timeout: Some(Duration::from_secs(3600)),
+            ..EndNotes::default()
+        };
+        let moved = Some(openseat_shim::exit::ExitRecord {
+            status: Some(143),
+            deadline: true,
+            moved_deadline: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            run_end(&exited(143, false, SHORT), moved, limit),
+            RunStatus::Ended {
+                end: RunEnd::Deadline,
+                exit_code: None
+            }
+        );
+        // A status that is no kill's, or no claim, is no deadline.
+        assert_eq!(
+            run_end(&exited(3, false, SHORT), moved, limit),
+            RunStatus::Ended {
+                end: RunEnd::Failed,
+                exit_code: Some(3)
+            }
+        );
+        let fixed = moved.map(|c| openseat_shim::exit::ExitRecord {
+            moved_deadline: false,
+            ..c
+        });
+        assert_ne!(
+            run_end(&exited(143, false, SHORT), fixed, limit),
+            RunStatus::Ended {
+                end: RunEnd::Deadline,
+                exit_code: None
+            }
         );
     }
 

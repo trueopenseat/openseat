@@ -758,6 +758,7 @@ pub fn run(options: &Options) -> u8 {
         sweep::signal_all(nix::sys::signal::Signal::SIGKILL);
     }
     let deadline_hit = Arc::new(AtomicBool::new(false));
+    let moved_hit = Arc::new(AtomicBool::new(false));
     if let Some(deadline) = options.deadline {
         let hit = Arc::clone(&deadline_hit);
         let to = Arc::clone(&group);
@@ -782,10 +783,11 @@ pub fn run(options: &Options) -> u8 {
     }
     if let Some(file) = options.deadline_file.clone() {
         let hit = Arc::clone(&deadline_hit);
+        let moved = Arc::clone(&moved_hit);
         let to = Arc::clone(&group);
         let started = std::thread::Builder::new()
             .name("deadline-file".to_owned())
-            .spawn(move || watch_deadline_file(&file, &hit, &to));
+            .spawn(move || watch_deadline_file(&file, &hit, &moved, &to));
         if started.is_err() {
             say.line("cannot keep the deadline: the command is ended");
             sweep::signal_all(nix::sys::signal::Signal::SIGKILL);
@@ -848,6 +850,7 @@ pub fn run(options: &Options) -> u8 {
     let oom_after = oom_kills();
     let mut record = ExitRecord {
         deadline: deadline_hit.load(Ordering::SeqCst),
+        moved_deadline: moved_hit.load(Ordering::SeqCst),
         tree_limit: Some(false),
         oom_kills: match (oom_before, oom_after) {
             (Some(before), Some(after)) => after.saturating_sub(before),
@@ -939,7 +942,7 @@ fn clock_secs(id: rustix::time::ClockId) -> u64 {
 /// used. When that clock reaches the number, the workload is ended, as
 /// at [`Options::deadline`]. A missing file or a line that is not yet
 /// the form is no deadline: the next read tries again.
-fn watch_deadline_file(file: &Path, hit: &AtomicBool, to: &Arc<Group>) {
+fn watch_deadline_file(file: &Path, hit: &AtomicBool, moved: &AtomicBool, to: &Arc<Group>) {
     loop {
         std::thread::sleep(Duration::from_secs(1));
         if hit.load(Ordering::SeqCst) {
@@ -961,6 +964,7 @@ fn watch_deadline_file(file: &Path, hit: &AtomicBool, to: &Arc<Group>) {
         if hit.swap(true, Ordering::SeqCst) {
             return;
         }
+        moved.store(true, Ordering::SeqCst);
         to.send(nix::sys::signal::Signal::SIGTERM);
         sweep::signal_all(nix::sys::signal::Signal::SIGTERM);
         std::thread::sleep(GRACE);
