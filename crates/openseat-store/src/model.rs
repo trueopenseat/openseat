@@ -1607,33 +1607,7 @@ pub struct BackendFacts {
 // ---------------------------------------------------------------------
 // Members of a cluster (stage 5, milestone 5.2).
 
-/// A member's id: new at every start of a node. It is what every
-/// `node_id` column holds, and a lease's holder.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NodeId(pub String);
-
-impl NodeId {
-    /// A new id. Ids sort by creation time.
-    pub fn new() -> NodeId {
-        NodeId(Uuid::now_v7().as_hyphenated().to_string())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl Default for NodeId {
-    fn default() -> NodeId {
-        NodeId::new()
-    }
-}
-
-impl fmt::Display for NodeId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
+pub use openseat_types::id::NodeId;
 
 /// The state of a member. `Gone` and `Left` are ended: such a member
 /// writes nothing, and its row is removed a day later.

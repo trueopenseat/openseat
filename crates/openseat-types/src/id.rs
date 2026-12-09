@@ -233,6 +233,34 @@ macro_rules! serde_as_text {
 serde_as_text!(InstanceId);
 serde_as_text!(SpaceName);
 
+/// A member's id: new at every start of a node (stage 5). It is what
+/// every `node_id` column of the database holds, and a lease's holder.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NodeId(pub String);
+
+impl NodeId {
+    /// A new id. Ids sort by creation time.
+    pub fn new() -> NodeId {
+        NodeId(Uuid::now_v7().as_hyphenated().to_string())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Default for NodeId {
+    fn default() -> NodeId {
+        NodeId::new()
+    }
+}
+
+impl fmt::Display for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
