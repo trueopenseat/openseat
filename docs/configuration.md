@@ -151,7 +151,10 @@ cannot both join: the second is refused with
 `runtime_dir` must be on the node's own machine, and in memory (`tmpfs`)
 as `/run` is; `openseat-hub check` says whether it is. A Hub whose data
 directory is shared between nodes must set it: the default inside the
-data directory would be one lock for all of them. A Hub that cannot make
+data directory would be one lock for all of them. On PostgreSQL a Hub
+whose lock would be inside a data directory on a network mount, or
+inside one that a node of another name uses, refuses to become active
+with [`node.filesystem`](./troubleshooting.md#nodefilesystem). A Hub that cannot make
 the directory or lock the file refuses to start with
 [`node.runtime_dir`](./troubleshooting.md#noderuntime_dir).
 

@@ -712,6 +712,44 @@ a separate set-up that root runs once: see [podman.md](./podman.md).
 Nothing of it is needed for the `systemd` backend, and the package is the
 same either way: the set-up changes none of the paths in the table above.
 
+### A data directory on a network file system
+
+A data directory on a local disk needs nothing of this section.
+
+A Hub can keep its data directory on a network file system, such as an
+NFS export. Several nodes on one database were tried on one machine
+only, and no shared file system or cloud file service is named as
+supported. What must hold:
+
+*   **Root on the Hub's machine is root on the export.** An export that
+    maps root to another user ("root squash") cannot be used: the helper
+    could not give a space's files to the space's user.
+*   **The export is open to the Hub's machines only.** Whoever mounts it
+    as root reads every space's files and secrets.
+*   **Mount it with `hard`, with working locks, and writable.** On
+    PostgreSQL a Hub refuses to become active on a mount with `soft`,
+    `softerr`, `nolock`, `local_lock` other than `none`, or `ro`
+    ([`node.filesystem`](./troubleshooting.md#nodefilesystem)). On SQLite
+    a Hub refuses to start when the mount keeps locks locally
+    ([`storage.database_unsupported`](./troubleshooting.md#storagedatabase_unsupported)),
+    and warns on any other network mount: use PostgreSQL there.
+*   **Keep the runtime directory on the machine itself.** The packaged
+    Hub's `/run/openseat` is. A Hub whose lock would be inside the
+    shared directory must set
+    [`node.runtime_dir`](./configuration.md#node).
+*   **Recommended:** one protocol version on every machine, and an
+    export made with `sync`. `noac` and `actimeo=0` are warned about:
+    they are slow and the Hub does not need them.
+
+It is slower. In a trial with an added delay, the first start of a
+Python app after a mount took about 3 s more at a round trip of 0.6 ms
+and about 10 s more at 2 ms (1 s and 3 s for R), and building an
+environment took five to seven times as long as on a local disk. Later
+starts were as fast as from a local disk.
+
+`openseat-hub check` prints what it finds under `filesystem:`. See
+[cluster.md](./cluster.md#the-data-directory-of-a-member).
+
 ### 7. Back up
 
 ```bash
