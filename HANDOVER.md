@@ -121,6 +121,26 @@ list is empty. Decision rows (C…) are in the specification repository,
     `404` for some seconds, because one finds the outage up to 5 s
     before the other. So `404` comes up to about 60 s after a
     directory stands still, not within the plan's 40 s.
+*   Piece 5.2d1 (runs of a member) is built in two rounds (C124).
+    Round 5.2d1a is built; its review is not yet made. It has:
+    migration 22 (`runs.has_deadline`, written by a take and read by
+    nothing yet); the gate of a space's runs in the store
+    (`request_run`, `fire_run`, `take_run`, under the guard of the
+    space's placement row); the writes as a run's holder (`end_run_as`,
+    `insert_output_as`, `publish_output_as`, `move_run`); the watcher
+    that belongs to one member and stops after a rejoin; the deployer's
+    `tests/cluster_runs.rs` and the Hub's (line H1).
+    `limits.concurrent_runs` is now a limit of each node.
+*   Left to round 5.2d1b: `take_back_member` (still moves nothing), so
+    after a rejoin in the same process a run that was under way stays
+    `running` under the earlier member until the Hub starts again;
+    losing the runs of a member that is gone (`lose_runs_of`); the
+    sweep and the binding of runs for each member (`sweep_runs`,
+    `bind_running_runs` and the store's readers of unfinished runs
+    still look at every member's runs); ending the queued deployment
+    runs of a cleaned member (C124(5)); the deadline of a taken run.
+    A start resumes the runs of its node's ended rows as before and
+    moves each to the new member first.
 
 ## Reviews not yet made
 

@@ -477,6 +477,7 @@ impl SpaceRepo for PgStore {
                 "DELETE FROM foreign_bundles WHERE space_id = $1",
                 "DELETE FROM variant_outputs WHERE space_id = $1",
                 "DELETE FROM variants_gone WHERE space_id = $1",
+                "DELETE FROM space_placement WHERE space_id = $1",
                 "DELETE FROM spaces WHERE id = $1",
             ] {
                 tx.execute(sql(text).bind(&id)).await?;
@@ -883,6 +884,7 @@ pub(crate) async fn delete_cascade_in(
         "DELETE FROM changes WHERE space_id = $1",
         "DELETE FROM variant_outputs WHERE space_id = $1",
         "DELETE FROM variants_gone WHERE space_id = $1",
+        "DELETE FROM space_placement WHERE space_id = $1",
         "DELETE FROM outputs WHERE space_id = $1",
         "DELETE FROM deployments WHERE space_id = $1",
         "DELETE FROM runs WHERE space_id = $1",

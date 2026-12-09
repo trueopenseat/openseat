@@ -555,10 +555,13 @@ const UNDO_17: [&str; 12] = [
     "DELETE FROM schema_migrations WHERE number = 17",
 ];
 
-/// Undoes the twenty-first migration (5.2a1), which every database has
-/// after the twentieth: the members' tables go. Then the twentieth
+/// Undoes the twenty-second migration (5.2d1): the flag of a run's
+/// deadline goes. Then the twenty-first (5.2a1), which every database
+/// has after the twentieth: the members' tables go. Then the twentieth
 /// (5.1-C2): the installation's id goes.
-const UNDO_20: [&str; 8] = [
+const UNDO_20: [&str; 10] = [
+    "ALTER TABLE runs DROP COLUMN has_deadline",
+    "DELETE FROM schema_migrations WHERE number = 22",
     "DROP TABLE space_placement",
     "DROP TABLE node_beats",
     "DROP INDEX nodes_state",
@@ -719,7 +722,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
     stage_1_database(&path).await;
 
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 21);
+    assert_eq!(SqliteStore::schema_version(), 22);
 
     // Every row is as it was.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
@@ -898,7 +901,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
     assert_eq!(
         applied,
         [
-            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22
         ]
     );
     let broken = sqlx::query("PRAGMA foreign_key_check")
@@ -1293,7 +1296,7 @@ async fn a_database_of_stage_2b_takes_the_schedules_after_the_ninth_migration() 
     }
     pool.close().await;
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 21);
+    assert_eq!(SqliteStore::schema_version(), 22);
     let sales = store.space_by_name("sales").await.unwrap().unwrap();
     // No space has a schedule, and every run has no firing.
     assert!(store.list_schedules().await.unwrap().is_empty());
@@ -1357,7 +1360,7 @@ async fn a_database_of_milestone_3a1_takes_mail_after_the_tenth_migration() {
     }
     pool.close().await;
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 21);
+    assert_eq!(SqliteStore::schema_version(), 22);
     // Every user gets mail, and no space has settings.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
     assert!(!ada.mail_off);
@@ -1663,7 +1666,7 @@ async fn a_database_before_the_sixteenth_migration_keeps_its_output_schedule_and
     pool.close().await;
 
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 21);
+    assert_eq!(SqliteStore::schema_version(), 22);
     let sales = store.space_by_name("sales").await.unwrap().unwrap();
     let kept = store.run(run).await.unwrap().expect("the run");
     assert_eq!(kept.variant, "");
@@ -1847,8 +1850,9 @@ async fn the_flags_of_the_schema_are_those_of_the_list() {
         FLAG_COLUMNS.len(),
         "no column is listed twice"
     );
-    // The fourteen of the plan, and the two flags of a rebuild (stage 4).
-    assert_eq!(listed.len(), 16);
+    // The fourteen of the plan, the two flags of a rebuild (stage 4), and
+    // whether a run has a deadline (stage 5, piece 5.2d1).
+    assert_eq!(listed.len(), 17);
 
     // On SQLite each is an integer that may not be null.
     let pool = one_connection(&dir.path().join("hub.db")).await.unwrap();
@@ -1941,6 +1945,38 @@ async fn an_activation_that_changes_no_row_is_refused() {
         },
     )
     .await;
+}
+
+/// [5.2d1, C102] The take of a run reads the holder of its space.
+#[tokio::test]
+async fn a_held_space_s_run_is_taken_by_its_holder() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("hub.db");
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    conformance::runs::a_held_space_s_run_is_taken_by_its_holder(
+        &store,
+        async |space: openseat_types::id::SpaceId, holder: &str| {
+            let pool = one_connection(&path).await.unwrap();
+            sqlx::query(
+                "INSERT INTO space_placement (space_id, revision, wanted, minimum, holder)
+                 VALUES (?, 1, 0, 0, ?)",
+            )
+            .bind(space.to_string())
+            .bind(holder)
+            .execute(&pool)
+            .await
+            .unwrap();
+            pool.close().await;
+        },
+    )
+    .await;
+    let pool = one_connection(&path).await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM space_placement")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0, "the placement row went with its space");
+    pool.close().await;
 }
 
 /// The race cases fail on a method that reads, decides and writes without
@@ -2143,6 +2179,15 @@ mod naive {
             writes: &EndWrites,
         ) -> StoreResult<EndedRun> {
             self.real.end_run(run, expected, writes).await
+        }
+
+        async fn end_run_as(
+            &self,
+            run: &Run,
+            writes: &EndWrites,
+            node: &openseat_store::model::NodeId,
+        ) -> StoreResult<openseat_store::model::Ended> {
+            self.real.end_run_as(run, writes, node).await
         }
 
         async fn enqueue_follow_mail(

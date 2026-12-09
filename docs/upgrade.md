@@ -328,6 +328,11 @@ What happens, and what the test checks:
     lease up and joins: it serves at this first start. The way back is
     the backup taken before the upgrade: a Hub of an earlier release
     refuses a schema with the twenty-first migration.
+    The twenty-second migration, `0022_run_holder.sql` (stage 5), adds
+    the column `has_deadline` to `runs`, which is false for every run
+    there is. It changes no other row. The way back is the backup taken
+    before the upgrade: a Hub of an earlier release refuses a schema
+    with the twenty-second migration.
 *   **The Hub is a member of its database (stage 5).** A configuration
     of the release before needs no change. What is different:
     *   *The member's lock.* A Hub holds a lock on the file `member.lock`

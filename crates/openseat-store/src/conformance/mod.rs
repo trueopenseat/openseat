@@ -116,7 +116,15 @@ where
     ))
     .await;
     Box::pin(schedules::the_row_follows_the_settings(&open().await)).await;
+    Box::pin(runs::a_request_passes_the_gate(&open().await)).await;
+    Box::pin(runs::a_waiting_run_is_taken_once(&open().await)).await;
+    Box::pin(runs::a_run_is_ended_by_its_holder_only(&open().await)).await;
+    Box::pin(runs::an_output_is_written_by_its_runs_holder_only(
+        &open().await,
+    ))
+    .await;
     Box::pin(schedules::a_firing_moves_the_mark_once(&open().await)).await;
+    Box::pin(schedules::a_firing_passes_the_gate(&open().await)).await;
     Box::pin(schedules::a_look_reads_only_the_schedules_that_are_due(
         &open().await,
     ))
@@ -313,6 +321,10 @@ where
     Box::pin(races::a_pruning_and_a_retry_at_once(&open().await)).await;
     Box::pin(races::a_delete_and_a_deployment_at_once(&open().await)).await;
     Box::pin(races::mail_settings_written_at_once(&open().await)).await;
+    Box::pin(races::the_gate_of_a_space_s_runs_holds_among_many(
+        &open().await,
+    ))
+    .await;
     Box::pin(races::an_activation_and_a_publication_at_once(
         &open().await,
     ))

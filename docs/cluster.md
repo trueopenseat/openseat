@@ -416,7 +416,11 @@ a member that went silent.
 These parts of stage 5.2 are not built yet:
 
 *   several nodes serving one database at one time;
-*   moving a lost run to another node;
+*   moving a lost run to another node, and a start that takes back
+    the runs of its node's earlier row. What is built: a space's limits
+    on runs hold across nodes, and a run is ended and its output
+    written only by the node that holds it (see
+    [jobs.md](./jobs.md#the-operators-limits));
 *   placing instances among nodes, and a browser's session on another
     node ([`node.session_elsewhere`](./troubleshooting.md#nodesession_elsewhere));
 *   the trees of builds, runs and instances through the guarded calls

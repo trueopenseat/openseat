@@ -614,6 +614,7 @@ pub const TABLES: &[TableSpec] = &[
             col("params", Text, false),
             col("params_given", Flag, false),
             col("variant", Text, true),
+            col("has_deadline", Flag, false),
         ],
     },
     TableSpec {

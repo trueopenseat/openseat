@@ -395,6 +395,12 @@ cases! {
         conformance::runs::an_activation_refreshes_and_keeps_a_removed_variant,
     schedules_the_row_follows_the_settings => conformance::schedules::the_row_follows_the_settings,
     schedules_a_firing_moves_the_mark_once => conformance::schedules::a_firing_moves_the_mark_once,
+    schedules_a_firing_passes_the_gate => conformance::schedules::a_firing_passes_the_gate,
+    runs_a_request_passes_the_gate => conformance::runs::a_request_passes_the_gate,
+    runs_a_waiting_run_is_taken_once => conformance::runs::a_waiting_run_is_taken_once,
+    runs_a_run_is_ended_by_its_holder_only => conformance::runs::a_run_is_ended_by_its_holder_only,
+    runs_an_output_is_written_by_its_runs_holder_only =>
+        conformance::runs::an_output_is_written_by_its_runs_holder_only,
     schedules_a_look_reads_only_the_schedules_that_are_due =>
         conformance::schedules::a_look_reads_only_the_schedules_that_are_due,
     schedules_each_variant_has_a_schedule_of_its_own =>
@@ -537,6 +543,8 @@ cases! {
     races_a_delete_and_a_deployment_at_once =>
         conformance::races::a_delete_and_a_deployment_at_once,
     races_mail_settings_written_at_once => conformance::races::mail_settings_written_at_once,
+    races_the_gate_of_a_space_s_runs_holds_among_many =>
+        conformance::races::the_gate_of_a_space_s_runs_holds_among_many,
     races_an_activation_and_a_publication_at_once =>
         conformance::races::an_activation_and_a_publication_at_once,
     races_one_rebuild_of_many_started_at_once =>
@@ -571,6 +579,36 @@ const FAIL_SPACES: &str = "CREATE TABLE fail_spaces (space_id text PRIMARY KEY);
     END $$;
     CREATE TRIGGER fail_purge BEFORE DELETE ON variants_gone
         FOR EACH ROW EXECUTE FUNCTION fail_purge();";
+
+/// [5.2d1, C102] The take of a run reads the holder of its space, under
+/// the placement row's lock. The rows that the gate's lock made go with
+/// their spaces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_space_s_run_is_taken_by_its_holder() {
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    let mut admin = case.admin().await;
+    conformance::runs::a_held_space_s_run_is_taken_by_its_holder(
+        &store,
+        async |space: openseat_types::id::SpaceId, holder: &str| {
+            sqlx::query(
+                "INSERT INTO space_placement (space_id, revision, wanted, minimum, holder)
+                 VALUES ($1, 1, 0, 0, $2)",
+            )
+            .bind(space.to_string())
+            .bind(holder)
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        },
+    )
+    .await;
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM space_placement")
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(left, 0, "the placement row went with its space");
+}
 
 /// B2-1 of the review of 5.1-B2: the purge commits space by space; a
 /// space that fails after another was purged does not lose what that one
@@ -817,6 +855,28 @@ fn migration_21_is_sqlite_s_translated() {
     assert!(postgres.iter().all(|s| !s.contains("STRICT")));
 }
 
+/// Migration 22 adds one flag: `INTEGER ... DEFAULT 0` on SQLite is
+/// `boolean ... DEFAULT false` here, as every flag of the baseline.
+#[test]
+fn migration_22_is_sqlite_s_translated() {
+    let sqlite = statements(include_str!("../migrations/sqlite/0022_run_holder.sql"));
+    let postgres = statements(include_str!("../migrations/postgres/0022_run_holder.sql"));
+    assert_eq!(
+        sqlite,
+        ["ALTER TABLE runs ADD COLUMN has_deadline INTEGER NOT NULL DEFAULT 0"]
+    );
+    let want: Vec<String> = sqlite
+        .iter()
+        .map(|s| {
+            s.replace(
+                "INTEGER NOT NULL DEFAULT 0",
+                "boolean NOT NULL DEFAULT false",
+            )
+        })
+        .collect();
+    assert_eq!(postgres, want);
+}
+
 #[test]
 fn migration_19_is_sqlite_s_translated() {
     let sqlite = statements(include_str!("../migrations/sqlite/0019_remains.sql"));
@@ -841,7 +901,9 @@ fn migration_18_is_sqlite_s_translated() {
 
 /// Undoes migrations 21 and 20 on Postgres: the members' tables of 5.2a1
 /// first, then the installation's id.
-const UNDO_20: &str = "DROP TABLE space_placement;
+const UNDO_20: &str = "ALTER TABLE runs DROP COLUMN has_deadline;
+    DELETE FROM schema_migrations WHERE number = 22;
+    DROP TABLE space_placement;
     DROP TABLE node_beats;
     DROP TABLE nodes;
     DELETE FROM schema_migrations WHERE number = 21;
@@ -851,7 +913,9 @@ const UNDO_20: &str = "DROP TABLE space_placement;
 /// Undoes migrations 21, 20, 19 and 18 on Postgres, as `UNDO_20`,
 /// `UNDO_19` and `UNDO_18` of the SQLite tests do there: what the
 /// baseline at 17 had is left.
-const UNDO_18: &str = "DROP TABLE space_placement;
+const UNDO_18: &str = "ALTER TABLE runs DROP COLUMN has_deadline;
+    DELETE FROM schema_migrations WHERE number = 22;
+    DROP TABLE space_placement;
     DROP TABLE node_beats;
     DROP TABLE nodes;
     DELETE FROM schema_migrations WHERE number = 21;
@@ -902,7 +966,7 @@ async fn a_populated_database_at_17_takes_migration_18() {
             .fetch_all(&mut conn)
             .await
             .unwrap();
-    assert_eq!(applied, [17, 18, 19, 20, 21]);
+    assert_eq!(applied, [17, 18, 19, 20, 21, 22]);
     assert_eq!(
         store.space(space.id).await.unwrap().unwrap().name,
         space.name
@@ -1515,6 +1579,7 @@ const WRITE_METHODS: &[&str] = &[
     "reseal_connection",
     "put_mail_settings",
     "end_run",
+    "end_run_as",
     "enqueue_follow_mail",
     "mark_mail_done",
     "delete_mail",
@@ -1526,8 +1591,13 @@ const WRITE_METHODS: &[&str] = &[
     "update_run",
     "prune_runs",
     "set_deployment_run",
+    "request_run",
+    "take_run",
+    "move_run",
     "insert_output",
+    "insert_output_as",
     "publish_output",
+    "publish_output_as",
     "activate_job_version",
     "activate_job_version_with",
     "delete_output",
@@ -1537,6 +1607,7 @@ const WRITE_METHODS: &[&str] = &[
     "set_schedule_next",
     "set_schedule_paused",
     "fire_schedule",
+    "fire_run",
     "reset_schedule_mark",
     "purge_gone_variants",
     "sync_backends",

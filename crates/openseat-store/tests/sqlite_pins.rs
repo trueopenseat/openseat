@@ -118,6 +118,11 @@ const PINS: &[(&str, usize, &str)] = &[
         "22f4d3a81a6588db0c809d42eb642035098279e4348a13a57da405d994155cca",
     ),
     (
+        "migrations/sqlite/0022_run_holder.sql",
+        0,
+        "9f9a087323ffbaf9838a208a5ab23505ef5faed75aebe2ca910027a968557a54",
+    ),
+    (
         "src/sqlite/accounts.rs",
         57,
         "bd3f8099d03527a1f35a503b1636f84f8fca00a0548008f373a28e6ae3fcaa9e",
@@ -190,7 +195,7 @@ const PINS: &[(&str, usize, &str)] = &[
     (
         "src/sqlite/mail.rs",
         22,
-        "25a19381163f48dc814dffe162b0ed67c6f186348bfd7872a0b1a9dd200137b6",
+        "466c2efce2571ab91219c099ca41d63287d10f4c5be62cb9068616468fca6505",
     ),
     (
         "src/sqlite/members.rs",
@@ -219,8 +224,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/runs.rs",
-        37,
-        "dc6070fd24ab46d0e80c364295c8adfbb51afd6108637cc1285b0e03a38e7f9f",
+        47,
+        "ae90699aa335c6779d08667da6b6fb20b4d3e0b2929a571460731630e4263c5e",
     ),
     (
         "src/sqlite/safeguards.rs",
@@ -234,8 +239,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/schedules.rs",
-        13,
-        "0cd49c53136a746afd63db9195bf9388e231a2c10b0d7992c0d20d0dd75c96a3",
+        14,
+        "9179392e372bd9585eb4fd90b4f7b13817b58f0d7003cc9763c6d839f827cb5d",
     ),
     (
         "src/sqlite/schema.rs",
@@ -249,8 +254,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/spaces.rs",
-        79,
-        "3776af8234ec4304e3050c6ca5152fda8cd19fb9ccebaf527981b68339ca9cee",
+        81,
+        "ef24939a46f8e390af8ca70adc654739dc334a8cdfcea203dadf5593085ee11c",
     ),
     (
         "src/sqlite/variants.rs",

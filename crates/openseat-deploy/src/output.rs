@@ -11,7 +11,7 @@ use crate::util::{internal, io_error, remove_tree};
 use crate::{Deployer, locked};
 use openseat_store::model::{Millis, Output, Run, SpaceKind};
 use openseat_store::repo::{Store, StoreError};
-use openseat_types::error::{ErrorCode, Result};
+use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{OutputId, RunId, SpaceId};
 use openseat_types::plan::is_plain_relative;
 use openseat_types::ports::{OutputDir, OutputLocator, StaticContent};
@@ -316,8 +316,20 @@ impl<S: Store + 'static> Deployer<S> {
             superseded_at: None,
             variant: run.variant.clone(),
         };
-        match inner.store.insert_output(&output).await {
-            Ok(()) => Ok(Ok(output)),
+        // Written as the run's holder (stage 5, C124(4)): a Hub that no
+        // longer holds the run records nothing. The tree stays in its
+        // place; the sweep of outputs removes what no record names once
+        // the run is over.
+        match inner.store.insert_output_as(&output, &self.holder()).await {
+            Ok(true) => Ok(Ok(output)),
+            Ok(false) => Err(Error::new(
+                ErrorCode::ConflictRevision,
+                format!(
+                    "the output of run `{}` was not recorded: this Hub does not hold the run \
+                     any more",
+                    run.id
+                ),
+            )),
             // Stored by the attempt that was cut off.
             Err(StoreError::Conflict) => match inner.store.output(id).await? {
                 Some(stored) => Ok(Ok(stored)),
@@ -339,7 +351,13 @@ impl<S: Store + 'static> Deployer<S> {
         let inner = &self.inner;
         let mut tries = 0;
         let published = loop {
-            match inner.store.publish_output(output.id, self.now()).await {
+            // As the run's holder (C83): the output of a run that was
+            // lost or moved is not made current by the member before.
+            match inner
+                .store
+                .publish_output_as(output.id, &self.holder(), self.now())
+                .await
+            {
                 Ok(published) => break published,
                 // The outcome is unknown (C41): published if the space
                 // now serves this output, or served it and a later one

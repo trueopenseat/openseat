@@ -312,6 +312,13 @@ impl<S> Deployer<S> {
         if *now != node {
             let before = std::mem::replace(&mut *now, node);
             locked(&self.inner.earlier).push(before);
+            // The tasks that carry runs for the member before stop
+            // (C124(9)): their handle is that member's, and writes
+            // nothing more.
+            self.inner
+                .jobs
+                .generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 

@@ -10175,3 +10175,54 @@ only change of behaviour is the refusal below.
   instance's line read through another node, which need a service on a
   chosen node (5.2c); `/serving` (5.2e1); the line on a real NFS mount,
   run by hand.
+
+### Stage 5, piece 5.2d1, round a: the gate of a space's runs, and a run's holder (C124)
+
+The first of two rounds of piece 5.2d1. With one member, and on
+SQLite, every answer is the one of before: `tests/jobs.rs` passes
+unchanged.
+
+- Migration 22, `0022_run_holder.sql`, on both databases: the column
+  `has_deadline` of `runs`, false for every run there is. A take of a
+  run writes it; nothing reads it yet (round b does).
+- The store decides a request for a run, in one transaction under the
+  guard of the space's placement row. New methods, each on both
+  databases, with their kinds, conformance cases and pins:
+  `request_run` (the answers of `skip`, `queue` and `allow`, and the
+  queue's bound), `fire_run` (the same gate for a schedule's firing,
+  asked before the firing is written), `take_run` (a waiting run
+  becomes `running` and names the member that took it, if the space
+  has room and is not held by another member), `move_run`,
+  `end_run_as`, `insert_output_as` and `publish_output_as` (written
+  only while the run's row names the member that writes).
+- A space's row of `space_placement` is deleted with the space.
+- The deployer asks the store: `enqueue_run_with` through
+  `request_run` or `fire_run`; the scheduler takes a waiting run with
+  `take_run`, so `limits.runs_per_space` and `skip` hold across
+  members. `limits.concurrent_runs` counts the runs of this process: it
+  is a limit of each node.
+- The end of a running run, its mail rows, its retry, its output's
+  record and the publication are written as the run's holder. A
+  member that is no longer the holder writes nothing, logs a warning
+  and leaves the output's tree where it is.
+- A run's watcher belongs to the member that started it: its work is
+  pinned to that member's fence, and after a rejoin in the same
+  process the watcher of the earlier member stops and commits nothing
+  (C116(8)).
+- A start that resumes the runs of its node's earlier rows moves each
+  to its new member (`move_run`) before it watches it.
+- `wait_run` reads the database for a run that another member watches,
+  and `cancel_run` stops the unit only where the run is this
+  process's.
+- Not in this round (round b): the take-back of a member's runs after
+  a rejoin in the same process (`take_back_member` still moves
+  nothing, so such a run stays `running` under its earlier member
+  until the Hub starts again), the runs of a member that is gone, and
+  the sweep for each member.
+- Tests: the store's conformance cases of the gate, the take, the
+  holder's writes and a held space, and a race of many members, on
+  both databases; three races on the placement row on PostgreSQL; the
+  deployer's `tests/cluster_runs.rs` (two deployers on one database);
+  the Hub's `tests/cluster_runs.rs` (line H1: thirty requests across
+  three nodes that run one run each at a time, so that only the
+  space's limit keeps them at two), which the `cluster` job runs.
