@@ -697,7 +697,7 @@ impl<S: Store + 'static> Deployer<S> {
             finished_at: None,
             instance_id: None,
             time_limit: None,
-            node_id: self.inner.config.node_id.clone(),
+            node_id: self.node_id(),
             scheduled_for: None,
             // The defaults; a request that gives values replaces them.
             params: (!version.params.is_empty())
@@ -1300,8 +1300,14 @@ impl<S: Store + 'static> Deployer<S> {
         let inner = &self.inner;
         let mut report = ResumeReport::default();
         let mut of_deployments = Vec::new();
+        // Among several nodes, the runs of another member that is not
+        // ended are that member's, and those of an ended member of
+        // another name are the janitor's (stage 5, C116(2)): this node
+        // cannot see how they ended. The succession has moved the runs of
+        // the member this node succeeded to its own id.
+        let earlier = self.earlier_work().await?;
         for run in inner.store.list_unfinished_runs().await? {
-            if locked(&inner.jobs.watched).contains(&run.id) {
+            if locked(&inner.jobs.watched).contains(&run.id) || !earlier.takes(&run.node_id) {
                 continue;
             }
             let _ = self.track(run.id);
@@ -1994,6 +2000,14 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// Starts the task that carries one run to its end.
+    ///
+    /// The task follows the member's handle: after a rejoin it ends a run
+    /// whose row names the earlier member through the new member's
+    /// handle. No other member can have taken such a run yet, so nothing
+    /// goes wrong by it. Piece 5.2d1, with which a run can be lost to
+    /// another member, pins the task's handle here, at its spawn, so that
+    /// a run is never written by a member that its row does not name
+    /// (C116(8)).
     fn watch(&self, run: Run, reservation: RunReservation, fresh: bool) {
         locked(&self.inner.jobs.watched).insert(run.id);
         let _ = self.track(run.id);
@@ -2701,7 +2715,10 @@ impl<S: Store + 'static> Deployer<S> {
                 }
                 (_, finished) => {
                     let tree = finished.map(|f| f.output).unwrap_or(OutputTree::None);
-                    self.ending_of(&run, &context, &status, keep, tree).await
+                    // A Hub that let go of its runs while the output's
+                    // record was refused records nothing: the next Hub
+                    // finds the stored tree and records it (C157(2)).
+                    self.ending_of(&run, &context, &status, keep, tree).await?
                 }
             }
         };
@@ -2772,6 +2789,50 @@ impl<S: Store + 'static> Deployer<S> {
             wait = wait.saturating_mul(2).min(FINISH_WAIT);
             if inner.jobs.released() {
                 return Kept::Released;
+            }
+        }
+    }
+
+    /// Stores the output of a kept run (C157(2)). An error of the database
+    /// that says it cannot be reached says nothing about the output: the
+    /// tree stays where it was moved, and the record is asked again, twice
+    /// as long after each try, up to [`FINISH_WAIT`], as [`finish_kept`]
+    /// asks the backend again. Any other answer is the store's last word.
+    /// A Hub that let go of its runs records nothing, and the next Hub's
+    /// repeat finds the stored tree; a run cancelled meanwhile gives its
+    /// output up, which the sweep of outputs removes.
+    ///
+    /// [`finish_kept`]: Deployer::finish_kept
+    async fn store_kept(
+        &self,
+        run: &Run,
+        accepted: Option<(&std::path::Path, u64, u64)>,
+        declared: Option<&str>,
+    ) -> Stored {
+        let inner = &self.inner;
+        let mut wait = inner.config.runs.poll;
+        loop {
+            match self.store_output(run, accepted, declared).await {
+                Err(error) if error.code == ErrorCode::StorageDatabaseUnavailable => {
+                    tracing::warn!(
+                        run = %run.id,
+                        "the record of the run's output could not be stored yet; the output \
+                         is kept and its record is asked again: {}",
+                        error.message
+                    );
+                }
+                stored => return Stored::Done(stored),
+            }
+            if inner.jobs.released() {
+                return Stored::Released;
+            }
+            if self.is_cancelled(run.id).await {
+                return Stored::Cancelled;
+            }
+            inner.clock.sleep(wait).await;
+            wait = wait.saturating_mul(2).min(FINISH_WAIT);
+            if inner.jobs.released() {
+                return Stored::Released;
             }
         }
     }
@@ -3124,6 +3185,8 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// How a run that was not cancelled ended, from what the backend
     /// reports, and its output if it has one that can be published.
+    /// `None` when the Hub let go of its runs while the output's record
+    /// was being stored: nothing is recorded (C157(2)).
     async fn ending_of(
         &self,
         run: &Run,
@@ -3131,8 +3194,8 @@ impl<S: Store + 'static> Deployer<S> {
         status: &RunStatus,
         keep: bool,
         tree: OutputTree,
-    ) -> (Ending, Option<Output>) {
-        match status {
+    ) -> Option<(Ending, Option<Output>)> {
+        Some(match status {
             RunStatus::Running => unreachable!("a run is ended only when it is not running"),
             RunStatus::Lost => (
                 Ending::failed(
@@ -3248,27 +3311,27 @@ impl<S: Store + 'static> Deployer<S> {
                                 Some((path.as_path(), *size, *files))
                             }
                             OutputTree::Refused { reason } => {
-                                return (
+                                return Some((
                                     with_code(Ending::failed(
                                         ErrorCode::RunOutputRefused,
                                         format!("the run's output was refused: {reason}"),
                                     )),
                                     None,
-                                );
+                                ));
                             }
                             OutputTree::TooLarge { reason } => {
-                                return (
+                                return Some((
                                     with_code(Ending::failed(
                                         ErrorCode::RunOutputTooLarge,
                                         format!("the run's output was refused: {reason}"),
                                     )),
                                     None,
-                                );
+                                ));
                             }
                             // Not the run's fault, and not helped by running
                             // it again at once: it is not retried.
                             OutputTree::NoSpace { reason } => {
-                                return (
+                                return Some((
                                     with_code(Ending::failed(
                                         ErrorCode::StorageNoSpace,
                                         format!(
@@ -3277,7 +3340,7 @@ impl<S: Store + 'static> Deployer<S> {
                                         ),
                                     )),
                                     None,
-                                );
+                                ));
                             }
                             OutputTree::None => None,
                         };
@@ -3286,7 +3349,20 @@ impl<S: Store + 'static> Deployer<S> {
                             .outputs
                             .as_ref()
                             .and_then(|outputs| outputs.index.as_deref());
-                        match self.store_output(run, accepted, declared).await {
+                        let stored = match self.store_kept(run, accepted, declared).await {
+                            Stored::Done(stored) => stored,
+                            Stored::Released => return None,
+                            Stored::Cancelled => {
+                                return Some((
+                                    with_code(Ending::failed(
+                                        ErrorCode::RunCancelled,
+                                        "the run was cancelled",
+                                    )),
+                                    None,
+                                ));
+                            }
+                        };
+                        match stored {
                             Ok(Ok(output)) => (
                                 Ending {
                                     state: RunState::Succeeded,
@@ -3319,7 +3395,7 @@ impl<S: Store + 'static> Deployer<S> {
                     }
                 }
             }
-        }
+        })
     }
 
     /// Stores how a run ended. Returns the stored row, or `None` if the
@@ -3770,6 +3846,15 @@ pub(crate) struct RenderOf<'a> {
     pub log: &'a DeployLog,
     /// Becomes true when the deployment is cancelled.
     pub cancel: &'a watch::Receiver<bool>,
+}
+
+/// How [`Deployer::store_kept`] ended.
+enum Stored {
+    Done(Result<std::result::Result<Output, NotPublishable>>),
+    /// The Hub let go of its runs: nothing is recorded.
+    Released,
+    /// The run was cancelled meanwhile: its output is given up.
+    Cancelled,
 }
 
 /// How [`Deployer::finish_kept`] ended.

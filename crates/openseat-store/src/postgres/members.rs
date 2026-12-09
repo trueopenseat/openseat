@@ -24,6 +24,7 @@ use crate::model::{
     Beat, Beaten, EndedWhy, GoneReport, HostMark, JoinRefused, JoinRule, Joined, LeaseHeld, Member,
     MemberActivated, MemberState, Millis, NewMember, NodeId, Release,
 };
+use crate::model::{DeploymentState, EndedDeployment};
 use crate::repo::{MemberRepo, StoreError, StoreResult};
 use openseat_types::id::EventId;
 use openseat_types::{ErrorCode, Fault};
@@ -155,8 +156,14 @@ const MOVE_RUNNING_RUNS: &str = "UPDATE runs SET node_id = $2,
 /// member's lock last (C94); the succession, which goes on to other
 /// tables, must take them in that order too, or the two wait for each
 /// other.
+///
+/// `FOR NO KEY UPDATE`, which is what the change of `node_id` needs
+/// (C116(7)): `deployments.run_id` refers to these rows, and a
+/// deployment that records its run holds the deployment's row and then
+/// asks for the run's key to be shared. `FOR UPDATE` would refuse that,
+/// and the two would wait for each other.
 const LOCK_RUNNING_RUNS: &str = "SELECT id FROM runs
-    WHERE node_id = $1 AND state = 'running' ORDER BY id FOR UPDATE";
+    WHERE node_id = $1 AND state = 'running' ORDER BY id FOR NO KEY UPDATE";
 
 /// As [`LOCK_RUNNING_RUNS`], the unfinished deployments of the member
 /// `$1`. Also the first statement of `clean_member` (kind O), which ends
@@ -188,6 +195,12 @@ const FAIL_UNFINISHED: &str = "UPDATE deployments SET state = 'failed',
         revision = revision + 1
     FROM (SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS t) AS now
     WHERE node_id = $1 AND state NOT IN ('succeeded', 'failed', 'cancelled')";
+
+/// The unfinished deployments of the member `$1`, read before the join
+/// ends them (C120(3)). The join holds their rows and the member's lock.
+const DEPLOYMENTS_TO_END: &str = "SELECT id, state FROM deployments
+    WHERE node_id = $1 AND state NOT IN ('succeeded', 'failed', 'cancelled')
+    ORDER BY id";
 
 /// Whether an unfinished run or deployment names the member `$1`.
 const UNFINISHED_OF: &str = "SELECT 1 AS named
@@ -460,7 +473,16 @@ async fn end_deployments(tx: &mut Tx<'_>, node: &str) -> TxResult<u32> {
 }
 
 /// The transaction of `join_member`, in the order the trait gives.
-async fn join_in(tx: &mut Tx<'_>, new: &NewMember, rule: &JoinRule) -> TxResult<End<Joined>> {
+/// `ended` gets the deployments it ends (C120(3)); they are ended only if
+/// the transaction commits. A try that finds its own row, which an
+/// earlier try of the same call committed, leaves `ended` as that try
+/// filled it.
+async fn join_in(
+    tx: &mut Tx<'_>,
+    new: &NewMember,
+    rule: &JoinRule,
+    ended: &mut Vec<EndedDeployment>,
+) -> TxResult<End<Joined>> {
     let refused = |why: JoinRefused| Ok(End::Rollback(Joined::Refused(why)));
     tx.guard_schema().await?;
     // A join sent again after its answer was lost finds its own row.
@@ -474,6 +496,9 @@ async fn join_in(tx: &mut Tx<'_>, new: &NewMember, rule: &JoinRule) -> TxResult<
             Ok(End::Rollback(Joined::Member(Box::new(existing))))
         };
     }
+    // A try before this one that did not commit ended nothing. One that
+    // did commit is the row found above, and what it ended is kept.
+    ended.clear();
     // 1. A command has the database alone. One whose lease ran out has it
     // no longer, and cannot renew it from here on (C113(1)). The row is
     // locked and read once (C115(1)): valid refuses the join, anything
@@ -531,6 +556,14 @@ async fn join_in(tx: &mut Tx<'_>, new: &NewMember, rule: &JoinRule) -> TxResult<
                 .bind(new.id.as_str()),
         )
         .await?;
+        *ended = tx
+            .all(sql(DEPLOYMENTS_TO_END).bind(earlier.as_str()), |row| {
+                Ok(EndedDeployment {
+                    id: super::parsed(row, "id")?,
+                    was: word(row, "state", DeploymentState::parse)?,
+                })
+            })
+            .await?;
         end_deployments(tx, earlier.as_str()).await?;
     }
     // 4 and 5. The other members that are not ended: those of this name,
@@ -694,6 +727,27 @@ async fn clean_in(
     })))
 }
 
+impl PgStore {
+    /// The join, in the one transaction named `join_member`, with the
+    /// deployments it ended.
+    async fn join_ending(
+        &self,
+        member: &NewMember,
+        rule: &JoinRule,
+    ) -> StoreResult<(Joined, Vec<EndedDeployment>)> {
+        crate::repo::check_name(member.id.as_str())?;
+        crate::repo::check_name(&member.name)?;
+        let mut ended = Vec::new();
+        let joined = with_retry!(self, "join_member", |tx| {
+            join_in(tx, member, rule, &mut ended).await
+        })?;
+        if !matches!(joined, Joined::Member(_)) {
+            ended.clear();
+        }
+        Ok((joined, ended))
+    }
+}
+
 impl MemberRepo for PgStore {
     async fn members_named(&self, name: &str) -> StoreResult<Vec<(Member, Option<Beat>)>> {
         self.fetch_list(sql(MEMBERS_NAMED).bind(name), member_and_beat_from)
@@ -701,11 +755,15 @@ impl MemberRepo for PgStore {
     }
 
     async fn join_member(&self, member: &NewMember, rule: &JoinRule) -> StoreResult<Joined> {
-        crate::repo::check_name(member.id.as_str())?;
-        crate::repo::check_name(&member.name)?;
-        with_retry!(self, "join_member", |tx| {
-            join_in(tx, member, rule).await
-        })
+        Ok(self.join_ending(member, rule).await?.0)
+    }
+
+    async fn join_member_ending(
+        &self,
+        member: &NewMember,
+        rule: &JoinRule,
+    ) -> StoreResult<(Joined, Vec<EndedDeployment>)> {
+        self.join_ending(member, rule).await
     }
 
     async fn activate_member(&self, id: &NodeId) -> StoreResult<MemberActivated> {
@@ -864,6 +922,8 @@ pub struct PgMemberHold {
     /// When the last heartbeat that succeeded was sent, on
     /// [`lease_clock`], in ms.
     beat_sent_at: AtomicU64,
+    /// The deployments the join ended (C120(3)).
+    ended: Vec<EndedDeployment>,
 }
 
 fn millis(at: Duration) -> u64 {
@@ -912,9 +972,9 @@ impl PgStore {
         // new member's first heartbeat is the row the join inserts.
         let sent = lease_clock();
         let sent_ms = base.clock_ms();
-        let member = match base.join_member(member, rule).await? {
-            Joined::Member(member) => *member,
-            Joined::Refused(why) => return Ok(Err(why)),
+        let (member, ended) = match base.join_member_ending(member, rule).await? {
+            (Joined::Member(member), ended) => (*member, ended),
+            (Joined::Refused(why), _) => return Ok(Err(why)),
         };
         let conn = base.lease_connection().await?;
         let key = member_key(&base.inner.schema, member.id.as_str());
@@ -937,6 +997,7 @@ impl PgStore {
             fence,
             id: member.id.clone(),
             beat_sent_at: AtomicU64::new(millis(sent)),
+            ended,
         };
         Ok(Ok((member, hold)))
     }
@@ -958,6 +1019,12 @@ impl PgStore {
 impl PgMemberHold {
     pub fn id(&self) -> &NodeId {
         &self.id
+    }
+
+    /// The deployments that the join of this member ended with the
+    /// member it succeeded (C120(3)).
+    pub fn ended_deployments(&self) -> &[EndedDeployment] {
+        &self.ended
     }
 
     /// The handle as this member: its writes are fenced by the member's

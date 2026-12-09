@@ -1150,16 +1150,24 @@ the output against `limits.output_size` and `limits.output_files`, the
 working copy against the bundle's limits (`limits.bundle_size`,
 `limits.bundle_files`) and the output's together. Past either, it ends
 the workload (`TERM`, then `KILL` 5 seconds later, as at the time limit),
-says which tree in the run's log, and exits with its own status (251).
-The run is then recorded `run.output_too_large`, the limit's own reason,
-not a failure of the content. A workload that exits with 251 itself is
-read the same way: the Hub cannot tell the two apart. The measurement
+says which tree in the run's log, exits with its own status (251), and
+writes in its exit record whether the limit ended the workload. The run
+is then recorded `run.output_too_large`, the limit's own reason, not a
+failure of the content. A workload can exit with 251 by itself: where
+the Hub reads the exit record and it says that the limit did not end the
+workload, the run fails with exit code 251 (`run.failed`). Where the Hub
+cannot read the record (on a real host it usually cannot, see "The end"
+below), or the record was written by a shim of an earlier release, the
+status decides, and a workload's own 251 is still read as the limit. The
+measurement
 stops counting once a limit is passed, and a tree deeper than 128
 levels, or with a directory the shim cannot read (the workload took the
 permission away), is over its limit too. A build's scratch tree is
 watched the same way while each step runs, against 16 GiB and 2,000,000
 entries (no key of the configuration sets these); a step ended so fails
-the build, naming the limit.
+the build. A build step has no exit record that the Hub reads, so the
+message names status 251 and both readings; the build's log has the
+shim's line when the limit ended the step.
 
 **A watch is not a bound.** Between two measurements a run can write far
 more than its limit, as fast as the disk takes it; and on the `systemd`
@@ -1227,7 +1235,9 @@ runs' trees, is probed again too.
     reading blames the limit, not the content. Where Podman's times
     cannot be read, the limit is never believed and the status decides.
     One the Hub stopped is `stopped`. Status 251 is the watch of the
-    run's trees (above): `run.output_too_large`. Status 0 is a success. `oom_killed`, `timed_out` and
+    run's trees (above): `run.output_too_large`, unless the exit record
+    is read and says that the limit did not end the run; then it is a
+    failure with 251. Status 0 is a success. `oom_killed`, `timed_out` and
     `stopped` carry no exit status, as on the `systemd` kind. The end is
     written into the note before it is answered, and the same answer is
     given from then on.
@@ -1457,7 +1467,12 @@ read and that nothing was started; the path and the reason are in the
 Hub's log (C148(4)). The removal of a space, and the look whether its
 data is empty that a deletion makes, are refused in the same words,
 without a path (C149(6)); the steps of a move, which the operator asks
-for, name the note's path. These refusals, and a keep tag that
+for, name the note's path. Three errors of a move's steps can become a
+deployment's failure, which the owner reads, and name no path: a look
+at the space's data while its neutral form is there, a note that does
+not fit what is there, and a neutral form beside data here that no note
+explains. They name the space and the state, and the Hub's log names
+the paths (C157(1)). These refusals, and a keep tag that
 cannot be added (C141(1)), come before anything is made, and say so
 (C147(1)): the Hub tries such a run again under the job's `retries`,
 with one attempt used and no unit of unknown state, and a refused start of an instance does

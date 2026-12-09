@@ -532,9 +532,54 @@ impl EventLog {
     }
 }
 
+/// Makes the node of [`config`] a member of the database, as a Hub's
+/// start does (stage 5, piece 5.2a2): the leases are held by members.
+pub async fn join_node(store: &openseat_store::HubStore) {
+    join_member_as(store, &config().node_id, "node-1", true).await;
+}
+
+/// Makes `id` a member of the name `name`, `active`. With `alone`, by
+/// the rule of a build that admits one member.
+pub async fn join_member_as(store: &openseat_store::HubStore, id: &str, name: &str, alone: bool) {
+    use openseat_store::model::{HostMark, JoinRule, Joined, NewMember, NodeId, Release};
+    use openseat_store::repo::MemberRepo;
+    let id = NodeId(id.to_owned());
+    let joined = store
+        .join_member(
+            &NewMember {
+                id: id.clone(),
+                name: name.to_owned(),
+                release: Release {
+                    text: "test".to_owned(),
+                    serial: openseat_types::release::SERIAL,
+                },
+                platform: "test".to_owned(),
+                fingerprints: BTreeMap::new(),
+                host: HostMark {
+                    boot_id: "test".to_owned(),
+                    lock_dev: 0,
+                    lock_ino: 0,
+                    pid: std::process::id(),
+                    process_started: 0,
+                },
+                proof: "test".to_owned(),
+            },
+            &JoinRule {
+                node_timeout: Duration::from_secs(30),
+                alone,
+                succeeds: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(joined, Joined::Member(_)), "{joined:?}");
+    store.activate_member(&id).await.unwrap();
+}
+
 pub fn config() -> DeployConfig {
     DeployConfig {
         node_id: "node-1".into(),
+        one_member: true,
         bundle_limits: BundleLimits {
             archive_bytes: 4 << 20,
             expanded_bytes: 16 << 20,
@@ -726,7 +771,9 @@ impl Hub {
         std::fs::create_dir_all(layout.data_dir()).unwrap();
         let clock = FakeClock::new();
         let at = Arc::new(StoreAt::new(&layout.database()).await);
-        let store = Arc::new(Faulty::new(at.open(clock.wall_ms()).await.unwrap()));
+        let opened = at.open(clock.wall_ms()).await.unwrap();
+        join_node(&opened).await;
+        let store = Arc::new(Faulty::new(opened));
         let user = User {
             id: UserId::new(),
             created_at: clock.wall_ms(),
@@ -1196,9 +1243,31 @@ impl Hub {
         panic!("the deployment did not end");
     }
 
+    /// Waits until the deployment is in `state` and has begun its phase.
+    /// The state is stored first, and the phase's `started` event is
+    /// written to the deployment's log after it: a test that acts between
+    /// the two (a second Hub that ends the deployment, a cancellation) had
+    /// that event written after its own, and a log whose last event is
+    /// not the result names no phase.
     pub async fn until_state(&self, id: DeploymentId, state: DeploymentState) {
+        use openseat_types::api::Phase;
+        use openseat_types::api::deployments::PhaseStatus;
+        let phase = match state {
+            DeploymentState::Converting => Some(Phase::Convert),
+            DeploymentState::Planning => Some(Phase::Plan),
+            DeploymentState::Restoring => Some(Phase::Restore),
+            DeploymentState::Starting => Some(Phase::Start),
+            DeploymentState::Activating => Some(Phase::Activate),
+            _ => None,
+        };
         self.until("the deployment's state", || async {
             self.deployment(id).await.state == state
+                && phase.is_none_or(|phase| {
+                    self.deployer.logs().read(id, 0).iter().any(|record| {
+                        matches!(&record.event, DeploymentLogEvent::Phase(event)
+                            if event.name == phase && event.status == PhaseStatus::Started)
+                    })
+                })
         })
         .await;
     }

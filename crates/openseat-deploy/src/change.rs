@@ -229,7 +229,9 @@ impl<S: Store + 'static> Deployer<S> {
             let id = row.id;
             let worker = {
                 let deployer = deployer.clone();
-                tokio::spawn(async move { deployer.run_change(row, work).await })
+                tokio::spawn(openseat_store::pin_task(async move {
+                    deployer.run_change(row, work).await
+                }))
             };
             if worker.await.is_err() {
                 // The task broke off; the change must still end.

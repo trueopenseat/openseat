@@ -336,8 +336,65 @@ pub fn missing_controllers() -> Vec<&'static str> {
         .collect()
 }
 
+/// The directory that `scripts/host-tests.sh` makes for the member's lock
+/// of the host tests, on the machine's `/run`, and removes when it ends.
+pub const HOST_LOCK_DIR: &str = "/run/openseat-test-lock";
+
+/// Whether the file system at `path` keeps its files in memory (`tmpfs`
+/// or `ramfs`), as `openseat-hub check` asks of the runtime directory.
+fn in_memory(path: &Path) -> bool {
+    const TMPFS: i64 = 0x0102_1994;
+    const RAMFS: i64 = 0x8584_58f6_u32 as i64;
+    rustix::fs::statfs(path).is_ok_and(|found| {
+        // The field's type differs between platforms.
+        #[allow(clippy::useless_conversion)]
+        let kind = i64::from(found.f_type);
+        kind == TMPFS || kind == RAMFS
+    })
+}
+
+/// The directory of the member's lock (C93) for a Hub on the machine of
+/// the tests, named with `node.runtime_dir` (C116(3)). It is in memory,
+/// as `openseat-hub check` requires of a runtime directory: a directory
+/// on a disk is a PROBLEM there, and `check` then ends with 1. It is not
+/// the machine's `/run/openseat`, the backend's runtime directory, where
+/// no test makes or locks anything.
+///
+/// It is [`HOST_LOCK_DIR`] where `scripts/host-tests.sh` made that for
+/// this user; else one of this user's own on `/dev/shm`, or on `/run`
+/// for root. The Hubs of a test program follow each other there as they
+/// did in `/run/openseat`: one at a time. Panics, saying what is
+/// missing, where none of these is in memory.
+pub fn test_lock_dir() -> PathBuf {
+    let uid = rustix::process::geteuid().as_raw();
+    let made = Path::new(HOST_LOCK_DIR);
+    if std::fs::metadata(made).is_ok_and(|meta| meta.is_dir() && meta.uid() == uid)
+        && in_memory(made)
+    {
+        return made.to_owned();
+    }
+    let bases: &[&str] = if uid == 0 {
+        &["/run", "/dev/shm"]
+    } else {
+        &["/dev/shm"]
+    };
+    for base in bases {
+        let dir = Path::new(base).join(format!("openseat-test-lock-{uid}"));
+        if in_memory(Path::new(base)) && std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
+    panic!(
+        "the host tests need a directory in memory (tmpfs) for the member's lock, and found \
+         none: {HOST_LOCK_DIR} is not a directory of user id {uid} on a tmpfs \
+         (`scripts/host-tests.sh` makes it), and no directory can be made on a tmpfs at {}",
+        bases.join(" or ")
+    );
+}
+
 /// The configuration of a Hub on the systemd backend: the helper's
-/// directories, and the protections `require` names.
+/// directories, the protections `require` names, and the member's lock
+/// in [`test_lock_dir`].
 pub fn hub_config(host: &HubConfig, port: u16, require: Option<&[&str]>) -> String {
     hub_config_with(
         host,
@@ -394,6 +451,7 @@ pub fn hub_config_with(
          data_dir = \"{}\"\nkeys_dir = \"{}\"\nallow_insecure_cookies = true\n\n\
          [content]\n{content}\n\
          [isolation]\nuid_range = [{}, {}]\n{require}\n\
+         [node]\nruntime_dir = \"{}\"\n\n\
          [tools]\nuv = \"{}\"\nrenv_version = \"{}\"\n\n\
          [repositories]\n{repository}r_platform = \"{}\"\nallowed_hosts = [{}]\n\n\
          [[interpreters.python]]\nversion = \"{}\"\npath = \"{}\"\n{r}\n\
@@ -403,6 +461,7 @@ pub fn hub_config_with(
         host.server.keys_dir.display(),
         host.isolation.uid_range[0],
         host.isolation.uid_range[1],
+        test_lock_dir().display(),
         host.tools.uv.display(),
         host.tools.renv_version,
         repositories.r_platform,

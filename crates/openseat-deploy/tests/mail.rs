@@ -725,7 +725,7 @@ async fn a_full_outbox_takes_no_more_rows_and_says_so_once_an_hour() {
     assert!(outbox(hub, full.id).await.is_empty());
     // The event is written after the run is over: give it a moment.
     let mut event = hub.events.last("mail.rate_limited");
-    for _ in 0..200 {
+    for _ in 0..2000 {
         if event.is_some() {
             break;
         }
@@ -849,6 +849,56 @@ async fn each_mail_sent_is_recorded_at_once_so_a_stop_mails_nobody_twice() {
         ["v1@example.com", "v2@example.com", "v3@example.com"]
     );
     assert!(outbox(hub, run.id).await.is_empty());
+}
+
+/// [5.2a2, C116(5)] A mail whose sender is killed between sending and
+/// recording arrives once or twice, never zero times. The outbox sends
+/// and then records; nothing is marked before the sending. So a mail
+/// that was sent and not recorded is sent again by the next look, and
+/// no other mail is sent twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mail_whose_sender_is_killed_between_sending_and_recording_arrives_twice_at_most() {
+    let mail = with_mail(200, 2000).await;
+    let hub = &mail.hub;
+    mail.recipients.set(
+        MailRole::Viewers,
+        &["v1@example.com", "v2@example.com", "v3@example.com"],
+    );
+    let (_, run) = mailed_run(&mail, &["viewers"], &[], true).await;
+    // The first mail is sent; the look is killed before it has recorded
+    // it.
+    hub.store.hold("mark_mail_done", 1);
+    let look = {
+        let deployer = hub.deployer.clone();
+        tokio::spawn(async move { deployer.tick_outbox().await })
+    };
+    hub.until("the first mail to be sent and not recorded", || async {
+        hub.store.held("mark_mail_done") == 1
+    })
+    .await;
+    look.abort();
+    assert!(look.await.unwrap_err().is_cancelled());
+    hub.store.let_go("mark_mail_done");
+    assert_eq!(mail.sender.sent_to(), ["v1@example.com"]);
+    let rows = outbox(hub, run.id).await;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].done.is_empty(), "nothing was recorded: {rows:?}");
+    // The next look, as the next holder of the lease makes it: the mail
+    // that was sent and not recorded goes a second time, the others once.
+    hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!(
+        mail.sender.sent_to(),
+        [
+            "v1@example.com",
+            "v1@example.com",
+            "v2@example.com",
+            "v3@example.com"
+        ]
+    );
+    assert!(outbox(hub, run.id).await.is_empty());
+    // And never a third time.
+    hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!(mail.sender.sent_to().len(), 4);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -412,22 +412,28 @@ impl<S: Store + 'static> Deployer<S> {
         }
         let deployer = self.clone();
         tokio::spawn(async move {
-            let mut held_since: Option<Millis> = None;
+            let mut held_since: Option<(openseat_store::model::LeaseHeld, Millis)> = None;
             loop {
                 if deployer.inner.jobs.released() {
                     return;
                 }
                 let now = deployer.now();
-                let fresh = held_since.is_some_and(|at| {
+                let fresh = held_since.as_ref().is_some_and(|(_, at)| {
                     (0..crate::scheduler::LEASE_RENEW_AFTER).contains(&(now - at))
                 });
                 if !fresh {
-                    held_since = deployer.hold_scheduler_lease().await.then_some(now);
+                    held_since = deployer
+                        .hold_scheduler_lease()
+                        .await
+                        .map(|lease| (lease, now));
                 }
-                if let Some(held) = held_since {
-                    // No mail is sent once the lease may have lapsed.
+                if let Some((lease, held)) = &held_since {
+                    // No mail is sent once the lease may have lapsed, and
+                    // every row is marked under the lease (C5).
                     let until = (now + LOOK_BUDGET).min(held + crate::scheduler::LEASE_TTL);
-                    if let Err(e) = deployer.tick_outbox_until(until).await {
+                    let looked =
+                        openseat_store::under_lease(lease, deployer.tick_outbox_until(until)).await;
+                    if let Err(e) = looked {
                         tracing::warn!("the outbox could not be looked at: {e}");
                     }
                 }

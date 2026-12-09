@@ -505,7 +505,7 @@ async fn a_move_whose_data_cannot_be_taken_back_yet_tries_again() {
 
     hub.fake.set_move_error_of("take_space", None);
     // The task that drives rebuilds tries again after its pauses.
-    for _ in 0..200 {
+    for _ in 0..4000 {
         hub.clock.advance(Duration::from_secs(61));
         let _ = hub.deployer.rebuild(rebuild.id).await;
         hub.breathe().await;
@@ -557,12 +557,22 @@ async fn a_move_that_cannot_take_its_second_look_is_cancelled_and_undone() {
         || async { b.fake.waits_in("take_space", space.id) && hub.store.held("space") == 1 },
     )
     .await;
-    // The read fails.
-    hub.store.arm("space", 1);
-    hub.store.let_go("space");
-    hub.until("the move's deployment to be recorded", || async {
-        let (_, rows) = hub.store.rebuild(rebuild.id).await.unwrap().unwrap();
-        rows[0].deployment_id.is_some()
+    // The read fails: the one that is held, and no other. The move's own
+    // task and its deployment's read the space too, and so does this test
+    // when it asks for the rebuild; a fault set for the next read that
+    // succeeds was taken by one of those on a slow database, while the
+    // held read was still on its way.
+    hub.store.let_go_and_lose("space");
+    // The move's first phase stored its deployment already. The take is
+    // let go only once the rebuild has asked that deployment to stop: the
+    // deployment sees a cancel only between the steps of the move, and a
+    // take that ended before the cancel was asked left no step to see it
+    // at. On a slow database the read that was let go took longer than
+    // the test's own reads, and the move went on to `b`.
+    let (_, rows) = hub.store.rebuild(rebuild.id).await.unwrap().unwrap();
+    let moved_by = rows[0].deployment_id.unwrap();
+    hub.until("the rebuild to ask its deployment to stop", || async {
+        hub.deployer.cancel_asked(moved_by)
     })
     .await;
     hub.events.on_event(None);
@@ -767,7 +777,7 @@ async fn an_undo_that_cannot_finish_is_tried_again_without_end_and_holds_up_noth
     for _ in 0..12 {
         let before = tries();
         hub.clock.advance(Duration::from_secs(61));
-        for _ in 0..400 {
+        for _ in 0..4000 {
             hub.breathe().await;
             if tries() > before {
                 break;

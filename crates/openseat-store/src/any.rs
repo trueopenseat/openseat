@@ -6,6 +6,7 @@
 //! method added to a trait and not listed there does not compile.
 
 use crate::hold::LeaseTiming;
+use crate::model::EndedDeployment;
 use crate::model::{
     AccessRule, Address, AddressAdded, Approved, Attachment, AttemptPolicy, AuthCode, Bundle,
     Change, ChangeState, Connection, ContentSession, Deployment, DeploymentSource, DeploymentState,
@@ -52,6 +53,161 @@ pub enum HubStore {
     Sqlite(SqliteStore),
     #[cfg(feature = "postgres")]
     Postgres(PgStore),
+    /// A handle that follows the handle of the member this process is
+    /// now (C96): see [`HubStore::following`].
+    Following(Following),
+}
+
+/// A store that is one database, never a handle that follows another.
+#[derive(Clone)]
+enum Plain {
+    Sqlite(SqliteStore),
+    #[cfg(feature = "postgres")]
+    Postgres(PgStore),
+}
+
+impl Plain {
+    fn into_store(self) -> HubStore {
+        match self {
+            Plain::Sqlite(store) => HubStore::Sqlite(store),
+            #[cfg(feature = "postgres")]
+            Plain::Postgres(store) => HubStore::Postgres(store),
+        }
+    }
+}
+
+/// The handle of the member a process is now, shared by every part of
+/// the process that is not one task's own work (C96).
+///
+/// A Hub that was declared gone rejoins as a new member, with a new
+/// handle; the handle of the earlier member is refused for ever. What
+/// serves requests and what runs for the life of the process reads
+/// through a following handle, so that it writes as the member the
+/// process is now. A task that drives one piece of work must not: it
+/// runs inside [`pin_task`], and then every call it makes through a
+/// following handle uses the handle that was current at its first call,
+/// also after a rejoin. Its writes are refused once that member is
+/// ended, and nothing of it commits under the new member.
+#[derive(Clone)]
+pub struct Following {
+    now: std::sync::Arc<std::sync::RwLock<Plain>>,
+}
+
+/// Sets what a following handle follows: held by the membership.
+#[derive(Clone)]
+pub struct Follow {
+    now: std::sync::Arc<std::sync::RwLock<Plain>>,
+}
+
+impl Follow {
+    /// From now on the following handles use `next`, except inside a
+    /// task that was pinned before.
+    pub fn set(&self, next: &HubStore) {
+        let next = next.plain_unscoped();
+        *self.now.write().unwrap_or_else(|e| e.into_inner()) = next;
+    }
+}
+
+/// What the calls of one task are scoped by.
+struct Scope {
+    /// The handle the task's first call through a following handle used.
+    pinned: Option<std::sync::OnceLock<Plain>>,
+    /// The lease the task's writes are made under.
+    lease: Option<LeaseHeld>,
+}
+
+tokio::task_local! {
+    static SCOPE: Scope;
+}
+
+/// Runs `work` as one task's own work (C96): every call it makes through
+/// a following handle uses the handle that was current at its first such
+/// call. The scope does not reach a task that `work` spawns; such a task
+/// is pinned by itself.
+pub async fn pin_task<F: Future>(work: F) -> F::Output {
+    let lease = SCOPE.try_with(|scope| scope.lease.clone()).ok().flatten();
+    let pinned = SCOPE
+        .try_with(|scope| scope.pinned.as_ref().and_then(|pin| pin.get().cloned()))
+        .ok()
+        .flatten();
+    let cell = std::sync::OnceLock::new();
+    if let Some(pinned) = pinned {
+        let _ = cell.set(pinned);
+    }
+    SCOPE
+        .scope(
+            Scope {
+                pinned: Some(cell),
+                lease,
+            },
+            work,
+        )
+        .await
+}
+
+/// Runs `work` under `lease` (C5): every writing transaction it makes
+/// through a [`HubStore`] also ends with a read of the lease's row,
+/// before the member's own check, as through [`HubStore::under`]. On
+/// SQLite nothing is checked. The scope does not reach a task that
+/// `work` spawns.
+pub async fn under_lease<F: Future>(lease: &LeaseHeld, work: F) -> F::Output {
+    let pinned = SCOPE
+        .try_with(|scope| scope.pinned.as_ref().map(|pin| pin.get().cloned()))
+        .ok()
+        .flatten();
+    let pinned = pinned.map(|found| {
+        let cell = std::sync::OnceLock::new();
+        if let Some(found) = found {
+            let _ = cell.set(found);
+        }
+        cell
+    });
+    SCOPE
+        .scope(
+            Scope {
+                pinned,
+                lease: Some(lease.clone()),
+            },
+            work,
+        )
+        .await
+}
+
+/// The lease of the task's scope, if it has one.
+#[cfg(feature = "postgres")]
+fn scoped_lease() -> Option<LeaseHeld> {
+    SCOPE.try_with(|scope| scope.lease.clone()).ok().flatten()
+}
+
+/// `store`, under the lease of the task's scope if it has one.
+#[cfg(feature = "postgres")]
+fn leased(store: &PgStore) -> std::borrow::Cow<'_, PgStore> {
+    match scoped_lease() {
+        Some(lease) => std::borrow::Cow::Owned(store.under(&lease)),
+        None => std::borrow::Cow::Borrowed(store),
+    }
+}
+
+impl Following {
+    /// The handle followed now, whatever the task's scope says.
+    fn current(&self) -> Plain {
+        self.now.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The handle this call uses: the task's pinned one, else the one
+    /// followed now.
+    fn plain(&self) -> Plain {
+        SCOPE
+            .try_with(|scope| {
+                scope
+                    .pinned
+                    .as_ref()
+                    .map(|pin| pin.get_or_init(|| self.current()).clone())
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| self.current())
+    }
 }
 
 /// Which database a [`HubStore`] uses.
@@ -143,6 +299,8 @@ pub enum HeldMember {
 pub struct MemberHold {
     member: Member,
     by: HeldBy,
+    /// The deployments the join ended (C120(3)).
+    ended: Vec<EndedDeployment>,
 }
 
 enum HeldBy {
@@ -168,6 +326,14 @@ impl MemberHold {
     /// The member as the join made it.
     pub fn member(&self) -> &Member {
         &self.member
+    }
+
+    /// The deployments that the join of this member ended in the
+    /// database, with the members it ended (C120(3)): the process that
+    /// joined writes the end of each into the deployment's log and
+    /// records its event, as the member that drove it would have.
+    pub fn ended_deployments(&self) -> &[EndedDeployment] {
+        &self.ended
     }
 
     /// The handle as this member. On Postgres its writes are fenced by
@@ -257,12 +423,57 @@ impl From<PgStore> for HubStore {
 }
 
 impl HubStore {
+    /// A handle that follows `first` until [`Follow::set`] names another
+    /// (C96), and what sets it. See [`Following`].
+    pub fn following(first: &HubStore) -> (HubStore, Follow) {
+        let now = std::sync::Arc::new(std::sync::RwLock::new(first.plain_unscoped()));
+        (
+            HubStore::Following(Following {
+                now: std::sync::Arc::clone(&now),
+            }),
+            Follow { now },
+        )
+    }
+
+    /// The handle this call goes through, which follows nothing: for a
+    /// following handle the one the task is pinned to, else the one
+    /// followed now. A caller that keeps it keeps writing as the member
+    /// of that handle.
+    pub fn pinned(&self) -> HubStore {
+        self.plain().into_store()
+    }
+
+    fn plain(&self) -> Plain {
+        match self {
+            HubStore::Sqlite(store) => Plain::Sqlite(store.clone()),
+            #[cfg(feature = "postgres")]
+            HubStore::Postgres(store) => Plain::Postgres(store.clone()),
+            HubStore::Following(following) => following.plain(),
+        }
+    }
+
+    fn plain_unscoped(&self) -> Plain {
+        match self {
+            HubStore::Following(following) => following.current(),
+            other => other.plain(),
+        }
+    }
+
+    /// The PostgreSQL handle this call goes through; `None` on SQLite.
+    #[cfg(feature = "postgres")]
+    pub fn postgres(&self) -> Option<PgStore> {
+        match self.plain() {
+            Plain::Sqlite(_) => None,
+            Plain::Postgres(store) => Some(store),
+        }
+    }
+
     /// Which database this is.
     pub fn kind(&self) -> DatabaseKind {
-        match self {
-            HubStore::Sqlite(_) => DatabaseKind::Sqlite,
+        match self.plain() {
+            Plain::Sqlite(_) => DatabaseKind::Sqlite,
             #[cfg(feature = "postgres")]
-            HubStore::Postgres(_) => DatabaseKind::Postgres,
+            Plain::Postgres(_) => DatabaseKind::Postgres,
         }
     }
 
@@ -275,38 +486,48 @@ impl HubStore {
     /// The same store, with its calls on the connections kept for
     /// background work and readiness (C42). On SQLite the same store.
     pub fn background(&self) -> HubStore {
-        match self {
-            HubStore::Sqlite(store) => HubStore::Sqlite(store.clone()),
+        match self.plain() {
+            Plain::Sqlite(store) => HubStore::Sqlite(store),
             #[cfg(feature = "postgres")]
-            HubStore::Postgres(store) => HubStore::Postgres(store.background()),
+            Plain::Postgres(store) => HubStore::Postgres(store.background()),
         }
     }
 
     /// Whether the database answers a query now.
     pub async fn ping(&self) -> bool {
-        match self {
-            HubStore::Sqlite(store) => store.ping().await,
+        match self.plain() {
+            Plain::Sqlite(store) => store.ping().await,
             #[cfg(feature = "postgres")]
-            HubStore::Postgres(store) => store.ping().await,
+            Plain::Postgres(store) => store.ping().await,
+        }
+    }
+
+    /// Whether the connections were closed: a Hub whose store is closed
+    /// has stopped, whatever still holds its values.
+    pub fn is_closed(&self) -> bool {
+        match self.plain() {
+            Plain::Sqlite(store) => store.is_closed(),
+            #[cfg(feature = "postgres")]
+            Plain::Postgres(store) => store.is_closed(),
         }
     }
 
     /// Closes the connections.
     pub async fn close(&self) {
-        match self {
-            HubStore::Sqlite(store) => store.close().await,
+        match self.plain() {
+            Plain::Sqlite(store) => store.close().await,
             #[cfg(feature = "postgres")]
-            HubStore::Postgres(store) => store.close().await,
+            Plain::Postgres(store) => store.close().await,
         }
     }
 
     /// The installation's id (C45, C48): made by the migration that
     /// brought it, and copied with the data when an installation moves.
     pub async fn installation_id(&self) -> StoreResult<String> {
-        match self {
-            HubStore::Sqlite(store) => store.installation_id().await,
+        match self.plain() {
+            Plain::Sqlite(store) => store.installation_id().await,
             #[cfg(feature = "postgres")]
-            HubStore::Postgres(store) => store.installation_id().await,
+            Plain::Postgres(store) => store.installation_id().await,
         }
     }
 
@@ -319,10 +540,10 @@ impl HubStore {
         since: Option<Millis>,
         limit: u32,
     ) -> StoreResult<Vec<Event>> {
-        match self {
-            HubStore::Sqlite(store) => store.list_events_after(space, after, since, limit).await,
+        match self.plain() {
+            Plain::Sqlite(store) => store.list_events_after(space, after, since, limit).await,
             #[cfg(feature = "postgres")]
-            HubStore::Postgres(store) => store.list_events_after(space, after, since, limit).await,
+            Plain::Postgres(store) => store.list_events_after(space, after, since, limit).await,
         }
     }
 
@@ -331,13 +552,13 @@ impl HubStore {
     /// for `holder` as `timing` says, by the database's clock, or
     /// [`StoreError::HeldElsewhere`] (C44, C56).
     pub async fn hold_hub(&self, holder: &str, timing: LeaseTiming) -> StoreResult<HubHold> {
-        match self {
-            HubStore::Sqlite(_) => {
+        match self.plain() {
+            Plain::Sqlite(_) => {
                 let _ = (holder, timing);
                 Ok(HubHold::File)
             }
             #[cfg(feature = "postgres")]
-            HubStore::Postgres(store) => store
+            Plain::Postgres(store) => store
                 .hold_hub(holder, timing)
                 .await
                 .map(|lease| HubHold::Lease(Box::new(lease))),
@@ -359,13 +580,13 @@ impl HubStore {
         node_timeout: Duration,
         members_wait: Duration,
     ) -> StoreResult<HubHold> {
-        match self {
-            HubStore::Sqlite(_) => {
+        match self.plain() {
+            Plain::Sqlite(_) => {
                 let _ = (holder, timing, node_timeout, members_wait);
                 Ok(HubHold::File)
             }
             #[cfg(feature = "postgres")]
-            HubStore::Postgres(store) => store
+            Plain::Postgres(store) => store
                 .hold_hub_among(
                     holder,
                     timing,
@@ -390,21 +611,23 @@ impl HubStore {
         member: &NewMember,
         rule: &JoinRule,
     ) -> StoreResult<HeldMember> {
-        match self {
-            HubStore::Sqlite(store) => Ok(match store.join_member(member, rule).await? {
-                Joined::Member(member) => HeldMember::Held(Box::new(MemberHold {
+        match self.plain() {
+            Plain::Sqlite(store) => Ok(match store.join_member_ending(member, rule).await? {
+                (Joined::Member(member), ended) => HeldMember::Held(Box::new(MemberHold {
                     member: *member,
                     by: HeldBy::File {
                         store: store.clone(),
                         beat_sent_at: std::sync::atomic::AtomicU64::new(clock_ms()),
                     },
+                    ended,
                 })),
-                Joined::Refused(why) => HeldMember::Refused(why),
+                (Joined::Refused(why), _) => HeldMember::Refused(why),
             }),
             #[cfg(feature = "postgres")]
-            HubStore::Postgres(store) => Ok(match store.hold_member(member, rule).await? {
+            Plain::Postgres(store) => Ok(match store.hold_member(member, rule).await? {
                 Ok((member, hold)) => HeldMember::Held(Box::new(MemberHold {
                     member,
+                    ended: hold.ended_deployments().to_vec(),
                     by: HeldBy::Connection(hold),
                 })),
                 Err(why) => HeldMember::Refused(why),
@@ -417,10 +640,10 @@ impl HubStore {
     /// ends with the member's check, and is refused for ever once that
     /// member is ended (C96). On SQLite the same store.
     pub fn as_member(&self, id: &NodeId) -> HubStore {
-        match self {
-            HubStore::Sqlite(store) => HubStore::Sqlite(store.as_member(id)),
+        match self.plain() {
+            Plain::Sqlite(store) => HubStore::Sqlite(store.as_member(id)),
             #[cfg(feature = "postgres")]
-            HubStore::Postgres(store) => HubStore::Postgres(store.as_member(id)),
+            Plain::Postgres(store) => HubStore::Postgres(store.as_member(id)),
         }
     }
 
@@ -428,10 +651,10 @@ impl HubStore {
     /// of the row of `lease`, before the member's own check (C5). On
     /// SQLite the same store.
     pub fn under(&self, lease: &LeaseHeld) -> HubStore {
-        match self {
-            HubStore::Sqlite(store) => HubStore::Sqlite(store.under(lease)),
+        match self.plain() {
+            Plain::Sqlite(store) => HubStore::Sqlite(store.under(lease)),
             #[cfg(feature = "postgres")]
-            HubStore::Postgres(store) => HubStore::Postgres(store.under(lease)),
+            Plain::Postgres(store) => HubStore::Postgres(store.under(lease)),
         }
     }
 
@@ -478,7 +701,12 @@ macro_rules! forward {
                     match self {
                         HubStore::Sqlite(store) => <SqliteStore as $repo>::$name(store $(, $arg)*).await,
                         #[cfg(feature = "postgres")]
-                        HubStore::Postgres(store) => <PgStore as $repo>::$name(store $(, $arg)*).await,
+                        HubStore::Postgres(store) => <PgStore as $repo>::$name(&leased(store) $(, $arg)*).await,
+                        HubStore::Following(following) => match following.plain() {
+                            Plain::Sqlite(store) => <SqliteStore as $repo>::$name(&store $(, $arg)*).await,
+                            #[cfg(feature = "postgres")]
+                            Plain::Postgres(store) => <PgStore as $repo>::$name(&leased(&store) $(, $arg)*).await,
+                        },
                     }
                 }
             } )*
@@ -487,9 +715,9 @@ macro_rules! forward {
         impl $repo for crate::testing_faults::Faulty {
             $( fn $name(&self $(, $arg: $ty)*) -> impl Future<Output = $out> + Send {
                 async move {
-                    self.gate(stringify!($name)).await;
+                    let lose = self.gate(stringify!($name)).await;
                     let answer = <HubStore as $repo>::$name(&self.inner $(, $arg)*).await;
-                    self.after(stringify!($name), answer)
+                    self.after(stringify!($name), answer, lose)
                 }
             } )*
         } )*
@@ -650,6 +878,7 @@ forward! {
     MemberRepo {
         fn members_named(name: &str) -> StoreResult<Vec<(Member, Option<Beat>)>>;
         fn join_member(member: &NewMember, rule: &JoinRule) -> StoreResult<Joined>;
+        fn join_member_ending(member: &NewMember, rule: &JoinRule) -> StoreResult<(Joined, Vec<EndedDeployment>)>;
         fn activate_member(id: &NodeId) -> StoreResult<MemberActivated>;
         fn unseen_members() -> StoreResult<Vec<Member>>;
         fn witness_member(joining: &NodeId, by: &NodeId) -> StoreResult<bool>;

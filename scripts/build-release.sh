@@ -174,6 +174,13 @@ for path in "$bin/openseat-hub" "$bin/openseat-helper" "$bin/openseat" "$bin/ope
     fi
 done
 
+# No release is built with the feature `cluster-preview` of openseat-hub
+# (stage 5.2, C90): a Hub built with it admits several nodes on one
+# database, which is not finished. The feature compiles in this marker.
+if grep -qa 'OPENSEAT-CLUSTER-PREVIEW-BUILD' "$bin/openseat-hub"; then
+    die "$bin/openseat-hub was built with the feature cluster-preview (the marker OPENSEAT-CLUSTER-PREVIEW-BUILD); build it without"
+fi
+
 # The `test` backend kind exists only in test builds (the feature
 # `test-kind` of openseat-types). The released Hub refuses it as an unknown
 # kind.

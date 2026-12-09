@@ -55,6 +55,15 @@ pub enum DeployFrom {
     Foreign(ForeignBundleId),
 }
 
+/// The error of a deployment that a stop or a failure of the Hub cut.
+fn interrupted() -> Error {
+    Error::new(
+        ErrorCode::DeployInterrupted,
+        "the Hub stopped or failed while the deployment ran. Nothing was activated; deploy \
+         again",
+    )
+}
+
 /// What [`Deployer::recover`] found and put right.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RecoveryReport {
@@ -316,7 +325,7 @@ impl<S: Store + 'static> Deployer<S> {
                 settings: Default::default(),
                 active_version_id: None,
                 secrets_revision: 0,
-                node_id: self.inner.config.node_id.clone(),
+                node_id: self.node_id(),
                 backend: None,
             };
             match store.insert_space(&space).await {
@@ -510,7 +519,7 @@ impl<S: Store + 'static> Deployer<S> {
                 fault: None,
                 version_id: None,
                 finished_at: None,
-                node_id: inner.config.node_id.clone(),
+                node_id: self.node_id(),
                 run_id: None,
                 source: source.clone(),
                 trigger,
@@ -629,9 +638,13 @@ impl<S: Store + 'static> Deployer<S> {
         let deployer = self.clone();
         tokio::spawn(async move {
             let id = run.row.id;
+            // The deployment is the work of the member that began it: its
+            // task keeps that member's store handle (stage 5, C96).
             let worker = {
                 let deployer = deployer.clone();
-                tokio::spawn(async move { deployer.run_deployment(run).await })
+                tokio::spawn(openseat_store::pin_task(async move {
+                    deployer.run_deployment(run).await
+                }))
             };
             if worker.await.is_err() {
                 // The task broke off. The deployment must still end, or
@@ -704,6 +717,17 @@ impl<S: Store + 'static> Deployer<S> {
             let _ = done.wait_for(|done| *done).await;
         }
         self.deployment(id).await
+    }
+
+    /// Whether a task of this process drives the deployment and it was
+    /// asked to stop. For tests: a cancel is seen only between the steps
+    /// of a deployment, and a test that lets a held step go on waits for
+    /// the cancel first.
+    #[doc(hidden)]
+    pub fn cancel_asked(&self, id: DeploymentId) -> bool {
+        locked(&self.inner.running)
+            .get(&id)
+            .is_some_and(|running| *running.cancel.borrow())
     }
 
     /// The error of a deployment that failed or was cancelled, with its
@@ -2698,6 +2722,14 @@ impl<S: Store + 'static> Deployer<S> {
             Err(StoreError::Conflict) => return Ok(false),
             Err(e) => return Err(e.into()),
         }
+        self.write_succeeded_late(&row).await;
+        Ok(true)
+    }
+
+    /// What follows the row of a deployment recorded as succeeded late:
+    /// the end of its log, its event, and a wake of the jobs.
+    async fn write_succeeded_late(&self, row: &Deployment) {
+        let inner = &self.inner;
         if let Ok(log) = inner.logs.open(row.id).await {
             log.hub(
                 "the version of this deployment is active; its end was written late, after \
@@ -2714,16 +2746,11 @@ impl<S: Store + 'static> Deployer<S> {
             json!({ "deployment": row.id.to_string(), "written_late": true }),
         );
         inner.jobs.wake.notify_one();
-        Ok(true)
     }
 
     async fn mark_interrupted(&self, row: Deployment) -> Result<bool> {
         let inner = &self.inner;
-        let error = Error::new(
-            ErrorCode::DeployInterrupted,
-            "the Hub stopped or failed while the deployment ran. Nothing was activated; deploy \
-             again",
-        );
+        let error = interrupted();
         let expected = row.state;
         let mut last = row.clone();
         last.state = DeploymentState::Failed;
@@ -2736,8 +2763,17 @@ impl<S: Store + 'static> Deployer<S> {
             Err(StoreError::Conflict) => return Ok(false),
             Err(e) => return Err(e.into()),
         }
+        self.write_interrupted(&last, expected, &error).await;
+        Ok(true)
+    }
+
+    /// What follows the row of a deployment failed as interrupted while
+    /// it was in the state `was`: the failed phase and the result in its
+    /// log, its event, and the failed try of a followed commit.
+    async fn write_interrupted(&self, row: &Deployment, was: DeploymentState, error: &Error) {
+        let inner = &self.inner;
         let mut body = ErrorBody::from(error.clone());
-        if let Some(phase) = api_state(expected).phase() {
+        if let Some(phase) = api_state(was).phase() {
             body = body.phase(phase);
         }
         if let Ok(log) = inner.logs.open(row.id).await {
@@ -2757,8 +2793,45 @@ impl<S: Store + 'static> Deployer<S> {
         // A deployment from a source counts as a failed try of its commit,
         // as any other: following records it, and gives the commit up
         // after its third try.
-        self.source_deployment_failed(&last, &error).await;
-        Ok(true)
+        self.source_deployment_failed(row, error).await;
+    }
+
+    /// Writes the end of each deployment that the join of this process
+    /// ended in the database (stage 5, C120(3)): a start that succeeds
+    /// the earlier process of its node, or on SQLite cleans the rows left
+    /// behind, ends their deployments in the joining transaction, so
+    /// [`Deployer::recover`] finds them finished. Each gets here what the
+    /// recovery writes for a deployment it ends itself: for one failed as
+    /// interrupted, the failed phase and the result in its log, the event
+    /// `deployment.failed`, the failed try of a followed commit, and the
+    /// removal of what a cut-off resolution left; for one whose version
+    /// is active, the note and the result in its log and the event
+    /// `deployment.succeeded` with `written_late`. Call it once at start,
+    /// before [`Deployer::recover`]. The deployments written.
+    pub async fn write_ends(
+        &self,
+        ended: &[openseat_store::model::EndedDeployment],
+    ) -> Result<Vec<DeploymentId>> {
+        let mut written = Vec::new();
+        for end in ended {
+            let Some(row) = self.inner.store.deployment(end.id).await? else {
+                continue;
+            };
+            match row.state {
+                DeploymentState::Succeeded => self.write_succeeded_late(&row).await,
+                DeploymentState::Failed if row.error_code == Some(ErrorCode::DeployInterrupted) => {
+                    self.write_interrupted(&row, end.was, &interrupted()).await;
+                    if row.foreign_bundle_id.is_some() {
+                        self.discard_resolution_of(row.id, row.space_id).await;
+                    }
+                }
+                // Ended otherwise since: its end was written by what
+                // ended it.
+                _ => continue,
+            }
+            written.push(end.id);
+        }
+        Ok(written)
     }
 
     /// Removes what the resolution of a foreign deployment left, if it
@@ -2819,11 +2892,32 @@ impl<S: Store + 'static> Deployer<S> {
     /// `deploy.interrupted`, environments whose build was interrupted are
     /// marked failed and their files removed, and temporary directories
     /// of uploads and builds are removed.
+    ///
+    /// Whose work that is (stage 5, C116(2)), see [`Earlier`]:
+    ///
+    /// *   In a build that admits one member, all of it, as before the
+    ///     members: nothing else will ever end it.
+    /// *   Among several nodes, the work of this node's own earlier
+    ///     members: the row it succeeded (the succession has failed its
+    ///     deployments and moved its runs here already), ended rows of
+    ///     this node's name, and rows that name no member at all. Work of
+    ///     an ended member of another name is the janitor's (5.2a3), which
+    ///     can see whether it ended. Work of a member that is not ended is
+    ///     that member's.
+    ///
+    /// What names no member is judged so among several nodes: a build's
+    /// directory is the deployment's whose id it carries, and is kept
+    /// while a member that is not ended drives that deployment. A change,
+    /// an environment that is `building` and an unfinished upload cannot
+    /// be told from those of a member that lives, so they are put right
+    /// only when no other member lives; else they are left and the log
+    /// says so. With one member all of this is as before.
     pub async fn recover(&self) -> Result<RecoveryReport> {
         let inner = &self.inner;
         let mut report = RecoveryReport::default();
+        let earlier = self.earlier_work().await?;
         for row in inner.store.list_unfinished_deployments().await? {
-            if locked(&inner.running).contains_key(&row.id) {
+            if locked(&inner.running).contains_key(&row.id) || !earlier.takes(&row.node_id) {
                 continue;
             }
             let id = row.id;
@@ -2844,6 +2938,26 @@ impl<S: Store + 'static> Deployer<S> {
         // by the deployment, is still there then.
         for (id, space) in self.leftover_resolutions().await {
             self.discard_resolution_of(id, space).await;
+        }
+        if !earlier.others.is_empty() {
+            // Build directories of deployments that no living member
+            // drives: this node's own cut-off builds among them.
+            report.temp_dirs = self.remove_undriven_builds(&earlier).await;
+            let changes = inner.store.list_unfinished_changes().await?.len();
+            let building = inner
+                .store
+                .list_environments_in_state(EnvironmentState::Building)
+                .await?
+                .len();
+            if changes > 0 || building > 0 {
+                tracing::warn!(
+                    changes,
+                    building,
+                    "unfinished changes and builds are left as they are: they name no member, \
+                     and other members live that may drive them"
+                );
+            }
+            return Ok(report);
         }
         for change in inner.store.list_unfinished_changes().await? {
             if locked(&inner.changes).contains_key(&change.id) {
@@ -2947,6 +3061,132 @@ impl<S: Store + 'static> Deployer<S> {
         // left by a crash.
         report.held_files = self.sweep_held(Duration::ZERO).await?;
         Ok(report)
+    }
+
+    /// Removes the build directories that no deployment of a living
+    /// member needs: the start's part among several nodes (C116(2)).
+    async fn remove_undriven_builds(&self, earlier: &Earlier) -> usize {
+        let inner = &self.inner;
+        let builds = inner.layout.data_dir().join("builds");
+        let entries = tokio::task::spawn_blocking(move || read_dir(&builds))
+            .await
+            .unwrap_or_default();
+        let mut undriven = Vec::new();
+        for entry in entries {
+            let id = entry
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.parse::<DeploymentId>().ok());
+            let Some(id) = id else {
+                // Not named by a deployment: it cannot be told whose it is.
+                continue;
+            };
+            if locked(&inner.running).contains_key(&id) {
+                continue;
+            }
+            match inner.store.deployment(id).await {
+                // A finished deployment's, or one this start takes.
+                Ok(Some(row)) if row.state.is_terminal() || earlier.takes(&row.node_id) => {
+                    undriven.push(entry);
+                }
+                // A living member's deployment; or no deployment at all:
+                // an environment's build has a name of the same form, and
+                // it may be a living member's.
+                Ok(_) | Err(_) => {}
+            }
+        }
+        tokio::task::spawn_blocking(move || {
+            undriven
+                .iter()
+                .filter(|entry| remove_tree(entry).is_ok())
+                .count()
+        })
+        .await
+        .unwrap_or(0)
+    }
+
+    /// Whose unfinished work this process puts right at its start.
+    pub(crate) async fn earlier_work(&self) -> Result<Earlier> {
+        let me = self.node_id();
+        let members = self.inner.store.members().await?;
+        let name = members
+            .iter()
+            .find(|(member, _)| member.id.as_str() == me)
+            .map(|(member, _)| member.name.clone());
+        let mut earlier = Earlier {
+            one_member: self.inner.config.one_member,
+            ..Earlier::default()
+        };
+        for (member, _) in members {
+            let id = member.id.as_str().to_owned();
+            if id == me {
+                continue;
+            }
+            if !member.state.is_ended() {
+                earlier.others.insert(id);
+            } else if name.as_ref().is_some_and(|name| *name != member.name) {
+                earlier.of_other_nodes.insert(id);
+            }
+        }
+        Ok(earlier)
+    }
+
+    /// Ends what the member `earlier` of this process left unfinished
+    /// when the process rejoined as another member (stage 5, C92,
+    /// C116(1)): its deployments, whether a task still holds them or not,
+    /// and the changes in `changes`, which the caller read before the
+    /// rejoin ([`Deployer::changes_under_way`]). The tasks that drove them
+    /// keep the earlier member's handle and can write no end (C96); this
+    /// writes it through the handle of the member the process is now. A
+    /// deployment whose version is active is recorded as succeeded, any
+    /// other as failed with `deploy.interrupted`; either way its space can
+    /// be deployed again. The housekeeping ends what this leaves
+    /// ([`Deployer::release_undriven_locks`]).
+    pub async fn end_member_work(
+        &self,
+        earlier: &str,
+        changes: &[openseat_types::id::ChangeId],
+    ) -> Result<EndedWork> {
+        let inner = &self.inner;
+        let mut ended = EndedWork::default();
+        for row in inner.store.list_unfinished_deployments().await? {
+            if row.node_id != earlier || locked(&inner.locking).contains(&row.id) {
+                continue;
+            }
+            let id = row.id;
+            if self.end_undriven(row).await?.is_some() {
+                ended.deployments.push(id);
+            }
+        }
+        for id in changes {
+            let Some(change) = inner.store.change(*id).await? else {
+                continue;
+            };
+            if change.state.is_terminal() {
+                continue;
+            }
+            let expected = change.state;
+            let mut last = change.clone();
+            last.state = ChangeState::Failed;
+            last.error_code = Some(ErrorCode::DeployInterrupted);
+            last.updated_at = self.now();
+            last.finished_at = Some(last.updated_at);
+            match inner.store.update_change(&last, expected).await {
+                Ok(_) => {
+                    ended.changes += 1;
+                    self.event(
+                        "change.failed",
+                        change.space_id,
+                        None,
+                        Some(ErrorCode::DeployInterrupted),
+                        json!({ "change": change.id.to_string() }),
+                    );
+                }
+                Err(StoreError::Conflict) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(ended)
     }
 
     /// What every deployed space should run, made from its active version
@@ -3272,8 +3512,12 @@ impl<S: Store + 'static> Deployer<S> {
     pub async fn release_undriven_locks(&self) -> Result<usize> {
         let inner = &self.inner;
         let mut released = 0;
+        // Also those of the members this process was before a rejoin
+        // (C116(1)): nothing else ends them before the next start.
+        let mut mine = locked(&inner.earlier).clone();
+        mine.push(self.node_id());
         for row in inner.store.list_unfinished_deployments().await? {
-            if row.node_id != inner.config.node_id
+            if !mine.contains(&row.node_id)
                 || locked(&inner.running).contains_key(&row.id)
                 || locked(&inner.locking).contains(&row.id)
             {
@@ -3304,6 +3548,33 @@ impl<S: Store + 'static> Deployer<S> {
         }
         None
     }
+}
+
+/// Whose unfinished work a start puts right (stage 5, C116(2)).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Earlier {
+    /// The build admits one member: everything is this start's.
+    pub one_member: bool,
+    /// The members that are not ended, other than this process's own.
+    pub others: std::collections::HashSet<String>,
+    /// The ended members of other names than this node's.
+    pub of_other_nodes: std::collections::HashSet<String>,
+}
+
+impl Earlier {
+    /// Whether work stored with the member `node` is this start's: never
+    /// that of a member that is not ended, and among several nodes never
+    /// that of an ended member of another name.
+    pub fn takes(&self, node: &str) -> bool {
+        !self.others.contains(node) && (self.one_member || !self.of_other_nodes.contains(node))
+    }
+}
+
+/// What [`Deployer::end_member_work`] ended.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EndedWork {
+    pub deployments: Vec<DeploymentId>,
+    pub changes: usize,
 }
 
 /// A deployment whose space's lock this process is asking for, marked in

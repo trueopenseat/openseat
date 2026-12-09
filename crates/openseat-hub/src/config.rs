@@ -12,8 +12,10 @@ use openseat_types::config::{HubConfig, ProviderConfig, ProviderKind};
 use openseat_types::paths::Layout;
 use std::path::Path;
 
-/// The node id of a Hub on one host.
-pub const NODE_ID: &str = "local";
+/// The node id that a command's deployer is built with. A command joins
+/// no cluster and deploys nothing; a serving Hub works as its member
+/// ([`crate::membership`]).
+pub const COMMAND_NODE: &str = "command";
 
 /// Variables of the Hub's own environment that builds get too: what an
 /// operator sets on the service at a site whose network inspects TLS.
@@ -383,8 +385,17 @@ pub fn space_host_sources(config: &HubConfig) -> String {
     }
 }
 
+/// The deployer's configuration, where no member works with it: a
+/// command, or a reader of its limits and addresses.
 pub fn deploy_config(config: &HubConfig) -> DeployConfig {
-    let mut deploy = DeployConfig::from_hub(config, NODE_ID);
+    deploy_config_for(config, COMMAND_NODE)
+}
+
+/// The deployer's configuration, for the member `node`.
+pub fn deploy_config_for(config: &HubConfig, node: &str) -> DeployConfig {
+    let mut deploy = DeployConfig::from_hub(config, node);
+    // What a start puts right follows the build's rule (C90, C116(2)).
+    deploy.one_member = crate::membership::ALONE;
     // The address a space is told and shown includes the port of a
     // development listener.
     deploy.address = match config.content.mode {

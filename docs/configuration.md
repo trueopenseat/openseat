@@ -130,6 +130,50 @@ password_file = "/etc/openseat/database.password"
 tls_ca_file = "/etc/openseat/tls/database-ca.pem"
 ```
 
+## `[node]`
+
+The node's name among the Hubs that share one PostgreSQL database, and
+where the node keeps its lock. See [cluster.md](./cluster.md).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `name` | made from the host's own name on PostgreSQL; `local` on SQLite | 1 to 40 lower-case letters, digits and `-`. A name belongs to one host. A name written here is checked as it is written. |
+| `runtime_dir` | `/run/openseat` where a backend uses the helper; else `<data_dir>/run` | An absolute path: the directory of the lock file `member.lock`, which a Hub holds for its life. Only the lock is there; sockets and every other runtime file stay where they were. |
+
+The default name is the host's name in lower case, with `-` in place of
+every character that is not `a` to `z`, `0` to `9` or `-`, cut to 40
+characters: the host `Hub_1.example.com` is the node
+`hub-1-example-com`. Two hosts whose names give the same node name
+cannot both join: the second is refused with
+[`node.name_taken`](./troubleshooting.md#nodename_taken), and needs a
+`name` of its own.
+
+`runtime_dir` must be on the node's own machine, and in memory (`tmpfs`)
+as `/run` is; `openseat-hub check` says whether it is. A Hub whose data
+directory is shared between nodes must set it: the default inside the
+data directory would be one lock for all of them. A Hub that cannot make
+the directory or lock the file refuses to start with
+[`node.runtime_dir`](./troubleshooting.md#noderuntime_dir).
+
+This release serves a database with one node. The name is what
+`openseat admin nodes`, `openseat admin status` and the messages show.
+
+## `[cluster]`
+
+How the nodes of one PostgreSQL database watch each other. The table is
+refused with SQLite, naming the key: an installation on SQLite has one
+node. Every key must be equal on every node.
+
+| Key | Default | Bounds | Meaning |
+| --- | --- | --- | --- |
+| `node_timeout` | `30s` | `25s` to `1h` | Silence after which a node may be declared gone. |
+| `run_grace` | `5m` | `2m` to `24h` | How long a run goes on without its Hub confirming it. |
+| `poll_interval` | `2s` | `500ms` to `1m` | How often a node looks for changes and queued runs. |
+
+With one node only `node_timeout` has an effect: a Hub that starts with a
+name whose row was written in another boot of the host waits until that
+row's heartbeat is this old.
+
 ## `[content]`
 
 | Key | Type | Default | Meaning |

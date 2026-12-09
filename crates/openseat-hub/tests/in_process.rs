@@ -59,6 +59,14 @@ fn config(dir: &std::path::Path, extra: &str) -> HubConfig {
         // On Postgres when `OPENSEAT_TEST_POSTGRES` names a server (5.1-C2).
         database,
     ))
+    .map(|mut config| {
+        // A Hub's lock is never in the machine's own `/run/openseat`,
+        // where a `systemd` backend would put it (C116(3)).
+        if !isolation.is_empty() {
+            config.node.runtime_dir = Some(dir.join("lock"));
+        }
+        config
+    })
     .unwrap()
 }
 
@@ -200,7 +208,7 @@ async fn every_route_of_the_api_is_mounted() {
     // and interpreters, the parameters of stage 3d, the list of
     // variants, the five of stage 4: backends and rebuilds, and the
     // image list of stage 4.3.
-    assert_eq!(ROUTES.len(), 91);
+    assert_eq!(ROUTES.len(), 92);
     for route in ROUTES {
         let path = concrete(route.path);
         let mut headers = vec![("content-type", "application/json")];
@@ -1167,6 +1175,11 @@ async fn roles_scopes_revisions_and_limits_are_enforced() {
 async fn a_backend_without_a_required_protection_serves_the_api_and_deploys_nothing() {
     // The `systemd` backend on a host where nothing established its
     // protections: no helper answers here.
+    //
+    // The runtime directory of this backend is `/run/openseat`, which
+    // this user cannot make and no test may touch: the lock a Hub holds
+    // (C93) is put in the test's own directory with `node.runtime_dir`
+    // (C116(3)), as `config` does for every such Hub.
     let fixture =
         fixture_with("allow_insecure_cookies = true\n[isolation]\nrequire = [\"fs_isolation\", \"resource_limits\"]")
             .await;
@@ -1960,4 +1973,96 @@ async fn a_hub_stopped_is_built_again_at_once_while_a_clone_of_it_lives() {
         app.store.close().await;
         kept.push(app);
     }
+}
+
+/// [C93, C116] A Hub whose store was closed has stopped: the next Hub
+/// built in the same process on the same data directory takes the
+/// member's lock over, although the first Hub's values still exist and
+/// it was not stopped in order. So do the test programs that close a
+/// Hub's store and build the next (`backends`, `e2e_scheduler`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hub_whose_store_was_closed_does_not_keep_the_next_one_of_its_process_out() {
+    let dir = tempfile::Builder::new()
+        .prefix("osh")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let first = startup::build(config(dir.path(), "allow_insecure_cookies = true"), None)
+        .await
+        .unwrap();
+    startup::recover(&first).await.unwrap();
+    // While the first has not stopped, a second is refused by the lock.
+    let refused =
+        match startup::build(config(dir.path(), "allow_insecure_cookies = true"), None).await {
+            Ok(_) => panic!("two Hubs of one process hold one lock"),
+            Err(why) => why.to_string(),
+        };
+    assert!(refused.contains("node.name_taken"), "{refused}");
+    let mut kept = vec![first];
+    for round in 0..3 {
+        let last = kept.last().unwrap();
+        last.dispatcher.shutdown();
+        last.events.flush().await;
+        last.store.close().await;
+        let app = startup::build(config(dir.path(), "allow_insecure_cookies = true"), None)
+            .await
+            .unwrap_or_else(|e| panic!("round {round}: {e}"));
+        startup::recover(&app).await.unwrap();
+        kept.push(app);
+    }
+}
+
+/// [C93, C116] A Hub that is dropped with its runtime, without an
+/// orderly stop, lets go of the member's lock and of its database: the
+/// next Hub of the process starts.
+#[test]
+fn a_hub_dropped_with_its_runtime_keeps_neither_the_lock_nor_the_database() {
+    let dir = tempfile::Builder::new()
+        .prefix("osh")
+        .tempdir_in("/tmp")
+        .unwrap();
+    for round in 0..3 {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let app = runtime
+            .block_on(async {
+                let app = startup::build(config(dir.path(), "allow_insecure_cookies = true"), None)
+                    .await?;
+                startup::recover(&app).await.unwrap();
+                Ok::<_, String>(app)
+            })
+            .unwrap_or_else(|e| panic!("round {round}: {e}"));
+        drop(runtime);
+        drop(app);
+    }
+}
+
+/// [C93, C116] A start that is refused part-way, after it took the
+/// member's lock, joined and set its deployer up, keeps neither the lock
+/// nor the database: the next start in the same process, on the same
+/// data directory and with the runtime still running, is not refused by
+/// it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_refused_part_way_keeps_neither_the_lock_nor_the_database() {
+    let dir = tempfile::Builder::new()
+        .prefix("osh")
+        .tempdir_in("/tmp")
+        .unwrap();
+    for round in 0..3 {
+        // A file the integrations read late in the start, after the
+        // deployer's gate and the steps of a rejoin were set.
+        let mut refused = config(dir.path(), "allow_insecure_cookies = true");
+        refused.integrations.ca_file = Some(dir.path().join("no-such-ca.pem"));
+        let why = match startup::build(refused, None).await {
+            Ok(_) => panic!("round {round}: a Hub started without its CA file"),
+            Err(why) => why.to_string(),
+        };
+        assert!(why.contains("integrations.ca_file"), "round {round}: {why}");
+    }
+    let app = startup::build(config(dir.path(), "allow_insecure_cookies = true"), None)
+        .await
+        .unwrap_or_else(|e| panic!("the start after the refused ones: {e}"));
+    startup::recover(&app).await.unwrap();
 }

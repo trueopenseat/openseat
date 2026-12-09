@@ -638,6 +638,7 @@ Administration. Needs the admin role and a token from `openseat login
 | `admin integrations disconnect <USER> <INTEGRATION>` | Remove a user's connection. |
 | `admin images` | The images of the backends that run content in images (`podman`): for each configured image, the id its reference resolves to now and its state, and each older id while a stored version or an environment refers to it. Columns: `IMAGE WHICH ID STATE PLATFORM SPACES VERSIONS ENVIRONMENTS`. `SPACES` counts the spaces whose active version runs on the id; `VERSIONS` the retained versions on it, apart from the active ones; `ENVIRONMENTS` the environments built on it. An id under a name no longer configured is listed as `older, not configured`. It never starts a container: an image not self-tested yet shows `not examined`. See [podman.md](./podman.md#living-with-images). |
 | `admin rebuild <SPACE>... \| --all \| --image <NAME> [--include-owner-integrations] [--to-backend <BACKEND> [--allow-weaker]] [--no-wait]` | Rebuild spaces against the platform the server has now, such as after an upgrade of its host or of an image, or move them to another backend. Below. |
+| `admin nodes` | The nodes of the installation: each start of a node's Hub (a *member*) that is not ended, and those that ended within a day. Columns: `NODE STATE ID PID HEARTBEAT RELEASE PLATFORM STARTED`. `*` after a name marks the node that answered. `STATE` is `joining`, `active`, `draining`, `gone` or `left`, with why an ended one ended (`silent`, `succeeded`, `stopped`, `stopped_running`). `HEARTBEAT` is the age of the last heartbeat by the database's clock, `-` on SQLite. An installation with one node lists that node. See [cluster.md](./cluster.md). |
 | `admin rebuilds <ID> [--cancel]` | Show a rebuild, or cancel it after the deployment under way. |
 
 ```bash
@@ -856,6 +857,18 @@ be used, and the names custom domains are served for), each interpreter and uv a
 `[[tools.installed]]` with the version it reports, and each of the six
 protections with how it is established. It ends with a result line. The exit
 status is 0 when the Hub would serve deployments, and 1 otherwise.
+
+Under `node:` it prints the node's name, the directory of the lock
+`member.lock` (the runtime directory, or what `node.runtime_dir` names),
+and which process last took the lock. Such a directory outside the data
+directory that is on a disk or a network file system is a problem. A unit
+`openseat-hub.service` that would remove the runtime directory at a stop
+(any `RuntimeDirectoryPreserve` but `yes`, when `node.runtime_dir` is not
+set), and a host that was suspended since it booted, are warnings. On
+PostgreSQL it also prints each member that is not ended, how far this host's
+clock is from the database's, and whether a Hub started here now could join.
+`check` reads the lock file and takes no lock: it does not disturb a serving
+Hub. See [cluster.md](./cluster.md).
 
 On the `systemd` backend the helper attempts each forbidden action in probe
 units. Attempts that succeeded or could not be judged are listed under

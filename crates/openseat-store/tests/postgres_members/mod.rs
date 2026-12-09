@@ -2123,6 +2123,166 @@ async fn a_cleaning_and_a_succession_wait_in_one_order() {
     }
 }
 
+/// C116(7): the succession locks the running runs it moves `FOR NO KEY
+/// UPDATE`. A deployment that records its run holds the run's key
+/// shared, through the foreign key of `deployments.run_id`; the
+/// succession does not wait for it, so the two cannot wait for each
+/// other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_succession_does_not_wait_for_a_writer_that_shares_a_run_s_key() {
+    let Some(case) = case().await else { return };
+    let store = case
+        .open_patient_as("a1160000000000000000000000000007")
+        .await;
+    let mut writer = case.admin().await;
+    let earlier = joined(&store, "alpha").await;
+    let owner = fx::user("ada");
+    store.insert_user(&owner).await.unwrap();
+    let mut space = fx::space("report", &owner);
+    space.kind = SpaceKind::Job;
+    store.insert_space(&space).await.unwrap();
+    let files = fx::bundle(&space, "sha256:aaaa");
+    store.insert_bundle(&files).await.unwrap();
+    let mut version = fx::version(&files);
+    version.plan = runs::job_plan();
+    let version = store.insert_version(&version).await.unwrap();
+    let mut running = runs::run(&version, &owner);
+    running.node_id = earlier.id.as_str().to_owned();
+    store.insert_run(&running).await.unwrap();
+    running.state = RunState::Running;
+    running.started_at = Some(NOW);
+    let running = store.update_run(&running, RunState::Queued).await.unwrap();
+
+    // What the check of the foreign key takes for a deployment that
+    // names the run, held open.
+    sqlx::query("BEGIN").execute(&mut writer).await.unwrap();
+    sqlx::query("SELECT 1 FROM runs WHERE id = $1 FOR KEY SHARE")
+        .bind(running.id.to_string())
+        .execute(&mut writer)
+        .await
+        .unwrap();
+    let succeeding = JoinRule {
+        succeeds: Some(earlier.id.clone()),
+        ..rule()
+    };
+    let successor = new_member("alpha");
+    let joined = tokio::time::timeout(
+        Duration::from_secs(10),
+        store.join_member(&successor, &succeeding),
+    )
+    .await
+    .expect("the succession waits for a writer that only shares the run's key");
+    assert!(matches!(joined.unwrap(), Joined::Member(_)));
+    sqlx::query("ROLLBACK").execute(&mut writer).await.unwrap();
+    // The run is the successor's.
+    let moved = store.run(running.id).await.unwrap().unwrap();
+    assert_eq!(moved.node_id, successor.id.as_str());
+    assert_eq!(moved.state, RunState::Running);
+    assert!(!store.retried().contains(&"40P01"));
+}
+
+/// A write through a handle of any kind.
+async fn any_write(store: &openseat_store::HubStore, name: &str) -> Result<(), StoreError> {
+    store
+        .acquire_lease(name, "test", 60_000, NOW)
+        .await
+        .map(|_| ())
+}
+
+/// [5.2a2, C96] Across a rejoin: the Hub's services use a handle that
+/// follows the member (`HubStore::following`), and a task keeps the
+/// handle of its first call (`pin_task`). A task of the earlier member
+/// that is held between two writes commits nothing when it is let go,
+/// although the handle it was given follows the new member by then;
+/// a task that starts after the rejoin writes as the new member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_task_of_the_earlier_member_commits_nothing_after_a_rejoin() {
+    use openseat_store::{HubStore, pin_task};
+    let Some(case) = case().await else { return };
+    let store = case
+        .open_patient_as("a7100000000000000000000000000001")
+        .await;
+    let other = case
+        .open_patient_as("b7100000000000000000000000000002")
+        .await;
+    let mut admin = case.admin().await;
+    let janitor = joined(&other, "janitor").await;
+    let lease = held(&other, "janitor", &janitor.id).await;
+    let earlier = joined(&store, "alpha").await;
+    let (following, follow) = HubStore::following(&HubStore::from(store.as_member(&earlier.id)));
+
+    // A task of the earlier member: one write, then it is held.
+    let (go, held_here) = tokio::sync::oneshot::channel::<()>();
+    let (first_done, first_seen) = tokio::sync::oneshot::channel::<()>();
+    let task = {
+        let following = following.clone();
+        tokio::spawn(pin_task(async move {
+            any_write(&following, "task-first").await.unwrap();
+            let _ = first_done.send(());
+            let _ = held_here.await;
+            any_write(&following, "task-second").await
+        }))
+    };
+    first_seen.await.unwrap();
+    assert_eq!(written(&mut admin, "task-first").await, 1);
+
+    // The member is declared gone, and the Hub rejoins as a new member.
+    let beat_at = beat_of(&other, &earlier.id).await.unwrap();
+    assert!(
+        other
+            .declare_gone(&earlier.id, beat_at, &lease)
+            .await
+            .unwrap()
+    );
+    let later = joined(&store, "alpha").await;
+    follow.set(&HubStore::from(store.as_member(&later.id)));
+
+    // A new task writes as the new member.
+    let fresh = following.clone();
+    tokio::spawn(pin_task(async move { any_write(&fresh, "new-task").await }))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(written(&mut admin, "new-task").await, 1);
+    // Outside a task's scope the handle follows as well.
+    any_write(&following, "service").await.unwrap();
+
+    // The task of the earlier member is let go: it commits nothing.
+    go.send(()).unwrap();
+    let answer = task.await.unwrap();
+    unavailable(answer);
+    assert_eq!(written(&mut admin, "task-second").await, 0);
+}
+
+/// [5.2a2, C5] Work "under" a lease: every writing transaction made in
+/// `under_lease` is checked against the named lease, and commits nothing
+/// once the lease has passed to another member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn work_under_a_lease_commits_nothing_once_the_lease_has_passed() {
+    use openseat_store::{HubStore, under_lease};
+    let Some(case) = case().await else { return };
+    let store = case
+        .open_patient_as("a7200000000000000000000000000001")
+        .await;
+    let mut admin = case.admin().await;
+    let alpha = joined(&store, "alpha").await;
+    let beta = joined(&store, "beta").await;
+    let handle = HubStore::from(store.as_member(&alpha.id));
+    let lease = held(&store, "scheduler", &alpha.id).await;
+    under_lease(&lease, any_write(&handle, "under-first"))
+        .await
+        .unwrap();
+    assert_eq!(written(&mut admin, "under-first").await, 1);
+    // The holder gives the lease up, and another member takes it.
+    store.drop_lease(&lease).await.unwrap();
+    let _taken = held(&store, "scheduler", &beta.id).await;
+    let answer = under_lease(&lease, any_write(&handle, "under-second")).await;
+    unavailable(answer);
+    assert_eq!(written(&mut admin, "under-second").await, 0);
+    // Outside the scope the member still writes.
+    any_write(&handle, "outside").await.unwrap();
+}
+
 /// A member that is cleaned with its ending has one time in `ended_at`
 /// and `cleaned_at`: the statement reads the server's clock once. With
 /// two readings the two differed by a millisecond now and then; here 300

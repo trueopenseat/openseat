@@ -12,6 +12,7 @@ use crate::model::{
     Beat, Beaten, EndedWhy, GoneReport, HostMark, JoinRefused, JoinRule, Joined, LeaseHeld, Leased,
     Member, MemberActivated, MemberState, Millis, NewMember, NodeId, RESERVED_LEASES, Release,
 };
+use crate::model::{DeploymentState, EndedDeployment};
 use crate::repo::{MemberRepo, StoreError, StoreResult};
 use openseat_types::ErrorCode;
 use openseat_types::id::EventId;
@@ -59,6 +60,12 @@ const UNCLEANED: &str = "SELECT id FROM nodes
 const LEFT_BEHIND: &str = "SELECT id, name, ended_at FROM nodes
     WHERE id <> ?1 AND (ended_at IS NULL OR cleaned_at IS NULL)
     ORDER BY created_at, id";
+
+/// The unfinished deployments of the member `?1`, read before the join
+/// ends them (C120(3)).
+const DEPLOYMENTS_TO_END: &str = "SELECT id, state FROM deployments
+    WHERE node_id = ?1 AND state NOT IN ('succeeded', 'failed', 'cancelled')
+    ORDER BY id";
 
 const INSERT_MEMBER: &str = "INSERT INTO nodes (id, name, state, release, release_serial,
         platform, fingerprints, boot_id, lock_dev, lock_ino, pid, process_started, proof,
@@ -502,17 +509,30 @@ impl SqliteStore {
     }
 }
 
-impl MemberRepo for SqliteStore {
-    async fn members_named(&self, name: &str) -> StoreResult<Vec<(Member, Option<Beat>)>> {
-        fetch_list(
-            q(MEMBERS_NAMED).bind(name.to_owned()),
-            &self.readers,
-            member_and_beat_from,
-        )
-        .await
-    }
+/// The unfinished deployments of the member `node`, as they are before
+/// the join ends them.
+async fn deployments_to_end(
+    conn: &mut SqliteConnection,
+    node: &str,
+) -> StoreResult<Vec<EndedDeployment>> {
+    fetch_list(q(DEPLOYMENTS_TO_END).bind(node.to_owned()), conn, |row| {
+        Ok(EndedDeployment {
+            id: super::parsed(row, "id")?,
+            was: word(row, "state", DeploymentState::parse)?,
+        })
+    })
+    .await
+}
 
-    async fn join_member(&self, new: &NewMember, rule: &JoinRule) -> StoreResult<Joined> {
+impl SqliteStore {
+    /// The transaction of `join_member`. `ended` gets the deployments
+    /// it ends; they are ended only if the join commits.
+    async fn join_in(
+        &self,
+        new: &NewMember,
+        rule: &JoinRule,
+        ended: &mut Vec<EndedDeployment>,
+    ) -> StoreResult<Joined> {
         crate::repo::check_name(new.id.as_str())?;
         crate::repo::check_name(&new.name)?;
         let now = now_ms();
@@ -550,6 +570,7 @@ impl MemberRepo for SqliteStore {
                 &mut *tx,
             )
             .await?;
+            ended.extend(deployments_to_end(&mut tx, earlier.as_str()).await?);
             end_deployments(&mut tx, earlier.as_str(), now).await?;
         }
         // Every other row that is not ended is stale here, whatever its
@@ -571,6 +592,7 @@ impl MemberRepo for SqliteStore {
             if ended_at.is_none() {
                 end_on(&mut tx, &id, None, SILENT, now).await?;
             }
+            ended.extend(deployments_to_end(&mut tx, &id).await?);
             clean_on(&mut tx, &id, &name, now).await?;
         }
         execute(
@@ -608,6 +630,34 @@ impl MemberRepo for SqliteStore {
         .ok_or_else(|| corrupt("id", ""))?;
         tx.commit().await.map_err(map_error)?;
         Ok(Joined::Member(Box::new(member)))
+    }
+}
+
+impl MemberRepo for SqliteStore {
+    async fn members_named(&self, name: &str) -> StoreResult<Vec<(Member, Option<Beat>)>> {
+        fetch_list(
+            q(MEMBERS_NAMED).bind(name.to_owned()),
+            &self.readers,
+            member_and_beat_from,
+        )
+        .await
+    }
+
+    async fn join_member(&self, new: &NewMember, rule: &JoinRule) -> StoreResult<Joined> {
+        Ok(self.join_member_ending(new, rule).await?.0)
+    }
+
+    async fn join_member_ending(
+        &self,
+        new: &NewMember,
+        rule: &JoinRule,
+    ) -> StoreResult<(Joined, Vec<EndedDeployment>)> {
+        let mut ended = Vec::new();
+        let joined = self.join_in(new, rule, &mut ended).await?;
+        if !matches!(joined, Joined::Member(_)) {
+            ended.clear();
+        }
+        Ok((joined, ended))
     }
 
     async fn activate_member(&self, id: &NodeId) -> StoreResult<MemberActivated> {

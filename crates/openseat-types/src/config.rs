@@ -961,6 +961,139 @@ impl Default for DatabaseConfig {
     }
 }
 
+/// The `[node]` table (stage 5, milestone 5.2): the only part of the
+/// configuration that must differ between the nodes of a cluster.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NodeConfig {
+    /// The node's name: lower-case letters, digits and `-`, at most 40
+    /// characters. Unique in the cluster and lasting. Without the key:
+    /// the host's own name on PostgreSQL, `local` on SQLite (C85).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The directory of the member's lock file `member.lock` (C93,
+    /// C116(3)): an absolute path on this machine. Without the key:
+    /// `/run/openseat` where a backend uses the helper, else `run` in
+    /// the data directory. Only the lock is there; every other runtime
+    /// file stays where it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_dir: Option<PathBuf>,
+}
+
+/// The longest name of a node.
+pub const MAX_NODE_NAME: usize = 40;
+/// The name of the one node of an installation on SQLite, unless
+/// `node.name` is set.
+pub const SQLITE_NODE_NAME: &str = "local";
+
+/// Whether `name` can be a node's name: 1 to 40 lower-case letters,
+/// digits and `-`.
+pub fn is_node_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NODE_NAME
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+impl NodeConfig {
+    /// The name this node goes by (C85): `node.name` when it is set; else
+    /// `local` on SQLite, and on PostgreSQL the name made from the host's
+    /// own name `host_name` ([`name_from_host`], C116(4)). A host without
+    /// a name is refused, naming the key.
+    pub fn resolve(&self, sqlite: bool, host_name: &str) -> Result<String, ConfigError> {
+        if let Some(name) = &self.name {
+            return Ok(name.clone());
+        }
+        if sqlite {
+            return Ok(SQLITE_NODE_NAME.to_owned());
+        }
+        let name = name_from_host(host_name);
+        if is_node_name(&name) {
+            return Ok(name);
+        }
+        Err(fail(
+            "node.name",
+            format!(
+                "is not set, and this host has no name of its own: set node.name to 1 to \
+                 {MAX_NODE_NAME} lower-case letters, digits and `-`"
+            ),
+        ))
+    }
+}
+
+/// The default name of a node, made from its host's name (C116(4)):
+/// letters in lower case, every character outside `a` to `z`, `0` to `9`
+/// and `-` as `-`, cut to [`MAX_NODE_NAME`] characters. So a host named
+/// `Hub_1.example.com` gives `hub-1-example-com`. Two hosts whose names
+/// fall together are told apart by `node.name`. A name set with
+/// `node.name` is never changed: it is checked as it is written.
+pub fn name_from_host(host_name: &str) -> String {
+    host_name
+        .chars()
+        .take(MAX_NODE_NAME)
+        .map(|c| {
+            let c = c.to_ascii_lowercase();
+            if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+/// The `[cluster]` table (stage 5, milestone 5.2). Only with PostgreSQL;
+/// every key must be equal on every node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClusterConfig {
+    /// Silence after which a node may be declared gone.
+    pub node_timeout: Duration,
+    /// How long a run continues without its Hub confirming it.
+    pub run_grace: Duration,
+    /// How often a node looks for changes and queued runs.
+    pub poll_interval: Duration,
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self {
+            node_timeout: Duration::from_secs(30),
+            run_grace: Duration::from_secs(300),
+            poll_interval: Duration::from_secs(2),
+        }
+    }
+}
+
+impl ClusterConfig {
+    fn is_default(&self) -> bool {
+        *self == ClusterConfig::default()
+    }
+}
+
+/// Refuses, in the file as written, any key of `[cluster]` with SQLite:
+/// an installation on SQLite has one node. A default cannot be told apart
+/// from an absent key once the file is read.
+fn refuse_cluster_keys(table: &toml::Table) -> Check {
+    let Some(cluster) = table.get("cluster").and_then(toml::Value::as_table) else {
+        return Ok(());
+    };
+    let sqlite = table
+        .get("database")
+        .and_then(toml::Value::as_table)
+        .and_then(|database| database.get("kind"))
+        .is_none_or(|kind| kind.as_str() == Some(DatabaseKind::Sqlite.as_str()));
+    if sqlite && let Some(key) = cluster.keys().next() {
+        return Err(fail(
+            &format!("cluster.{key}"),
+            "is used only with database.kind = \"postgres\": an installation on SQLite has one \
+             node; remove the [cluster] table, or move the installation to PostgreSQL",
+        ));
+    }
+    Ok(())
+}
+
 /// The keys of `[database]` that only PostgreSQL takes: all but `kind`.
 const POSTGRES_ONLY_KEYS: [&str; 14] = [
     "host",
@@ -1866,6 +1999,17 @@ pub struct HubConfig {
     /// for SQLite, which takes no key but `kind`.
     #[serde(skip_serializing_if = "DatabaseConfig::is_sqlite")]
     pub database: DatabaseConfig,
+    /// Without the table: the host's own name on PostgreSQL, `local` on
+    /// SQLite (stage 5, milestone 5.2).
+    #[serde(skip_serializing_if = "node_is_unnamed")]
+    pub node: NodeConfig,
+    /// Only with PostgreSQL. Not written out at its defaults.
+    #[serde(skip_serializing_if = "ClusterConfig::is_default")]
+    pub cluster: ClusterConfig,
+}
+
+fn node_is_unnamed(node: &NodeConfig) -> bool {
+    node.name.is_none() && node.runtime_dir.is_none()
 }
 
 impl Default for HubConfig {
@@ -1896,6 +2040,8 @@ impl Default for HubConfig {
             images: Vec::new(),
             safeguards: SafeguardsConfig::default(),
             database: DatabaseConfig::default(),
+            node: NodeConfig::default(),
+            cluster: ClusterConfig::default(),
         }
     }
 }
@@ -2118,6 +2264,7 @@ impl HubConfig {
         refuse_keys_of_other_kinds(&table)?;
         refuse_two_requirements(&table)?;
         refuse_database_keys(&table)?;
+        refuse_cluster_keys(&table)?;
         let config: HubConfig = toml::from_str(text).map_err(|e| {
             let at = e
                 .span()
@@ -2148,7 +2295,56 @@ impl HubConfig {
         self.validate_images()?;
         self.validate_podman()?;
         self.validate_safeguards()?;
-        self.validate_database()
+        self.validate_database()?;
+        self.validate_cluster()
+    }
+
+    fn validate_cluster(&self) -> Check {
+        if let Some(name) = &self.node.name {
+            ensure(
+                is_node_name(name),
+                "node.name",
+                "must be 1 to 40 lower-case letters, digits and `-`",
+            )?;
+        }
+        if let Some(dir) = &self.node.runtime_dir {
+            absolute("node.runtime_dir", dir)?;
+        }
+        let c = &self.cluster;
+        if self.database.is_sqlite() {
+            // A configuration built in code: the keys `parse` refuses.
+            let default = ClusterConfig::default();
+            let differs = [
+                ("node_timeout", c.node_timeout != default.node_timeout),
+                ("run_grace", c.run_grace != default.run_grace),
+                ("poll_interval", c.poll_interval != default.poll_interval),
+            ];
+            if let Some((key, _)) = differs.iter().find(|(_, differs)| *differs) {
+                return Err(fail(
+                    &format!("cluster.{key}"),
+                    "is used only with database.kind = \"postgres\": an installation on SQLite has one node; remove the key",
+                ));
+            }
+            return Ok(());
+        }
+        // A member's writes stop 20 s after its last heartbeat, and one
+        // heartbeat may take 5 s: a shorter timeout could declare a node
+        // gone while it still writes.
+        ensure(
+            (25_000..=3_600_000).contains(&c.node_timeout.as_millis()),
+            "cluster.node_timeout",
+            "must be from 25s to 1h",
+        )?;
+        ensure(
+            (120_000..=86_400_000).contains(&c.run_grace.as_millis()),
+            "cluster.run_grace",
+            "must be from 2m to 24h",
+        )?;
+        ensure(
+            (500..=60_000).contains(&c.poll_interval.as_millis()),
+            "cluster.poll_interval",
+            "must be from 500ms to 1m",
+        )
     }
 
     fn validate_sources(&self) -> Check {
@@ -5765,7 +5961,7 @@ path = "/usr/bin/python3.12"
             "client_secret_file",
             "tls_client_key",
         ];
-        const NOT_CREDENTIALS: [&str; 12] = [
+        const NOT_CREDENTIALS: [&str; 13] = [
             "tls_cert",
             "cert",
             "ca_file",
@@ -5780,6 +5976,8 @@ path = "/usr/bin/python3.12"
             "uv",
             "dir",
             "socket",
+            // The directory of the member's lock (C116(3)).
+            "runtime_dir",
         ];
         let example = include_str!("../hub.example.toml");
         let mut seen = Vec::new();
@@ -6776,5 +6974,161 @@ mod database_tests {
         config.check_client_key(uid).unwrap();
         config.tls_client_key = None;
         config.check_client_key(uid).unwrap();
+    }
+
+    #[test]
+    fn a_node_name_follows_its_rule_and_the_cluster_keys_their_bounds() {
+        let node = |name: &str| format!("{}[node]\nname = \"{name}\"\n", postgres(""));
+        for good in ["a", "node-1", "hub-east-2", &"n".repeat(40)] {
+            let config = HubConfig::parse(&node(good)).unwrap();
+            assert_eq!(config.node.name.as_deref(), Some(good));
+        }
+        for bad in [
+            "",
+            "Node",
+            "node_1",
+            "node.example",
+            "nöde",
+            &"n".repeat(41),
+        ] {
+            let message = message(&node(bad));
+            assert!(message.contains("node.name"), "{bad}: {message}");
+        }
+        // On SQLite the name may be set too.
+        let sqlite = format!("{BASE}[node]\nname = \"one\"\n");
+        assert_eq!(
+            HubConfig::parse(&sqlite).unwrap().node.name.as_deref(),
+            Some("one")
+        );
+        let cluster = |line: &str| format!("{}[cluster]\n{line}\n", postgres(""));
+        let config = HubConfig::parse(&cluster(
+            "node_timeout = \"45s\"\nrun_grace = \"2m\"\npoll_interval = \"1s\"",
+        ))
+        .unwrap();
+        assert_eq!(config.cluster.node_timeout, Duration::from_secs(45));
+        assert_eq!(config.cluster.run_grace, Duration::from_secs(120));
+        assert_eq!(config.cluster.poll_interval, Duration::from_secs(1));
+        let defaults = HubConfig::parse(&postgres("")).unwrap().cluster;
+        assert_eq!(defaults.node_timeout, Duration::from_secs(30));
+        assert_eq!(defaults.run_grace, Duration::from_secs(300));
+        assert_eq!(defaults.poll_interval, Duration::from_secs(2));
+        for (line, key) in [
+            ("node_timeout = \"24s\"", "cluster.node_timeout"),
+            ("node_timeout = \"2h\"", "cluster.node_timeout"),
+            ("run_grace = \"119s\"", "cluster.run_grace"),
+            ("run_grace = \"2d\"", "cluster.run_grace"),
+            ("poll_interval = \"100ms\"", "cluster.poll_interval"),
+            ("poll_interval = \"2m\"", "cluster.poll_interval"),
+        ] {
+            let message = message(&cluster(line));
+            assert!(message.contains(key), "{line}: {message}");
+        }
+        assert!(HubConfig::parse(&cluster("unknown = 1")).is_err());
+    }
+
+    #[test]
+    fn the_cluster_table_is_refused_on_sqlite_when_it_sets_anything() {
+        for line in [
+            "node_timeout = \"30s\"",
+            "run_grace = \"5m\"",
+            "poll_interval = \"2s\"",
+        ] {
+            for database in ["", "[database]\nkind = \"sqlite\"\n"] {
+                let message = message(&format!("{BASE}{database}[cluster]\n{line}\n"));
+                let key = line.split(' ').next().unwrap();
+                assert!(
+                    message.contains(&format!("cluster.{key}")) && message.contains("postgres"),
+                    "{line}: {message}"
+                );
+            }
+        }
+        // An empty table sets nothing.
+        HubConfig::parse(&format!("{BASE}[cluster]\n")).unwrap();
+        // A configuration built in code is held to the same rule.
+        let mut config = HubConfig::parse(BASE).unwrap();
+        config.cluster.run_grace = Duration::from_secs(600);
+        let message = config.validate().unwrap_err().message;
+        assert!(message.contains("cluster.run_grace"), "{message}");
+    }
+
+    #[test]
+    fn a_node_without_a_name_takes_the_hosts_or_local() {
+        let unnamed = NodeConfig::default();
+        assert_eq!(unnamed.resolve(true, "Some_Host").unwrap(), "local");
+        assert_eq!(unnamed.resolve(false, "hub-1").unwrap(), "hub-1");
+        // A host without a name has no default.
+        let message = unnamed.resolve(false, "").unwrap_err().message;
+        assert!(message.contains("node.name"), "{message}");
+        let named = NodeConfig {
+            name: Some("east".into()),
+            ..NodeConfig::default()
+        };
+        assert_eq!(named.resolve(true, "x").unwrap(), "east");
+        assert_eq!(named.resolve(false, "Not A Name").unwrap(), "east");
+    }
+
+    /// [C116(4)] The default name is made from the host's name, so a host
+    /// whose name has a dot, a capital or an underscore needs no key. A
+    /// name that is set is still checked as it is written.
+    #[test]
+    fn the_default_name_is_made_from_the_hosts_and_a_set_name_is_checked_strictly() {
+        let unnamed = NodeConfig::default();
+        for (host, name) in [
+            ("Hub-1", "hub-1"),
+            ("hub.example.com", "hub-example-com"),
+            ("Hub_1.Example.COM", "hub-1-example-com"),
+            ("h\u{f6}st 1", "h-st-1"),
+            ("-", "-"),
+        ] {
+            assert_eq!(unnamed.resolve(false, host).unwrap(), name, "{host}");
+            assert!(is_node_name(name));
+        }
+        // Cut to the bound of a name.
+        let long = format!("{}.example.com", "H".repeat(60));
+        let name = unnamed.resolve(false, &long).unwrap();
+        assert_eq!(name, "h".repeat(MAX_NODE_NAME));
+        // Two hosts whose names fall together get one name: the second is
+        // refused at its join, and sets `node.name`.
+        assert_eq!(
+            unnamed.resolve(false, "hub_1").unwrap(),
+            unnamed.resolve(false, "hub.1").unwrap()
+        );
+        // What the operator wrote is not mapped.
+        for name in ["Hub-1", "hub.example.com", "hub_1"] {
+            let text = format!("{BASE}[node]\nname = \"{name}\"\n");
+            let message = HubConfig::parse(&text).unwrap_err().message;
+            assert!(message.contains("node.name"), "{name}: {message}");
+        }
+    }
+
+    /// [C116(3)] `node.runtime_dir` is an absolute path, and is written
+    /// out only when set.
+    #[test]
+    fn the_runtime_directory_of_a_node_is_an_absolute_path() {
+        let config = HubConfig::parse(&format!(
+            "{BASE}[node]\nruntime_dir = \"/var/local/hub-1\"\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            config.node.runtime_dir.as_deref(),
+            Some(Path::new("/var/local/hub-1"))
+        );
+        assert!(toml::to_string(&config).unwrap().contains("runtime_dir"));
+        let plain = HubConfig::parse(BASE).unwrap();
+        assert_eq!(plain.node.runtime_dir, None);
+        assert!(!toml::to_string(&plain).unwrap().contains("[node]"));
+        let message = HubConfig::parse(&format!("{BASE}[node]\nruntime_dir = \"run/hub\"\n"))
+            .unwrap_err()
+            .message;
+        assert!(message.contains("node.runtime_dir"), "{message}");
+    }
+
+    #[test]
+    fn a_configuration_of_5_1_without_node_and_cluster_is_written_back_without_them() {
+        let config = HubConfig::parse(&postgres("")).unwrap();
+        assert_eq!(config.node, NodeConfig::default());
+        let written = toml::to_string(&config).unwrap();
+        assert!(!written.contains("[node]"), "{written}");
+        assert!(!written.contains("[cluster]"), "{written}");
     }
 }

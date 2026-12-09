@@ -48,6 +48,27 @@ allow_insecure_cookies = false
 #   statement_timeout = "30s"
 #   lock_timeout = "5s"
 
+# The name of this node among the Hubs that share one PostgreSQL database:
+# 1 to 40 lower-case letters, digits and "-". A name belongs to one host.
+# Default on PostgreSQL: the host's own name in lower case, with "-" for
+# every other character, cut to 40 characters; on SQLite "local". This
+# release serves a database with one node; the name is what `openseat
+# admin nodes` and the messages show. See docs/cluster.md.
+#   [node]
+#   name = "hub-1"
+# The directory of the lock file member.lock, which a Hub holds for its
+# life: an absolute path on this machine, in memory (tmpfs). Default:
+# /run/openseat where a backend uses the helper, else "run" in the data
+# directory. Set it where the data directory is shared between nodes.
+#   runtime_dir = "/run/openseat-hub-1"
+
+# How the nodes of one PostgreSQL database watch each other. Only with
+# database.kind = "postgres"; every key must be equal on every node.
+#   [cluster]
+#   node_timeout = "30s"     # silence after which a node may be declared gone (25s to 1h)
+#   run_grace = "5m"         # how long a run goes on without its Hub confirming it (2m to 24h)
+#   poll_interval = "2s"     # how often a node looks for changes (500ms to 1m)
+
 [content]
 # "subdomain", "host" or "same-origin". Required.
 # "host" serves every space on one host under a path and needs no wildcard

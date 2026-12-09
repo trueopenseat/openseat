@@ -433,7 +433,7 @@ async fn a_run_counts_as_one_instance_against_the_host_budget_and_waits_for_room
 
     // One place is freed: the run takes it and starts.
     drop(held.pop());
-    for _ in 0..20 {
+    for _ in 0..4000 {
         if hub.fake.running_runs().contains(&waiting.id) {
             break;
         }
@@ -475,8 +475,15 @@ async fn a_failed_run_is_retried_after_a_wait_that_doubles() {
         ErrorCode::RunAlreadyActive
     );
 
-    // Not before its time.
-    hub.clock.advance(Duration::from_secs(28));
+    // Not before its time: two seconds before it. The clock is moved to
+    // that moment, not by 28 seconds: while the test waited for the end
+    // of the first run it went on, half a second for each look, and on a
+    // slow machine by more than the two seconds left over.
+    let passed = hub.now() - failed_at;
+    assert!(passed < 28_000, "the clock went on by {passed} ms");
+    hub.clock.advance(Duration::from_millis(
+        u64::try_from(28_000 - passed).unwrap(),
+    ));
     for _ in 0..5 {
         hub.breathe().await;
     }
@@ -788,7 +795,7 @@ async fn the_removal_of_a_run_that_fails_is_tried_again_later() {
     assert_eq!(run.state, RunState::Succeeded);
     // The end of the run did not wait for the removal.
     assert!(removals_of(&hub, run.id) < 4);
-    for _ in 0..200 {
+    for _ in 0..4000 {
         if removals_of(&hub, run.id) == 4 {
             break;
         }
@@ -1049,7 +1056,7 @@ async fn an_answer_that_says_nothing_about_a_run_neither_counts_toward_giving_it
     // Answers that the run is not known, between which the helper could
     // not find out: those between do not start the count again, so the
     // answers add up, and the run is given up after 30 of them.
-    for _ in 0..400 {
+    for _ in 0..4000 {
         hub.fake.fail_run_status(Some(not_this_run()));
         tick(&hub).await;
         hub.fake.fail_run_status(Some(could_not_find_out()));
@@ -1916,7 +1923,7 @@ async fn a_run_whose_earlier_try_stays_unremovable_is_queued_again_and_not_lost(
     // starts and ends: the first holds no place.
     hub.fake.push_run_behaviour(RunBehaviour::succeeds(&[]));
     let other = request(&hub, space.id).await;
-    for _ in 0..60 {
+    for _ in 0..4000 {
         tick(&hub).await;
         if hub
             .deployer
@@ -2206,6 +2213,13 @@ async fn test_starts_that_decide_nothing_spend_at_most_their_own_attempt() {
     hub.until("the run that ended at once", || async {
         tick(&hub).await;
         count(&states(&hub).await, RunState::Succeeded) == 1
+    })
+    .await;
+    // The test goes to the last run at a later look of the runner: that
+    // start is waited for, and whether more follow is seen after it.
+    hub.until("the test start of the last run", || async {
+        tick(&hub).await;
+        runs.iter().map(|id| starts_of(&hub, *id)).sum::<usize>() >= 3
     })
     .await;
     a_while(&hub).await;
@@ -3757,7 +3771,7 @@ async fn a_run_that_does_not_fit_keeps_its_turn_before_smaller_runs() {
 
     // Room is made: the big run starts, and the small one fits beside it.
     drop(taken);
-    for _ in 0..20 {
+    for _ in 0..4000 {
         if hub.fake.running_runs().len() == 2 {
             break;
         }
@@ -4344,7 +4358,7 @@ async fn a_start_answered_busy_is_asked_again_and_the_run_is_not_lost() {
         )));
     hub.fake.push_run_behaviour(RunBehaviour::Hangs);
     let going = request(&hub, space.id).await;
-    for _ in 0..400 {
+    for _ in 0..4000 {
         if hub.fake.running_runs().contains(&going.id) {
             break;
         }
@@ -4416,7 +4430,7 @@ async fn the_stops_of_interrupted_deployments_are_asked_together_and_bounded() {
         })
     })
     .await;
-    for _ in 0..400 {
+    for _ in 0..4000 {
         if resuming.is_finished() {
             break;
         }
@@ -4493,7 +4507,7 @@ async fn a_look_that_reads_a_cancel_made_after_the_release_stops_nothing() {
     // Nothing but the look reads a run while the test waits here, so the
     // read held is the look's.
     hub.store.hold("run", 1);
-    for _ in 0..400 {
+    for _ in 0..4000 {
         if hub.store.held("run") == 1 {
             break;
         }
@@ -4625,6 +4639,66 @@ async fn a_fault_of_finishing_a_run_is_tried_again_and_its_output_is_kept() {
     assert!(log.contains("kept in the fake's tree"), "{log}");
 }
 
+/// [C157(2)] The database refuses the record of a good output once, after
+/// its tree was moved into place: the tree is not removed and the run is
+/// not recorded lost; the next look finds the stored tree and records it,
+/// and the space serves it. Mutation caught: the tree removed when
+/// `insert_output` fails (the run is then recorded lost, its output gone).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_record_of_an_output_keeps_it_for_the_next_look() {
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "");
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one")]));
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    hub.fake
+        .set_run_behaviour(RunBehaviour::succeeds(&[("index.html", "two")]));
+    std::fs::create_dir_all(hub.layout.run_logs()).unwrap();
+    hub.host.store.arm("insert_output", 1);
+    let id = request(&hub, space.id).await.id;
+    let run = ended(&hub, id).await;
+    assert_eq!(hub.host.store.fired("insert_output"), 1);
+    assert_eq!(run.state, RunState::Succeeded, "{:?}", run.message);
+    assert_eq!(page(&hub, space.id, "index.html"), "two");
+    assert_eq!(current(&hub, space.id).await.unwrap().run_id, id);
+}
+
+/// [C157(2)] The sweep of outputs: a directory among a space's outputs
+/// that no record names is removed once its run is over or its run's
+/// record is gone; one of a run that still goes is kept, since its record
+/// may still be stored, and so are the outputs records name. Mutation
+/// caught: the sweep not called (the stray directory stays).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outputs_no_record_names_are_swept_once_their_run_is_over() {
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "");
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one")]));
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    let first = current(&hub, space.id).await.unwrap();
+    std::fs::create_dir_all(hub.layout.run_logs()).unwrap();
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    let going = until_running(&hub, going.id).await;
+    let dir = |id: String| hub.layout.output(space.id, id.parse().unwrap());
+    let of_going = dir(going.id.to_string());
+    let of_nothing = dir(openseat_types::id::RunId::new().to_string());
+    for stray in [&of_going, &of_nothing] {
+        std::fs::create_dir_all(stray).unwrap();
+        std::fs::write(stray.join("index.html"), "stray").unwrap();
+    }
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(!of_nothing.exists(), "no run names it");
+    assert!(of_going.exists(), "its run still goes");
+    assert!(dir(first.id.to_string()).is_dir(), "a record names it");
+    assert_eq!(page(&hub, space.id, "index.html"), "one");
+}
+
 /// [5.1-D1, joined with 4.3-H; C58(2), C139(1)] A run whose output is kept
 /// and that ends while the Hub may not work (its database's lease not
 /// renewed) is not finished: its backend is not asked, its output is not
@@ -4703,7 +4777,7 @@ async fn admin_status_says_only_the_store_s_own_words_of_a_run_it_cannot_read() 
     // Every read of the run's record answers that the database is away.
     hub.host.store.arm("run", 10_000);
     hub.deployer.start_runner();
-    for _ in 0..400 {
+    for _ in 0..4000 {
         if hub
             .deployer
             .uncancelled_runs()

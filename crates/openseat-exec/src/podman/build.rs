@@ -1521,12 +1521,21 @@ impl PodmanBackend {
             };
             match self.run_step(live, &plan, left).await {
                 Ok(0) => {}
+                // The status the shim gives when it ends a step for its
+                // scratch tree; a step may also exit with it by itself, and
+                // a build step has no exit record the Hub reads (C138(1)
+                // mounts nothing else writable). So the message claims
+                // neither, keeps the status, and names the log, where the
+                // shim says it when it was the limit (C157(3)).
                 Ok(code) if code == i32::from(openseat_shim::watch::TREE_LIMIT_STATUS) => {
                     outcome = Err(Error::new(
                         ErrorCode::RestorePackageBuildFailed,
                         format!(
-                            "step {} of the build was ended: its scratch tree grew past {} or \
-                             {} entries (the build's log names it)",
+                            "step {} of the build ended with status {code}. The backend gives this \
+                             status to a step whose scratch tree grew past {} or {} entries, \
+                             and then says so in the build's log (\"a tree of the run is past \
+                             its limit\"); without that line, the step exited with {code} by \
+                             itself",
                             number + 1,
                             openseat_types::units::ByteSize::from_bytes(BUILD_SCRATCH_BYTES),
                             BUILD_SCRATCH_ENTRIES

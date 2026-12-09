@@ -397,6 +397,7 @@ jobs:
             --test e2e_mail --test e2e_variants --test e2e_params --test e2e_addresses
             --test e2e_sessions --test e2e_follow --test foreign_bundles --test integrations
             --test e2e_integrations --test e2e_fastapi --test e2e_postgres --test db_copy
+            --test members
       # The image's first start runs a server on its socket alone; the
       # server is ready when it answers on TCP.
       - name: Wait for the server
@@ -437,6 +438,9 @@ jobs:
           cargo test --locked -p openseat-hub --lib database::tests
           # Timed against the lease's 20 and 30 seconds: one test at a time.
           cargo test --locked -p openseat-hub --test e2e_postgres -- --test-threads=1
+          # One Hub as a member, as a release is built: without the
+          # feature `cluster-preview` (C116(6)). Timed as well.
+          cargo test --locked -p openseat-hub --test members -- --test-threads=1
           # `db copy` and the backup on PostgreSQL (5.1-D1); the restore
           # needs the client programs above, and fails without them.
           OPENSEAT_REQUIRE_CLIENTS=1 cargo test --locked -p openseat-hub --test db_copy
@@ -456,8 +460,15 @@ jobs:
   # installed here with the time-shifting library (C112).
   # OPENSEAT_REQUIRE_CLUSTER makes a test fail, not skip, when its database,
   # the programs or the library are missing. The Hub is built with the
-  # feature `cluster-preview`, which changes nothing until piece 5.2a2.
-  # The tests that need root run in the `host` job.
+  # feature `cluster-preview` (piece 5.2a2): such a Hub admits several
+  # members on one database, and the tests of several Hubs on one database
+  # (`e2e_postgres.rs`) run here with it. No release is built with it: the
+  # scripts that build the package and the image refuse its marker.
+  # Each node has a runtime directory of its own through `[node]
+  # runtime_dir` (C116(3)), so the tests of several nodes with one data
+  # directory run here, without root. The tests that need root, which are
+  # those of a node in a process-id namespace of its own, run in the `host`
+  # job.
   cluster:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -542,7 +553,7 @@ jobs:
       - name: Build the tests
         run: |
           cargo build --locked -p openseat-cli
-          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_harness --no-run
+          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_harness --test e2e_postgres --test members --no-run
       - name: Wait for the server
         run: |
           for _ in $(seq 60); do
@@ -623,6 +634,12 @@ jobs:
       - name: Test the cluster harness
         run: >-
           cargo test --locked -p openseat-hub --features cluster-preview --test cluster_harness
+          -- --test-threads=1
+      # Several Hubs on one database, each with a data directory of its
+      # own, and one Hub as a member (piece 5.2a2).
+      - name: Test the members
+        run: >-
+          cargo test --locked -p openseat-hub --features cluster-preview --test e2e_postgres --test members
           -- --test-threads=1
       - name: The server's log
         if: failure()
@@ -750,12 +767,13 @@ jobs:
       # test starts from the server programs on the machine.
       # OPENSEAT_REQUIRE_CLUSTER_ROOT makes the test fail, not skip, when it
       # is not root. Built without the feature `cluster-preview`, as the
-      # host tests build the Hub: the test starts one node at a time.
-      # The one test of the harness that needs root, named exactly: the
-      # step fails unless that test ran and passed. The server programs
-      # are those of the runner's image, or the distribution's, installed
-      # without a cluster of the system's own; the `cluster` job runs the
-      # version under test.
+      # host tests build the Hub, and then with it (piece 5.2a2). The
+      # tests of several nodes at once need no namespace and no root
+      # (C116(3)): they run in the `cluster` job. The tests of the harness
+      # that need root are named exactly: the step fails unless each ran
+      # and passed. The server programs are those of the runner's image, or
+      # the distribution's, installed without a cluster of the system's
+      # own; the `cluster` job runs the version under test.
       - name: Cluster harness, as root
         run: |
           if ! ls /usr/lib/postgresql/*/bin/initdb > /dev/null 2>&1; then
@@ -765,22 +783,34 @@ jobs:
               /etc/postgresql-common/createcluster.conf
             sudo apt-get install -y --no-install-recommends postgresql
           fi
-          bin=$(cargo test --locked -p openseat-hub --test cluster_harness \
-            --no-run --message-format=json \
-            | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' \
-            | grep '/cluster_harness-' | head -n 1)
-          [ -n "$bin" ] || { echo "the test program cluster_harness was not built"; exit 1; }
-          test=a_node_in_a_namespace_of_its_own_sees_no_process_of_the_test
-          log="$RUNNER_TEMP/cluster-harness-root.log"
-          status=0
-          sudo env "PATH=$PATH" OPENSEAT_TEST_CLUSTER_USER="$(id -un)" \
-            OPENSEAT_REQUIRE_CLUSTER_ROOT=1 OPENSEAT_REQUIRE_CLUSTER=1 \
-            OPENSEAT_TEST_PYTHON=/opt/openseat-python/cpython-3.13-linux-x86_64-gnu/bin/python3.13 \
-            "$bin" --test-threads=1 --nocapture --exact "$test" > "$log" 2>&1 || status=$?
-          cat "$log"
-          [ "$status" -eq 0 ] || exit "$status"
-          grep -q '^test result: ok\. 1 passed; 0 failed' "$log" \
-            || { echo "the test $test did not run: no test has that name"; exit 1; }
+          run_as_root() {
+            features="$1"; shift
+            # shellcheck disable=SC2086
+            bin=$(cargo test --locked -p openseat-hub $features --test cluster_harness \
+              --no-run --message-format=json \
+              | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' \
+              | grep '/cluster_harness-' | head -n 1)
+            [ -n "$bin" ] || { echo "the test program cluster_harness was not built"; exit 1; }
+            for test in "$@"; do
+              log="$RUNNER_TEMP/cluster-harness-root.log"
+              status=0
+              sudo env "PATH=$PATH" OPENSEAT_TEST_CLUSTER_USER="$(id -un)" \
+                OPENSEAT_REQUIRE_CLUSTER_ROOT=1 OPENSEAT_REQUIRE_CLUSTER=1 \
+                OPENSEAT_CLI_BINARY="$PWD/target/debug/openseat" \
+                OPENSEAT_TEST_PYTHON=/opt/openseat-python/cpython-3.13-linux-x86_64-gnu/bin/python3.13 \
+                "$bin" --test-threads=1 --nocapture --exact "$test" > "$log" 2>&1 || status=$?
+              cat "$log"
+              [ "$status" -eq 0 ] || exit "$status"
+              grep -q '^test result: ok\. 1 passed; 0 failed' "$log" \
+                || { echo "the test $test did not run: no test has that name"; exit 1; }
+            done
+          }
+          cargo build --locked -p openseat-cli
+          run_as_root "" \
+            a_node_in_a_namespace_of_its_own_sees_no_process_of_the_test \
+            a_second_hub_with_the_name_of_a_running_one_in_a_namespace_of_its_own_is_refused
+          run_as_root "--features cluster-preview" \
+            a_second_hub_with_the_name_of_a_running_one_in_a_namespace_of_its_own_is_refused
       # OPENSEAT_TEST_SHADOW_MODE: one test of openseat-pam makes
       # /etc/shadow mode 0000 for one attempt, as on Rocky; the script puts
       # the mode back on any exit. On this throwaway machine only.

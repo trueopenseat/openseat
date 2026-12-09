@@ -122,33 +122,44 @@ makes a second one.
 
 ## Two Hubs on one database
 
-One Hub at a time uses a database. A Hub takes the `hub` lease when it
-starts, timed by the database's own clock so that the hosts' clocks do
-not matter, and renews it every 10 seconds for 30, from the moment it is
-taken. The lease names the Hub's process by a random identity made at its
-start, beside its pid and host, so that two processes with the same pid
-and host name are never taken for one another; every connection of the
-Hub carries the identity in its `application_name`.
+One Hub at a time serves a database in this release. Each Hub joins the
+database as a *member* when it starts: a row in the table `nodes`, with
+the node's name, the Hub's process and a mark of its host. While it runs
+it sends a heartbeat every 5 seconds, timed by the database's own clock
+so that the hosts' clocks do not matter. [cluster.md](./cluster.md) says
+what a member is and what an operator sees of it.
 
-*   **A second Hub** started while the first runs waits up to 35 seconds
-    for the lease and then refuses to start with
-    `storage.database_in_use`, naming the holder (`hub pid … on …`).
-*   **A Hub stopped cleanly** gives the lease up: the next one starts at
-    once.
-*   **A Hub killed** (`SIGKILL`, a crash, a host that went away) keeps the
-    lease until it runs out: a Hub started again within 30 seconds waits
-    for that.
-*   **Every write checks the lease on the server.** Each transaction
+*   **A second Hub** of another node, started while the first runs,
+    waits up to 35 seconds for the first to end and then refuses to start
+    with `storage.database_in_use`, naming the first's node and process.
+    It leaves no row of its own that is not ended.
+*   **A second Hub with the same runtime directory**, so on the same
+    host with the same configuration, is refused at once with
+    `node.name_taken`: every Hub holds a lock on `member.lock` in its
+    runtime directory for its life.
+*   **A Hub stopped cleanly** ends its member's row itself: the next one
+    starts at once.
+*   **A Hub killed** (`SIGKILL`, a crash) and started again on the same
+    host takes over at once: the lock in its runtime directory proves
+    that the earlier process has ended. It does not wait for anything.
+    Before stage 5.2 it waited up to 30 seconds for its old lease.
+*   **A Hub whose host went away**, and that is started on another host
+    or after a restart of its host, waits until the heartbeat of its
+    earlier row is older than `cluster.node_timeout` (30 seconds), and
+    then joins.
+*   **The leases.** The lease `hub` is now the lease of the commands
+    alone: a Hub does not hold it, and a Hub does not join while a
+    command holds it. The work that one Hub at a time does (firing the
+    schedules, following sources, sending mail) is under the lease
+    `scheduler`, which a member holds and renews.
+*   **Every write checks the member on the server.** Each transaction
     that changes data, the migrations' included, ends by reading the
-    lease row, locked for sharing, and asks that it still names this Hub
-    and its fencing number and runs out later than the server's own clock
-    plus a margin. Only then is the commit sent; otherwise the
+    member's row, locked for sharing, and asks that it is still not
+    ended and that its heartbeat is fresh by the server's own clock. Only then is the commit sent; otherwise the
     transaction is rolled back and answers `503`
-    `storage.database_unavailable`. A Hub that takes the lease changes
+    `storage.database_unavailable`. Whoever ends a member changes
     that row, so it waits for such a transaction to end, and every later
-    one of the Hub before finds another holder. A renewal waits only for
-    the transactions already at that read: one that comes later waits
-    behind the renewal, so a busy Hub still renews in time. A lost fail-over, a
+    one of that member finds itself ended. A lost fail-over, a
     stepped clock on the server or a paused machine therefore cost
     refused writes, never two Hubs that both commit.
 *   **A writer that stalls after that read** holds the lease row for at
@@ -164,7 +175,7 @@ Hub carries the identity in its `application_name`.
     server with SQLSTATE `25006`. The check above is in the store's
     code; this one is the server's, and catches a write that bypasses
     the store.
-*   **A Hub cut off from its database** that has not renewed the lease
+*   **A Hub cut off from its database** whose heartbeat was not answered
     for 20 seconds sends no write any more: it starts no run, fires no
     schedule, starts no instance and builds no held environment again,
     and answers writes with `503`
@@ -173,8 +184,10 @@ Hub carries the identity in its `application_name`.
     running and their ends are recorded when the database is back;
     `/.openseat-hub/live` and `/.openseat-hub/ready` stay `200` until
     `access.max_stale` has passed. It keeps asking, and once the database
-    answers and the lease still carries its fencing number, it renews
-    the lease, also after it ran out, and carries on.
+    answers and nobody ended its member meanwhile, it carries on as the
+    same member. If its member was declared gone, it joins again as a
+    new member and keeps what it runs; its readiness does not change
+    meanwhile.
 *   **No step on a backend begins while the Hub may not work.** Before
     each step that changes something on a backend (a start, a build, a
     resolution, the preparation of a space's data, each step of a move,
@@ -187,23 +200,26 @@ Hub carries the identity in its `application_name`.
     skipped, and the start's recovery stops there. A step already handed to a backend ends, and ends before
     the Hub stops; what the Hub would write of it is refused. No mail is
     sent while writes are refused. Stops, reads and probes still run.
-*   **A Hub that finds another holder** leaves at once with
-    `storage.database_in_use`, and leaves its runs and instances as they
-    are: it lets go of its runs first, as at a stop, and stops or removes
-    none of them. A second Hub takes the lease only once it has run out by the
-    database's clock, and then ends the sessions of the Hub that held it
-    before. This is help, not the guarantee, which is the check above: it
+*   **A Hub that is refused when it joins again** stops its instances
+    and leaves with the refusal's code. The sessions of a Hub that was
+    succeeded are ended by the Hub that took over. This is help, not the
+    guarantee, which is the check above: it
     needs the Hub's role to be a member of the role of those sessions,
     which the same role is, or to have `pg_signal_backend`. Each session
     not ended is named in the log with its process id and state, and
     whether the role may not end it or it did not end within 5 seconds.
-    A job
-    of a Hub that was cut off can then run a second time on another host
-    until stage 5.2 bounds it.
-*   **Commands that write** take the lease too, renew it while they
-    work, and refuse with `storage.database_in_use` while a Hub runs:
+*   **Commands that write** take the lease `hub`, renew it while they
+    work, and refuse with `storage.database_in_use` while a member is
+    not ended and its heartbeat is fresh, so while a Hub runs:
     `init-admin`, `rotate-keys`, `backend open` and `backend assign`, and
-    `db copy` on its target. Stop the Hub first. Like a starting Hub, a
+    `db copy` on its target. Stop the Hub first. After a Hub that was
+    killed, or whose host went away, a command ends its member as silent
+    once its heartbeat is 30 seconds old, and is then still refused until
+    5 minutes and 40 seconds after that last heartbeat: what the Hub ran
+    may still run until then. The message says how long is left. (The
+    release before waited the 30 seconds of the lease.) A Hub stopped in
+    an orderly way holds no command up, and a Hub started again on the
+    same host takes over at once. Like a starting Hub, a
     command asks again for up to 5 seconds when the take cannot be
     answered (a writer that stalled, a connection lost); a refusal of the
     role's sign-in or of TLS is said at once.
@@ -213,9 +229,10 @@ Hub carries the identity in its `application_name`.
     The whole text goes to the Hub's log. `admin status` says the same of
     a run whose record could not be read.
 *   **Migrations.** A new, empty schema is migrated when the first Hub
-    starts. A schema that has tables is migrated only by the Hub that
-    holds the lease: a newer release started beside a running Hub waits,
-    and never changes the schema under it. An empty schema is looked at
+    starts. A schema that has tables is migrated only by a Hub that
+    has joined, or, for a schema from before stage 5.2, by the Hub that
+    holds the lease `hub`: a newer release started beside a running Hub
+    waits, and never changes the schema under it. An empty schema is looked at
     again under the migration lock: when another Hub migrated it in the
     meantime, nothing is applied before the lease is held.
 

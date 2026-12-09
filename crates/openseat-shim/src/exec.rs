@@ -672,6 +672,7 @@ fn failed(place: Place, say: &mut Say, failure: Failure, status: u8) -> u8 {
     let record = ExitRecord {
         status: Some(i32::from(status)),
         failed: Some(failure),
+        tree_limit: Some(false),
         ..ExitRecord::default()
     };
     write_record(place, &record, say);
@@ -829,6 +830,7 @@ pub fn run(options: &Options) -> u8 {
     let oom_after = oom_kills();
     let mut record = ExitRecord {
         deadline: deadline_hit.load(Ordering::SeqCst),
+        tree_limit: Some(false),
         oom_kills: match (oom_before, oom_after) {
             (Some(before), Some(after)) => after.saturating_sub(before),
             _ => 0,
@@ -864,6 +866,9 @@ pub fn run(options: &Options) -> u8 {
         say.line(&format!(
             "a tree of the run is past its limit, {why}: the command was ended"
         ));
+        // The record says so: the status alone is one a workload can
+        // give itself (C157(3)). The workload's own status stays in it.
+        record.tree_limit = Some(true);
         TREE_LIMIT_STATUS
     } else {
         status

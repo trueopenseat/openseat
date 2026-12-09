@@ -12,7 +12,8 @@ pub const STATUS: Route = Route::new(Method::Get, "/api/v1/admin/status");
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeStatus {
-    /// The node's id; `local` on a single host.
+    /// The node's name (`node.name`): `local` on SQLite; on PostgreSQL the
+    /// name set, or the one made from the host's name.
     pub id: String,
     /// The host's name as the operating system reports it.
     pub host: String,

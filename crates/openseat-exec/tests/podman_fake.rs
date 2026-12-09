@@ -3128,6 +3128,7 @@ async fn an_exit_record_that_is_not_the_spaces_is_ignored() {
         signal: Some(9),
         oom_kills: 0,
         deadline: false,
+        tree_limit: None,
         failed: None,
     }
     .to_text();
@@ -7336,9 +7337,12 @@ async fn a_run_is_made_as_planned_succeeds_and_hands_over_its_output() {
 /// [C140(2)] A run's shim watches its working copy and its output: the
 /// output by `limits.output_size` and `limits.output_files`, the working
 /// copy by the bundle's limits and the output's. The shim's own status
-/// for a tree past its limits (251) is the end `tree_limit`, with no exit
-/// status, and no output is handed over. Mutation caught: the status read
-/// as a failure of the content.
+/// for a tree past its limits (251), with no record the Hub can read (as
+/// on a real host, and here: the fake's container writes none), is the
+/// end `tree_limit`, with no exit status, and no output is handed over; a
+/// record that says the limit did not end it is the unit test of
+/// `run_end`'s (C157(3)). Mutation caught: the status read as a failure
+/// of the content.
 #[tokio::test]
 async fn a_run_past_its_trees_limits_ends_tree_limit() {
     use openseat_types::spec::{OutputTree, RunEnd, RunStatus};
@@ -9256,11 +9260,17 @@ async fn a_state_the_note_cannot_explain_keeps_its_note() {
         .join(format!(".{space}.partial"));
     std::fs::create_dir_all(&partial).unwrap();
     std::fs::write(partial.join("half.txt"), "half").unwrap();
+    // C157(1): the error can become the deployment's failure, which the
+    // owner reads; it names the space, and no path of the host.
+    let data = place.settings.layout.data_dir().display().to_string();
     for _ in 0..2 {
         let e = backend.hand_over_space(space).await.unwrap_err();
         assert!(e.message.contains("nothing is decided"), "{e}");
+        assert!(!e.message.contains(&data), "no path of the host: {e}");
+        assert!(e.message.contains(&space.to_string()), "{e}");
         let e = backend.take_space(space).await.unwrap_err();
         assert!(e.message.contains("nothing is decided"), "{e}");
+        assert!(!e.message.contains(&data), "no path of the host: {e}");
         assert!(
             !matches!(
                 backend_error(&e),
@@ -9406,13 +9416,15 @@ async fn a_neutral_form_beside_data_with_no_note_is_kept_and_named() {
         for _ in 0..2 {
             let handed = backend.hand_over_space(space).await.expect_err(way);
             let taken = backend.take_space(space).await.map(|_| ()).expect_err(way);
+            // C157(1): the errors, and the emptiness question the move's
+            // hand-over check asks (its error becomes the deployment's
+            // failure), name the space and no path of the host; the
+            // Hub's log names the paths.
+            let data = place.settings.layout.data_dir().display().to_string();
             for e in [&handed, &taken] {
                 assert!(e.message.contains("no note of a move"), "{way}: {e}");
-                assert!(
-                    e.message
-                        .contains(&neutral(&place, space).display().to_string()),
-                    "{way}: {e}"
-                );
+                assert!(e.message.contains(&space.to_string()), "{way}: {e}");
+                assert!(!e.message.contains(&data), "{way}: no path: {e}");
                 assert!(
                     !matches!(
                         backend_error(e),
@@ -9425,7 +9437,11 @@ async fn a_neutral_form_beside_data_with_no_note_is_kept_and_named() {
                 );
             }
             let asked = backend.space_data_empty(space).await.unwrap_err();
-            assert!(asked.message.contains("neutral form"), "{way}: {asked}");
+            assert!(
+                asked.message.contains("in the middle of a move"),
+                "{way}: {asked}"
+            );
+            assert!(!asked.message.contains(&data), "{way}: no path: {asked}");
             assert!(neutral(&place, space).join("private.txt").exists(), "{way}");
             assert_eq!(
                 std::fs::read_dir(&here).unwrap().count(),

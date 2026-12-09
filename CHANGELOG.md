@@ -9382,6 +9382,97 @@ Test code only.
   deadlock, a sixth kind of round races a cleaning with the
   successor's join.
 
+### Stage 5, piece 5.2a2: the Hub joins its database as a member
+
+- Every Hub joins its database as a member when it starts: a row in
+  `nodes` with the node's name, the release, the platform and a mark
+  of its host. A release admits one member that is not ended (C90). A
+  second Hub of another node waits 35 seconds and stops with
+  `storage.database_in_use`, naming the first, and leaves no row that
+  is not ended. Several members at once need the feature
+  `cluster-preview` of `openseat-hub`. No release is built with it:
+  the scripts that build the package and the image refuse a Hub that
+  has its marker.
+- New configuration: `[node] name` (default: the host's own name on
+  PostgreSQL, `local` on SQLite) and `[cluster]` with `node_timeout`,
+  `run_grace` and `poll_interval`. `[cluster]` is refused with SQLite.
+  A Hub with the configuration of 5.1 starts as before and is the one
+  member.
+- Every Hub holds an exclusive lock on `member.lock` in its runtime
+  directory for its life (C93). The lock, with the boot's identifier
+  and the file's device and inode numbers in the member's row, proves
+  to the next start that the earlier process has ended. A Hub that was
+  killed and is started again on the same host takes over at once: the
+  earlier row becomes `gone` with `succeeded`. Until now a Hub on
+  PostgreSQL waited up to 30 seconds for its old lease. A second Hub
+  with the runtime directory of a running one is refused at once with
+  `node.name_taken`, on SQLite as well.
+- A start with a name whose row is fresh and was written by another
+  boot, or with another lock file, waits. It joins once the row's
+  heartbeat is older than `cluster.node_timeout`, and declares the row
+  gone itself (C106). With `cluster-preview` it refuses with
+  `node.name_taken` after 45 seconds.
+- On PostgreSQL a member sends a heartbeat every 5 seconds. On SQLite
+  nothing periodic is written for the membership. From 20 seconds
+  after its last answered heartbeat a Hub starts no work and sends no
+  write, as 5.1's Hub did for its lease.
+- A Hub whose heartbeat is answered "gone" rejoins (C92): it cancels
+  the work of the earlier member, joins as a new member, keeps what it
+  runs and is `active` again. Its readiness does not change meanwhile.
+  A task of the earlier member commits nothing afterwards (C96): the
+  deployer's tasks keep the store handle of their first call.
+- A Hub stopped by the stop signal ends its row as `left`: `stopped`,
+  or `stopped_running` while instances or runs go on (C111). The next
+  start does not wait.
+- The Hub no longer holds the `hub` lease; the commands do, as before.
+  The scheduler, the follower and the outbox hold the lease
+  `scheduler` as a member (`hold_lease`), and write under it. A schema
+  from before the members is still migrated under the `hub` lease, and
+  the Hub joins after that.
+- `/.openseat-hub/ready` needs an active member, or one that rejoins.
+- `GET /api/v1/admin/nodes` and `openseat admin nodes` list the
+  members that are not ended and those that ended within a day.
+  `admin status` names the node.
+- `openseat-hub check` prints a `node:` section: the name, the runtime
+  directory, who last took the lock, and on PostgreSQL the members,
+  this host's clock beside the database's, and whether a Hub started
+  now could join. A runtime directory outside the data directory that
+  is not in memory is a problem. A unit that would remove the
+  directory at a stop, and a host that was suspended since it booted,
+  are warnings. `check` takes no lock.
+- New error codes: `node.name_taken`, `node.mismatch`,
+  `node.filesystem` and `node.session_elsewhere`. The last two are not
+  given by any Hub yet.
+- `openseat_types::release::SERIAL` is 1. A member whose release is
+  more than one before or after another's is refused with
+  `node.mismatch`.
+- In the store (a commit of its own): a handle that follows the
+  member (`HubStore::following`), and the task scopes `pin_task` and
+  `under_lease`.
+- New guide `docs/cluster.md`; `configuration.md`, `postgres.md`,
+  `cli.md` and `troubleshooting.md` are brought up to date.
+- Tests: `tests/members.rs` (one Hub as a member, on both databases),
+  `tests/e2e_postgres.rs` (several Hubs on one database, a Hub cut
+  off, a rejoin), `tests/cluster_harness.rs` (as root: two Hubs with
+  one name in namespaces, three nodes at once, the schedules across
+  three nodes), unit tests of `case_of`, of the lock and of `check`'s
+  findings, and store tests of the follow handle and the scopes.
+- Tests changed because what they stated is no longer true. A Hub
+  killed and started again no longer waits for a lease; the test now
+  states the succession within 10 seconds. A Hub cut off is no longer
+  displaced by a second Hub that takes its lease; the test now states
+  that it carries on as the same member. In the harness's test of
+  three nodes in turn, the second node beside the first now stops at
+  once with `node.name_taken`, because the two share a runtime
+  directory. The harness's test of a node in a namespace reads the
+  Hub's own process number from `nodes.pid`. The deployer's tests join
+  a member before they start, because the leases are held by members.
+  The route count is 92 and the error code count 144.
+- Not in this piece: the janitor (5.2a3), the checks of the shared
+  data directory, the take-back of runs and instances at a rejoin
+  beyond keeping them, and a way to give a Hub outside a namespace a
+  runtime directory of its own.
+
 ### Stage 5, piece 5.2a1: an ending stores one time
 
 - On PostgreSQL a member that is cleaned with its ending (an orderly
@@ -9394,3 +9485,270 @@ Test code only.
   a command out. SQLite always took one time.
 - Tests: each of these statements reads the clock once (read from the
   source); 300 leaves and 300 successions each store one time.
+
+### Stage 5, piece 5.2a2, the C116 round: what the review found, and `[node] runtime_dir`
+
+- A rejoin ends what the earlier member left (C116(1)). At the step
+  `joined` the Hub ends, through the new member's handle, the
+  unfinished deployments that name the earlier member and that no task
+  of this process drives, as `deploy.interrupted`, fails the changes
+  that were under way when the rejoin began, and frees their spaces.
+  The space no longer answers `deploy.in_progress` until a restart.
+  The deployer learns the new member's id before the handles follow
+  it. The housekeeping counts the earlier ids of its own process as
+  its own.
+- A start recovers its own earlier member's work only (C116(2)).
+  With one member (a build without `cluster-preview`, and SQLite) a
+  start does what 5.1 did: it takes up or fails everything that no
+  live other member holds. With several members it takes the work
+  that names its own id, the work of ended members with its own
+  node's name, and the rows that name no member. It leaves the work
+  of ended members of other names to the janitor (5.2a3), and the
+  work of live members alone. While another member lives it leaves
+  unfinished changes, environments in `building` and temporary
+  directories of uploads as they are and says so in the log: such a
+  row names no member, so the start cannot know whose it is.
+- New key `[node] runtime_dir` (C116(3)): the directory of the
+  member's lock. It must be an absolute path. The default is as
+  before. A Hub that cannot make or lock the directory refuses to
+  start with the new code `node.runtime_dir`. `check` judges the
+  directory that is used, and warns about
+  `RuntimeDirectoryPreserve=restart` as well. The error code count is
+  145.
+- A node's default name is made from the host's name (C116(4)):
+  lower case, every other character than `a` to `z`, `0` to `9` and
+  `-` becomes `-`, cut to 40 characters. A name set with `node.name`
+  is still checked strictly. The message of `node.name_taken` names
+  the key.
+- The outbox is not marked before sending (C116(5)): nothing changed
+  in the product. A new test kills the sender between sending and
+  recording: the mail arrives twice at most and is recorded once.
+- In the store (commits of their own): the succession locks runs
+  `FOR NO KEY UPDATE` (C116(7)), and a store says whether it was
+  closed (`is_closed`).
+- Two faults that the first hosted run of the tests showed. A start
+  that was refused, and a Hub that was dropped, kept the member's
+  lock and the database open: the rejoin steps held the deployer,
+  the deployer's start gate held the membership. The gate now holds
+  it weakly. And a Hub whose store was closed counted as running for
+  the lock: the next Hub of the same process was refused by its own
+  process's lock. A process now holds one lock per directory, and a
+  later Hub of the process takes it over from an earlier one whose
+  store is closed. Another process is refused as before. A start that
+  is refused after it opened the database now closes it before it
+  answers: on SQLite the next start in the same process was refused
+  with `storage.database_unavailable` by the connections still open.
+- The tests never make or lock anything in the machine's
+  `/run/openseat`. The host tests on the `systemd` backend put the
+  member's lock in a directory of the test user's own in the temporary
+  directory, with `node.runtime_dir`; so do the tests of
+  `[isolation] require` and of the safeguards on `systemd`.
+- The line that says how the Hub joined is written after the
+  warnings of the start, so that the start log of a Hub with a
+  backend for testing begins with `TESTING ONLY` again (the image's
+  test).
+- The harness gives a node outside a namespace a runtime directory of
+  its own through the key. The tests of three nodes at once and of
+  the schedules across three nodes need no root and run in the
+  `cluster` job. `tests/members.rs` on PostgreSQL without the feature
+  runs in the `postgres` job.
+- Tests: a deployment under way at a rejoin, end to end on
+  PostgreSQL; a first Hub that lives but is silent, for the build
+  without the feature; the lock's directory and its refusal; a Hub
+  stopped by closing its store, and a Hub dropped, in one process;
+  the deployer's `tests/members.rs`; the store's test of the lock
+  mode; the name made from the host's; the mail test above. The body
+  of `a_backend_without_a_required_protection_serves_the_api_and_deploys_nothing`
+  is back.
+- Tests changed because what they stated is no longer true. The
+  harness's test that a runtime directory of its own outside a
+  namespace is refused now states that it is given, and that a
+  directory "of" a node that does not exist is refused before
+  anything starts; it has a new name. The unit test of `check` now
+  states that `RuntimeDirectoryPreserve=restart` is warned about. The
+  test of a node without a name now states the mapped name. The test
+  of the schedules across three nodes waits, before it stops the
+  holder, until the run of the last firing has ended and the next
+  firing is at least 20 s away. A run that is under way when its
+  member stops stays unfinished until the janitor (5.2a3) ends it, and
+  holds every later firing of the schedule back with
+  `run.already_active`, whichever node holds the lease. That, not a
+  late take-over of the lease, made the hosted run fail: in a run
+  here with a job of 20 s the lease was taken over within 10 s, and
+  each later firing was refused. The test of the start log's first line
+  reads the first line on SQLite only, as the image's test does; on
+  PostgreSQL the lines of the database's opening come first.
+- Comments only (C116(8)): a run's watcher will pin its handle at its
+  spawn with piece 5.2d1; a refused rejoin will stop the runs it
+  could not keep with the take-back.
+
+### Stage 4, C157: no host path in a move's refusals; a refused record keeps the output; 251 by itself
+
+- On `podman`, the refusal of the look at a space's data while its
+  neutral form is there, the error of a move's note that does not fit
+  what is there, and the error of a neutral form that no note explains
+  no longer name a path of the host. They can become a deployment's
+  failure, which the space's owner reads. They name the space and the
+  state; the paths go to the Hub's log as a warning. C147(3) did this
+  for one refusal and missed these three.
+- A run whose output is kept: when the database refuses the record of
+  the output after its tree was moved into place, the tree is no longer
+  removed. An error that says the database cannot be reached is asked
+  again, twice as long after each try, as the finish of a kept run is;
+  the run stays `running` meanwhile. A Hub that lets go of its runs
+  records nothing, and the next Hub finds the stored tree and records
+  it. A run cancelled meanwhile gives its output up. Before, the tree
+  was removed, the run recorded lost, and the next look answered that
+  the run "left no output directory".
+- New: the sweep of a job space's outputs. Each pass of retention, and
+  each run's end, removes an output directory that no record names,
+  once its run is over or its run's record is gone. Before, nothing
+  removed such a directory; the plan's "sweep that already removes
+  outputs no run names" did not exist.
+- The shim's exit record says whether the watch of a run's trees ended
+  the workload (`tree_limit=true` or `false`). Status 251 with a record
+  that says `false` is the workload's own: the run fails with
+  `run.failed` and exit code 251, not `run.output_too_large`. A record
+  without the field (a shim of an earlier release) and a record the Hub
+  cannot read leave the reading by the status, as before. On a real
+  host the Hub usually cannot read the record (the file is the
+  runtime's, 0640), so there a workload's own 251 is still read as the
+  limit. A Hub of an earlier release refuses a record with the new
+  field and reads it as no record.
+- A build step that ends with 251 has no exit record the Hub reads. Its
+  message now names the status and both readings, and points to the
+  shim's line in the build's log, instead of saying that the scratch
+  tree grew past its limit.
+- `docs/podman.md` and `docs/troubleshooting.md` say this.
+- Tests: the move's refusals hold no path of the host's data directory
+  (`a_neutral_form_beside_data_with_no_note_is_kept_and_named`,
+  `a_state_the_note_cannot_explain_keeps_its_note`); a record of an
+  output refused once is recorded at the next look
+  (`a_refused_record_of_an_output_keeps_it_for_the_next_look`); the
+  sweep of outputs; `run_end` with and without the claim and with an
+  older shim's record; the shim's record with the limit and with a
+  workload that exits 251 by itself.
+- Tests changed because what they stated is no longer true:
+  `a_neutral_form_beside_data_with_no_note_is_kept_and_named` asserted
+  that the errors name the neutral form's path; it now asserts that
+  they name the space and no path of the host.
+
+### Tests on slow machines: a log written after its result, and faults taken by the wrong reader (51D1)
+
+No fault of the product was found in this round. Each failure below was
+a test that looked or acted before the thing it waited for had happened.
+
+- Hosted failure on PostgreSQL 19:
+  `a_deployment_cut_off_by_a_hub_stop_is_marked_interrupted_at_the_next_start`
+  found no phase in the error of the interrupted deployment. The test
+  plays a stopped Hub by holding the build of the first process; that
+  process still runs in the test and writes to the same log file. The
+  helper `Hub::until_state` returned once the state was stored, before
+  the phase's `started` event was written. The next Hub then wrote the
+  result, the first process wrote its events after it, and a log whose
+  last event is not the result names no phase. A Hub that has really
+  stopped writes nothing. `Hub::until_state` now also waits for the
+  phase's `started` event, for all its callers. This test also waits
+  until the build has begun; the first process writes nothing after
+  that.
+- Hosted failure on SQLite:
+  `a_rebuild_that_cannot_take_its_second_look_cancels_and_looks_again`
+  timed out waiting for the cancel of the rebuild's deployment. The test
+  held the rebuild's second read of the space, and then set a fault for
+  the next read of a space that succeeded. Other tasks read the space
+  too (the deployment's own task, the move's), and on a slow database
+  one of them took the fault while the held read was still on its way.
+  The faulty store has a new call, `Faulty::let_go_and_lose`: the calls
+  held now go on and lose their answers, and no other call does. This
+  test and its twin for a move,
+  `a_move_that_cannot_take_its_second_look_is_cancelled_and_undone`, use
+  it. The test also waits until the deployment stands in its build
+  before it lets the read go.
+- The twin for a move failed once more in the sweep, with the move
+  finished on `b` where it should be undone. The test let the move's
+  take go on once the move's row named its deployment. The move's first
+  phase stores that name already, so the wait ended at once. When the
+  read that was let go took longer than the test's own reads, the take
+  ended and the move passed its last step before the rebuild asked the
+  deployment to stop, and nothing was left to see the cancel. That is
+  the intended order: a cancel is seen between the steps of a move
+  (C114). The test now waits until the rebuild has asked the
+  deployment to stop. For this, the deployer has an addition that only
+  tests use: `cancel_asked` says whether a deployment that this process
+  drives was asked to stop.
+- Found by the sweep, before this round's last change:
+  - `a_failed_run_is_retried_after_a_wait_that_doubles` moved the clock
+    by 28 seconds after it had waited for the first run to end. That
+    wait moves the clock too, so on a slow machine the retry's time had
+    passed already. The clock is now moved to two seconds before the
+    retry's time, measured from the failure.
+  - `test_starts_that_decide_nothing_spend_at_most_their_own_attempt`
+    counted the test starts before the start of the last run, which the
+    runner makes at a later look. It now waits for that start.
+  - `a_run_that_does_not_fit_keeps_its_turn_before_smaller_runs` and
+    nine other waits of the `jobs`, `mail` and `moving` suites gave up
+    after 20 to 400 short pauses. They now give up after 4000 (2000 in
+    `mail`), as the harness's own waits do.
+  - `two_starts_racing_the_end_of_a_rebuild_leave_one_driven` now says
+    what each start left when it fails. It did not fail again.
+
+### Stage 5, piece 5.2a2, the C120 round: what the last review found
+
+- The first start after an upgrade serves (C120(1)). On PostgreSQL a
+  start on a schema of the release before takes the `hub` lease,
+  migrates and gives the lease up. Giving it up shut the store for
+  good, the Hub joined through the same store, and the start ended
+  after 5 seconds with `storage.database_unavailable`; only the second
+  start served. The start now closes that store and joins through one
+  opened anew. SQLite and `db copy` did not have the fault: SQLite has
+  no such lease, and `db copy` closes its store after the release.
+- A rejoin does not wait on itself (C120(2)). The rejoin ran inside the
+  task that sends the heartbeat. A rejoin that was not active within
+  20 seconds of its join could then never become active: writes
+  answered `503` until a restart. The rejoin now runs in a task of its
+  own, and the heartbeat of the new member is sent while it waits. A
+  member that cannot become active within an hour gives up, at a
+  rejoin and at a start, and says what it waited for; a rejoin is then
+  refused as any other refused rejoin. While it waits, the warning is
+  written once, not each second.
+- A deployment that a stop or a kill cut gets its end as before
+  (C120(3)). The join of the next start ends such a deployment in the
+  database, so the recovery found nothing: no failed phase and no
+  result in the log, no event `deployment.failed`, no failed try of a
+  followed commit. The join now answers the deployments it ended, each
+  with the state it was in (`MemberRepo::join_member_ending`,
+  `MemberHold::ended_deployments`), and the start writes for each what
+  the recovery writes (`Deployer::write_ends`). A join whose answer is
+  lost with its connection after it committed still leaves such a
+  deployment without these.
+- Documents (C120(4), (5)). `docs/upgrade.md` has the twenty-first
+  migration and what the member changes for an installation of the
+  release before: the lock and its directory, the node's name, the
+  rows in `nodes`, the longer wait of commands after a Hub that did
+  not stop, a Hub that cannot join again, and cut deployments.
+  `docs/postgres.md` and `docs/troubleshooting.md` say that a command
+  waits 5 minutes and 40 seconds after the last heartbeat of a Hub that
+  was killed. Commands that take these times from `[cluster]` come with
+  piece 5.2a3.
+- The host tests put the member's lock in memory. The round before put
+  it in the temporary directory, which is on a disk, and `openseat-hub
+  check` then reports a problem and ends with 1, as it must: the tests
+  on the `systemd` backend that run `check` failed on the hosted
+  runners. `scripts/host-tests.sh` now makes `/run/openseat-test-lock`
+  for the test user and removes it when it ends; without the script the
+  tests use a directory of the user's own on `/dev/shm`. The tests look
+  at the file system and stop with a reason where neither is in memory.
+- Tests: a Hub on a schema at migration 20 serves at its first start,
+  on PostgreSQL, also while a lease of the release before is still
+  valid, and on SQLite; a rejoin whose activation the database refuses
+  for 25 seconds becomes active afterwards; the wait for the activation
+  ends after its bound; the succession answers what it ended (the
+  store's conformance case, on both databases); the deployer writes
+  the ends; a Hub stopped, and killed, during a deployment has the
+  event and the end of the log after its start, on both databases.
+- Tests changed to check what they said (C120(6)). The test of `admin
+  nodes` now also asks with an administrator's token without the
+  `admin` scope and as a user who is no administrator, and expects
+  `403`. The harness's request that is asked again while statements are
+  slow reads each refusal and accepts only `503` with
+  `storage.database_unavailable`.

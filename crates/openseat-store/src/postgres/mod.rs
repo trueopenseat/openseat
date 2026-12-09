@@ -756,6 +756,12 @@ impl PgStore {
             .is_ok()
     }
 
+    /// Whether [`PgStore::close`] was called, on this handle or on
+    /// another of the same store.
+    pub fn is_closed(&self) -> bool {
+        self.inner.requests.is_closed()
+    }
+
     /// Closes the connections. Outstanding clones stop working.
     pub async fn close(&self) {
         self.inner.requests.close().await;
