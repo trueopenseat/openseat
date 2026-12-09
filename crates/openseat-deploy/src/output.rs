@@ -15,6 +15,7 @@ use openseat_types::error::{ErrorCode, Result};
 use openseat_types::id::{OutputId, RunId, SpaceId};
 use openseat_types::plan::is_plain_relative;
 use openseat_types::ports::{OutputDir, OutputLocator, StaticContent};
+use openseat_types::shared::files as shared_files;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -148,6 +149,39 @@ fn measure(path: &Path) -> (u64, u64) {
     })
 }
 
+/// Whether something is at `path`, a link included. One guarded call;
+/// a data directory that does not answer is an error, never "no".
+async fn there(path: &Path) -> Result<bool> {
+    match shared_files::symlink_metadata(path).await {
+        Ok(_) => Ok(true),
+        Err(e) if shared_files::is_stuck(&e) => Err(io_error("cannot look at an output", &e)),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Whether `path` is a directory, as [`there`].
+async fn is_dir(path: &Path) -> Result<bool> {
+    match shared_files::metadata(path).await {
+        Ok(meta) => Ok(meta.is_dir()),
+        Err(e) if shared_files::is_stuck(&e) => Err(io_error("cannot look at an output", &e)),
+        Err(_) => Ok(false),
+    }
+}
+
+/// [`measure`] in a guarded thread.
+async fn measured(path: &Path) -> Result<(u64, u64)> {
+    let path = path.to_owned();
+    shared_files::long(move || Ok(measure(&path)))
+        .await
+        .map_err(|e| io_error("cannot measure an output", &e))
+}
+
+/// Removes a tree in a guarded thread.
+async fn remove_guarded(path: &Path) -> std::io::Result<()> {
+    let path = path.to_owned();
+    shared_files::long(move || remove_tree(&path)).await
+}
+
 impl<S: Store + 'static> Deployer<S> {
     /// What the proxy asks for a space's current output.
     pub fn outputs(&self) -> OutputIndex {
@@ -223,40 +257,49 @@ impl<S: Store + 'static> Deployer<S> {
         let (size, files) = match accepted {
             Some((from, size, files)) => {
                 if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent)
+                    shared_files::create_dir_all(parent)
+                        .await
                         .map_err(|e| io_error("cannot create the outputs directory", &e))?;
                 }
-                if from.symlink_metadata().is_err() && dest.is_dir() {
+                if !there(from).await? && is_dir(&dest).await? {
                     // An earlier attempt, cut off after the move, moved
                     // it already, and the backend still names the place
                     // it was taken from: the stored output is the one
                     // (R1). It is never removed for a source that is gone.
-                    measure(&dest)
+                    measured(&dest).await?
                 } else {
-                    if dest.symlink_metadata().is_ok() {
+                    if there(&dest).await? {
                         // Left by an attempt cut off during a copy, while
                         // the source is still there to be moved again.
-                        remove_tree(&dest)
+                        remove_guarded(&dest)
+                            .await
                             .map_err(|e| io_error("cannot replace a half-stored output", &e))?;
                     }
-                    std::fs::rename(from, &dest)
+                    shared_files::rename(from, &dest)
+                        .await
                         .map_err(|e| io_error("cannot move the output to its place", &e))?;
                     (size, files)
                 }
             }
             // The backend no longer has the tree: an earlier attempt, cut
             // off, moved it already.
-            None if dest.is_dir() => measure(&dest),
+            None if is_dir(&dest).await? => measured(&dest).await?,
             None => {
                 return Ok(Err(NotPublishable(
                     "the run left no output directory".to_owned(),
                 )));
             }
         };
-        let index_file = match choose_index(&dest, declared_index) {
+        let chosen = {
+            let (dest, declared) = (dest.clone(), declared_index.map(str::to_owned));
+            shared_files::call(move || Ok(choose_index(&dest, declared.as_deref())))
+                .await
+                .map_err(|e| io_error("cannot look at the output", &e))?
+        };
+        let index_file = match chosen {
             Ok(index) => index,
             Err(NotPublishableReason(reason)) => {
-                let _ = remove_tree(&dest);
+                let _ = remove_guarded(&dest).await;
                 return Ok(Err(NotPublishable(reason)));
             }
         };
@@ -351,11 +394,15 @@ impl<S: Store + 'static> Deployer<S> {
         version: openseat_types::id::VersionId,
     ) -> Result<Option<Output>> {
         let outputs = self.inner.store.list_outputs(space).await?;
-        Ok(outputs.into_iter().find(|output| {
-            output.variant.is_empty()
+        for output in outputs {
+            if output.variant.is_empty()
                 && output.version_id == version
-                && self.inner.layout.output(space, output.id).is_dir()
-        }))
+                && is_dir(&self.inner.layout.output(space, output.id)).await?
+            {
+                return Ok(Some(output));
+            }
+        }
+        Ok(None)
     }
 
     /// Deletes the outputs of a space that are no longer kept, and the
@@ -401,7 +448,8 @@ impl<S: Store + 'static> Deployer<S> {
                 .await?;
         }
         for run in inner.store.prune_runs(space, runs_kept.max(1), now).await? {
-            let _ = std::fs::remove_file(openseat_exec::runs::run_log(&inner.layout, run));
+            let _ =
+                shared_files::remove_file(&openseat_exec::runs::run_log(&inner.layout, run)).await;
         }
         self.sweep_outputs(space, &named).await?;
         Ok(deleted)
@@ -426,11 +474,12 @@ impl<S: Store + 'static> Deployer<S> {
         named: &HashSet<OutputId>,
     ) -> Result<u64> {
         let inner = &self.inner;
-        let Ok(entries) = std::fs::read_dir(inner.layout.outputs(space)) else {
+        let Ok(entries) = shared_files::names(&inner.layout.outputs(space)).await else {
             return Ok(0);
         };
         let mut ids: Vec<OutputId> = entries
-            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+            .iter()
+            .filter_map(|(name, _)| name.to_str()?.parse().ok())
             .filter(|id| !named.contains(id))
             .collect();
         ids.sort_by_key(ToString::to_string);
@@ -450,9 +499,7 @@ impl<S: Store + 'static> Deployer<S> {
             }
             let dir = inner.layout.output(space, id);
             tracing::info!(%space, output = %id, "an output that no record names is removed");
-            let gone = tokio::task::spawn_blocking(move || remove_tree(&dir))
-                .await
-                .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+            let gone = remove_guarded(&dir).await;
             match gone {
                 Ok(()) => removed += 1,
                 Err(e) => {
@@ -509,10 +556,9 @@ impl<S: Store + 'static> Deployer<S> {
                 Err(e) => return Err(e.into()),
             }
             let dir = inner.layout.output(space, output.id);
-            let removed = tokio::task::spawn_blocking(move || remove_tree(&dir))
+            remove_guarded(&dir)
                 .await
-                .map_err(|e| internal(e.to_string()))?;
-            removed.map_err(|e| io_error("cannot remove an output", &e))?;
+                .map_err(|e| io_error("cannot remove an output", &e))?;
             deleted += 1;
             let mut detail = json!({ "output": output.id.to_string() });
             if !output.variant.is_empty() {

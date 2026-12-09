@@ -20,12 +20,14 @@ use openseat_types::api::{ErrorBody, LogStream, Phase, SseFrame};
 use openseat_types::error::Result;
 use openseat_types::id::DeploymentId;
 use openseat_types::paths::Layout;
+use openseat_types::shared::files as shared_files;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 /// The longest line kept; a longer one is cut.
@@ -161,7 +163,13 @@ fn decode(line: &str) -> Option<LogRecord> {
 }
 
 struct LiveState {
-    file: File,
+    /// Closed by a guarded thread when the log is forgotten.
+    file: shared_files::Handle,
+    /// When a write was last not answered by the data directory. For
+    /// [`WRITE_PAUSE`] after it nothing is written to the file, so that
+    /// a deployment whose log stands still is held once, not at each
+    /// line. Followers get every event all the same.
+    unanswered: Option<Instant>,
     next_id: u64,
     lines: u64,
     tail: VecDeque<String>,
@@ -211,13 +219,16 @@ impl DeployLogs {
         }
         let dir = self.dir.clone();
         let path = self.path(deployment);
-        let (file, last_id, lines) = tokio::task::spawn_blocking(move || reopen(&dir, &path))
+        // In a guarded thread (C74). Counting reads the whole file, so
+        // it is long work, not one call.
+        let (file, last_id, lines) = shared_files::long(move || Ok(reopen(&dir, &path)))
             .await
-            .map_err(|e| internal(format!("the deployment log could not be opened: {e}")))??;
+            .map_err(|e| io_error("cannot open the deployment log", &e))??;
         let (tx, _) = broadcast::channel(1024);
         let live = Arc::new(Live {
             state: Mutex::new(LiveState {
-                file,
+                file: shared_files::Handle::new(file),
+                unanswered: None,
                 next_id: last_id + 1,
                 lines,
                 tail: VecDeque::new(),
@@ -239,7 +250,8 @@ impl DeployLogs {
     /// The events with an id greater than `after` that exist now. All of
     /// them: for tests and short logs; the API reads in pages.
     pub fn read(&self, deployment: DeploymentId, after: u64) -> Vec<LogRecord> {
-        read_file(&self.path(deployment), after)
+        let path = self.path(deployment);
+        guarded(move || read_file(&path, after)).unwrap_or_default()
     }
 
     /// As [`DeployLogs::read`], up to the event at which the events read
@@ -252,7 +264,8 @@ impl DeployLogs {
         after: u64,
         max_bytes: usize,
     ) -> Vec<LogRecord> {
-        read_file_bounded(&self.path(deployment), after, max_bytes)
+        let path = self.path(deployment);
+        guarded(move || read_file_bounded(&path, after, max_bytes)).unwrap_or_default()
     }
 
     /// [`DeployLogs::read_bounded`] on a thread for blocking work, for a
@@ -270,7 +283,8 @@ impl DeployLogs {
     /// At most the last `n` events, read from the end of the file, so that
     /// a long log is not read whole.
     pub fn tail(&self, deployment: DeploymentId, n: usize) -> Vec<LogRecord> {
-        read_tail(&self.path(deployment), n)
+        let path = self.path(deployment);
+        guarded(move || read_tail(&path, n)).unwrap_or_default()
     }
 
     /// The error of a deployment that has ended, as its log records it:
@@ -314,8 +328,24 @@ impl DeployLogs {
 
     /// Removes a deployment's log file.
     pub fn remove(&self, deployment: DeploymentId) {
-        let _ = std::fs::remove_file(self.path(deployment));
+        let path = self.path(deployment);
+        let _ = shared_files::call_blocking(move || std::fs::remove_file(path));
     }
+}
+
+/// How long nothing is written to a log's file after a write that the
+/// data directory did not answer.
+const WRITE_PAUSE: Duration = Duration::from_secs(10);
+
+/// One guarded call of code that is not a task (C74): `read` is a
+/// bounded read of a log. `None` when the data directory does not
+/// answer within the limit of one call.
+fn guarded<T, F>(read: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    shared_files::call_blocking(move || Ok(read())).ok()
 }
 
 fn read_file(path: &Path, after: u64) -> Vec<LogRecord> {
@@ -359,8 +389,8 @@ async fn read_page(path: PathBuf, after: u64, max_bytes: usize) -> Result<Vec<Lo
     read_page_with(move || read_file_bounded(&path, after, max_bytes)).await
 }
 
-/// Runs a read of a page on a thread for blocking work, and once more if
-/// that thread failed. A failure is logged and is an error, never an
+/// Runs a read of a page in a guarded thread (C74), and once more if
+/// it was not answered. A failure is logged and is an error, never an
 /// empty page, which would read as the end of the log.
 async fn read_page_with<F>(read: F) -> Result<Vec<LogRecord>>
 where
@@ -368,7 +398,8 @@ where
 {
     let mut failure = None;
     for _ in 0..2 {
-        match tokio::task::spawn_blocking(read.clone()).await {
+        let once = read.clone();
+        match shared_files::call(move || Ok(once())).await {
             Ok(page) => return Ok(page),
             Err(e) => {
                 tracing::warn!("a read of a page of a deployment log failed: {e}");
@@ -562,7 +593,9 @@ fn read_tail(path: &Path, n: usize) -> Vec<LogRecord> {
 /// that is not there, cannot be read, or ends otherwise has none.
 /// Only the end of the file is read. Blocking work.
 pub(crate) fn ends_with_result(path: &Path) -> bool {
-    read_tail(path, 1)
+    let path = path.to_owned();
+    guarded(move || read_tail(&path, 1))
+        .unwrap_or_default()
         .last()
         .is_some_and(|record| matches!(record.event, DeploymentLogEvent::Result(_)))
 }
@@ -571,7 +604,9 @@ pub(crate) fn ends_with_result(path: &Path) -> bool {
 /// the phase a deployment was in when it was cut. `None` where the last
 /// phase ended, or none began. The whole file is read. Blocking work.
 pub(crate) fn phase_cut(path: &Path) -> Option<Phase> {
-    read_file(path, 0)
+    let path = path.to_owned();
+    guarded(move || read_file(&path, 0))
+        .unwrap_or_default()
         .into_iter()
         .rev()
         .find_map(|record| match record.event {
@@ -601,9 +636,26 @@ impl DeployLog {
             data: serde_json::from_str(&frame.data).unwrap_or(serde_json::Value::Null),
         };
         // A log that cannot be written must not stop the deployment.
-        if let Ok(mut line) = serde_json::to_vec(&stored) {
+        // One guarded call for a line (C74). The log's own lock is held
+        // meanwhile, which keeps the lines in the order of their ids;
+        // a write that the data directory does not answer is given up
+        // after the limit of one call, and the file is left alone for a
+        // while.
+        if let Ok(mut line) = serde_json::to_vec(&stored)
+            && state
+                .unanswered
+                .is_none_or(|at| at.elapsed() >= WRITE_PAUSE)
+        {
             line.push(b'\n');
-            let _ = state.file.write_all(&line);
+            let file = state.file.clone();
+            let written = shared_files::call_blocking(move || {
+                let mut file = file.file();
+                file.write_all(&line)
+            });
+            state.unanswered = written
+                .err()
+                .filter(shared_files::is_stuck)
+                .map(|_| Instant::now());
         }
         let record = LogRecord {
             id: state.next_id,
@@ -695,7 +747,10 @@ impl DeployLog {
             &mut live,
             DeploymentLogEvent::Result(ResultEvent { state, error }),
         );
-        let _ = live.file.sync_all();
+        if live.unanswered.is_none() {
+            let file = live.file.clone();
+            let _ = shared_files::call_blocking(move || file.file().sync_all());
+        }
     }
 }
 
