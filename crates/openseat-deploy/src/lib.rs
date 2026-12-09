@@ -184,6 +184,9 @@ pub(crate) struct Inner<S> {
     pub(crate) jobs: runner::Jobs,
     /// Set once the task that looks at schedules was started.
     pub(crate) scheduler_started: std::sync::atomic::AtomicBool,
+    /// Set when places are asked for among the nodes of a cluster: a spec
+    /// is then built with the space's `wanted` number (stage 5, C99).
+    pub(crate) numbering: std::sync::atomic::AtomicBool,
     /// Set when mail is on.
     pub(crate) mail: std::sync::OnceLock<Arc<outbox::MailParts>>,
     /// Set once the task that sends mail was started.
@@ -371,6 +374,15 @@ impl<S> Deployer<S> {
 }
 
 impl<S: Store + 'static> Deployer<S> {
+    /// From now on a spec carries the space's `wanted` number, read from
+    /// the store, because places are asked for among the nodes of a
+    /// cluster. A space that has no row yet gets one.
+    pub fn number_specs(&self) {
+        self.inner
+            .numbering
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn new(parts: Parts<S>) -> Self {
         let bundles = Bundles::new(
             Arc::clone(&parts.store),
@@ -401,6 +413,7 @@ impl<S: Store + 'static> Deployer<S> {
                 earlier: Mutex::new(Vec::new()),
                 jobs: runner::Jobs::new(),
                 scheduler_started: std::sync::atomic::AtomicBool::new(false),
+                numbering: std::sync::atomic::AtomicBool::new(false),
                 mail: std::sync::OnceLock::new(),
                 outbox_started: std::sync::atomic::AtomicBool::new(false),
                 follow: std::sync::OnceLock::new(),
@@ -648,7 +661,23 @@ impl<S: Store + 'static> Deployer<S> {
             secrets_revision: u64::try_from(secrets_revision).unwrap_or(0),
             image: version.image_id.clone(),
         };
-        spec_builder::build(inputs, &inner.config, &inner.layout)
+        let mut spec = spec_builder::build(inputs, &inner.config, &inner.layout)?;
+        if inner.numbering.load(std::sync::atomic::Ordering::SeqCst) {
+            spec.wanted = self.wanted_number(space.id).await?;
+        }
+        Ok(spec)
+    }
+
+    /// The space's `wanted` number; its row is made if it has none.
+    pub(crate) async fn wanted_number(&self, space: SpaceId) -> Result<i64> {
+        let store = &self.inner.store;
+        let found = store.wanted_of(&[space]).await?;
+        match found.first() {
+            Some((_, wanted)) if *wanted != 0 => Ok(*wanted),
+            // No row: declaring a number the row cannot have makes it
+            // and answers its own.
+            _ => Ok(store.declare_place(space, 0, 0).await?),
+        }
     }
 
     /// What the database says the space should run: its active version
@@ -676,6 +705,22 @@ impl<S: Store + 'static> Deployer<S> {
         )
         .await
         .map(Some)
+    }
+
+    /// Gives the dispatcher the spec the database says the space should
+    /// run, built again: the number a place was claimed with moved on, or
+    /// the node has no spec of the space (stage 5, C126(6), C131). A spec
+    /// of the hash the space already has only replaces its settings.
+    /// Nothing is done for a space that has no spec, or when it cannot be
+    /// read; the next poll asks again.
+    pub async fn respec(&self, space: SpaceId) {
+        if let Ok(Some(spec)) = self.wanted_spec(space).await {
+            drop(
+                self.inner
+                    .dispatcher
+                    .set_spec(space, spec, openseat_dispatch::Gate::ReadyFirst),
+            );
+        }
     }
 
     /// Makes the dispatcher want what the database says, after something

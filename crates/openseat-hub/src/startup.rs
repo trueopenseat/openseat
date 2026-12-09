@@ -1094,6 +1094,49 @@ async fn build_app(
             config: deploy_config.clone(),
         });
         register_converters(&config, &deployer);
+        // On a database of a cluster the dispatcher asks the store for the
+        // places of its instances; on SQLite it decides alone (stage 5,
+        // C126(7)).
+        let placing = if let Some(member) = holding.member()
+            && let Some(placement) = crate::placement::placement_for(
+                member.kind(),
+                member.following(),
+                {
+                    let member = Arc::downgrade(member);
+                    Arc::new(move || {
+                        member.upgrade().map_or_else(
+                            // A Hub that is going: no member, so no place.
+                            || openseat_store::model::NodeId(String::new()),
+                            |member| member.id(),
+                        )
+                    })
+                },
+            )
+        {
+            let stale = {
+                let deployer = deployer.clone();
+                Arc::new(move |space, _wanted| {
+                    let deployer = deployer.clone();
+                    tokio::spawn(async move { deployer.respec(space).await });
+                })
+            };
+            let node_salt = member
+                .id()
+                .as_str()
+                .bytes()
+                .fold(0_u64, |hash, byte| hash.wrapping_mul(31).wrapping_add(u64::from(byte)));
+            dispatcher.place_with(placement, stale);
+            dispatcher.mix_wait_seed(node_salt);
+            deployer.number_specs();
+            let deployer = deployer.clone();
+            let respec: crate::placement::Respec = Arc::new(move |space| {
+                let deployer = deployer.clone();
+                tokio::spawn(async move { deployer.respec(space).await });
+            });
+            Some((member.following(), respec))
+        } else {
+            None
+        };
         // From 20 s without a renewal of the lease, no run, firing or instance
         // starts; what runs keeps running and is served (stage 5, C57(3)).
         // The gate does not keep the hold alive: the hold's membership keeps
@@ -1109,6 +1152,7 @@ async fn build_app(
             let naming = deployer.clone();
             let joining = deployer.clone();
             let stopping = dispatcher.clone();
+            let comparing = dispatcher.clone();
             let letting_go = deployer.clone();
             // The changes the earlier member drove, read at the first step
             // and ended at the third.
@@ -1138,6 +1182,7 @@ async fn build_app(
                 member: Box::new(move |now| naming.set_member(now.as_str())),
                 joined: Box::new(move |earlier, now| {
                     let deployer = joining.clone();
+                    let dispatcher = comparing.clone();
                     let changes =
                         std::mem::take(&mut *changes.lock().unwrap_or_else(|e| e.into_inner()));
                     became.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1172,6 +1217,11 @@ async fn build_app(
                         // And what still older rows of this node run, which
                         // the join gave to this member (C100, C124(7)).
                         take_back_runs(&deployer, rows.iter().filter(|row| **row != earlier)).await;
+                        // The places of the instances this node still runs
+                        // are compared with the entries the succession gave
+                        // it: those there is room for are kept, the rest
+                        // stopped newest first, with `space.over_limit`.
+                        crate::placement::compare_once(&dispatcher).await;
                     })
                 }),
                 refused: Box::new(move || {
@@ -1294,6 +1344,7 @@ async fn build_app(
             checker,
             safeguards: observer.decided(),
             holding,
+            placing,
             config_file_warning: std::sync::OnceLock::new(),
         });
         app.hub_sockets.attach(&app);
@@ -1465,6 +1516,13 @@ pub async fn recover(app: &App) -> Result<(), String> {
     let held = adopt(app, specs.wanted, held_spaces, &unplaced)
         .await
         .map_err(|e| format!("adopting the running instances failed: {}", e.message))?;
+    // What was adopted has its places asked for now: those that find none
+    // are stopped, newest first (C99), and the poll for spaces below
+    // their minimum begins.
+    if let Some((store, respec)) = &app.placing {
+        crate::placement::compare_once(&app.dispatcher).await;
+        crate::placement::start(app.dispatcher.clone(), store.clone(), Arc::clone(respec));
+    }
     if !held.is_empty() {
         let dispatcher = app.dispatcher.clone();
         let sockets: Vec<_> = app
