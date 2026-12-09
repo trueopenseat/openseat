@@ -709,7 +709,20 @@ impl Membership {
         // Through the member's own handle: on PostgreSQL the handle the
         // store was opened with writes nothing but a join once a member
         // is held, and the write would be refused (the store's fence).
-        let fingerprints = recorded_fingerprints(&hold, config, &facts.platform).await;
+        let fingerprints = match recorded_fingerprints(&hold, config, &facts.platform).await {
+            Ok(fingerprints) => fingerprints,
+            Err(refusal) => {
+                // The row this start made is ended again, so that the
+                // next start is not kept out by it; a store that is away
+                // leaves the row to time out.
+                if let Err(e) = hold.leave(false).await {
+                    tracing::warn!(
+                        "the member of this start could not be ended after the refusal: {e}"
+                    );
+                }
+                return Err(refusal.text());
+            }
+        };
         facts.lock.note(Some(hold.id()));
         // A Hub whose store is closed has stopped: a Hub built after it
         // in this process may take the lock over.
@@ -1610,44 +1623,81 @@ async fn own_fingerprints(
 /// member's own handle. A node whose keys or data directory cannot be
 /// read records nothing, and says so: the start itself refuses such a
 /// node (C121(1)), and a member that records nothing is not compared
-/// with the others (C136(2)).
+/// with the others (C136(2)). A write that the store does not take is
+/// asked again within the join's own time; when that is over the start
+/// is refused with `storage.database_unavailable` and the cause
+/// (C142(2)): a node that went on without fingerprints would skip the
+/// only comparison that keeps nodes with other keys or another
+/// configuration out.
 async fn recorded_fingerprints(
     hold: &MemberHold,
     config: &HubConfig,
     platform: &str,
-) -> BTreeMap<String, String> {
+) -> Result<BTreeMap<String, String>, Refusal> {
     let found = match own_fingerprints(config, platform).await {
         Ok(found) => found,
         Err(why) => {
             tracing::warn!(
                 "this node records no fingerprints for the likeness of the nodes: {why}"
             );
-            return BTreeMap::new();
+            return Ok(BTreeMap::new());
         }
     };
     // The hold's own handle, never the one the store was opened with:
     // on PostgreSQL that one writes nothing but a join.
-    match hold
-        .store()
-        .record_member_fingerprints(hold.id(), &found)
-        .await
-    {
-        Ok(true) => found,
-        Ok(false) => {
-            tracing::warn!(
-                "this node's row ended before its fingerprints were recorded: it records none \
-                 for the likeness of the nodes"
-            );
-            BTreeMap::new()
-        }
-        Err(e) => {
-            tracing::warn!(
-                "this node's fingerprints could not be recorded: {e}; it records none for the \
-                 likeness of the nodes"
-            );
-            BTreeMap::new()
-        }
+    let store = hold.store();
+    match write_fingerprints(|| store.record_member_fingerprints(hold.id(), &found)).await {
+        Ok(true) => Ok(found),
+        // The row is ended or gone: asking again cannot change that.
+        Ok(false) => Err(Refusal::new(
+            ErrorCode::StorageDatabaseUnavailable,
+            "this node's row ended before its fingerprints were recorded",
+        )),
+        Err(e) => Err(fingerprints_refusal(&e)),
     }
+}
+
+/// Writes the fingerprints, asking again each second while the store
+/// does not answer, for as long as the join itself waits for a database
+/// that does not answer ([`crate::database::STALLED_WAIT`]). A refusal
+/// that asking again cannot change (the role's sign-in, TLS, a corrupt
+/// database) ends the wait at once, as it does in the join.
+async fn write_fingerprints<F, Fut>(mut write: F) -> Result<bool, StoreError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = openseat_store::repo::StoreResult<bool>>,
+{
+    let started = tokio::time::Instant::now();
+    let mut said = false;
+    loop {
+        let e = match write().await {
+            Ok(written) => return Ok(written),
+            Err(e) => e,
+        };
+        if e.is_lasting() || started.elapsed() >= crate::database::STALLED_WAIT {
+            return Err(e);
+        }
+        if !said {
+            tracing::warn!(
+                "this node's fingerprints could not be recorded: {e}; waiting up to {} s for it",
+                crate::database::STALLED_WAIT.as_secs()
+            );
+            said = true;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// The refusal of a start whose fingerprints could not be recorded: the
+/// store's own words, and `storage.database_unavailable` (C142(2)).
+fn fingerprints_refusal(e: &StoreError) -> Refusal {
+    Refusal::new(
+        ErrorCode::StorageDatabaseUnavailable,
+        format!(
+            "this node's fingerprints could not be recorded: {}",
+            openseat_store::repo::composed_cause(&e.to_string())
+        ),
+    )
 }
 
 /// What a node says of itself when it joins.
@@ -1874,6 +1924,65 @@ fn random_proof() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [C142(2)] A write of the fingerprints that the store does not
+    /// take is asked again within the join's own time, and then the
+    /// start is refused with `storage.database_unavailable`. A refusal
+    /// that asking again cannot change ends the wait at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_of_the_fingerprints_is_asked_again_and_then_refuses_the_start() {
+        let away = || {
+            Err(StoreError::Unavailable(
+                "the connection was ended".to_owned(),
+            ))
+        };
+        let mut tries = 0;
+        let written = write_fingerprints(|| {
+            tries += 1;
+            let answer = if tries < 3 { away() } else { Ok(true) };
+            async move { answer }
+        })
+        .await;
+        assert_eq!(written, Ok(true));
+        assert_eq!(tries, 3);
+
+        let mut tries = 0;
+        let refused = write_fingerprints(|| {
+            tries += 1;
+            async { away() }
+        })
+        .await;
+        assert!(matches!(refused, Err(StoreError::Unavailable(_))));
+        // The join's own time for a database that does not answer: five
+        // seconds, one ask each second, and the last ask at the end.
+        assert_eq!(tries, 6);
+
+        let mut tries = 0;
+        let lasting = write_fingerprints(|| {
+            tries += 1;
+            async {
+                Err(StoreError::Invalid(
+                    "the fingerprints cannot be written as JSON",
+                ))
+            }
+        })
+        .await;
+        assert!(lasting.is_err());
+        assert_eq!(
+            tries, 1,
+            "a refusal that asking again cannot change is not asked again"
+        );
+
+        let refusal = fingerprints_refusal(&StoreError::Unavailable(
+            "the connection was ended".to_owned(),
+        ));
+        assert_eq!(refusal.code, ErrorCode::StorageDatabaseUnavailable);
+        assert!(
+            refusal.text().ends_with("(storage.database_unavailable)"),
+            "{}",
+            refusal.text()
+        );
+    }
 
     /// [C130(1)] The row of the node's own heartbeats is timed by the
     /// database: each accepted heartbeat counts at the time its answer
