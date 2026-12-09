@@ -1466,13 +1466,16 @@ read: the owner is told that the note of the space's move cannot be
 read and that nothing was started; the path and the reason are in the
 Hub's log (C148(4)). The removal of a space, and the look whether its
 data is empty that a deletion makes, are refused in the same words,
-without a path (C149(6)); the steps of a move, which the operator asks
-for, name the note's path. Three errors of a move's steps can become a
-deployment's failure, which the owner reads, and name no path: a look
-at the space's data while its neutral form is there, a note that does
-not fit what is there, and a neutral form beside data here that no note
-explains. They name the space and the state, and the Hub's log names
-the paths (C157(1)). These refusals, and a keep tag that
+without a path (C149(6)). An error of a move's steps can become a
+deployment's failure and a line of its log, which the owner reads. No
+such error names a path of the host (C157(1), C159(1)). The rule is
+applied once, where the answer of a step leaves the `podman` kind:
+where the error named a path, the owner reads `(a path on the host;
+the Hub's log names it)` in its place, and the Hub's log has the
+message with the path. This holds for every step of a move: the look
+at the space's data, the hand-over, the take, the count of the data and
+the look at the room. `openseat-hub check` names the path of a note
+that cannot be read. These refusals, and a keep tag that
 cannot be added (C141(1)), come before anything is made, and say so
 (C147(1)): the Hub tries such a run again under the job's `retries`,
 with one attempt used and no unit of unknown state, and a refused start of an instance does

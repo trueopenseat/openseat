@@ -9809,3 +9809,62 @@ a test that looked or acted before the thing it waited for had happened.
   rejoin's flag after a panic, the strong reference a rejoin holds, a
   stop racing a rejoin, no test for a failed migration or a failed
   reopening.
+
+### Stage 4, C159: no host path in any refusal of a move; the sweep of outputs tested and going on
+
+- No refusal of a move on `podman` tells the owner a path of the host
+  (C159(1)). C157 took the path out of three refusals; others still
+  named one: a neutral form that is not the Hub's directory, something
+  else where the space's data is, runs that still hold the space (this
+  one is written into the deployment's log at each try), a path that
+  could not be looked at or removed, a note that cannot be read, and a
+  file system without room. The rule is now applied once, where the
+  answer of a move's operation leaves the backend
+  (`PodmanBackend::move_answer`, for `space_data_empty`,
+  `hand_over_space`, `take_space`, `space_data_size` and
+  `room_for_move`). A path in the message or in the detail is replaced
+  by `(a path on the host; the Hub's log names it)`, and the message as
+  it was goes to the Hub's log: as a warning, or as information for a
+  busy answer, which is asked again every few seconds. A path is found
+  by the directories the kind works in and by its form (a `/` at the
+  start of a word). What the error is (busy, refused, its code) does
+  not change.
+- Changed for the operator: the errors of a move's steps for a note
+  that cannot be read named the note's path. They no longer do; the
+  Hub's log and `openseat-hub check` name it. The message of
+  `storage.no_space` for a move no longer names the file system
+  without room; the Hub's log does.
+- The sweep of a job space's outputs goes on after a removal that
+  failed (C159(3)). It logs the failure as a warning, removes the
+  directories after it, and answers the first failure at its end, so
+  the retention pass still reports it. Before, the first failure ended
+  the sweep, and at a run's end nothing said so. The sweep now takes
+  the directories in the order of their names.
+- `docs/podman.md` says the rule for every step of a move.
+- Tests (C159(1)): `no_refusal_of_a_move_names_a_path_of_the_host` goes
+  over the refusals whose words are made with a path. Every refusal of
+  a move's operation in the tests of the `podman` kind with a fake
+  runtime (37 places) now passes through one check: none of the
+  place's directories, and nothing of the form of an absolute path, in
+  the message or the detail. A unit test states the rule on texts.
+- Tests (C159(2)): the sweep removes the output directory of a run that
+  is over, keeps the one of a run that still goes, and keeps one whose
+  record was stored after the records were read
+  (`the_sweep_removes_the_output_of_a_run_that_is_over_and_keeps_one_recorded_late`);
+  storing a kept output ends `released` (the next Hub records and
+  publishes the output), ends `cancelled` (the run ends cancelled and
+  the space serves what it served), and ends with an error of the
+  store that is not "unavailable" (the run ends lost, the sweep takes
+  its tree).
+- Tests (C159(3)): three directories no record names, the first deeper
+  than a removal goes; the other two are removed and the pass reports
+  the failure.
+- Test changed because what it stated is no longer true:
+  `an_unreadable_note_is_named_and_never_read_as_nothing_changed`
+  asserted that the errors of the hand-over, the take and the count
+  name the note's path. It now asserts that they do not, and that
+  `unreadable_notes`, which `check` prints, still does.
+- Left (C159(4)): a kept output waiting without a line in the run's
+  log; a late record by a Hub that lost its lease; an older Hub reading
+  a record with a tree limit; the build message quoting the shim's
+  line.

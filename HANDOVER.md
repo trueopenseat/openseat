@@ -9,6 +9,14 @@ list is empty. Decision rows (C…) are in the specification repository,
 *   Four tests are left out whole on `podman` under C46 because their run waits
     for a file in the test's directory; a gate the run can see on `podman`
     would let them run.
+*   The C159 round (no host path in any refusal of a move, the sweep of
+    outputs tested and going on after a failed removal) is built; its
+    review is not yet made. Its tests of the `podman` kind ran with the
+    fake runtime only; the suites on a real Podman were not run here.
+    Left by C159(4): a kept output waiting without a line in the run's
+    log; a late record by a Hub that lost its lease (to be read with
+    5.2d1); an older Hub reading a record with a tree limit; the build
+    message quoting the shim's line.
 
 ## Stage 5: cluster (5.2)
 
