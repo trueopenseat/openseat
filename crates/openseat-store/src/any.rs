@@ -900,6 +900,8 @@ forward! {
         fn insert_events(events: &[Event]) -> StoreResult<()>;
         fn list_events(space: Option<SpaceId>, before: Option<EventId>, limit: u32) -> StoreResult<Vec<Event>>;
         fn delete_events_before(cutoff: Millis) -> StoreResult<u64>;
+        fn insert_end_event(deployment: DeploymentId, event: &Event) -> StoreResult<bool>;
+        fn end_event_stored(deployment: DeploymentId) -> StoreResult<bool>;
     }
     RunRepo {
         fn insert_run(run: &Run) -> StoreResult<()>;

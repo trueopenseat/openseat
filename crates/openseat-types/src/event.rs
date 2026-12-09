@@ -83,6 +83,15 @@ pub trait EventSink: Send + Sync {
     fn flush(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
         Box::pin(async { true })
     }
+
+    /// Takes a copy of an event that the caller has stored in the event
+    /// log itself (stage 5, C130(4)). A sink that only passes events on
+    /// to that log has nothing to do, and does not count the copy as
+    /// dropped when it has no room for it; that is what the store's
+    /// queue does. Any other sink records it as every event.
+    fn record_stored(&self, event: Event) {
+        self.record(event);
+    }
 }
 
 #[cfg(test)]

@@ -1523,6 +1523,7 @@ const WRITE_METHODS: &[&str] = &[
     "delete_ended_members",
     "insert_events",
     "delete_events_before",
+    "insert_end_event",
     "insert_environment",
     "set_environment_state",
     "touch_environment",
@@ -1829,6 +1830,12 @@ async fn call(store: &PgStore, method: &str) {
         ),
         "insert_events" => store.insert_events(&[event()]).await.unwrap(),
         "delete_events_before" => ignore(store.delete_events_before(NOW).await.unwrap()),
+        "insert_end_event" => ignore(
+            store
+                .insert_end_event(openseat_types::id::DeploymentId::new(), &event())
+                .await
+                .unwrap(),
+        ),
         "insert_environment" => store
             .insert_environment(&environment(&random_hex()))
             .await
