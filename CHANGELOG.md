@@ -10492,6 +10492,22 @@ yet: it gives its dispatcher no placement, so a Hub behaves as before.
 - Not in this round: what C128(8) names; the other direct file calls
   of the executor, which belong to the trees of 5.2b2.
 
+### Stage 5, C140: what the review of the C135 and C137 fixes found
+
+- A note that an earlier version left beside its log (`<id>.owed`) is
+  read when the end of that deployment is written, if there is no note in
+  the runtime directory. It is removed with the end it gave, and with its
+  log. A file there that is not a note is logged and left. No listing of
+  the directory of the logs is made for it.
+- A listing of the notes in the runtime directory that fails is now
+  logged. Before, it was answered as an empty list.
+- A note lost with a reboot loses only the message and the phase the task
+  noted. The next start writes the result from the stored record. The
+  Hub's log line says so (it said "after the database was out of reach").
+- With a shared data directory, only the node whose task wrote a note can
+  read it (`docs/cluster.md`).
+- The two tests that shorten the wait between rereads take turns.
+
 ### Stage 5, C137: what the review of the C134 fixes found
 
 - An end that stays owed after an unreadable row (C134(1)) is written for
