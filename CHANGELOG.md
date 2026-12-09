@@ -10515,9 +10515,10 @@ yet: it gives its dispatcher no placement, so a Hub behaves as before.
 - Not in this piece: `cluster.balancer_cookie` (it comes with the
   setting, in 5.2c3) and the ids of container images, which need a
   question to the backend.
-- Left as a question: a node that adds a secret key before the others do
-  is refused until they have it too, so a rolling key change needs the
-  key on every node before the first restart.
+- The key that seals new secrets is compared by its newest id and its
+  value, on purpose: `rotate-keys` runs only while every member is
+  ended and the keys directory is shared, so a node with another newest
+  key missed a rotation or reads another directory.
 
 ### Stage 5, C130: what the review of the C125 and C127 rounds found
 

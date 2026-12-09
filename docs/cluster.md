@@ -373,6 +373,12 @@ nodes` prints a line under the table for each item in which a node
 differs from the cluster, and `GET /api/v1/admin/nodes` lists them in
 `differences`. A node with an extra R version still joins.
 
+The key that seals new secrets is compared by its id and its value. A
+node whose newest key differs from the cluster's missed a key rotation
+or reads another keys directory, and it is refused. `rotate-keys` runs
+only while every member is ended, and the keys directory is shared, so
+no node should be ahead of the others.
+
 Not compared yet: `cluster.balancer_cookie`, which comes with the
 setting itself, and the ids of container images.
 
