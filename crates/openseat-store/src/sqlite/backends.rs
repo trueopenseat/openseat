@@ -434,7 +434,7 @@ impl BackendRepo for SqliteStore {
 
     async fn record_space_backend(&self, space: SpaceId, name: &str) -> StoreResult<String> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
-        execute(
+        let written = execute(
             sqlx::query("UPDATE spaces SET backend = ? WHERE id = ? AND backend IS NULL")
                 .bind(name.to_owned())
                 .bind(space.to_string()),
@@ -451,6 +451,11 @@ impl BackendRepo for SqliteStore {
         let recorded = recorded.ok_or_else(|| {
             StoreError::Unavailable("the backend of a space was not written".to_owned())
         })?;
+        if written > 0 {
+            // A backend assigned (stage 5, piece 5.2c2). One that was
+            // there already changes nothing.
+            super::placement::raise_in(&mut tx, &space.to_string()).await?;
+        }
         tx.commit().await.map_err(map_error)?;
         Ok(recorded)
     }
@@ -476,6 +481,8 @@ impl BackendRepo for SqliteStore {
                 None => StoreError::NotFound,
             });
         }
+        // A backend assigned (stage 5, piece 5.2c2).
+        super::placement::raise_in(&mut tx, &space.to_string()).await?;
         tx.commit().await.map_err(map_error)
     }
 
@@ -502,6 +509,9 @@ impl BackendRepo for SqliteStore {
         }
         // Dropped without a commit on a refusal: the backend stays.
         let stored = self.update_space_on(&mut tx, space).await?;
+        // The activation and the backend's change in one write: the
+        // space's number moves with it (stage 5, piece 5.2c2).
+        super::placement::raise_in(&mut tx, &space.id.to_string()).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(stored)
     }

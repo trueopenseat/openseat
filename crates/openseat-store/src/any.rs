@@ -1086,6 +1086,7 @@ forward! {
         fn shrink_place(node: &NodeId, space: SpaceId, version: VersionId, wanted: i64, min: u32) -> StoreResult<bool>;
         fn restamp_place(node: &NodeId, space: SpaceId, version: VersionId, from: i64, to: i64) -> StoreResult<bool>;
         fn declare_place(space: SpaceId, wanted: i64, min: u32) -> StoreResult<i64>;
+        fn make_place(space: SpaceId) -> StoreResult<i64>;
         fn raise_wanted(space: SpaceId, min: u32) -> StoreResult<i64>;
         fn set_own_entries(node: &NodeId, running: &[RunningPlaces]) -> StoreResult<Vec<Dropped>>;
         fn entries_of(space: SpaceId) -> StoreResult<Vec<Entry>>;

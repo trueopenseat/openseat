@@ -755,6 +755,9 @@ impl RunRepo for SqliteStore {
             super::variants::cancel_other_refresh(&mut tx, space, space.updated_at).await?;
         let refresh = super::variants::insert_refresh(&mut tx, refresh).await?;
         let kept = super::spaces::kept_columns(&mut tx, space.id).await?;
+        // An activation changes what a spec is built from: the space's
+        // number moves with the write (stage 5, piece 5.2c2).
+        super::placement::raise_in(&mut tx, &id).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(Activated {
             space: Space {

@@ -70,10 +70,15 @@ const SET_MINIMUM: &str = "UPDATE space_placement SET minimum = ?2 WHERE space_i
 
 const BUMP: &str = "UPDATE space_placement SET revision = revision + 1 WHERE space_id = ?1";
 
+/// Raises the space's number and writes `?2` as its minimum when it is
+/// given; without one the row's minimum stays as it is.
 const RAISE: &str = "UPDATE space_placement
-    SET wanted = wanted + 1, minimum = ?2, revision = revision + 1
+    SET wanted = wanted + 1, minimum = COALESCE(?2, minimum), revision = revision + 1
     WHERE space_id = ?1
     RETURNING wanted";
+
+/// The space's own settings.
+const SETTINGS_OF_SPACE: &str = "SELECT settings FROM spaces WHERE id = ?1";
 
 /// Adds `?5` to the entry of the member `?2`, made if absent.
 const ADD: &str = "INSERT INTO placement_entries
@@ -199,6 +204,32 @@ pub(super) async fn delete_of_space(conn: &mut SqliteConnection, space: &str) ->
         execute(q(text).bind(space.to_owned()), &mut *conn).await?;
     }
     Ok(())
+}
+
+/// Raises the `wanted` number of `space` in the caller's transaction and
+/// writes the minimum the space's own settings set, when it sets one
+/// (stage 5, piece 5.2c2): every write that changes what a spec is built
+/// from calls this, so that the number moves with the write and not
+/// after it. The placement row is made when it is absent. The new number;
+/// `None` when the space does not exist, and nothing is made for it.
+pub(super) async fn raise_in(conn: &mut SqliteConnection, space: &str) -> StoreResult<Option<i64>> {
+    let Some(settings) = fetch_opt(
+        q(SETTINGS_OF_SPACE).bind(space.to_owned()),
+        &mut *conn,
+        |row| get::<String>(row, "settings"),
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let minimum = rules::own_minimum(&settings)?;
+    execute(q(PLACE_PLACEMENT).bind(space.to_owned()), &mut *conn).await?;
+    fetch_opt(
+        q(RAISE).bind(space.to_owned()).bind(minimum),
+        &mut *conn,
+        |row| get::<i64>(row, "wanted"),
+    )
+    .await
 }
 
 /// Removes the entries of an ended member and the rows of its users'
@@ -490,6 +521,19 @@ impl PlacementRepo for SqliteStore {
             bump(&mut tx, &space).await?;
         }
         // The row may be new: it is kept either way.
+        tx.commit().await.map_err(map_error)?;
+        Ok(row.wanted)
+    }
+
+    async fn make_place(&self, space: SpaceId) -> StoreResult<i64> {
+        let space = space.to_string();
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let facts = facts(&mut tx, &space, "", None).await?;
+        let Some(row) = facts.row else {
+            return Ok(0);
+        };
+        // The row may be new: it is kept. One that was there is left as
+        // it is, whatever its minimum.
         tx.commit().await.map_err(map_error)?;
         Ok(row.wanted)
     }

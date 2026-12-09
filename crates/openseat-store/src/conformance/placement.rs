@@ -5,13 +5,17 @@
 //! members" need two members that are not ended at once, which only a
 //! database that several Hubs use can have.
 
+use super::integrations::{attachment_of, integration};
 use super::members::{joined, new_member, rule};
-use super::{space, user};
+use super::runs::job_plan;
+use super::{T0, alias, bundle, space, user, version};
 use crate::model::{
-    Beaten, BelowMinimum, ClaimReason, Claimed, Dropped, Entry, JoinRule, Joined, LeaseHeld,
-    Leased, Member, MemberActivated, NodeId, PlaceClaim, PlaceLimits, RunningPlaces,
+    Beaten, BelowMinimum, ClaimReason, Claimed, Dropped, Entry, Integration, JoinRule, Joined,
+    LeaseHeld, Leased, Member, MemberActivated, NodeId, PlaceClaim, PlaceLimits, RunningPlaces,
+    SecretChange, Space, SpaceKind, User, Version,
 };
 use crate::repo::{Store, StoreError};
+use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::id::{SpaceId, UserId, VersionId};
 use std::time::Duration;
 
@@ -1111,4 +1115,366 @@ pub async fn entries_of_ended_members<S: Store>(store: &S) {
         .expect("the member is cleaned");
     assert_eq!((report.places, report.bound), (2, 1));
     assert_eq!(store.bound_instance(own, ada).await.unwrap(), None);
+}
+// ---------------------------------------------------------------------
+// The writes that change what a spec is built from (stage 5, piece
+// 5.2c2): each raises the space's number in its own transaction. A case
+// per method fails when the number stays.
+
+/// A stored space named `name`, of a user of the same name, with its
+/// owner.
+async fn a_stored_space<S: Store>(store: &S, name: &str) -> (User, Space) {
+    let owner = user(name);
+    store.insert_user(&owner).await.unwrap();
+    let row = space(name, &owner);
+    store.insert_space(&row).await.unwrap();
+    (owner, row)
+}
+
+/// A job space with two versions.
+async fn a_job_space<S: Store>(store: &S) -> (Space, Version, Version) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let mut report = space("report", &ada);
+    report.kind = SpaceKind::Job;
+    report.content_type = "quarto".to_owned();
+    store.insert_space(&report).await.unwrap();
+    let files = bundle(&report, "sha256:aaaa");
+    store.insert_bundle(&files).await.unwrap();
+    let mut one = version(&files);
+    one.plan = job_plan();
+    let one = store.insert_version(&one).await.unwrap();
+    let two = store.insert_version(&version(&files)).await.unwrap();
+    (report, one, two)
+}
+
+/// A stored space with an integration attached to it in the given way.
+async fn an_attached_space<S: Store>(store: &S, way: AttachedAs) -> (Space, Integration) {
+    let (ada, site) = a_stored_space(store, "site").await;
+    let github = integration("github");
+    store.insert_integration(&github).await.unwrap();
+    store
+        .put_attachment(&attachment_of(&site, &github, way, &ada))
+        .await
+        .unwrap();
+    (site, github)
+}
+
+/// The space's number: 0 for a space that has no row.
+async fn number<S: Store>(store: &S, space: SpaceId) -> i64 {
+    store.wanted_of(&[space]).await.unwrap()[0].1
+}
+
+/// The minimum of the space's row.
+async fn minimum<S: Store>(store: &S, space: SpaceId) -> u32 {
+    store
+        .placement_of(space)
+        .await
+        .unwrap()
+        .expect("the row")
+        .minimum
+}
+
+/// `make_place` makes the row of a space that has none, with the number
+/// 0 and the minimum 0, and leaves a row that is there as it is, whatever
+/// its minimum: for a caller that writes no minimum of a row another node
+/// may have made in the meantime (C143, L3).
+pub async fn a_row_is_made_and_left_alone<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let site = a_space(store, "site").await;
+    assert_eq!(store.placement_of(site).await.unwrap(), None);
+    assert_eq!(store.make_place(site).await.unwrap(), 0);
+    let row = store.placement_of(site).await.unwrap().expect("the row");
+    assert_eq!((row.wanted, row.minimum), (0, 0));
+    // A claim brings a minimum, and the number moves.
+    assert_eq!(
+        claim(
+            store,
+            &alpha,
+            site,
+            VersionId::new(),
+            0,
+            (4, 2),
+            ClaimReason::Minimum
+        )
+        .await,
+        Claimed::Yes
+    );
+    assert_eq!(store.raise_wanted(site, 2).await.unwrap(), 1);
+    assert_eq!(store.make_place(site).await.unwrap(), 1);
+    let row = store.placement_of(site).await.unwrap().unwrap();
+    assert_eq!((row.wanted, row.minimum), (1, 2));
+    // A space that does not exist gets no row.
+    let nowhere = SpaceId::new();
+    assert_eq!(store.make_place(nowhere).await.unwrap(), 0);
+    assert_eq!(store.placement_of(nowhere).await.unwrap(), None);
+}
+
+/// A raise writes the minimum the space's own settings set, and keeps
+/// the row's when they set none: the store does not know the
+/// installation's defaults (C126(1), C139(1)).
+pub async fn a_raise_writes_the_minimum_of_the_space<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let (_, site) = a_stored_space(store, "site").await;
+    assert_eq!(
+        claim(
+            store,
+            &alpha,
+            site.id,
+            VersionId::new(),
+            0,
+            (4, 2),
+            ClaimReason::Minimum
+        )
+        .await,
+        Claimed::Yes
+    );
+    assert_eq!(minimum(store, site.id).await, 2);
+    // The space sets none: a change of settings leaves the minimum alone.
+    let mut stored = store.space(site.id).await.unwrap().unwrap();
+    stored.title = Some("A title".to_owned());
+    store.update_space(&stored).await.unwrap();
+    assert_eq!(minimum(store, site.id).await, 2);
+    // The space sets one: the write that brings it writes the minimum.
+    let mut stored = store.space(site.id).await.unwrap().unwrap();
+    stored.settings.capacity.min_instances = Some(3);
+    store.update_space(&stored).await.unwrap();
+    assert_eq!(minimum(store, site.id).await, 3);
+    // It sets none again: the row keeps what it has until a claim brings
+    // the minimum of the settings as resolved.
+    let mut stored = store.space(site.id).await.unwrap().unwrap();
+    stored.settings.capacity.min_instances = None;
+    store.update_space(&stored).await.unwrap();
+    assert_eq!(minimum(store, site.id).await, 3);
+}
+
+/// `update_space`: an activation of a service version, then a change of
+/// the row.
+pub async fn update_space_raises_the_number<S: Store>(store: &S) {
+    let (_, site) = a_stored_space(store, "site").await;
+    let files = bundle(&site, "sha256:aaaa");
+    store.insert_bundle(&files).await.unwrap();
+    let one = store.insert_version(&version(&files)).await.unwrap();
+    let mut active = site.clone();
+    active.active_version_id = Some(one.id);
+    store.update_space(&active).await.unwrap();
+    assert_eq!(number(store, site.id).await, 1, "an activation");
+    let mut changed = store.space(site.id).await.unwrap().unwrap();
+    changed.title = Some("A title".to_owned());
+    store.update_space(&changed).await.unwrap();
+    assert_eq!(number(store, site.id).await, 2, "a change of the row");
+}
+
+/// `update_title_settings_and_self_access`: a change of settings.
+pub async fn update_title_settings_and_self_access_raises_the_number<S: Store>(store: &S) {
+    let (_, mut site) = a_stored_space(store, "site").await;
+    site.settings.capacity.max_instances = Some(4);
+    store
+        .update_title_settings_and_self_access(&site, None)
+        .await
+        .unwrap();
+    assert_eq!(number(store, site.id).await, 1);
+}
+
+/// `change_secret`: a secret set.
+pub async fn change_secret_raises_the_number<S: Store>(store: &S) {
+    let (_, site) = a_stored_space(store, "site").await;
+    let set = SecretChange::Set {
+        name: "A".to_owned(),
+        key_id: "key-1".to_owned(),
+        ciphertext: vec![1],
+    };
+    store.change_secret(site.id, &set, T0 + 1).await.unwrap();
+    assert_eq!(number(store, site.id).await, 1);
+}
+
+/// `change_secrets`: several secrets set as one.
+pub async fn change_secrets_raises_the_number<S: Store>(store: &S) {
+    let (_, site) = a_stored_space(store, "site").await;
+    let changes = [
+        SecretChange::Set {
+            name: "A".to_owned(),
+            key_id: "key-1".to_owned(),
+            ciphertext: vec![1],
+        },
+        SecretChange::Set {
+            name: "B".to_owned(),
+            key_id: "key-1".to_owned(),
+            ciphertext: vec![2],
+        },
+    ];
+    store
+        .change_secrets(site.id, &changes, T0 + 1)
+        .await
+        .unwrap();
+    assert_eq!(number(store, site.id).await, 1);
+}
+
+/// `activate_job_version`: a job's version made active.
+pub async fn activate_job_version_raises_the_number<S: Store>(store: &S) {
+    let (report, one, _) = a_job_space(store).await;
+    let mut active = report.clone();
+    active.active_version_id = Some(one.id);
+    active.updated_at = T0 + 1;
+    store.activate_job_version(&active, None).await.unwrap();
+    assert_eq!(number(store, report.id).await, 1);
+}
+
+/// `activate_job_version_with`: two versions made active, one after
+/// the other.
+pub async fn activate_job_version_with_raises_the_number<S: Store>(store: &S) {
+    let (report, one, two) = a_job_space(store).await;
+    let mut active = report.clone();
+    active.active_version_id = Some(one.id);
+    active.updated_at = T0 + 1;
+    store
+        .activate_job_version_with(&active, None, &[])
+        .await
+        .unwrap();
+    assert_eq!(number(store, report.id).await, 1);
+    let mut next = store.space(report.id).await.unwrap().unwrap();
+    next.active_version_id = Some(two.id);
+    next.updated_at = T0 + 2;
+    store
+        .activate_job_version_with(&next, None, &[])
+        .await
+        .unwrap();
+    assert_eq!(number(store, report.id).await, 2);
+}
+
+/// `put_attachment`: an integration attached to a space.
+pub async fn put_attachment_raises_the_number<S: Store>(store: &S) {
+    let (site, _) = an_attached_space(store, AttachedAs::Viewer).await;
+    assert_eq!(number(store, site.id).await, 1);
+}
+
+/// `delete_attachment`: an integration detached from a space. One that
+/// was not attached changes nothing.
+pub async fn delete_attachment_raises_the_number<S: Store>(store: &S) {
+    let (site, github) = an_attached_space(store, AttachedAs::Viewer).await;
+    let before = number(store, site.id).await;
+    assert!(store.delete_attachment(site.id, github.id).await.unwrap());
+    assert_eq!(number(store, site.id).await, before + 1);
+    assert!(!store.delete_attachment(site.id, github.id).await.unwrap());
+    assert_eq!(number(store, site.id).await, before + 1);
+}
+
+/// `owner_changed`: the attachments of a new owner are removed. With
+/// none left, nothing changes.
+pub async fn owner_changed_raises_the_number<S: Store>(store: &S) {
+    let (site, _) = an_attached_space(store, AttachedAs::Owner).await;
+    let before = number(store, site.id).await;
+    store.owner_changed(site.id).await.unwrap();
+    assert_eq!(number(store, site.id).await, before + 1);
+    store.owner_changed(site.id).await.unwrap();
+    assert_eq!(number(store, site.id).await, before + 1);
+}
+
+/// `update_integration`: an integration that a space has attached
+/// changes.
+pub async fn update_integration_raises_the_number<S: Store>(store: &S) {
+    let (site, mut github) = an_attached_space(store, AttachedAs::Viewer).await;
+    let before = number(store, site.id).await;
+    github.display_name = "GitHub Enterprise".to_owned();
+    store
+        .update_integration(&github, false, T0 + 1)
+        .await
+        .unwrap();
+    assert_eq!(number(store, site.id).await, before + 1);
+}
+
+/// `delete_integration`: an integration that a space has attached is
+/// deleted.
+pub async fn delete_integration_raises_the_number<S: Store>(store: &S) {
+    let (site, github) = an_attached_space(store, AttachedAs::Viewer).await;
+    let before = number(store, site.id).await;
+    store.delete_integration(github.id).await.unwrap();
+    assert_eq!(number(store, site.id).await, before + 1);
+}
+
+/// `record_space_backend`: a backend assigned to a space. One that was
+/// there already changes nothing.
+pub async fn record_space_backend_raises_the_number<S: Store>(store: &S) {
+    let (_, site) = a_stored_space(store, "site").await;
+    assert_eq!(
+        store.record_space_backend(site.id, "local").await.unwrap(),
+        "local"
+    );
+    assert_eq!(number(store, site.id).await, 1);
+    assert_eq!(
+        store.record_space_backend(site.id, "other").await.unwrap(),
+        "local"
+    );
+    assert_eq!(number(store, site.id).await, 1);
+}
+
+/// `set_space_backend`: a space moved to another backend.
+pub async fn set_space_backend_raises_the_number<S: Store>(store: &S) {
+    let (_, site) = a_stored_space(store, "site").await;
+    store.record_space_backend(site.id, "local").await.unwrap();
+    store
+        .set_space_backend(site.id, "local", "other")
+        .await
+        .unwrap();
+    assert_eq!(number(store, site.id).await, 2);
+}
+
+/// `update_space_moved`: the activation of a move.
+pub async fn update_space_moved_raises_the_number<S: Store>(store: &S) {
+    let (_, site) = a_stored_space(store, "site").await;
+    store.record_space_backend(site.id, "a").await.unwrap();
+    let mut active = store.space(site.id).await.unwrap().unwrap();
+    active.title = Some("A title".to_owned());
+    store.update_space_moved(&active, "a", "b").await.unwrap();
+    assert_eq!(number(store, site.id).await, 2);
+}
+
+/// `set_primary_address`: another address made the primary one. An
+/// address that is added is not primary and is not part of a spec; the
+/// one that is primary already changes nothing.
+pub async fn set_primary_address_raises_the_number<S: Store>(store: &S) {
+    let (_, site) = a_stored_space(store, "site").await;
+    store
+        .insert_address(&alias(&site, "one"), 10)
+        .await
+        .unwrap();
+    assert_eq!(number(store, site.id).await, 0);
+    store
+        .set_primary_address(site.id, "one", T0 + 1)
+        .await
+        .unwrap()
+        .expect("the address");
+    assert_eq!(number(store, site.id).await, 1);
+    store
+        .set_primary_address(site.id, "one", T0 + 2)
+        .await
+        .unwrap();
+    assert_eq!(number(store, site.id).await, 1);
+}
+
+/// `delete_address`: the primary address deleted. An alias that is not
+/// primary is not part of a spec.
+pub async fn delete_address_raises_the_number<S: Store>(store: &S) {
+    let (_, site) = a_stored_space(store, "site").await;
+    store
+        .insert_address(&alias(&site, "one"), 10)
+        .await
+        .unwrap();
+    store
+        .insert_address(&alias(&site, "two"), 10)
+        .await
+        .unwrap();
+    store
+        .set_primary_address(site.id, "one", T0 + 1)
+        .await
+        .unwrap();
+    let before = number(store, site.id).await;
+    store.delete_address(site.id, "two", T0 + 2).await.unwrap();
+    assert_eq!(number(store, site.id).await, before);
+    store
+        .delete_address(site.id, "one", T0 + 3)
+        .await
+        .unwrap()
+        .expect("the address");
+    assert_eq!(number(store, site.id).await, before + 1);
 }

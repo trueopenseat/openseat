@@ -4,6 +4,19 @@
 //! and write what is decided here, so that both decide alike.
 
 use crate::model::{ClaimReason, Claimed, MemberState, NodeId, PlaceClaim};
+use crate::repo::{StoreError, StoreResult};
+use openseat_types::settings::SpaceSettings;
+
+/// The minimum a space's own settings set (`capacity.min_instances`),
+/// from the JSON of its row; `None` when it sets none. The store does not
+/// know the installation's defaults: a write that changes a spec raises
+/// the space's number and writes this minimum when the space sets one,
+/// and leaves the row's minimum alone when it does not (C126(1), C139(1)).
+pub(crate) fn own_minimum(settings: &str) -> StoreResult<Option<i64>> {
+    let parsed: SpaceSettings = serde_json::from_str(settings)
+        .map_err(|_| StoreError::Unavailable(format!("{} `settings`", crate::repo::CORRUPT)))?;
+    Ok(parsed.capacity.min_instances.map(i64::from))
+}
 
 /// The space's row of `space_placement`, as far as the rules read it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

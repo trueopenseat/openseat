@@ -1351,11 +1351,20 @@ pub trait PlacementRepo: Send + Sync {
         min: u32,
     ) -> impl Future<Output = StoreResult<i64>> + Send;
 
+    /// Makes the space's row if it has none, with the number 0 and the
+    /// minimum 0, and leaves a row that is there as it is, whatever its
+    /// minimum (C143, L3). The row's number. `0`, and nothing made, for a
+    /// space that does not exist. A caller that writes no minimum of a
+    /// row another node may have made in the meantime calls this, and
+    /// not [`PlacementRepo::declare_place`].
+    fn make_place(&self, space: SpaceId) -> impl Future<Output = StoreResult<i64>> + Send;
+
     /// Adds one to the space's `wanted` number and writes `min` as its
     /// minimum: the space's spec changed. The new number.
-    /// [`StoreError::NotFound`] for a space that does not exist. The
-    /// writes that change a spec do the same in their own transaction
-    /// from piece 5.2c2 on; until then only tests call this.
+    /// [`StoreError::NotFound`] for a space that does not exist, or that
+    /// has no row. From piece 5.2c2 on the writes that change a spec
+    /// raise the number in their own transaction themselves, and write
+    /// the minimum the space's own settings set; tests call this.
     fn raise_wanted(
         &self,
         space: SpaceId,

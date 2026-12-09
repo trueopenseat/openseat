@@ -108,12 +108,13 @@ fn total(entries: &[Entry]) -> u32 {
 /// Calls the write method `method` of placement once, on rows it makes
 /// first. False for a method that is not one of them.
 pub async fn call(store: &PgStore, method: &str) -> bool {
-    const METHODS: [&str; 7] = [
+    const METHODS: [&str; 8] = [
         "claim_place",
         "release_place",
         "shrink_place",
         "restamp_place",
         "declare_place",
+        "make_place",
         "raise_wanted",
         "set_own_entries",
     ];
@@ -142,6 +143,7 @@ pub async fn call(store: &PgStore, method: &str) -> bool {
         "shrink_place" => assert!(store.shrink_place(id, space, version, 0, 0).await.unwrap()),
         "restamp_place" => assert!(store.restamp_place(id, space, version, 0, 1).await.unwrap()),
         "declare_place" => assert_eq!(store.declare_place(space, 0, 1).await.unwrap(), 0),
+        "make_place" => assert_eq!(store.make_place(space).await.unwrap(), 0),
         "raise_wanted" => assert_eq!(store.raise_wanted(space, 0).await.unwrap(), 1),
         "set_own_entries" => assert_eq!(
             store.set_own_entries(id, &[]).await.unwrap(),
@@ -166,6 +168,7 @@ async fn the_placement_row_is_locked_first_and_after_the_space_s_own() {
         "shrink_place",
         "restamp_place",
         "declare_place",
+        "make_place",
         "raise_wanted",
         "set_own_entries",
     ] {

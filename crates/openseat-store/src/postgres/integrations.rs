@@ -3,7 +3,7 @@
 
 use super::accounts::LOCK_USER;
 use super::spaces::{LOCK_SPACE, secret_from};
-use super::tx::End;
+use super::tx::{End, Tx, TxResult};
 use super::{PgStore, corrupt, get, json, parsed, sql, unmatched, word};
 use crate::model::{
     Approved, Attachment, Connection, DeploymentSource, Grant, Integration, Millis, SealedTokens,
@@ -27,6 +27,13 @@ const INTEGRATION: &str = "SELECT * FROM integrations WHERE id = $1";
 const CONNECTION: &str = "SELECT * FROM connections WHERE id = $1";
 const CONNECTION_OF: &str = "SELECT * FROM connections WHERE user_id = $1 AND integration_id = $2";
 const SOURCE: &str = "SELECT * FROM sources WHERE space_id = $1";
+
+/// The spaces that have the integration `$1` attached, in the order of
+/// their ids, with their rows locked: the first statement of a
+/// transaction that changes an integration (stage 5, piece 5.2c2).
+pub(crate) const LOCK_ATTACHED_SPACES: &str = "SELECT s.id FROM spaces s
+    JOIN space_integrations si ON si.space_id = s.id
+    WHERE si.integration_id = $1 ORDER BY s.id FOR NO KEY UPDATE OF s";
 
 fn to_json<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_string(value).expect("plain values serialise to JSON")
@@ -125,6 +132,29 @@ fn user_of_connection_from(row: &PgRow) -> StoreResult<String> {
     get(row, "user_id")
 }
 
+/// The ids of the spaces that have the integration attached, with their
+/// rows locked in the order of their ids, before the integration's own
+/// row: one order of locks for both methods that change an integration,
+/// and the space's row before its placement row. A transaction whose
+/// guard a test took out locks nothing and gets none.
+async fn attached_spaces(tx: &mut Tx<'_>, integration: &str) -> TxResult<Vec<String>> {
+    Ok(tx
+        .lock_ids(sql(LOCK_ATTACHED_SPACES).bind(integration))
+        .await?
+        .unwrap_or_default())
+}
+
+/// Raises the number of each of the spaces, in the caller's transaction:
+/// an integration changed (stage 5, piece 5.2c2). Their rows are locked
+/// already, in the order of their ids; their placement rows are taken in
+/// the same order.
+async fn raise_spaces_in(tx: &mut Tx<'_>, spaces: &[String]) -> TxResult<()> {
+    for space in spaces {
+        super::placement::raise_in(tx, space).await?;
+    }
+    Ok(())
+}
+
 impl IntegrationRepo for PgStore {
     async fn insert_integration(&self, i: &Integration) -> StoreResult<()> {
         let endpoints = i.endpoints.as_ref().map(to_json);
@@ -184,7 +214,10 @@ impl IntegrationRepo for PgStore {
         now: Millis,
     ) -> StoreResult<Integration> {
         with_retry!(self, "update_integration", |tx| {
-            // The integration's compare-and-set first: it locks its row.
+            // The spaces that have it attached first, in the order of
+            // their ids, then the integration's compare-and-set, which
+            // locks its row (stage 5, piece 5.2c2).
+            let attached = attached_spaces(tx, &i.id.to_string()).await?;
             let written = tx
                 .optional(
                     sql(
@@ -222,6 +255,9 @@ impl IntegrationRepo for PgStore {
                 )
                 .await?;
             }
+            // An integration changed: the numbers of the spaces that
+            // have it attached move with the write.
+            raise_spaces_in(tx, &attached).await?;
             Ok(End::Commit(written))
         })
     }
@@ -229,6 +265,10 @@ impl IntegrationRepo for PgStore {
     async fn delete_integration(&self, id: IntegrationId) -> StoreResult<Vec<Connection>> {
         let id = id.to_string();
         with_retry!(self, "delete_integration", |tx| {
+            // The spaces that have it attached first, in the order of
+            // their ids, then the integration's own row: the same order
+            // of locks as `update_integration` (stage 5, piece 5.2c2).
+            let attached = attached_spaces(tx, &id).await?;
             tx.guard_row(sql(LOCK_INTEGRATION_TO_DELETE).bind(&id))
                 .await?;
             let connections = tx
@@ -247,6 +287,9 @@ impl IntegrationRepo for PgStore {
             ] {
                 tx.execute(sql(text).bind(&id)).await?;
             }
+            // An integration deleted: the numbers of the spaces that had
+            // it attached move with the write that detached them.
+            raise_spaces_in(tx, &attached).await?;
             Ok(End::Commit(connections))
         })
     }

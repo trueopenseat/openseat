@@ -1693,6 +1693,7 @@ const WRITE_METHODS: &[&str] = &[
     "shrink_place",
     "restamp_place",
     "declare_place",
+    "make_place",
     "raise_wanted",
     "set_own_entries",
 ];

@@ -70,10 +70,15 @@ const SET_MINIMUM: &str = "UPDATE space_placement SET minimum = $2 WHERE space_i
 
 const BUMP: &str = "UPDATE space_placement SET revision = revision + 1 WHERE space_id = $1";
 
+/// Raises the space's number and writes `$2` as its minimum when it is
+/// given; without one the row's minimum stays as it is.
 const RAISE: &str = "UPDATE space_placement
-    SET wanted = wanted + 1, minimum = $2, revision = revision + 1
+    SET wanted = wanted + 1, minimum = COALESCE($2, minimum), revision = revision + 1
     WHERE space_id = $1
     RETURNING wanted";
+
+/// The space's own settings, read in a transaction that holds its row.
+const SETTINGS_OF_SPACE: &str = "SELECT settings FROM spaces WHERE id = $1";
 
 /// Adds `$5` to the entry of the member `$2`, made if absent.
 const ADD: &str = "INSERT INTO placement_entries
@@ -210,6 +215,10 @@ fn node_from(row: &PgRow) -> StoreResult<String> {
     get(row, "node_id")
 }
 
+fn settings_from(row: &PgRow) -> StoreResult<String> {
+    get(row, "settings")
+}
+
 fn entry_from(row: &PgRow) -> StoreResult<Entry> {
     Ok(Entry {
         space: parsed(row, "space_id")?,
@@ -270,6 +279,28 @@ pub(crate) async fn delete_of_space_in(tx: &mut Tx<'_>, space: &str) -> TxResult
         tx.execute(sql(text).bind(space)).await?;
     }
     Ok(())
+}
+
+/// Raises the `wanted` number of `space` in the caller's transaction,
+/// which holds the space's own row, and writes the minimum the space's
+/// own settings set, when it sets one (stage 5, piece 5.2c2): every write
+/// that changes what a spec is built from calls this, so that the number
+/// moves with the write and not after it. The placement row is made when
+/// it is absent. The new number; `None` when the space does not exist,
+/// and nothing is made for it.
+pub(crate) async fn raise_in(tx: &mut Tx<'_>, space: &str) -> TxResult<Option<i64>> {
+    let Some(settings) = tx
+        .optional(sql(SETTINGS_OF_SPACE).bind(space), settings_from)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let minimum = rules::own_minimum(&settings)?;
+    tx.guard_placement(space).await?;
+    tx.optional(sql(RAISE).bind(space).bind(minimum), |row| {
+        get(row, "wanted")
+    })
+    .await
 }
 
 /// Locks what the member `node` holds, before a succession takes the
@@ -629,6 +660,20 @@ impl PlacementRepo for PgStore {
                 tx.execute(sql(BUMP).bind(&space)).await?;
             }
             // The row may be new: it is kept either way.
+            Ok(End::Commit(row.wanted))
+        })
+    }
+
+    async fn make_place(&self, space: SpaceId) -> StoreResult<i64> {
+        let space = space.to_string();
+        with_retry!(self, "make_place", |tx| {
+            tx.guard_placement(&space).await?;
+            let facts = facts_in(tx, &space, "", None).await?;
+            let Some(row) = facts.row else {
+                return Ok(End::Rollback(0));
+            };
+            // The row may be new: it is kept. One that was there is left
+            // as it is, whatever its minimum.
             Ok(End::Commit(row.wanted))
         })
     }

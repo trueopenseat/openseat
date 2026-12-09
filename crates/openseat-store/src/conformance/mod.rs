@@ -479,6 +479,68 @@ where
     .await;
     boxed(placement::a_member_that_leaves, &open().await).await;
     boxed(placement::the_succession_moves_the_places, &open().await).await;
+    boxed(placement::a_row_is_made_and_left_alone, &open().await).await;
+    boxed(
+        placement::a_raise_writes_the_minimum_of_the_space,
+        &open().await,
+    )
+    .await;
+    boxed(placement::update_space_raises_the_number, &open().await).await;
+    boxed(
+        placement::update_title_settings_and_self_access_raises_the_number,
+        &open().await,
+    )
+    .await;
+    boxed(placement::change_secret_raises_the_number, &open().await).await;
+    boxed(placement::change_secrets_raises_the_number, &open().await).await;
+    boxed(
+        placement::activate_job_version_raises_the_number,
+        &open().await,
+    )
+    .await;
+    boxed(
+        placement::activate_job_version_with_raises_the_number,
+        &open().await,
+    )
+    .await;
+    boxed(placement::put_attachment_raises_the_number, &open().await).await;
+    boxed(
+        placement::delete_attachment_raises_the_number,
+        &open().await,
+    )
+    .await;
+    boxed(placement::owner_changed_raises_the_number, &open().await).await;
+    boxed(
+        placement::update_integration_raises_the_number,
+        &open().await,
+    )
+    .await;
+    boxed(
+        placement::delete_integration_raises_the_number,
+        &open().await,
+    )
+    .await;
+    boxed(
+        placement::record_space_backend_raises_the_number,
+        &open().await,
+    )
+    .await;
+    boxed(
+        placement::set_space_backend_raises_the_number,
+        &open().await,
+    )
+    .await;
+    boxed(
+        placement::update_space_moved_raises_the_number,
+        &open().await,
+    )
+    .await;
+    boxed(
+        placement::set_primary_address_raises_the_number,
+        &open().await,
+    )
+    .await;
+    boxed(placement::delete_address_raises_the_number, &open().await).await;
     if expect.several_members {
         boxed(placement::one_of_two_scales_down, &open().await).await;
         boxed(placement::the_members_share_one_maximum, &open().await).await;
