@@ -1784,7 +1784,6 @@ fn the_request_and_the_plan_look_at_the_bundle_through_guarded_calls() {
     assert!(plan.contains("shared_files::symlink_metadata"));
 }
 
-
 /// [C134(1)] A worker whose end lost a conflict, and whose read of the
 /// row then fails, publishes no end of its own: an unreadable row is an
 /// unknown outcome. The read is made again; it finds that another member
