@@ -877,14 +877,26 @@ fn slow_delays_each_statement_by_the_time_set_within_a_tenth() {
     );
     // The Hub's own statements take the same way: a request that it can
     // only answer from the database waits at least as long.
-    // The Hub's own tasks wait for the same connections while every
-    // statement is slow, so a request may find none free in time and is
-    // then asked again: the one that is answered is the one measured.
+    // While every statement is slow a request may be refused: no
+    // connection became free in time, or the heartbeat, which is four
+    // statements, was not answered and the Hub sends no write. It is
+    // then asked again, and the one that is answered is the one
+    // measured. A refusal is the database's and no other (C120(6)).
     let slowed_users = (0..6)
         .find_map(|_| {
             let started = Instant::now();
             let users = node.api().get("/api/v1/users", Some(&token));
-            (users.status == 200).then(|| started.elapsed())
+            if users.status == 200 {
+                return Some(started.elapsed());
+            }
+            assert_eq!(users.status, 503, "{}", users.text());
+            assert_eq!(
+                users.json()["code"],
+                "storage.database_unavailable",
+                "a refusal that is not the database's: {}",
+                users.text()
+            );
+            None
         })
         .expect("no request was answered while the statements were slow");
     assert!(

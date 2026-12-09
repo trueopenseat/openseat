@@ -289,7 +289,7 @@ async fn open_postgres(
     let settings =
         crate::environment::pg_settings(&config.database, rustix::process::geteuid().as_raw())?;
     tracing::info!("database: {}", settings.describe());
-    let store = PgStore::open_with(&settings, now, Migrations::None)
+    let mut store = PgStore::open_with(&settings, now, Migrations::None)
         .await
         .map_err(|e| store_refusal(&e))?;
     // The data directory and the database, before anything is migrated.
@@ -380,7 +380,7 @@ async fn open_postgres(
             return Err(why);
         }
     };
-    let hub_store = HubStore::from(store.clone());
+    let mut hub_store = HubStore::from(store.clone());
     // What is done once this process may write: the installation is
     // compared before anything is migrated, and a copy that stopped
     // half-way is settled. `work` is the handle that writes: the store's
@@ -487,10 +487,15 @@ async fn open_postgres(
         let holding = Holding::start(DatabaseKind::Postgres, hold);
         let migrated = settle_and_migrate(&store).await;
         holding.release().await;
-        if let Err(why) = migrated {
-            store.close().await;
-            return Err(why);
-        }
+        // The release shut this store for good: it sends no write any
+        // more, a join included. The Hub joins through a store opened
+        // anew, as its next start would (C120(1)).
+        store.close().await;
+        migrated?;
+        store = PgStore::open_with(&settings, now, Migrations::None)
+            .await
+            .map_err(|e| store_refusal(&e))?;
+        hub_store = HubStore::from(store.clone());
     }
     // The Hub joins (C81): from here on it writes as its member, whose
     // heartbeat runs also while the schema is migrated.

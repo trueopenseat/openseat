@@ -7,6 +7,8 @@
 //! are in `e2e_postgres.rs`.
 
 mod common;
+#[path = "common/types_dir.rs"]
+mod types_dir;
 
 use common::*;
 use std::time::{Duration, Instant};
@@ -42,9 +44,12 @@ fn text(node: &serde_json::Value, key: &str) -> String {
     node[key].as_str().unwrap_or("").to_owned()
 }
 
-/// [5.2a2] A Hub with the configuration of 5.1, without `[node]`, starts
-/// and is the one member; `openseat admin nodes` lists it. On SQLite its
-/// name is `local`.
+/// [5.2a2] A Hub whose configuration has no `[node]` and no `[cluster]`
+/// table, as every configuration of 5.1, starts on a new database and
+/// is the one member; `openseat admin nodes` lists it, for an
+/// administrator with the `admin` scope and for nobody else. On SQLite
+/// its name is `local`. (A start on the database of 5.1 is the test
+/// of the release before, below and in `e2e_postgres.rs`.)
 #[test]
 fn a_hub_without_a_node_table_is_the_one_member_and_admin_nodes_lists_it() {
     let mut hub = Hub::new();
@@ -79,10 +84,270 @@ fn a_hub_without_a_node_table_is_the_one_member_and_admin_nodes_lists_it() {
         "{}",
         status.text()
     );
-    // Without the `admin` role nothing is listed.
+    // Without a token nothing is listed.
     assert_eq!(
         hub.api("GET", "/api/v1/admin/nodes", None, None).status,
         401
+    );
+    // Nor for an administrator's token without the `admin` scope.
+    let plain = hub.api(
+        "POST",
+        "/api/v1/tokens",
+        Some(&token),
+        Some("{\"label\":\"no admin scope\",\"scopes\":[\"read\",\"deploy\"]}"),
+    );
+    assert_eq!(plain.status, 201, "{}", plain.text());
+    let plain = plain.json()["value"].as_str().unwrap().to_owned();
+    let refused = hub.api("GET", "/api/v1/admin/nodes", Some(&plain), None);
+    assert_eq!(refused.status, 403, "{}", refused.text());
+    // Nor for a signed-in user who is no administrator.
+    let made = hub
+        .cli(
+            "admin",
+            None,
+            &[
+                "--json", "admin", "users", "create", "vera", "--role", "viewer",
+            ],
+            None,
+        )
+        .ok();
+    let user: serde_json::Value = serde_json::from_str(&made.stdout).unwrap();
+    let otp = user["one_time_password"].as_str().expect("shown once");
+    hub.login("vera", "vera", otp, Some("vera's own long password"), false)
+        .ok();
+    let refused = hub.api("GET", "/api/v1/admin/nodes", Some(&hub.token("vera")), None);
+    assert_eq!(refused.status, 403, "{}", refused.text());
+    assert_eq!(refused.json()["code"], "auth.forbidden");
+}
+
+/// [C120(1)] The first start after an upgrade serves: a Hub on the
+/// SQLite database of the release before, at migration 20, migrates it
+/// and is the one active member at this first start, and it writes. The same on PostgreSQL,
+/// where the start takes the `hub` lease first, is in `e2e_postgres.rs`.
+#[test]
+fn a_hub_on_the_sqlite_database_of_the_release_before_serves_at_its_first_start() {
+    if on_postgres() {
+        eprintln!("skipped: the PostgreSQL form of this test is in e2e_postgres.rs");
+        return;
+    }
+    let mut hub = Hub::new();
+    let token = admin(&mut hub);
+    hub.stop();
+    let database = hub.data_dir().join("hub.db");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&database))
+                .await
+                .unwrap();
+            for undo in [
+                "DROP TABLE space_placement",
+                "DROP TABLE node_beats",
+                "DROP TABLE nodes",
+                "DELETE FROM schema_migrations WHERE number = 21",
+            ] {
+                sqlx::query(undo).execute(&pool).await.unwrap();
+            }
+            let newest: i64 = sqlx::query_scalar("SELECT max(number) FROM schema_migrations")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(newest, 20, "the database of the release before");
+            openseat_store::sqlite::close_test_pool(&pool).await;
+        });
+    let started = Instant::now();
+    hub.start();
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_secs(20), "{waited:?}");
+    let listed = nodes(&hub, &token);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(text(&listed[0], "state"), "active");
+    let made = hub.api(
+        "POST",
+        "/api/v1/users",
+        Some(&token),
+        Some("{\"name\":\"after-the-upgrade\",\"role\":\"viewer\"}"),
+    );
+    assert_eq!(made.status, 201, "{}", made.text());
+}
+
+/// The deployments of the space `space`, as the API lists them.
+fn deployments(hub: &Hub, token: &str, space: &str) -> Vec<serde_json::Value> {
+    let reply = hub.api(
+        "GET",
+        &format!("/api/v1/spaces/{space}/deployments"),
+        Some(token),
+        None,
+    );
+    if reply.status != 200 {
+        return Vec::new();
+    }
+    reply.json()["items"].as_array().unwrap().clone()
+}
+
+/// [C120(3)] A deployment that a kill or a stop of the Hub cut has its
+/// whole end after the next start, as in 5.1: the row is `failed`, its
+/// log ends with the failed phase and the result, and the space's events
+/// have `deployment.failed` for it. After a kill the row is failed with
+/// `deploy.interrupted`: the start's join ends it in the database (on
+/// PostgreSQL when it succeeds the earlier process, on SQLite always),
+/// and the start writes the rest for what the join answered. The space
+/// deploys again after.
+#[test]
+fn a_deployment_cut_by_a_stop_or_a_kill_has_its_event_and_the_end_of_its_log_after_the_start() {
+    // A content type whose deployment runs a script of the bundle, which
+    // waits here while a file exists.
+    let types = types_dir::new();
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let definition = types.path().join("output-script.star");
+    std::fs::copy(fixtures.join("output-type/output-script.star"), &definition).unwrap();
+    std::fs::set_permissions(
+        &definition,
+        std::os::unix::fs::PermissionsExt::from_mode(0o644),
+    )
+    .unwrap();
+    let mut hub = Hub::new();
+    let path = hub.config_path();
+    let config = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            "{config}\n[content_types]\ndir = \"{}\"\n",
+            types.path().display()
+        ),
+    )
+    .unwrap();
+    let token = admin(&mut hub);
+    let dir = hub.dir.path().join("projects").join("slow");
+    std::fs::create_dir_all(&dir).unwrap();
+    let held = hub.dir.path().join("held");
+    for entry in std::fs::read_dir(fixtures.join("output-script")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            std::fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
+        }
+    }
+    let extra = dir.join("extra");
+    std::fs::create_dir_all(&extra).unwrap();
+    std::fs::copy(
+        fixtures.join("output-script/extra/index.html"),
+        extra.join("index.html"),
+    )
+    .unwrap();
+    std::fs::write(dir.join("hold.txt"), held.display().to_string()).unwrap();
+    std::fs::write(
+        dir.join("openseat.toml"),
+        "schema_version = 1\n\n[space]\nname = \"slow\"\ntype = \"output-script\"\n",
+    )
+    .unwrap();
+    let ended = |state: &str| matches!(state, "succeeded" | "failed" | "cancelled");
+    for killed in [false, true] {
+        let how = if killed { "a kill" } else { "a stop" };
+        std::fs::write(&held, "").unwrap();
+        // The command that asks for the deployment is not waited for: it
+        // ends when the deployment does.
+        let mut asking = cli_command(&hub.dir.path().join("cli").join("admin"), &["deploy"])
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("the CLI starts");
+        // The deployment reaches its run, which waits.
+        let mut under_way = None;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while under_way.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "the deployment did not reach its run:\n{}",
+                hub.log()
+            );
+            std::thread::sleep(Duration::from_millis(200));
+            let runs = hub.api("GET", "/api/v1/spaces/slow/runs", Some(&token), None);
+            let running = runs.status == 200
+                && runs.json()["items"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|run| run["state"] == "running"));
+            if running {
+                under_way = deployments(&hub, &token, "slow")
+                    .into_iter()
+                    .find(|row| !ended(row["state"].as_str().unwrap_or("")))
+                    .map(|row| text(&row, "id"));
+            }
+        }
+        let id = under_way.unwrap();
+        if killed {
+            hub.kill();
+        } else {
+            hub.stop();
+        }
+        let _ = asking.kill();
+        let _ = asking.wait();
+        std::fs::remove_file(&held).unwrap();
+        hub.start();
+        // The row.
+        let row = hub
+            .api(
+                "GET",
+                &format!("/api/v1/deployments/{id}"),
+                Some(&token),
+                None,
+            )
+            .json();
+        assert_eq!(row["state"], "failed", "after {how}: {row}");
+        let code = row["error"]["code"].as_str().unwrap_or("");
+        if killed {
+            assert_eq!(code, "deploy.interrupted", "after {how}: {row}");
+        } else {
+            // At an orderly stop the task of a deployment that waits for
+            // its run may still write the end itself, as `run.failed`,
+            // before the process ends. Either way the end is whole.
+            assert!(
+                matches!(code, "deploy.interrupted" | "run.failed"),
+                "after {how}: {row}"
+            );
+        }
+        // The log: a failed phase, and the result last.
+        let log = hub
+            .api(
+                "GET",
+                &format!("/api/v1/deployments/{id}/log"),
+                Some(&token),
+                None,
+            )
+            .text();
+        let kinds: Vec<&str> = log
+            .lines()
+            .filter_map(|line| line.strip_prefix("event:"))
+            .map(str::trim)
+            .collect();
+        assert_eq!(kinds.last(), Some(&"result"), "after {how}: {log}");
+        assert!(
+            log.contains("\"status\":\"failed\""),
+            "after {how}, the log has no failed phase: {log}"
+        );
+        // The event.
+        let events = hub
+            .api("GET", "/api/v1/spaces/slow/events", Some(&token), None)
+            .json();
+        let said = events["items"].as_array().unwrap().iter().any(|event| {
+            event["kind"] == "deployment.failed" && event["detail"]["deployment"] == id.as_str()
+        });
+        assert!(
+            said,
+            "after {how}, no event `deployment.failed` of {id}: {events}"
+        );
+    }
+    // The space deploys again.
+    hub.cli("admin", Some(&dir), &["deploy"], None).ok();
+    let last = deployments(&hub, &token, "slow");
+    assert!(
+        last.iter().any(|row| row["state"] == "succeeded"),
+        "{last:?}"
     );
 }
 

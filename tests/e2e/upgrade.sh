@@ -587,6 +587,40 @@ SQL
         *) fail "the space $name answers $served on PostgreSQL" ;;
         esac
     done
+
+    # docs/upgrade.md, the twenty-first migration (stage 5, C120(1)): a
+    # Hub that finds the schema of the release before on PostgreSQL
+    # serves at its first start. The schema is put back to migration 20
+    # by removing the members' tables, and the service is started once.
+    # The service manager starts a Hub that ended again after 2 seconds,
+    # so an answer alone proves nothing: the journal must not show that
+    # the Hub's process ended since the start.
+    pg_sql() {
+        sudo -u postgres psql --quiet --tuples-only --no-align --port="$pg_port" \
+            --dbname=openseat -v ON_ERROR_STOP=1 "$@"
+    }
+    if [ "$(pg_sql -c 'SELECT count(*) FROM openseat.schema_migrations WHERE number = 21')" = 1 ]; then
+        say "a Hub on the PostgreSQL schema of the release before serves at its first start"
+        sudo systemctl stop openseat-hub.service
+        pg_sql <<'SQL' || fail "the schema could not be put back to migration 20"
+DROP TABLE openseat.space_placement;
+DROP TABLE openseat.node_beats;
+DROP TABLE openseat.nodes;
+DELETE FROM openseat.schema_migrations WHERE number = 21;
+SQL
+        # The lines of the stop above are a second older than `since`.
+        sleep 1
+        since=$(date '+%Y-%m-%d %H:%M:%S')
+        sudo systemctl start openseat-hub.service
+        wait_for 60 "the Hub answers on the schema it migrated" hub_answers
+        [ "$(pg_sql -c 'SELECT count(*) FROM openseat.schema_migrations WHERE number = 21')" = 1 ] ||
+            fail "the Hub did not migrate the schema of the release before"
+        first_start=$(sudo journalctl --no-pager --unit=openseat-hub.service --since="$since")
+        if grep -qE 'could not join|Main process exited|Scheduled restart job' <<<"$first_start"; then
+            fail "the Hub did not serve at its first start on the schema of the release before: $first_start"
+        fi
+        wait_for 120 "the space answers after that start" version_is 2
+    fi
 fi
 
 # ---------------------------------------------------------------------------

@@ -383,7 +383,8 @@ TOML
   # The mode of /etc/shadow, which one test changes for one attempt.
   shadow_mode=$(stat -c %a /etc/shadow)
   # Both are put back on any exit, also when a step below fails.
-  trap 'chmod "$shadow_mode" /etc/shadow; stop_pam' EXIT
+  # The directory of the member's lock is removed with them.
+  trap 'chmod "$shadow_mode" /etc/shadow; stop_pam; rm -rf /run/openseat-test-lock' EXIT
 
   stop_all() {
     stop_pam
@@ -405,6 +406,12 @@ TOML
   # so it cannot be under /tmp or in the checkout of another user.
   rm -rf /run/openseat-test-types
   install -d -o openseat -g openseat -m 0755 /run/openseat-test-types
+  # The directory of the member's lock of the tests' Hubs (C93): in memory,
+  # as `openseat-hub check` requires of a runtime directory, and not
+  # /run/openseat itself, where the tests make and lock nothing. The tests
+  # name it with `node.runtime_dir`.
+  rm -rf /run/openseat-test-lock
+  install -d -o openseat -g openseat -m 0700 /run/openseat-test-lock
 
   helper=$target/debug/openseat-helper
   # What an operator behind a TLS-inspecting network sets on the helper's unit.

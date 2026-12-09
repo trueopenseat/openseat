@@ -24,6 +24,7 @@
 //! takes back what it may keep, and is `active` again. Until its new row
 //! is decided it answers its readiness as it did before.
 
+use openseat_store::model::EndedDeployment;
 use openseat_store::model::{
     Beat, Beaten, EndedWhy, HostMark, JoinRefused, JoinRule, Member, MemberActivated, MemberState,
     Millis, NewMember, NodeId, Release,
@@ -61,7 +62,8 @@ pub const ALONE_WAIT: Duration = crate::database::START_WAIT;
 /// it cannot succeed, to become stale (C106).
 pub const NAME_WAIT: Duration = Duration::from_secs(45);
 /// How long a node that rejoins keeps asking a database that does not
-/// answer.
+/// answer; and how long a member that joined, at a start or at a rejoin,
+/// keeps asking to become active (C120(2)).
 const REJOIN_PATIENCE: Duration = Duration::from_secs(3600);
 /// How many heartbeats the rule of the janitor looks back on.
 pub const BEATS_REMEMBERED: usize = 6;
@@ -617,6 +619,13 @@ pub struct Membership {
     joined_as: Mutex<Option<String>>,
     takes_back: Mutex<Vec<NodeId>>,
     failing: AtomicBool,
+    /// Set while a rejoin runs, in a task of its own (C120(2)).
+    rejoining: AtomicBool,
+    /// Set once the Hub leaves: no rejoin begins from then on.
+    left: AtomicBool,
+    /// The deployments the join of the start ended, until the start has
+    /// written their ends (C120(3)).
+    ended: Mutex<Vec<EndedDeployment>>,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
 }
 
@@ -693,6 +702,7 @@ impl Membership {
             move || store.is_closed()
         });
         let handle = hold.store();
+        let ended = hold.ended_deployments().to_vec();
         let (following, follow) = HubStore::following(&handle);
         let membership = Arc::new(Membership {
             kind: store.kind(),
@@ -720,6 +730,9 @@ impl Membership {
             joined_as: Mutex::new(None),
             takes_back: Mutex::new(Vec::new()),
             failing: AtomicBool::new(false),
+            rejoining: AtomicBool::new(false),
+            left: AtomicBool::new(false),
+            ended: Mutex::new(ended),
             tasks: Mutex::new(Vec::new()),
         });
         *locked(&membership.joined_as) = Some(membership.note_case(&case));
@@ -822,9 +835,14 @@ impl Membership {
 
     /// Makes the member `active`, once the Hub's checks are over. While
     /// another member is active and none has seen this one, it stays
-    /// `joining` and asks again each second.
+    /// `joining` and asks again each second; so it does while the
+    /// database does not answer. After [`REJOIN_PATIENCE`] it gives up
+    /// and says what it waited for (C120(2)): a start is refused with
+    /// that, and a rejoin is refused as any other refused rejoin.
     pub async fn activate(&self) -> Result<(), String> {
+        let started = tokio::time::Instant::now();
         let mut said = false;
+        let mut said_unanswered = false;
         loop {
             let answer = {
                 let hold = self.hold.lock().await;
@@ -833,7 +851,8 @@ impl Membership {
                 };
                 hold.activate().await
             };
-            match answer {
+            // What this try waited for, if it was not answered for good.
+            let waited_for = match answer {
                 Ok(MemberActivated::Yes) => {
                     self.state.send_replace(MemberState::Active);
                     self.shown.send_replace(MemberState::Active);
@@ -855,6 +874,10 @@ impl Membership {
                         );
                         said = true;
                     }
+                    Refusal::new(
+                        ErrorCode::StorageDatabaseInUse,
+                        "an active member of the cluster to see this node, and none did",
+                    )
                 }
                 Ok(MemberActivated::Ended) => {
                     return Err(Refusal::new(
@@ -868,12 +891,42 @@ impl Membership {
                     .text());
                 }
                 Err(e) if !e.is_lasting() => {
-                    tracing::warn!("the member could not be made active yet: {e}");
+                    if said_unanswered {
+                        tracing::debug!("the member could not be made active yet: {e}");
+                    } else {
+                        tracing::warn!(
+                            "the member could not be made active yet: {e}; asked again each \
+                             second for up to {} s",
+                            REJOIN_PATIENCE.as_secs()
+                        );
+                        said_unanswered = true;
+                    }
+                    Refusal::new(
+                        ErrorCode::StorageDatabaseUnavailable,
+                        format!(
+                            "the database to make it active, and the last answer was: {}",
+                            openseat_store::repo::composed_cause(&e.to_string())
+                        ),
+                    )
                 }
                 Err(e) => return Err(crate::database::store_refusal(&e)),
-            }
+            };
             if self.is_lost() {
                 return Err(self.left_text());
+            }
+            if started.elapsed() >= REJOIN_PATIENCE {
+                return Err(Refusal::new(
+                    waited_for.code,
+                    format!(
+                        "the member `{}` of the node `{}` did not become active within {} s: \
+                         it waited for {}",
+                        self.id(),
+                        self.name,
+                        REJOIN_PATIENCE.as_secs(),
+                        waited_for.message
+                    ),
+                )
+                .text());
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -987,6 +1040,13 @@ impl Membership {
         locked(&self.takes_back).clone()
     }
 
+    /// The deployments that the join of this start ended in the
+    /// database, with the members it ended (C120(3)). The start takes
+    /// them once and writes the end of each.
+    pub fn take_ended_deployments(&self) -> Vec<EndedDeployment> {
+        std::mem::take(&mut *locked(&self.ended))
+    }
+
     fn remember(&self, on_time: bool) {
         let mut beats = locked(&self.beats);
         if beats.len() == BEATS_REMEMBERED {
@@ -1030,7 +1090,25 @@ impl Membership {
             }
             Ok(Beaten::Gone) => {
                 self.remember(true);
-                self.rejoin().await;
+                // The rejoin runs in a task of its own (C120(2)): this
+                // task goes on and sends the heartbeat of the new member
+                // while the rejoin waits to become active. A rejoin that
+                // runs already ends by what the database says of its
+                // member.
+                // Under the lock of the tasks: a Hub that leaves stops them
+                // under it, and no rejoin begins after that.
+                let mut tasks = locked(&self.tasks);
+                if !self.left.load(Ordering::SeqCst) && !self.rejoining.swap(true, Ordering::SeqCst)
+                {
+                    let membership = Arc::clone(self);
+                    let rejoining = tokio::spawn(async move {
+                        membership.rejoin().await;
+                        membership.rejoining.store(false, Ordering::SeqCst);
+                    });
+                    tasks.retain(|task| !task.is_finished());
+                    tasks.push(rejoining.abort_handle());
+                }
+                drop(tasks);
                 true
             }
             Err(e) => {
@@ -1138,8 +1216,12 @@ impl Membership {
     /// that instances or runs go on, or when a run or a deployment that
     /// is not finished still names it. Stops the heartbeat.
     pub async fn leave(&self, running: bool) {
-        for task in locked(&self.tasks).drain(..) {
-            task.abort();
+        {
+            let mut tasks = locked(&self.tasks);
+            self.left.store(true, Ordering::SeqCst);
+            for task in tasks.drain(..) {
+                task.abort();
+            }
         }
         let Some(hold) = self.hold.lock().await.take() else {
             self.lock.unlock();
@@ -1412,6 +1494,66 @@ fn random_proof() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [C120(2), L2] A member that cannot become active does not ask for
+    /// ever: after `REJOIN_PATIENCE` the wait ends with a message that
+    /// says what it waited for. Here the database goes away between the
+    /// join and the activation.
+    #[tokio::test]
+    async fn a_member_that_cannot_become_active_gives_up_and_says_what_it_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = HubConfig::parse(&format!(
+            "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8080\"\n\
+             data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
+             [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+             [[interpreters.python]]\nversion = \"3.1\"\npath = \"/nonexistent/python3\"\n\
+             [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n",
+            dir.path().display()
+        ))
+        .unwrap();
+        let store: HubStore =
+            openseat_store::sqlite::SqliteStore::open(&dir.path().join("hub.db"), 0)
+                .await
+                .unwrap()
+                .into();
+        let lock = RuntimeLock::take_at(&dir.path().join("run").join(LOCK_FILE))
+            .map_err(|refused| refused.message())
+            .unwrap();
+        let membership = Membership::join(
+            &store,
+            &config,
+            Facts {
+                name: "local".to_owned(),
+                platform: "test".to_owned(),
+                lock,
+                wait: Duration::ZERO,
+            },
+        )
+        .await
+        .unwrap();
+        store.close().await;
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let refused = tokio::time::timeout(REJOIN_PATIENCE * 3, membership.activate())
+            .await
+            .expect("the wait for the activation has no bound")
+            .expect_err("a closed store made the member active");
+        let waited = started.elapsed();
+        assert!(waited >= REJOIN_PATIENCE, "{waited:?}");
+        assert!(
+            waited < REJOIN_PATIENCE + Duration::from_secs(60),
+            "{waited:?}"
+        );
+        assert!(
+            refused.contains("did not become active within 3600 s"),
+            "{refused}"
+        );
+        assert!(refused.contains("it waited for the database"), "{refused}");
+        assert!(
+            refused.contains("storage.database_unavailable"),
+            "{refused}"
+        );
+    }
 
     fn mark() -> HostMark {
         HostMark {
