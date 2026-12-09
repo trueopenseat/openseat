@@ -1124,6 +1124,20 @@ impl Hub {
         true
     }
 
+    /// Whether a test of what only a PostgreSQL store has (the placement
+    /// of a cluster) skips: on SQLite it does, with a line on the terminal.
+    pub fn postgres_only(&self, test: &str) -> bool {
+        if matches!(&*self.host.at, StoreAt::Postgres(_)) {
+            return false;
+        }
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED on SQLite (no placement there): {test}"
+        );
+        true
+    }
+
     /// A new `fastapi` space owned by the test's user.
     pub async fn space(&self, name: &str) -> Space {
         self.deployer
