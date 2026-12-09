@@ -380,6 +380,66 @@ impl DeployLogs {
         self.dir.join(format!("{deployment}.log"))
     }
 
+    /// The note that the task's own end was stored and the log did not
+    /// take the result (stage 5, C132(1)). The next start reads it and
+    /// writes the result alone.
+    fn owed_path(&self, deployment: DeploymentId) -> PathBuf {
+        self.dir.join(format!("{deployment}.owed"))
+    }
+
+    /// Writes the note of a result the log did not take. The new text is
+    /// renamed into place. Whether the note is on the disk.
+    pub(crate) async fn note_owed_result(
+        &self,
+        deployment: DeploymentId,
+        result: &ResultEvent,
+    ) -> bool {
+        let path = self.owed_path(deployment);
+        let Ok(text) = serde_json::to_vec(result) else {
+            return false;
+        };
+        shared_files::call(move || {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let temporary = path.with_extension("tmp");
+            std::fs::write(&temporary, &text)?;
+            std::fs::rename(&temporary, &path)?;
+            Ok(())
+        })
+        .await
+        .is_ok()
+    }
+
+    /// The noted result, if the task left one. `Ok(None)` when there is
+    /// no note. An error when the note is there and cannot be read.
+    pub(crate) async fn owed_result(
+        &self,
+        deployment: DeploymentId,
+    ) -> std::io::Result<Option<ResultEvent>> {
+        let path = self.owed_path(deployment);
+        match shared_files::read(&path, 1024 * 1024).await {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Removes the note. A note that is already gone is nothing.
+    pub(crate) async fn clear_owed_result(&self, deployment: DeploymentId) {
+        let path = self.owed_path(deployment);
+        match shared_files::remove_file(&path).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(
+                deployment = %deployment,
+                "the note of a result the log did not take could not be removed: {e}"
+            ),
+        }
+    }
+
     fn lives(&self) -> MutexGuard<'_, HashMap<DeploymentId, Arc<Live>>> {
         self.live.lock().unwrap_or_else(|e| e.into_inner())
     }
