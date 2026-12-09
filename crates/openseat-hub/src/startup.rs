@@ -1622,9 +1622,30 @@ pub async fn heal_held(app: &App) {
 /// while it is, and reads what the other members publish for `/ready`.
 /// Not on SQLite. The witness of joining members runs since the join;
 /// the tasks end when the member leaves.
-fn start_shared_tasks(app: &App) {
+fn start_shared_tasks(app: &Arc<App>) {
     if let Some(member) = app.holding.member() {
         crate::shared::start_tasks(member);
+        // The logs of this node's instances, from memory (C72).
+        let of = Arc::downgrade(app);
+        let instances = move || {
+            let Some(app) = of.upgrade() else {
+                return Vec::new();
+            };
+            let mut logs = Vec::new();
+            for space in app.dispatcher.spaces() {
+                let Some(status) = app.dispatcher.status(space) else {
+                    continue;
+                };
+                for instance in status.instances {
+                    if !instance.state.is_terminal() {
+                        logs.push(instance_log(&app.layout, &instance.id));
+                    }
+                }
+            }
+            logs
+        };
+        let written = vec![app.layout.build_logs(), app.layout.run_logs()];
+        crate::shared::start_log_syncer(member, instances, written);
     }
 }
 

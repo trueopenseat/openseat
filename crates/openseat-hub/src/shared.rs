@@ -1259,6 +1259,107 @@ pub mod witness {
 }
 
 // ---------------------------------------------------------------------
+// The logs that this node writes, synced for readers on other nodes.
+
+/// How often the logs of builds and runs are looked for.
+const WRITTEN_LOOK: Duration = Duration::from_secs(5);
+
+/// A log of a build or a run counts as open while it was written within
+/// this time.
+const WRITTEN_WITHIN: Duration = Duration::from_secs(30);
+
+/// Starts the syncing of the logs that this node writes (C72): each
+/// second, every open log is synced, so that a node that reads it finds
+/// the lines. Not on SQLite, where one node reads its own files.
+///
+/// `instances` gives the logs of the instances of this node, from
+/// memory. The logs of builds and runs are those in `written` that were
+/// written in the last [`WRITTEN_WITHIN`]: nothing in memory names the
+/// builds and runs of this node in one place, and a sync of a file that
+/// another node writes sends nothing. They are looked for every
+/// [`WRITTEN_LOOK`], in one guarded call for each directory, and not
+/// while the data directory does not answer.
+pub fn start_log_syncer(
+    membership: &Arc<Membership>,
+    instances: impl Fn() -> Vec<std::path::PathBuf> + Send + 'static,
+    written: Vec<std::path::PathBuf>,
+) {
+    let shared = membership.shared();
+    if shared.kind == DatabaseKind::Sqlite || shared.tasks().contains(&"log syncer") {
+        return;
+    }
+    let weak = Arc::downgrade(membership);
+    let (tx, rx) = tokio::sync::watch::channel(Vec::new());
+    let task = tokio::spawn(async move {
+        // The syncer ends with this task: it is stopped when dropped.
+        let _syncer = openseat_exec::logs::Syncer::start(rx);
+        let mut lately: Vec<std::path::PathBuf> = Vec::new();
+        let mut looked: Option<std::time::Instant> = None;
+        let mut tick = tokio::time::interval(openseat_exec::logs::SYNC_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let Some(membership) = weak.upgrade() else {
+                return;
+            };
+            if membership.is_lost() {
+                return;
+            }
+            let stuck = membership.shared().state() == StorageState::Stuck;
+            drop(membership);
+            if !stuck && looked.is_none_or(|at| at.elapsed() >= WRITTEN_LOOK) {
+                looked = Some(std::time::Instant::now());
+                lately.clear();
+                for dir in &written {
+                    lately.extend(written_lately(dir, WRITTEN_WITHIN).await);
+                }
+            }
+            let mut open = instances();
+            open.extend(lately.iter().cloned());
+            open.sort();
+            open.dedup();
+            // Only a changed list is sent.
+            tx.send_if_modified(|now| {
+                let changed = *now != open;
+                if changed {
+                    *now = open;
+                }
+                changed
+            });
+        }
+    });
+    shared.started("log syncer", task.abort_handle());
+}
+
+/// The files of the directory `dir` whose name ends in `.log` and that
+/// were written within `within`: one guarded call. A directory that is
+/// not there, or that does not answer, has none.
+async fn written_lately(dir: &Path, within: Duration) -> Vec<std::path::PathBuf> {
+    let dir = dir.to_owned();
+    openseat_types::shared::files::call(move || {
+        let now = std::time::SystemTime::now();
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(&dir)?.flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "log") {
+                continue;
+            }
+            let Ok(written) = entry.metadata().and_then(|meta| meta.modified()) else {
+                continue;
+            };
+            // A time in the future is a clock that differs: written now.
+            if now.duration_since(written).is_ok_and(|age| age > within) {
+                continue;
+            }
+            found.push(path);
+        }
+        Ok(found)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------
 // The state "stuck".
 
 /// Starts the task that watches the data directory of `membership`'s
