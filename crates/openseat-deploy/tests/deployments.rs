@@ -2408,3 +2408,38 @@ async fn a_streamlit_deployment_finds_its_launch_script_in_the_environment() {
         openseat_content::RUN_STREAMLIT.text
     );
 }
+
+/// [C139(1)] A deployment reads the placement row of a space and makes
+/// one only when there is none: it never writes a minimum. A space with
+/// a minimum of 3, deployed twice, still has it, and `below_minimum`
+/// still reports it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deploying_a_space_twice_leaves_its_minimum_as_it_was() {
+    use openseat_store::repo::PlacementRepo;
+    let hub = Hub::new().await;
+    if hub.postgres_only("deploying_a_space_twice_leaves_its_minimum_as_it_was") {
+        return;
+    }
+    hub.deployer.number_specs();
+    let (space, first) = deployed(&hub, "sales").await;
+    let _ = first;
+    // The row exists since the first spec, with the number it has; the
+    // minimum is written as 5.2c2 will write it.
+    let wanted = hub.store.wanted_of(&[space.id]).await.unwrap()[0].1;
+    assert_eq!(
+        hub.store.declare_place(space.id, wanted, 3).await.unwrap(),
+        wanted
+    );
+    let row = hub.store.placement_of(space.id).await.unwrap().unwrap();
+    assert_eq!(row.minimum, 3);
+
+    let project = project("sales", "");
+    hub.deploy(space.id, &fastapi_files(&project, MAIN_V2))
+        .await;
+    hub.deployer.wanted_spec(space.id).await.unwrap().unwrap();
+    let again = hub.store.placement_of(space.id).await.unwrap().unwrap();
+    assert_eq!(again.minimum, 3, "a deployment wrote the minimum");
+    assert_eq!(again.wanted, row.wanted);
+    let below = hub.store.below_minimum().await.unwrap();
+    assert!(below.iter().any(|b| b.space == space.id), "{below:?}");
+}

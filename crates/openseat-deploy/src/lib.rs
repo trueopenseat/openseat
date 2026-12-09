@@ -668,16 +668,19 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(spec)
     }
 
-    /// The space's `wanted` number; its row is made if it has none.
+    /// The space's `wanted` number. Its row is read and, when it has
+    /// none, made with a minimum of 0: nothing here writes a minimum of a
+    /// row that exists (C126(1), C139(1)); the writes that change a spec
+    /// do that from piece 5.2c2 on.
     pub(crate) async fn wanted_number(&self, space: SpaceId) -> Result<i64> {
         let store = &self.inner.store;
-        let found = store.wanted_of(&[space]).await?;
-        match found.first() {
-            Some((_, wanted)) if *wanted != 0 => Ok(*wanted),
-            // No row: declaring a number the row cannot have makes it
-            // and answers its own.
-            _ => Ok(store.declare_place(space, 0, 0).await?),
+        if let Some(row) = store.placement_of(space).await? {
+            return Ok(row.wanted);
         }
+        // No row: declaring a number the row cannot have makes it, with a
+        // minimum of 0, and answers its own. A row made by another node
+        // in the meantime is not written to: its number is the answer.
+        Ok(store.declare_place(space, 0, 0).await?)
     }
 
     /// What the database says the space should run: its active version
