@@ -289,7 +289,7 @@ mod tests {
     fn the_id_of_a_deployment_s_end_is_the_same_for_every_writer_and_sorts_at_the_end_s_time() {
         let deployment = DeploymentId::new();
         let other = DeploymentId::new();
-        let at = 1_800_000_000_000_i64;
+        let at = 1_600_000_000_000_i64;
         let id = EventId::of_end(deployment, at);
         assert_eq!(id, EventId::of_end(deployment, at));
         assert_ne!(id, EventId::of_end(other, at));
@@ -300,7 +300,7 @@ mod tests {
         // It sorts by the time of the end, as text too.
         assert!(EventId::of_end(deployment, at - 1) < id);
         assert!(EventId::of_end(other, at - 1).to_string() < id.to_string());
-        assert!(id < EventId::new(), "an end in the year 2027");
+        assert!(id < EventId::new(), "an end in the year 2020");
         // The id after it: nothing is between the two.
         assert!(id < id.next());
         assert_eq!(id.next().as_uuid().as_u128(), id.as_uuid().as_u128() + 1);
