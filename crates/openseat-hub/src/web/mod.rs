@@ -1,5 +1,5 @@
-//! The pages of the Hub host: sign-in, and the authorize step of the
-//! content-session flow. Self-contained HTML: no script, no external
+//! The pages of the Hub host: sign-in, the front page with the list of
+//! spaces, and the authorize step of the content-session flow. Self-contained HTML: no script, no external
 //! resource, and a policy that forbids both.
 
 pub mod account;
@@ -7,6 +7,7 @@ pub mod authorize;
 pub mod connect_tokens;
 pub mod consent;
 pub mod device;
+pub mod home;
 pub mod host;
 pub mod provider;
 pub mod saml;
@@ -41,7 +42,7 @@ pub const DEVICE_PATH: &str = openseat_types::api::device::VERIFICATION_PATH;
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
-        .route("/", get(signin::home))
+        .route("/", get(home::show))
         .route(SIGNIN_PATH, get(signin::show).post(signin::submit))
         .route(CHANGE_PATH, post(signin::change))
         .route(SIGNOUT_PATH, post(signin::sign_out))
