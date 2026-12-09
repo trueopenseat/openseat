@@ -2,7 +2,7 @@
 
 use super::changes::Change;
 use super::runs::RunState;
-use super::{Method, QueryBuilder, Route, Timestamp, path};
+use super::{Method, QueryBuilder, Route, SpaceRole, Timestamp, path};
 use crate::error::{Error, ErrorCode};
 use crate::id::{RunId, SpaceId, SpaceName, UserId};
 use crate::project::Visibility;
@@ -275,6 +275,10 @@ pub struct SpaceSummary {
     /// `0` in the answers of older Hubs.
     #[serde(default)]
     pub revision: i64,
+    /// The caller's role on this space. Absent when the caller may open
+    /// the space only because of its visibility, and from older Hubs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub my_role: Option<SpaceRole>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,6 +315,55 @@ pub struct SpaceListQuery {
     /// Only the space with this id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<SpaceId>,
+    /// The order of the list. By name, from A to Z, when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<SpaceSort>,
+}
+
+/// The order of a list of spaces. `after` and `next` hold for each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SpaceSort {
+    /// By name, from A to Z.
+    #[default]
+    #[serde(rename = "name")]
+    Name,
+    /// By name, from Z to A.
+    #[serde(rename = "-name")]
+    NameDesc,
+    /// By the time of the last change, the oldest first.
+    #[serde(rename = "updated")]
+    Updated,
+    /// By the time of the last change, the newest first.
+    #[serde(rename = "-updated")]
+    UpdatedDesc,
+}
+
+impl SpaceSort {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SpaceSort::Name => "name",
+            SpaceSort::NameDesc => "-name",
+            SpaceSort::Updated => "updated",
+            SpaceSort::UpdatedDesc => "-updated",
+        }
+    }
+}
+
+impl std::fmt::Display for SpaceSort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SpaceSort {
+    type Err = ();
+
+    fn from_str(text: &str) -> Result<Self, ()> {
+        [Self::Name, Self::NameDesc, Self::Updated, Self::UpdatedDesc]
+            .into_iter()
+            .find(|sort| sort.as_str() == text)
+            .ok_or(())
+    }
 }
 
 /// `owner=` takes this in place of a user name for the caller.
@@ -345,6 +398,7 @@ impl SpaceListQuery {
             .opt("external_name", self.external_name.as_ref())
             .opt("external_id", self.external_id.as_ref())
             .opt("id", self.id.as_ref())
+            .opt("sort", self.sort.as_ref())
             .finish()
     }
 }
@@ -665,6 +719,7 @@ mod tests {
                 owner_id: Some("0193a5b0-0000-7000-8000-000000000001".parse().unwrap()),
                 created_at: Some(ts("2026-11-28T12:00:00Z")),
                 revision: 3,
+                my_role: None,
             },
             json!({
                 "id": "0193a5b0-0000-7000-8000-000000000010", "name": "sales-dashboard",
@@ -953,6 +1008,45 @@ mod tests {
             q.to_query(),
             "?owner=me&name=sales&role=collaborator&external=true&external_name=a%20b\
              &external_id=7&id=0193a5b0-0000-7000-8000-000000000010"
+        );
+    }
+
+    #[test]
+    fn a_list_takes_four_sorts_and_a_row_carries_the_callers_role() {
+        for (text, sort) in [
+            ("name", SpaceSort::Name),
+            ("-name", SpaceSort::NameDesc),
+            ("updated", SpaceSort::Updated),
+            ("-updated", SpaceSort::UpdatedDesc),
+        ] {
+            assert_eq!(text.parse(), Ok(sort));
+            assert_eq!(sort.to_string(), text);
+            round_trip(&sort, json!(text));
+            let q = SpaceListQuery {
+                sort: Some(sort),
+                ..SpaceListQuery::default()
+            };
+            assert_eq!(q.to_query(), format!("?sort={text}"));
+            round_trip(&q, json!({ "sort": text }));
+        }
+        assert!("newest".parse::<SpaceSort>().is_err());
+        assert!(serde_json::from_value::<SpaceListQuery>(json!({"sort": "role"})).is_err());
+        // The role is sent when there is one, and an older Hub's row,
+        // which has none, still reads.
+        let mut row = json!({
+            "id": "0193a5b0-0000-7000-8000-000000000010", "name": "sales", "type": "",
+            "kind": "", "title": null, "owner": "alice", "visibility": "private",
+            "url": "https://sales.example-apps.com/", "state": "not_deployed",
+            "active_version": null, "updated_at": "2026-11-29T12:00:00.000Z"
+        });
+        let old: SpaceSummary = serde_json::from_value(row.clone()).unwrap();
+        assert_eq!(old.my_role, None);
+        row["my_role"] = json!("collaborator");
+        let new: SpaceSummary = serde_json::from_value(row).unwrap();
+        assert_eq!(new.my_role, Some(SpaceRole::Collaborator));
+        assert_eq!(
+            serde_json::to_value(&new).unwrap()["my_role"],
+            "collaborator"
         );
     }
 
