@@ -812,11 +812,14 @@ impl Membership {
 
     /// The likeness of §6 (piece 5.2b3): this member's fingerprints are
     /// compared with those of the active member that has been one
-    /// longest. A difference in an item that must be equal is a refusal
-    /// with the code `node.mismatch`, which names the items; the node
-    /// stays `joining`. Differences that are only shown are not a
-    /// refusal. With no other active member this node is the first, and
-    /// its values become the cluster's. Nothing is compared on SQLite.
+    /// longest among those that record fingerprints (C136(2)). A
+    /// difference in an item that must be equal is a refusal with the
+    /// code `node.mismatch`, which names the items; the node stays
+    /// `joining`. Differences that are only shown are not a refusal.
+    /// With no other active member that records fingerprints this node
+    /// is the first, and its values become the cluster's. A member of a
+    /// release before the piece records none: it cannot be compared, and
+    /// the log says so. Nothing is compared on SQLite.
     pub async fn check_alike(&self) -> Result<(), Refusal> {
         if self.kind != DatabaseKind::Postgres {
             return Ok(());
@@ -828,9 +831,32 @@ impl Membership {
                 format!("the members could not be read to compare this node with them: {e}"),
             )
         })?;
+        let others = || {
+            rows.iter()
+                .map(|(member, _)| member)
+                .filter(|member| member.state == MemberState::Active && member.id != id)
+        };
         let Some(reference) = reference_of(&rows, Some(&id)) else {
+            let unrecorded = others().count();
+            if unrecorded > 0 {
+                tracing::warn!(
+                    "{unrecorded} active member(s) record no fingerprints (a release before this \
+                     piece): this node is not compared with them, and its values are the \
+                     cluster's until a member of this piece is active"
+                );
+            }
             return Ok(());
         };
+        let unrecorded = others()
+            .filter(|member| member.fingerprints.is_empty())
+            .count();
+        if unrecorded > 0 {
+            tracing::warn!(
+                "{unrecorded} active member(s) record no fingerprints (a release before this \
+                 piece): they are not compared with the node `{}`",
+                reference.name
+            );
+        }
         let found = crate::likeness::differences(&self.fingerprints, &reference.fingerprints);
         match crate::likeness::mismatch_text(&found, &reference.name) {
             Some(text) => Err(Refusal::new(ErrorCode::NodeMismatch, text)),
@@ -1528,15 +1554,21 @@ pub(crate) async fn record_node_event(
 /// "alone", for another member; and 45 s for a fresh row of the name that
 /// this host cannot succeed. A rejoin (`None`) waits for a command's
 /// lease alone: another member in its place refuses it at once.
-/// The active member that has been one longest, other than `own`: the
-/// cluster's values are its values (§6). `rows` are oldest first.
+/// The active member that has been one longest among those that record
+/// fingerprints, other than `own`: the cluster's values are its values
+/// (§6). `rows` are oldest first. A member of a release before the piece
+/// recorded none and is never the reference (C136(2)).
 pub fn reference_of<'a>(
     rows: &'a [(Member, Option<Beat>)],
     own: Option<&NodeId>,
 ) -> Option<&'a Member> {
     rows.iter()
         .map(|(member, _)| member)
-        .filter(|member| member.state == MemberState::Active && Some(&member.id) != own)
+        .filter(|member| {
+            member.state == MemberState::Active
+                && Some(&member.id) != own
+                && !member.fingerprints.is_empty()
+        })
         .min_by_key(|member| member.created_at)
 }
 
@@ -1916,6 +1948,52 @@ mod tests {
             cleaned_at: None,
             drain_deadline: None,
         }
+    }
+
+    /// [C136(2)] The reference is the active member that has been one
+    /// longest among those that record fingerprints: a member of a
+    /// release before the piece recorded none and is never the
+    /// reference, so a node with other keys is still compared with a
+    /// member of this piece.
+    #[test]
+    fn the_reference_is_the_oldest_active_member_that_records_fingerprints() {
+        let recorded = |id: &str, created_at: Millis, items: &[(&str, &str)]| {
+            let mut member = row(id, mark());
+            member.created_at = created_at;
+            member.fingerprints = items
+                .iter()
+                .map(|(item, value)| ((*item).to_owned(), (*value).to_owned()))
+                .collect();
+            member
+        };
+        let earlier = recorded("earlier", 1, &[]);
+        let first = recorded("first", 2, &[("data_dir", "a")]);
+        let second = recorded("second", 3, &[("data_dir", "b")]);
+        let joining = recorded("joining", 0, &[("data_dir", "c")]);
+        let mut joining = joining;
+        joining.state = MemberState::Joining;
+        let rows: Vec<(Member, Option<Beat>)> = [earlier, first.clone(), second, joining]
+            .into_iter()
+            .map(|member| (member, None))
+            .collect();
+        // The member of the release before the piece is older, and is
+        // not the reference; nor is a member that is still joining.
+        assert_eq!(
+            reference_of(&rows, None).map(|member| member.id.as_str()),
+            Some("first")
+        );
+        // The node itself is never its own reference.
+        let own = first.id.clone();
+        assert_eq!(
+            reference_of(&rows, Some(&own)).map(|member| member.id.as_str()),
+            Some("second")
+        );
+        // No member records fingerprints: there is nothing to compare
+        // with, and this node is the first.
+        let mut none = row("earlier", mark());
+        none.fingerprints.clear();
+        let rows = vec![(none, None)];
+        assert!(reference_of(&rows, None).is_none());
     }
 
     fn ended(mut member: Member, state: MemberState, why: EndedWhy, at: Millis) -> Member {

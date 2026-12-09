@@ -11,7 +11,7 @@ use openseat_store::model::{Beat, EndedWhy, Member, MemberState, Millis};
 use openseat_store::repo::MemberRepo;
 use openseat_types::api::Timestamp;
 use openseat_types::api::nodes::{
-    NodeDifference, NodeEnded, NodeState, NodeStatus, NodeStorage, NodesResponse,
+    NodeDifference, NodeEnded, NodeLikeness, NodeState, NodeStatus, NodeStorage, NodesResponse,
 };
 use std::sync::Arc;
 
@@ -76,8 +76,23 @@ pub fn listed(
             (member, beat, published)
         })
         .map(|(member, beat, published)| {
-            let differences = match &reference {
-                Some(reference) if !member.state.is_ended() && reference.id != member.id => {
+            // How the node's likeness to the cluster stands (C136(2)).
+            let likeness = if member.state.is_ended() {
+                None
+            } else if reference
+                .as_ref()
+                .is_some_and(|reference| reference.id == member.id)
+            {
+                Some(NodeLikeness::Reference)
+            } else if member.fingerprints.is_empty() {
+                Some(NodeLikeness::NotRecorded)
+            } else if reference.is_none() {
+                Some(NodeLikeness::NoReference)
+            } else {
+                Some(NodeLikeness::Compared)
+            };
+            let differences = match (&reference, likeness) {
+                (Some(reference), Some(NodeLikeness::Compared)) => {
                     crate::likeness::differences(&member.fingerprints, &reference.fingerprints)
                         .into_iter()
                         .map(|found| NodeDifference {
@@ -88,29 +103,32 @@ pub fn listed(
                 }
                 _ => Vec::new(),
             };
-            (member, beat, published, differences)
+            (member, beat, published, likeness, differences)
         })
-        .map(|(member, beat, published, differences)| NodeStatus {
-            differences,
-            this: this == Some(member.id.as_str()),
-            heartbeat_age_ms: beat
-                .map(|beat| u64::try_from(now.saturating_sub(beat.beat_at)).unwrap_or(0)),
-            storage: match published.storage {
-                PublishedStorage::Answers => Some(NodeStorage::Answers),
-                PublishedStorage::Stuck => Some(NodeStorage::Stuck),
-                PublishedStorage::Unknown => None,
+        .map(
+            |(member, beat, published, likeness, differences)| NodeStatus {
+                likeness,
+                differences,
+                this: this == Some(member.id.as_str()),
+                heartbeat_age_ms: beat
+                    .map(|beat| u64::try_from(now.saturating_sub(beat.beat_at)).unwrap_or(0)),
+                storage: match published.storage {
+                    PublishedStorage::Answers => Some(NodeStorage::Answers),
+                    PublishedStorage::Stuck => Some(NodeStorage::Stuck),
+                    PublishedStorage::Unknown => None,
+                },
+                warnings: published.warnings,
+                id: member.id.as_str().to_owned(),
+                name: member.name,
+                state: state_of(member.state),
+                release: member.release.text,
+                platform: member.platform,
+                pid: member.host.pid,
+                started_at: Timestamp::from_millis(member.created_at),
+                ended_at: member.ended_at.map(Timestamp::from_millis),
+                ended: member.ended_why.map(ended_of),
             },
-            warnings: published.warnings,
-            id: member.id.as_str().to_owned(),
-            name: member.name,
-            state: state_of(member.state),
-            release: member.release.text,
-            platform: member.platform,
-            pid: member.host.pid,
-            started_at: Timestamp::from_millis(member.created_at),
-            ended_at: member.ended_at.map(Timestamp::from_millis),
-            ended: member.ended_why.map(ended_of),
-        })
+        )
         .collect()
 }
 
@@ -167,12 +185,17 @@ mod tests {
         }
     }
 
-    /// [5.2b3] Each node is shown with its differences from the active node
-    /// that has been a member longest: an item that must be equal and an item
-    /// that is only shown. That node itself, and an ended one, have none.
+    /// [5.2b3, C136(2)] Each node is shown with its differences from the
+    /// active node that has been a member longest among those that record
+    /// fingerprints: an item that must be equal and an item that is only
+    /// shown. A node of a release before the piece records none and is
+    /// said not to be compared. The reference itself, and an ended
+    /// member, have no differences.
     #[test]
     fn each_node_is_shown_with_its_differences_from_the_oldest_active_node() {
         let rows = vec![
+            // Older than the reference, and of a release before the piece.
+            (member("earlier", 0, MemberState::Active, &[]), None),
             (
                 member(
                     "old",
@@ -207,7 +230,11 @@ mod tests {
         ];
         let nodes = listed(rows, 10, None);
         let of = |name: &str| nodes.iter().find(|node| node.name == name).unwrap();
+        assert_eq!(of("earlier").likeness, Some(NodeLikeness::NotRecorded));
+        assert!(of("earlier").differences.is_empty());
+        assert_eq!(of("old").likeness, Some(NodeLikeness::Reference));
         assert!(of("old").differences.is_empty());
+        assert_eq!(of("new").likeness, Some(NodeLikeness::Compared));
         assert_eq!(
             of("new").differences,
             vec![NodeDifference {
@@ -215,6 +242,7 @@ mod tests {
                 enforced: false
             }]
         );
+        assert_eq!(of("odd").likeness, Some(NodeLikeness::Compared));
         assert_eq!(
             of("odd").differences,
             vec![NodeDifference {
@@ -222,6 +250,29 @@ mod tests {
                 enforced: true
             }]
         );
+        assert_eq!(of("gone").likeness, None);
         assert!(of("gone").differences.is_empty());
+    }
+
+    /// [C136(2)] Where no member records fingerprints, nothing can be
+    /// compared, and every node that is not ended says so.
+    #[test]
+    fn a_cluster_whose_members_record_nothing_is_not_compared() {
+        let rows = vec![
+            (member("one", 1, MemberState::Active, &[]), None),
+            (member("two", 2, MemberState::Active, &[]), None),
+            (
+                member("three", 3, MemberState::Joining, &[("data_dir", "c")]),
+                None,
+            ),
+        ];
+        let nodes = listed(rows, 10, None);
+        let of = |name: &str| nodes.iter().find(|node| node.name == name).unwrap();
+        assert_eq!(of("one").likeness, Some(NodeLikeness::NotRecorded));
+        assert_eq!(of("two").likeness, Some(NodeLikeness::NotRecorded));
+        assert_eq!(of("three").likeness, Some(NodeLikeness::NoReference));
+        for node in &nodes {
+            assert!(node.differences.is_empty(), "{}", node.name);
+        }
     }
 }

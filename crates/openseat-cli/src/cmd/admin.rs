@@ -10,6 +10,7 @@ use openseat_types::api::backends::{self, BackendInfo, BackendState, SetBackendS
 use openseat_types::api::groups::{self, Group, GroupBody, group_path};
 use openseat_types::api::identities::{Identity, LinkIdentity, identities_path, identity_path};
 use openseat_types::api::images::{ImageIdInfo, ImageInfo};
+use openseat_types::api::nodes::{NodeLikeness, NodeState};
 use openseat_types::api::rebuilds::{
     self, Rebuild, RebuildRequest, RebuildSpaceState, RebuildState, cancel_path, rebuild_path,
 };
@@ -1080,6 +1081,7 @@ fn nodes(ctx: &Ctx) -> Result<()> {
              heartbeat by the database's clock. STORAGE is whether the node's data directory \
              answers: a node shown as `stuck` takes no new work."
         );
+        let mut said_reference = false;
         for node in &answer.nodes {
             for warning in &node.warnings {
                 println!(
@@ -1087,6 +1089,26 @@ fn nodes(ctx: &Ctx) -> Result<()> {
                     output::clean(&node.name),
                     output::clean(warning)
                 );
+            }
+            // What cannot be compared is said (C136(2)).
+            match node.likeness {
+                Some(NodeLikeness::Reference) if !said_reference => {
+                    said_reference = true;
+                    println!(
+                        "note: every node must match the node {}",
+                        output::clean(&node.name)
+                    );
+                }
+                Some(NodeLikeness::NotRecorded) => println!(
+                    "note: node {} is not compared: it records no fingerprints (a release before \
+                     this piece)",
+                    output::clean(&node.name)
+                ),
+                Some(NodeLikeness::NoReference) => println!(
+                    "note: node {} is not compared: no node records fingerprints yet",
+                    output::clean(&node.name)
+                ),
+                _ => {}
             }
             for difference in &node.differences {
                 println!(
@@ -1098,10 +1120,13 @@ fn nodes(ctx: &Ctx) -> Result<()> {
                     },
                     output::clean(&node.name),
                     output::clean(&difference.item),
-                    if difference.enforced {
-                        ": it must be equal, and the node stays joining until it is"
-                    } else {
-                        ""
+                    match (difference.enforced, node.state) {
+                        // Only a node that is joining stays joining.
+                        (true, NodeState::Joining) => {
+                            ": it must be equal, and the node stays joining until it is"
+                        }
+                        (true, _) => ": it must be equal",
+                        (false, _) => "",
                     }
                 );
             }
