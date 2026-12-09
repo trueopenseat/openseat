@@ -1492,3 +1492,238 @@ async fn a_hub_that_rejoins_in_its_process_ends_the_runs_it_carried() {
         assert_eq!(ends, 1, "run {id} is ended once");
     }
 }
+
+/// The member a test's janitor works as.
+struct JanitorOf(openseat_store::model::NodeId);
+
+impl openseat_deploy::janitor::MemberView for JanitorOf {
+    fn id(&self) -> openseat_store::model::NodeId {
+        self.0.clone()
+    }
+    fn beats_on_time(&self) -> bool {
+        true
+    }
+    fn can_work(&self) -> bool {
+        true
+    }
+}
+
+/// [5.2d1b, C95, C118(6), C124(5)] What the janitor does with the runs
+/// of a member that was declared gone. Before the wait is over on both
+/// clocks nothing is lost: not when its own clock alone says so, and
+/// not when the database's alone does. After it, a run the member left
+/// going is `lost` with `may_still_run`: no retry is stored although
+/// the job has retries, and the mail of a failure is queued. A run that
+/// was taken back by another member meanwhile is left alone, and so is
+/// a run that waits. A waiting run of a deployment of the cleaned
+/// member is ended. A further pass changes nothing, and the member's
+/// row can be removed although a waiting run still names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_janitor_loses_the_runs_a_gone_member_left_after_both_waits() {
+    use openseat_deploy::janitor::{self, Janitor, MemberView, Times};
+    use openseat_store::model::NodeId;
+    use openseat_store::repo::MemberRepo;
+    use openseat_store::testing_postgres::StoreAt;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let mail = with_mail(200, 2000).await;
+    let hub = &mail.hub;
+    if matches!(&*hub.host.at, StoreAt::Sqlite(_)) {
+        eprintln!(
+            "SKIPPED on SQLite (two members that are not ended at once): \
+             the_janitor_loses_the_runs_a_gone_member_left_after_both_waits"
+        );
+        return;
+    }
+    let store = &hub.store.inner;
+    join_member_as(store, "silent-1", "silent", false).await;
+    let gone = NodeId("silent-1".into());
+    let me = NodeId("node-1".into());
+    // The member that goes silent, on the same host: it starts runs
+    // until the test says it has stopped.
+    let silent = Hub::on(
+        hub.host.clone(),
+        openseat_deploy::DeployConfig {
+            node_id: "silent-1".into(),
+            one_member: false,
+            ..config()
+        },
+    );
+    let starts = Arc::new(AtomicBool::new(true));
+    let gate = Arc::clone(&starts);
+    silent
+        .deployer
+        .gate_starts(Arc::new(move || gate.load(Ordering::SeqCst)));
+    silent.deployer.start_runner();
+
+    let mut spaces = Vec::new();
+    for name in ["nightly", "weekly", "monthly", "yearly"] {
+        let space = hub
+            .deployer
+            .ensure_space(&name.parse().unwrap(), "script-bash", None, None, hub.user)
+            .await
+            .unwrap()
+            .0;
+        let project = job_project(name, "[job]\nretries = 2\n");
+        hub.deploy(
+            space.id,
+            &[("openseat.toml", &project), ("main.sh", "echo hello\n")],
+        )
+        .await;
+        set_lists(hub, space.id, &lists(&[], &["owner"]))
+            .await
+            .unwrap();
+        spaces.push(space);
+    }
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let mut going = Vec::new();
+    for space in &spaces[..2] {
+        going.push(
+            silent
+                .deployer
+                .request_run(space.id, Some(hub.user))
+                .await
+                .unwrap(),
+        );
+    }
+    hub.until("both runs to be going", || async {
+        hub.fake.running_runs().len() == 2
+    })
+    .await;
+    let (left, taken_back) = (going[0].id, going[1].id);
+    // The member stops: it starts nothing more and writes no end.
+    starts.store(false, Ordering::SeqCst);
+    silent.deployer.release_runs();
+    let waiting = silent
+        .deployer
+        .request_run(spaces[2].id, Some(hub.user))
+        .await
+        .unwrap();
+    let stranded = silent
+        .deployer
+        .request_run(spaces[3].id, Some(hub.user))
+        .await
+        .unwrap();
+    // The last one as the run of a deployment that the member drove.
+    hub.on_the_database(&format!(
+        "UPDATE runs SET trigger = 'deploy' WHERE id = '{}'",
+        stranded.id
+    ))
+    .await;
+    for id in [left, taken_back, waiting.id, stranded.id] {
+        assert_eq!(hub.deployer.run(id).await.unwrap().node_id, "silent-1");
+    }
+
+    let timeout = Duration::from_millis(1500);
+    let times = Times {
+        node_timeout: timeout,
+        run_grace: Duration::from_secs(120),
+    };
+    let wait = times.wait();
+    let at = Arc::new(AtomicU64::new(10_000_000));
+    let read = Arc::clone(&at);
+    let own: janitor::OwnClock =
+        Arc::new(move || Duration::from_millis(read.load(Ordering::SeqCst)));
+    let view: Arc<dyn MemberView> = Arc::new(JanitorOf(me.clone()));
+    let mut janitor = Janitor::with_clock(&hub.deployer, &view, times, own);
+
+    // Declared and cleaned; nothing of its runs is touched.
+    tokio::time::sleep(timeout + Duration::from_millis(200)).await;
+    store.beat(&me, None).await.unwrap();
+    let report = janitor.pass().await;
+    assert_eq!(report.declared, vec![gone.clone()], "{report:?}");
+    assert_eq!(report.cleaned.len(), 1, "{report:?}");
+    assert!(
+        report.lost.is_empty() && report.stranded.is_empty(),
+        "{report:?}"
+    );
+    // The next pass reads the member cleaned, and ends the waiting run of
+    // its deployment; the wait has nothing to do with that one.
+    let report = janitor.pass().await;
+    assert_eq!(report.stranded, vec![stranded.id], "{report:?}");
+    assert!(report.lost.is_empty(), "{report:?}");
+    let row = hub.deployer.run(stranded.id).await.unwrap();
+    assert_eq!(row.state, RunState::Cancelled, "{row:?}");
+
+    // The node comes back in time for one run: it is another member's.
+    assert!(store.move_run(taken_back, &gone, &me).await.unwrap());
+
+    // The janitor's own clock alone says the wait is over: nothing.
+    let mut passed = Duration::ZERO;
+    while passed < wait + Duration::from_secs(20) {
+        at.fetch_add(10_000, Ordering::SeqCst);
+        passed += Duration::from_secs(10);
+        let report = janitor.pass().await;
+        assert!(report.held && report.lost.is_empty(), "{report:?}");
+    }
+    assert!(janitor.waits().seen_for(&gone).unwrap() >= wait);
+    assert_eq!(
+        hub.deployer.run(left).await.unwrap().state,
+        RunState::Running
+    );
+
+    // The database's clock alone says so, for a holder that counts
+    // again: nothing.
+    hub.on_the_database(
+        "UPDATE nodes SET last_beat_at = last_beat_at - 600000 WHERE id = 'silent-1'",
+    )
+    .await;
+    at.fetch_add(21_000, Ordering::SeqCst);
+    let report = janitor.pass().await;
+    assert!(report.held && report.lost.is_empty(), "{report:?}");
+    assert_eq!(janitor.waits().seen_for(&gone), Some(Duration::ZERO));
+    assert_eq!(
+        hub.deployer.run(left).await.unwrap().state,
+        RunState::Running
+    );
+
+    // Both: the run it left going is lost, and that one alone.
+    let mut passed = Duration::ZERO;
+    let mut lost = Vec::new();
+    while passed < wait + Duration::from_secs(20) {
+        at.fetch_add(10_000, Ordering::SeqCst);
+        passed += Duration::from_secs(10);
+        let report = janitor.pass().await;
+        assert!(
+            passed >= wait || report.lost.is_empty(),
+            "lost before the wait: {report:?}"
+        );
+        lost.extend(report.lost);
+    }
+    assert_eq!(lost, vec![left]);
+    let row = hub.deployer.run(left).await.unwrap();
+    assert_eq!(row.state, RunState::Lost, "{row:?}");
+    assert_eq!(row.reason, Some(ErrorCode::RunLost));
+    assert_eq!(row.node_id, "silent-1");
+    assert!(row.finished_at.is_some());
+    let event = hub.events.last("run.lost").expect("the event run.lost");
+    assert_eq!(event.detail["run"], left.to_string());
+    assert_eq!(event.detail["detail"], "may_still_run");
+    // Not started again by itself, whatever `retries` says.
+    let runs = hub.store.list_runs(spaces[0].id, None, 10).await.unwrap();
+    assert_eq!(runs.len(), 1, "no retry is stored: {runs:?}");
+    // The mail of a failure is queued with the end.
+    let rows = outbox(hub, left).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].entry, "owner");
+    // The run that was taken back, and the one that waits.
+    let row = hub.deployer.run(taken_back).await.unwrap();
+    assert_eq!(row.state, RunState::Running, "{row:?}");
+    assert_eq!(row.node_id, "node-1");
+    let row = hub.deployer.run(waiting.id).await.unwrap();
+    assert_eq!(row.state, RunState::Queued, "{row:?}");
+    assert_eq!(row.node_id, "silent-1");
+    assert_eq!(hub.fake.running_runs().len(), 2, "no unit was touched");
+
+    // A row whose runs are decided can be removed, although a waiting
+    // run still names it: any node starts that one.
+    hub.on_the_database("UPDATE nodes SET ended_at = ended_at - 172800000 WHERE id = 'silent-1'")
+        .await;
+    at.fetch_add(10_000, Ordering::SeqCst);
+    let report = janitor.pass().await;
+    assert!(
+        report.lost.is_empty() && report.stranded.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(report.removed, 1, "{report:?}");
+    assert!(store.member(&gone).await.unwrap().is_none());
+}

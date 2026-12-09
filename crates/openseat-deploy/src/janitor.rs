@@ -32,9 +32,16 @@
 //! member's last heartbeat, and the holder's own, since it first saw the
 //! row ended. [`Waits`] keeps the second count; [`after_wait`] asks
 //! both. A holder that loses the lease, or whose id changes, or whose
-//! renewal came late, counts again from its next look. Nothing acts on
-//! the wait yet: runs come with piece 5.2d1, caches with 5.2d2, held
-//! spaces with 5.2d3.
+//! renewal came late, counts again from its next look. After the wait,
+//! the runs that the member left going are recorded `lost` (piece
+//! 5.2d1); caches come with 5.2d2, held spaces with 5.2d3.
+//!
+//! 3. **Runs.** After the cleaning, each run that a member whose wait
+//!    is over left going is ended as `lost`, on the condition that its
+//!    row still names that member: the run may still be going on its
+//!    node, so it is not started again by itself. A waiting run of a
+//!    deployment whose member is ended and cleaned is ended too: no
+//!    other node has its version (C124(5)).
 //!
 //! The decision of a pass is [`plan`], a function without a database
 //! (C118(10)); the task around it reads, writes and keeps the lease.
@@ -50,8 +57,9 @@ use openseat_store::model::{
 use openseat_store::repo::Store;
 use openseat_types::api::ErrorBody;
 use openseat_types::api::deployments::DeploymentState as ApiState;
+use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::error::{Error, ErrorCode};
-use openseat_types::id::DeploymentId;
+use openseat_types::id::{DeploymentId, RunId};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
@@ -382,6 +390,12 @@ pub struct PassReport {
     pub cleaned: Vec<(NodeId, GoneReport)>,
     /// How many ended rows it removed.
     pub removed: u64,
+    /// The runs it recorded lost: those that members whose wait is over
+    /// left going (C95).
+    pub lost: Vec<RunId>,
+    /// The waiting runs of deployments of ended members that it ended
+    /// (C124(5)).
+    pub stranded: Vec<RunId>,
     /// Whether the pass stopped before its end: a write failed, or its
     /// own clock said that the lease may have been lost.
     pub stopped: bool,
@@ -580,7 +594,96 @@ impl<S: Store + 'static> Janitor<S> {
                 break;
             }
         }
+        // The third step, after the cleaning: what ended members left
+        // of their runs (piece 5.2d1).
+        if !report.stopped {
+            self.end_runs_left(&members, database_now, &lease, &mut report)
+                .await;
+        }
         report
+    }
+
+    /// The runs of ended members, as the pass read the members (C95,
+    /// C118(6), C124(5)):
+    ///
+    /// * A run that a member left going is recorded `lost` once the wait
+    ///   of §4 is over for that member on both clocks, on the condition
+    ///   that its row still names the member. Before that the node may
+    ///   come back and take the run back.
+    /// * A waiting run of a deployment or rollback that names a member
+    ///   that is ended and cleaned is ended: nobody else has its
+    ///   version. Other waiting runs are any node's to start.
+    ///
+    /// Each end is one transaction under the lease, and nothing is
+    /// written once the janitor's own clock says the lease may be lost.
+    async fn end_runs_left(
+        &self,
+        members: &[(Member, Option<Beat>)],
+        database_now: Millis,
+        lease: &LeaseHeld,
+        report: &mut PassReport,
+    ) {
+        let wait = self.times.wait();
+        let over: Vec<&NodeId> = members
+            .iter()
+            .filter(|(member, _)| after_wait(member, &self.waits, database_now, wait))
+            .map(|(member, _)| &member.id)
+            .collect();
+        let cleaned: Vec<&NodeId> = members
+            .iter()
+            .filter(|(member, _)| member.state.is_ended() && member.cleaned_at.is_some())
+            .map(|(member, _)| &member.id)
+            .collect();
+        if over.is_empty() && cleaned.is_empty() {
+            return;
+        }
+        let deployer = &self.deployer;
+        let runs = match deployer.inner.store.list_unfinished_runs().await {
+            Ok(runs) => runs,
+            Err(e) => {
+                tracing::warn!("the janitor could not read the runs: {e}");
+                report.stopped = true;
+                return;
+            }
+        };
+        for run in runs {
+            let Some(member) = members
+                .iter()
+                .map(|(member, _)| &member.id)
+                .find(|id| id.as_str() == run.node_id)
+            else {
+                continue;
+            };
+            let lose = run.state == RunState::Running && over.contains(&member);
+            let strand = run.state == RunState::Queued
+                && matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
+                && cleaned.contains(&member);
+            if !lose && !strand {
+                continue;
+            }
+            if !self.in_time() {
+                report.stopped = true;
+                return;
+            }
+            let ended = openseat_store::under_lease(lease, async {
+                if lose {
+                    deployer.lose_run(&run, member).await
+                } else {
+                    deployer.end_stranded_run(&run, member).await
+                }
+            })
+            .await;
+            match ended {
+                Ok(true) if lose => report.lost.push(run.id),
+                Ok(true) => report.stranded.push(run.id),
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(run = %run.id, "the janitor stopped its pass: {}", e.message);
+                    report.stopped = true;
+                    return;
+                }
+            }
+        }
     }
 
     /// Writes for each deployment that a cleaning failed what any other

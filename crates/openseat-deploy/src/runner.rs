@@ -1663,6 +1663,126 @@ impl<S: Store + 'static> Deployer<S> {
         stopped
     }
 
+    /// Records a run that the ended member `member` left going as
+    /// `lost`, for the janitor, once the wait of §4 is over on both
+    /// clocks (C95, C118(6)). The end is written on the condition that
+    /// the row still names that member and is `running`: a run that was
+    /// taken back, or that its node ended meanwhile, is left as it is.
+    /// The run may still be going on its node, so it is never started
+    /// again by itself (`may_still_run`); the mail of a failed run is
+    /// written with the end. Returns whether this call ended the run.
+    ///
+    /// Call it inside [`openseat_store::under_lease`].
+    pub(crate) async fn lose_run(&self, row: &Run, member: &NodeId) -> Result<bool> {
+        let mut last = row.clone();
+        last.state = RunState::Lost;
+        last.reason = Some(ErrorCode::RunLost);
+        last.message = Some(
+            "the node that ran this run stopped answering and was declared gone. The run may \
+             still be going there, or may have ended with nothing to say how. It was not \
+             started again: look at what it changed, then start it again if that is safe"
+                .to_owned(),
+        );
+        last.exit_code = None;
+        last.updated_at = self.now();
+        last.finished_at = Some(last.updated_at);
+        let writes = EndWrites {
+            mail: if self.mail_on() {
+                crate::outbox::mail_kind(last.trigger, last.state)
+            } else {
+                None
+            },
+            retry: None,
+        };
+        let ended = match self.inner.store.end_run_as(&last, &writes, member).await {
+            Ok(Ended::Yes(ended)) => ended,
+            // Taken back or moved meanwhile.
+            Ok(Ended::NotMine) => return Ok(false),
+            // Changed meanwhile: the next pass reads it again.
+            Err(StoreError::Conflict) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        let stored = &ended.run;
+        tracing::warn!(
+            run = %stored.id,
+            member = %member.as_str(),
+            "a run of a member that was declared gone was recorded lost; it may still be going \
+             on that node"
+        );
+        self.event(
+            "run.lost",
+            stored.space_id,
+            None,
+            stored.reason,
+            json!({
+                "run": stored.id.to_string(),
+                "version": stored.version_number,
+                "attempt": stored.attempt,
+                "exit_code": stored.exit_code,
+                "message": stored.message,
+                "detail": "may_still_run",
+                "node": member.as_str(),
+            }),
+        );
+        self.run_done(stored.id);
+        if ended.unwritten > 0 {
+            self.outbox_full(stored, ended.unwritten).await;
+        }
+        self.inner.jobs.wake.notify_one();
+        Ok(true)
+    }
+
+    /// Ends a waiting run of a deployment or rollback whose member was
+    /// ended and cleaned (C124(5)): its version was in that process's
+    /// memory alone, so no other node can start it, and its deployment
+    /// was failed with the cleaning. Returns whether this call ended it.
+    ///
+    /// Call it inside [`openseat_store::under_lease`].
+    pub(crate) async fn end_stranded_run(&self, row: &Run, member: &NodeId) -> Result<bool> {
+        let mut last = row.clone();
+        last.state = RunState::Cancelled;
+        last.reason = Some(ErrorCode::RunCancelled);
+        last.message = Some(
+            "the node that ran the deployment this run belonged to was declared gone; deploy \
+             again"
+                .to_owned(),
+        );
+        last.updated_at = self.now();
+        last.finished_at = Some(last.updated_at);
+        let writes = EndWrites {
+            mail: None,
+            retry: None,
+        };
+        let ended = match self
+            .inner
+            .store
+            .end_run(&last, RunState::Queued, &writes)
+            .await
+        {
+            Ok(ended) => ended,
+            Err(StoreError::Conflict) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        let stored = &ended.run;
+        self.event(
+            "run.cancelled",
+            stored.space_id,
+            None,
+            stored.reason,
+            json!({
+                "run": stored.id.to_string(),
+                "version": stored.version_number,
+                "attempt": stored.attempt,
+                "exit_code": stored.exit_code,
+                "message": stored.message,
+                "node": member.as_str(),
+            }),
+        );
+        self.run_done(stored.id);
+        self.inner.jobs.wake.notify_one();
+        Ok(true)
+    }
+
     /// Moves a run that is going from the member `from` to this member
     /// (C83). `Some(Some(row))` with the stored row when it was moved,
     /// `Some(None)` when its row no longer names `from` or is over,
