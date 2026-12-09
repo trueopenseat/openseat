@@ -3279,9 +3279,6 @@ impl<S: Store + 'static> Deployer<S> {
         let inner = &self.inner;
         let dir = inner.layout.deployment_logs();
         let notes = inner.logs.notes_dir();
-        // A note that an earlier version left beside its log is moved to
-        // the runtime directory first.
-        inner.logs.adopt_old_notes().await;
         let open = tokio::task::spawn_blocking(move || {
             let mut open = Vec::new();
             for path in read_dir(&dir) {

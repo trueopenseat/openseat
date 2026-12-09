@@ -1659,11 +1659,14 @@ async fn a_project_file_over_the_limit_fails_the_plan_without_naming_a_path() {
 }
 
 /// [C135, L2] A note that an earlier version left beside its log is read
-/// and removed at the next start, and its end is written.
+/// at the next start, and removed with the end it gave. A failed
+/// deployment: the noted message and phase are in the result, and the row
+/// alone would give neither.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_note_left_beside_its_log_by_an_earlier_version_is_read_and_removed() {
+async fn a_note_left_beside_its_log_by_an_earlier_version_gives_its_message_and_phase() {
     let hub = Hub::new().await;
     let space = hub.space("sales").await;
+    hub.fake.push_behaviour(Behaviour::ExitsAtStart { code: 1 });
     hub.backend.hold_prepare(true);
     let project = project("sales", "[access]\nvisibility = \"public\"\n");
     let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_PY)).await;
@@ -1679,24 +1682,47 @@ async fn a_note_left_beside_its_log_by_an_earlier_version_is_read_and_removed() 
         .refuse_after(0);
     hub.backend.hold_prepare(false);
     let ended = hub.finish(begun.id).await;
-    assert_eq!(ended.state, DeploymentState::Succeeded, "{ended:?}");
+    assert_eq!(ended.state, DeploymentState::Failed, "{ended:?}");
     let note = hub.deployer.logs().note_path(begun.id);
     assert!(note.is_file(), "the task noted the end");
-    let old = hub
-        .deployer
-        .logs()
-        .path(begun.id)
-        .with_file_name(format!("{}.owed", begun.id));
-    std::fs::rename(&note, &old).unwrap();
+    // The note as the earlier version would have left it: another message
+    // and another phase than the row has.
+    let mut text: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&note).unwrap()).unwrap();
+    let phase = if text["error"]["phase"] == "plan" {
+        "restore"
+    } else {
+        "plan"
+    };
+    text["error"]["phase"] = phase.into();
+    text["error"]["message"] = "the message that the task noted".into();
+    let old = hub.deployer.logs().old_note_path(begun.id);
+    assert_eq!(old.parent(), hub.deployer.logs().path(begun.id).parent());
+    std::fs::write(&old, serde_json::to_vec(&text).unwrap()).unwrap();
+    std::fs::remove_file(&note).unwrap();
 
     let next = Hub::on(hub.host.clone(), config());
     assert_eq!(next.deployer.recover().await.unwrap().ends, vec![begun.id]);
-    assert!(log_ends_with_result(&next, begun.id));
-    assert!(!old.exists(), "the old note is removed");
-    assert!(
-        !note.exists(),
-        "the note is removed once the result is written"
+    let records = next.deployer.logs().read(begun.id, 0);
+    let Some(DeploymentLogEvent::Result(result)) = records.last().map(|record| &record.event)
+    else {
+        panic!("the log has no result: {records:?}");
+    };
+    let error = result.error.as_ref().expect("a failed result has an error");
+    assert_eq!(error.message, "the message that the task noted");
+    assert_eq!(
+        serde_json::to_value(error.phase).unwrap(),
+        serde_json::Value::from(phase)
     );
+    let log = std::fs::read_to_string(next.deployer.logs().path(begun.id)).unwrap();
+    assert!(
+        log.lines().any(|line| line.contains("\"event\":\"phase\"")
+            && line.contains("\"failed\"")
+            && line.contains(phase)),
+        "the noted phase is written as failed: {log}"
+    );
+    assert!(!old.exists(), "the old note is removed");
+    assert!(!note.exists());
     assert_eq!(next.deployer.recover().await.unwrap().ends, vec![]);
 }
 
