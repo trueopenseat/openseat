@@ -24,6 +24,7 @@ pub mod follow;
 pub mod host_accounts;
 pub mod hub_socket;
 pub mod interpreters;
+pub mod likeness;
 pub mod listener;
 pub mod membership;
 pub mod mounts;

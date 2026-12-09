@@ -245,6 +245,14 @@ pub(crate) async fn open_as(
         return Err(why);
     }
     if let Some(membership) = opened.holding.member() {
+        // The likeness of §6 (piece 5.2b3): a node that differs from the
+        // cluster in what must be equal stays `joining`, and the start is
+        // refused with `node.mismatch`.
+        if let Err(refusal) = membership.check_alike().await {
+            membership.stay_joining(&refusal).await;
+            opened.finish().await;
+            return Err(refusal.text());
+        }
         // The checks of the shared directory (§3, piece 5.2b1): a node
         // that fails one stays `joining`, and the start is refused with
         // `node.filesystem`.

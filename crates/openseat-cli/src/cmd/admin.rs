@@ -1088,6 +1088,23 @@ fn nodes(ctx: &Ctx) -> Result<()> {
                     output::clean(warning)
                 );
             }
+            for difference in &node.differences {
+                println!(
+                    "{}: node {} differs from the cluster in `{}`{}",
+                    if difference.enforced {
+                        "warning"
+                    } else {
+                        "note"
+                    },
+                    output::clean(&node.name),
+                    output::clean(&difference.item),
+                    if difference.enforced {
+                        ": it must be equal, and the node stays joining until it is"
+                    } else {
+                        ""
+                    }
+                );
+            }
         }
     });
     Ok(())

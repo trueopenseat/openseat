@@ -585,6 +585,8 @@ pub struct Membership {
     base: HubStore,
     name: String,
     platform: String,
+    /// What this node records for the likeness of §6 (piece 5.2b3).
+    fingerprints: BTreeMap<String, String>,
     node_timeout: Duration,
     wait: Duration,
     lock: RuntimeLock,
@@ -684,10 +686,14 @@ impl Membership {
         );
         let node_timeout = config.cluster.node_timeout.as_std();
         let wait = wait_of(config.cluster.run_grace.as_std());
+        let fingerprints = own_fingerprints(config, &facts.platform).await?;
         let (hold, case) = join_as(
             store,
-            &facts.name,
-            &facts.platform,
+            Own {
+                name: &facts.name,
+                platform: &facts.platform,
+                fingerprints: &fingerprints,
+            },
             &mark,
             node_timeout,
             wait,
@@ -710,6 +716,7 @@ impl Membership {
             base: store.clone(),
             name: facts.name,
             platform: facts.platform,
+            fingerprints,
             node_timeout,
             wait,
             lock: facts.lock,
@@ -800,6 +807,34 @@ impl Membership {
     pub fn announce(&self) {
         if let Some(line) = locked(&self.joined_as).take() {
             tracing::info!(node = %self.name, member = %self.id(), "{line}");
+        }
+    }
+
+    /// The likeness of §6 (piece 5.2b3): this member's fingerprints are
+    /// compared with those of the active member that has been one
+    /// longest. A difference in an item that must be equal is a refusal
+    /// with the code `node.mismatch`, which names the items; the node
+    /// stays `joining`. Differences that are only shown are not a
+    /// refusal. With no other active member this node is the first, and
+    /// its values become the cluster's. Nothing is compared on SQLite.
+    pub async fn check_alike(&self) -> Result<(), Refusal> {
+        if self.kind != DatabaseKind::Postgres {
+            return Ok(());
+        }
+        let (id, _) = self.own_row().await?;
+        let rows = self.base.members().await.map_err(|e| {
+            Refusal::new(
+                ErrorCode::StorageDatabaseUnavailable,
+                format!("the members could not be read to compare this node with them: {e}"),
+            )
+        })?;
+        let Some(reference) = reference_of(&rows, Some(&id)) else {
+            return Ok(());
+        };
+        let found = crate::likeness::differences(&self.fingerprints, &reference.fingerprints);
+        match crate::likeness::mismatch_text(&found, &reference.name) {
+            Some(text) => Err(Refusal::new(ErrorCode::NodeMismatch, text)),
+            None => Ok(()),
         }
     }
 
@@ -1281,8 +1316,11 @@ impl Membership {
         // Step 2: a new member row, and a new handle.
         let joined = join_as(
             &self.base,
-            &self.name,
-            &self.platform,
+            Own {
+                name: &self.name,
+                platform: &self.platform,
+                fingerprints: &self.fingerprints,
+            },
             &self.mark,
             self.node_timeout,
             self.wait,
@@ -1328,9 +1366,12 @@ impl Membership {
         }
         // Step 4: the checks of the shared directory run again: the new
         // member writes its file, reads the oldest member's, and waits
-        // to be seen again (C117(12)). The checks of likeness come with
-        // piece 5.2b3.
-        if let Err(refusal) = self.check_shared_patiently(REJOIN_PATIENCE).await {
+        // to be seen again (C117(12)). The likeness of §6 is checked first.
+        let alike = self.check_alike().await;
+        if let Err(refusal) = match alike {
+            Ok(()) => self.check_shared_patiently(REJOIN_PATIENCE).await,
+            Err(refusal) => Err(refusal),
+        } {
             tracing::error!("this Hub could not rejoin and leaves: {}", refusal.text());
             if let Some(steps) = self.steps.get() {
                 (steps.refused)().await;
@@ -1487,26 +1528,82 @@ pub(crate) async fn record_node_event(
 /// "alone", for another member; and 45 s for a fresh row of the name that
 /// this host cannot succeed. A rejoin (`None`) waits for a command's
 /// lease alone: another member in its place refuses it at once.
+/// The active member that has been one longest, other than `own`: the
+/// cluster's values are its values (§6). `rows` are oldest first.
+pub fn reference_of<'a>(
+    rows: &'a [(Member, Option<Beat>)],
+    own: Option<&NodeId>,
+) -> Option<&'a Member> {
+    rows.iter()
+        .map(|(member, _)| member)
+        .filter(|member| member.state == MemberState::Active && Some(&member.id) != own)
+        .min_by_key(|member| member.created_at)
+}
+
+/// What this node records for the likeness of §6: the keys, the
+/// configuration and the mount of the data directory, read in a guarded
+/// thread.
+async fn own_fingerprints(
+    config: &HubConfig,
+    platform: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let config = config.clone();
+    let platform = platform.to_owned();
+    crate::shared::once(move || {
+        let keys = openseat_secrets::Keys::load_or_create(&config.server.keys_dir)
+            .map_err(|e| format!("the keys cannot be read: {e}"))?;
+        let mount = crate::mounts::of(&config.server.data_dir);
+        Ok(crate::likeness::fingerprints(
+            &config,
+            &keys,
+            mount.as_ref(),
+            &platform,
+        ))
+    })
+    .await
+    .map_err(|_| "the keys directory and the data directory did not answer".to_owned())?
+}
+
+/// What a node says of itself when it joins.
+struct Own<'a> {
+    name: &'a str,
+    platform: &'a str,
+    fingerprints: &'a BTreeMap<String, String>,
+}
+
 async fn join_as(
     store: &HubStore,
-    name: &str,
-    platform: &str,
+    own: Own<'_>,
     mark: &HostMark,
     node_timeout: Duration,
     wait: Duration,
     start_wait: Option<Duration>,
 ) -> Result<(Box<MemberHold>, StartCase), Refusal> {
+    let Own {
+        name,
+        platform,
+        fingerprints,
+    } = own;
     let rejoin = start_wait.is_none();
     let start_wait = start_wait.unwrap_or(ALONE_WAIT);
     let started = std::time::Instant::now();
     let mut said = false;
     loop {
-        let (waiting, refusal) =
-            match try_join(store, name, platform, mark, node_timeout, wait).await {
-                Tried::Held(hold, case) => return Ok((hold, case)),
-                Tried::Refused(refusal) => return Err(refusal),
-                Tried::Wait(waiting, refusal) => (waiting, refusal),
-            };
+        let (waiting, refusal) = match try_join(
+            store,
+            name,
+            platform,
+            fingerprints,
+            mark,
+            node_timeout,
+            wait,
+        )
+        .await
+        {
+            Tried::Held(hold, case) => return Ok((hold, case)),
+            Tried::Refused(refusal) => return Err(refusal),
+            Tried::Wait(waiting, refusal) => (waiting, refusal),
+        };
         let limit = match waiting {
             // A rejoining node finds another member in its place: it
             // leaves at once.
@@ -1539,6 +1636,7 @@ async fn try_join(
     store: &HubStore,
     name: &str,
     platform: &str,
+    fingerprints: &BTreeMap<String, String>,
     mark: &HostMark,
     node_timeout: Duration,
     wait: Duration,
@@ -1586,8 +1684,7 @@ async fn try_join(
             serial: openseat_types::release::SERIAL,
         },
         platform: platform.to_owned(),
-        // Piece 5.2b3 fills what must be alike between nodes.
-        fingerprints: BTreeMap::new(),
+        fingerprints: fingerprints.clone(),
         host: mark.clone(),
         proof: random_proof(),
     };
