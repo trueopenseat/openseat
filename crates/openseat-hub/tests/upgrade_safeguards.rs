@@ -12,6 +12,13 @@ mod types_dir;
 
 include!("common/safeguards_hub.rs");
 
+/// Undoes the twenty-second migration (stage 5, 5.2d1): the flag of a
+/// run's deadline goes; then [`UNDO_21`].
+const UNDO_22: [&str; 2] = [
+    "ALTER TABLE runs DROP COLUMN has_deadline",
+    "DELETE FROM schema_migrations WHERE number = 22",
+];
+
 /// Undoes the twenty-first migration (stage 5, 5.2a1): the members'
 /// tables go, and their indexes with them; then [`UNDO_20`].
 const UNDO_21: [&str; 4] = [
@@ -74,8 +81,9 @@ async fn at_migration_16(database: &Path) {
         .connect()
         .await
         .unwrap();
-    for sql in UNDO_21
+    for sql in UNDO_22
         .into_iter()
+        .chain(UNDO_21)
         .chain(UNDO_20)
         .chain(UNDO_19)
         .chain(UNDO_18)

@@ -2108,6 +2108,8 @@ mod tests {
             .await
             .unwrap();
         for undo in [
+            "ALTER TABLE runs DROP COLUMN has_deadline",
+            "DELETE FROM schema_migrations WHERE number = 22",
             "DROP TABLE space_placement",
             "DROP TABLE node_beats",
             "DROP TABLE nodes",
