@@ -739,3 +739,34 @@ async fn while_the_places_do_not_answer_nothing_starts_and_sessions_are_served()
         assert_eq!(places.of(&node.id, app.space), 2);
     }
 }
+
+/// [C131(3)] A space that was told it is short, whose wait is over, and
+/// that cannot start (here the gate of starts is shut, as it is when the
+/// database is out of reach) does not ask to be woken every few
+/// milliseconds: over ten seconds of the fake clock it makes few passes
+/// and the nearest sleep it holds is not a few milliseconds off.
+#[tokio::test]
+async fn a_space_that_is_told_it_is_short_and_cannot_start_does_not_wake_every_few_milliseconds() {
+    let places = Places::default();
+    let app = service(4).tune(|s| s.capacity.min_instances = Some(1));
+    let h = Hub::new();
+    h.join(&places, None);
+    wanted(&h, &app, "h1").await;
+    h.d.gate_starts(std::sync::Arc::new(|| false));
+    assert_eq!(h.d.below_minimum(app.space, 0, 1), Noted::Waits);
+    // The wait before the start is over after a second at most.
+    h.advance(Duration::from_millis(1_100)).await;
+    let before = h.d.passes_of(app.space);
+    // Time as a running Hub sees it: the clock moves a few milliseconds at
+    // a time, and each sleep that is over wakes its space.
+    for _ in 0..1_000 {
+        h.clock.advance(Duration::from_millis(10));
+        tokio::task::yield_now().await;
+    }
+    h.settle().await;
+    let passes = h.d.passes_of(app.space) - before;
+    assert!(
+        passes <= 20,
+        "{passes} passes in ten seconds of a space that can do nothing"
+    );
+}

@@ -586,6 +586,12 @@ impl Dispatcher {
         self.registry().values().cloned().collect()
     }
 
+    /// The passes the task of `space` has made. For tests.
+    #[doc(hidden)]
+    pub fn passes_of(&self, space: SpaceId) -> u64 {
+        self.find(space).map_or(0, |shared| shared.passes())
+    }
+
     pub(crate) fn find(&self, space: SpaceId) -> Option<Arc<Shared>> {
         self.registry().get(&space).cloned()
     }
