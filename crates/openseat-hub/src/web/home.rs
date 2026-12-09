@@ -65,6 +65,22 @@ impl HomeQuery {
 
     /// The address of this page of the list, with `after` as given.
     fn address(&self, after: Option<&str>) -> String {
+        self.address_with_sort(after, &self.sort)
+    }
+
+    /// The address of the first page of this list. A `sort` that is not
+    /// one of the four is left out: the address must not lead to the same
+    /// refusal.
+    fn restart_address(&self) -> String {
+        let sort = if self.sort.parse::<SpaceSort>().is_ok() {
+            self.sort.as_str()
+        } else {
+            ""
+        };
+        self.address_with_sort(None, sort)
+    }
+
+    fn address_with_sort(&self, after: Option<&str>, sort: &str) -> String {
         let mut address = String::from("/");
         let mut add = |name: &str, value: &str| {
             let value = value.trim();
@@ -78,7 +94,7 @@ impl HomeQuery {
         add("q", &self.q);
         add("type", &self.content_type);
         add("owner", &self.owner);
-        add("sort", &self.sort);
+        add("sort", sort);
         add("after", after.unwrap_or(""));
         address
     }
@@ -127,7 +143,7 @@ pub async fn show(
     } else {
         body.push_str(&format!(
             "<p><a href=\"{}\">Start again from the first page</a></p>",
-            escape(&query.address(None))
+            escape(&query.restart_address())
         ));
     }
     body.push_str("</div>");
@@ -322,6 +338,25 @@ mod tests {
             "/?q=sales%20%26%20more&owner=me&sort=-updated&after=1700%3Aa%20b"
         );
         assert_eq!(HomeQuery::default().address(None), "/");
+    }
+
+    #[test]
+    fn the_address_to_start_again_drops_a_sort_that_is_not_one_and_keeps_the_rest() {
+        let bad = HomeQuery {
+            q: "sales".into(),
+            owner: "me".into(),
+            sort: "newest".into(),
+            after: "x".into(),
+            ..HomeQuery::default()
+        };
+        assert_eq!(bad.restart_address(), "/?q=sales&owner=me");
+        let good = HomeQuery {
+            sort: "-updated".into(),
+            after: "x".into(),
+            ..HomeQuery::default()
+        };
+        assert_eq!(good.restart_address(), "/?sort=-updated");
+        assert_eq!(HomeQuery::default().restart_address(), "/");
     }
 
     #[test]
