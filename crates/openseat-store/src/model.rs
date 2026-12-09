@@ -967,6 +967,8 @@ impl TakeGate {
 
 /// What the store answered the take of a waiting run.
 #[derive(Clone, Debug, PartialEq, Eq)]
+// One value exists per call, and it is taken apart at once.
+#[allow(clippy::large_enum_variant)]
 pub enum Taken {
     /// The run is `running` and names the taker. The stored row.
     Yes(Run),
@@ -982,6 +984,8 @@ pub enum Taken {
 
 /// What the store answered the end of a run written as its holder.
 #[derive(Clone, Debug, PartialEq)]
+// One value exists per call, and it is taken apart at once.
+#[allow(clippy::large_enum_variant)]
 pub enum Ended {
     Yes(EndedRun),
     /// The run's row names another member. Nothing is written.
