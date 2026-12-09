@@ -1500,7 +1500,7 @@ impl openseat_deploy::janitor::MemberView for JanitorOf {
     fn id(&self) -> openseat_store::model::NodeId {
         self.0.clone()
     }
-    fn beats_on_time(&self) -> bool {
+    fn beats_on_time(&self, _database_now: i64) -> bool {
         true
     }
     fn can_work(&self) -> bool {
