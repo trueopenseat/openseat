@@ -453,9 +453,11 @@ and one writer for each log puts them in the file. While a write of a
 log is not answered, the lines that follow are not written to that
 file; whoever follows the deployment still gets them. The result of
 the deployment waits up to 5 s for such a write. If it still cannot
-be written, the log has no result, and the next start of the Hub
-writes the end. An end is never written to a log whose end could not
-be read, because that log may hold its result already.
+be written, the log has no result. The task notes that end. The next
+start of the Hub writes the result into the log and writes no second
+event, whichever way the deployment ended. An end is never written to
+a log whose end could not be read, because that log may hold its
+result already.
 
 On SQLite a call has no time limit, nothing of this runs, and the
 state of the directory never stops the node's work.
