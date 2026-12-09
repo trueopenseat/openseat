@@ -143,6 +143,7 @@ deploy a FastAPI application, on one Linux machine with Rust and uv.
 | [docs/platforms.md](./docs/platforms.md) | What was run on which platform (Ubuntu 24.04, aarch64, Debian 13, Rocky Linux 9), what that shows, and the minimum systemd version. |
 | [docs/configuration.md](./docs/configuration.md) | Every key of `hub.toml`. |
 | [docs/sign-in.md](./docs/sign-in.md) | Sign-in through an identity provider: configuration, accounts, groups, and the limits. |
+| [docs/spaces-list.md](./docs/spaces-list.md) | The front page and the API's list of spaces: search, filters, sort, paging, your role in each space, and what a browser is told. |
 | [docs/project-file.md](./docs/project-file.md) | Every table and setting of `openseat.toml`. |
 | [docs/cli.md](./docs/cli.md) | The commands of `openseat` and `openseat-hub`. |
 | [docs/content-types.md](./docs/content-types.md) | The content types: what each detects, needs and starts. |
