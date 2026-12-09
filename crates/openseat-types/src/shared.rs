@@ -915,6 +915,26 @@ pub mod files {
             .unwrap_or_else(|stuck| Err(stuck.into()))
     }
 
+    /// A piece of long work on the data directory: a tree removed,
+    /// measured or copied. It runs in a guarded thread, so that all the
+    /// work of a Hub on the directory stays within the pool's threads,
+    /// but without the limit of one call: the caller waits until it is
+    /// done. While the directory does not answer, the thread is held;
+    /// when every thread is held, the answer is [`Stuck`] at once.
+    ///
+    /// It is for work that a later piece of the plan (5.2b2) decides
+    /// from the database; new code makes small calls.
+    pub async fn long<T, F>(work: F) -> io::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> io::Result<T> + Send + 'static,
+    {
+        pool()
+            .start(None, work)
+            .await
+            .unwrap_or_else(|stuck| Err(stuck.into()))
+    }
+
     /// [`call`] for code that is not a task: it waits in the caller's
     /// thread, at most the pool's limit.
     pub fn call_blocking<T, F>(work: F) -> io::Result<T>

@@ -7,11 +7,12 @@
 
 use openseat_types::id::{BuildId, InstanceId};
 use openseat_types::paths::Layout;
+use openseat_types::shared::files;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// The longest line a reader yields. A longer line is split, so that one
 /// endless line cannot fill the Hub's memory.
@@ -19,6 +20,12 @@ pub const MAX_LINE_BYTES: usize = 64 * 1024;
 
 /// How often a following reader looks for new output.
 const FOLLOW_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The most bytes a reader takes from a log in one guarded call.
+const READ_BYTES: usize = 16 * 1024;
+
+/// How often the node that writes a log syncs it (C72).
+pub const SYNC_EVERY: Duration = Duration::from_secs(1);
 
 /// The log file of an instance.
 pub fn instance_log(layout: &Layout, instance: &InstanceId) -> PathBuf {
@@ -112,25 +119,30 @@ async fn pump(
     tx: &mpsc::Sender<LogLine>,
 ) -> io::Result<()> {
     let mut pending: Vec<u8> = Vec::new();
-    let mut buf = vec![0u8; 16 * 1024];
     loop {
-        let read_any = match tokio::fs::File::open(path).await {
-            Ok(mut file) => {
+        // The file is opened again for each look, its directory first
+        // (C69, C72): a reader on another node than the writer's sees
+        // what the writer's node has synced, and a log that was rotated
+        // or that does not exist yet is found. Each step is one guarded
+        // call (C74): a data directory that does not answer ends the
+        // stream, and no thread of the runtime waits on it.
+        let read_any = match files::open(path).await {
+            Ok(file) => {
                 let len = file.metadata().await?.len();
                 if len < offset {
                     offset = 0;
                     pending.clear();
                 }
-                file.seek(io::SeekFrom::Start(offset + pending.len() as u64))
-                    .await?;
                 let mut read_any = false;
                 loop {
-                    let n = file.read(&mut buf).await?;
-                    if n == 0 {
+                    let chunk = file
+                        .read_at(offset + pending.len() as u64, READ_BYTES)
+                        .await?;
+                    if chunk.is_empty() {
                         break;
                     }
                     read_any = true;
-                    pending.extend_from_slice(&buf[..n]);
+                    pending.extend_from_slice(&chunk);
                     if !emit(&mut pending, &mut offset, tx, false).await {
                         return Ok(());
                     }
@@ -195,7 +207,7 @@ pub const TAIL_MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// first whole line within it begins. A file that does not exist begins
 /// at 0.
 pub async fn tail_start(path: &Path, lines: usize) -> io::Result<u64> {
-    let mut file = match tokio::fs::File::open(path).await {
+    let file = match files::open(path).await {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(e),
@@ -205,16 +217,25 @@ pub async fn tail_start(path: &Path, lines: usize) -> io::Result<u64> {
         return Ok(len);
     }
     let floor = len.saturating_sub(TAIL_MAX_BYTES);
-    let mut buf = vec![0u8; 64 * 1024];
+    const BLOCK: usize = 64 * 1024;
     let mut pos = len;
     let mut found = 0usize;
     // Where the earliest line seen so far begins.
     let mut earliest = None;
     while pos > floor {
-        let take = usize::try_from(pos - floor).map_or(buf.len(), |n| n.min(buf.len()));
+        let take = usize::try_from(pos - floor).map_or(BLOCK, |n| n.min(BLOCK));
         pos -= take as u64;
-        file.seek(io::SeekFrom::Start(pos)).await?;
-        file.read_exact(&mut buf[..take]).await?;
+        // One guarded call for each part of a block that a read gives.
+        let mut buf = Vec::with_capacity(take);
+        while buf.len() < take {
+            let more = file
+                .read_at(pos + buf.len() as u64, take - buf.len())
+                .await?;
+            if more.is_empty() {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            buf.extend_from_slice(&more);
+        }
         for at in (0..take).rev() {
             let here = pos + at as u64;
             // The line ending of the last line ends it and begins nothing.
@@ -243,34 +264,114 @@ pub async fn tail_start(path: &Path, lines: usize) -> io::Result<u64> {
 /// written between the copy and the emptying is lost; that is the price of
 /// never holding a pipe. Returns whether a rotation happened.
 pub fn rotate(path: &Path, max_bytes: u64, keep: u32) -> io::Result<bool> {
-    let len = match std::fs::metadata(path) {
-        Ok(meta) => meta.len(),
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let meta = match stat(path) {
+        Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
-    if len <= max_bytes {
+    if meta.len() <= max_bytes {
         return Ok(false);
     }
     if keep == 0 {
+        empty(path)?;
+        return Ok(true);
+    }
+    move_up(path, keep)?;
+    let source = Arc::new(open_how(path, std::fs::OpenOptions::new().read(true).clone())?);
+    let first = rotated(path, 1);
+    let out = Arc::new(open_how(
+        &first,
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            // As the log itself, as a copy of it would be.
+            .mode(meta.permissions().mode() & 0o7777)
+            .clone(),
+    )?);
+    let mut at = 0u64;
+    loop {
+        let copied = copy_part(&source, &out, at, u64::MAX)?;
+        if copied == 0 {
+            break;
+        }
+        at += copied;
+    }
+    close(source);
+    close(out);
+    empty(path)?;
+    Ok(true)
+}
+
+/// One guarded call of code that is not a task (C74): `work` is one
+/// small operation on the data directory.
+fn guarded<T, F>(work: F) -> io::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> io::Result<T> + Send + 'static,
+{
+    files::call_blocking(work)
+}
+
+fn stat(path: &Path) -> io::Result<std::fs::Metadata> {
+    let path = path.to_owned();
+    guarded(move || std::fs::metadata(path))
+}
+
+fn open_how(path: &Path, options: std::fs::OpenOptions) -> io::Result<std::fs::File> {
+    let path = path.to_owned();
+    guarded(move || options.open(path))
+}
+
+/// Closes a file in a guarded thread: a close on a mount that does not
+/// answer may never return.
+fn close(file: Arc<std::fs::File>) {
+    openseat_types::shared::pool().drop_in_pool(file);
+}
+
+/// Empties a file in place.
+fn empty(path: &Path) -> io::Result<()> {
+    let path = path.to_owned();
+    guarded(move || {
         std::fs::OpenOptions::new()
             .write(true)
             .open(path)?
-            .set_len(0)?;
-        return Ok(true);
-    }
+            .set_len(0)
+    })
+}
+
+/// Moves the older generations of a log one up, the oldest away.
+fn move_up(path: &Path, keep: u32) -> io::Result<()> {
     for n in (1..keep).rev() {
-        match std::fs::rename(rotated(path, n), rotated(path, n + 1)) {
+        let (from, to) = (rotated(path, n), rotated(path, n + 1));
+        match guarded(move || std::fs::rename(from, to)) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
     }
-    std::fs::copy(path, rotated(path, 1))?;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)?
-        .set_len(0)?;
-    Ok(true)
+    Ok(())
+}
+
+/// Copies at most `most` bytes, and at most one part, of `source` from
+/// `at` to the end of `out`: one guarded call. Returns how many bytes
+/// were copied; 0 at the end of the file.
+fn copy_part(
+    source: &Arc<std::fs::File>,
+    out: &Arc<std::fs::File>,
+    at: u64,
+    most: u64,
+) -> io::Result<u64> {
+    use std::os::unix::fs::FileExt;
+    let (source, out) = (source.clone(), out.clone());
+    guarded(move || {
+        let want = usize::try_from(most).map_or(files::CHUNK, |most| most.min(files::CHUNK));
+        let mut part = vec![0u8; want];
+        let read = source.read_at(&mut part, at)?;
+        io::Write::write_all(&mut &*out, &part[..read])?;
+        Ok(read as u64)
+    })
 }
 
 /// Rotates a log that a container appends to (C96): above `max_bytes`,
@@ -284,65 +385,94 @@ pub fn rotate(path: &Path, max_bytes: u64, keep: u32) -> io::Result<bool> {
 pub fn rotate_tail(path: &Path, max_bytes: u64, keep: u32) -> io::Result<bool> {
     use rustix::fs::{Mode, OFlags, SeekFrom};
     use std::os::unix::fs::OpenOptionsExt;
-    let file = match rustix::fs::open(
-        path,
-        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    ) {
-        Ok(fd) => std::fs::File::from(fd),
-        Err(rustix::io::Errno::NOENT) => return Ok(false),
-        Err(e) => return Err(e.into()),
+    let opened = {
+        let path = path.to_owned();
+        guarded(move || {
+            match rustix::fs::open(
+                &path,
+                OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            ) {
+                Ok(fd) => {
+                    let file = std::fs::File::from(fd);
+                    let meta = file.metadata()?;
+                    Ok(Some((file, meta)))
+                }
+                Err(rustix::io::Errno::NOENT) => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        })?
     };
-    let meta = file.metadata()?;
+    let Some((file, meta)) = opened else {
+        return Ok(false);
+    };
+    let file = Arc::new(file);
     if !meta.is_file() || meta.len() <= max_bytes {
+        close(file);
         return Ok(false);
     }
     let len = meta.len();
     if keep > 0 {
-        for n in (1..keep).rev() {
-            match std::fs::rename(rotated(path, n), rotated(path, n + 1)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-        }
+        move_up(path, keep)?;
         let from = len - max_bytes;
-        let start = match rustix::fs::seek(&file, SeekFrom::Data(from)) {
-            Ok(at) => at,
-            // No data after `from`: nothing to keep.
-            Err(rustix::io::Errno::NXIO) => len,
-            Err(e) => return Err(e.into()),
-        };
         let first = rotated(path, 1);
-        let _ = std::fs::remove_file(&first);
-        let mut out = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .mode(0o600)
-            .open(&first)?;
-        // Each run of data from `start` on; the holes between them (a
+        let out = {
+            let first = first.clone();
+            guarded(move || {
+                let _ = std::fs::remove_file(&first);
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                    .mode(0o600)
+                    .open(&first)
+            })?
+        };
+        let out = Arc::new(out);
+        // Each run of data from `from` on; the holes between them (a
         // writer that does not append writes past an earlier truncation)
-        // are not copied as zeros (F20).
-        let mut at = start;
+        // are not copied as zeros (F20). Finding a run is one guarded
+        // call, and so is the copy of each part of it.
+        let mut at = from;
         while at < len {
-            let data = match rustix::fs::seek(&file, SeekFrom::Data(at)) {
-                Ok(data) if data < len => data,
-                Ok(_) | Err(rustix::io::Errno::NXIO) => break,
-                Err(e) => return Err(e.into()),
+            let run = {
+                let file = file.clone();
+                guarded(move || {
+                    let data = match rustix::fs::seek(&*file, SeekFrom::Data(at)) {
+                        Ok(data) if data < len => data,
+                        // No data after `at`: nothing more to keep.
+                        Ok(_) | Err(rustix::io::Errno::NXIO) => return Ok(None),
+                        Err(e) => return Err(e.into()),
+                    };
+                    let hole = match rustix::fs::seek(&*file, SeekFrom::Hole(data)) {
+                        Ok(hole) => hole.min(len),
+                        Err(rustix::io::Errno::NXIO) => len,
+                        Err(e) => return Err(e.into()),
+                    };
+                    Ok(Some((data, hole)))
+                })?
             };
-            let hole = match rustix::fs::seek(&file, SeekFrom::Hole(data)) {
-                Ok(hole) => hole.min(len),
-                Err(rustix::io::Errno::NXIO) => len,
-                Err(e) => return Err(e.into()),
+            let Some((data, hole)) = run else {
+                break;
             };
-            let mut source = &file;
-            io::Seek::seek(&mut source, io::SeekFrom::Start(data))?;
-            io::copy(&mut io::Read::take(source, hole - data), &mut out)?;
+            let mut done = data;
+            while done < hole {
+                let copied = copy_part(&file, &out, done, hole - done)?;
+                if copied == 0 {
+                    break;
+                }
+                done += copied;
+            }
             at = hole;
         }
+        close(out);
     }
-    file.set_len(0)?;
+    let emptied = {
+        let file = file.clone();
+        guarded(move || file.set_len(0))
+    };
+    close(file);
+    emptied?;
     Ok(true)
 }
 
@@ -350,15 +480,111 @@ pub fn rotate_tail(path: &Path, max_bytes: u64, keep: u32) -> io::Result<bool> {
 /// Hub itself has to say in an instance's or a build's log.
 pub fn append_line(path: &Path, text: &str) -> io::Result<()> {
     use std::io::Write;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let path = path.to_owned();
+    let line = format!("{}\n", text.trim_end_matches('\n'));
+    guarded(move || {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        // One write, so that lines from several writers do not interleave.
+        file.write_all(line.as_bytes())
+    })
+}
+
+/// Syncs the logs that this node's instances, builds and runs write, so
+/// that a reader on another node finds their lines (C72).
+///
+/// On a file system that several nodes share, what one node has written
+/// is on the file server only once it is synced; until then a reader on
+/// another node sees an older file. The node that owns the writers
+/// therefore syncs each of their open logs once a second
+/// ([`SYNC_EVERY`]). It opens a log for reading only: the workload holds
+/// it for writing, and a sync through any open file of the same node
+/// sends that node's unwritten parts.
+///
+/// Each sync is one guarded call (C74). While the data directory does
+/// not answer, a round ends at its first call that is not answered, and
+/// the next round starts a second later: the syncer never holds more
+/// than one guarded thread.
+#[derive(Debug)]
+pub struct Syncer {
+    task: tokio::task::JoinHandle<()>,
+    synced: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Syncer {
+    /// Starts the syncer. `paths` gives the logs that are open now; a
+    /// log that leaves the list is synced no more. A Hub starts it on
+    /// PostgreSQL only: with SQLite there is one node, and it reads its
+    /// own files.
+    pub fn start(paths: watch::Receiver<Vec<PathBuf>>) -> Syncer {
+        Syncer::start_every(paths, SYNC_EVERY)
     }
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    // One write, so that lines from several writers do not interleave.
-    file.write_all(format!("{}\n", text.trim_end_matches('\n')).as_bytes())
+
+    #[doc(hidden)]
+    pub fn start_every(mut paths: watch::Receiver<Vec<PathBuf>>, every: Duration) -> Syncer {
+        let synced = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let count = synced.clone();
+        let task = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                if paths.has_changed().is_err() {
+                    // Nobody names logs any more.
+                    return;
+                }
+                let now = paths.borrow_and_update().clone();
+                let done = sync_all(&now).await;
+                count.fetch_add(done as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        Syncer { task, synced }
+    }
+
+    /// How many syncs of a log this syncer has made.
+    pub fn synced(&self) -> u64 {
+        self.synced.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Stops the syncer.
+    pub fn stop(&self) {
+        self.task.abort();
+    }
+}
+
+impl Drop for Syncer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// One round: each log is opened, synced and closed. Returns how many
+/// were synced. It ends at the first call that the data directory does
+/// not answer.
+pub async fn sync_all(paths: &[PathBuf]) -> usize {
+    let mut synced = 0;
+    for path in paths {
+        match sync_one(path).await {
+            Ok(()) => synced += 1,
+            // The log is not written yet, or is gone again.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if files::is_stuck(&e) => break,
+            Err(e) => {
+                tracing::debug!(log = %path.display(), "a log was not synced: {e}");
+            }
+        }
+    }
+    synced
+}
+
+async fn sync_one(path: &Path) -> io::Result<()> {
+    let file = files::open(path).await?;
+    file.sync().await
 }
 
 #[cfg(test)]
@@ -616,6 +842,84 @@ mod tests {
         assert!(rotate(&path, 4, 1).unwrap());
         writer.write_all(b"after\n").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
+    }
+
+    #[tokio::test]
+    async fn a_round_of_the_syncer_syncs_each_log_that_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.log"), dir.path().join("b.log"));
+        std::fs::write(&a, "one\n").unwrap();
+        std::fs::write(&b, "two\n").unwrap();
+        // A log that is read-only for the Hub is synced too: the file is
+        // opened for reading.
+        std::fs::set_permissions(&b, std::os::unix::fs::PermissionsExt::from_mode(0o444)).unwrap();
+        let missing = dir.path().join("not-yet.log");
+        assert_eq!(sync_all(&[a.clone(), missing.clone(), b.clone()]).await, 2);
+        // That a sync is really asked for: a file that cannot be synced
+        // is not counted. The null device can be opened and refuses a
+        // sync.
+        let null = PathBuf::from("/dev/null");
+        assert_eq!(sync_all(&[null, a.clone()]).await, 1);
+        assert_eq!(sync_all(&[]).await, 0);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "one\n", "nothing is written");
+    }
+
+    #[tokio::test]
+    async fn the_syncer_syncs_the_open_logs_each_round_and_a_log_that_left_the_list_no_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.log");
+        std::fs::write(&a, "one\n").unwrap();
+        let (tx, rx) = watch::channel(vec![a.clone()]);
+        let syncer = Syncer::start_every(rx, Duration::from_millis(20));
+        let began = std::time::Instant::now();
+        while syncer.synced() < 3 {
+            assert!(began.elapsed() < Duration::from_secs(10), "no round is made");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The list changes: the log is synced no more.
+        tx.send(Vec::new()).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let after = syncer.synced();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(syncer.synced(), after, "a log that left the list is still synced");
+        // And a log that joins it is.
+        tx.send(vec![a]).unwrap();
+        let began = std::time::Instant::now();
+        while syncer.synced() == after {
+            assert!(began.elapsed() < Duration::from_secs(10), "the new list is not read");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Without anybody who names logs the syncer ends.
+        drop(tx);
+        let began = std::time::Instant::now();
+        while !syncer.task.is_finished() {
+            assert!(began.elapsed() < Duration::from_secs(10), "the syncer does not end");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[test]
+    fn the_syncer_runs_once_a_second() {
+        assert_eq!(SYNC_EVERY, Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn a_line_is_read_by_a_reader_that_opens_the_file_again_for_each_look() {
+        // The reader holds no open file between two looks (C72): a file
+        // put in the log's place is read from then on.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.log");
+        std::fs::write(&path, "first\n").unwrap();
+        let mut stream = read(&path, 0, true);
+        assert_eq!(stream.next().await.unwrap().text, "first");
+        let other = dir.path().join("other");
+        std::fs::write(&other, "first\nsecond\n").unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("the file in the log's place is read")
+            .unwrap();
+        assert_eq!(line.text, "second");
     }
 
     #[tokio::test]
