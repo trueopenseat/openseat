@@ -36,6 +36,9 @@ use std::time::{Duration, Instant};
 /// (C103).
 pub const THREADS: usize = 16;
 /// How long one guarded call may take on PostgreSQL (C117(5)).
+/// The most guarded threads in long work at one time (C128(2)): the
+/// others are always there for the small calls.
+pub const LONG_THREADS: usize = 8;
 pub const CALL_LIMIT: Duration = Duration::from_secs(5);
 /// After how long without an answer the directory counts as stuck (C74).
 pub const STUCK_AFTER: Duration = Duration::from_secs(30);
@@ -100,6 +103,8 @@ impl StorageState {
 #[derive(Clone, Copy, Debug)]
 pub struct Tuning {
     pub threads: usize,
+    /// The most threads in long work at one time ([`Guarded::start_long`]).
+    pub long: usize,
     pub stuck_after: Duration,
     pub idle_for: Duration,
 }
@@ -108,6 +113,7 @@ impl Default for Tuning {
     fn default() -> Self {
         Tuning {
             threads: THREADS,
+            long: LONG_THREADS,
             stuck_after: STUCK_AFTER,
             idle_for: IDLE_FOR,
         }
@@ -142,6 +148,9 @@ struct Slot<T> {
 
 struct Job {
     id: u64,
+    /// Long work: taken only while fewer than the tuning's `long`
+    /// threads are in long work.
+    long: bool,
     /// Runs the work, stores its result, and says in the pool that the
     /// thread is free again.
     run: Box<dyn FnOnce() + Send + 'static>,
@@ -156,6 +165,8 @@ struct State {
     working: usize,
     /// Threads whose call was abandoned and has not returned.
     stuck: usize,
+    /// Threads in long work.
+    long: usize,
     /// The most threads that lived at one time.
     most: usize,
     /// When the earliest call began that was not answered in time, since
@@ -234,6 +245,7 @@ impl Guarded {
                     threads: 0,
                     working: 0,
                     stuck: 0,
+                    long: 0,
                     most: 0,
                     unanswered_since: None,
                     unwanted: Vec::new(),
@@ -280,6 +292,25 @@ impl Guarded {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
+        self.enqueue_as(false, work)
+    }
+
+    /// Whether the threads in long work count as waiting on the
+    /// directory (C128(2)): once a call has not been answered for the
+    /// pool's limit. Long work has no limit of its own, so by itself it
+    /// never shows that the directory stands still; a small call does.
+    fn long_counts(&self, state: &State) -> bool {
+        match (self.pool.limit, state.unanswered_since) {
+            (Some(limit), Some(since)) => since.elapsed() >= limit,
+            _ => false,
+        }
+    }
+
+    fn enqueue_as<T, F>(&self, long: bool, work: F) -> Result<(Arc<Call<T>>, u64), Stuck>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
         let call = Arc::new(Call {
             slot: Mutex::new(Slot {
                 result: None,
@@ -292,8 +323,12 @@ impl Guarded {
             done: Condvar::new(),
         });
         let mut state = locked(&self.pool.state);
-        if state.stuck >= self.pool.tuning.threads {
+        let unanswered = self.long_counts(&state);
+        let waiting = state.stuck + if unanswered { state.long } else { 0 };
+        if waiting >= self.pool.tuning.threads || (long && unanswered) {
             // Every thread waits on the directory: no thread is made.
+            // And no long work is begun on a directory that does not
+            // answer: it would hold its thread for the whole outage.
             return Err(Stuck { at_once: true });
         }
         let id = state.next;
@@ -302,6 +337,7 @@ impl Guarded {
         let pool = Arc::clone(&self.pool);
         state.queue.push_back(Job {
             id,
+            long,
             run: Box::new(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     if let Some(before) = pool.before.get() {
@@ -317,6 +353,11 @@ impl Guarded {
                 {
                     let mut state = locked(&pool.state);
                     state.working -= 1;
+                    if long {
+                        state.long -= 1;
+                        // Long work that waited for this place.
+                        pool.work.notify_all();
+                    }
                     slot.returned = true;
                     if slot.abandoned {
                         // The stuck thread has returned: it takes work
@@ -543,6 +584,42 @@ impl Guarded {
         }
     }
 
+    /// Puts a piece of long work in a guarded thread: a tree removed
+    /// or measured, a whole file read (C128(2)). It has no limit of
+    /// time, and so it has a bound of its own: at most the tuning's
+    /// `long` threads ([`LONG_THREADS`]) are in long work, and more of
+    /// it waits its turn, so that the small calls always find a thread.
+    /// While a call has not been answered for the pool's limit, no long
+    /// work is begun (the answer is [`Stuck`] at once), and the threads
+    /// in long work count as waiting on the directory for the rule that
+    /// a call fails at once when every thread waits.
+    pub fn start_long<T, F>(&self, work: F) -> Answer<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let began = Instant::now();
+        match self.enqueue_as(true, work) {
+            Ok((call, id)) => Answer {
+                pool: self.clone(),
+                call: Some(call),
+                id,
+                began,
+            },
+            Err(_) => Answer {
+                pool: self.clone(),
+                call: None,
+                id: 0,
+                began,
+            },
+        }
+    }
+
+    /// How many threads are in long work now.
+    pub fn long_threads(&self) -> usize {
+        locked(&self.pool.state).long
+    }
+
     /// [`Guarded::start`] with this pool's limit.
     pub fn answer<T, F>(&self, work: F) -> Answer<T>
     where
@@ -641,8 +718,15 @@ fn worker(pool: &Arc<Pool>) {
             let mut state = locked(&pool.state);
             loop {
                 let unwanted = std::mem::take(&mut state.unwanted);
-                if let Some(job) = state.queue.pop_front() {
+                // The first job that may run now: long work only while
+                // it has a place (C128(2)).
+                let may_long = state.long < pool.tuning.long;
+                let next = state.queue.iter().position(|job| !job.long || may_long);
+                if let Some(job) = next.and_then(|at| state.queue.remove(at)) {
                     state.working += 1;
+                    if job.long {
+                        state.long += 1;
+                    }
                     break (Some(job), unwanted);
                 }
                 if !unwanted.is_empty() {
@@ -970,11 +1054,11 @@ pub mod files {
     }
 
     /// A piece of long work on the data directory: a tree removed,
-    /// measured or copied. It runs in a guarded thread, so that all the
-    /// work of a Hub on the directory stays within the pool's threads,
-    /// but without the limit of one call: the caller waits until it is
-    /// done. While the directory does not answer, the thread is held;
-    /// when every thread is held, the answer is [`Stuck`] at once.
+    /// measured or copied, a whole file read. It runs in a guarded
+    /// thread without the limit of one call, and the caller waits until
+    /// it is done. It has a bound of its own ([`Guarded::start_long`]):
+    /// at most [`LONG_THREADS`](super::LONG_THREADS) at a time, none
+    /// begun while the directory does not answer.
     ///
     /// It is for work that a later piece of the plan (5.2b2) decides
     /// from the database; new code makes small calls.
@@ -984,7 +1068,7 @@ pub mod files {
         F: FnOnce() -> io::Result<T> + Send + 'static,
     {
         pool()
-            .start(None, work)
+            .start_long(work)
             .await
             .unwrap_or_else(|stuck| Err(stuck.into()))
     }
@@ -1188,6 +1272,7 @@ mod tests {
     fn small(threads: usize) -> Tuning {
         Tuning {
             threads,
+            long: threads.div_ceil(2),
             stuck_after: Duration::from_millis(1500),
             idle_for: Duration::from_secs(30),
         }
@@ -1358,6 +1443,7 @@ mod tests {
             SHORT,
             Tuning {
                 threads: 4,
+                long: 2,
                 stuck_after: Duration::from_secs(30),
                 idle_for: Duration::from_millis(50),
             },
@@ -1687,6 +1773,128 @@ mod tests {
         assert!(until(|| pool.stuck_threads() == 0));
         assert_eq!(wait_for(pool.answer(|| 2)), Ok(2));
         assert_eq!(pool.unanswered_for(), None);
+    }
+
+    #[test]
+    fn long_work_has_a_bound_of_its_own_and_small_calls_still_find_a_thread() {
+        // C128(2): four threads, two of them at most in long work.
+        let pool = Guarded::tuned(SHORT, small(4));
+        let (release, held) = mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        let running = Arc::new(AtomicUsize::new(0));
+        let mut answers = Vec::new();
+        for _ in 0..6 {
+            let held = Arc::clone(&held);
+            let running = Arc::clone(&running);
+            answers.push(pool.start_long(move || {
+                running.fetch_add(1, Ordering::SeqCst);
+                let _ = locked(&held).recv();
+                running.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        assert!(until(|| pool.long_threads() == 2));
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(pool.long_threads(), 2, "the others wait their turn");
+        assert_eq!(running.load(Ordering::SeqCst), 2);
+        // Long work is not a directory that does not answer.
+        assert_eq!(pool.stuck_threads(), 0);
+        assert_eq!(pool.unanswered_for(), None);
+        // The small calls find a thread, each within its limit.
+        for n in 0..8 {
+            assert_eq!(pool.run(SHORT, move || n), Ok(n));
+            assert_eq!(wait_for(pool.answer(move || n)), Ok(n));
+        }
+        // Each piece of long work gets its turn and none is lost.
+        for _ in 0..6 {
+            release.send(()).unwrap();
+        }
+        for answer in answers {
+            assert_eq!(wait_for(answer), Ok(()));
+        }
+        assert_eq!(pool.long_threads(), 0);
+        assert!(pool.most_threads() <= 4);
+    }
+
+    #[test]
+    fn while_a_call_is_unanswered_long_work_counts_and_none_is_begun() {
+        // C128(2): two threads in long work, two in calls that the
+        // directory does not answer. No thread is left: a call is
+        // refused at once, as when every thread is stuck.
+        let pool = Guarded::tuned(SHORT, small(4));
+        let (release, held) = mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        let mut long = Vec::new();
+        for _ in 0..2 {
+            let held = Arc::clone(&held);
+            long.push(pool.start_long(move || {
+                let _ = locked(&held).recv();
+            }));
+        }
+        assert!(until(|| pool.long_threads() == 2));
+        // Without an unanswered call the long work does not count.
+        assert_eq!(pool.run(SHORT, || 1), Ok(1));
+        let (let_go, stuck) = mpsc::channel::<()>();
+        let stuck = Arc::new(Mutex::new(stuck));
+        for _ in 0..2 {
+            let stuck = Arc::clone(&stuck);
+            let pool = pool.clone();
+            std::thread::spawn(move || {
+                let _ = pool.run(SHORT, move || {
+                    let _ = locked(&stuck).recv();
+                });
+            });
+        }
+        assert!(until(|| pool.stuck_threads() == 2));
+        // The limit of one call after the first went unanswered.
+        std::thread::sleep(Duration::from_millis(120));
+        let began = Instant::now();
+        assert_eq!(pool.run(SHORT, || 2), Err(Stuck { at_once: true }));
+        assert_eq!(wait_for(pool.answer(|| 2)), Err(Stuck { at_once: true }));
+        assert_eq!(
+            wait_for(pool.start_long(|| 3)),
+            Err(Stuck { at_once: true })
+        );
+        assert!(began.elapsed() < Duration::from_millis(80));
+        // One stuck thread returns: a small call is taken again, but
+        // long work is still not begun while a call is unanswered.
+        let_go.send(()).unwrap();
+        assert!(until(|| pool.stuck_threads() == 1));
+        assert_eq!(pool.run(SHORT, || 4), Ok(4));
+        // (That answer cleared the unanswered time: the directory
+        // answers again, and long work is begun again.)
+        let_go.send(()).unwrap();
+        assert!(until(|| pool.stuck_threads() == 0));
+        for _ in 0..2 {
+            release.send(()).unwrap();
+        }
+        for answer in long {
+            assert_eq!(wait_for(answer), Ok(()));
+        }
+        assert_eq!(wait_for(pool.start_long(|| 5)), Ok(5));
+    }
+
+    #[test]
+    fn no_long_work_is_begun_while_a_call_is_unanswered() {
+        let pool = Guarded::tuned(SHORT, small(4));
+        let (let_go, stuck) = mpsc::channel::<()>();
+        let theirs = pool.clone();
+        let holder = std::thread::spawn(move || {
+            theirs.run(SHORT, move || {
+                let _ = stuck.recv();
+            })
+        });
+        assert!(until(|| pool.stuck_threads() == 1));
+        std::thread::sleep(Duration::from_millis(120));
+        let ran = Arc::new(AtomicBool::new(false));
+        let theirs = Arc::clone(&ran);
+        let began = Instant::now();
+        let answer = wait_for(pool.start_long(move || theirs.store(true, Ordering::SeqCst)));
+        assert_eq!(answer, Err(Stuck { at_once: true }));
+        assert!(began.elapsed() < Duration::from_millis(80));
+        assert!(!ran.load(Ordering::SeqCst));
+        assert_eq!(pool.long_threads(), 0);
+        let_go.send(()).unwrap();
+        assert_eq!(holder.join().unwrap(), Err(Stuck { at_once: false }));
     }
 
     /// Says in which thread it was dropped.

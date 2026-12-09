@@ -1861,6 +1861,7 @@ mod tests {
             Some(Duration::from_millis(limit_ms)),
             openseat_types::shared::Tuning {
                 threads: 4,
+                long: 2,
                 stuck_after: Duration::from_millis(stuck_after_ms),
                 idle_for: Duration::from_secs(30),
             },
