@@ -159,6 +159,7 @@ mod tests {
         async fn end_event_stored(
             &self,
             _deployment: openseat_types::id::DeploymentId,
+            _kind: &str,
         ) -> StoreResult<bool> {
             Ok(false)
         }

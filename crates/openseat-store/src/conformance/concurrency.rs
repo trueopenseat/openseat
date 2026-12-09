@@ -261,7 +261,7 @@ pub async fn two_deployments_to_one_space<S: Store + Clone + 'static>(store: &S)
         // The event of its end is stored once, whoever writes it and
         // however many at once (stage 5, C130(2)): the deployment is the
         // key, and each writer's event has an id of its own.
-        assert!(!store.end_event_stored(over.id).await.unwrap());
+        assert!(!failure_stored(store, over.id).await);
         // A text that names the deployment is not the key, and neither
         // is an event of another kind or of another space.
         let named = serde_json::json!({ "deployment": over.id.to_string() });
@@ -280,7 +280,7 @@ pub async fn two_deployments_to_one_space<S: Store + Clone + 'static>(store: &S)
             ])
             .await
             .unwrap();
-        assert!(!store.end_event_stored(over.id).await.unwrap());
+        assert!(!failure_stored(store, over.id).await);
         let mut writers = Vec::new();
         for n in 0..WRITERS {
             let store = store.clone();
@@ -301,13 +301,21 @@ pub async fn two_deployments_to_one_space<S: Store + Clone + 'static>(store: &S)
             }
         }
         assert_eq!(stored.len(), 1, "exactly one event of the end is stored");
-        assert!(store.end_event_stored(over.id).await.unwrap());
+        assert!(failure_stored(store, over.id).await);
         // It is stored under its own id, with the space of the row.
         let newest = store.list_events(Some(sales.id), None, 1).await.unwrap();
         assert_eq!(newest[0].id, stored[0].id);
         assert_eq!(newest[0].detail, stored[0].detail);
-        // An end that an ordinary writer stored counts as well.
+        // The kind is part of the key: an end of another kind is
+        // another event, and is stored once as well.
         let late = Event::new("deployment.succeeded", T0).detail(named);
+        assert!(
+            !store
+                .end_event_stored(over.id, "deployment.succeeded")
+                .await
+                .unwrap()
+        );
+        assert!(store.insert_end_event(over.id, &late).await.unwrap());
         assert!(!store.insert_end_event(over.id, &late).await.unwrap());
     }
     // A deployment that has no row gets no event.
@@ -315,7 +323,15 @@ pub async fn two_deployments_to_one_space<S: Store + Clone + 'static>(store: &S)
     let event = Event::new("deployment.failed", T0)
         .detail(serde_json::json!({ "deployment": nobody.to_string() }));
     assert!(!store.insert_end_event(nobody, &event).await.unwrap());
-    assert!(!store.end_event_stored(nobody).await.unwrap());
+    assert!(!failure_stored(store, nobody).await);
+}
+
+/// Whether the event `deployment.failed` of the deployment is stored.
+async fn failure_stored<S: Store>(store: &S, deployment: DeploymentId) -> bool {
+    store
+        .end_event_stored(deployment, "deployment.failed")
+        .await
+        .unwrap()
 }
 
 /// Many callers present one code at once. Exactly one gets it.

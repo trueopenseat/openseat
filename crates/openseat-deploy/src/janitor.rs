@@ -138,8 +138,8 @@ pub struct OwnBeats {
 }
 
 impl OwnBeats {
-    /// A heartbeat sent at `at` was written. It follows the one before
-    /// when it was sent at most [`LONGEST_GAP`] after it; else the row
+    /// A heartbeat was written at `at`. It follows the one before
+    /// when it was written at most [`LONGEST_GAP`] after it; else the row
     /// begins again with this one.
     pub fn written(&mut self, at: Duration) {
         self.row = Some(match self.row {
@@ -181,7 +181,7 @@ impl OwnBeats {
     /// Whether the heartbeats cover `node_timeout` at the time `now`:
     /// the row spans `node_timeout` from its first heartbeat to its
     /// last, has [`FEWEST_BEATS`] at least, and its last heartbeat was
-    /// sent at most [`LONGEST_GAP`] ago. The span is asked, not the
+    /// written at most [`LONGEST_GAP`] ago. The span is asked, not the
     /// count: six heartbeats five seconds apart span twenty-five
     /// seconds.
     pub fn cover(&self, now: Duration, node_timeout: Duration) -> bool {

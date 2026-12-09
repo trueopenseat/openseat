@@ -10349,15 +10349,14 @@ unchanged.
   again is logged at `info` (`OwnBeats::answered`).
 - The event of an end sorts where it is written (C130(2)). Its id is of
   the time it is written. The key that keeps it single is the
-  deployment: `EventRepo::insert_end_event` stores the event unless an
-  event `deployment.succeeded`, `deployment.failed` or
-  `deployment.cancelled` of the deployment's space names the deployment
-  in its detail, and answers whether it stored it;
-  `EventRepo::end_event_stored` asks the same. On PostgreSQL the
+  deployment and the event's kind: `EventRepo::insert_end_event` stores
+  the event unless an event of that kind of the deployment's space
+  names the deployment in its detail, and answers whether it stored
+  it; `EventRepo::end_event_stored` asks the same. On PostgreSQL the
   deployment's row is locked first (kind O), so of two writers at once
   the second sees the first's event. No migration: the key is read from
-  what the tables hold. An end that an ordinary writer or an earlier
-  build stored counts as well. `EventId::of_end` and `EventId::next`
+  what the tables hold. An event of that kind that an ordinary writer
+  or an earlier build stored counts as well. `EventId::of_end` and `EventId::next`
   are removed.
 - One writer for the log and the failed try as well (C130(3)).
   `Deployer::write_end` and the two paths that end a row themselves go

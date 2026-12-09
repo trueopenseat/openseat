@@ -1279,25 +1279,27 @@ pub trait EventRepo: Send + Sync {
     /// unless such an event is stored already (stage 5, C130(2)).
     /// Whether it was stored now.
     ///
-    /// The key is the deployment, not the event's id: an event of the
-    /// deployment's space whose kind is `deployment.succeeded`,
-    /// `deployment.failed` or `deployment.cancelled` and whose detail
-    /// names the deployment is an end that is stored, whoever wrote it
-    /// and under whatever id. Of two calls at once, on one node or two,
-    /// one stores its event and the other answers `false`. The event is
-    /// stored with the space of the deployment's row. A deployment that
-    /// has no row gets no event: `false`.
+    /// The key is the deployment and the event's kind, not the event's
+    /// id: an event of the deployment's space that has the kind of
+    /// `event` and whose detail names the deployment is that end,
+    /// stored, whoever wrote it and under whatever id. Of two calls at
+    /// once, on one node or two, one stores its event and the other
+    /// answers `false`. The event is stored with the space of the
+    /// deployment's row. A deployment that has no row gets no event:
+    /// `false`.
     fn insert_end_event(
         &self,
         deployment: DeploymentId,
         event: &Event,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
 
-    /// Whether an event that says the deployment ended is stored: what
-    /// [`EventRepo::insert_end_event`] asks before it stores one.
+    /// Whether an event of the kind `kind` that says the deployment
+    /// ended is stored: what [`EventRepo::insert_end_event`] asks
+    /// before it stores one.
     fn end_event_stored(
         &self,
         deployment: DeploymentId,
+        kind: &str,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
 }
 

@@ -25,8 +25,7 @@ const INSERT_END_EVENT: &str = "INSERT INTO events (id, created_at, space_id, ac
     SELECT $1, $2, d.space_id, $3, $4, $5, $6, $7 FROM deployments d
     WHERE d.id = $8 AND NOT EXISTS (
         SELECT 1 FROM events e WHERE e.space_id = d.space_id
-            AND e.kind IN ('deployment.succeeded', 'deployment.failed', 'deployment.cancelled')
-            AND e.detail LIKE $9)
+            AND e.kind = $4 AND e.detail LIKE $9)
     ON CONFLICT (id) DO NOTHING";
 
 fn event_from(row: &PgRow) -> StoreResult<Event> {
@@ -140,19 +139,18 @@ impl EventRepo for PgStore {
         })
     }
 
-    async fn end_event_stored(&self, deployment: DeploymentId) -> StoreResult<bool> {
+    async fn end_event_stored(&self, deployment: DeploymentId, kind: &str) -> StoreResult<bool> {
         let found = self
             .fetch_list(
                 sql(
                     "SELECT 1 AS found FROM deployments d JOIN events e ON e.space_id = d.space_id
                      WHERE d.id = $1
-                        AND e.kind IN ('deployment.succeeded', 'deployment.failed',
-                            'deployment.cancelled')
-                        AND e.detail LIKE $2
+                        AND e.kind = $3 AND e.detail LIKE $2
                      LIMIT 1",
                 )
                 .bind(deployment.to_string())
-                .bind(crate::events::end_of(deployment)),
+                .bind(crate::events::end_of(deployment))
+                .bind(kind.to_owned()),
                 |_| Ok(()),
             )
             .await?;

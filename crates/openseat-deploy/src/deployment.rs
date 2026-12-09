@@ -2786,12 +2786,14 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(true)
     }
 
-    /// Whether an event that says the deployment `row` ended is stored
-    /// (stage 5, C125(2), C130(2)): the fact that every node reads. The
-    /// deployment is the key, not the event's id: any event of an end
+    /// Whether the event that says the deployment `row` ended, as the
+    /// row says it ended, is stored (stage 5, C125(2), C130(2)): the
+    /// fact that every node reads. The deployment and the kind of the
+    /// event are the key, not the event's id: any event of that kind
     /// that names the deployment counts, whoever stored it.
     async fn end_event_stored(&self, row: &Deployment) -> Result<bool> {
-        Ok(self.inner.store.end_event_stored(row.id).await?)
+        let kind = format!("deployment.{}", row.state.as_str());
+        Ok(self.inner.store.end_event_stored(row.id, &kind).await?)
     }
 
     /// Stores the event that says the deployment `row` ended, unless
