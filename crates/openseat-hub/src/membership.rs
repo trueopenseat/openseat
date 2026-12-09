@@ -706,7 +706,10 @@ impl Membership {
         )
         .await
         .map_err(|refusal| refusal.text())?;
-        let fingerprints = recorded_fingerprints(store, config, &facts.platform, hold.id()).await;
+        // Through the member's own handle: on PostgreSQL the handle the
+        // store was opened with writes nothing but a join once a member
+        // is held, and the write would be refused (the store's fence).
+        let fingerprints = recorded_fingerprints(&hold, config, &facts.platform).await;
         facts.lock.note(Some(hold.id()));
         // A Hub whose store is closed has stopped: a Hub built after it
         // in this process may take the lock over.
@@ -1603,16 +1606,15 @@ async fn own_fingerprints(
 }
 
 /// What this node records for the likeness of §6, after its join: what
-/// [`own_fingerprints`] finds, written into the member's row. A node
-/// whose keys or data directory cannot be read records nothing, and
-/// says so: the start itself refuses such a node (C121(1)), and a
-/// member that records nothing is not compared with the others
-/// (C136(2)).
+/// [`own_fingerprints`] finds, written into the member's row through the
+/// member's own handle. A node whose keys or data directory cannot be
+/// read records nothing, and says so: the start itself refuses such a
+/// node (C121(1)), and a member that records nothing is not compared
+/// with the others (C136(2)).
 async fn recorded_fingerprints(
-    store: &HubStore,
+    hold: &MemberHold,
     config: &HubConfig,
     platform: &str,
-    id: &NodeId,
 ) -> BTreeMap<String, String> {
     let found = match own_fingerprints(config, platform).await {
         Ok(found) => found,
@@ -1623,7 +1625,13 @@ async fn recorded_fingerprints(
             return BTreeMap::new();
         }
     };
-    match store.record_member_fingerprints(id, &found).await {
+    // The hold's own handle, never the one the store was opened with:
+    // on PostgreSQL that one writes nothing but a join.
+    match hold
+        .store()
+        .record_member_fingerprints(hold.id(), &found)
+        .await
+    {
         Ok(true) => found,
         Ok(false) => {
             tracing::warn!(
