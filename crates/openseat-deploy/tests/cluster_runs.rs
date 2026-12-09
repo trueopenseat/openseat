@@ -475,6 +475,42 @@ async fn a_run_that_names_another_member_is_not_written_by_its_old_task() {
         0,
         "nothing of the run is removed"
     );
+
+    // [5.2d1b, C124(4)] The tree that the old task had stored, and whose
+    // record was refused, is kept while the run is not over: its holder
+    // may still record an output. Once the run is over the sweep of the
+    // space's outputs removes it, as any tree that no record names.
+    let tree = hub
+        .layout
+        .output(space.id, run.id.to_string().parse().unwrap());
+    assert!(tree.exists(), "the tree was stored before its record");
+    // The housekeeping works under a lease, which a member holds.
+    join_member_as(&hub.store.inner, "node-1b", "node-1", true).await;
+    hub.deployer.set_member("node-1b");
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert!(report.errors.is_empty() && !report.stopped, "{report:?}");
+    assert!(tree.exists(), "the run is not over");
+    let mut over = moved.clone();
+    over.state = RunState::Lost;
+    over.reason = Some(ErrorCode::RunLost);
+    over.finished_at = Some(hub.now());
+    hub.store
+        .inner
+        .update_run(&over, RunState::Running)
+        .await
+        .unwrap();
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert!(report.errors.is_empty() && !report.stopped, "{report:?}");
+    assert!(!tree.exists(), "no record names it and its run is over");
+    assert_eq!(
+        hub.store
+            .current_output(space.id, "")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        first.id
+    );
 }
 
 /// [5.2d1b, C129(1)] The task of an earlier member that is writing a
