@@ -350,14 +350,24 @@ that the trial is not tried, and why.
 
 ## Nodes must be alike
 
-Each member records a fingerprint of each item below: a hash of the
-value, and for a key a hash of the key with a fixed label. A
-fingerprint shows nothing of a key. The keys are read after the join,
-so a start whose keys cannot be read joins, ends what the earlier
-member left, and is refused by the start itself; such a node records
-no fingerprints. A joining node compares its fingerprints with those
-of the active member that has been a member longest among those that
-record fingerprints. A member of a release before this piece recorded
+Each member records a fingerprint of each item below: for a key a
+hash of the key with a fixed label, and for any other value a keyed
+hash of the value under the cluster's secret key, so that a secret
+written inline in the configuration cannot be guessed from the
+members' rows. A fingerprint shows nothing of a key or of a value. The
+keys are read after the join, so a start whose keys cannot be read
+joins, ends what the earlier member left, and is refused by the start
+itself; such a node records no fingerprints. A write of the
+fingerprints that the database does not take is tried again for as long
+as a join waits for a database that does not answer; then the start is
+refused with
+[`storage.database_unavailable`](./troubleshooting.md#storagedatabase_unavailable)
+and the cause. A joining node compares its fingerprints with those of
+the active member that has been a member longest among those that
+record fingerprints. That member is the reference; when it ends, the
+next oldest active member that records fingerprints becomes the
+reference, without a line in the log, and a node that was compared may
+then be the reference. A member of a release before this piece recorded
 none: it is not compared, and the log and `openseat admin nodes` say
 so. The first node has none to compare with, and its values become the
 cluster's; two nodes that join while no member is active are both
@@ -386,7 +396,8 @@ cluster, and `GET /api/v1/admin/nodes` lists them in `differences`. A
 node with an extra R version still joins. `openseat check` shows the
 same: which node's values are the cluster's, what each other member
 differs in, and what this host's own configuration differs in. It
-reads the keys of this host and makes none.
+reads the keys of this host and makes none; a Hub that starts makes
+them where they are absent.
 
 The key that seals new secrets is compared by its id and its value. A
 node whose newest key differs from the cluster's missed a key rotation

@@ -10774,3 +10774,33 @@ The round answers decision C136 of the specification (the review
   method (a conformance case); `tests/cluster_members.rs` on
   PostgreSQL: a node that differs in an enforced item stays `joining`,
   and a node with an extra R version joins.
+
+### Stage 5, piece 5.2b3, the second fix round: what the review of the first fix round found (C142)
+
+The round answers decision C142 of the specification (the review
+`review-52b3-fix.md`) and messages 0034, 0036 and 0039 of the board.
+
+- **A node records its fingerprints through its own handle** (C142(1)):
+  on PostgreSQL the handle the store was opened with writes nothing but
+  a join once a member is held, so the write was refused and no node
+  recorded its fingerprints. `recorded_fingerprints` takes the member's
+  hold, and the store's guard-first test calls the method.
+- **A write that the store does not take refuses the start** (C142(2)):
+  it is asked again each second for as long as a join waits for a
+  database that does not answer (five seconds), and then the start is
+  refused with `storage.database_unavailable` and the cause. A node
+  whose keys cannot be read still records nothing and says so. The
+  member's row is ended again before the refusal, as far as the store
+  answers.
+- **The fingerprint of a value that is not a key is keyed** (C142(3)):
+  a keyed hash (HMAC-SHA256) of the item's name and the value under the
+  key that seals new secrets (`Keys::likeness_of`), so that a secret
+  written inline in the configuration cannot be guessed from the
+  members' rows. Two nodes with other keys now differ in every item
+  that must be equal; before, they differed in the keys alone.
+- **Low points of the review** (C142(4)): the comments of `check` say
+  that it is `check` that makes no keys, while a Hub that starts makes
+  them where they are absent; `docs/cluster.md` says that the reference
+  changes when it ends.
+- Tests: unit tests of the keyed fingerprint, of the retry and the
+  refusal, and of the likeness with other keys.

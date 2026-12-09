@@ -1395,7 +1395,12 @@ async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems:
 /// longest among those that record fingerprints. Every other member is
 /// compared with it, and this host's own configuration is compared with
 /// it too. A member that records no fingerprints is said not to be
-/// compared. Nothing is created here: the keys are read, not made.
+/// compared. `check` creates nothing: it reads the keys and makes none.
+/// A Hub that starts is not the same: it reads the keys with
+/// `load_or_create`, which makes them where they are absent, so the first
+/// start of a host without keys records the fingerprints of keys it has
+/// just made, and `check` on that host says that it cannot read them
+/// (C142(4)).
 async fn check_likeness(
     out: &mut String,
     config: &HubConfig,
@@ -1485,7 +1490,8 @@ async fn check_likeness(
 }
 
 /// The fingerprints of this host's own configuration, for the likeness
-/// of §6. The keys are read, never made: `check` creates nothing.
+/// of §6. `check` reads the keys and makes none; a Hub that starts
+/// makes them where they are absent.
 async fn own_fingerprints(
     config: &HubConfig,
 ) -> Result<std::collections::BTreeMap<String, String>, String> {
