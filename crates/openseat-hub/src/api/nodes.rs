@@ -70,25 +70,39 @@ pub fn listed(
                 .unwrap_or_default();
             (member, beat, published)
         })
-        .map(|(member, beat, published)| NodeStatus {
-            this: this == Some(member.id.as_str()),
-            heartbeat_age_ms: beat
-                .map(|beat| u64::try_from(now.saturating_sub(beat.beat_at)).unwrap_or(0)),
-            storage: match published.storage {
-                PublishedStorage::Answers => Some(NodeStorage::Answers),
-                PublishedStorage::Stuck => Some(NodeStorage::Stuck),
-                PublishedStorage::Unknown => None,
-            },
-            warnings: published.warnings,
-            id: member.id.as_str().to_owned(),
-            name: member.name,
-            state: state_of(member.state),
-            release: member.release.text,
-            platform: member.platform,
-            pid: member.host.pid,
-            started_at: Timestamp::from_millis(member.created_at),
-            ended_at: member.ended_at.map(Timestamp::from_millis),
-            ended: member.ended_why.map(ended_of),
+        .map(|(member, beat, published)| {
+            // What the node published of its instances (piece 5.2c2).
+            let instances = beat
+                .as_ref()
+                .and_then(|beat| beat.published.as_deref())
+                .map(|text| {
+                    Published::read(Some(text))
+                        .spaces
+                        .iter()
+                        .flat_map(|space| space.versions.iter())
+                        .fold(0_u32, |sum, (_, count)| sum.saturating_add(*count))
+                });
+            NodeStatus {
+                this: this == Some(member.id.as_str()),
+                heartbeat_age_ms: beat
+                    .map(|beat| u64::try_from(now.saturating_sub(beat.beat_at)).unwrap_or(0)),
+                storage: match published.storage {
+                    PublishedStorage::Answers => Some(NodeStorage::Answers),
+                    PublishedStorage::Stuck => Some(NodeStorage::Stuck),
+                    PublishedStorage::Unknown => None,
+                },
+                warnings: published.warnings,
+                id: member.id.as_str().to_owned(),
+                name: member.name,
+                state: state_of(member.state),
+                release: member.release.text,
+                platform: member.platform,
+                pid: member.host.pid,
+                started_at: Timestamp::from_millis(member.created_at),
+                ended_at: member.ended_at.map(Timestamp::from_millis),
+                ended: member.ended_why.map(ended_of),
+                instances,
+            }
         })
         .collect()
 }

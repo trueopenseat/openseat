@@ -4,7 +4,7 @@ use super::changes::Change;
 use super::runs::RunState;
 use super::{Method, QueryBuilder, Route, SpaceRole, Timestamp, path};
 use crate::error::{Error, ErrorCode};
-use crate::id::{RunId, SpaceId, SpaceName, UserId};
+use crate::id::{RunId, SpaceId, SpaceName, UserId, VersionId};
 use crate::project::Visibility;
 use crate::settings::{SpaceSettings, check_env_name};
 use serde::{Deserialize, Serialize};
@@ -223,6 +223,38 @@ pub struct Space {
     /// that has none, and for every other viewer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_uid: Option<u32>,
+    /// What the nodes of the cluster publish of the space (stage 5,
+    /// piece 5.2c2): per node, the instances it runs of each version, its
+    /// free slots, whether it can start more, and the versions it cannot
+    /// start. Empty for a Hub that is not a member of a cluster, and for
+    /// a space no node says anything of.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<SpaceNode>,
+}
+
+/// What one node of the cluster publishes of a space (stage 5, piece
+/// 5.2c2). It is a few seconds old, and is not exact.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceNode {
+    /// The node's name.
+    pub node: String,
+    /// The versions the node runs instances of, with how many of each.
+    pub versions: Vec<SpaceNodeVersion>,
+    /// The free slots of its ready instances that take new work.
+    pub free_slots: u32,
+    /// Whether the node can still start an instance within its host
+    /// limits.
+    pub can_start: bool,
+    /// The versions the node cannot start.
+    pub unavailable: Vec<VersionId>,
+}
+
+/// The instances one node runs of one version of a space (stage 5, piece
+/// 5.2c2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceNodeVersion {
+    pub version_id: VersionId,
+    pub instances: u32,
 }
 
 /// The detail of a space's state.

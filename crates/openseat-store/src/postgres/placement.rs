@@ -476,6 +476,19 @@ async fn release_in(
     Ok(End::Commit(()))
 }
 
+async fn unbind_in(tx: &mut Tx<'_>, node: &str, space: &str, user: &str) -> TxResult<End<bool>> {
+    tx.guard_placement(space).await?;
+    let removed = tx
+        .execute(sql(UNBIND).bind(space).bind(user).bind(node))
+        .await?
+        > 0;
+    if !removed {
+        return Ok(End::Rollback(false));
+    }
+    tx.execute(sql(BUMP).bind(space)).await?;
+    Ok(End::Commit(true))
+}
+
 async fn shrink_in(
     tx: &mut Tx<'_>,
     node: &str,
@@ -613,6 +626,14 @@ impl PlacementRepo for PgStore {
         let user = user.map(|user| user.to_string());
         with_retry!(self, "release_place", |tx| {
             release_in(tx, node.as_str(), &space, &version, wanted, user.as_deref()).await
+        })
+    }
+
+    async fn unbind_user(&self, node: &NodeId, space: SpaceId, user: UserId) -> StoreResult<bool> {
+        self.writes_for(node)?;
+        let (space, user) = (space.to_string(), user.to_string());
+        with_retry!(self, "unbind_user", |tx| {
+            unbind_in(tx, node.as_str(), &space, &user).await
         })
     }
 

@@ -82,7 +82,7 @@ use openseat_telemetry::Metrics;
 use openseat_types::api::ErrorBody;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::event::{Event, EventSink};
-use openseat_types::id::{ChangeId, DeploymentId, SpaceId, UserId};
+use openseat_types::id::{ChangeId, DeploymentId, SpaceId, UserId, VersionId};
 use openseat_types::paths::Layout;
 use openseat_types::settings::SpaceSettings;
 use std::collections::{BTreeMap, HashMap};
@@ -235,6 +235,10 @@ pub(crate) struct Inner<S> {
     pub(crate) state_changes: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// The moves this process drives (stage 4, C57).
     pub(crate) moves: moving::Moves,
+    /// The versions this node cannot start (stage 5, piece 5.2c2), each
+    /// with the space whose active version it is: what the node publishes
+    /// as unavailable, until it finds that it can start one.
+    pub(crate) unavailable: Mutex<BTreeMap<VersionId, SpaceId>>,
 }
 
 /// What a Hub answers when a first deployment's project file asks for a
@@ -432,6 +436,7 @@ impl<S: Store + 'static> Deployer<S> {
                 rebuilds: rebuild::Rebuilds::default(),
                 state_changes: Mutex::new(HashMap::new()),
                 moves: moving::Moves::default(),
+                unavailable: Mutex::new(BTreeMap::new()),
             }),
         }
     }
@@ -668,19 +673,13 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(spec)
     }
 
-    /// The space's `wanted` number. Its row is read and, when it has
-    /// none, made with a minimum of 0: nothing here writes a minimum of a
-    /// row that exists (C126(1), C139(1)); the writes that change a spec
-    /// do that from piece 5.2c2 on.
+    /// The space's `wanted` number. Its row is made with a minimum of 0
+    /// when it has none, and one that is there is left as it is, whatever
+    /// its minimum: nothing here writes the minimum of a row another node
+    /// may have made in the meantime (C126(1), C139(1), C143(3)). The
+    /// writes that change a spec write the minimum, from piece 5.2c2 on.
     pub(crate) async fn wanted_number(&self, space: SpaceId) -> Result<i64> {
-        let store = &self.inner.store;
-        if let Some(row) = store.placement_of(space).await? {
-            return Ok(row.wanted);
-        }
-        // No row: declaring a number the row cannot have makes it, with a
-        // minimum of 0, and answers its own. A row made by another node
-        // in the meantime is not written to: its number is the answer.
-        Ok(store.declare_place(space, 0, 0).await?)
+        Ok(self.inner.store.make_place(space).await?)
     }
 
     /// What the database says the space should run: its active version
@@ -711,19 +710,169 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// Gives the dispatcher the spec the database says the space should
-    /// run, built again: the number a place was claimed with moved on, or
-    /// the node has no spec of the space (stage 5, C126(6), C131). A spec
-    /// of the hash the space already has only replaces its settings.
-    /// Nothing is done for a space that has no spec, or when it cannot be
-    /// read; the next poll asks again.
-    pub async fn respec(&self, space: SpaceId) {
-        if let Ok(Some(spec)) = self.wanted_spec(space).await {
-            drop(
-                self.inner
-                    .dispatcher
-                    .set_spec(space, spec, openseat_dispatch::Gate::ReadyFirst),
-            );
+    /// run, built again: the number a place was claimed with moved on, the
+    /// node has no spec of the space (stage 5, C126(6), C131), or the
+    /// space's number moved and this node has instances of it (piece
+    /// 5.2c2). A spec of the hash the space already has only replaces its
+    /// settings, and the node's place is moved to the new number.
+    ///
+    /// A node that lacks what the space's active version needs keeps the
+    /// instances it runs (§6): it records the event
+    /// `node.version_unavailable` and publishes the version among those
+    /// it cannot start, until it finds that it can.
+    ///
+    /// Nothing is done for a space that has no spec, or when the database
+    /// does not answer; the next poll asks again.
+    pub async fn converge(&self, space: SpaceId) {
+        let Ok(space_row) = self.space(space).await else {
+            return;
+        };
+        let Some(version_id) = space_row.active_version_id else {
+            return;
+        };
+        let version = match self.inner.store.version(version_id).await {
+            Ok(Some(version)) => version,
+            _ => return,
+        };
+        // A job has no instances: nothing for the dispatcher to want.
+        if version.plan.is_job() {
+            return;
         }
+        match self.lacks(&version).await {
+            Ok(None) => {
+                locked(&self.inner.unavailable).remove(&version.id);
+                if let Ok(Some(spec)) = self.wanted_spec(space).await {
+                    drop(self.inner.dispatcher.set_spec(
+                        space,
+                        spec,
+                        openseat_dispatch::Gate::ReadyFirst,
+                    ));
+                }
+            }
+            Ok(Some(lacks)) => {
+                // Once for each version the node finds it cannot start.
+                let first = locked(&self.inner.unavailable)
+                    .insert(version.id, space)
+                    .is_none();
+                if first {
+                    self.event(
+                        "node.version_unavailable",
+                        space,
+                        None,
+                        None,
+                        serde_json::json!({
+                            "version_id": version.id,
+                            "version": version.number,
+                            "lacks": lacks,
+                        }),
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::debug!(%space, "what the space's version needs cannot be read now: {e}");
+            }
+        }
+    }
+
+    /// What this node lacks of what `version` needs to start here, as
+    /// the event `node.version_unavailable` says it; `None` when the
+    /// node can start it (§6: "A node that lacks what a version needs
+    /// reports `node.version_unavailable` for it").
+    async fn lacks(&self, version: &Version) -> Result<Option<&'static str>> {
+        let inner = &self.inner;
+        let Some(backend) = version.backend.as_deref() else {
+            return Ok(Some("backend"));
+        };
+        if inner.backends.get(backend).is_none() {
+            return Ok(Some("backend"));
+        }
+        if let Some(image) = version.image_id.as_deref()
+            && inner
+                .backends
+                .images_absent(backend)
+                .iter()
+                .any(|id| id == image)
+        {
+            return Ok(Some("image"));
+        }
+        let Some(environment_id) = version.environment_id else {
+            return Ok(Some("environment"));
+        };
+        let Some(environment) = inner.store.environment(environment_id).await? else {
+            return Ok(Some("environment"));
+        };
+        if inner.backends.platform_changed(&environment.key).await? == Some(true)
+            || !inner.layout.environment(&environment.key).is_dir()
+        {
+            return Ok(Some("environment"));
+        }
+        if let Some(path) = version
+            .interpreter_path
+            .as_deref()
+            .filter(|path| !path.is_empty())
+            && !std::path::Path::new(path).exists()
+        {
+            return Ok(Some("interpreter"));
+        }
+        Ok(None)
+    }
+
+    /// The versions this node cannot start: what it publishes with each
+    /// heartbeat (stage 5, piece 5.2c2).
+    pub fn unavailable_versions(&self) -> Vec<VersionId> {
+        locked(&self.inner.unavailable).keys().copied().collect()
+    }
+
+    /// One look at the `wanted` numbers of the spaces this node has
+    /// instances of (stage 5, piece 5.2c2): they are read in one
+    /// statement, and each space whose number is not the one of this
+    /// node's spec is converged. Nothing is asked where places are not
+    /// asked for.
+    pub async fn converge_once(&self) {
+        if !self
+            .inner
+            .numbering
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let spaces = self.inner.dispatcher.numbered_spaces();
+        if spaces.is_empty() {
+            return;
+        }
+        let ids: Vec<SpaceId> = spaces.iter().map(|(space, _)| *space).collect();
+        let rows = match self.inner.store.wanted_of(&ids).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::debug!("the wanted numbers cannot be read now: {e}");
+                return;
+            }
+        };
+        for (space, wanted) in &spaces {
+            let stored = rows
+                .iter()
+                .find(|(id, _)| id == space)
+                .map_or(*wanted, |(_, number)| *number);
+            if stored != *wanted {
+                self.converge(*space).await;
+            }
+        }
+    }
+
+    /// Starts the task that reads the `wanted` numbers of the spaces
+    /// this node has instances of every `every` (stage 5, piece 5.2c2).
+    /// It ends with the dispatcher.
+    pub fn start_converging(&self, every: std::time::Duration) {
+        let deployer = self.clone();
+        tokio::spawn(async move {
+            loop {
+                deployer.inner.clock.sleep(every).await;
+                if deployer.inner.dispatcher.is_shut_down() {
+                    return;
+                }
+                deployer.converge_once().await;
+            }
+        });
     }
 
     /// Makes the dispatcher want what the database says, after something

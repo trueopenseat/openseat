@@ -441,6 +441,26 @@ impl PlacementRepo for SqliteStore {
         tx.commit().await.map_err(map_error)
     }
 
+    async fn unbind_user(&self, node: &NodeId, space: SpaceId, user: UserId) -> StoreResult<bool> {
+        let space = space.to_string();
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let removed = execute(
+            q(UNBIND)
+                .bind(space.clone())
+                .bind(user.to_string())
+                .bind(node.as_str().to_owned()),
+            &mut *tx,
+        )
+        .await?
+            > 0;
+        if !removed {
+            return Ok(false);
+        }
+        bump(&mut tx, &space).await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(true)
+    }
+
     async fn shrink_place(
         &self,
         node: &NodeId,

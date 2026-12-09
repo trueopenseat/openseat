@@ -43,10 +43,12 @@
 
 use crate::membership::{BEAT_EVERY, Membership, Refusal};
 use crate::mounts::{self, MountFacts};
+use openseat_dispatch::SpacePublished;
 use openseat_store::model::{Beat, Member, MemberState, Millis, NodeId};
 use openseat_store::repo::MemberRepo;
 use openseat_store::{DatabaseKind, HubStore, lease_clock};
 use openseat_types::ErrorCode;
+use openseat_types::id::VersionId;
 use openseat_types::paths::Layout;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -64,6 +66,8 @@ pub use openseat_types::shared::{
 /// How many heartbeats old a published value may be before readers
 /// ignore it.
 pub const PUBLISHED_FOR_BEATS: u32 = 3;
+/// The most a published value may weigh, in bytes (piece 5.2c2).
+pub const PUBLISHED_MAX_BYTES: usize = 256 * 1024;
 /// After how long without a witness a joining node says that no member
 /// has seen it.
 pub const NOT_SEEN_AFTER: Duration = Duration::from_secs(15);
@@ -206,6 +210,19 @@ pub struct Published {
     /// What the node warns about: shown by `openseat admin nodes`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// What the node publishes of the spaces it has instances of (piece
+    /// 5.2c2): the instances counted per version, and the free slots. It
+    /// is used for `spare_slots` and for display, and by nothing that
+    /// must be exact.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spaces: Vec<SpacePublished>,
+    /// Whether the node can still start instances within its host
+    /// limits.
+    #[serde(default)]
+    pub can_start: bool,
+    /// The versions the node cannot start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable: Vec<VersionId>,
 }
 
 /// The state of a member's data directory, as it publishes it.
@@ -228,8 +245,21 @@ impl Published {
             .unwrap_or_default()
     }
 
+    /// The published value as it is stored with a heartbeat: at most
+    /// 256 KB. A node with more to say leaves its spaces out; what it can
+    /// start and what it cannot start stay.
     pub fn text(&self) -> String {
-        serde_json::to_string(self).unwrap_or_else(|_| "{}".to_owned())
+        let write = |published: &Published| {
+            serde_json::to_string(published).unwrap_or_else(|_| "{}".to_owned())
+        };
+        let text = write(self);
+        if text.len() <= PUBLISHED_MAX_BYTES {
+            return text;
+        }
+        write(&Published {
+            spaces: Vec::new(),
+            ..self.clone()
+        })
     }
 }
 
@@ -808,6 +838,7 @@ impl Shared {
                 StorageState::Stuck => PublishedStorage::Stuck,
             },
             warnings: self.warnings(),
+            ..Published::default()
         }
     }
 
@@ -1808,19 +1839,21 @@ mod tests {
         let published = Published {
             storage: PublishedStorage::Stuck,
             warnings: vec!["slow".into()],
+            ..Published::default()
         };
         assert_eq!(
             published.text(),
-            r#"{"storage":"stuck","warnings":["slow"]}"#
+            r#"{"storage":"stuck","warnings":["slow"],"can_start":false}"#
         );
         assert_eq!(Published::read(Some(&published.text())), published);
         // Fields of a later release are ignored; absent ones are default.
-        let later = r#"{"storage":"answers","spaces":["a"],"can_start":true}"#;
+        let later = r#"{"storage":"answers","later_field":1,"can_start":true}"#;
         assert_eq!(
             Published::read(Some(later)),
             Published {
                 storage: PublishedStorage::Answers,
-                warnings: Vec::new()
+                can_start: true,
+                ..Published::default()
             }
         );
         assert_eq!(Published::read(Some("{}")), Published::default());
@@ -1829,6 +1862,41 @@ mod tests {
             Published::read(Some(r#"{"storage":"later-state"}"#)).storage,
             PublishedStorage::Unknown
         );
+    }
+
+    #[test]
+    fn a_published_value_of_more_than_256_kb_leaves_its_spaces_out() {
+        use openseat_types::id::SpaceId;
+        let space = SpaceId::new();
+        let version = VersionId::new();
+        let spaces = |n: usize| {
+            (0..n)
+                .map(|_| SpacePublished {
+                    space,
+                    versions: vec![(version, 1)],
+                    free_slots: 0,
+                })
+                .collect::<Vec<_>>()
+        };
+        let big = Published {
+            spaces: spaces(8_000),
+            can_start: true,
+            unavailable: vec![version],
+            ..Published::default()
+        };
+        assert!(serde_json::to_string(&big).unwrap().len() > PUBLISHED_MAX_BYTES);
+        let text = big.text();
+        assert!(text.len() <= PUBLISHED_MAX_BYTES, "{} bytes", text.len());
+        let read = Published::read(Some(&text));
+        assert!(read.spaces.is_empty());
+        assert!(read.can_start);
+        assert_eq!(read.unavailable, vec![version]);
+        // A value that fits is kept whole.
+        let small = Published {
+            spaces: spaces(2),
+            ..Published::default()
+        };
+        assert_eq!(Published::read(Some(&small.text())), small);
     }
 
     fn nfs(point: &str, options: &str) -> MountFacts {

@@ -18,7 +18,7 @@ use crate::instance::Role;
 use crate::space::{Ctx, Effect, Shared, SpaceCore};
 use openseat_types::api::instances::InstanceState;
 use openseat_types::error::{Error, ErrorCode, Result};
-use openseat_types::id::{InstanceId, SpaceId, VersionId};
+use openseat_types::id::{InstanceId, SpaceId, UserId, VersionId};
 use openseat_types::ports::{ClaimReason, Claimed, PlaceLimits, Placement, RunningPlaces};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -40,6 +40,10 @@ const PAUSE_MS: u64 = 2_000;
 const SHRINK_AGAIN_MS: u64 = 60_000;
 /// A declaration of the minimum that failed is made again after this.
 const DECLARE_AGAIN_MS: u64 = 10_000;
+/// The row of a user whose instance ended without its place being given
+/// back, and whose deletion got no answer, is deleted again after this
+/// (piece 5.2c2).
+const UNBIND_AGAIN_MS: u64 = 10_000;
 /// Before a node adds an instance for the minimum it waits this long for
 /// each instance it has, and up to this long more at random (C126(5)).
 const MINIMUM_WAIT_MS: u64 = 500;
@@ -76,7 +80,9 @@ pub(crate) enum Place {
     /// It has none: no `Placement` is set, or it was adopted as an
     /// instance of an earlier spec, or its place was given up.
     None,
-    /// Its claim is under way; the backend was not asked yet.
+    /// A claim for it is under way, or its place is being asked for
+    /// again after a scaling down that was answered (C143, L4): nobody
+    /// else asks for a place for it meanwhile.
     Asked,
     /// It holds a place, claimed for this `wanted` number.
     Held(i64),
@@ -109,6 +115,8 @@ pub struct PlacesCompared {
 pub(crate) struct Short {
     pub wanted: i64,
     pub due: u64,
+    /// What the place is asked for.
+    pub reason: ClaimReason,
 }
 
 /// `call`, or `None` when it took longer than `limit` on the
@@ -141,8 +149,21 @@ async fn ops(ctx: &Ctx) -> OwnedRwLockReadGuard<()> {
     Arc::clone(&ctx.place_ops).read_owned().await
 }
 
-/// Asks for the place of an instance that is about to start. `Some` with
-/// the guard of the call when the instance has its place and may start.
+/// What the claim of an instance that is about to start came to.
+pub(crate) enum StartPlace {
+    /// It has its place and may start; the guard of the call is held.
+    Placed(OwnedRwLockReadGuard<()>),
+    /// It has none: as a host without room.
+    None,
+    /// The user the instance was started for has their row on another
+    /// node of the cluster (piece 5.2c2): that user is told, and nobody
+    /// else is affected.
+    Elsewhere,
+}
+
+/// Asks for the place of an instance that is about to start. The place
+/// of an instance started for a user is claimed with that user: their
+/// row among the nodes is bound in the same transaction as the place.
 pub(crate) async fn claim_for_start(
     ctx: &Ctx,
     shared: &Shared,
@@ -150,7 +171,8 @@ pub(crate) async fn claim_for_start(
     instance: &InstanceId,
     spec: &WantedSpec,
     reason: ClaimReason,
-) -> Option<OwnedRwLockReadGuard<()>> {
+) -> StartPlace {
+    let user = shared.lock().instances.get(instance).and_then(|i| i.user);
     let asked = async {
         let guard = ops(ctx).await;
         let answer = placed
@@ -161,37 +183,44 @@ pub(crate) async fn claim_for_start(
                 spec.wanted,
                 limits_of(spec),
                 reason,
-                None,
+                user,
             )
             .await;
         (answer, guard)
     };
-    let (answer, guard) = timed(ctx, CALL_LIMIT, asked).await?;
+    let Some((answer, guard)) = timed(ctx, CALL_LIMIT, asked).await else {
+        return StartPlace::None;
+    };
     match answer {
         Ok(Claimed::Yes) => {
             let known = shared.lock().placed(instance, spec.wanted);
             match known {
-                Some(true) => Some(guard),
+                Some(true) => StartPlace::Placed(guard),
                 // It was stopped meanwhile: it ends with its place, which
                 // is given back as any other.
-                Some(false) => None,
+                Some(false) => StartPlace::None,
                 None => {
-                    // It is gone: nobody else gives this place back.
+                    // It is gone: nobody else gives this place back. The
+                    // user's row goes with it, unless another instance of
+                    // theirs is alive here.
+                    let row = shared.lock().row_of(instance, user);
                     let back =
                         placed
                             .placement
-                            .give_back(shared.id, spec.version_id, spec.wanted, None);
+                            .give_back(shared.id, spec.version_id, spec.wanted, row);
                     let _ = timed(ctx, CALL_LIMIT, back).await;
-                    None
+                    StartPlace::None
                 }
             }
         }
         Ok(Claimed::Stale { wanted }) => {
             drop(guard);
             (placed.stale)(shared.id, wanted);
-            None
+            StartPlace::None
         }
-        Ok(Claimed::Full | Claimed::HeldBy(_) | Claimed::UserElsewhere(_)) | Err(_) => None,
+        Ok(Claimed::UserElsewhere(_)) if user.is_some() => StartPlace::Elsewhere,
+        Ok(Claimed::UserElsewhere(_)) => StartPlace::None,
+        Ok(Claimed::Full | Claimed::HeldBy(_)) | Err(_) => StartPlace::None,
     }
 }
 
@@ -205,54 +234,75 @@ pub(crate) async fn call(
 ) -> (PlaceAnswer, Option<OwnedRwLockReadGuard<()>>) {
     let made = async {
         let guard = ops(ctx).await;
-        let answer = match &effect {
-            PlaceCall::GiveBack { version, wanted } => placed
+        let answer: Result<Answered> = match &effect {
+            PlaceCall::GiveBack {
+                version,
+                wanted,
+                user,
+            } => placed
                 .placement
-                .give_back(space, *version, *wanted, None)
+                .give_back(space, *version, *wanted, *user)
                 .await
-                .map(|()| true),
+                .map(|()| Answered::Done),
+            PlaceCall::Unbind { user } => placed
+                .placement
+                .unbind(space, *user)
+                .await
+                .map(|()| Answered::Done),
             PlaceCall::Shrink {
                 version,
                 wanted,
                 min,
                 ..
-            } => {
-                placed
-                    .placement
-                    .shrink(space, *version, *wanted, *min)
-                    .await
-            }
-            PlaceCall::Restamp { version, from, to } => {
-                placed.placement.restamp(space, *version, *from, *to).await
-            }
+            } => placed
+                .placement
+                .shrink(space, *version, *wanted, *min)
+                .await
+                .map(Answered::of),
+            PlaceCall::Restamp { version, from, to } => placed
+                .placement
+                .restamp(space, *version, *from, *to)
+                .await
+                .map(Answered::of),
             PlaceCall::Reclaim {
                 version,
                 wanted,
                 limits,
+                user,
                 ..
             } => placed
                 .placement
-                .claim(space, *version, *wanted, *limits, ClaimReason::Demand, None)
+                .claim(
+                    space,
+                    *version,
+                    *wanted,
+                    *limits,
+                    ClaimReason::Demand,
+                    *user,
+                )
                 .await
                 .map(|claimed| match claimed {
-                    Claimed::Yes => true,
+                    Claimed::Yes => Answered::Done,
                     Claimed::Stale { wanted } => {
                         (placed.stale)(space, wanted);
-                        false
+                        Answered::Stale
                     }
-                    Claimed::Full | Claimed::HeldBy(_) | Claimed::UserElsewhere(_) => false,
+                    Claimed::Full | Claimed::HeldBy(_) | Claimed::UserElsewhere(_) => {
+                        Answered::Refused
+                    }
                 }),
             PlaceCall::Declare { wanted, min } => placed
                 .placement
                 .declare(space, *wanted, *min)
                 .await
-                .map(|()| true),
+                .map(|()| Answered::Done),
         };
-        (answer.ok(), guard)
+        (answer, guard)
     };
     let (answer, guard) = match timed(ctx, CALL_LIMIT, made).await {
-        Some((answer, guard)) => (answer, Some(guard)),
-        None => (None, None),
+        Some((Ok(answer), guard)) => (answer, Some(guard)),
+        Some((Err(_), guard)) => (Answered::Nothing, Some(guard)),
+        None => (Answered::Nothing, None),
     };
     (
         PlaceAnswer {
@@ -266,23 +316,36 @@ pub(crate) async fn call(
 /// A call of the `Placement` that a pass decided on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PlaceCall {
-    /// An instance ended: its place is free.
-    GiveBack { version: VersionId, wanted: i64 },
-    /// May the idle `instance` be stopped?
+    /// An instance ended: its place is free. With `user`, the row of
+    /// that user among the nodes is freed with it (piece 5.2c2).
+    GiveBack {
+        version: VersionId,
+        wanted: i64,
+        user: Option<UserId>,
+    },
+    /// May the idle `instance` be stopped? `user` is the user it was
+    /// started for, if any: its end is given back with that user.
     Shrink {
         instance: InstanceId,
         version: VersionId,
         wanted: i64,
         min: u32,
+        user: Option<UserId>,
     },
+    /// The instance of `user` has stopped, or did not start, and its
+    /// place was not given back with the user: the row of that user's
+    /// own instance is deleted when it names this node (piece 5.2c2).
+    Unbind { user: UserId },
     /// The place of an instance that took work while the question whether
     /// it may be stopped was open: the store freed it, and it is asked for
-    /// again as a claim for demand (C131(1)).
+    /// again as a claim for demand (C131(1)), with the user it was started
+    /// for.
     Reclaim {
         instance: InstanceId,
         version: VersionId,
         wanted: i64,
         limits: PlaceLimits,
+        user: Option<UserId>,
     },
     /// The space's number changed and its spec did not.
     Restamp {
@@ -294,10 +357,30 @@ pub(crate) enum PlaceCall {
     Declare { wanted: i64, min: u32 },
 }
 
-/// A call with its answer; `None` for an error, or no answer in time.
+/// What a call of the `Placement` came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Answered {
+    /// It was made.
+    Done,
+    /// The store refused it.
+    Refused,
+    /// The space's `wanted` number moved on: the Hub builds the spec
+    /// again.
+    Stale,
+    /// An error, or no answer in time.
+    Nothing,
+}
+
+impl Answered {
+    fn of(yes: bool) -> Self {
+        if yes { Self::Done } else { Self::Refused }
+    }
+}
+
+/// A call with its answer.
 pub(crate) struct PlaceAnswer {
     pub call: PlaceCall,
-    pub answer: Option<bool>,
+    pub answer: Answered,
 }
 
 impl Dispatcher {
@@ -337,7 +420,28 @@ impl Dispatcher {
     /// more at random, and then asks for a place if it has room (C126(5)).
     /// Told again before that, it keeps the earlier time.
     pub fn below_minimum(&self, space: SpaceId, wanted: i64, missing: u32) -> Noted {
-        if self.ctx.placement.get().is_none() || missing == 0 {
+        if missing == 0 {
+            return Noted::Waits;
+        }
+        self.short_of(space, wanted, ClaimReason::Minimum)
+    }
+
+    /// Told by the Hub's poll that the free slots the nodes of the
+    /// cluster publish for `space`, counted for the number `wanted`,
+    /// sum to less than its `spare_slots` setting (stage 5, piece
+    /// 5.2c2): the node may add one instance, as for a request that
+    /// waits. It waits as for the minimum before it asks, so that the
+    /// nodes do not all ask at once. A node with no spec of the space, or
+    /// one built from another number, gets one from the deployer first.
+    pub fn spare_wanted(&self, space: SpaceId, wanted: i64) -> Noted {
+        self.short_of(space, wanted, ClaimReason::Demand)
+    }
+
+    /// Notes that a place is wanted for `reason`: the node waits half a
+    /// second for each instance it has and up to half a second more at
+    /// random, and then asks for one if it has room (C126(5)).
+    fn short_of(&self, space: SpaceId, wanted: i64, reason: ClaimReason) -> Noted {
+        if self.ctx.placement.get().is_none() {
             return Noted::Waits;
         }
         let Some(shared) = self.find(space) else {
@@ -359,6 +463,7 @@ impl Dispatcher {
                         core.short = Some(Short {
                             wanted,
                             due: now.saturating_add(wait),
+                            reason,
                         });
                     }
                     Noted::Waits
@@ -421,7 +526,7 @@ impl Dispatcher {
             };
             // The entry has places for the oldest; the newest are the
             // ones without.
-            let without: Vec<(InstanceId, Option<PlaceLimits>)> = {
+            let without: Vec<(InstanceId, Option<PlaceLimits>, Option<UserId>)> = {
                 let core = shared.lock();
                 let mut held: Vec<_> = core
                     .instances
@@ -435,7 +540,7 @@ impl Dispatcher {
                         // An instance with no specification has no limits
                         // to claim by (C131 round b): it gets no claim.
                         let limits = core.spec_of(i).map(|spec| limits_of(spec));
-                        ((i.started_wall, i.id.clone()), limits)
+                        ((i.started_wall, i.id.clone()), limits, i.user)
                     })
                     .collect();
                 held.sort_by(|a, b| a.0.cmp(&b.0));
@@ -444,11 +549,11 @@ impl Dispatcher {
                     .saturating_sub(usize::try_from(lack.lacking).unwrap_or(usize::MAX));
                 held.into_iter()
                     .skip(keep)
-                    .map(|((_, id), limits)| (id, limits))
+                    .map(|((_, id), limits, user)| (id, limits, user))
                     .collect()
             };
             let mut stopped = Vec::new();
-            for (id, limits) in without {
+            for (id, limits, user) in without {
                 let Some(limits) = limits else {
                     let mut core = shared.lock();
                     let now = ctx.clock.now();
@@ -456,9 +561,10 @@ impl Dispatcher {
                         instance.place = Place::None;
                     }
                     // No limit was reached: the cause says what is
-                    // missing (C139(3), L4).
+                    // missing (C139(3), L4). It is not over the limit,
+                    // and the event says nothing of it (C143, L6).
                     if core.stop(&id, "no_spec", now) {
-                        stopped.push(id);
+                        report.stopped.push(id);
                     }
                     continue;
                 };
@@ -468,7 +574,7 @@ impl Dispatcher {
                     lack.wanted,
                     limits,
                     ClaimReason::Demand,
-                    None,
+                    user,
                 );
                 match timed(ctx, CALL_LIMIT, claim).await {
                     Some(Ok(Claimed::Yes)) => report.claimed.push(id),
@@ -510,7 +616,7 @@ impl Dispatcher {
         // stopped (C139(2)). It is in no entry of the store, so the
         // comparison above does not see it.
         for shared in &spaces {
-            let unplaced: Vec<(InstanceId, VersionId, i64, PlaceLimits)> = {
+            let unplaced: Vec<(InstanceId, VersionId, i64, PlaceLimits, Option<UserId>)> = {
                 let core = shared.lock();
                 let mut found: Vec<_> = core
                     .instances
@@ -523,25 +629,29 @@ impl Dispatcher {
                             i.version_id,
                             spec.wanted,
                             limits_of(spec),
+                            i.user,
                         ))
                     })
                     .collect();
                 found.sort_by(|a, b| a.0.cmp(&b.0));
                 found
                     .into_iter()
-                    .map(|((_, id), version, wanted, limits)| (id, version, wanted, limits))
+                    .map(|((_, id), version, wanted, limits, user)| {
+                        (id, version, wanted, limits, user)
+                    })
                     .collect()
             };
-            let mut stopped = Vec::new();
-            let mut version_stopped = None;
-            for (id, version, wanted, limits) in unplaced {
+            // The instances stopped for each version: one event for each
+            // version (C143, L7).
+            let mut stopped: BTreeMap<VersionId, Vec<InstanceId>> = BTreeMap::new();
+            for (id, version, wanted, limits, user) in unplaced {
                 let claim = placed.placement.claim(
                     shared.id,
                     version,
                     wanted,
                     limits,
                     ClaimReason::Demand,
-                    None,
+                    user,
                 );
                 match timed(ctx, CALL_LIMIT, claim).await {
                     Some(Ok(Claimed::Yes)) => {
@@ -564,9 +674,12 @@ impl Dispatcher {
                         if kept {
                             report.claimed.push(id);
                         } else {
+                            // The user's row goes with it, unless
+                            // another instance of theirs is alive here.
+                            let row = shared.lock().row_of(&id, user);
                             let _ = placed
                                 .placement
-                                .give_back(shared.id, version, wanted, None)
+                                .give_back(shared.id, version, wanted, row)
                                 .await;
                         }
                     }
@@ -574,8 +687,7 @@ impl Dispatcher {
                         let mut core = shared.lock();
                         let now = ctx.clock.now();
                         if core.stop(&id, "over_limit", now) {
-                            version_stopped = Some(version);
-                            stopped.push(id);
+                            stopped.entry(version).or_default().push(id);
                         }
                     }
                     Some(Ok(Claimed::Stale { wanted })) => (placed.stale)(shared.id, wanted),
@@ -583,18 +695,20 @@ impl Dispatcher {
                     Some(Err(_)) | None => {}
                 }
             }
-            if let Some(version) = version_stopped {
+            if !stopped.is_empty() {
                 let core = shared.lock();
-                core.event(
-                    "space.over_limit",
-                    Some(ErrorCode::NodeAtCapacity),
-                    json!({
-                        "instances": stopped.iter().map(InstanceId::as_str).collect::<Vec<_>>(),
-                        "version_id": version,
-                    }),
-                );
+                for (version, ids) in &stopped {
+                    core.event(
+                        "space.over_limit",
+                        Some(ErrorCode::NodeAtCapacity),
+                        json!({
+                            "instances": ids.iter().map(InstanceId::as_str).collect::<Vec<_>>(),
+                            "version_id": version,
+                        }),
+                    );
+                }
                 drop(core);
-                report.stopped.extend(stopped);
+                report.stopped.extend(stopped.into_values().flatten());
                 shared.poke();
             }
         }
@@ -700,15 +814,67 @@ impl SpaceCore {
             );
             self.retire(id, InstanceState::Exited);
         } else {
+            // It never ran: its user's row names this node no longer,
+            // unless another instance of theirs is alive here. A claim
+            // that was granted in the store without an answer is undone
+            // with it.
+            if let Some(user) = self.row_of(id, user) {
+                let now = self.ctx.clock.now();
+                self.unbind(user, now);
+            }
             self.forget(id);
         }
+    }
+
+    /// A user's own instance got no place: the row of that user among
+    /// the nodes of the cluster names another one (stage 5, piece 5.2c2).
+    /// The instance never ran; that user is told where their session is,
+    /// and nobody else is affected.
+    pub(crate) fn on_user_elsewhere(&mut self, id: &InstanceId, now: u64) {
+        let Some(user) = self.instances.get(id).and_then(|instance| instance.user) else {
+            return;
+        };
+        self.detach(id);
+        self.rollout_output(id, Vec::new());
+        self.forget(id);
+        self.user_elsewhere(user, now);
+    }
+
+    /// Whether an instance of `user` other than `except` is alive here:
+    /// starting, ready or draining.
+    fn alive_here(&self, user: UserId, except: Option<&InstanceId>) -> bool {
+        self.instances.values().any(|i| {
+            i.user == Some(user)
+                && Some(&i.id) != except
+                && matches!(
+                    i.state,
+                    InstanceState::Starting | InstanceState::Ready | InstanceState::Draining
+                )
+        })
+    }
+
+    /// The user whose row among the nodes goes when the instance `id`
+    /// ends: the row names this node while any instance of that user is
+    /// alive here (piece 5.2c2).
+    pub(crate) fn row_of(&self, id: &InstanceId, user: Option<UserId>) -> Option<UserId> {
+        user.filter(|user| !self.alive_here(*user, Some(id)))
+    }
+
+    /// Asks for the row of `user` among the nodes to be deleted when it
+    /// names this node. Asked again after a pause while no answer comes.
+    fn unbind(&mut self, user: UserId, now: u64) {
+        self.unbinds_owed
+            .insert(user, now.saturating_add(UNBIND_AGAIN_MS));
+        self.effects.push(Effect::Place(PlaceCall::Unbind { user }));
     }
 
     /// Applies the answer of a call.
     pub(crate) fn on_place_answer(&mut self, answered: PlaceAnswer, now: u64) {
         let PlaceAnswer { call, answer } = answered;
         match call {
-            PlaceCall::GiveBack { version, wanted } => {
+            PlaceCall::GiveBack {
+                version, wanted, ..
+            } => {
                 // Answered, or given up on: it counts no longer.
                 if let Some(owed) = self.backs_owed.get_mut(&(version, wanted)) {
                     *owed = owed.saturating_sub(1);
@@ -721,11 +887,12 @@ impl SpaceCore {
                 instance,
                 version,
                 wanted,
+                user,
                 ..
             } => {
                 self.shrinking = None;
                 let gone = std::mem::take(&mut self.shrunk_gone);
-                if answer == Some(true) {
+                if answer == Answered::Done {
                     // It took work while the question was open (it is not
                     // set aside meanwhile, C131(1)): it is kept, and its
                     // place, which the store freed, is asked for again.
@@ -741,18 +908,35 @@ impl SpaceCore {
                         // Its place is given up: it has none to give back.
                         found.place = Place::None;
                     }
-                    match (busy, limits) {
-                        (true, Some(limits)) => {
-                            self.effects.push(Effect::Place(PlaceCall::Reclaim {
-                                instance,
-                                version,
-                                wanted,
-                                limits,
-                            }));
+                    if gone {
+                        // It ended while the question was under way: the
+                        // store subtracted its place, and its user's row
+                        // goes with it.
+                        if let Some(user) = self.row_of(&instance, user) {
+                            self.unbind(user, now);
                         }
-                        // Busy, and with no specification to claim by.
-                        (true, None) => self.drain(&instance, "no_spec", now),
-                        _ => self.drain(&instance, "idle", now),
+                    } else {
+                        match (busy, limits) {
+                            (true, Some(limits)) => {
+                                // Until the reclaim is answered nobody else
+                                // asks for a place for it: not the comparison,
+                                // which waits for the lock this answer is
+                                // applied under (C143, L4).
+                                if let Some(found) = self.instances.get_mut(&instance) {
+                                    found.place = Place::Asked;
+                                }
+                                self.effects.push(Effect::Place(PlaceCall::Reclaim {
+                                    instance,
+                                    version,
+                                    wanted,
+                                    limits,
+                                    user,
+                                }));
+                            }
+                            // Busy, and with no specification to claim by.
+                            (true, None) => self.drain(&instance, "no_spec", now),
+                            _ => self.drain(&instance, "idle", now),
+                        }
                     }
                 } else {
                     let idle = self
@@ -762,9 +946,14 @@ impl SpaceCore {
                     self.shrink_again = now.saturating_add(idle.max(SHRINK_AGAIN_MS));
                     if gone {
                         // It ended while the question was under way, and
-                        // its place was not subtracted.
-                        self.effects
-                            .push(Effect::Place(PlaceCall::GiveBack { version, wanted }));
+                        // its place was not subtracted. Its user's row
+                        // goes with it, unless another instance of theirs
+                        // is alive here.
+                        self.effects.push(Effect::Place(PlaceCall::GiveBack {
+                            version,
+                            wanted,
+                            user: self.row_of(&instance, user),
+                        }));
                         *self.backs_owed.entry((version, wanted)).or_default() += 1;
                     }
                 }
@@ -774,17 +963,34 @@ impl SpaceCore {
                 instance,
                 version,
                 wanted,
+                user,
                 ..
             } => match answer {
-                Some(true) => {
-                    if let Some(found) = self.instances.get_mut(&instance) {
-                        found.place = Place::Held(wanted);
+                Answered::Done => {
+                    let kept = match self.instances.get_mut(&instance) {
+                        Some(found) if found.place == Place::Asked => {
+                            found.place = Place::Held(wanted);
+                            true
+                        }
+                        _ => false,
+                    };
+                    if !kept {
+                        // It ended, or is not the one the place was asked
+                        // for any more: nobody else gives this place back.
+                        // The user's row goes with it, unless another
+                        // instance of theirs is alive here.
+                        self.effects.push(Effect::Place(PlaceCall::GiveBack {
+                            version,
+                            wanted,
+                            user: self.row_of(&instance, user),
+                        }));
+                        *self.backs_owed.entry((version, wanted)).or_default() += 1;
                     }
                 }
                 // Refused: there is no room for it, and the maximum is a
                 // promise of the cluster as a whole (C139(2)): it is
                 // stopped, and the event `space.over_limit` says so.
-                Some(false) if self.stop(&instance, "over_limit", now) => {
+                Answered::Refused if self.stop(&instance, "over_limit", now) => {
                     self.event(
                         "space.over_limit",
                         Some(ErrorCode::NodeAtCapacity),
@@ -794,13 +1000,24 @@ impl SpaceCore {
                         }),
                     );
                 }
-                Some(false) => {}
-                // No answer: it has no place, and the next comparison
-                // asks for one again.
-                None => {}
+                Answered::Refused => {}
+                // The number moved on (C143, L5), or nothing was answered:
+                // the instance keeps running, it has no place, and the
+                // next comparison asks for one again. The Hub was told
+                // that the number moved.
+                Answered::Stale | Answered::Nothing => {
+                    if let Some(found) = self.instances.get_mut(&instance) {
+                        found.place = Place::None;
+                    }
+                }
             },
+            PlaceCall::Unbind { user } => {
+                if answer == Answered::Done {
+                    self.unbinds_owed.remove(&user);
+                }
+            }
             PlaceCall::Restamp { version, from, to } => {
-                if answer == Some(true) {
+                if answer == Answered::Done {
                     for instance in self.instances.values_mut() {
                         if instance.version_id == version && instance.place == Place::Held(from) {
                             instance.place = Place::Held(to);
@@ -809,7 +1026,7 @@ impl SpaceCore {
                 }
             }
             PlaceCall::Declare { wanted, min } => {
-                if answer.is_none() && self.declared == Some((wanted, min)) {
+                if answer == Answered::Nothing && self.declared == Some((wanted, min)) {
                     self.declared = None;
                     self.declare_again = Some(now.saturating_add(DECLARE_AGAIN_MS));
                 }
@@ -864,6 +1081,21 @@ impl SpaceCore {
         {
             self.declare(&spec);
         }
+        // A row whose deletion got no answer is asked for again, unless
+        // the user has an instance here again.
+        let due: Vec<UserId> = self
+            .unbinds_owed
+            .iter()
+            .filter(|(_, at)| now >= **at)
+            .map(|(user, _)| *user)
+            .collect();
+        for user in due {
+            if self.alive_here(user, None) {
+                self.unbinds_owed.remove(&user);
+            } else {
+                self.unbind(user, now);
+            }
+        }
     }
 
     /// Moves the instances whose number is behind the spec's, when the
@@ -895,8 +1127,22 @@ impl SpaceCore {
     }
 
     /// The place of an instance that ended is given back.
-    pub(crate) fn give_back(&mut self, id: &InstanceId, version: VersionId, place: Place) {
+    pub(crate) fn give_back(
+        &mut self,
+        id: &InstanceId,
+        version: VersionId,
+        place: Place,
+        user: Option<UserId>,
+    ) {
+        let row = self.row_of(id, user);
         let Place::Held(wanted) = place else {
+            // It had no place to give back: the row of its user among the
+            // nodes names this node no longer, unless another instance of
+            // theirs is alive here (piece 5.2c2).
+            if let Some(user) = row {
+                let now = self.ctx.clock.now();
+                self.unbind(user, now);
+            }
             return;
         };
         if self.shrinking.as_ref() == Some(id) {
@@ -905,8 +1151,11 @@ impl SpaceCore {
             self.shrunk_gone = true;
             return;
         }
-        self.effects
-            .push(Effect::Place(PlaceCall::GiveBack { version, wanted }));
+        self.effects.push(Effect::Place(PlaceCall::GiveBack {
+            version,
+            wanted,
+            user: row,
+        }));
         *self.backs_owed.entry((version, wanted)).or_default() += 1;
     }
 
@@ -927,6 +1176,7 @@ impl SpaceCore {
             version: instance.version_id,
             wanted,
             min,
+            user: instance.user,
         }));
         true
     }
@@ -953,14 +1203,7 @@ impl SpaceCore {
         {
             return;
         }
-        self.start_instance_as(
-            spec,
-            self.generation,
-            Role::Normal,
-            None,
-            ClaimReason::Minimum,
-            now,
-        );
+        self.start_instance_as(spec, self.generation, Role::Normal, None, short.reason, now);
     }
 
     /// How long until the wait before a start for the minimum is over.

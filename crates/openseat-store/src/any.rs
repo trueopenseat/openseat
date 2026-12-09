@@ -1083,6 +1083,7 @@ forward! {
     PlacementRepo {
         fn claim_place(claim: &PlaceClaim) -> StoreResult<Claimed>;
         fn release_place(node: &NodeId, space: SpaceId, version: VersionId, wanted: i64, user: Option<UserId>) -> StoreResult<()>;
+        fn unbind_user(node: &NodeId, space: SpaceId, user: UserId) -> StoreResult<bool>;
         fn shrink_place(node: &NodeId, space: SpaceId, version: VersionId, wanted: i64, min: u32) -> StoreResult<bool>;
         fn restamp_place(node: &NodeId, space: SpaceId, version: VersionId, from: i64, to: i64) -> StoreResult<bool>;
         fn declare_place(space: SpaceId, wanted: i64, min: u32) -> StoreResult<i64>;

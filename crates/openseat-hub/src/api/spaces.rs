@@ -5,23 +5,28 @@ use super::{
     ApiResult, Caller, IfMatch, Json, Query, Role, accepted, created, forbidden, invalid,
     no_content, ok, space_for, user_name,
 };
+use crate::membership::BEAT_EVERY;
+use crate::shared::{PUBLISHED_FOR_BEATS, Published};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_auth::access::{self, SpaceAccess, Who};
 use openseat_deploy::change::mixed_with_a_change;
 use openseat_deploy::{SettingsOutcome, WithSettings};
-use openseat_store::model::{self, AccessRule, ServerRole, SpaceRole as StoredRole};
+use openseat_store::model::{
+    self, AccessRule, MemberState, Millis, ServerRole, SpaceRole as StoredRole,
+};
 use openseat_store::repo::{
-    AccessRepo, DeploymentRepo, IntegrationRepo, SpaceRepo, StoreError, UserRepo,
+    AccessRepo, DeploymentRepo, IntegrationRepo, MemberRepo, SpaceRepo, StoreError, UserRepo,
 };
 use openseat_types::api::spaces::{
     CreateSpace, CurrentOutput, External, LastRun, OWNER_ME, RoleFilter, Space, SpaceKind,
-    SpaceListQuery, SpaceSort, SpaceState, SpaceSummary, StateDetail, UpdateSpace,
+    SpaceListQuery, SpaceNode, SpaceNodeVersion, SpaceSort, SpaceState, SpaceSummary, StateDetail,
+    UpdateSpace,
 };
 use openseat_types::api::tokens::Needed;
 use openseat_types::api::{Page, SpaceRole, Timestamp};
-use openseat_types::id::{SpaceId, UserId};
+use openseat_types::id::{SpaceId, UserId, VersionId};
 use openseat_types::project::Visibility;
 use openseat_types::{Error, ErrorCode};
 use std::collections::HashMap;
@@ -147,6 +152,63 @@ pub async fn space_out(
     Ok(out)
 }
 
+/// What the nodes of the cluster publish of the space (stage 5, piece
+/// 5.2c2): per node, the instances it runs of each version, its free
+/// slots, whether it can start more, and whether it cannot start the
+/// space's active version. Only `active` members whose heartbeat is at
+/// most three heartbeats old count. It is empty for a Hub that is not a
+/// member of a cluster, and for a space no node says anything of.
+pub(crate) async fn space_nodes(
+    app: &App,
+    space: SpaceId,
+    active: Option<VersionId>,
+) -> Vec<SpaceNode> {
+    if app.holding.member().is_none() {
+        return Vec::new();
+    }
+    let (Ok(rows), Ok(now)) = (app.store.members().await, app.store.database_now().await) else {
+        return Vec::new();
+    };
+    let fresh = Millis::try_from((BEAT_EVERY * PUBLISHED_FOR_BEATS).as_millis()).unwrap_or(0);
+    rows.into_iter()
+        .filter(|(member, beat)| {
+            member.state == MemberState::Active
+                && beat
+                    .as_ref()
+                    .is_some_and(|beat| now.saturating_sub(beat.beat_at) <= fresh)
+        })
+        .filter_map(|(member, beat)| {
+            let published =
+                Published::read(beat.as_ref().and_then(|beat| beat.published.as_deref()));
+            let own = published.spaces.iter().find(|s| s.space == space);
+            let versions: Vec<SpaceNodeVersion> = own
+                .map(|own| {
+                    own.versions
+                        .iter()
+                        .map(|(version_id, instances)| SpaceNodeVersion {
+                            version_id: *version_id,
+                            instances: *instances,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let unavailable: Vec<VersionId> = published
+                .unavailable
+                .iter()
+                .copied()
+                .filter(|version| Some(*version) == active)
+                .collect();
+            (!versions.is_empty() || !unavailable.is_empty()).then(|| SpaceNode {
+                node: member.name,
+                versions,
+                free_slots: own.map_or(0, |own| own.free_slots),
+                can_start: published.can_start,
+                unavailable,
+            })
+        })
+        .collect()
+}
+
 /// The fields of [`space_out`] that do not come from the safeguards.
 async fn space_fields(app: &App, space: model::Space, viewer: UserId) -> ApiResult<Space> {
     let hub = app.store.space_hub(space.id).await?;
@@ -176,6 +238,7 @@ async fn space_fields(app: &App, space: model::Space, viewer: UserId) -> ApiResu
             reason: run.reason,
         });
     let state_detail = backend_detail(app, &space).await;
+    let nodes = space_nodes(app, space.id, space.active_version_id).await;
     Ok(Space {
         id: space.id,
         // A space without a type misses nothing.
@@ -203,6 +266,7 @@ async fn space_fields(app: &App, space: model::Space, viewer: UserId) -> ApiResu
         state_detail,
         backend: space.backend,
         container_uid: None,
+        nodes,
     })
 }
 

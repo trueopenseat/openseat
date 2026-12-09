@@ -122,6 +122,11 @@ pub struct NodeStatus {
     /// node's file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// The number of instances the node published with its last
+    /// heartbeat (piece 5.2c2). It is a few seconds old. Absent for an
+    /// ended member, and for a node that published none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instances: Option<u32>,
 }
 
 /// The answer of [`LIST`].

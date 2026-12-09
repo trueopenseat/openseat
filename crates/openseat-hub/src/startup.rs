@@ -1113,7 +1113,7 @@ async fn build_app(
                 let deployer = deployer.clone();
                 Arc::new(move |space, _wanted| {
                     let deployer = deployer.clone();
-                    tokio::spawn(async move { deployer.respec(space).await });
+                    tokio::spawn(async move { deployer.converge(space).await });
                 })
             };
             let node_salt = member.id().as_str().bytes().fold(0_u64, |hash, byte| {
@@ -1122,10 +1122,21 @@ async fn build_app(
             dispatcher.place_with(placement, stale);
             dispatcher.mix_wait_seed(node_salt);
             deployer.number_specs();
+            // What this node publishes of its spaces with each
+            // heartbeat (stage 5, piece 5.2c2).
+            {
+                let dispatcher = dispatcher.clone();
+                let deployer = deployer.clone();
+                member.publish_with(Arc::new(move |published| {
+                    published.spaces = dispatcher.published_spaces();
+                    published.can_start = dispatcher.can_start();
+                    published.unavailable = deployer.unavailable_versions();
+                }));
+            }
             let deployer = deployer.clone();
             let respec: crate::placement::Respec = Arc::new(move |space| {
                 let deployer = deployer.clone();
-                tokio::spawn(async move { deployer.respec(space).await });
+                tokio::spawn(async move { deployer.converge(space).await });
             });
             Some((member.following(), respec))
         } else {
@@ -1516,6 +1527,10 @@ pub async fn recover(app: &App) -> Result<(), String> {
     if let Some((store, respec)) = &app.placing {
         crate::placement::compare_once(&app.dispatcher).await;
         crate::placement::start(app.dispatcher.clone(), store.clone(), Arc::clone(respec));
+        // The numbers of the spaces this node has instances of are read
+        // every `cluster.poll_interval` (stage 5, piece 5.2c2).
+        app.deployer
+            .start_converging(app.config.cluster.poll_interval.as_std());
     }
     if !held.is_empty() {
         let dispatcher = app.dispatcher.clone();

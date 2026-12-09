@@ -1314,6 +1314,18 @@ pub trait PlacementRepo: Send + Sync {
         user: Option<UserId>,
     ) -> impl Future<Output = StoreResult<()>> + Send;
 
+    /// Removes the row of `user`'s own instance in `space`, when the node
+    /// has it, and changes no entry: the instance has stopped or did not
+    /// start, and its place was not given back with the user (piece
+    /// 5.2c2). `true` when a row was removed; a row of another member is
+    /// left alone.
+    fn unbind_user(
+        &self,
+        node: &NodeId,
+        space: SpaceId,
+        user: UserId,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
     /// Subtracts one from the node's entry before the node stops an idle
     /// instance. `false`, and nothing subtracted, when the entry is
     /// current, the node is not `draining`, and the current entries of

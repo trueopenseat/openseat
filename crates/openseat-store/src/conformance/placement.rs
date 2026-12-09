@@ -616,6 +616,29 @@ pub async fn a_user_s_own_instance<S: Store>(store: &S) {
         store.entries_of(site).await.unwrap(),
         vec![entry(site, &alpha.id, one, 0, 1)]
     );
+
+    // The row goes without a place being given back, when the instance
+    // has stopped and its place was subtracted otherwise (piece 5.2c2):
+    // the entry is not changed, and the row's revision moves.
+    assert_eq!(store.claim_place(&own).await.unwrap(), Claimed::Yes);
+    let before = revision(store, site).await;
+    assert!(store.unbind_user(&alpha.id, site, ada).await.unwrap());
+    assert_eq!(store.bound_instance(site, ada).await.unwrap(), None);
+    assert_eq!(
+        store.entries_of(site).await.unwrap(),
+        vec![entry(site, &alpha.id, one, 0, 2)]
+    );
+    assert!(revision(store, site).await > before);
+    // Nothing to remove the second time, and nothing written.
+    let before = revision(store, site).await;
+    assert!(!store.unbind_user(&alpha.id, site, ada).await.unwrap());
+    assert_eq!(revision(store, site).await, before);
+    // A member may start an instance for the user again.
+    assert_eq!(store.claim_place(&own).await.unwrap(), Claimed::Yes);
+    assert_eq!(
+        store.bound_instance(site, ada).await.unwrap(),
+        Some(alpha.id.clone())
+    );
 }
 
 /// Deleting a space leaves no row of it in the three tables, by either
@@ -887,6 +910,19 @@ pub async fn the_members_share_one_maximum<S: Store>(store: &S) {
     assert_eq!(
         store.bound_instance(own, ada).await.unwrap(),
         Some(beta.id.clone())
+    );
+    // The row of one member is not deleted by another (piece 5.2c2), and
+    // its deletion changes no entry.
+    assert!(!store.unbind_user(&alpha.id, own, ada).await.unwrap());
+    assert_eq!(
+        store.bound_instance(own, ada).await.unwrap(),
+        Some(beta.id.clone())
+    );
+    assert!(store.unbind_user(&beta.id, own, ada).await.unwrap());
+    assert_eq!(store.bound_instance(own, ada).await.unwrap(), None);
+    assert_eq!(
+        store.entries_of(own).await.unwrap(),
+        vec![entry(own, &beta.id, one, 0, 1)]
     );
 }
 

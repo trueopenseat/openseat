@@ -271,6 +271,9 @@ pub(crate) enum Outcome {
     },
     /// What a call of the placement answered.
     Placed(crate::place::PlaceAnswer),
+    /// The start of a user's own instance got no place: that user's row
+    /// among the nodes names another one (stage 5, piece 5.2c2).
+    Elsewhere { instance: InstanceId },
 }
 
 /// The data of one space.
@@ -329,6 +332,9 @@ pub(crate) struct SpaceCore {
     /// The places given up and not yet given back to the store, by version
     /// and number: the comparison counts them as running (C131(2)).
     pub backs_owed: BTreeMap<(openseat_types::id::VersionId, i64), u32>,
+    /// The users whose row among the nodes is to be deleted, with the
+    /// time it is asked for again while no answer comes (piece 5.2c2).
+    pub unbinds_owed: BTreeMap<openseat_types::id::UserId, u64>,
     /// A scaling down is not asked about again before this.
     pub shrink_again: u64,
     /// The number and the minimum last declared.
@@ -380,6 +386,7 @@ impl SpaceCore {
             shrinking: None,
             shrunk_gone: false,
             backs_owed: BTreeMap::new(),
+            unbinds_owed: BTreeMap::new(),
             shrink_again: 0,
             declared: None,
             declare_again: None,
@@ -602,7 +609,7 @@ impl SpaceCore {
         instance.state = state;
         instance.in_use = 0;
         self.ctx.release(&instance.backend, instance.memory);
-        self.give_back(id, instance.version_id, instance.place);
+        self.give_back(id, instance.version_id, instance.place, instance.user);
         let status = self.instance_status(&instance, self.slots_per_instance());
         self.recent.push_back(status);
         while self.recent.len() > RECENT {
@@ -815,15 +822,22 @@ async fn run_effect(flying: InFlight, effect: Effect) {
         } => {
             // The place first, where places are asked for: the backend
             // is asked only for an instance that has one.
-            let may = match ctx.placement.get() {
+            let (may, elsewhere) = match ctx.placement.get() {
                 Some(placed) => {
-                    place_guard = crate::place::claim_for_start(
+                    match crate::place::claim_for_start(
                         &ctx, &shared, placed, &instance, &spec, reason,
                     )
-                    .await;
-                    place_guard.is_some()
+                    .await
+                    {
+                        crate::place::StartPlace::Placed(guard) => {
+                            place_guard = Some(guard);
+                            (true, false)
+                        }
+                        crate::place::StartPlace::None => (false, false),
+                        crate::place::StartPlace::Elsewhere => (false, true),
+                    }
                 }
-                None => true,
+                None => (true, false),
             };
             if may {
                 // The place is held from here; the start is not made
@@ -834,6 +848,8 @@ async fn run_effect(flying: InFlight, effect: Effect) {
                     Err(e) => Err(e),
                 };
                 Outcome::Started { instance, result }
+            } else if elsewhere {
+                Outcome::Elsewhere { instance }
             } else {
                 Outcome::Unplaced {
                     instance,
@@ -848,7 +864,10 @@ async fn run_effect(flying: InFlight, effect: Effect) {
                 place_guard = guard;
                 Outcome::Placed(answer)
             }
-            None => Outcome::Placed(crate::place::PlaceAnswer { call, answer: None }),
+            None => Outcome::Placed(crate::place::PlaceAnswer {
+                call,
+                answer: crate::place::Answered::Nothing,
+            }),
         },
         Effect::Check { instance, probe } => {
             let status = ctx.backend.status(&instance).await;

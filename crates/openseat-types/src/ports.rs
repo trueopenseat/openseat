@@ -629,6 +629,12 @@ pub trait Placement: Send + Sync {
         user: Option<UserId>,
     ) -> PortFuture<'a, Result<()>>;
 
+    /// Deletes the row of a user's own instance in `space`, when it names
+    /// this node: the instance has stopped or did not start, and its
+    /// place was not given back with the user. A row of another node is
+    /// left alone.
+    fn unbind<'a>(&'a self, space: SpaceId, user: UserId) -> PortFuture<'a, Result<()>>;
+
     /// Gives a place back before an idle instance is stopped to scale
     /// down. `false`, and the place is kept, when the space would then
     /// have fewer instances than `min`: the instance must stay.

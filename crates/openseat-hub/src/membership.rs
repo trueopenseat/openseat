@@ -80,6 +80,13 @@ pub const ALONE: bool = !cfg!(feature = "cluster-preview");
 /// (C118(8)).
 pub use openseat_deploy::janitor::wait_of;
 
+/// What a member publishes with its heartbeat (stage 5, piece 5.2c2).
+pub use crate::shared::{Published, PublishedStorage};
+
+/// What adds to a published value before each heartbeat (stage 5, piece
+/// 5.2c2): it reads memory only.
+pub type Publisher = Arc<dyn Fn(&mut Published) + Send + Sync>;
+
 // ---------------------------------------------------------------------
 // The lock in the runtime directory.
 
@@ -607,6 +614,9 @@ pub struct Membership {
     lost: watch::Sender<bool>,
     why_lost: Mutex<Option<Refusal>>,
     published: Mutex<Option<String>>,
+    /// Adds to what the heartbeats publish, each time (stage 5, piece
+    /// 5.2c2).
+    publisher: Mutex<Option<Publisher>>,
     /// The node's own heartbeats that were written one after the other
     /// (C125(1)).
     beats: Mutex<openseat_deploy::janitor::OwnBeats>,
@@ -725,6 +735,7 @@ impl Membership {
             lost: watch::channel(false).0,
             why_lost: Mutex::new(None),
             published: Mutex::new(None),
+            publisher: Mutex::new(None),
             beats: Mutex::new(openseat_deploy::janitor::OwnBeats::default()),
             steps: std::sync::OnceLock::new(),
             succeeded: Mutex::new(None),
@@ -1162,6 +1173,14 @@ impl Membership {
         *locked(&self.published) = published;
     }
 
+    /// Adds to what the next heartbeats publish: `more` is asked for
+    /// the value of [`crate::shared::Published`] each time, before it
+    /// is stored (stage 5, piece 5.2c2). It reads memory only: the
+    /// heartbeat touches nothing on the data directory (C74).
+    pub fn publish_with(&self, more: Publisher) {
+        *locked(&self.publisher) = Some(more);
+    }
+
     /// The row this start succeeded, if it is a successor.
     pub fn succeeded(&self) -> Option<NodeId> {
         locked(&self.succeeded).clone()
@@ -1183,9 +1202,13 @@ impl Membership {
     async fn beat(self: &Arc<Self>) -> bool {
         // From memory: a heartbeat touches nothing on the data directory
         // (C74).
-        let published = locked(&self.published)
-            .clone()
-            .or_else(|| Some(self.shared.published().text()));
+        let published = locked(&self.published).clone().or_else(|| {
+            let mut published = self.shared.published();
+            if let Some(more) = locked(&self.publisher).as_ref() {
+                more(&mut published);
+            }
+            Some(published.text())
+        });
         let was_late = self.age() > STOP_WORK_AFTER;
         let answer = {
             let hold = self.hold.lock().await;

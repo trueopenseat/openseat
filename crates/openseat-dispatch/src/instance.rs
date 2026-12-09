@@ -426,6 +426,7 @@ impl SpaceCore {
                 wanted,
             } => self.on_unplaced(&instance, reason, wanted, now),
             Outcome::Placed(answer) => self.on_place_answer(answer, now),
+            Outcome::Elsewhere { instance } => self.on_user_elsewhere(&instance, now),
         }
     }
 
