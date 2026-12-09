@@ -1857,6 +1857,15 @@ impl<S: Store + 'static> Deployer<S> {
                         Ok(Some(row)) if row.state == RunState::Running && row.node_id == me.0 => {
                             return Some(Some(row));
                         }
+                        // The row still names the earlier member and is
+                        // still going: the move was refused, for example
+                        // because that member is not ended. Leave the row,
+                        // as when the store does not answer (C133(2)).
+                        Ok(Some(row))
+                            if row.state == RunState::Running && row.node_id == from.as_str() =>
+                        {
+                            return None;
+                        }
                         Ok(_) => return Some(None),
                         Err(_) => {
                             tokio::time::sleep(crate::util::AFTER_UNAVAILABLE).await;
