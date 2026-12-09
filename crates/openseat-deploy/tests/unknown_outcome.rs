@@ -397,6 +397,28 @@ async fn a_log_removed_before_its_lock_is_not_appended_to_without_the_lock() {
     );
     assert_eq!(stored_successes_of(&hub, id).await.len(), 1);
     assert_eq!(hub.deployer.recover().await.unwrap().ends, vec![]);
+}
+
+/// [C137(2)] A start that makes the log file, and finds it gone again at
+/// the lock, does not append without the lock either: the look is made
+/// again, and the file that receives the end is the one that is locked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_made_by_a_start_and_removed_before_its_lock_is_not_appended_to_without_it() {
+    let hub = Hub::new().await;
+    let id = active_and_unended(&hub).await;
+    // No log is here: the start makes it.
+    std::fs::remove_file(hub.deployer.logs().path(id)).unwrap();
+    hub.deployer.logs().remove_before_lock(id);
+    assert_eq!(hub.deployer.release_undriven_locks().await.unwrap(), 1);
+    assert!(ends_with_result(&hub, id), "the end is written");
+    assert_eq!(
+        hub.deployer.logs().locks_taken(id),
+        1,
+        "the end was written to a file that no lock held"
+    );
+    assert_eq!(stored_successes_of(&hub, id).await.len(), 1);
+    assert_eq!(hub.deployer.recover().await.unwrap().ends, vec![]);
+}
 
 /// [C135(2)] A note of a result that cannot be read as a note does not stop
 /// the end of its deployment at every start: it is removed, and the end is

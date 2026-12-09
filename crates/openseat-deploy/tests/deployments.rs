@@ -1936,6 +1936,88 @@ async fn a_failed_read_after_a_conflict_does_not_let_the_losing_worker_publish_i
     );
 }
 
+/// The worker of a deployment loses a conflict, and the row stays
+/// unreadable for every reread: the outcome is unknown, and the worker
+/// writes no end of its own. Another member had ended the row in `state`
+/// with `code`; the end the process writes is what the row says,
+/// late, once (C137(1)).
+async fn unknown_outcome_then_a_start(state: DeploymentState, code: ErrorCode, phase_failed: bool) {
+    openseat_deploy::set_end_reread_wait(Some(std::time::Duration::from_millis(1)));
+    let hub = Hub::new().await;
+    let (space, _first) = deployed(&hub, "sales").await;
+    hub.backend.hold_prepare(true);
+    let builds = hub.backend.prepares_begun();
+    let project = project("sales", "");
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_V2)).await;
+    let id = begun.id;
+    hub.until_state(id, DeploymentState::Restoring).await;
+    hub.until("the build to begin", || async {
+        hub.backend.prepares_begun() > builds
+    })
+    .await;
+    let mut row = hub.deployment(id).await;
+    row.state = state;
+    row.error_code = Some(code);
+    row.fault = Some(Fault::Bundle);
+    row.finished_at = Some(row.updated_at + 1);
+    hub.store
+        .update_deployment(&row, DeploymentState::Restoring)
+        .await
+        .unwrap();
+    // The worker's write conflicts, and the thirteen reads that follow
+    // fail: the first and twelve rereads.
+    let fired = hub.store.fired("deployment");
+    hub.store.arm("deployment", 13);
+    hub.backend.hold_prepare(false);
+    hub.deployer.wait_deployment(id).await.unwrap();
+    openseat_deploy::set_end_reread_wait(None);
+    assert_eq!(hub.store.fired("deployment"), fired + 13);
+    // The worker's own end is not published; what its process writes is
+    // the end the row has, late, once.
+    let ends = stored_ends_of(&hub, id).await;
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(ends[0].kind, format!("deployment.{}", state.as_str()));
+    assert_eq!(ends[0].reason, Some(code));
+    assert_eq!(ends[0].detail["written_late"], true, "{ends:?}");
+    let result = hub
+        .deployer
+        .logs()
+        .result(id)
+        .expect("the log has no result");
+    if phase_failed {
+        assert_eq!(result.error.unwrap().code, code);
+    } else {
+        assert!(result.error.is_none(), "{result:?}");
+    }
+    // Nothing is left owed at the next start.
+    let next = Hub::on(hub.host.clone(), config());
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![]);
+    assert_eq!(stored_ends_of(&next, id).await.len(), 1);
+}
+
+/// [C137(1), C137(3)] An unknown outcome, the row `cancelled`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_row_that_is_cancelled_has_its_end_written_from_the_row() {
+    unknown_outcome_then_a_start(
+        DeploymentState::Cancelled,
+        ErrorCode::DeployCancelled,
+        false,
+    )
+    .await;
+}
+
+/// [C137(1), C137(3)] An unknown outcome, the row `failed` with an error
+/// of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_row_that_is_failed_has_its_end_written_from_the_row() {
+    unknown_outcome_then_a_start(
+        DeploymentState::Failed,
+        ErrorCode::DeployBundleRejected,
+        true,
+    )
+    .await;
+}
+
 /// A deployment read the moment it is stored as failed, before its log
 /// has the result, already says why it failed: the failed state is not
 /// readable before the error.

@@ -10492,6 +10492,21 @@ yet: it gives its dispatcher no placement, so a Hub behaves as before.
 - Not in this round: what C128(8) names; the other direct file calls
   of the executor, which belong to the trees of 5.2b2.
 
+### Stage 5, C137: what the review of the C134 fixes found
+
+- An end that stays owed after an unreadable row (C134(1)) is written for
+  every terminal state, not only for a success and an interruption: a row
+  that failed with its own error or was cancelled gets its event
+  (`deployment.failed` or `deployment.cancelled`, with `written_late`) and
+  the result in its log from what the row says (C137(1)). The row keeps
+  the code of the error, not its message, so the late result says that.
+- A start that makes the log file and finds it gone again at the lock
+  looks again, as for a file that was there (C137(2)).
+- The end that cannot be written because the log went away twice is
+  noted as unended, as the other ends that were not written whole
+  (C137(3)). The unknown outcome has a test; the wait between rereads can
+  be shortened for tests (`set_end_reread_wait`).
+
 ### Stage 5, C135: what the review of the C132 fixes found
 
 - A project file is read, on a request and in the plan, to at most 1 MiB
