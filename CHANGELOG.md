@@ -9581,3 +9581,54 @@ Test code only.
 - Comments only (C116(8)): a run's watcher will pin its handle at its
   spawn with piece 5.2d1; a refused rejoin will stop the runs it
   could not keep with the take-back.
+
+### Stage 4, C157: no host path in a move's refusals; a refused record keeps the output; 251 by itself
+
+- On `podman`, the refusal of the look at a space's data while its
+  neutral form is there, the error of a move's note that does not fit
+  what is there, and the error of a neutral form that no note explains
+  no longer name a path of the host. They can become a deployment's
+  failure, which the space's owner reads. They name the space and the
+  state; the paths go to the Hub's log as a warning. C147(3) did this
+  for one refusal and missed these three.
+- A run whose output is kept: when the database refuses the record of
+  the output after its tree was moved into place, the tree is no longer
+  removed. An error that says the database cannot be reached is asked
+  again, twice as long after each try, as the finish of a kept run is;
+  the run stays `running` meanwhile. A Hub that lets go of its runs
+  records nothing, and the next Hub finds the stored tree and records
+  it. A run cancelled meanwhile gives its output up. Before, the tree
+  was removed, the run recorded lost, and the next look answered that
+  the run "left no output directory".
+- New: the sweep of a job space's outputs. Each pass of retention, and
+  each run's end, removes an output directory that no record names,
+  once its run is over or its run's record is gone. Before, nothing
+  removed such a directory; the plan's "sweep that already removes
+  outputs no run names" did not exist.
+- The shim's exit record says whether the watch of a run's trees ended
+  the workload (`tree_limit=true` or `false`). Status 251 with a record
+  that says `false` is the workload's own: the run fails with
+  `run.failed` and exit code 251, not `run.output_too_large`. A record
+  without the field (a shim of an earlier release) and a record the Hub
+  cannot read leave the reading by the status, as before. On a real
+  host the Hub usually cannot read the record (the file is the
+  runtime's, 0640), so there a workload's own 251 is still read as the
+  limit. A Hub of an earlier release refuses a record with the new
+  field and reads it as no record.
+- A build step that ends with 251 has no exit record the Hub reads. Its
+  message now names the status and both readings, and points to the
+  shim's line in the build's log, instead of saying that the scratch
+  tree grew past its limit.
+- `docs/podman.md` and `docs/troubleshooting.md` say this.
+- Tests: the move's refusals hold no path of the host's data directory
+  (`a_neutral_form_beside_data_with_no_note_is_kept_and_named`,
+  `a_state_the_note_cannot_explain_keeps_its_note`); a record of an
+  output refused once is recorded at the next look
+  (`a_refused_record_of_an_output_keeps_it_for_the_next_look`); the
+  sweep of outputs; `run_end` with and without the claim and with an
+  older shim's record; the shim's record with the limit and with a
+  workload that exits 251 by itself.
+- Tests changed because what they stated is no longer true:
+  `a_neutral_form_beside_data_with_no_note_is_kept_and_named` asserted
+  that the errors name the neutral form's path; it now asserts that
+  they name the space and no path of the host.

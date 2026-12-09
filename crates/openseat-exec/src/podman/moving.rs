@@ -1020,13 +1020,22 @@ impl PodmanBackend {
         // As the helper: while the neutral form exists, the data is not
         // simply here, so the frame never reads "the data never left"
         // from this answer (C145(1)).
+        // The path is the Hub's, for its log; the owner, who reads this
+        // as the deployment's failure, is told the space and the state
+        // (C157(1)).
         let neutral = self.settings.layout.moving(space);
         if self.hub_has(neutral.clone()).await? {
+            tracing::warn!(
+                backend = %self.settings.name,
+                space = %space,
+                "the look at the space's data is refused: its neutral form {} is there",
+                neutral.display()
+            );
             return Err(crate::error::refused(
                 "the space's data",
                 format!(
-                    "a move of this space is not finished: its neutral form {} is there",
-                    neutral.display()
+                    "the data of space `{space}` is in the middle of a move: a move of this \
+                     space is not finished on this backend"
                 ),
             ));
         }
@@ -1090,16 +1099,25 @@ impl PodmanBackend {
 
     /// The error of a note that does not match what is there: nothing is
     /// decided, and an operator looks (C142(1)).
+    /// The paths are the Hub's, for its log; the error, which can become
+    /// the deployment's failure, names the space and the state (C157(1)).
     fn noted_but(&self, space: SpaceId, noted: Noted, what: &str) -> Error {
+        tracing::warn!(
+            backend = %self.settings.name,
+            space = %space,
+            "the note {} says `{}`, but {what}; look at the space's data directory and at {}",
+            note_path(&self.moves_data_dir(), space).display(),
+            noted.word(),
+            self.settings.layout.moving(space).display()
+        );
         Error::new(
             ErrorCode::BackendRuntimeRefused,
             format!(
-                "the note {} says `{}`, but {what}; nothing is decided from it. Look at the \
-                 space's data directory and at {}; once the space's data is settled, remove \
-                 the note by hand",
-                note_path(&self.moves_data_dir(), space).display(),
+                "the note of the move of space `{space}` says `{}`, but {what}; nothing is \
+                 decided from it. The operator looks at the space's data directory and at \
+                 its neutral form, which the Hub's log names; once the space's data is \
+                 settled, the operator removes the note by hand",
                 noted.word(),
-                self.settings.layout.moving(space).display()
             ),
         )
     }
@@ -1108,15 +1126,22 @@ impl PodmanBackend {
     /// (C145(1)): which copy is the space's is not decided; both are kept
     /// and named, and the error is not one that says nothing changed, so
     /// the frame keeps the space held and asks again.
+    /// The path is the Hub's, for its log (C157(1)).
     fn neutral_unexplained(&self, space: SpaceId, call: &str) -> Error {
+        tracing::warn!(
+            backend = %self.settings.name,
+            space = %space,
+            "{call}: the neutral form {} is there with no note of a move, beside data here",
+            self.settings.layout.moving(space).display()
+        );
         Error::new(
             ErrorCode::BackendRuntimeRefused,
             format!(
-                "{call}: the neutral form {} is there with no note of a move on this backend, \
-                 and the space's data directory here holds data; which copy is the space's is \
-                 not decided from it. Look at both; once the space's data is settled, remove \
-                 the other copy by hand",
-                self.settings.layout.moving(space).display()
+                "{call}: the neutral form of space `{space}` is there with no note of a move \
+                 on this backend, and the space's data directory here holds data; which copy \
+                 is the space's is not decided from it. The operator looks at both, which the \
+                 Hub's log names; once the space's data is settled, the operator removes the \
+                 other copy by hand"
             ),
         )
     }
