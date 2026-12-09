@@ -264,8 +264,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/spaces.rs",
-        81,
-        "ef24939a46f8e390af8ca70adc654739dc334a8cdfcea203dadf5593085ee11c",
+        79,
+        "3776af8234ec4304e3050c6ca5152fda8cd19fb9ccebaf527981b68339ca9cee",
     ),
     (
         "src/sqlite/variants.rs",
