@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{Answers, App, Asked, Hub, Places, secs};
+use common::{Answers, App, Asked, Claims, Hub, NodePlaces, Places, secs};
 use openseat_dispatch::{
     Acquired, DispatchOptions, Gate, InstanceState, Noted, Request, SpaceState,
 };
@@ -853,6 +853,91 @@ async fn an_idle_instance_takes_work_while_its_scaling_down_is_asked_about() {
         "its place was not asked for again"
     );
     drop(lease);
+}
+
+/// The set-up of the tests of a place that is asked for again: the idle
+/// instance is asked about while a visitor takes it, and its question is
+/// answered yes while `claims` say what happens to the claim that follows.
+async fn kept_by_a_visitor_then(claims: Claims) -> (Places, Hub, NodePlaces, App, InstanceId) {
+    let places = Places::default();
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    let app = service(4).tune(|s| {
+        s.capacity.min_instances = Some(1);
+        s.capacity.idle_timeout = Some(units::Duration::from_secs(10));
+    });
+    let instance = deployed(&h, &app, "h1").await;
+    let other = places.node(std::sync::Arc::new(|| 0));
+    other
+        .claim(
+            app.space,
+            app.version,
+            0,
+            limits(4, 1),
+            ClaimReason::Demand,
+            None,
+        )
+        .await
+        .unwrap();
+    h.run(secs(9)).await;
+    places.answer(Answers::Held);
+    places.claims(claims);
+    let spin = || async {
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+    };
+    for _ in 0..2 {
+        h.clock.advance(secs(1));
+        h.d.poke_all();
+        spin().await;
+    }
+    let waiting = asking(&h, &app);
+    spin().await;
+    let Acquired::Granted(lease) = waiting.await.unwrap() else {
+        panic!("the visitor was not granted");
+    };
+    std::mem::forget(lease);
+    places.release();
+    spin().await;
+    h.clock.advance(secs(1));
+    h.d.poke_all();
+    spin().await;
+    (places, h, node, app, instance)
+}
+
+/// [C139(2)] The claim that asks again for the place of an instance that
+/// took work is refused: the maximum is the cluster's, so the instance is
+/// stopped, with the cause `over_limit` and the event `space.over_limit`.
+#[tokio::test]
+async fn an_instance_whose_place_is_refused_again_is_stopped() {
+    let (places, h, node, app, instance) = kept_by_a_visitor_then(Claims::Full).await;
+    h.settle().await;
+    let over = h.events.of("space.over_limit");
+    assert_eq!(over.len(), 1, "{:?}", h.events.of("instance.stopping"));
+    assert_eq!(over[0].detail["instances"][0], instance.as_str());
+    assert_eq!(
+        h.events.last_cause("instance.stopping").as_deref(),
+        Some("over_limit")
+    );
+    assert_eq!(places.of(&node.id, app.space), 0, "it holds no place");
+}
+
+/// [C139(2)] The claim gets no answer: the instance runs on without a
+/// place, and the next comparison asks for one again.
+#[tokio::test]
+async fn an_instance_whose_claim_got_no_answer_asks_again_at_the_next_comparison() {
+    let (places, h, node, app, instance) = kept_by_a_visitor_then(Claims::Fail).await;
+    assert_eq!(
+        h.in_state(app.space, InstanceState::Ready),
+        vec![instance.clone()]
+    );
+    assert_eq!(places.of(&node.id, app.space), 0);
+    places.claims(Claims::ByTheRules);
+    let compared = h.d.compare_places().await.unwrap();
+    assert_eq!(compared.claimed, vec![instance]);
+    assert_eq!(places.of(&node.id, app.space), 1);
+    assert_eq!(h.events.count("space.over_limit"), 0);
 }
 
 /// [C131(2)] The place of an instance that ended counts as given up and

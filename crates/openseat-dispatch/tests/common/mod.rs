@@ -643,6 +643,17 @@ use openseat_types::ports::{
     ClaimReason, Claimed, Dropped, PlaceLimits, Placement, PortFuture, RunningPlaces,
 };
 
+/// How the claims of a `Places` are answered, apart from its other calls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Claims {
+    #[default]
+    ByTheRules,
+    /// Every claim is refused as full.
+    Full,
+    /// Every claim fails, as while the database cannot be reached.
+    Fail,
+}
+
 /// How a `Places` answers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Answers {
@@ -693,6 +704,10 @@ struct PlacesInner {
     /// By space, node, version and `wanted` number.
     entries: BTreeMap<(SpaceId, String, VersionId, i64), u32>,
     answers: Answers,
+    /// How claims are answered, whatever `answers` says: for the tests of
+    /// a claim that is refused, or that gets no answer, after a question
+    /// that was answered.
+    claims: Claims,
     asked: Vec<Asked>,
     /// The most current entries a space had after any claim.
     peak: BTreeMap<SpaceId, u32>,
@@ -741,6 +756,11 @@ impl Places {
 
     pub fn answer(&self, answers: Answers) {
         self.lock().answers = answers;
+    }
+
+    /// How claims are answered from now on.
+    pub fn claims(&self, claims: Claims) {
+        self.lock().claims = claims;
     }
 
     /// Lets the calls that wait under [`Answers::Held`] go on, and answers
@@ -858,8 +878,16 @@ impl Placement for NodePlaces {
             self.seen.lock().unwrap().push((self.starts)());
             self.reached().await?;
             let mut inner = self.places.lock();
+            if inner.claims == Claims::Fail {
+                return Err(Error::new(
+                    ErrorCode::StorageDatabaseUnavailable,
+                    "the test's places do not answer claims",
+                ));
+            }
             let row = inner.wanted.get(&space).copied().unwrap_or(0);
-            let answer = if wanted != row {
+            let answer = if inner.claims == Claims::Full {
+                Claimed::Full
+            } else if wanted != row {
                 Claimed::Stale { wanted: row }
             } else {
                 inner.minimum.insert(space, limits.min);

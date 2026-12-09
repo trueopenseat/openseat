@@ -7,9 +7,10 @@
 //! build with the feature `cluster-preview`, as a build without it
 //! admits one member (C90), the database of the harness, and Python at
 //! `/usr/local/bin/python3`. Without them each test writes one line and
-//! passes. The space is a service of an operator's content type that
-//! needs no environment: a small server of Python's own library on the
-//! socket the Hub names.
+//! passes. The space is a service of an operator's content type with a
+//! `python_uv` environment, as the planner demands of a service (a
+//! `pyproject.toml` and a `uv.lock`): a small server of Python's own
+//! library on the socket the Hub names.
 
 #[path = "common/cluster.rs"]
 mod cluster;
@@ -261,12 +262,15 @@ fn a_node_that_rejoins_keeps_only_the_instances_there_is_room_for() {
         Duration::from_secs(120),
         || all_places(&cluster) == 3,
     );
-    let name = cluster.node(2).name().to_owned();
-    if !places(&cluster).contains_key(&name) {
-        eprintln!("skipped: the third node holds no place of the space");
-        return;
-    }
-    cluster.node(2).cut_database();
+    // Each node waits a random time before it starts for the minimum, so
+    // which nodes hold the three places is not known: the node that is
+    // cut off is one that holds a place, and the test never skips.
+    let held = places(&cluster);
+    let cut = (0..NODES)
+        .find(|index| held.contains_key(cluster.node(*index).name()))
+        .unwrap_or_else(|| panic!("no node holds a place: {held:?}"));
+    let name = cluster.node(cut).name().to_owned();
+    cluster.node(cut).cut_database();
     // Declared gone by the janitor after the node timeout, and the
     // others start what is missing.
     eventually(
@@ -277,7 +281,7 @@ fn a_node_that_rejoins_keeps_only_the_instances_there_is_room_for() {
             !held.contains_key(&name) && held.values().sum::<i64>() == 3
         },
     );
-    cluster.node(2).reconnect_database();
+    cluster.node(cut).reconnect_database();
     eventually(
         "the node that rejoined to stop what has no place",
         Duration::from_secs(120),

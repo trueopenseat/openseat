@@ -455,7 +455,9 @@ impl Dispatcher {
                     if let Some(instance) = core.instances.get_mut(&id) {
                         instance.place = Place::None;
                     }
-                    if core.stop(&id, "over_limit", now) {
+                    // No limit was reached: the cause says what is
+                    // missing (C139(3), L4).
+                    if core.stop(&id, "no_spec", now) {
                         stopped.push(id);
                     }
                     continue;
@@ -501,6 +503,100 @@ impl Dispatcher {
                 report.stopped.extend(stopped);
             }
             shared.poke();
+        }
+        // An instance that runs and has no place (one whose claim for demand
+        // was refused or not answered, or one adopted from an earlier
+        // spec) asks for one, the oldest first; one that gets none is
+        // stopped (C139(2)). It is in no entry of the store, so the
+        // comparison above does not see it.
+        for shared in &spaces {
+            let unplaced: Vec<(InstanceId, VersionId, i64, PlaceLimits)> = {
+                let core = shared.lock();
+                let mut found: Vec<_> = core
+                    .instances
+                    .values()
+                    .filter(|i| i.place == Place::None && i.state == InstanceState::Ready)
+                    .filter_map(|i| {
+                        let spec = core.spec_of(i)?;
+                        Some((
+                            (i.started_wall, i.id.clone()),
+                            i.version_id,
+                            spec.wanted,
+                            limits_of(spec),
+                        ))
+                    })
+                    .collect();
+                found.sort_by(|a, b| a.0.cmp(&b.0));
+                found
+                    .into_iter()
+                    .map(|((_, id), version, wanted, limits)| (id, version, wanted, limits))
+                    .collect()
+            };
+            let mut stopped = Vec::new();
+            let mut version_stopped = None;
+            for (id, version, wanted, limits) in unplaced {
+                let claim = placed.placement.claim(
+                    shared.id,
+                    version,
+                    wanted,
+                    limits,
+                    ClaimReason::Demand,
+                    None,
+                );
+                match timed(ctx, CALL_LIMIT, claim).await {
+                    Some(Ok(Claimed::Yes)) => {
+                        // Only an instance that still has none and still
+                        // runs holds what was claimed; any other gives it
+                        // back.
+                        let kept = {
+                            let mut core = shared.lock();
+                            match core.instances.get_mut(&id) {
+                                Some(instance)
+                                    if instance.place == Place::None
+                                        && instance.state == InstanceState::Ready =>
+                                {
+                                    instance.place = Place::Held(wanted);
+                                    true
+                                }
+                                _ => false,
+                            }
+                        };
+                        if kept {
+                            report.claimed.push(id);
+                        } else {
+                            let _ = placed
+                                .placement
+                                .give_back(shared.id, version, wanted, None)
+                                .await;
+                        }
+                    }
+                    Some(Ok(Claimed::Full | Claimed::HeldBy(_) | Claimed::UserElsewhere(_))) => {
+                        let mut core = shared.lock();
+                        let now = ctx.clock.now();
+                        if core.stop(&id, "over_limit", now) {
+                            version_stopped = Some(version);
+                            stopped.push(id);
+                        }
+                    }
+                    Some(Ok(Claimed::Stale { wanted })) => (placed.stale)(shared.id, wanted),
+                    // No answer: it runs on, and the next comparison asks.
+                    Some(Err(_)) | None => {}
+                }
+            }
+            if let Some(version) = version_stopped {
+                let core = shared.lock();
+                core.event(
+                    "space.over_limit",
+                    Some(ErrorCode::NodeAtCapacity),
+                    json!({
+                        "instances": stopped.iter().map(InstanceId::as_str).collect::<Vec<_>>(),
+                        "version_id": version,
+                    }),
+                );
+                drop(core);
+                report.stopped.extend(stopped);
+                shared.poke();
+            }
         }
         // A number that could not be moved before is moved now.
         for shared in &spaces {
@@ -654,6 +750,8 @@ impl SpaceCore {
                                 limits,
                             }));
                         }
+                        // Busy, and with no specification to claim by.
+                        (true, None) => self.drain(&instance, "no_spec", now),
                         _ => self.drain(&instance, "idle", now),
                     }
                 } else {
@@ -673,24 +771,32 @@ impl SpaceCore {
                 self.moved();
             }
             PlaceCall::Reclaim {
-                instance, wanted, ..
+                instance,
+                version,
+                wanted,
+                ..
             } => match answer {
                 Some(true) => {
                     if let Some(found) = self.instances.get_mut(&instance) {
                         found.place = Place::Held(wanted);
                     }
                 }
-                // Refused: the instance stays while its sessions last, and
-                // the comparison asks again; one that is idle now goes.
-                Some(false) => {
-                    let idle = self.instances.get(&instance).is_some_and(|found| {
-                        found.state == InstanceState::Ready && found.in_use == 0
-                    });
-                    if idle {
-                        self.drain(&instance, "idle", now);
-                    }
+                // Refused: there is no room for it, and the maximum is a
+                // promise of the cluster as a whole (C139(2)): it is
+                // stopped, and the event `space.over_limit` says so.
+                Some(false) if self.stop(&instance, "over_limit", now) => {
+                    self.event(
+                        "space.over_limit",
+                        Some(ErrorCode::NodeAtCapacity),
+                        json!({
+                            "instances": [instance.as_str()],
+                            "version_id": version,
+                        }),
+                    );
                 }
-                // No answer: the next comparison asks.
+                Some(false) => {}
+                // No answer: it has no place, and the next comparison
+                // asks for one again.
                 None => {}
             },
             PlaceCall::Restamp { version, from, to } => {
