@@ -340,6 +340,25 @@ async fn a_late_success_whose_result_the_log_does_not_take_gets_it_at_the_next_s
     assert!(result.error.is_none(), "{result:?}");
 }
 
+/// [C134(2)] A log that goes away between the look at it and the lock on
+/// it is not written to without a lock: the look is made again, and the
+/// file that receives the end is the one that is locked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_removed_before_its_lock_is_not_appended_to_without_the_lock() {
+    let hub = Hub::new().await;
+    let id = active_and_unended(&hub).await;
+    hub.deployer.logs().remove_before_lock(id);
+    assert_eq!(hub.deployer.release_undriven_locks().await.unwrap(), 1);
+    assert!(ends_with_result(&hub, id), "the end is written");
+    assert_eq!(
+        hub.deployer.logs().locks_taken(id),
+        1,
+        "the end was written to a file that no lock held"
+    );
+    assert_eq!(stored_successes_of(&hub, id).await.len(), 1);
+    assert_eq!(hub.deployer.recover().await.unwrap().ends, vec![]);
+}
+
 /// [G6, stage 5 C57(4)] An activation that landed although its answer
 /// said otherwise is found by the next attempt's read, and is not sent a
 /// second time: no job's refresh runs are made twice.

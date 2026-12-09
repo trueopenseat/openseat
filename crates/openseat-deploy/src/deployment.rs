@@ -3418,6 +3418,11 @@ impl<S: Store + 'static> Deployer<S> {
     /// janitor of another node may both come here for one deployment.
     /// The second waits, reads the end again, and finds what the first
     /// wrote. A writer that cannot get the lock writes nothing now.
+    ///
+    /// A log that went away between the look at it and the lock on it
+    /// is looked at again, once: the decision whether the log is here,
+    /// and with it whose file is locked, is made again, and nothing is
+    /// appended to a file that no lock holds (C134(2)).
     async fn write_end_of(
         &self,
         row: &Deployment,
@@ -3425,17 +3430,36 @@ impl<S: Store + 'static> Deployer<S> {
         janitor: bool,
         ended_here: bool,
     ) -> Result<bool> {
+        for _ in 0..2 {
+            if let Some(written) = self.write_end_once(row, was, janitor, ended_here).await? {
+                return Ok(written);
+            }
+        }
+        Err(internal(
+            "the deployment log went away while its end was written; a later try asks again",
+        ))
+    }
+
+    /// One look and one write of [`Deployer::write_end_of`]. `Ok(None)`
+    /// when the log went away before it could be locked.
+    async fn write_end_once(
+        &self,
+        row: &Deployment,
+        was: Option<DeploymentState>,
+        janitor: bool,
+        ended_here: bool,
+    ) -> Result<Option<bool>> {
         let inner = &self.inner;
         let id = row.id;
         let interrupted_row = match row.state {
             DeploymentState::Succeeded => false,
             DeploymentState::Failed if row.error_code == Some(ErrorCode::DeployInterrupted) => true,
             // Not ended, or ended otherwise: what ends it writes its end.
-            _ => return Ok(false),
+            _ => return Ok(Some(false)),
         };
         let mut end = inner.logs.end(id).await;
         if end == LogEnd::Result {
-            return Ok(false);
+            return Ok(Some(false));
         }
         if end == LogEnd::NotRead {
             // The log may end with its result (C128(3)): nothing is
@@ -3457,7 +3481,7 @@ impl<S: Store + 'static> Deployer<S> {
             // The database has the end, and no log here waits for one.
             // A start that was given the deployment by its join makes
             // the log only together with the event.
-            return Ok(false);
+            return Ok(Some(false));
         }
         // The log is opened before anything is written: an end whose log
         // cannot be opened is not written in part.
@@ -3474,6 +3498,13 @@ impl<S: Store + 'static> Deployer<S> {
             }
             if here || log.is_some() {
                 lock = self.lock_end(id).await?;
+                if lock.is_none() && here {
+                    // The file went away between the look and the lock
+                    // (C134(2)). Nothing is appended to a file that no
+                    // lock holds: the look is made again.
+                    inner.logs.close(id);
+                    return Ok(None);
+                }
             }
             if here {
                 // Opened under the lock: it counts what is in the file
@@ -3509,7 +3540,7 @@ impl<S: Store + 'static> Deployer<S> {
             if end == LogEnd::Result {
                 release(lock).await;
                 inner.logs.close(id);
-                return Ok(false);
+                return Ok(Some(false));
             }
         }
         // A writer that was cut after the mark may have stored the
@@ -3552,7 +3583,7 @@ impl<S: Store + 'static> Deployer<S> {
                  the mark or the result, or the event could not be stored",
             ));
         }
-        Ok(true)
+        Ok(Some(true))
     }
 
     /// The lock of the log of the deployment `id`, see

@@ -298,6 +298,10 @@ pub struct DeployLogs {
     /// The deployments whose log's end is answered as not read. For
     /// tests ([`DeployLogs::fail_reads_of_end`]).
     unread: Mutex<HashSet<DeploymentId>>,
+    /// The deployments whose log file is removed just before its next
+    /// lock, and how many locks were taken on each log. For tests
+    /// ([`DeployLogs::remove_before_lock`]).
+    probe: Mutex<(HashSet<DeploymentId>, HashMap<DeploymentId, usize>)>,
 }
 
 impl DeployLogs {
@@ -307,7 +311,28 @@ impl DeployLogs {
             live: Arc::new(Mutex::new(HashMap::new())),
             unended: Mutex::new(HashSet::new()),
             unread: Mutex::new(HashSet::new()),
+            probe: Mutex::new((HashSet::new(), HashMap::new())),
         }
+    }
+
+    /// Removes the log of a deployment just before the next lock on it
+    /// is asked for: the file that goes away between a look at it and the
+    /// lock. For tests.
+    #[doc(hidden)]
+    pub fn remove_before_lock(&self, deployment: DeploymentId) {
+        self.probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .insert(deployment);
+    }
+
+    /// How many locks on the end of a deployment's log were taken. For
+    /// tests.
+    #[doc(hidden)]
+    pub fn locks_taken(&self, deployment: DeploymentId) -> usize {
+        let probe = self.probe.lock().unwrap_or_else(|e| e.into_inner());
+        probe.1.get(&deployment).copied().unwrap_or(0)
     }
 
     /// Makes every read of the end of a deployment's log answer as a
@@ -498,6 +523,15 @@ impl DeployLogs {
     #[doc(hidden)]
     pub async fn lock_end(&self, deployment: DeploymentId) -> Result<Option<EndLock>> {
         let path = self.path(deployment);
+        let vanishes = self
+            .probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .remove(&deployment);
+        if vanishes {
+            let _ = std::fs::remove_file(&path);
+        }
         // To append, not to read: on a file system of the network an
         // exclusive lock needs a file that is open for writing.
         let opened = shared_files::call(move || OpenOptions::new().append(true).open(&path)).await;
@@ -522,6 +556,13 @@ impl DeployLogs {
             .await
             .map_err(|e| io_error("cannot lock the deployment log", &e))?;
             if held {
+                *self
+                    .probe
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .1
+                    .entry(deployment)
+                    .or_default() += 1;
                 return Ok(Some(EndLock { file }));
             }
             if waited.elapsed() >= END_LOCK_WAIT {
