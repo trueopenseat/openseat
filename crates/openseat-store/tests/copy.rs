@@ -570,7 +570,7 @@ mod on_postgres {
     async fn placement_is_left_out_in_both_directions() {
         use openseat_store::conformance::members::joined;
         use openseat_store::model::{ClaimReason, Claimed, PlaceClaim, PlaceLimits};
-        use openseat_store::repo::{MemberRepo, PlacementRepo, SpaceRepo, Store, UserRepo};
+        use openseat_store::repo::Store;
         use openseat_types::id::{SpaceId, UserId, VersionId};
         let Some(server) = server("placement_is_left_out_in_both_directions").await else {
             return;

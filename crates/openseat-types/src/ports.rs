@@ -660,10 +660,7 @@ pub trait Placement: Send + Sync {
     /// Compares the node's places with `running`, which is all it runs:
     /// places for instances that are not there are given back. What runs
     /// without a place is answered. Nothing is added.
-    fn compare<'a>(
-        &'a self,
-        running: &'a [RunningPlaces],
-    ) -> PortFuture<'a, Result<Vec<Dropped>>>;
+    fn compare<'a>(&'a self, running: &'a [RunningPlaces]) -> PortFuture<'a, Result<Vec<Dropped>>>;
 }
 
 #[cfg(test)]
