@@ -2524,6 +2524,218 @@ mod tests {
         (calls, faults)
     }
 
+    /// The source, read (C69, C74): in the files that work on the data
+    /// directory for a request, a log or an output, nothing opens,
+    /// reads, lists, renames or removes a name outside a guarded call.
+    /// A call on a file must stand inside the brackets of a guarded
+    /// call, or in a function that is only ever the work of one (named
+    /// here, file by file).
+    ///
+    /// The calls themselves are made in `openseat-types`
+    /// (`shared::files`), which opens a name from its parent directory:
+    /// the test `open_named_opens_the_parent_first` there shows that.
+    ///
+    /// Not covered, and why:
+    /// - `openseat-exec`: `env/mod.rs` but for the record of an
+    ///   environment, `runs.rs`, `process.rs`, `hub_dir.rs`,
+    ///   `build_proxy.rs` and `connect.rs`: the trees of builds, runs
+    ///   and instances, which the claims of piece 5.2b2 name anew;
+    ///   `podman/` and `systemd/`: work as root or through the helper;
+    ///   `fake.rs`, `conformance/`: tests.
+    /// - `openseat-deploy`: the thread of `bundle.rs` that unpacks an
+    ///   upload, which waits for the client's bytes; `deployment.rs`,
+    ///   `foreign.rs`, `runner.rs`, `images.rs`, `remains.rs`: steps of
+    ///   a deployment or a run on trees, as above; `retention.rs`:
+    ///   piece 5.2a3's.
+    /// - `openseat-hub`: what reads the configuration, the keys, the
+    ///   host and the runtime directory, none of which is under the
+    ///   shared data directory's rule; `api/sources.rs` and
+    ///   `api/content_types.rs`, which work in a temporary directory
+    ///   of an upload.
+    #[test]
+    fn no_file_of_the_data_directory_is_touched_outside_a_guarded_call() {
+        // (file, the functions that are only the work of a guarded call)
+        const COVERED: [(&str, &[&str]); 7] = [
+            ("openseat-exec/src/logs.rs", &[]),
+            (
+                "openseat-deploy/src/deploy_log.rs",
+                &[
+                    "reopen",
+                    "end_with_newline",
+                    "read_file_bounded",
+                    "count_file",
+                    "read_tail",
+                ],
+            ),
+            ("openseat-deploy/src/output.rs", &["choose_index", "measure"]),
+            (
+                "openseat-proxy/src/static_output.rs",
+                &["open_beneath", "lookup"],
+            ),
+            ("openseat-hub/src/api/logs.rs", &[]),
+            ("openseat-hub/src/api/runs.rs", &[]),
+            ("openseat-hub/src/api/deployments.rs", &[]),
+        ];
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut guarded = 0;
+        let mut faults = Vec::new();
+        for (file, work) in COVERED {
+            let text = std::fs::read_to_string(crates.join(file)).unwrap();
+            for name in work {
+                assert!(
+                    text.contains(&format!("\nfn {name}(")) || text.contains(&format!("\nfn {name}<"))
+                        || text.contains(&format!("\npub fn {name}(")),
+                    "{file} has no function `{name}`"
+                );
+            }
+            let (calls, bad) = file_calls_outside_a_guarded_call(&text, work);
+            guarded += calls;
+            for line in bad {
+                faults.push(format!("{file}:{line}"));
+            }
+        }
+        assert!(guarded >= 10, "the guarded calls are found: {guarded}");
+        assert!(
+            faults.is_empty(),
+            "a file is touched outside a guarded call: {faults:?}"
+        );
+    }
+
+    /// How many guarded calls `source` makes outside its tests, and the
+    /// lines of the calls on files that stand neither in the brackets
+    /// of one nor in a function of `work`.
+    fn file_calls_outside_a_guarded_call(source: &str, work: &[&str]) -> (usize, Vec<usize>) {
+        const GUARDS: [&str; 5] = [
+            "guarded(",
+            "files::call(",
+            "files::call_blocking(",
+            "files::long(",
+            ".answer(",
+        ];
+        const PLAIN: [&str; 7] = [
+            "tokio::fs::",
+            "File::open(",
+            "File::create(",
+            "spawn_blocking(",
+            "rustix::fs::open(",
+            "openat(",
+            "read_dir(",
+        ];
+        let source = match source.find("\n#[cfg(test)]\nmod tests") {
+            Some(end) => &source[..end],
+            None => source,
+        };
+        let bytes = source.as_bytes();
+        // Where code is: not in a comment, a string or a character.
+        let mut code = vec![true; bytes.len()];
+        let mut at = 0;
+        while at < bytes.len() {
+            let rest = &bytes[at..];
+            let skip = if rest.starts_with(b"//") {
+                rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len())
+            } else if rest[0] == b'"' {
+                let mut end = 1;
+                while end < rest.len() && rest[end] != b'"' {
+                    end += if rest[end] == b'\\' { 2 } else { 1 };
+                }
+                (end + 1).min(rest.len())
+            } else if rest[0] == b'\'' && rest.len() > 2 && rest[2] == b'\'' {
+                3
+            } else if rest.starts_with(b"'\\") && rest.len() > 3 && rest[3] == b'\'' {
+                4
+            } else {
+                at += 1;
+                continue;
+            };
+            code[at..at + skip].fill(false);
+            at += skip;
+        }
+        // The brackets of each guarded call.
+        let mut inside = vec![false; bytes.len()];
+        let mut calls = 0;
+        for guard in GUARDS {
+            for (start, _) in source.match_indices(guard) {
+                if !code[start] || source[..start].ends_with("fn ") {
+                    continue;
+                }
+                calls += 1;
+                let open = start + guard.len() - 1;
+                let mut depth = 0usize;
+                for (offset, byte) in bytes[open..].iter().enumerate() {
+                    if !code[open + offset] {
+                        continue;
+                    }
+                    match byte {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        inside[open..=open + offset].fill(true);
+                        break;
+                    }
+                }
+            }
+        }
+        // The functions that are the work of a guarded call.
+        for name in work {
+            for head in [format!("\nfn {name}"), format!("\npub fn {name}")] {
+                if let Some(start) = source.find(&head) {
+                    let end = source[start..]
+                        .find("\n}\n")
+                        .map_or(source.len(), |end| start + end);
+                    inside[start..end].fill(true);
+                }
+            }
+        }
+        let mut found: Vec<usize> = PLAIN
+            .iter()
+            .flat_map(|token| source.match_indices(token).map(|(at, _)| at))
+            .collect();
+        // A function of `std::fs`, not a type of it.
+        found.extend(source.match_indices("std::fs::").filter_map(|(at, token)| {
+            let next = bytes.get(at + token.len())?;
+            next.is_ascii_lowercase().then_some(at)
+        }));
+        let mut faults: Vec<usize> = found
+            .into_iter()
+            .filter(|at| code[*at] && !inside[*at])
+            .map(|at| source[..at].matches('\n').count() + 1)
+            .collect();
+        faults.sort_unstable();
+        faults.dedup();
+        (calls, faults)
+    }
+
+    #[test]
+    fn the_reader_of_the_source_finds_a_file_touched_outside_a_guarded_call() {
+        let check = |source: &str| file_calls_outside_a_guarded_call(source, &["work"]);
+        // In the brackets of a guarded call, also over several lines
+        // and behind a bracket in a string.
+        let good = "fn f() {\n    guarded(move || {\n        let _ = \")\";\n        \
+                    std::fs::rename(a, b)\n    });\n}\n";
+        assert_eq!(check(good), (1, vec![]));
+        let awaited = "async fn f() {\n    files::call(move || std::fs::metadata(p)).await;\n}\n";
+        assert_eq!(check(awaited), (1, vec![]));
+        // Outside one.
+        let bare = "fn f() {\n    guarded(move || 1);\n    std::fs::rename(a, b);\n}\n";
+        assert_eq!(check(bare), (1, vec![3]));
+        let runtime = "async fn f() {\n    tokio::fs::File::open(p).await;\n    \
+                       tokio::task::spawn_blocking(move || 1).await;\n}\n";
+        assert_eq!(check(runtime), (0, vec![2, 3]));
+        let opened = "fn f() {\n    let f = File::open(p);\n    for e in std::fs::read_dir(d) {}\n}\n";
+        assert_eq!(check(opened), (0, vec![2, 3]));
+        // A function that is the work of a guarded call, and one that
+        // is not.
+        let work = "use x;\nfn work(p: &Path) {\n    std::fs::read(p);\n}\n\nfn other(p: &Path) {\n    \
+                    std::fs::read(p);\n}\n";
+        assert_eq!(check(work), (0, vec![7]));
+        // A type of `std::fs`, a comment and the tests are not calls.
+        let quiet = "// std::fs::read(p)\nfn f(o: std::fs::OpenOptions) {}\n\n#[cfg(test)]\nmod tests {\n    \
+                     fn t() { std::fs::read(p); }\n}\n";
+        assert_eq!(check(quiet), (0, vec![]));
+    }
+
     #[test]
     fn the_reader_of_the_source_finds_a_call_under_a_lock() {
         let bad = "fn f() {\n    let held = self.state.lock();\n    shared.call(move || 1);\n}\n";
