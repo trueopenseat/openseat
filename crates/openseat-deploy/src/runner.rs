@@ -1457,9 +1457,15 @@ impl<S: Store + 'static> Deployer<S> {
         // another name are the janitor's (stage 5, C116(2)): this node
         // cannot see how they ended. The succession has moved the runs of
         // the member this node succeeded to its own id.
+        //
+        // The runs are read before the members (C129(2)): a member that
+        // joins between the two readings is then known when its runs
+        // are looked at. And whatever this reading says, the store moves
+        // no run from a member that lives.
+        let unfinished = inner.store.list_unfinished_runs().await?;
         let earlier = self.earlier_work().await?;
         let me = NodeId(self.node_id());
-        for mut run in inner.store.list_unfinished_runs().await? {
+        for mut run in unfinished {
             if locked(&inner.jobs.watched).contains(&run.id) || !earlier.takes(&run.node_id) {
                 continue;
             }
@@ -2431,7 +2437,15 @@ impl<S: Store + 'static> Deployer<S> {
                 next.time_limit = Some(millis(context.settings.run_timeout.as_std()));
                 let gate = take_gate(&run, context.settings.concurrency, limits.per_space);
                 // No run has a deadline yet: piece 5.2d2 brings it.
-                let taken = match inner.store.take_run(&next, &me, gate, false).await {
+                let mut answer = inner.store.take_run(&next, &me, gate, false).await;
+                if answer.is_err() {
+                    // The take may have been made and its answer lost
+                    // (C41). Asked again as it was, the store answers a
+                    // take that was made with the stored row (C129(3)):
+                    // else the run were going with no task to carry it.
+                    answer = inner.store.take_run(&next, &me, gate, false).await;
+                }
+                let taken = match answer {
                     Ok(Taken::Yes(stored)) => Ok(stored),
                     Ok(Taken::NotQueued) => Err(()),
                     // Another member took a run of the space meanwhile,
@@ -2600,7 +2614,13 @@ impl<S: Store + 'static> Deployer<S> {
             back.instance_id = None;
             back.time_limit = None;
             back.not_before = not_before;
-            match inner.store.update_run(&back, RunState::Running).await {
+            // Written as the run's holder (C129(4)): a run that was moved
+            // or taken back meanwhile is not this task's to put back.
+            match inner
+                .store
+                .update_run_as(&back, RunState::Running, &self.holder())
+                .await
+            {
                 Ok(_) => return true,
                 Err(StoreError::Conflict) => {}
                 Err(_) => return false,
@@ -2622,7 +2642,13 @@ impl<S: Store + 'static> Deployer<S> {
             let mut next = row;
             next.updated_at = self.now();
             next.instance_id = Some(InstanceId::new());
-            match self.inner.store.update_run(&next, RunState::Running).await {
+            // As the run's holder (C129(4)).
+            match self
+                .inner
+                .store
+                .update_run_as(&next, RunState::Running, &self.holder())
+                .await
+            {
                 Ok(stored) => return Some(stored),
                 Err(StoreError::Conflict) => {}
                 Err(_) => return None,

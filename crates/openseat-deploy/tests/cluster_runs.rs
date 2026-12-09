@@ -408,7 +408,26 @@ async fn a_run_that_names_another_member_is_not_written_by_its_old_task() {
     })
     .await;
     // The run is another member's now, as after it was moved or taken
-    // back by a later member of this node.
+    // back by a later member of this node. The member it named is
+    // ended first: the store moves no run from a member that lives
+    // (C129(2)).
+    assert!(
+        !hub.store
+            .move_run(
+                run.id,
+                &NodeId("node-1".to_owned()),
+                &NodeId("node-9".to_owned())
+            )
+            .await
+            .unwrap(),
+        "a living member keeps its run"
+    );
+    assert!(
+        hub.store
+            .leave_member(&NodeId("node-1".to_owned()), true)
+            .await
+            .unwrap()
+    );
     assert!(
         hub.store
             .move_run(
@@ -513,4 +532,38 @@ async fn the_task_of_an_earlier_member_stops_asking_for_the_end_it_was_writing()
         before,
         "it wrote nothing"
     );
+}
+
+/// [5.2d1b, C129(3)] A take whose answer is lost was made: the run is
+/// carried by the member that took it, started once, and ends. Before,
+/// the row said `running` and no task carried the run until the Hub was
+/// started again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_take_whose_answer_was_lost_is_carried_all_the_same() {
+    let hub = Hub::new().await;
+    hub.deployer.start_runner();
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    hub.store.arm("take_run", 1);
+    let run = hub
+        .deployer
+        .request_run(space.id, Some(hub.user))
+        .await
+        .unwrap();
+    hub.until("the run to be going", || async {
+        hub.fake.running_runs() == vec![run.id] && hub.backend.looked_at(run.id)
+    })
+    .await;
+    assert_eq!(hub.store.fired("take_run"), 1, "the first answer was lost");
+    assert!(hub.deployer.run_in_hand(run.id), "a task carries the run");
+    assert!(hub.fake.end_run(run.id, RunEnd::Success, Some(0)));
+    let ended = hub.run_ended(run.id).await;
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    let starts = hub
+        .fake
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, Call::StartRun { .. }))
+        .count();
+    assert_eq!(starts, 1, "started once");
 }
