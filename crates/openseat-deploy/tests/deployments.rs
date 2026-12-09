@@ -1658,6 +1658,48 @@ async fn a_project_file_over_the_limit_fails_the_plan_without_naming_a_path() {
     assert!(!error.message.contains('/'), "{}", error.message);
 }
 
+/// [C135, L2] A note that an earlier version left beside its log is read
+/// and removed at the next start, and its end is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_left_beside_its_log_by_an_earlier_version_is_read_and_removed() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    hub.backend.hold_prepare(true);
+    let project = project("sales", "[access]\nvisibility = \"public\"\n");
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_PY)).await;
+    hub.until("the build to be held", || async {
+        hub.backend.prepares_begun() > 0
+    })
+    .await;
+    hub.deployer
+        .logs()
+        .open(begun.id)
+        .await
+        .unwrap()
+        .refuse_after(0);
+    hub.backend.hold_prepare(false);
+    let ended = hub.finish(begun.id).await;
+    assert_eq!(ended.state, DeploymentState::Succeeded, "{ended:?}");
+    let note = hub.deployer.logs().note_path(begun.id);
+    assert!(note.is_file(), "the task noted the end");
+    let old = hub
+        .deployer
+        .logs()
+        .path(begun.id)
+        .with_file_name(format!("{}.owed", begun.id));
+    std::fs::rename(&note, &old).unwrap();
+
+    let next = Hub::on(hub.host.clone(), config());
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![begun.id]);
+    assert!(log_ends_with_result(&next, begun.id));
+    assert!(!old.exists(), "the old note is removed");
+    assert!(
+        !note.exists(),
+        "the note is removed once the result is written"
+    );
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![]);
+}
+
 /// [C132(1)] The task stored the end and the log did not take the result.
 /// The next start writes the result and no second event. A failure and a
 /// success are both that case; a deployment cut off before its task stored

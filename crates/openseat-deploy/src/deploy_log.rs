@@ -500,6 +500,59 @@ impl DeployLogs {
         }
     }
 
+    /// Takes in the notes that an earlier version left beside the logs
+    /// (L2 of the review of C135). Each is read and written at its place
+    /// in the runtime directory, then removed from the directory of the
+    /// logs. A note that cannot be read as a note is removed. A note that
+    /// cannot be read at all, or cannot be put at its new place, stays
+    /// for the next start. A note already at the new place is kept as it
+    /// is.
+    pub(crate) async fn adopt_old_notes(&self) {
+        for id in noted_in(self.dir.clone()).await {
+            let old = self.dir.join(format!("{id}.owed"));
+            let result: ResultEvent = match shared_files::read(&old, 1024 * 1024).await {
+                Ok(bytes) => match serde_json::from_slice(&bytes) {
+                    Ok(result) => result,
+                    Err(_) => {
+                        tracing::warn!(
+                            deployment = %id,
+                            "an old note of a result is not a note and was removed"
+                        );
+                        let _ = shared_files::remove_file(&old).await;
+                        continue;
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    tracing::warn!(
+                        deployment = %id,
+                        "an old note of a result could not be read; the next start tries again: {e}"
+                    );
+                    continue;
+                }
+            };
+            let new = self.owed_path(id);
+            let there = shared_files::call(move || Ok(new.exists()))
+                .await
+                .unwrap_or(false);
+            if !there && !self.note_owed_result(id, &result).await {
+                tracing::warn!(
+                    deployment = %id,
+                    "an old note of a result could not be moved; the next start tries again"
+                );
+                continue;
+            }
+            if let Err(e) = shared_files::remove_file(&old).await
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    deployment = %id,
+                    "an old note of a result could not be removed: {e}"
+                );
+            }
+        }
+    }
+
     /// Removes the note. A note that is already gone is nothing.
     pub(crate) async fn clear_owed_result(&self, deployment: DeploymentId) {
         let path = self.owed_path(deployment);
