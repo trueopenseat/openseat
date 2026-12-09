@@ -530,7 +530,7 @@ impl DeployLogs {
             .0
             .remove(&deployment);
         if vanishes {
-            let _ = std::fs::remove_file(&path);
+            let _ = shared_files::remove_file(&path).await;
         }
         // To append, not to read: on a file system of the network an
         // exclusive lock needs a file that is open for writing.
