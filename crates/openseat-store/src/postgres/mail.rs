@@ -9,8 +9,8 @@ use crate::model::{
 };
 use crate::repo::{MailRepo, StoreError, StoreResult};
 use openseat_types::ErrorCode;
-use openseat_types::event::Event;
 use openseat_types::api::runs::RunState;
+use openseat_types::event::Event;
 use openseat_types::id::{DeploymentId, MailId, RunId, SpaceId, UserId};
 use sqlx::postgres::PgRow;
 
@@ -338,7 +338,10 @@ impl MailRepo for PgStore {
         expected: RunState,
         writes: &EndWrites,
     ) -> StoreResult<EndedRun> {
-        match self.end("end_run", run, expected, writes, None, None).await? {
+        match self
+            .end("end_run", run, expected, writes, None, None)
+            .await?
+        {
             Ended::Yes(ended) => Ok(ended),
             // Only a write with a holder is answered so.
             Ended::NotMine => Err(StoreError::Conflict),

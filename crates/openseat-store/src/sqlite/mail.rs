@@ -10,8 +10,8 @@ use crate::model::{
 };
 use crate::repo::{MailRepo, StoreError, StoreResult};
 use openseat_types::ErrorCode;
-use openseat_types::event::Event;
 use openseat_types::api::runs::RunState;
+use openseat_types::event::Event;
 use openseat_types::id::{DeploymentId, MailId, RunId, SpaceId, UserId};
 use sqlx::sqlite::SqliteRow;
 

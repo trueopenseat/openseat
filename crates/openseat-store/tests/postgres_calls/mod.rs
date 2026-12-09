@@ -377,7 +377,12 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
             // The run waits and names another member: nothing is written.
             ignore(
                 store
-                    .end_run_as(&ended, &EndWrites::default(), &NodeId("node-9".to_owned()), None)
+                    .end_run_as(
+                        &ended,
+                        &EndWrites::default(),
+                        &NodeId("node-9".to_owned()),
+                        None,
+                    )
                     .await
                     .unwrap(),
             );
