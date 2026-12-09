@@ -320,9 +320,10 @@ impl Dispatcher {
     /// waits (C131 round b).
     pub fn mix_wait_seed(&self, salt: u64) {
         let seed = self.ctx.jitter.load(Ordering::Relaxed);
-        self.ctx
-            .jitter
-            .store(seed ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15), Ordering::Relaxed);
+        self.ctx.jitter.store(
+            seed ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+            Ordering::Relaxed,
+        );
     }
 
     /// Whether [`Dispatcher::shutdown`] was called.

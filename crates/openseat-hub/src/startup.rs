@@ -1098,10 +1098,8 @@ async fn build_app(
         // places of its instances; on SQLite it decides alone (stage 5,
         // C126(7)).
         let placing = if let Some(member) = holding.member()
-            && let Some(placement) = crate::placement::placement_for(
-                member.kind(),
-                member.following(),
-                {
+            && let Some(placement) =
+                crate::placement::placement_for(member.kind(), member.following(), {
                     let member = Arc::downgrade(member);
                     Arc::new(move || {
                         member.upgrade().map_or_else(
@@ -1110,9 +1108,7 @@ async fn build_app(
                             |member| member.id(),
                         )
                     })
-                },
-            )
-        {
+                }) {
             let stale = {
                 let deployer = deployer.clone();
                 Arc::new(move |space, _wanted| {
@@ -1120,11 +1116,9 @@ async fn build_app(
                     tokio::spawn(async move { deployer.respec(space).await });
                 })
             };
-            let node_salt = member
-                .id()
-                .as_str()
-                .bytes()
-                .fold(0_u64, |hash, byte| hash.wrapping_mul(31).wrapping_add(u64::from(byte)));
+            let node_salt = member.id().as_str().bytes().fold(0_u64, |hash, byte| {
+                hash.wrapping_mul(31).wrapping_add(u64::from(byte))
+            });
             dispatcher.place_with(placement, stale);
             dispatcher.mix_wait_seed(node_salt);
             deployer.number_specs();

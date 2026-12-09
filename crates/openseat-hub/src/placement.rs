@@ -7,13 +7,13 @@
 //! A Hub that is alone on a SQLite database sets none, and its dispatcher
 //! decides alone ([`placement_for`] answers `None`).
 
+use openseat_dispatch::{Dispatcher, Noted};
 use openseat_store::{DatabaseKind, HubStore, model::PlaceClaim, repo::PlacementRepo};
 use openseat_types::error::Result;
 use openseat_types::id::{NodeId, SpaceId, UserId, VersionId};
 use openseat_types::ports::{
     ClaimReason, Claimed, Dropped, PlaceLimits, Placement, PortFuture, RunningPlaces,
 };
-use openseat_dispatch::{Dispatcher, Noted};
 use std::sync::Arc;
 use std::time::Duration;
 
