@@ -1139,6 +1139,20 @@ impl Hub {
         true
     }
 
+    /// The name of the tree the row of `environment` records (C97): the
+    /// key and the number of the claim that built it.
+    pub async fn tree(&self, environment: &openseat_store::model::Environment) -> String {
+        use openseat_store::repo::EnvironmentRepo;
+        self.store
+            .environment_claim(environment.id)
+            .await
+            .unwrap()
+            .map_or_else(
+                || environment.key.clone(),
+                |claim| claim.tree_name(&environment.key),
+            )
+    }
+
     /// A new `fastapi` space owned by the test's user.
     pub async fn space(&self, name: &str) -> Space {
         self.deployer
