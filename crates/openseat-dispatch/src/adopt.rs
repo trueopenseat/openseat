@@ -408,12 +408,14 @@ impl Dispatcher {
             let mut core = shared.lock();
             let now = self.ctx.clock.now();
             let wall = self.ctx.clock.wall_ms();
+            let places = core.places();
             if wants && core.current.is_none() {
                 core.name = Some(spec.space_name.clone());
                 core.current = Some(Arc::clone(spec));
                 core.generation += 1;
                 // What was adopted as current has shown that it starts.
                 core.proven = core.generation;
+                core.spec_placed(spec, None);
             }
             let s = &spec.settings;
             // Sessions get this long to return before an instance may be
@@ -461,6 +463,15 @@ impl Dispatcher {
                     ends_gently: false,
                     // The binding is what the instance itself carries.
                     user: found.metadata.user_id,
+                    // An instance of the spec the space wants has, or
+                    // asks for, a place at the spec's number: the
+                    // comparison with what runs finds out which. One of
+                    // an earlier spec drains without one.
+                    place: if places && found.current {
+                        crate::place::Place::Held(spec.wanted)
+                    } else {
+                        crate::place::Place::None
+                    },
                 };
                 self.ctx.reserve(&found.backend, memory);
                 let state_text = match state {

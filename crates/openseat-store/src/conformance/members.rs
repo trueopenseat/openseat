@@ -201,6 +201,41 @@ pub async fn a_cleaning_names_the_deployments_it_failed_with<S: Store>(
         assert_eq!(row.error_code, Some(ErrorCode::DeployInterrupted));
     }
     assert_eq!(store.clean_member(&beta.id, &janitor).await.unwrap(), None);
+    // [C125(2)] What the cleaning failed is read again by the member's
+    // id, by any node and at any later time; a deployment of another
+    // member, and one that ended otherwise, is not among them.
+    let third = world(store, "third").await;
+    let fourth = world(store, "fourth").await;
+    let of_alpha = deployment_of(store, &third, &alpha.id).await;
+    let mut succeeded = deployment_of(store, &fourth, &alpha.id).await;
+    let succeeded_from = succeeded.state;
+    succeeded.state = DeploymentState::Succeeded;
+    succeeded.finished_at = Some(succeeded.updated_at);
+    store
+        .update_deployment(&succeeded, succeeded_from)
+        .await
+        .unwrap();
+    let owed: Vec<_> = store
+        .interrupted_deployments_of(&beta.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(owed, failed);
+    assert_eq!(
+        store.interrupted_deployments_of(&alpha.id).await.unwrap(),
+        vec![]
+    );
+    let mut cut = of_alpha.clone();
+    cut.state = DeploymentState::Failed;
+    cut.error_code = Some(ErrorCode::DeployInterrupted);
+    cut.fault = Some(Fault::Hub);
+    cut.finished_at = Some(cut.updated_at);
+    store.update_deployment(&cut, of_alpha.state).await.unwrap();
+    let owed = store.interrupted_deployments_of(&alpha.id).await.unwrap();
+    assert_eq!(owed.len(), 1);
+    assert_eq!(owed[0].id, of_alpha.id);
 }
 
 /// One member, from its join to its orderly stop.

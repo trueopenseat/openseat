@@ -12,6 +12,14 @@ mod types_dir;
 
 include!("common/safeguards_hub.rs");
 
+/// Undoes the twenty-third migration (stage 5, 5.2c1): the tables of
+/// placement go; then [`UNDO_22`].
+const UNDO_23: [&str; 3] = [
+    "DROP TABLE bound_instances",
+    "DROP TABLE placement_entries",
+    "DELETE FROM schema_migrations WHERE number = 23",
+];
+
 /// Undoes the twenty-second migration (stage 5, 5.2d1): the flag of a
 /// run's deadline goes; then [`UNDO_21`].
 const UNDO_22: [&str; 2] = [
@@ -81,8 +89,9 @@ async fn at_migration_16(database: &Path) {
         .connect()
         .await
         .unwrap();
-    for sql in UNDO_22
+    for sql in UNDO_23
         .into_iter()
+        .chain(UNDO_22)
         .chain(UNDO_21)
         .chain(UNDO_20)
         .chain(UNDO_19)

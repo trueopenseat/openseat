@@ -499,6 +499,8 @@ pub type OnEvent = Box<dyn Fn(&Event) + Send + Sync>;
 pub struct EventLog {
     events: Mutex<Vec<Event>>,
     on_event: Mutex<Option<Arc<OnEvent>>>,
+    /// Whether the next flush says that an event was dropped.
+    drops: std::sync::atomic::AtomicBool,
 }
 
 impl EventSink for EventLog {
@@ -514,6 +516,11 @@ impl EventSink for EventLog {
         }
         self.events.lock().unwrap().push(event);
     }
+
+    fn flush(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        let dropped = self.drops.swap(false, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { !dropped })
+    }
 }
 
 impl EventLog {
@@ -521,6 +528,12 @@ impl EventLog {
     /// kept.
     pub fn on_event(&self, on_event: Option<OnEvent>) {
         *self.on_event.lock().unwrap() = on_event.map(Arc::new);
+    }
+
+    /// The next flush says that an event was dropped, as a sink whose
+    /// queue was full or whose store refused the events.
+    pub fn drop_at_next_flush(&self) {
+        self.drops.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn all(&self) -> Vec<Event> {

@@ -333,6 +333,14 @@ What happens, and what the test checks:
     there is. It changes no other row. The way back is the backup taken
     before the upgrade: a Hub of an earlier release refuses a schema
     with the twenty-second migration.
+
+    The twenty-third migration, `0023_placement.sql` (stage 5), adds
+    the tables `placement_entries` and `bound_instances`, which say on
+    which node of a cluster an instance of a space runs. It changes no
+    row. The tables hold what runs at this moment and nothing to keep:
+    `openseat db copy` leaves them out, and deleting a space removes its
+    rows. The way back is the backup taken before the upgrade: a Hub of
+    an earlier release refuses a schema with the twenty-third migration.
 *   **The Hub is a member of its database (stage 5).** A configuration
     of the release before needs no change. What is different:
     *   *The member's lock.* A Hub holds a lock on the file `member.lock`
@@ -403,9 +411,12 @@ What happens, and what the test checks:
         `deployment.failed`. A start that is refused or killed before
         it wrote this loses nothing: the start after it reads the logs
         and writes what is missing. The result in the log is written
-        last. A start that was cut after the event and before the
-        result leaves the event to be written a second time; the
-        detail of that second event has `written_late`.
+        last. The event is stored once: a start that was cut after
+        the event and before the result leaves only the result to be
+        written. A start that was cut before the event was stored
+        leaves both, and the detail of the event has `written_late`
+        then. The event stands in the list of events at the time the
+        deployment was ended, not at the time the event was written.
 *   **The configuration (stage 4).** A configuration that stage 3d
     accepted is refused in two cases. Run `openseat-hub check` with the
     new program before the upgrade: it names the key and what to change.

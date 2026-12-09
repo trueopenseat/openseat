@@ -261,8 +261,14 @@ mod tests {
         for n in 0..50 {
             std::fs::create_dir(top.join(format!("d{n}"))).unwrap();
         }
-        // A directory it cannot read is reached only if counting goes on.
-        let hidden = top.join("d49");
+        // A directory it cannot read is reached only if counting goes on:
+        // it is the one the directory lists last, whatever order that is.
+        let hidden = std::fs::read_dir(&top)
+            .unwrap()
+            .last()
+            .unwrap()
+            .unwrap()
+            .path();
         std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
         let hidden_counts = rustix::fs::open(&hidden, DIR_FLAGS, Mode::empty()).is_err();
         let over = measure(&watched(&top, 1000, 3));

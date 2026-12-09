@@ -96,10 +96,12 @@ impl TableSpec {
 /// (C50). So do the members of a cluster, their heartbeats and where the
 /// instances of a space are placed: the Hubs that start on the target
 /// join it anew.
-pub const NOT_COPIED: [&str; 5] = [
+pub const NOT_COPIED: [&str; 7] = [
+    "bound_instances",
     "leases",
     "node_beats",
     "nodes",
+    "placement_entries",
     "schema_migrations",
     "space_placement",
 ];

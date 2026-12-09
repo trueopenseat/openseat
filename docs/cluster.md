@@ -166,26 +166,42 @@ On PostgreSQL one member at a time is the *janitor*: the one that holds
 the lease `janitor`. Every 10 seconds it looks at the members and:
 
 1.  declares `gone`, as `silent`, each other member whose heartbeat is
-    older than `cluster.node_timeout` by the database's clock, and
-    writes the event `node.gone` once for it;
+    older than `cluster.node_timeout` by the database's clock;
 2.  cleans up after each member that is `gone`, and after each member
     that `left` as `stopped_running` and whose heartbeat is older than
     `cluster.node_timeout`: the deployments it left under way fail with
-    `deploy.interrupted` (their log gets its last line, and the event
-    `deployment.failed` is written), its changes under way fail, and
-    its leases end. Its spaces can be deployed again at once;
-3.  records as `lost` each run that a member left going, once the wait
+    `deploy.interrupted`, its leases end, and the event `node.gone` is
+    written once for it. Its spaces can be deployed again at once. A
+    cleaning fails deployments only. A change of settings that was
+    under way names no node, and the janitor does not touch it;
+3.  writes the rest of the end of each deployment that a cleaning
+    failed, as for any other interrupted deployment: the event
+    `deployment.failed` and, in the deployment's log, the phase that
+    failed and the result;
+4.  records as `lost` each run that a member left going, once the wait
     is over for that member (see below), and ends the waiting run of a
     deployment whose member is ended: no other node has the version it
     was to render. Other waiting runs are started by any node;
-4.  removes the rows that ended more than a day ago, once none of
+5.  removes the rows that ended more than a day ago, once none of
     their runs is still recorded as going.
 
-A node judges the others only while its own heartbeats are on time: the
-last 6 of them, or the number that covers `cluster.node_timeout` when
-that is longer, each answered in time, and no write of its own held
-back. A database that is slow for every node therefore declares nobody;
-a node whose own way to the database is slow is declared by the others.
+The event `deployment.failed` of such a deployment is written once,
+whichever node writes it and however often it tries. The janitor writes
+the log only where the log's file is in its node's data directory. With
+the shared data directory that every node of a cluster mounts, that is
+every log that was begun. A janitor that stops after a cleaning loses
+nothing: the next pass, of this janitor or another, asks the database
+which ends are still owed and writes them.
+
+A node judges the others only while its own heartbeats cover
+`cluster.node_timeout`: they were written one after the other, no two
+of them further apart than 10 seconds, from `cluster.node_timeout` ago
+until now, and there are 6 of them at least. A database that is slow
+for every node therefore declares nobody, and a node whose own way to
+the database is slow is declared by the others. A node that was paused,
+for example while its machine was moved or a snapshot was taken, judges
+nobody until its heartbeats cover the timeout again: another node that
+was paused with it gets the time to write its own heartbeat first.
 
 ### The runs of a member that is gone
 
@@ -260,6 +276,18 @@ The refusal is
 [`storage.database_in_use`](./troubleshooting.md#storagedatabase_in_use).
 Stop the Hub on every node of the database, then run the command.
 
+A command declares a silent member gone as the janitor's first step
+does: when the member's heartbeat is older than `cluster.node_timeout`
+by the database's clock. It does so also when it is refused. A command
+sends no heartbeat, so the janitor's rule about its own heartbeats does
+not hold for it: while the database is slow for every node, a command
+finds every heartbeat old and declares every member. Each of those Hubs
+joins again as a new member when the database answers, and its
+deployments under way fail with `deploy.interrupted`. Run these commands
+when the Hubs are stopped, not while the database is slow. The command
+uses the `[cluster]` times of the configuration file it is given: give
+it the file that the Hubs use.
+
 ## Stopping a Hub
 
 A Hub that gets the stop signal ends its member's row itself, as `left`.
@@ -322,7 +350,7 @@ secrets.
 | `sockets` | The instances' sockets on the data directory's network file system. A socket belongs to one machine. |
 | `runtime directory` | The lock's directory inside the data directory, when that directory is a network mount or when a node of another name uses it. Set [`node.runtime_dir`](./configuration.md#node) to a directory on the node's own machine. |
 | `write and sync` | The member's file cannot be written and synced under `members/` in the data directory, or the directory does not answer within 5 s. |
-| `root is root` | The helper, as root, cannot do in the data directory what the Hub needs of it: make a directory, give it to a space's user and to an id that has no account, write into it again, take it back, and put a tree and a file in place without replacing anything. It tries all of that in a directory of its own under `probes/` and removes it. Only where a backend of the kind `systemd` is configured. |
+| `root is root` | The helper, as root, cannot do in the data directory what the Hub needs of it: make a directory, give it to a space's user and to an id that has no account, write into it again, take it back, and put a tree and a file in place without replacing anything. It tries all of that in a directory of its own under `probes/` and removes it. Only where a backend of the kind `systemd` is configured. A helper that answers that it is busy is asked again, five times at most, 2 s apart. Only a step of the trial that failed refuses the node; a helper that stays busy, or a fault of the helper itself, is a warning that the trial was not made. |
 | `member's file` | The file of the oldest active member is missing here, or holds something else than its row says. |
 | `not seen by another member` | No active member has read this node's file. |
 
@@ -374,8 +402,13 @@ reachable makes whoever calls it wait, sometimes without end. The Hub
 makes its calls on the data directory in a set of at most sixteen
 threads of their own, gives each call 5 s on PostgreSQL, and lets go
 of a call that takes longer; the thread goes back to the set when the
-call returns. When no call was answered in time for 30 s, the node is
-*stuck*:
+call returns. A call that its caller gave up before the 5 s, as when
+a download is cancelled, is not a call that was not answered. Long
+work on the directory, such as removing or measuring a tree, has no
+limit of time; at most eight of the sixteen threads do long work at
+one time, and no long work is begun while a call waits for an answer
+longer than 5 s. When no call was answered in time for 30 s, the node
+is *stuck*:
 
 *   it logs that and records the event `node.storage_stuck`;
 *   it starts no instance, run or build, and its heartbeat goes on, so
@@ -395,10 +428,17 @@ call returns. When no call was answered in time for 30 s, the node is
 While the directory does not answer, a request for a space's published
 output gets `503` with `Retry-After` within about 5 s, and a request
 to an instance, the API and the heartbeat do not touch the directory
-at all. A deployment that writes its log there is held for 5 s once,
-and then goes on without the file for 10 s at a time.
+at all. A deployment is not held by its log: the lines go to a queue,
+and one writer for each log puts them in the file. While a write of a
+log is not answered, the lines that follow are not written to that
+file; whoever follows the deployment still gets them. The result of
+the deployment waits up to 5 s for such a write. If it still cannot
+be written, the log has no result, and the next start of the Hub
+writes the end. An end is never written to a log whose end could not
+be read, because that log may hold its result already.
 
-On SQLite a call has no time limit and nothing of this runs.
+On SQLite a call has no time limit, nothing of this runs, and the
+state of the directory never stops the node's work.
 
 **What goes through these threads.** The checks, the member's file
 and the small write; published output; the logs of instances, builds,
@@ -414,6 +454,13 @@ stage 5.2 bring them in.
 server only once it is synced. On PostgreSQL each Hub therefore syncs,
 once a second, the logs that are being written on its node: those of
 its instances, and those of builds and runs written in the last 30 s.
+It does so only where a Hub on another node can read them: where
+another member exists, or the data directory is on a network file
+system. A single node on a local disk syncs nothing, and says so once
+in its log; it begins to sync within about 5 s after another member
+has joined. The look for the logs of builds and runs reads at most
+4096 names of a directory at a time, and a new look waits until the
+one before has returned.
 A reader opens a log again each time it looks, so a run's log can be
 followed through any node, at most about a second behind. Nothing is
 sent from node to node. On SQLite nothing is synced: one node reads

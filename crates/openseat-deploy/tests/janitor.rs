@@ -1,7 +1,9 @@
 //! The janitor (stage 5, piece 5.2a3): a pass that declares a member
 //! whose heartbeat stopped and cleans after it, the rule of the janitor's
 //! own heartbeats, the lease it works under, and the second wait counted
-//! again by a holder that lost the lease.
+//! again by a holder that lost the lease; and the ends that are owed
+//! to the deployments a cleaning failed, written by the one writer of
+//! such ends, once, whoever cleaned and wherever the log is (C125(2)).
 //!
 //! A pass that declares needs two members that are not ended at once,
 //! which only a database that several Hubs share has: those tests run on
@@ -26,6 +28,10 @@ struct View {
     id: NodeId,
     on_time: AtomicBool,
     works: AtomicBool,
+    /// A clock that is moved on by `jump` ms when the janitor asks
+    /// about the heartbeats: between its renewal and its acts.
+    clock: std::sync::Mutex<Option<Arc<AtomicU64>>>,
+    jump: AtomicU64,
 }
 
 impl MemberView for View {
@@ -33,6 +39,9 @@ impl MemberView for View {
         self.id.clone()
     }
     fn beats_on_time(&self) -> bool {
+        if let Some(clock) = self.clock.lock().unwrap().as_ref() {
+            clock.fetch_add(self.jump.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
         self.on_time.load(Ordering::SeqCst)
     }
     fn can_work(&self) -> bool {
@@ -45,6 +54,8 @@ fn view() -> Arc<View> {
         id: NodeId(config().node_id),
         on_time: AtomicBool::new(true),
         works: AtomicBool::new(true),
+        clock: std::sync::Mutex::new(None),
+        jump: AtomicU64::new(0),
     })
 }
 
@@ -100,13 +111,53 @@ async fn left_unfinished(hub: &Hub, node: &str, space: &str) -> openseat_types::
         .update_deployment(&row, DeploymentState::Succeeded)
         .await
         .unwrap();
-    // The log as the node that drove it never wrote its end: here none.
-    let _ = std::fs::remove_file(
-        hub.layout
-            .deployment_logs()
-            .join(format!("{}.log", done.id)),
-    );
+    // The log as the node that drove it left it: cut while the
+    // environment was restored, with no end.
+    let path = hub.deployer.logs().path(done.id);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let cut = text
+        .lines()
+        .position(|line| line.contains("\"restore\"") && line.contains("\"started\""))
+        .expect("the log has the phase restore");
+    let kept: Vec<&str> = text.lines().take(cut + 1).collect();
+    std::fs::write(&path, kept.join("\n") + "\n").unwrap();
+    hub.deployer.logs().close(done.id);
     done.id
+}
+
+/// How many events `deployment.failed` that name the deployment the
+/// database holds: what every node reads.
+async fn stored_failures_of(hub: &Hub, id: openseat_types::id::DeploymentId) -> usize {
+    hub.store
+        .list_events(None, None, 1000)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| {
+            event.kind == "deployment.failed" && event.detail["deployment"] == id.to_string()
+        })
+        .count()
+}
+
+/// How many events `deployment.failed` that name the deployment this
+/// process recorded.
+fn failures_of(hub: &Hub, id: openseat_types::id::DeploymentId) -> usize {
+    hub.events
+        .all()
+        .iter()
+        .filter(|event| {
+            event.kind == "deployment.failed" && event.detail["deployment"] == id.to_string()
+        })
+        .count()
+}
+
+/// The lines of a deployment's log file.
+fn log_lines(hub: &Hub, id: openseat_types::id::DeploymentId) -> Vec<String> {
+    std::fs::read_to_string(hub.deployer.logs().path(id))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
 }
 
 async fn gone_events(hub: &Hub) -> usize {
@@ -123,9 +174,11 @@ async fn gone_events(hub: &Hub) -> usize {
 /// short node timeout: no pass judges while the janitor's own heartbeats
 /// were late; then the silent member is declared and cleaned in the same
 /// pass, `node.gone` is recorded once, its deployment fails with
-/// `deploy.interrupted` and gets the last line of its log and the event
-/// `deployment.failed` (C118(4)); a member with a fresh heartbeat is not
-/// touched, nor is the janitor's own member.
+/// `deploy.interrupted` and gets what any other interrupted deployment
+/// gets (C118(4), C125(2)): the event `deployment.failed`, once, and in
+/// its log, which is in this node's directory, the phase that failed,
+/// the mark and the result with that phase. A member with a fresh
+/// heartbeat is not touched, nor is the janitor's own member.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_silent_member_is_declared_then_cleaned_and_its_deployment_fails_interrupted() {
     let hub = Hub::new().await;
@@ -164,6 +217,7 @@ async fn a_silent_member_is_declared_then_cleaned_and_its_deployment_fails_inter
     assert_eq!(report.cleaned.len(), 1, "{report:?}");
     assert_eq!(report.cleaned[0].0, silent);
     assert_eq!(report.cleaned[0].1.deployments, vec![deployment]);
+    assert_eq!(report.ends, vec![deployment], "{report:?}");
     let row = store.member(&silent).await.unwrap().unwrap();
     assert_eq!(row.state, MemberState::Gone);
     assert!(row.cleaned_at.is_some());
@@ -179,15 +233,32 @@ async fn a_silent_member_is_declared_then_cleaned_and_its_deployment_fails_inter
         .logs()
         .result(deployment)
         .expect("the log's last line");
-    assert_eq!(
-        result.error.map(|error| error.code),
-        Some(ErrorCode::DeployInterrupted)
+    let error = result.error.expect("the result's error");
+    assert_eq!(error.code, ErrorCode::DeployInterrupted);
+    assert_eq!(error.phase, Some(openseat_types::api::Phase::Restore));
+    // The phase that failed, the mark, the result: the last three.
+    let lines = log_lines(&hub, deployment);
+    let last: Vec<&str> = lines[lines.len() - 3..]
+        .iter()
+        .map(String::as_str)
+        .collect();
+    assert!(
+        last[0].contains("\"restore\"") && last[0].contains("\"failed\""),
+        "{last:?}"
     );
+    assert!(
+        last[1].contains(openseat_deploy::deploy_log::END_BEGUN),
+        "{last:?}"
+    );
+    assert!(last[2].contains("\"result\""), "{last:?}");
     let event = hub
         .events
         .last("deployment.failed")
         .expect("the event deployment.failed");
     assert_eq!(event.detail["deployment"], deployment.to_string());
+    assert!(event.detail.get("written_late").is_none(), "{event:?}");
+    assert_eq!(failures_of(&hub, deployment), 1);
+    assert_eq!(stored_failures_of(&hub, deployment).await, 1);
     assert_eq!(gone_events(&hub).await, 1);
     // The fresh member and the janitor's own are untouched.
     for id in [&fresh, &me.id] {
@@ -199,10 +270,286 @@ async fn a_silent_member_is_declared_then_cleaned_and_its_deployment_fails_inter
     store.beat(&fresh, None).await.unwrap();
     let report = janitor.pass().await;
     assert!(
-        report.declared.is_empty() && report.cleaned.is_empty(),
+        report.declared.is_empty() && report.cleaned.is_empty() && report.ends.is_empty(),
         "{report:?}"
     );
     assert_eq!(gone_events(&hub).await, 1);
+    // Nor does another janitor, which looks at every cleaned member
+    // again: the end is written.
+    let (_, clock) = own_clock();
+    let mut next = Janitor::with_clock(&hub.deployer, &as_view, times(), clock);
+    store.beat(&fresh, None).await.unwrap();
+    let report = next.pass().await;
+    assert!(report.held && report.ends.is_empty(), "{report:?}");
+    assert_eq!(stored_failures_of(&hub, deployment).await, 1);
+    assert_eq!(log_lines(&hub, deployment), lines);
+}
+
+/// The member `silent-1` with a deployment left unfinished, and its
+/// heartbeat stale; the member `fresh-1` beside it.
+async fn a_silent_member_with_a_deployment(hub: &Hub) -> openseat_types::id::DeploymentId {
+    let store = &hub.store.inner;
+    join_member_as(store, "silent-1", "silent", false).await;
+    join_member_as(store, "fresh-1", "fresh", false).await;
+    let deployment = left_unfinished(hub, "silent-1", "sales").await;
+    tokio::time::sleep(TIMEOUT + Duration::from_millis(200)).await;
+    store.beat(&NodeId("fresh-1".into()), None).await.unwrap();
+    deployment
+}
+
+/// [C125(2)] Without a shared data directory the janitor's node has no
+/// log of the other node's deployment. It writes what is in the
+/// database, the event `deployment.failed`, and makes no log file. The
+/// node that drove the deployment has the log: at its next start its
+/// recovery finds the log without a result and the event stored, and
+/// writes the failed phase and the result into the log and no second
+/// event. A second recovery, and later passes, write nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_the_log_the_janitor_writes_the_event_and_the_node_s_next_start_only_its_log() {
+    let hub = Hub::new().await;
+    if !several_members(&hub, "without_the_log_the_janitor_writes_the_event") {
+        return;
+    }
+    let store = &hub.store.inner;
+    let deployment = a_silent_member_with_a_deployment(&hub).await;
+    // The log is on the other node: not in this node's directory.
+    let path = hub.deployer.logs().path(deployment);
+    let on_the_other_node = path.with_extension("elsewhere");
+    std::fs::rename(&path, &on_the_other_node).unwrap();
+
+    let me = view();
+    let as_view: Arc<dyn MemberView> = me.clone();
+    let (clock, own) = own_clock();
+    let mut janitor = Janitor::with_clock(&hub.deployer, &as_view, times(), own);
+    let report = janitor.pass().await;
+    assert_eq!(report.cleaned.len(), 1, "{report:?}");
+    assert_eq!(report.ends, vec![deployment], "{report:?}");
+    assert_eq!(failures_of(&hub, deployment), 1);
+    assert_eq!(stored_failures_of(&hub, deployment).await, 1);
+    assert!(!path.exists(), "the janitor made a log file");
+    // Later passes, and another janitor, write nothing more.
+    for _ in 0..2 {
+        clock.fetch_add(70_000, Ordering::SeqCst);
+        store.beat(&NodeId("fresh-1".into()), None).await.unwrap();
+        assert!(janitor.pass().await.ends.is_empty());
+    }
+    let (_, own) = own_clock();
+    let mut second = Janitor::with_clock(&hub.deployer, &as_view, times(), own);
+    assert!(second.pass().await.ends.is_empty());
+    assert_eq!(stored_failures_of(&hub, deployment).await, 1);
+    assert!(!path.exists());
+
+    // The node that drove the deployment starts again, as a new member
+    // of its name, with its own log directory.
+    std::fs::rename(&on_the_other_node, &path).unwrap();
+    let before = log_lines(&hub, deployment);
+    join_member_as(store, "silent-2", "silent", false).await;
+    let again = Hub::on(
+        hub.host.clone(),
+        openseat_deploy::DeployConfig {
+            node_id: "silent-2".into(),
+            one_member: false,
+            ..config()
+        },
+    );
+    let recovered = again.deployer.recover().await.unwrap();
+    assert_eq!(recovered.deployments, vec![]);
+    assert_eq!(recovered.ends, vec![deployment]);
+    assert_eq!(failures_of(&again, deployment), 0, "a second event");
+    assert_eq!(stored_failures_of(&hub, deployment).await, 1);
+    let lines = log_lines(&again, deployment);
+    assert_eq!(lines.len(), before.len() + 2, "{lines:?}");
+    assert!(
+        lines[before.len()].contains("\"restore\"") && lines[before.len()].contains("\"failed\""),
+        "{lines:?}"
+    );
+    assert!(lines[before.len() + 1].contains("\"result\""), "{lines:?}");
+    let error = again
+        .deployer
+        .logs()
+        .result(deployment)
+        .unwrap()
+        .error
+        .unwrap();
+    assert_eq!(error.code, ErrorCode::DeployInterrupted);
+    assert_eq!(error.phase, Some(openseat_types::api::Phase::Restore));
+    assert_eq!(again.deployer.recover().await.unwrap().ends, vec![]);
+    assert!(second.pass().await.ends.is_empty());
+    assert_eq!(stored_failures_of(&hub, deployment).await, 1);
+    assert_eq!(log_lines(&again, deployment), lines);
+}
+
+/// [C125(2)] The end does not depend on one pass's memory. A janitor
+/// declares and cleans, and is killed after the cleaning committed: the
+/// deployment is failed in the database and nothing else of its end is
+/// written. The next pass of a janitor cleans nothing, asks the rows of
+/// the cleaned member, and writes the end, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_janitor_killed_after_its_cleaning_leaves_no_end_unwritten() {
+    let hub = Hub::new().await;
+    if !several_members(&hub, "a_janitor_killed_after_its_cleaning") {
+        return;
+    }
+    let store = &hub.store.inner;
+    let deployment = a_silent_member_with_a_deployment(&hub).await;
+    let silent = NodeId("silent-1".into());
+    let me = view();
+    // What the killed janitor committed.
+    let openseat_store::model::Leased::Held(lease) = store
+        .hold_lease(janitor::LEASE, &me.id, janitor::LEASE_TTL)
+        .await
+        .unwrap()
+    else {
+        panic!("this member takes the lease");
+    };
+    let seen = store
+        .members()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(member, _)| member.id == silent)
+        .and_then(|(_, beat)| beat)
+        .expect("the heartbeat of the silent member")
+        .beat_at;
+    assert!(store.declare_gone(&silent, seen, &lease).await.unwrap());
+    let gone = store.clean_member(&silent, &lease).await.unwrap().unwrap();
+    assert_eq!(gone.deployments, vec![deployment]);
+    assert_eq!(stored_failures_of(&hub, deployment).await, 0);
+    assert!(hub.deployer.logs().result(deployment).is_none());
+
+    let as_view: Arc<dyn MemberView> = me.clone();
+    let (_, own) = own_clock();
+    let mut janitor = Janitor::with_clock(&hub.deployer, &as_view, times(), own);
+    let report = janitor.pass().await;
+    assert!(report.held, "{report:?}");
+    assert!(report.cleaned.is_empty(), "{report:?}");
+    assert_eq!(report.ends, vec![deployment], "{report:?}");
+    assert_eq!(stored_failures_of(&hub, deployment).await, 1);
+    assert!(hub.deployer.logs().result(deployment).is_some());
+    store.beat(&NodeId("fresh-1".into()), None).await.unwrap();
+    assert!(janitor.pass().await.ends.is_empty());
+    assert_eq!(stored_failures_of(&hub, deployment).await, 1);
+}
+
+/// [C125(2)] An end that could not be written is tried again by the
+/// same holder, after a while and not at every pass. The log takes no
+/// write: nothing is written, no event either. The next pass does not
+/// try. A pass a minute later does, and the log takes the write now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_end_the_janitor_could_not_write_is_tried_again_after_a_while() {
+    let hub = Hub::new().await;
+    if !several_members(&hub, "an_end_the_janitor_could_not_write") {
+        return;
+    }
+    let store = &hub.store.inner;
+    let deployment = a_silent_member_with_a_deployment(&hub).await;
+    let fresh = NodeId("fresh-1".into());
+    let full = std::fs::OpenOptions::new()
+        .append(true)
+        .open("/dev/full")
+        .unwrap();
+    hub.deployer.logs().open_on(deployment, full);
+
+    let me = view();
+    let as_view: Arc<dyn MemberView> = me.clone();
+    let (clock, own) = own_clock();
+    let mut janitor = Janitor::with_clock(&hub.deployer, &as_view, times(), own);
+    let report = janitor.pass().await;
+    assert_eq!(report.cleaned.len(), 1, "{report:?}");
+    assert!(report.ends.is_empty(), "{report:?}");
+    assert_eq!(stored_failures_of(&hub, deployment).await, 0);
+    // The log would take the write now. Ten seconds later: not tried.
+    clock.fetch_add(10_000, Ordering::SeqCst);
+    store.beat(&fresh, None).await.unwrap();
+    assert!(janitor.pass().await.ends.is_empty());
+    assert_eq!(stored_failures_of(&hub, deployment).await, 0);
+    // A minute after the first try: tried, and written.
+    clock.fetch_add(
+        janitor::ENDS_AGAIN.as_millis() as u64 - 10_000,
+        Ordering::SeqCst,
+    );
+    store.beat(&fresh, None).await.unwrap();
+    let report = janitor.pass().await;
+    assert_eq!(report.ends, vec![deployment], "{report:?}");
+    assert_eq!(stored_failures_of(&hub, deployment).await, 1);
+    assert!(hub.deployer.logs().result(deployment).is_some());
+}
+
+/// [C125(3)] A pass that stops midway. The janitor's own clock says,
+/// after the first end is written, that twenty seconds have passed
+/// since its renewal was sent: it may have lost the lease, and the pass
+/// stops there. Both members are declared and cleaned by then; the end
+/// of the second one's deployment is owed, and the next pass, which
+/// renews the lease, writes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_stops_midway_once_its_own_clock_says_the_lease_may_be_lost() {
+    let hub = Hub::new().await;
+    if !several_members(&hub, "a_pass_stops_midway") {
+        return;
+    }
+    let store = &hub.store.inner;
+    join_member_as(store, "first-1", "first", false).await;
+    join_member_as(store, "second-1", "second", false).await;
+    let owed = [
+        left_unfinished(&hub, "first-1", "sales").await,
+        left_unfinished(&hub, "second-1", "stock").await,
+    ];
+    tokio::time::sleep(TIMEOUT + Duration::from_millis(200)).await;
+
+    let me = view();
+    let as_view: Arc<dyn MemberView> = me.clone();
+    let (clock, own) = own_clock();
+    let mut janitor = Janitor::with_clock(&hub.deployer, &as_view, times(), own);
+    // The janitor's clock jumps as the first end's event is recorded.
+    let hook: OnEvent = {
+        let clock = Arc::clone(&clock);
+        Box::new(move |event| {
+            if event.kind == "deployment.failed" {
+                clock.fetch_add(janitor::STOP_AFTER.as_millis() as u64, Ordering::SeqCst);
+            }
+        })
+    };
+    hub.events.on_event(Some(hook));
+    let report = janitor.pass().await;
+    hub.events.on_event(None);
+    assert!(report.stopped, "{report:?}");
+    assert_eq!(report.declared.len(), 2, "{report:?}");
+    assert_eq!(report.cleaned.len(), 2, "{report:?}");
+    assert_eq!(report.ends.len(), 1, "{report:?}");
+    let first = report.ends[0];
+    let second = *owed.iter().find(|id| **id != first).unwrap();
+    assert_eq!(stored_failures_of(&hub, first).await, 1);
+    assert_eq!(stored_failures_of(&hub, second).await, 0);
+    assert!(hub.deployer.logs().result(second).is_none());
+
+    // A pass that stops before its first act: the clock jumps between
+    // the renewal and the acts.
+    join_member_as(store, "third-1", "third", false).await;
+    tokio::time::sleep(TIMEOUT + Duration::from_millis(200)).await;
+    me.jump
+        .store(janitor::STOP_AFTER.as_millis() as u64, Ordering::SeqCst);
+    *me.clock.lock().unwrap() = Some(Arc::clone(&clock));
+    let report = janitor.pass().await;
+    *me.clock.lock().unwrap() = None;
+    assert!(report.held && report.judged && report.stopped, "{report:?}");
+    assert!(
+        report.declared.is_empty() && report.ends.is_empty(),
+        "{report:?}"
+    );
+    let third = store
+        .member(&NodeId("third-1".into()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!third.state.is_ended(), "{third:?}");
+
+    // The next pass does what was left.
+    let report = janitor.pass().await;
+    assert!(!report.stopped, "{report:?}");
+    assert_eq!(report.declared, vec![NodeId("third-1".into())]);
+    assert_eq!(report.ends, vec![second], "{report:?}");
+    assert_eq!(stored_failures_of(&hub, second).await, 1);
+    assert_eq!(stored_failures_of(&hub, first).await, 1);
 }
 
 /// [5.2a3, C5, C118(2)] Nothing commits once the lease is another
@@ -232,11 +579,15 @@ async fn a_janitor_without_its_lease_writes_nothing_and_counts_again() {
     assert_eq!(report.declared, vec![silent.clone()]);
     let first = janitor.waits().seen_at(&silent).unwrap();
     clock.fetch_add(5_000, Ordering::SeqCst);
+    // The other member lives: its heartbeat is fresh at every pass,
+    // however long the passes before took.
+    store.beat(&other, None).await.unwrap();
     janitor.pass().await;
     assert_eq!(janitor.waits().seen_at(&silent), Some(first));
 
     // A renewal more than 20 s after the last one: counted again.
     clock.fetch_add(21_000, Ordering::SeqCst);
+    store.beat(&other, None).await.unwrap();
     let report = janitor.pass().await;
     assert!(report.held);
     assert_eq!(
@@ -269,13 +620,29 @@ async fn a_janitor_without_its_lease_writes_nothing_and_counts_again() {
         .unwrap()
         .unwrap();
     assert!(!row.state.is_ended(), "nothing was declared: {row:?}");
-    // A write with the lease it held is refused.
-    assert!(
-        !store
-            .declare_gone(&NodeId("silent-2".into()), 0, &lease)
-            .await
-            .unwrap()
-    );
+    // [C125(3)] A declaration with the lease it held is refused, though
+    // the heartbeat it names is the one in the database; the same
+    // declaration with the lease that is held now is made.
+    let second = NodeId("silent-2".into());
+    let seen = store
+        .members()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(member, _)| member.id == second)
+        .and_then(|(_, beat)| beat)
+        .expect("the heartbeat of the second silent member")
+        .beat_at;
+    let refused = store.declare_gone(&second, seen, &lease).await;
+    assert!(!matches!(refused, Ok(true)), "{refused:?}");
+    let row = store.member(&second).await.unwrap().unwrap();
+    assert!(!row.state.is_ended(), "{row:?}");
+    let openseat_store::model::Leased::Held(now_held) = &taken else {
+        unreachable!()
+    };
+    assert!(store.declare_gone(&second, seen, now_held).await.unwrap());
+    let row = store.member(&second).await.unwrap().unwrap();
+    assert_eq!(row.state, MemberState::Gone);
 
     // A node that may not work takes no lease.
     if let openseat_store::model::Leased::Held(held) = taken {

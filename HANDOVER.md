@@ -19,6 +19,11 @@ list is empty. Decision rows (C…) are in the specification repository,
     suites on a real Podman were not run here. The preparation that a
     move's deployment asks for at its activation passes the rule too
     and has no test of its own.
+    The C161 round, which answers the review of the C160 round (a path
+    after `://` of any scheme when a `/` follows, and after a written
+    `\n`, `\t` or `\r`), is built; its review is not yet made. Left by
+    C161: `~name/`, a path glued to a character of a name, the tail of
+    a path after a space, the keys of an error's detail, `file://host/`.
     Left by C159(4): a kept output waiting without a line in the run's
     log; a late record by a Hub that lost its lease (to be read with
     5.2d1); an older Hub reading a record with a tree limit; the build
@@ -37,7 +42,11 @@ list is empty. Decision rows (C…) are in the specification repository,
     round are reviewed. The C121 round, which answers the review of the
     C120 round, is reviewed. The C122 round, which answers that review
     (the log's result written last, a result that could not be written
-    is no result), is built; its review is not yet made. Left: a Hub
+    is no result), is reviewed. The C127 round, which answers that
+    review (the recovery's own ends remember a refused result, a
+    dropped event leaves the end unwritten, the mark is checked,
+    synced and written past the cap), is built with the C125 round;
+    its review is not yet made. Left: a Hub
     whose rejoin is refused still stops its instances, also in a build
     that admits one member; a deployment that was cut
     before its log had a file gets the rest of its end only from the
@@ -52,11 +61,43 @@ list is empty. Decision rows (C…) are in the specification repository,
     for the member's lock (`/run/openseat-test-lock`) was not run on a
     host with systemd here.
 *   Piece 5.2a3 (the janitor, retention under its lease, the commands
-    that need the database alone) is built; its review is not yet made.
+    that need the database alone) is built and reviewed. The C125
+    round, which answers that review (the janitor's own heartbeats
+    judged by the time they cover; one writer for the end of a
+    deployment, which asks the database; the tests the review named),
+    is built; its review is not yet made.
     The take-back at a start (C100) calls the deployer's
     `take_back_member` (built in round 5.2d1b). The janitor ends a
     member and fails its deployments, and after the wait records its
     runs `lost` (round 5.2d1b).
+    Left by the C125 round:
+    *   A Hub that is cut off and still runs writes the end of its own
+        deployment when its task ends, with an event of its own. When
+        the janitor of another node wrote that end before, the
+        deployment has two events `deployment.failed`, and with a
+        shared log two results. Only an end written by the one writer
+        (`write_end`, the recovery, the janitor) has the id that makes
+        it one.
+    *   The event of an end written by that writer has an id made from
+        the time the row was ended. It stands at that time in the list
+        of events. A client that follows a space's events and has
+        read past that time does not get it from the follow; the list
+        has it.
+    *   A deployment that a cleaning recorded as succeeded, because
+        its version was active, gets its late end from its node's next
+        start only, and only when its log has a file.
+    *   An end that a Hub of an earlier build wrote has an event with
+        another id. Where its log is not on the janitor's node, the
+        janitor of this build writes a second event for it while the
+        ended member's row is kept (a day).
+    *   Of two flushes of the event queue at one time, one is told of
+        a dropped event; the other may be answered that nothing was
+        dropped.
+    *   What C125(5) names: a command during a database slow for every
+        node declares every member (Q83); retention's grace for a
+        bundle uploaded again is one node's memory (with 5.2b2); one
+        missed renewal restarts the count of the second wait; 5.2d1
+        acts before a row is removed in a pass.
 *   The Hub joins its database as a member, holds the lock in its runtime
     directory, sends a heartbeat on PostgreSQL and rejoins after it was
     declared gone. It admits one member: several at once need the feature
@@ -103,6 +144,42 @@ list is empty. Decision rows (C…) are in the specification repository,
     not answered the file is left alone for 10 s. The key lock of an
     environment is held while its record is read in a guarded call.
     Piece 5.2b2 names these trees anew and is the place to finish this.
+    (The C128 round below changed the deployment log and the long
+    work.)
+*   The C128 round, which answers the review of round 5.2b1b, is
+    built; its review is not yet made. What it changed: a call given
+    up by its caller no longer counts as a directory that did not
+    answer, and on SQLite the directory's state never stops work
+    (C128(1)); long work has at most eight threads and is counted
+    (C128(2)); the deployment log has a queue and one writer for each
+    log, `DeployLog::result` and `DeployLog::end_begun` are awaited
+    (the writer writes each alone and syncs the file), and `LogEnd` has
+    the answer `NotRead` (C128(3), C128(4)); the heal of an
+    environment, the record read by `prepare`, the start's runtime
+    directory and the export of instance logs make awaited guarded
+    calls (C128(4)); a busy helper is asked again (C128(5)); the look
+    for logs is bounded and does not overlap, and a single node on a
+    local disk syncs nothing (C128(6)). Also: `openseat_types::shared`
+    is built on unix only, so that the CLI builds for Windows again.
+*   Left by the C128 round. A line that comes while more than 8 MiB of
+    a deployment's lines wait to be written is left out, and the log
+    says how many were; before, the source of the lines waited.
+    `DeployLogs::read`, `read_bounded`, `tail`, `result` and
+    `Deployer::deployment_error` still wait in the caller's thread:
+    they are for tests and for code that is not a task, and tasks use
+    `read_page`, `tail_of`, `result_of`, `lacks_result` and
+    `error_of`. In the executor, `Envs::record` and
+    `platform_changed` still wait in the caller's thread, and other
+    direct file calls in `env/mod.rs` and `process.rs` (the rename
+    before a removal, the build's scratch files, `spawn`, the run
+    directories) are not converted: they belong to the trees of
+    5.2b2. The heal of a build whose future was dropped waits for its
+    guarded calls in the thread that drops it, since it must end in
+    one poll. `write_owed_ends` lists the log directory unguarded.
+    The test of a run's line read through another node runs on a
+    local directory, where the file system carries the line; it says
+    so, and nothing here shows the sync carrying a line from end to
+    end. What C128(8) names is left as it is.
 *   Not shown from the plan's lines of 5.2b1: requests to a running
     instance while a directory stands still (the harness runs no
     service without packages from the network; the proxy's path to an
@@ -187,9 +264,41 @@ list is empty. Decision rows (C…) are in the specification repository,
         not. H4's "its retry starts on another node" waits for 5.2d2.
         H6 is a changed comment in `tests/cluster_harness.rs`; the case
         of a schedule whose holder left a run going was not added.
+*   Piece 5.2c1 (placement), round a, is built; its review is not yet
+    made. It has migration `0023_placement.sql`, `PlacementRepo` in the
+    store with the rules, the port `Placement`, and the dispatcher's
+    side (`place.rs`). The Hub gives its dispatcher no placement yet, so
+    nothing of it runs in a Hub. Round b builds: the Hub's
+    `placement.rs`, which is the port over `PlacementRepo` for the
+    member's id of the moment (it changes at a rejoin);
+    `Dispatcher::place_with` at the start; the look for spaces below
+    their minimum, handed to `Dispatcher::below_minimum` (answer
+    `NoSpec`: the spec is asked from the deployer; answer `Stale`: the
+    spec is built anew); `Dispatcher::compare_places` at a join, every
+    minute, after adoption and after a rejoin; `wanted` of a spec read
+    with `wanted_of` before the settings are read; the documents and
+    `cluster_limits.rs`.
+*   Round a of 5.2c1 differs from its brief in this: the migration is
+    23, not 22; the repository has `declare_place`, `wanted_of`,
+    `placement_of`, `bound_instance` and `raise_wanted` beside the
+    brief's methods, and only tests call `raise_wanted` until the
+    writes that change a spec raise the number in their own
+    transaction (5.2c2); an instance adopted at a start whose version
+    is not the wanted one holds no place until the next comparison; a
+    claim that was given after its 5 s were over leaves an entry
+    nothing runs for, which the next comparison subtracts.
+*   The minimum the dispatcher hands to a claim (`PlaceLimits.min`) is
+    the minimum of the space in the cluster. A node on its own would
+    have started that many itself; with a placement it starts none of
+    them before it is told the space is short.
 
 ## Reviews not yet made
 
-*   The C122 round of piece 5.2a2 (stage 5).
-*   The C160 round (stage 4).
+*   Round a of piece 5.2c1 (stage 5).
+*   The C125 round of piece 5.2a3 and the C127 round of piece 5.2a2
+    (stage 5), built together.
+*   The C161 round (stage 4).
 *   Round 5.2b1a of piece 5.2b1.
+*   The C128 round, which answers the review of round 5.2b1b
+    (stage 5), and its merge with the C125 and C127 rounds: the mark
+    of an end and the result are written by the log's one writer.

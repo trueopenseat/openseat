@@ -12,6 +12,7 @@ pub mod events;
 pub mod hold;
 pub mod ident;
 pub mod model;
+mod placement;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 pub mod repo;

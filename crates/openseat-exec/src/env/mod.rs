@@ -1096,9 +1096,15 @@ impl EnvBuilder {
             path: path.to_path_buf(),
             reused: true,
         };
+        // Awaited (stage 5, C128(4)): the read of the record holds no
+        // thread of the runtime.
         let usable = |key: &str| {
-            self.record(key)
-                .is_some_and(|record| !platform_changed(&record, &self.platform))
+            let (env_dir, key) = (self.layout.environment(key), key.to_owned());
+            async move {
+                finished_awaited(&env_dir, &key)
+                    .await
+                    .is_some_and(|record| !platform_changed(&record, &self.platform))
+            }
         };
         // Under the key's lock, also to reuse it: a removal of the key
         // takes the same lock, so the deployment that takes the key up
@@ -1112,7 +1118,7 @@ impl EnvBuilder {
         if let Some(taking_up) = &spec.taking_up {
             taking_up.run().await?;
         }
-        if usable(&spec.key) {
+        if usable(&spec.key).await {
             return Ok(reused(&env_dir));
         }
         let aside = replaced_path(&env_dir, &spec.key);
@@ -1121,7 +1127,7 @@ impl EnvBuilder {
         })
         .await?;
         // Another caller may have finished it while this one waited.
-        if usable(&spec.key) {
+        if usable(&spec.key).await {
             return Ok(reused(&env_dir));
         }
         let _slot =
@@ -1134,7 +1140,7 @@ impl EnvBuilder {
         // under the key's lock, that nothing uses it.
         // Without a check, it is not moved: nothing would keep starts
         // from it, or see what uses it.
-        let in_place = self.record(&spec.key).is_some();
+        let in_place = finished_awaited(&env_dir, &spec.key).await.is_some();
         let mut hold = None;
         if in_place {
             let Some(check) = &spec.before_replacing else {
@@ -1150,7 +1156,9 @@ impl EnvBuilder {
             // Starts stay held until the earlier environment is back or
             // the new one is finished.
             hold = check.take_hold();
-            std::fs::rename(&env_dir, &aside)
+            let (from, to) = (env_dir.clone(), aside.clone());
+            files::call(move || put_back(&from, &to))
+                .await
                 .map_err(|e| io_error("cannot move the earlier environment aside", &e))?;
         }
         // From here on, what lies at the key's place is not believed to be
@@ -1183,7 +1191,8 @@ impl EnvBuilder {
             Ok(()) => {
                 cut_off.done = true;
                 // What is left when these fail is removed by the next call.
-                let _ = remove_note(&note);
+                let gone = note.clone();
+                let _ = files::call(move || remove_note(&gone)).await;
                 // A large tree: off the runtime's threads (C129(4)).
                 let (aside, doomed) = (aside.clone(), removing_path(&env_dir, &spec.key));
                 let _ = off_runtime(Some(&lease), move || retire(&aside, &doomed)).await;
@@ -2091,13 +2100,34 @@ fn remove_note(note: &Path) -> std::io::Result<()> {
 
 /// The record of a finished environment at `env_dir`, believed only as
 /// the Hub wrote it: no note of a build under way, and a tree the Hub
-/// owns ([`read_record`]).
+/// owns ([`read_record`]). One guarded call, the look for the note
+/// with it (stage 5, C128(4)); for code that is not a task.
 fn finished_record(env_dir: &Path, key: &str) -> Option<EnvRecord> {
+    let (env_dir, key) = (env_dir.to_owned(), key.to_owned());
+    files::call_blocking(move || Ok(finished_now(&env_dir, &key)))
+        .ok()
+        .flatten()
+}
+
+/// [`finished_record`] for a task: the guarded call is awaited.
+async fn finished_awaited(env_dir: &Path, key: &str) -> Option<EnvRecord> {
+    let (env_dir, key) = (env_dir.to_owned(), key.to_owned());
+    files::call(move || Ok(finished_now(&env_dir, &key)))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// The work of [`finished_record`]. Blocking: in a guarded call.
+fn finished_now(env_dir: &Path, key: &str) -> Option<EnvRecord> {
+    if !is_key(key) {
+        return None;
+    }
     let note = building_path(env_dir, key);
     if std::fs::symlink_metadata(note).is_ok() {
         return None;
     }
-    read_record(env_dir, key)
+    read_record_now(env_dir, key)
 }
 
 /// Removes what lies at an environment's place, as the Hub's user. Under
@@ -2133,12 +2163,22 @@ async fn heal_at(
     lease: Option<&Lease>,
     discard: impl FnOnce(BuildId) -> BoxFuture<'static, Result<()>>,
 ) -> Result<()> {
+    // Every look at the directory is a guarded call that is awaited
+    // (stage 5, C128(4)): this function holds no thread of the runtime
+    // on a directory that does not answer. See [`small`].
+    let unanswered = |e: std::io::Error| io_error("cannot look at an environment", &e);
     let note = building_path(env_dir, key);
     let doomed = removing_path(env_dir, key);
-    let unfinished =
-        std::fs::symlink_metadata(env_dir).is_ok() && finished_record(env_dir, key).is_none();
+    let (dir, own_key) = (env_dir.to_path_buf(), key.to_owned());
+    let unfinished = small(lease, move || Ok(is_unfinished(&dir, &own_key)))
+        .await
+        .map_err(unanswered)?;
     if unfinished {
-        let build = match read_note(&note) {
+        let read = note.clone();
+        let build = match small(lease, move || Ok(read_note(&read)))
+            .await
+            .map_err(unanswered)?
+        {
             Note::Build(build) => build,
             // Without a note, a fresh id: the runner then discards by key.
             Note::Absent => BuildId::new(),
@@ -2150,26 +2190,76 @@ async fn heal_at(
             .await
             .map_err(|e| io_error("cannot remove an unfinished environment", &e))?;
     }
-    remove_note(&note).map_err(|e| io_error("cannot remove the note of a build", &e))?;
-    remove_note(&new_note_path(&note))
-        .map_err(|e| io_error("cannot remove the note of a build", &e))?;
-    if std::fs::symlink_metadata(&doomed).is_ok() {
+    let (first, second) = (note.clone(), new_note_path(&note));
+    small(lease, move || {
+        remove_note(&first).and_then(|()| remove_note(&second))
+    })
+    .await
+    .map_err(|e| io_error("cannot remove the note of a build", &e))?;
+    let left = doomed.clone();
+    if small(lease, move || Ok(is_there(&left)))
+        .await
+        .map_err(unanswered)?
+    {
         let left = doomed.clone();
         off_runtime(lease, move || remove_tree(&left))
             .await
             .map_err(|e| io_error("cannot remove an environment", &e))?;
     }
-    if std::fs::symlink_metadata(aside).is_err() {
-        return Ok(());
+    let (earlier, dir, own_key) = (aside.to_path_buf(), env_dir.to_path_buf(), key.to_owned());
+    // Whether an earlier environment was moved aside, and if so whether
+    // the new one is finished.
+    let finished = small(lease, move || {
+        Ok(is_there(&earlier).then(|| finished_now(&dir, &own_key).is_some()))
+    })
+    .await
+    .map_err(unanswered)?;
+    match finished {
+        None => Ok(()),
+        Some(true) => {
+            let (aside, doomed) = (aside.to_path_buf(), doomed.clone());
+            off_runtime(lease, move || retire(&aside, &doomed))
+                .await
+                .map_err(|e| io_error("cannot remove an earlier environment", &e))
+        }
+        Some(false) => {
+            let (aside, dir) = (aside.to_path_buf(), env_dir.to_path_buf());
+            small(lease, move || put_back(&aside, &dir))
+                .await
+                .map_err(|e| io_error("cannot put the earlier environment back", &e))
+        }
     }
-    if finished_record(env_dir, key).is_some() {
-        let (aside, doomed) = (aside.to_path_buf(), doomed.clone());
-        return off_runtime(lease, move || retire(&aside, &doomed))
-            .await
-            .map_err(|e| io_error("cannot remove an earlier environment", &e));
+}
+
+/// Whether something lies at `path`. No link is followed. Blocking.
+fn is_there(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// Whether something lies at an environment's place that is not a
+/// finished environment. Blocking.
+fn is_unfinished(env_dir: &Path, key: &str) -> bool {
+    is_there(env_dir) && finished_now(env_dir, key).is_none()
+}
+
+/// Moves the tree of an environment from one place to another: an
+/// earlier one back to its place, or aside. Blocking.
+fn put_back(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
+}
+
+/// One small call on the data directory from [`heal_at`]: a guarded call
+/// that is awaited. Without a lease (a drop that must end in one poll)
+/// the guarded call is waited for in the caller's thread, at most the
+/// limit of one call.
+async fn small<T: Send + 'static>(
+    lease: Option<&Lease>,
+    work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    if lease.is_none() {
+        return files::call_blocking(work);
     }
-    std::fs::rename(aside, env_dir)
-        .map_err(|e| io_error("cannot put the earlier environment back", &e))
+    files::call(work).await
 }
 
 /// A build under way. When it fails, or its future is dropped (a cancel),
@@ -4618,6 +4708,72 @@ mod tests {
         let from = source.find("fn read_record(").unwrap();
         let caller = &source[from..from + 400];
         assert!(caller.contains("files::call_blocking("), "{caller}");
+    }
+
+    /// [C128(4)] What puts an environment right, and the read of its
+    /// record when it is prepared, make no call on the data directory
+    /// from a thread of the runtime: each look is a guarded call that is
+    /// awaited.
+    #[test]
+    fn the_heal_and_the_record_of_a_prepare_touch_the_directory_in_awaited_calls_only() {
+        let source = include_str!("mod.rs");
+        let body = |name: &str| {
+            let from = source.find(name).unwrap_or_else(|| panic!("{name}"));
+            let body = &source[from..];
+            &body[..body.find("\n}\n").unwrap()]
+        };
+        let heal = body("\nasync fn heal_at(");
+        for direct in [
+            "std::fs::",
+            "finished_record(",
+            "read_record(",
+            ".exists()",
+            ".is_dir()",
+            "symlink_metadata(",
+        ] {
+            assert!(
+                !heal.contains(direct),
+                "a call in the task's thread: {direct}"
+            );
+        }
+        // What works on the directory is named in a guarded call.
+        for (work, times) in [
+            ("is_unfinished(", 1),
+            ("read_note(", 1),
+            ("remove_note(", 2),
+            ("is_there(", 2),
+            ("finished_now(", 1),
+            ("put_back(", 1),
+        ] {
+            assert_eq!(heal.matches(work).count(), times, "{work}");
+            for (at, _) in heal.match_indices(work) {
+                let before = &heal[..at];
+                let call = before.rfind("small(lease, move ||").expect(work);
+                assert!(
+                    !before[call..].contains(".await"),
+                    "{work} is not in the guarded call before it"
+                );
+            }
+        }
+        let small = body("\nasync fn small<");
+        assert!(small.contains("files::call(work).await"), "{small}");
+        let prepare = body("\n    pub async fn prepare(");
+        assert!(
+            prepare.contains("finished_awaited("),
+            "the record is awaited"
+        );
+        assert!(
+            !prepare.contains("self.record("),
+            "a read that is waited for"
+        );
+        assert!(!prepare.contains("let _ = remove_note("));
+        let awaited = body("\nasync fn finished_awaited(");
+        assert!(awaited.contains("files::call(move ||"), "{awaited}");
+        // The form for code that is not a task is one guarded call too,
+        // the look for the note with it.
+        let blocking = body("\nfn finished_record(");
+        assert!(blocking.contains("files::call_blocking("), "{blocking}");
+        assert!(!blocking.contains("std::fs::"), "{blocking}");
     }
 
     #[test]

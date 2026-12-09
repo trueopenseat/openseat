@@ -330,6 +330,23 @@ impl DeploymentRepo for SqliteStore {
         fetch_list(sqlx::query(&sql), &self.readers, deployment_from).await
     }
 
+    async fn interrupted_deployments_of(
+        &self,
+        node: &crate::model::NodeId,
+    ) -> StoreResult<Vec<Deployment>> {
+        fetch_list(
+            sqlx::query(
+                "SELECT * FROM deployments
+                 WHERE node_id = ? AND state = 'failed' AND error_code = ? ORDER BY id",
+            )
+            .bind(node.as_str().to_owned())
+            .bind(openseat_types::ErrorCode::DeployInterrupted.as_str()),
+            &self.readers,
+            deployment_from,
+        )
+        .await
+    }
+
     async fn update_deployment(
         &self,
         deployment: &Deployment,

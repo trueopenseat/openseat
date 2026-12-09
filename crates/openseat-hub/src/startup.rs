@@ -2074,10 +2074,20 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
     };
     let access_watch = tokio::spawn(watch_per_user_access(Arc::clone(&app)));
     let log_export = match telemetry.line_sink() {
-        Some(sink) => LogTail::start(
+        // Every look at an instance's log is a guarded call on the data
+        // directory (stage 5, C128(4)): a directory that does not answer
+        // does not hold the thread that follows the logs.
+        Some(sink) => LogTail::start_guarded(
             LogTailConfig::default(),
             Some(sink),
             Arc::clone(telemetry.dropped()),
+            Some(Arc::new(|look| {
+                openseat_types::shared::files::call_blocking(move || {
+                    look();
+                    Ok(())
+                })
+                .is_ok()
+            })),
         )
         .ok()
         .map(|tail| {

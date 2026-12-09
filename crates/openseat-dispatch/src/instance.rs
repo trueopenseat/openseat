@@ -2,6 +2,7 @@
 //! starting, ready, draining, stopping, exited; crashed; lost.
 
 use crate::api::WantedSpec;
+use crate::place::Place;
 use crate::session::RoutingSessionId;
 use crate::space::{Effect, Outcome, SpaceCore, stop_retry_ms};
 use openseat_exec::{Check, ExitReason, InstanceRef, ProbeResult, Status};
@@ -9,6 +10,7 @@ use openseat_types::api::instances::InstanceState;
 use openseat_types::error::ErrorCode;
 use openseat_types::id::{InstanceId, UserId, VersionId};
 use openseat_types::plan::Readiness;
+use openseat_types::ports::ClaimReason;
 use serde_json::json;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -45,6 +47,17 @@ pub(crate) enum Role {
     Candidate,
     /// As the one probe start of a back-off interval.
     Probe,
+}
+
+impl Role {
+    /// The cause the event `instance.starting` names.
+    pub(crate) fn cause(self) -> &'static str {
+        match self {
+            Role::Normal => "scaler",
+            Role::Candidate => "change",
+            Role::Probe => "crash_loop_probe",
+        }
+    }
 }
 
 pub(crate) struct Instance {
@@ -102,6 +115,8 @@ pub(crate) struct Instance {
     /// The user it was started for (`identity = "start"`). Only this
     /// user's requests are ever sent to it.
     pub user: Option<UserId>,
+    /// Its place among the nodes of a cluster (stage 5, piece 5.2c1).
+    pub place: Place,
 }
 
 pub(crate) fn probe_interval(readiness: &Readiness) -> Duration {
@@ -188,6 +203,26 @@ impl SpaceCore {
         bound: Option<Bound>,
         now: u64,
     ) -> InstanceId {
+        // A change's instance starts before its activation is written:
+        // it is held to twice the maximum (C126(2)).
+        let reason = match role {
+            Role::Candidate => ClaimReason::Candidate,
+            Role::Normal | Role::Probe => ClaimReason::Demand,
+        };
+        self.start_instance_as(spec, generation, role, bound, reason, now)
+    }
+
+    /// As `start_instance_for`, with the reason its place is asked for.
+    pub(crate) fn start_instance_as(
+        &mut self,
+        spec: &Arc<WantedSpec>,
+        generation: u64,
+        role: Role,
+        bound: Option<Bound>,
+        reason: ClaimReason,
+        now: u64,
+    ) -> InstanceId {
+        let places = self.places();
         let id = InstanceId::new();
         let wall = self.ctx.clock.wall_ms();
         let instance = Instance {
@@ -218,19 +253,20 @@ impl SpaceCore {
             want_tail: false,
             ends_gently: false,
             user: bound.as_ref().map(|b| b.user),
+            place: if places { Place::Asked } else { Place::None },
         };
-        let cause = match role {
-            Role::Normal => "scaler",
-            Role::Candidate => "change",
-            Role::Probe => "crash_loop_probe",
-        };
-        self.instance_event(&instance, "instance.starting", None, Some(cause));
+        // Where places are asked for, the instance is starting once it
+        // has one: the event is written then.
+        if !places {
+            self.instance_event(&instance, "instance.starting", None, Some(role.cause()));
+        }
         self.instances.insert(id.clone(), instance);
         self.effects.push(Effect::Start {
             instance: id.clone(),
             spec: Arc::clone(spec),
             started_at: wall,
             bound,
+            reason,
         });
         id
     }
@@ -247,6 +283,9 @@ impl SpaceCore {
             let settings = spec.map(|s| &s.settings);
             let due = !instance.busy && now >= instance.next_check;
             let todo = match instance.state {
+                // Its place is being asked for: it has not begun to
+                // start, and no time runs against it.
+                InstanceState::Starting if instance.place == Place::Asked => Todo::Nothing,
                 InstanceState::Starting => {
                     let limit = settings.map_or(u64::MAX, |s| s.startup_timeout.as_millis());
                     if now.saturating_sub(instance.started) >= limit {
@@ -381,6 +420,12 @@ impl SpaceCore {
                 result,
                 tail,
             } => self.on_stopped(&instance, result.is_ok(), tail, now),
+            Outcome::Unplaced {
+                instance,
+                reason,
+                wanted,
+            } => self.on_unplaced(&instance, reason, wanted, now),
+            Outcome::Placed(answer) => self.on_place_answer(answer, now),
         }
     }
 
@@ -814,7 +859,7 @@ impl SpaceCore {
 
     /// Closes the sessions and forgets the leases of an instance that
     /// stops serving.
-    fn detach(&mut self, id: &InstanceId) {
+    pub(crate) fn detach(&mut self, id: &InstanceId) {
         self.sessions.retain(|_, s| &s.instance != id);
         self.leases.retain(|_, l| &l.instance != id);
         if let Some(instance) = self.instances.get_mut(id) {
