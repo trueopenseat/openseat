@@ -20,7 +20,7 @@ use openseat_store::model::{
 };
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::deployments::{
-    DeploymentState as ApiState, DeploymentTrigger, PhaseStatus,
+    DeploymentState as ApiState, DeploymentTrigger, PhaseStatus, ResultEvent,
 };
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::api::{ErrorBody, LogStream, Phase};
@@ -37,6 +37,7 @@ use openseat_types::settings::{
     EffectiveSettings, SettingsFor, SpaceSettings, VariantsAllowed, check_schedule, check_variants,
     with_typed_variants,
 };
+use openseat_types::shared::files as shared_files;
 use serde_json::json;
 use std::future::Future;
 use std::sync::Arc;
@@ -101,6 +102,9 @@ pub struct StartupSpecs {
     /// and starts them where they are then.
     pub moving: Vec<SpaceId>,
 }
+
+/// The most a project file is read as. A longer file is refused.
+const PROJECT_FILE_BYTES: u64 = 1024 * 1024;
 
 fn api_state(state: DeploymentState) -> ApiState {
     match state {
@@ -473,7 +477,12 @@ impl<S: Store + 'static> Deployer<S> {
                     .await?
                     .filter(|b| b.space_id == space_id);
                 let bundle_dir = inner.layout.bundle(space_id, bundle_id);
-                if bundle.is_none() || !bundle_dir.is_dir() {
+                // On the request's thread, through a guarded call (C132(2)):
+                // a directory that stands still must not hold the thread.
+                let there = shared_files::is_dir(&bundle_dir)
+                    .await
+                    .map_err(|e| crate::util::io_error("cannot look for the bundle", &e))?;
+                if bundle.is_none() || !there {
                     return Err(Error::new(
                         ErrorCode::RequestNotFound,
                         format!(
@@ -485,11 +494,20 @@ impl<S: Store + 'static> Deployer<S> {
                 // What can be refused at once is refused before anything
                 // is stored. A project file that cannot be read fails the
                 // plan phase.
-                if let Some(project) = std::fs::read_to_string(bundle_dir.join(project::FILE_NAME))
-                    .ok()
-                    .and_then(|text| ProjectFile::parse(&text).ok())
-                {
-                    check_project(&space, &project)?;
+                let project_path = bundle_dir.join(project::FILE_NAME);
+                match shared_files::read(&project_path, PROJECT_FILE_BYTES).await {
+                    Ok(bytes) => {
+                        if let Ok(text) = String::from_utf8(bytes)
+                            && let Ok(project) = ProjectFile::parse(&text)
+                        {
+                            check_project(&space, &project)?;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) if shared_files::is_stuck(&e) => {
+                        return Err(crate::util::io_error("cannot read the project file", &e));
+                    }
+                    Err(_) => {}
                 }
                 (Some(bundle_id), None)
             }
@@ -1001,7 +1019,29 @@ impl<S: Store + 'static> Deployer<S> {
                 "log_tail": error.as_ref().map(|e| e.log_tail.clone()),
             }),
         );
-        run.log.result(api_state(state), error).await;
+        let taken = run.log.result(api_state(state), error.clone()).await;
+        if !taken {
+            // The row and the event are stored. The next start adds the
+            // result alone, and no second event (C132(1)).
+            let noted = self
+                .inner
+                .logs
+                .note_owed_result(
+                    run.row.id,
+                    &ResultEvent {
+                        state: api_state(state),
+                        error,
+                    },
+                )
+                .await;
+            if !noted {
+                tracing::warn!(
+                    deployment = %run.row.id,
+                    "the log did not take the result, and the note of that end could not be \
+                     written"
+                );
+            }
+        }
         if state == DeploymentState::Succeeded {
             // Versions beyond `versions_kept` go now, not an hour later.
             let _ = self.prune_versions(run.row.space_id).await;
@@ -1367,7 +1407,17 @@ impl<S: Store + 'static> Deployer<S> {
         moving: Option<crate::moving::MoveEnds>,
     ) -> Result<Planned> {
         let inner = &self.inner;
-        let text = std::fs::read_to_string(bundle_dir.join(project::FILE_NAME)).map_err(|e| {
+        // The plan's task, through a guarded call (C132(2)).
+        let project_path = bundle_dir.join(project::FILE_NAME);
+        let bytes = shared_files::read(&project_path, PROJECT_FILE_BYTES)
+            .await
+            .map_err(|e| {
+                Error::new(
+                    ErrorCode::PlanInvalidProjectFile,
+                    format!("{} cannot be read as text: {e}", project::FILE_NAME),
+                )
+            })?;
+        let text = String::from_utf8(bytes).map_err(|e| {
             Error::new(
                 ErrorCode::PlanInvalidProjectFile,
                 format!("{} cannot be read as text: {e}", project::FILE_NAME),
@@ -1534,9 +1584,20 @@ impl<S: Store + 'static> Deployer<S> {
         // The type sees the bundle's files only, so a directory of the
         // name the Hub writes the values to, even an empty one, is looked
         // for here: the file could not be written into the copy.
+        let params_file = bundle_dir.join(openseat_types::params::FILE_NAME);
+        let params_there = match shared_files::symlink_metadata(&params_file).await {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(crate::util::io_error(
+                    "cannot look at the bundle's parameter file",
+                    &e,
+                ));
+            }
+        };
         if let VersionPlan::Job(job) = &plan
             && job.params == Some(openseat_types::plan::ParamDelivery::File)
-            && std::fs::symlink_metadata(bundle_dir.join(openseat_types::params::FILE_NAME)).is_ok()
+            && params_there
         {
             return Err(Error::new(
                 ErrorCode::ParamsInvalid,
@@ -3096,18 +3157,22 @@ impl<S: Store + 'static> Deployer<S> {
         let open = tokio::task::spawn_blocking(move || {
             let mut open = Vec::new();
             for path in read_dir(&dir) {
-                let id = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .and_then(|name| name.strip_suffix(".log"))
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                let noted = name.ends_with(".owed");
+                let id = name
+                    .strip_suffix(".owed")
+                    .or_else(|| name.strip_suffix(".log"))
                     .and_then(|name| name.parse::<DeploymentId>().ok());
                 if let Some(id) = id
-                    && !crate::deploy_log::ends_with_result(&path)
+                    && (noted || !crate::deploy_log::ends_with_result(&path))
                 {
                     open.push(id);
                 }
             }
             open.sort();
+            open.dedup();
             open
         })
         .await
@@ -3235,7 +3300,67 @@ impl<S: Store + 'static> Deployer<S> {
             // a later start tries again, not this one.
             return Ok(false);
         }
+        // The task stored the end and the log did not take the result.
+        // The result alone is added, and no second event (C132(1)).
+        if let Some(written) = self.write_noted_result(&row).await? {
+            return Ok(written);
+        }
         self.write_end_of(&row, was, janitor, false).await
+    }
+
+    /// Writes the result the task noted, and nothing else. `Ok(None)`
+    /// when the task left no note. `Ok(Some(false))` when the log already
+    /// has its result. `Ok(Some(true))` when the result was added now.
+    async fn write_noted_result(&self, row: &Deployment) -> Result<Option<bool>> {
+        if !row.state.is_terminal() {
+            return Ok(None);
+        }
+        let owed = match self.inner.logs.owed_result(row.id).await {
+            Ok(Some(result)) => result,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                return Err(crate::util::io_error(
+                    "cannot read the note of a result the log did not take",
+                    &e,
+                ));
+            }
+        };
+        let id = row.id;
+        let end = self.inner.logs.end(id).await;
+        if end == LogEnd::NotRead {
+            return Err(internal("the end of the deployment log could not be read"));
+        }
+        if end == LogEnd::Result {
+            self.inner.logs.clear_owed_result(id).await;
+            return Ok(Some(false));
+        }
+        let log = self.inner.logs.open(id).await?;
+        let Some(lock) = self.lock_end(id).await? else {
+            self.inner.logs.close(id);
+            return Err(internal("the deployment log could not be locked"));
+        };
+        let end = self.inner.logs.end(id).await;
+        if end == LogEnd::NotRead {
+            release(Some(lock)).await;
+            self.inner.logs.close(id);
+            return Err(internal("the end of the deployment log could not be read"));
+        }
+        if end == LogEnd::Result {
+            release(Some(lock)).await;
+            self.inner.logs.close(id);
+            self.inner.logs.clear_owed_result(id).await;
+            return Ok(Some(false));
+        }
+        let written = log.result(owed.state, owed.error).await;
+        release(Some(lock)).await;
+        self.inner.logs.close(id);
+        if !written {
+            return Err(internal(
+                "the log did not take the result of a deployment that was noted",
+            ));
+        }
+        self.inner.logs.clear_owed_result(id).await;
+        Ok(Some(true))
     }
 
     /// The work of [`Deployer::write_end`] for the row `row`, which no

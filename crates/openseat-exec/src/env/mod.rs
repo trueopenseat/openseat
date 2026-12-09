@@ -27,7 +27,7 @@ use openseat_types::plan::PlanStep;
 use openseat_types::shared::files;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -183,6 +183,29 @@ fn is_key(text: &str) -> bool {
         && text
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The keys a start should put right: each note of a build, a tree set
+/// aside, or a removal cut off. No directory is an empty list.
+fn keys_to_heal(envs: &std::path::Path) -> std::io::Result<BTreeSet<String>> {
+    let mut keys = BTreeSet::new();
+    let entries = match std::fs::read_dir(envs) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(keys),
+        Err(e) => return Err(e),
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let key = name
+            .strip_prefix(".building-")
+            .or_else(|| name.strip_prefix(".replaced-"))
+            .or_else(|| name.strip_prefix(".removing-"));
+        if let Some(key) = key.filter(|key| is_key(key)) {
+            keys.insert(key.to_owned());
+        }
+    }
+    Ok(keys)
 }
 
 /// What is stored with a finished environment.
@@ -990,7 +1013,8 @@ impl EnvBuilder {
         )
         .await?;
         let doomed = removing_path(&env_dir, key);
-        match std::fs::rename(&env_dir, &doomed) {
+        // A guarded call (C132(2)): the rename is on the caller's task.
+        match files::rename(&env_dir, &doomed).await {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(io_error(
                     "cannot move the environment aside to remove it",
@@ -1038,20 +1062,17 @@ impl EnvBuilder {
     /// right, each with its error.
     pub async fn heal_all(&self, runner: &impl BuildRunner) -> Vec<(String, Error)> {
         let envs = self.layout.data_dir().join("envs");
-        let mut keys = std::collections::BTreeSet::new();
-        if let Ok(entries) = std::fs::read_dir(&envs) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else { continue };
-                let key = name
-                    .strip_prefix(".building-")
-                    .or_else(|| name.strip_prefix(".replaced-"))
-                    .or_else(|| name.strip_prefix(".removing-"));
-                if let Some(key) = key.filter(|key| is_key(key)) {
-                    keys.insert(key.to_owned());
-                }
+        // A guarded call (C132(2)): listing the directory is on the
+        // caller's task.
+        let keys = match files::call(move || keys_to_heal(&envs)).await {
+            Ok(keys) => keys,
+            Err(e) => {
+                return vec![(
+                    "envs".to_owned(),
+                    io_error("cannot list the environments to put right", &e),
+                )];
             }
-        }
+        };
         let mut failed = Vec::new();
         for key in keys {
             if let Err(e) = self.heal(&key, runner).await {
@@ -4757,6 +4778,18 @@ mod tests {
         }
         let small = body("\nasync fn small<");
         assert!(small.contains("files::call(work).await"), "{small}");
+        let remove = body("\n    pub async fn remove(");
+        assert!(
+            remove.contains("files::rename("),
+            "the rename that sets an environment aside is a guarded call"
+        );
+        assert!(!remove.contains("std::fs::rename"), "{remove}");
+        let heal_all = body("\n    pub async fn heal_all(");
+        assert!(
+            heal_all.contains("files::call(move || keys_to_heal("),
+            "the listing is a guarded call"
+        );
+        assert!(!heal_all.contains("std::fs::read_dir"), "{heal_all}");
         let prepare = body("\n    pub async fn prepare(");
         assert!(
             prepare.contains("finished_awaited("),
