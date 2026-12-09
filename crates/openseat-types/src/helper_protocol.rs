@@ -1084,10 +1084,7 @@ impl Operation {
                 if is_scratch_name(scratch) {
                     Ok(())
                 } else {
-                    Err(
-                        "the scratch name is not 1 to 32 lower-case letters and digits"
-                            .to_owned(),
-                    )
+                    Err("the scratch name is not 1 to 32 lower-case letters and digits".to_owned())
                 }
             }
         }

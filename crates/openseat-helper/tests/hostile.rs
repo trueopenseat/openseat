@@ -6851,4 +6851,3 @@ fn the_trial_as_root_is_refused_in_an_older_version_and_with_a_name_that_leads_o
     assert!(!world.data.join("probes").exists(), "nothing was made");
     world.victim.assert_untouched();
 }
-

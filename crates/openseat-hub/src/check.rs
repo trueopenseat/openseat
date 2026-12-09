@@ -1040,6 +1040,7 @@ async fn check_filesystem(
         )],
     >,
     name: &str,
+    helper: Option<&Path>,
     problems: &mut u32,
 ) {
     use crate::shared::{self, CALL_LIMIT, SqliteMount};
@@ -1123,24 +1124,29 @@ async fn check_filesystem(
     }
     // Root is root: the helper's trial. Without a helper backend it is
     // left out (C117(8)).
-    if let Some(finding) = shared::root_trial(&shared::Layer::from_env()) {
-        *problems += 1;
-        let _ = writeln!(out, "  PROBLEM ({}): {}", finding.check, finding.text);
-    } else if layout.run_dir() == Path::new(openseat_types::paths::DEFAULT_RUN_DIR) {
-        let _ = writeln!(
-            out,
-            "  root is root: not tried. The trial as root on the data directory is not made \
-             by this build; on a storage that squashes root the helper cannot work"
-        );
-    } else {
-        let _ = writeln!(
-            out,
-            "  root is root: not tried: no backend with the helper is configured, so nothing \
-             here works as root on the data directory"
-        );
+    match shared::root_trial(&shared::Layer::from_env(), helper).await {
+        shared::Trial::Passed => {
+            let _ = writeln!(
+                out,
+                "  root is root: the helper made a directory, gave it to a space's user and \
+                 to an id without an account, wrote inside, took it back, and put a tree and \
+                 a file in place"
+            );
+        }
+        shared::Trial::Failed(finding) => {
+            *problems += 1;
+            let _ = writeln!(out, "  PROBLEM ({}): {}", finding.check, finding.text);
+        }
+        shared::Trial::NotTried(why) => {
+            let _ = writeln!(out, "  root is root: not tried: {why}");
+        }
     }
     // A file can be written and synced.
-    if data.is_dir() {
+    let is_dir = {
+        let data = data.clone();
+        shared::once(move || data.is_dir()).await.unwrap_or(false)
+    };
+    if is_dir {
         let tried = {
             let data = data.clone();
             shared::once(move || shared::write_and_sync_trial(&data)).await
@@ -1230,6 +1236,7 @@ async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems:
         }
     };
     let _ = writeln!(out, "node: `{name}`");
+    let helper = crate::shared::helper_socket(config);
     let run = layout.lock_dir();
     let shared = matches!(db, DbRead::Postgres(_));
     let _ = writeln!(out, "  runtime directory: {}", run.display());
@@ -1294,7 +1301,7 @@ async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems:
         }
     }
     let Ok(store) = db.store() else {
-        check_filesystem(out, &layout, db, None, &name, problems).await;
+        check_filesystem(out, &layout, db, None, &name, helper.as_deref(), problems).await;
         return;
     };
     use openseat_store::repo::MemberRepo;
@@ -1303,7 +1310,7 @@ async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems:
             out,
             "  members: none stored: the database is of an earlier release, or cannot be read"
         );
-        check_filesystem(out, &layout, db, None, &name, problems).await;
+        check_filesystem(out, &layout, db, None, &name, helper.as_deref(), problems).await;
         return;
     };
     let local = crate::state::now_ms();
@@ -1366,7 +1373,16 @@ async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems:
         "yes".to_owned()
     };
     let _ = writeln!(out, "  a Hub started here now could join: {answer}");
-    check_filesystem(out, &layout, db, Some(&rows), &name, problems).await;
+    check_filesystem(
+        out,
+        &layout,
+        db,
+        Some(&rows),
+        &name,
+        helper.as_deref(),
+        problems,
+    )
+    .await;
 }
 
 /// [`report_with`], with the backends found missing `distinct_identity`.

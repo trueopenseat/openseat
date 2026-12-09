@@ -10,7 +10,7 @@
 //!     [`Shared::call`] makes such a call from a task.
 //! *   **The state "stuck"** ([`Shared::state`]): once no call was
 //!     answered in time for 30 s the node says so in what it publishes
-//!     ([`Published`]), takes no new work, and tries one small read
+//!     ([`Published`]), takes no new work, and tries one small write
 //!     every 10 s. The task is [`start_tasks`].
 //! *   **Readiness** ([`readiness`]): a stuck node answers `404` on
 //!     `/.openseat-hub/ready` while another active member publishes a
@@ -67,6 +67,22 @@ pub const PUBLISHED_FOR_BEATS: u32 = 3;
 /// After how long without a witness a joining node says that no member
 /// has seen it.
 pub const NOT_SEEN_AFTER: Duration = Duration::from_secs(15);
+/// After how long without a witness a start ends, when an active member
+/// whose directory answers exists (C123(1)).
+pub const UNSEEN_LIMIT: Duration = Duration::from_secs(60);
+
+/// Whether a member that has been unseen for `unseen_for` stops asking
+/// (C123(1)). A node on a copy of the directory is never seen. If it
+/// went on asking, it would become active in the moment the one active
+/// member restarts, and the node on the real directory would be kept
+/// out. So a start ends once it was unseen for [`UNSEEN_LIMIT`] while
+/// `another_answers`: an active member with a fresh heartbeat whose
+/// directory answers, which would have seen it. Without such a member,
+/// and at a rejoin, the wait keeps its longer bound.
+pub fn unseen_ends(unseen_for: Duration, rejoin: bool, another_answers: bool) -> bool {
+    !rejoin && unseen_for >= UNSEEN_LIMIT && another_answers
+}
+
 /// The longest a member's file is.
 const FILE_LIMIT: u64 = 256;
 
@@ -434,12 +450,10 @@ pub fn findings(layout: &Layout, seen: &Seen, other_member: Option<&str>) -> Vec
     out
 }
 
-/// The finding of the trial "root is root" as this round makes it. The
-/// helper's trial as root comes with its next protocol version (the
-/// second round of the piece); until then the trial is left out, and
-/// `check` says so. The stand-in layer of the tests refuses a change of
-/// owner as a storage that squashes root does.
-pub fn root_trial(layer: &Layer) -> Option<Finding> {
+/// The finding "root is root" that the stand-in layer of the tests
+/// gives: it refuses a change of owner as a storage that squashes root
+/// does (C117(9)). No change of owner is tried for it.
+pub fn layer_trial(layer: &Layer) -> Option<Finding> {
     layer.refuses_chown().then(|| {
         Finding::refused(
             checks::ROOT_IS_ROOT,
@@ -448,6 +462,74 @@ pub fn root_trial(layer: &Layer) -> Option<Finding> {
              the nodes alone, without root squashing",
         )
     })
+}
+
+/// The socket of the helper, where a backend that works with it is
+/// configured.
+pub fn helper_socket(config: &openseat_types::config::HubConfig) -> Option<std::path::PathBuf> {
+    config
+        .backends
+        .iter()
+        .any(|backend| backend.kind == openseat_types::config::BackendKind::Systemd)
+        .then(|| std::path::PathBuf::from(openseat_types::helper_protocol::HELPER_SOCKET))
+}
+
+/// What the trial "root is root" came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Trial {
+    /// The helper did every step.
+    Passed,
+    /// A step failed: the node is refused.
+    Failed(Finding),
+    /// The trial was not made, and why. It refuses nothing.
+    NotTried(String),
+}
+
+/// A name for the helper's directory of one trial.
+fn scratch_name() -> String {
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let mut name = format!("{:x}x{at:x}", std::process::id());
+    name.truncate(32);
+    name
+}
+
+/// What the helper's answer to the trial means.
+fn trial_of(answer: Result<(), openseat_exec::systemd::helper_client::HelperError>) -> Trial {
+    use openseat_exec::systemd::helper_client::HelperError;
+    match answer {
+        Ok(()) => Trial::Passed,
+        Err(HelperError::Refused { message, .. }) => {
+            Trial::Failed(Finding::refused(checks::ROOT_IS_ROOT, message))
+        }
+        Err(HelperError::OlderHelper(why)) => Trial::NotTried(format!(
+            "openseat-helper is of an earlier release and does not know the trial ({why}). \
+             Upgrade the helper together with the Hub, and restart it"
+        )),
+        Err(e) => Trial::NotTried(e.to_string()),
+    }
+}
+
+/// The trial "root is root, and the helper can do its work" (C68): the
+/// helper, as root, makes a directory under the data directory, gives it
+/// to a space's user and to an id without an account, writes inside,
+/// takes it back, and puts a tree and a file in place. `helper` is the
+/// helper's socket; without one, no backend works as root on the data
+/// directory, and the trial is left out (C117(8)).
+pub async fn root_trial(layer: &Layer, helper: Option<&Path>) -> Trial {
+    if let Some(finding) = layer_trial(layer) {
+        return Trial::Failed(finding);
+    }
+    let Some(socket) = helper else {
+        return Trial::NotTried(
+            "no backend that works with the helper is configured, so nothing here works as \
+             root on the data directory"
+                .to_owned(),
+        );
+    };
+    let client = openseat_exec::systemd::helper_client::HelperClient::new(socket);
+    trial_of(client.probe_shared(&scratch_name()).await)
 }
 
 // ---------------------------------------------------------------------
@@ -526,6 +608,15 @@ pub struct Shared {
     /// before any.
     another_at: AtomicU64,
     was_stuck: AtomicBool,
+    /// Whether the last run of the checks before a member is active
+    /// failed because the directory did not answer in time, and for no
+    /// other reason (C123(2)).
+    unanswered: AtomicBool,
+    /// The joining members whose file could not be read for a reason
+    /// other than "not there", and that was said.
+    unreadable: Mutex<std::collections::HashSet<String>>,
+    /// How the trial as root is made (C68).
+    helper: Mutex<Option<std::path::PathBuf>>,
     tasks: Mutex<Vec<(&'static str, tokio::task::AbortHandle)>>,
 }
 
@@ -546,7 +637,12 @@ impl Shared {
             DatabaseKind::Postgres => Some(CALL_LIMIT),
             DatabaseKind::Sqlite => None,
         };
-        Shared::with_pool(kind, layout, layer, Guarded::new(limit))
+        let guarded = Guarded::new(limit);
+        // The pool of this process: the executor, the deployer and the
+        // proxy make their calls on the data directory with it
+        // (C117(1)).
+        openseat_types::shared::install(guarded.clone());
+        Shared::with_pool(kind, layout, layer, guarded)
     }
 
     /// With a pool of the caller's: for tests.
@@ -571,6 +667,9 @@ impl Shared {
             not_seen: AtomicBool::new(false),
             another_at: AtomicU64::new(0),
             was_stuck: AtomicBool::new(false),
+            unanswered: AtomicBool::new(false),
+            unreadable: Mutex::new(std::collections::HashSet::new()),
+            helper: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
         })
     }
@@ -589,6 +688,24 @@ impl Shared {
         &self.layer
     }
 
+    /// Whether the checks before a member is active failed, the last
+    /// time, only because the directory did not answer in time.
+    pub fn check_was_unanswered(&self) -> bool {
+        self.unanswered.load(Ordering::SeqCst)
+    }
+
+    /// Names the socket of the helper, where a backend that works with
+    /// it is configured: the trial as root is then made by the helper
+    /// (C68). Without it the trial is left out (C117(8)).
+    pub fn set_helper(&self, socket: Option<std::path::PathBuf>) {
+        *locked(&self.helper) = socket;
+    }
+
+    /// The socket of the helper, if the trial as root is made.
+    pub fn helper(&self) -> Option<std::path::PathBuf> {
+        locked(&self.helper).clone()
+    }
+
     /// Whether the data directory answers. Reads memory only.
     pub fn state(&self) -> StorageState {
         self.guarded.state()
@@ -603,13 +720,10 @@ impl Shared {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        let guarded = self.guarded.clone();
-        let waited = tokio::task::spawn_blocking(move || guarded.call(work)).await;
-        match waited {
-            Ok(answer) => answer,
-            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-            Err(_) => Err(Stuck { at_once: true }),
-        }
+        // The answer comes from the guarded threads alone (C123(3)): no
+        // thread of the runtime's blocking pool is taken, so work that
+        // hangs there cannot keep this call from running or ending.
+        self.guarded.answer(work).await
     }
 
     /// What the node warns about.
@@ -728,12 +842,7 @@ where
     let guarded = Guarded::new(Some(CALL_LIMIT));
     let layer = Layer::from_env();
     guarded.set_before(move || layer.before_call());
-    let waited = tokio::task::spawn_blocking(move || guarded.call(work)).await;
-    match waited {
-        Ok(answer) => answer,
-        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-        Err(_) => Err(Stuck { at_once: true }),
-    }
+    guarded.answer(work).await
 }
 
 /// The trial "a file can be written and synced" as `check` makes it: a
@@ -767,6 +876,29 @@ fn read_small(dir: &Path, name: &str) -> std::io::Result<String> {
     Ok(text)
 }
 
+/// The name of the file a node writes to, to find out whether its
+/// data directory answers: beside its member's file.
+pub fn try_file(id: &str) -> String {
+    format!("{id}.try")
+}
+
+/// The small try (C74, C123(4)): a few bytes written to the node's own
+/// file `members/<id>.try` and synced. A read could be answered by the
+/// client from what it remembers while the file server is away; a write
+/// that is synced must reach the server. The member's file itself is
+/// not touched: a witness compares its content.
+pub fn small_write(dir: &Path, id: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false).mode(0o600);
+    let file = open_named_with(dir, &try_file(id), &options)?;
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis());
+    file.write_all_at(format!("{at:020}\n").as_bytes(), 0)?;
+    file.sync_all()
+}
+
 fn stuck_as_io<T>(answer: Result<std::io::Result<T>, Stuck>) -> std::io::Result<T> {
     answer.unwrap_or_else(|stuck| Err(stuck.into()))
 }
@@ -798,8 +930,10 @@ async fn write_member_file(shared: &Shared, id: &str, proof: &str) -> std::io::R
             })
             .await
     };
-    let mut file = match stuck_as_io(opened) {
-        Ok(file) => file,
+    // Closed by a guarded thread, whatever becomes of this task
+    // (C123(5)).
+    let file = match stuck_as_io(opened) {
+        Ok(file) => openseat_types::shared::files::Handle::new(file),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             // A check made again for the same member.
             let (dir, name) = (dir.clone(), id.to_owned());
@@ -816,11 +950,14 @@ async fn write_member_file(shared: &Shared, id: &str, proof: &str) -> std::io::R
         Err(e) => return Err(e),
     };
     let content = format!("{proof}\n");
-    let written = shared
-        .call(move || file.write_all(content.as_bytes()).map(|()| file))
-        .await;
-    let file = stuck_as_io(written)?;
-    stuck_as_io(shared.call(move || file.sync_all()).await)?;
+    let written = {
+        let file = file.clone();
+        shared
+            .call(move || (&mut file.file()).write_all(content.as_bytes()))
+            .await
+    };
+    stuck_as_io(written)?;
+    stuck_as_io(shared.call(move || file.file().sync_all()).await)?;
     stuck_as_io(
         shared
             .call(move || std::fs::File::open(&dir)?.sync_all())
@@ -846,7 +983,9 @@ pub async fn before_active(
     if shared.kind == DatabaseKind::Sqlite {
         return Ok(());
     }
+    shared.unanswered.store(false, Ordering::SeqCst);
     let unanswered = |check: &'static str, what: &str| {
+        shared.unanswered.store(true, Ordering::SeqCst);
         Finding::refused(
             check,
             format!(
@@ -879,7 +1018,18 @@ pub async fn before_active(
             .map_err(|_| unanswered(checks::MOUNT_OPTIONS, "the directories were not looked at"))?
     };
     let mut found = findings(&shared.layout, &seen, other.as_deref());
-    found.extend(root_trial(&shared.layer));
+    let helper = shared.helper();
+    match root_trial(&shared.layer, helper.as_deref()).await {
+        Trial::Passed => {}
+        Trial::Failed(finding) => found.push(finding),
+        // Without a helper nothing is to be said at a start. With one,
+        // a trial that could not be made is a warning.
+        Trial::NotTried(why) if helper.is_some() => found.push(Finding::warned(
+            checks::ROOT_IS_ROOT,
+            format!("the trial as root on the data directory was not made: {why}"),
+        )),
+        Trial::NotTried(_) => {}
+    }
     if let Some(refused) = found
         .iter()
         .find(|finding| finding.outcome == Outcome::Refused)
@@ -895,6 +1045,9 @@ pub async fn before_active(
     write_member_file(shared, me.as_str(), proof)
         .await
         .map_err(|e| {
+            if openseat_types::shared::files::is_stuck(&e) {
+                shared.unanswered.store(true, Ordering::SeqCst);
+            }
             Finding::refused(
                 checks::WRITE_AND_SYNC,
                 format!(
@@ -958,6 +1111,45 @@ pub async fn before_active(
     Ok(())
 }
 
+/// [`before_active`] for a rejoin (C123(2)), for the member `who`: its
+/// id, its node's name and the value `proof` of its row. After a cut the
+/// directory often answers later than the database. A run of the checks
+/// that failed only because the directory did not answer in time is made
+/// again, every `again`, until `patience` is over or `stop` says so; any
+/// other finding is a refusal at once.
+pub async fn before_active_patiently(
+    shared: &Shared,
+    store: &HubStore,
+    who: (&NodeId, &str, &str),
+    patience: Duration,
+    again: Duration,
+    stop: impl Fn() -> bool,
+) -> Result<(), Refusal> {
+    let began = tokio::time::Instant::now();
+    let mut said = false;
+    loop {
+        let refusal = match before_active(shared, store, who.0, who.1, who.2).await {
+            Ok(()) => return Ok(()),
+            Err(refusal) => refusal,
+        };
+        if !shared.check_was_unanswered() || began.elapsed() >= patience || stop() {
+            return Err(refusal);
+        }
+        if !said {
+            tracing::warn!(
+                node = %who.1,
+                "the data directory does not answer yet, so the checks before this node is \
+                 active again wait: {}. They are made again every {} s for up to {} s",
+                refusal.message,
+                again.as_secs(),
+                patience.as_secs()
+            );
+            said = true;
+        }
+        tokio::time::sleep(again).await;
+    }
+}
+
 // ---------------------------------------------------------------------
 // The witness.
 
@@ -975,6 +1167,11 @@ pub mod witness {
     /// many were recorded. The store records only while `me` is
     /// `active`.
     pub async fn pass(shared: &Shared, store: &HubStore, me: &NodeId) -> usize {
+        // A node whose own directory is stuck reads nothing there: its
+        // looks would only take the guarded threads.
+        if shared.state() == StorageState::Stuck {
+            return 0;
+        }
         let Ok(unseen) = store.unseen_members().await else {
             return 0;
         };
@@ -987,10 +1184,34 @@ pub mod witness {
             let read = shared.call(move || read_small(&dir, &name)).await;
             let equal = matches!(&read, Ok(Ok(content)) if content.trim_end() == member.proof);
             if !equal {
-                tracing::debug!(
-                    member = %member.id,
-                    "the file of a joining member is not there or not equal yet: {read:?}"
-                );
+                // "Not there yet" is the usual case. Anything else is
+                // said once for each member: the joining node itself can
+                // only say that nobody saw it (C123(7)).
+                let why = match &read {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Ok(Err(e)) => Some(e.to_string()),
+                    Err(stuck) => Some(stuck.to_string()),
+                };
+                match why {
+                    Some(why)
+                        if locked(&shared.unreadable).insert(member.id.as_str().to_owned()) =>
+                    {
+                        tracing::warn!(
+                            member = %member.id,
+                            "the file members/{} of the joining node `{}` could not be read \
+                             here: {why}. Until it can be read, this node does not record that \
+                             it saw the joining node. Every node must run the Hub as the same \
+                             user, and mount the same directory",
+                            member.id.as_str(),
+                            member.name
+                        );
+                    }
+                    _ => tracing::debug!(
+                        member = %member.id,
+                        "the file of a joining member is not there or not equal yet: {read:?}"
+                    ),
+                }
                 continue;
             }
             match store.witness_member(&member.id, me).await {
@@ -1042,7 +1263,7 @@ pub mod witness {
 
 /// Starts the task that watches the data directory of `membership`'s
 /// node (C74, C103). Each second it reads the state from memory; it
-/// starts a small read when one is due, never while the one before has
+/// starts a small write when one is due, never while the one before has
 /// not returned; on entering the state "stuck" it says so and records
 /// the event `node.storage_stuck`; and while stuck it reads, every
 /// heartbeat's time, what the other members publish, for `/ready`. Not on SQLite.
@@ -1077,7 +1298,7 @@ pub fn start_tasks(membership: &Arc<Membership>) {
                     tracing::error!(
                         node = %membership.name(),
                         "the data directory {} has not answered for {} s: this node takes no \
-                         new instance, run or build, and tries a small read every {} s. While \
+                         new instance, run or build, and tries a small write every {} s. While \
                          another node's directory answers, this node answers 404 on \
                          /.openseat-hub/ready",
                         shared.layout.data_dir().display(),
@@ -1116,9 +1337,9 @@ pub fn start_tasks(membership: &Arc<Membership>) {
                 tokio::spawn(async move {
                     let _answer = shared
                         .call(move || {
-                            // Dropped when the read has returned.
+                            // Dropped when the try has returned.
                             let _attempt = attempt;
-                            read_small(&dir, &name).is_ok()
+                            small_write(&dir, &name).is_ok()
                         })
                         .await;
                 });
@@ -1601,6 +1822,190 @@ mod tests {
         );
     }
 
+    /// C123(1): a start that is unseen ends after a minute where it would
+    /// have been seen, and only there.
+    #[test]
+    fn a_start_that_is_unseen_ends_only_where_it_would_have_been_seen() {
+        let (short, long) = (Duration::from_secs(59), UNSEEN_LIMIT);
+        assert!(unseen_ends(long, false, true));
+        assert!(unseen_ends(Duration::from_secs(3000), false, true));
+        // Not yet a minute; nobody who would have seen it; a rejoin.
+        assert!(!unseen_ends(short, false, true));
+        assert!(!unseen_ends(long, false, false));
+        assert!(!unseen_ends(long, true, true));
+        assert!(UNSEEN_LIMIT > NOT_SEEN_AFTER);
+    }
+
+    /// C123(4): the small try is a write to a file of the node's own and
+    /// a sync, and leaves the member's file as it is.
+    #[test]
+    fn the_small_try_writes_and_syncs_a_file_of_the_nodes_own() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("member-a"), "proof-a\n").unwrap();
+        small_write(dir.path(), "member-a").unwrap();
+        let at = dir.path().join(try_file("member-a"));
+        let first = std::fs::read_to_string(&at).unwrap();
+        assert_eq!(first.len(), 21, "{first:?}");
+        assert_eq!(std::fs::metadata(&at).unwrap().mode() & 0o777, 0o600);
+        std::thread::sleep(Duration::from_millis(5));
+        small_write(dir.path(), "member-a").unwrap();
+        let second = std::fs::read_to_string(&at).unwrap();
+        assert_eq!(second.len(), 21, "written in place, not appended");
+        assert_ne!(first, second);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("member-a")).unwrap(),
+            "proof-a\n"
+        );
+        // A directory that is not there is an error, not a wait.
+        assert!(small_write(&dir.path().join("none"), "member-a").is_err());
+    }
+
+    /// C123(2): at a rejoin, checks that failed only because the
+    /// directory did not answer are made again until it does; a real
+    /// finding refuses at once; and the wait has its bound.
+    #[cfg(feature = "cluster-preview")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rejoin_waits_for_a_directory_that_does_not_answer_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = dir.path().join("layer");
+        let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+        std::fs::create_dir_all(layout.data_dir()).unwrap();
+        let store: HubStore =
+            openseat_store::sqlite::SqliteStore::open(&dir.path().join("hub.db"), 0)
+                .await
+                .unwrap()
+                .into();
+        let on = || {
+            Shared::with_pool(
+                DatabaseKind::Postgres,
+                layout.clone(),
+                Layer::at(&control),
+                pool(100, 60_000),
+            )
+        };
+        let me = NodeId::new();
+        let who = (&me, "n0", "proof-a");
+        let again = Duration::from_millis(100);
+
+        // One run of the checks: refused, and only for the wait.
+        std::fs::write(&control, "stand_still\n").unwrap();
+        let shared = on();
+        let refused = before_active(&shared, &store, &me, "n0", "proof-a")
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::NodeFilesystem);
+        assert!(refused.message.contains("did not answer"), "{refused:?}");
+        assert!(shared.check_was_unanswered());
+
+        // The directory answers after a while: the rejoin goes on.
+        let shared = on();
+        let release = {
+            let control = control.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                std::fs::write(&control, "").unwrap();
+            })
+        };
+        let began = std::time::Instant::now();
+        before_active_patiently(&shared, &store, who, Duration::from_secs(30), again, || {
+            false
+        })
+        .await
+        .expect("the checks pass once the directory answers");
+        assert!(began.elapsed() >= Duration::from_millis(600));
+        assert!(!shared.check_was_unanswered());
+        release.await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(layout.members_dir().join(me.as_str())).unwrap(),
+            "proof-a\n"
+        );
+
+        // It never answers: refused when the patience is over, or when
+        // the Hub leaves.
+        std::fs::write(&control, "stand_still\n").unwrap();
+        let shared = on();
+        let began = std::time::Instant::now();
+        let refused = before_active_patiently(
+            &shared,
+            &store,
+            who,
+            Duration::from_millis(800),
+            again,
+            || false,
+        )
+        .await
+        .unwrap_err();
+        assert!(began.elapsed() >= Duration::from_millis(800));
+        assert!(refused.message.contains("did not answer"), "{refused:?}");
+        let shared = on();
+        let began = std::time::Instant::now();
+        before_active_patiently(&shared, &store, who, Duration::from_secs(30), again, || {
+            true
+        })
+        .await
+        .unwrap_err();
+        assert!(began.elapsed() < Duration::from_secs(5));
+
+        // A real finding is no wait: the file holds another value.
+        std::fs::write(&control, "").unwrap();
+        let shared = on();
+        let began = std::time::Instant::now();
+        let refused = before_active_patiently(
+            &shared,
+            &store,
+            (&me, "n0", "another-proof"),
+            Duration::from_secs(30),
+            again,
+            || false,
+        )
+        .await
+        .unwrap_err();
+        assert!(began.elapsed() < Duration::from_secs(5), "{refused:?}");
+        assert!(!shared.check_was_unanswered());
+        assert!(refused.message.contains("write and sync"), "{refused:?}");
+    }
+
+    /// C123(3): a guarded call needs no thread of the runtime's blocking
+    /// pool. Here that pool has one thread, and it is taken.
+    #[test]
+    fn a_guarded_call_is_answered_while_the_runtimes_blocking_threads_are_taken() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path(), dir.path().join("run"));
+        runtime.block_on(async {
+            let shared = Shared::with_pool(
+                DatabaseKind::Postgres,
+                layout,
+                Layer::none(),
+                pool(200, 60_000),
+            );
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let (entered_tx, entered) = tokio::sync::oneshot::channel::<()>();
+            let taken = tokio::task::spawn_blocking(move || {
+                let _ = entered_tx.send(());
+                let _ = held.recv();
+            });
+            entered.await.unwrap();
+            let answer = tokio::time::timeout(Duration::from_secs(10), shared.call(|| 7)).await;
+            assert_eq!(answer, Ok(Ok(7)), "the call waited for a blocking thread");
+            // A call that does not return is given up at its limit, too.
+            let (free, stuck) = std::sync::mpsc::channel::<()>();
+            let given_up = tokio::time::timeout(
+                Duration::from_secs(10),
+                shared.call(move || stuck.recv().is_ok()),
+            )
+            .await;
+            assert_eq!(given_up, Ok(Err(Stuck { at_once: false })));
+            drop(free);
+            drop(release);
+            taken.await.unwrap();
+        });
+    }
+
     /// A Hub on PostgreSQL in a directory of its own, as a start opens
     /// it; `None` where no server is given.
     #[cfg(feature = "postgres")]
@@ -1812,13 +2217,16 @@ mod tests {
     /// The stand-in of a storage that squashes root (C68, C117(9)).
     #[cfg(feature = "cluster-preview")]
     #[test]
-    fn a_layer_that_refuses_a_change_of_owner_fails_the_trial_as_root() {
+    fn the_stand_in_s_word_becomes_the_finding_root_is_root() {
+        // No change of owner is tried here: the layer's word alone
+        // gives the finding. The helper's own trial is tested with the
+        // helper, as root.
         let dir = tempfile::tempdir().unwrap();
         let control = dir.path().join("layer");
         let layer = Layer::at(&control);
-        assert_eq!(root_trial(&layer), None, "no control file: no layer");
+        assert_eq!(layer_trial(&layer), None, "no control file: no layer");
         std::fs::write(&control, "refuse_chown\n").unwrap();
-        let finding = root_trial(&layer).expect("the trial fails");
+        let finding = layer_trial(&layer).expect("the trial fails");
         assert_eq!(finding.check, checks::ROOT_IS_ROOT);
         assert_eq!(finding.outcome, Outcome::Refused);
         assert!(
@@ -1830,7 +2238,57 @@ mod tests {
         assert!(layer.refuses_chown() && !layer.lacks_noreplace());
         std::fs::write(&control, "no_noreplace\n").unwrap();
         assert!(!layer.refuses_chown() && layer.lacks_noreplace());
-        assert_eq!(root_trial(&Layer::none()), None);
+        assert_eq!(layer_trial(&Layer::none()), None);
+    }
+
+    /// What the helper answers to the trial, and what a node makes of
+    /// it: a failed step refuses the node, and a trial that could not
+    /// be made refuses nothing.
+    #[tokio::test]
+    async fn the_helper_s_answer_to_the_trial_is_passed_failed_or_not_tried() {
+        use openseat_exec::systemd::helper_client::HelperError;
+        use openseat_types::helper_protocol::HelperErrorCode;
+        assert_eq!(trial_of(Ok(())), Trial::Passed);
+        let failed = trial_of(Err(HelperError::Refused {
+            code: HelperErrorCode::Refused,
+            message: "the helper could not give a directory to a space's user".into(),
+        }));
+        let Trial::Failed(finding) = failed else {
+            panic!("{failed:?}");
+        };
+        assert_eq!(
+            (finding.check, finding.outcome),
+            (checks::ROOT_IS_ROOT, Outcome::Refused)
+        );
+        let refusal = finding.refusal();
+        assert_eq!(refusal.code, ErrorCode::NodeFilesystem);
+        assert!(refusal.message.contains("space's user"), "{refusal:?}");
+        let older = trial_of(Err(HelperError::OlderHelper("version 4".into())));
+        let Trial::NotTried(why) = older else {
+            panic!("{older:?}");
+        };
+        assert!(
+            why.contains("Upgrade the helper together with the Hub"),
+            "{why}"
+        );
+        assert!(matches!(
+            trial_of(Err(HelperError::Unavailable("no socket".into()))),
+            Trial::NotTried(_)
+        ));
+        // Without a helper the trial is left out; no socket is asked.
+        assert!(matches!(
+            root_trial(&Layer::none(), None).await,
+            Trial::NotTried(_)
+        ));
+        // A helper that is not there: not tried, and said.
+        let dir = tempfile::tempdir().unwrap();
+        let none = root_trial(&Layer::none(), Some(&dir.path().join("no.sock"))).await;
+        assert!(matches!(none, Trial::NotTried(_)), "{none:?}");
+        let name = scratch_name();
+        assert!(
+            openseat_types::helper_protocol::is_scratch_name(&name),
+            "{name}"
+        );
     }
 
     /// The source of the Hub, read (C103): no guarded call is made while
@@ -1838,10 +2296,13 @@ mod tests {
     /// must not follow, in the same block, a `let` that keeps the guard
     /// of a lock, unless the guard was dropped before.
     ///
-    /// Covered: every file under `crates/openseat-hub/src`. Not covered
-    /// yet: the executor, the deployer and the proxy, whose work on the
-    /// data directory moves to the guarded threads in the second round
-    /// of the piece, with this test's reach.
+    /// A guard held in the value that an `if let`, a `while let`, a
+    /// `match` or a `for` looks at counts for the block of that
+    /// statement (C123(6)).
+    ///
+    /// What this reading cannot see: a guard that a caller holds while
+    /// it calls a function that makes a guarded call, and a guard kept
+    /// in a field or handed over as an argument. Those are for a review.
     #[test]
     fn no_guarded_call_is_made_while_a_lock_is_held() {
         fn files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
@@ -1883,13 +2344,18 @@ mod tests {
     /// How many lines of `source` make a guarded call, and the numbers of
     /// those made while the guard of a lock is in scope.
     fn guarded_calls_under_a_lock(source: &str) -> (usize, Vec<usize>) {
-        const CALLS: [&str; 5] = [
+        const CALLS: [&str; 9] = [
             ".call(move ||",
             ".call(||",
             "guarded.run(",
             "guarded().run(",
             "guarded().call(",
+            ".answer(",
+            "files::",
+            "shared::once(",
+            ".start(None, ",
         ];
+        const LOCKS: [&str; 5] = [".lock()", ".read()", ".write()", "locked(", ".lock_owned()"];
         let indent = |line: &str| line.len() - line.trim_start().len();
         // The guards in scope: the indentation of their `let`, and their
         // names.
@@ -1928,6 +2394,19 @@ mod tests {
                     guards.push((indent(line), name));
                 }
             }
+            // A guard held in a temporary (C123(6)): the value that an
+            // `if let`, a `while let`, a `match` or a `for` looks at
+            // lives until the end of its block, and a guard in it with
+            // it.
+            let header = code.strip_prefix("} else ").unwrap_or(code);
+            if ["if let ", "while let ", "match ", "for "]
+                .iter()
+                .any(|start| header.starts_with(start))
+                && code.ends_with('{')
+                && LOCKS.iter().any(|lock| code.contains(lock))
+            {
+                guards.push((indent(line) + 1, "(a temporary)".to_owned()));
+            }
             if let Some(name) = code
                 .strip_prefix("drop(")
                 .and_then(|rest| rest.strip_suffix(");"))
@@ -1965,5 +2444,17 @@ mod tests {
         let taken = "fn f() {\n    let id = locked(&self.id).clone();\n    \
                      shared.call(move || 1);\n}\n";
         assert_eq!(guarded_calls_under_a_lock(taken), (1, vec![]));
+        // A guard held in a temporary is seen (C123(6)): it lives as
+        // long as the block of the `if let` or the `match`, and no
+        // longer.
+        let temporary = "fn f() {\n    if let Some(hold) = self.hold.lock().await.take() {\n        \
+                         shared.call(move || 1);\n    }\n    shared.call(move || 2);\n}\n";
+        assert_eq!(guarded_calls_under_a_lock(temporary), (2, vec![3]));
+        let matched = "fn f() {\n    match locked(&self.state).kind {\n        Kind::A => {\n            \
+                       files::open(&path).await;\n        }\n    }\n}\n";
+        assert_eq!(guarded_calls_under_a_lock(matched), (1, vec![4]));
+        let looped = "fn f() {\n    for name in self.names.read().iter() {\n        \
+                      guarded.run(None, || 1);\n    }\n}\n";
+        assert_eq!(guarded_calls_under_a_lock(looped), (1, vec![3]));
     }
 }

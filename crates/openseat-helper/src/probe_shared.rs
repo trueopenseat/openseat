@@ -108,7 +108,11 @@ impl Helper {
             "give a directory to an id without an account",
             files::give_top(&given, Some(with_account), without),
         )?;
-        owner_is(&given, without, "give a directory to an id without an account")?;
+        owner_is(
+            &given,
+            without,
+            "give a directory to an id without an account",
+        )?;
         // Closed, and opened again: root must get into a directory that
         // is another user's and closed to everyone else.
         drop(given);
@@ -124,7 +128,11 @@ impl Helper {
             "take a directory back from another user",
             files::give_top(&given, Some(without), Self::ROOT),
         )?;
-        owner_is(&given, Self::ROOT, "take a directory back from another user")?;
+        owner_is(
+            &given,
+            Self::ROOT,
+            "take a directory back from another user",
+        )?;
         drop(given);
 
         // Putting in place, with the calls of a move (C70).

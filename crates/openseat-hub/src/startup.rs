@@ -1618,7 +1618,7 @@ pub async fn heal_held(app: &App) {
 }
 
 /// Starts what watches this node's data directory (stage 5, piece
-/// 5.2b1): the task that finds the directory stuck, tries a small read
+/// 5.2b1): the task that finds the directory stuck, tries a small write
 /// while it is, and reads what the other members publish for `/ready`.
 /// Not on SQLite. The witness of joining members runs since the join;
 /// the tasks end when the member leaves.
