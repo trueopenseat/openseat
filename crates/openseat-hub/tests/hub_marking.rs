@@ -265,7 +265,57 @@ fn the_tables_of_this_test_hold_every_route_the_hub_mounts() {
 
 #[test]
 fn every_answer_of_a_route_of_the_hub_host_is_marked() {
-    let hub = PlainHub::start("[extensions.connect]\nenabled = true\n");
+    every_route_is_marked("[extensions.connect]\nenabled = true\n");
+}
+
+/// The same with the dashboard on: its cross-origin answers and its second
+/// guard must not unmark an answer, and the dashboard's own host marks its
+/// answers too.
+#[test]
+fn every_answer_is_marked_with_the_dashboard_on_and_so_are_the_dashboards_own() {
+    let on = "[extensions.connect]\nenabled = true\n\
+              [dashboard]\nenabled = true\nhost = \"dash.test\"\n";
+    every_route_is_marked(on);
+    let hub = PlainHub::start(on);
+    let host = format!("dash.test:{}", hub.port);
+    let mut paths = vec![
+        "/".to_owned(),
+        "/csp-report".to_owned(),
+        "/nothing-here".to_owned(),
+    ];
+    let page = common::http(hub.port, "GET", &host, "/", &[], None);
+    paths.extend(
+        page.text()
+            .split('"')
+            .filter(|p| p.starts_with("/assets/"))
+            .map(str::to_owned),
+    );
+    assert_eq!(paths.len(), 5, "{paths:?}");
+    for path in &paths {
+        for method in METHODS {
+            let body: Option<&[u8]> = if matches!(*method, "GET" | "DELETE") {
+                None
+            } else {
+                Some(b"{}")
+            };
+            let reply = common::http(hub.port, method, &host, path, &[], body);
+            let has = |name: &str| reply.header(name).is_some();
+            assert!(
+                has("x-content-type-options")
+                    && has("content-security-policy")
+                    && has("referrer-policy")
+                    && has("cross-origin-resource-policy")
+                    && has("cache-control"),
+                "{method} {path}: {} {:?}",
+                reply.status,
+                reply.headers
+            );
+        }
+    }
+}
+
+fn every_route_is_marked(extra: &str) {
+    let hub = PlainHub::start(extra);
     let admin_cookie = hub.cookie_of("admin");
     let people = [
         Who {

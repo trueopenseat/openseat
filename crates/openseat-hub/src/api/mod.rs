@@ -786,6 +786,10 @@ pub fn router(app: Arc<App>) -> Router {
             Arc::clone(&app),
             crate::ext::gate,
         ))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&app),
+            crate::dashboard::cors,
+        ))
         .with_state(Arc::clone(&app));
     crate::ext::mount(&app, hub)
 }

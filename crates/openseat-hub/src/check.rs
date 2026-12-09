@@ -83,6 +83,23 @@ impl DbRead {
         Ok((records, groups))
     }
 
+    /// The kind of the address of a space with this value, if there is
+    /// one.
+    async fn address_kind(&self, value: &str) -> Result<Option<String>, String> {
+        use openseat_store::repo::AddressRepo;
+        if let DbRead::Sqlite(path) = self {
+            return openseat_store::sqlite::SqliteStore::read_address_kind(path, value)
+                .await
+                .map(|kind| kind.map(|kind| kind.as_str().to_owned()))
+                .map_err(|e| e.to_string());
+        }
+        self.store()?
+            .address_by_value(value)
+            .await
+            .map(|found| found.map(|address| address.kind.as_str().to_owned()))
+            .map_err(|e| e.to_string())
+    }
+
     async fn unverified_addresses(&self) -> Result<u64, String> {
         use openseat_store::repo::UserRepo;
         if let DbRead::Sqlite(path) = self {
@@ -597,6 +614,53 @@ async fn check_sign_in(out: &mut String, config: &HubConfig, db: &DbRead, proble
 
 /// What the Hub would do with mail. The server is not contacted: `openseat
 /// admin mail test` does that.
+/// The `dashboard:` lines: whether it is served and where, that no space
+/// has its host as an address (a start refuses that), and whether the
+/// Hub's certificate names it. The count of reported policy violations is
+/// kept by the running Hub in memory, so `check` has none to show.
+async fn check_dashboard(out: &mut String, config: &HubConfig, db: &DbRead, problems: &mut u32) {
+    let Some(host) = config.dashboard.served_host() else {
+        let note = if config.dashboard.host.is_some() {
+            " (dashboard.host is set, dashboard.enabled is false)"
+        } else {
+            ""
+        };
+        let _ = writeln!(out, "dashboard: off{note}");
+        return;
+    };
+    let origin = crate::dashboard::origin(config).unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "dashboard: on, {origin}, served from the Hub's own files"
+    );
+    match db.address_kind(host).await {
+        Ok(None) => {}
+        Ok(Some(kind)) => {
+            *problems += 1;
+            let _ = writeln!(
+                out,
+                "  PROBLEM: {} A Hub refuses to start with it.",
+                crate::dashboard::clash_message(host, &kind)
+            );
+        }
+        Err(why) => {
+            let _ = writeln!(
+                out,
+                "  warning: whether a space has `{host}` as an address could not be read from {}: {why}",
+                db.name()
+            );
+        }
+    }
+    if let Some(cert) = &config.server.tls_cert
+        && crate::certs::file_covers(cert, host) == Some(false)
+    {
+        let _ = writeln!(
+            out,
+            "  warning: the certificate in server.tls_cert does not name `{host}`; the dashboard is served with it, so browsers will refuse the connection"
+        );
+    }
+}
+
 async fn check_mail(out: &mut String, config: &HubConfig, db: &DbRead, problems: &mut u32) {
     let _ = writeln!(out, "mail:");
     let email = &config.email;
@@ -1796,6 +1860,8 @@ async fn report_and_identity(
     check_sign_in(&mut out, config, &db, &mut problems).await;
 
     check_mail(&mut out, config, &db, &mut problems).await;
+
+    check_dashboard(&mut out, config, &db, &mut problems).await;
 
     db.close().await;
 
