@@ -10557,6 +10557,7 @@ yet: it gives its dispatcher no placement, so a Hub behaves as before.
 - A test of a late success whose mark lands and whose event insert fails
   (C134(3)), and the comment on recovery names the event before the
   failed try, as the code does (C134(4)).
+
 ### Stage 5, piece 5.2b3: nodes must be alike where it matters
 
 - A member records a fingerprint of each item that must be equal between
@@ -10731,3 +10732,45 @@ again in its process left its runs `running` for ever.
   deployer's tests, as the harness's job stores none. H6 is a comment
   that says what is true now; the case of a schedule whose holder left
   a run going was not added.
+
+### Stage 5, piece 5.2b3, the fix round: what the review of the piece found (C136)
+
+The round answers decision C136 of the specification (the review
+`review-52b3.md`) and message 0021 of the board.
+
+- **The test of the likeness is built and run** (C136(1)): the job
+  `cluster` builds `tests/cluster_likeness.rs` and runs it, and
+  `cargo xtask check-cluster-tests` fails when a test program of the
+  cluster is in no job of the workflow.
+- **A node is compared with the members that record fingerprints**
+  (C136(2)): the reference is the active member that has been one
+  longest among those that record fingerprints. A member of a release
+  before the piece recorded none: it is not compared, and the log and
+  `admin nodes` say so.
+- **`openseat check` shows the likeness** (C136(3)): which node's
+  values are the cluster's, what each other member differs in, and
+  what this host's own configuration differs in. It reads the keys of
+  this host and makes none.
+- **Three shown items** (C136(4)): the images of the backends that run
+  content in images, whether each backend can set a deadline for a
+  run, and a fingerprint of the rest of the configuration.
+- **The join comes first again** (message 0021): the keys for the
+  fingerprint are read after the join, so a start whose keys cannot be
+  read joins, ends what the earlier member left, and is refused by the
+  start itself. The new store method `record_member_fingerprints`
+  writes the fingerprints into the member's row after the join; a node
+  whose keys cannot be read records nothing and says so.
+- **Low points of the review in the files of the round** (C136(6)):
+  `admin nodes` says "stays joining" only of a node that is joining;
+  `server.hub_host` is no longer enforced, since section 6 does not
+  name it, and is part of the shown configuration; the comment of
+  `NodeDifference.item` names `shown.interpreters`; the kind of the
+  file system has a fixed text in the fingerprints; `docs/cluster.md`
+  says that two nodes that join while no member is active are both
+  first. The key that seals secrets is still compared by its newest id
+  (C136(7)).
+- Tests: the unit tests of `xtask`, of the reference, of `admin
+  nodes`, of the shown items, of `check` and of the store's new
+  method (a conformance case); `tests/cluster_members.rs` on
+  PostgreSQL: a node that differs in an enforced item stays `joining`,
+  and a node with an extra R version joins.

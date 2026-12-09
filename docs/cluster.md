@@ -350,17 +350,24 @@ that the trial is not tried, and why.
 
 ## Nodes must be alike
 
-Each member records a fingerprint of each item below when it joins: a
-hash of the value, and for a key a hash of the key with a fixed label.
-A fingerprint shows nothing of a key. A joining node compares its
-fingerprints with those of the active member that has been a member
-longest. The first node has none to compare with, and its values become
-the cluster's. These items must be equal:
+Each member records a fingerprint of each item below: a hash of the
+value, and for a key a hash of the key with a fixed label. A
+fingerprint shows nothing of a key. The keys are read after the join,
+so a start whose keys cannot be read joins, ends what the earlier
+member left, and is refused by the start itself; such a node records
+no fingerprints. A joining node compares its fingerprints with those
+of the active member that has been a member longest among those that
+record fingerprints. A member of a release before this piece recorded
+none: it is not compared, and the log and `openseat admin nodes` say
+so. The first node has none to compare with, and its values become the
+cluster's; two nodes that join while no member is active are both
+first, and a difference between them is only shown. These items must
+be equal:
 
 *   the signing key, and the key that seals new secrets;
 *   the platform (for example `ubuntu 24.04 x86_64`);
 *   the path of the data directory;
-*   the content mode, the content domain and host, and `server.hub_host`;
+*   the content mode, and the content domain and host;
 *   `cluster.node_timeout` and `cluster.run_grace`;
 *   for each backend, its name, its kind and the id range that owns a
     space's files (`isolation.uid_range`, or `space_uids` and
@@ -370,10 +377,16 @@ the cluster's. These items must be equal:
 A node that differs in one of them stays `joining` and is refused with
 [`node.mismatch`](./troubleshooting.md#nodemismatch), which names the
 items. A node that rejoins is compared again. These are only shown:
-the interpreters, the tools, and the mount's options. `openseat admin
-nodes` prints a line under the table for each item in which a node
-differs from the cluster, and `GET /api/v1/admin/nodes` lists them in
-`differences`. A node with an extra R version still joins.
+the interpreters, the tools, the mount's options, the images of the
+backends that run content in images, whether each backend can set a
+deadline for a run, and a fingerprint of the rest of the configuration
+(`server.hub_host` is part of it). `openseat admin nodes` prints a
+line under the table for each item in which a node differs from the
+cluster, and `GET /api/v1/admin/nodes` lists them in `differences`. A
+node with an extra R version still joins. `openseat check` shows the
+same: which node's values are the cluster's, what each other member
+differs in, and what this host's own configuration differs in. It
+reads the keys of this host and makes none.
 
 The key that seals new secrets is compared by its id and its value. A
 node whose newest key differs from the cluster's missed a key rotation
@@ -382,7 +395,7 @@ only while every member is ended, and the keys directory is shared, so
 no node should be ahead of the others.
 
 Not compared yet: `cluster.balancer_cookie`, which comes with the
-setting itself, and the ids of container images.
+setting itself.
 
 ## The data directory of a member
 
