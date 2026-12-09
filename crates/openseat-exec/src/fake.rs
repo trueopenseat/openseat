@@ -2439,8 +2439,9 @@ impl Environments for FakeBackend {
     }
 
     fn remove(&self, key: &str, still_unused: Option<ReplaceCheck>) -> BoxFuture<'_, Result<()>> {
+        let without_environments = self.environments().is_none();
         let mut inner = self.lock();
-        if self.environments().is_none() {
+        if without_environments {
             inner.built.retain(|b| b != key);
         }
         inner.calls.push(Call::RemoveEnvironment {
