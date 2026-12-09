@@ -137,12 +137,14 @@ cut off. It is the same process, and what it runs is still there. It:
 1.  cancels the work of the earlier member that was under way;
 2.  joins as a new member;
 3.  ends, as the new member, the deployments and changes that the
-    earlier member left unfinished, and keeps what it runs. A deployment
-    whose version had become active is recorded as succeeded; any other
-    fails with `deploy.interrupted`, and its space can be deployed again
-    at once. It takes its runs back: each run that was going and still
-    names the earlier member is moved to the new member and goes on,
-    and ends as any run does, with its mail, its retry and its output.
+    earlier member left unfinished. A deployment whose version had
+    become active is recorded as succeeded; any other fails with
+    `deploy.interrupted`, and its space can be deployed again at once.
+    It takes its runs back. A run of a deployment or a rollback is
+    ended, because that deployment ended with the earlier member. A
+    job's run that was going and still names the earlier member is
+    moved to the new member and goes on, and ends as any run does,
+    with its mail, its retry and its output.
     A run that is no longer its own, because it was recorded `lost`
     meanwhile, is stopped at once and what is left of it on the host is
     removed; its record is not changed;

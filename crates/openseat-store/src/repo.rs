@@ -2130,12 +2130,14 @@ pub trait MailRepo: Send + Sync {
     /// (stage 5, C83): the end, its mail rows and its retry are written
     /// only while the run's row names `node`. [`Ended::NotMine`] when it
     /// names another member; nothing is written then. A run is never
-    /// written by a member its row does not name.
+    /// written by a member its row does not name. With `event`, that
+    /// event is stored in the same transaction as the end (C133(3)).
     fn end_run_as(
         &self,
         run: &Run,
         writes: &EndWrites,
         node: &NodeId,
+        event: Option<&Event>,
     ) -> impl Future<Output = StoreResult<Ended>> + Send;
 
     /// Writes one outbox row of the kind `follow_failed`, due at once: to

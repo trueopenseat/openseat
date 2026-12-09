@@ -727,9 +727,16 @@ impl<S: Store + 'static> Janitor<S> {
             .filter(|(member, _)| after_wait(member, &self.waits, database_now, wait))
             .map(|(member, _)| &member.id)
             .collect();
+        // A member cleaned in this pass is cleaned, by the same test the
+        // writer of owed ends uses (C133(4)). The snapshot was read
+        // before the declaration, so that member is not ended in it yet.
+        let cleaned_now = |id: &NodeId| report.cleaned.iter().any(|(found, _)| found == id);
         let cleaned: Vec<&NodeId> = members
             .iter()
-            .filter(|(member, _)| member.state.is_ended() && member.cleaned_at.is_some())
+            .filter(|(member, _)| {
+                cleaned_now(&member.id)
+                    || (member.state.is_ended() && member.cleaned_at.is_some())
+            })
             .map(|(member, _)| &member.id)
             .collect();
         if over.is_empty() && cleaned.is_empty() {
