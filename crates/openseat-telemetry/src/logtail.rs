@@ -5,6 +5,11 @@
 //! the collector. One thread polls the files it was given. It keeps at most
 //! one line per file in memory, cuts lines that are too long, and notices
 //! when a file is truncated, replaced or removed.
+//!
+//! Whoever starts it may give a guard ([`Guard`]): then every look at a
+//! file is made through it, and a look that the guard does not answer
+//! does not hold the thread. While such a look has not returned, no other
+//! is begun; when it returns, following goes on where it was.
 
 use crate::metrics::{DropCounts, Signal};
 use std::collections::HashMap;
@@ -12,7 +17,7 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -109,6 +114,12 @@ struct Counters {
     truncated: AtomicU64,
 }
 
+/// Runs a piece of work on files somewhere that may give it up, and says
+/// whether it was done. The Hub gives one that makes the work a guarded
+/// call on its data directory: a directory that does not answer then
+/// does not hold the following thread, and the Hub can stop.
+pub type Guard = Arc<dyn Fn(Box<dyn FnOnce() + Send + 'static>) -> bool + Send + Sync>;
+
 enum Command {
     Follow(PathBuf, Arc<LineAttributes>, StartAt),
     Unfollow(PathBuf),
@@ -140,6 +151,17 @@ impl LogTail {
         sink: Option<Arc<dyn LineSink>>,
         drops: Arc<DropCounts>,
     ) -> std::io::Result<LogTail> {
+        Self::start_guarded(config, sink, drops, None)
+    }
+
+    /// [`LogTail::start`], with every look at a file made through
+    /// `guard`.
+    pub fn start_guarded(
+        config: LogTailConfig,
+        sink: Option<Arc<dyn LineSink>>,
+        drops: Arc<DropCounts>,
+        guard: Option<Guard>,
+    ) -> std::io::Result<LogTail> {
         let (commands, inbox) = mpsc::channel();
         let counters = Arc::new(Counters::default());
         let mut tailer = Tailer {
@@ -153,6 +175,9 @@ impl LogTail {
             counters: counters.clone(),
             files: HashMap::new(),
             chunk: vec![0u8; CHUNK],
+            guard,
+            waiting: None,
+            ending: Vec::new(),
         };
         let thread = thread::Builder::new()
             .name("openseat-logtail".into())
@@ -256,45 +281,160 @@ struct Tailer {
     sink: Option<Arc<dyn LineSink>>,
     drops: Arc<DropCounts>,
     counters: Arc<Counters>,
-    files: HashMap<PathBuf, Followed>,
+    files: HashMap<PathBuf, Shared>,
     chunk: Vec<u8>,
+    guard: Option<Guard>,
+    /// Set by the last look made through the guard when it returns, or
+    /// is dropped without having run. While it is not set, no other look
+    /// is begun.
+    waiting: Option<Arc<AtomicBool>>,
+    /// Files that are followed no longer and whose last look could not be
+    /// begun yet.
+    ending: Vec<(PathBuf, Shared)>,
+}
+
+/// What is known of one file. The look that works on it holds the lock.
+type Shared = Arc<Mutex<Followed>>;
+
+fn locked(shared: &Shared) -> std::sync::MutexGuard<'_, Followed> {
+    shared.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One look at a file.
+#[derive(Clone, Copy)]
+enum Look {
+    /// The first: the position is taken.
+    Open,
+    /// What was written since. `true` reads all there is.
+    Read(bool),
+    /// The last: all there is, and the file is finished.
+    End,
+}
+
+/// Says that a look has returned, also when it is dropped unrun.
+struct Returned(Arc<AtomicBool>);
+
+impl Drop for Returned {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Tailer {
     fn follow(&mut self, path: PathBuf, attributes: Arc<LineAttributes>, start: StartAt) {
-        if let Some(existing) = self.files.get_mut(&path) {
-            existing.attributes = attributes;
+        if let Some(existing) = self.files.get(&path) {
+            // A file whose look has not returned keeps its attributes.
+            if let Ok(mut existing) = existing.try_lock() {
+                existing.attributes = attributes;
+            }
             return;
         }
-        let mut followed = Followed {
+        let followed = Arc::new(Mutex::new(Followed {
             attributes,
             start,
             open: None,
             partial: Vec::new(),
             skipping: false,
-        };
+        }));
         // The position is taken now. A file that appears later is new, and
         // is read from its first byte whatever `start` says.
-        self.open(&path, &mut followed);
-        followed.start = StartAt::Beginning;
+        self.look(&path, &followed, Look::Open);
         self.files.insert(path, followed);
     }
 
     fn unfollow(&mut self, path: &Path) {
-        if let Some(mut followed) = self.files.remove(path) {
-            self.read(path, &mut followed, true);
-            self.end_of_file(&mut followed);
+        if let Some(followed) = self.files.remove(path)
+            && !self.look(path, &followed, Look::End)
+        {
+            self.ending.push((path.to_owned(), followed));
         }
     }
 
     /// Looks at every file once. `to_end` reads all there is, whatever the
-    /// limit of one round.
+    /// limit of one round. A round ends at the first look that cannot be
+    /// made: the others would wait on the same directory.
     fn round(&mut self, to_end: bool) {
-        let mut files = std::mem::take(&mut self.files);
-        for (path, followed) in &mut files {
-            self.read(path, followed, to_end);
+        let mut ending = std::mem::take(&mut self.ending);
+        while let Some((path, followed)) = ending.pop() {
+            if !self.look(&path, &followed, Look::End) {
+                ending.push((path, followed));
+                break;
+            }
+        }
+        let held = !ending.is_empty();
+        ending.append(&mut self.ending);
+        self.ending = ending;
+        if held {
+            return;
+        }
+        let files = std::mem::take(&mut self.files);
+        for (path, followed) in &files {
+            if !self.look(path, followed, Look::Read(to_end)) {
+                break;
+            }
         }
         self.files = files;
+    }
+
+    /// A tailer that reads for this one in another thread: the same
+    /// limits, sink and counts, and no files of its own.
+    fn fork(&self) -> Tailer {
+        Tailer {
+            config: self.config,
+            sink: self.sink.clone(),
+            drops: self.drops.clone(),
+            counters: self.counters.clone(),
+            files: HashMap::new(),
+            chunk: vec![0u8; CHUNK],
+            guard: None,
+            waiting: None,
+            ending: Vec::new(),
+        }
+    }
+
+    fn apply(&mut self, path: &Path, followed: &mut Followed, look: Look) {
+        match look {
+            Look::Open => {
+                self.open(path, followed);
+                followed.start = StartAt::Beginning;
+            }
+            Look::Read(to_end) => self.read(path, followed, to_end),
+            Look::End => {
+                self.read(path, followed, true);
+                self.end_of_file(followed);
+            }
+        }
+    }
+
+    /// Makes one look at a file: here, or through the guard. Whether it
+    /// was made. Through the guard, none is begun while the one before
+    /// has not returned, and one that is not answered goes on in the
+    /// guard's thread with the lock of its file.
+    fn look(&mut self, path: &Path, followed: &Shared, look: Look) -> bool {
+        let Some(guard) = self.guard.clone() else {
+            self.apply(path, &mut locked(followed), look);
+            return true;
+        };
+        if let Some(waiting) = &self.waiting {
+            if !waiting.load(Ordering::SeqCst) {
+                return false;
+            }
+            self.waiting = None;
+        }
+        let returned = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let mut reader = self.fork();
+        let (path, theirs) = (path.to_owned(), Arc::clone(followed));
+        let (says, did) = (Returned(Arc::clone(&returned)), Arc::clone(&done));
+        guard(Box::new(move || {
+            let _says = says;
+            reader.apply(&path, &mut locked(&theirs), look);
+            did.store(true, Ordering::SeqCst);
+        }));
+        if !returned.load(Ordering::SeqCst) {
+            self.waiting = Some(returned);
+        }
+        done.load(Ordering::SeqCst)
     }
 
     fn read(&mut self, path: &Path, followed: &mut Followed, to_end: bool) {
@@ -515,6 +655,81 @@ mod tests {
             drops,
             tail,
         }
+    }
+
+    /// A guard as the Hub gives one: the work runs in another thread,
+    /// and is given up after a limit. While `still` is set the work does
+    /// not begin, as on a directory that does not answer. `begun` counts
+    /// the looks.
+    fn guard(still: Arc<AtomicBool>, begun: Arc<AtomicU64>) -> Guard {
+        Arc::new(move |work| {
+            begun.fetch_add(1, Ordering::SeqCst);
+            let (done, wait) = mpsc::channel();
+            let still = still.clone();
+            thread::spawn(move || {
+                while still.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                work();
+                let _ = done.send(());
+            });
+            wait.recv_timeout(Duration::from_millis(60)).is_ok()
+        })
+    }
+
+    /// [C128(4)] With a guard, a look at a file that is not answered does
+    /// not hold the thread, and no other look is begun while it has not
+    /// returned: the thread still stops when it is told to. When the look
+    /// returns, each line is delivered once and in order.
+    #[test]
+    fn a_look_that_is_not_answered_holds_neither_the_thread_nor_more_than_one_look() {
+        let still = Arc::new(AtomicBool::new(false));
+        let begun = Arc::new(AtomicU64::new(0));
+        let sink = Arc::new(Collect::default());
+        let drops = Arc::new(DropCounts::default());
+        let tail = LogTail::start_guarded(
+            fast(),
+            Some(sink.clone()),
+            drops,
+            Some(guard(still.clone(), begun.clone())),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("one.log"), dir.path().join("two.log"));
+        append(&one, "a1\n");
+        append(&two, "b1\n");
+        tail.follow(&one, attrs("one"), StartAt::Beginning);
+        tail.follow(&two, attrs("two"), StartAt::Beginning);
+        wait_for_lines(&sink, 2);
+
+        still.store(true, Ordering::SeqCst);
+        // Let a look that is under way begin its wait.
+        thread::sleep(Duration::from_millis(100));
+        append(&one, "a2\n");
+        append(&two, "b2\n");
+        let before = begun.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(400));
+        let looks = begun.load(Ordering::SeqCst) - before;
+        assert!(
+            looks <= 1,
+            "{looks} looks were begun on files that do not answer"
+        );
+        assert_eq!(sink.bodies().len(), 2);
+        // The thread is not held: it answers, and it stops.
+        let began = std::time::Instant::now();
+        assert!(tail.sync(Duration::from_secs(2)));
+        tail.unfollow(&two);
+        assert!(tail.sync(Duration::from_secs(2)));
+        assert!(began.elapsed() < Duration::from_secs(2));
+        assert_eq!(sink.bodies().len(), 2);
+
+        still.store(false, Ordering::SeqCst);
+        wait_for_lines(&sink, 4);
+        thread::sleep(Duration::from_millis(100));
+        let mut bodies = sink.bodies();
+        bodies.sort();
+        assert_eq!(bodies, ["a1", "a2", "b1", "b2"]);
+        tail.shutdown();
     }
 
     fn fast() -> LogTailConfig {
