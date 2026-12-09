@@ -1963,6 +1963,9 @@ impl<S: Store + 'static> Deployer<S> {
                         // more to remove what an earlier start of it
                         // left (C152(3)).
                         if !locked(&inner.jobs.earlier).contains_key(&stored.id) {
+                            // Which node started a run is in no record:
+                            // its log says it.
+                            tracing::info!(run = %stored.id, %space, "this node starts a run");
                             self.event(
                                 "run.started",
                                 space,

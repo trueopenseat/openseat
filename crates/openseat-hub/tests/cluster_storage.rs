@@ -29,6 +29,7 @@
 mod cluster;
 mod common;
 
+use cluster::balancer::Standing;
 use cluster::{Cluster, ClusterOptions, Needs, Node, NodeOptions, RuntimeDir, StartNodes};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -356,6 +357,68 @@ fn runs_done(cluster: &Cluster) {
     });
 }
 
+/// Asks `node` for a run and gives the run's id.
+fn asked_run(node: &Node, token: &str, space: &str) -> String {
+    let asked = ask_for_a_run(node, token, space);
+    assert_eq!(asked.status, 202, "{}: {}", node.name(), asked.text());
+    let id = asked.json()["id"].as_str().map(str::to_owned);
+    id.unwrap_or_else(|| panic!("the answer names the run: {}", asked.text()))
+}
+
+/// Whether the Hub of `node` says in its log that it started `run`. No
+/// record names the node that started a run; its log does.
+fn started_by(node: &Node, run: &str) -> bool {
+    node.log()
+        .lines()
+        .any(|line| line.contains("this node starts a run") && line.contains(run))
+}
+
+/// A space of the static type with one page, deployed through `node`,
+/// which then serves its published output. (A node serves the outputs
+/// of the spaces deployed through it: what another node deployed
+/// reaches it with a later piece.)
+fn static_site(cluster: &Cluster, node: &Node, space: &str) {
+    let profile = format!("admin-{}", node.name());
+    cluster
+        .login(
+            &node.url(),
+            &profile,
+            "admin",
+            common::ADMIN_PASSWORD,
+            None,
+            true,
+        )
+        .ok();
+    let dir = cluster.dir().join("projects").join(space);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("openseat.toml"),
+        format!("schema_version = 1\n[space]\nname = \"{space}\"\ntype = \"static\"\n"),
+    )
+    .unwrap();
+    std::fs::write(dir.join("index.html"), "<p>PUBLISHED page</p>\n").unwrap();
+    let deployed = cluster.cli(&profile, Some(&dir), &["deploy"], None);
+    assert_eq!(
+        deployed.code,
+        0,
+        "the deployment failed:\n{}",
+        deployed.all()
+    );
+}
+
+/// A request for the page of a space's published output, to `node`.
+fn page_of(node: &Node, token: &str, space: &str) -> common::Reply {
+    let bearer = format!("Bearer {token}");
+    common::http(
+        node.port(),
+        "GET",
+        &node.space_host(space),
+        "/",
+        &[("Authorization", bearer.as_str())],
+        None,
+    )
+}
+
 fn ask_for_a_run(node: &Node, token: &str, space: &str) -> common::Reply {
     node.api().request(
         "POST",
@@ -369,26 +432,66 @@ fn ask_for_a_run(node: &Node, token: &str, space: &str) -> common::Reply {
 /// node's answering: the node's heartbeat stays on time; within 40 s
 /// `admin nodes` shows it as stuck and `/ready` answers `404`, while
 /// `/live` answers `200`; a run asked of it is started by the other node;
-/// its Hub has at most sixteen guarded threads. When the directory
-/// answers again the node answers `200` within 15 s and takes work.
+/// the harness's balancer sends it no new browser and keeps its own; a
+/// request for published output gets `503` within 6 s; under more
+/// requests for output than the pool has threads its Hub has sixteen
+/// guarded threads and no more. When the directory answers again the
+/// node answers `200` within 15 s and starts a run.
+///
+/// Not here: the requests to a running instance (no node of the harness
+/// runs a service without packages from the network, and instances are
+/// placed by a later piece), `/serving` (5.2e1; `/live` stands in), and
+/// the ten minutes, which are two here.
 #[test]
 fn a_node_whose_directory_stands_still_is_shown_stuck_and_answers_404() {
     if !can_run("a_node_whose_directory_stands_still") {
         return;
     }
-    let cluster = cluster_of(2);
+    let own = NodeOptions {
+        pid_namespace: false,
+        runtime_dir: RuntimeDir::Own,
+    };
+    let cluster = Cluster::start(ClusterOptions {
+        nodes: 2,
+        start: StartNodes::None,
+        balancer: true,
+        node_options: (0..2).map(|index| (index, own)).collect::<BTreeMap<_, _>>(),
+        ..ClusterOptions::default()
+    });
     let (first, node) = (cluster.node(0), cluster.node(1));
     // The layer is in place from the start, with nothing to do.
     node.storage_layer(&[]);
     let token = cluster.first_admin(0);
     node.start();
     quick_job(&cluster, "quick");
+    static_site(&cluster, node, "site");
     // Both take a run.
     for through in [first, node] {
         runs_done(&cluster);
         let asked = ask_for_a_run(through, &token, "quick");
         assert_eq!(asked.status, 202, "{}: {}", through.name(), asked.text());
     }
+    // The node serves the published output.
+    eventually("the output to be served", Duration::from_secs(30), || {
+        page_of(node, &token, "site").status == 200
+    });
+    let page = page_of(node, &token, "site");
+    assert!(page.text().contains("PUBLISHED page"), "{}", page.text());
+    // A browser of the second node, through the balancer.
+    let balancer = cluster.balancer();
+    balancer.wait_for("both nodes to be in", Duration::from_secs(30), |view| {
+        view.standing(0) == Standing::In && view.standing(1) == Standing::In
+    });
+    let mut its_own = None;
+    for _ in 0..40 {
+        let mut browser = balancer.browser();
+        assert_eq!(browser.get(LIVE).status, 200);
+        if balancer.node_of(&browser) == Some(1) {
+            its_own = Some(browser);
+            break;
+        }
+    }
+    let mut its_own = its_own.expect("a browser is sent to the second node");
     eventually(
         "the node to publish its directory",
         Duration::from_secs(30),
@@ -444,18 +547,64 @@ fn a_node_whose_directory_stands_still_is_shown_stuck_and_answers_404() {
         .database()
         .sql("SELECT kind FROM events WHERE kind = 'node.storage_stuck'");
     assert_eq!(events.len(), 1, "{events:?}");
+    // The balancer sends it no new browser, and keeps its own.
+    balancer.wait_for("the node to get no new browser", Duration::from_secs(20), |view| {
+        view.standing(0) == Standing::In && view.standing(1) == Standing::Kept
+    });
+    for _ in 0..20 {
+        let mut browser = balancer.browser();
+        assert_eq!(browser.get(LIVE).status, 200);
+        assert_eq!(balancer.node_of(&browser), Some(0), "a new browser");
+    }
+    assert_eq!(its_own.get(LIVE).status, 200);
+    assert_eq!(balancer.node_of(&its_own), Some(1), "its own browser");
     // A run asked of it is put in the queue, and the other node, whose
-    // directory answers, starts it. (That the stuck node starts none is
-    // shown where both are stuck.)
+    // directory answers, starts it: the log of the node that started it
+    // says so, and the stuck node's does not (C123(6)).
     runs_done(&cluster);
-    let asked = ask_for_a_run(node, &token, "quick");
-    assert_eq!(asked.status, 202, "{}", asked.text());
+    let run = asked_run(node, &token, "quick");
     runs_done(&cluster);
+    assert!(started_by(first, &run), "the other node started {run}");
+    assert!(!started_by(node, &run), "the stuck node started {run}");
     // Its API answers: nothing on the path of a request waits.
     assert!(listed(node, &token, "n1").is_some());
-    // The threads that wait there are sixteen at most.
-    let threads = guarded_threads(node);
-    assert!((1..=16).contains(&threads), "{threads} guarded threads");
+    // Published output: 503 within 6 s.
+    let began = Instant::now();
+    let page = page_of(node, &token, "site");
+    let took = began.elapsed();
+    assert_eq!(page.status, 503, "{}", page.text());
+    assert!(took <= Duration::from_secs(6), "503 after {took:?}");
+    assert!(page.header("retry-after").is_some(), "{:?}", page.headers);
+    // More requests for output at once than the pool has threads: each
+    // is answered 503, and the Hub has sixteen guarded threads waiting
+    // on the directory and no more. (The bound itself is shown by the
+    // pool's own tests; here it is seen on a Hub under load.)
+    let most = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let asking: Vec<_> = (0..40)
+            .map(|_| scope.spawn(|| page_of(node, &token, "site").status))
+            .collect();
+        while asking.iter().any(|one| !one.is_finished()) {
+            most.fetch_max(guarded_threads(node), std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        for one in asking {
+            assert_eq!(one.join().unwrap(), 503);
+        }
+    });
+    let most = most.into_inner();
+    assert_eq!(most, 16, "{most} guarded threads under load");
+    // And as many two minutes later, with the directory still standing
+    // still and requests still coming: threads are not made for them.
+    let until = Instant::now() + Duration::from_secs(120);
+    while Instant::now() < until {
+        assert_eq!(page_of(node, &token, "site").status, 503);
+        let threads = guarded_threads(node);
+        assert!(threads <= 16, "{threads} guarded threads");
+        assert_eq!(status(node, LIVE), Some(200));
+        std::thread::sleep(Duration::from_secs(5));
+    }
+    assert_eq!(guarded_threads(node), 16);
     let age = heartbeat_age_ms(&cluster, "n1");
     assert!(
         age < 15_000,
@@ -471,18 +620,98 @@ fn a_node_whose_directory_stands_still_is_shown_stuck_and_answers_404() {
         took <= Duration::from_secs(15),
         "ready again after {took:?}"
     );
-    runs_done(&cluster);
-    eventually(
-        "the node to take a run again",
-        Duration::from_secs(15),
-        || ask_for_a_run(node, &token, "quick").status == 202,
-    );
+    // It serves the output again, gets new browsers again, and starts
+    // a run again: of the runs asked for now, one is started by it.
+    eventually("the output to be served again", Duration::from_secs(15), || {
+        page_of(node, &token, "site").status == 200
+    });
+    balancer.wait_for("the node to be in again", Duration::from_secs(30), |view| {
+        view.standing(0) == Standing::In && view.standing(1) == Standing::In
+    });
+    let mut by_node = false;
+    for _ in 0..20 {
+        runs_done(&cluster);
+        let run = asked_run(node, &token, "quick");
+        runs_done(&cluster);
+        assert!(
+            started_by(first, &run) || started_by(node, &run),
+            "nobody says that it started {run}"
+        );
+        if started_by(node, &run) {
+            by_node = true;
+            break;
+        }
+    }
+    assert!(by_node, "the node started no run of twenty after its directory answered");
     eventually(
         "the node to be shown as answering",
         Duration::from_secs(15),
         || listed(first, &token, "n1").is_some_and(|shown| shown["storage"] == "answers"),
     );
     assert!(guarded_threads(node) <= 16);
+}
+
+/// [5.2b1] A line written on one node is returned by the log API of
+/// another within 3 s, on a local directory. The line is a run's: a
+/// run's log is read by any node, by the run's id, while the log API of
+/// instances lists the instances of the node that is asked, and where
+/// an instance runs is decided by a later piece (5.2c).
+#[test]
+fn a_line_of_a_run_on_one_node_is_returned_by_the_log_api_of_another() {
+    if !can_run("a_line_of_a_run_on_one_node") {
+        return;
+    }
+    let cluster = cluster_of(2);
+    let token = cluster.first_admin(0);
+    cluster.node(1).start();
+    // A job that writes a line, stays, and writes another.
+    let dir = cluster.dir().join("projects").join("slow");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("main.sh"),
+        "#!/bin/bash\necho FIRST line of the run\nsleep 20\necho LAST line of the run\n",
+    )
+    .unwrap();
+    let init = cluster.cli("admin", Some(&dir), &["init"], None);
+    assert_eq!(init.code, 0, "{}", init.all());
+    let deployed = cluster.cli("admin", Some(&dir), &["deploy"], None);
+    assert_eq!(deployed.code, 0, "{}", deployed.all());
+    runs_done(&cluster);
+    let run = asked_run(cluster.node(0), &token, "slow");
+    let mut writer = None;
+    eventually("a node to start the run", Duration::from_secs(60), || {
+        writer = (0..2).find(|&index| started_by(cluster.node(index), &run));
+        writer.is_some()
+    });
+    let writer = writer.unwrap();
+    let (writer, reader) = (cluster.node(writer), cluster.node(1 - writer));
+    let bearer = format!("Bearer {token}");
+    let read = |node: &Node, limit: Duration| {
+        common::http_until(
+            node.port(),
+            &node.hub_host(),
+            &format!("/api/v1/runs/{run}/log?follow=true"),
+            &[("Authorization", bearer.as_str())],
+            "FIRST line of the run",
+            limit,
+        )
+    };
+    // Once the node that runs it returns the line, the other does
+    // within 3 s.
+    let own = read(writer, Duration::from_secs(60));
+    assert!(own.contains("FIRST line of the run"), "{own}");
+    assert!(!own.contains("LAST line"), "the run is still under way: {own}");
+    let began = Instant::now();
+    let other = read(reader, Duration::from_secs(3));
+    assert!(
+        other.contains("FIRST line of the run"),
+        "the other node did not return the line within {:?}: {other}",
+        began.elapsed()
+    );
+    // On PostgreSQL the node that writes syncs its open logs: its Hub
+    // has the task.
+    assert!(writer.log().contains("this node starts a run"));
+    runs_done(&cluster);
 }
 
 /// [5.2b1] With the directory standing still for every node: each
@@ -615,13 +844,7 @@ fn a_node_on_a_copy_of_the_data_directory_stays_joining_and_is_active_on_the_rea
         "{log}"
     );
     assert!(log.contains("(node.filesystem)"), "{log}");
-    // It stays `joining`, and serves nothing.
-    std::thread::sleep(Duration::from_secs(8));
-    assert!(
-        node.ended_within(Duration::ZERO).is_none(),
-        "{}",
-        node.log()
-    );
+    // It is `joining`, and serves nothing.
     let (state, joining) = newest_row(&cluster, node.name()).unwrap();
     assert_eq!(state, "joining");
     assert_ne!(status(node, READY), Some(200));
@@ -645,6 +868,19 @@ fn a_node_on_a_copy_of_the_data_directory_stays_joining_and_is_active_on_the_rea
     // Its file is in the copy, where no member looks.
     assert!(copy.join("members").join(&joining).exists());
     assert!(!data.join("members").join(&joining).exists());
+    // A node on a copy does not wait for ever (C123(1)): the other
+    // member answers and has not seen it for 60 s, so this start ends,
+    // with the reason, and its row stays `joining`.
+    let ended = node.ended_within(Duration::from_secs(90));
+    assert!(
+        ended.is_some_and(|status| !status.success()),
+        "the start did not end:\n{}",
+        node.log()
+    );
+    let log = node.log();
+    assert!(log.contains("This start ends after 60 s"), "{log}");
+    let (state, same) = newest_row(&cluster, node.name()).unwrap();
+    assert_eq!((state.as_str(), &same), ("joining", &joining));
 
     // With the real directory: active within 10 s of its row.
     node.kill_hub();
