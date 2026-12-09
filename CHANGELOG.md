@@ -10492,6 +10492,24 @@ yet: it gives its dispatcher no placement, so a Hub behaves as before.
 - Not in this round: what C128(8) names; the other direct file calls
   of the executor, which belong to the trees of 5.2b2.
 
+### Stage 5, C132: a result the log did not take, and the remaining file calls
+
+- A result the log did not take is written at the next start, for every
+  way a deployment ends (C132(1)). The task notes that end beside the
+  log (`<id>.owed`) when `result` answers that the file did not take it.
+  The writer of owed ends adds that result and no event. A deployment
+  that was cut off before its task stored the end is unchanged: the
+  next start still writes the phase, the mark and the event.
+- The file calls that were still made on a request's thread or in the
+  plan of a deployment go through guarded calls (C132(2)). In the
+  deployer: whether the bundle's directory is there, and the read of
+  the project file, in `create_deployment_full`; the read of the
+  project file and the look for a parameter file, in `plan`. In the
+  executor: the rename that sets an environment aside to remove it,
+  and the listing of environments to put right. The executor's other
+  direct file calls stay, and belong to the trees of piece 5.2b2: scratch
+  files, `spawn`, run directories, and the listing in `write_owed_ends`.
+
 ### Stage 5, C130: what the review of the C125 and C127 rounds found
 
 - The janitor's own heartbeats are timed by the database (C130(1)).

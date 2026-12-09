@@ -475,15 +475,18 @@ fn failures_of(hub: &Hub, id: openseat_types::id::DeploymentId) -> usize {
 /// How many events `deployment.failed` that name the deployment `id`
 /// the database holds: what every node reads.
 async fn stored_failures_of(hub: &Hub, id: openseat_types::id::DeploymentId) -> usize {
+    stored_kind_of(hub, "deployment.failed", id).await
+}
+
+/// How many events of `kind` that name the deployment `id` the database holds.
+async fn stored_kind_of(hub: &Hub, kind: &str, id: openseat_types::id::DeploymentId) -> usize {
     use openseat_store::repo::EventRepo;
     hub.store
         .list_events(None, None, 1000)
         .await
         .unwrap()
         .iter()
-        .filter(|event| {
-            event.kind == "deployment.failed" && event.detail["deployment"] == id.to_string()
-        })
+        .filter(|event| event.kind == kind && event.detail["deployment"] == id.to_string())
         .count()
 }
 
@@ -1633,6 +1636,152 @@ async fn faults_of_the_bundle_fail_the_plan_phase_with_their_code() {
     assert_eq!(hub.starts(), 1);
     hub.assert_serving(space.id, &first).await;
     assert_eq!(hub.reload(space.id).await.settings, first.settings);
+}
+
+/// [C132(1)] The task stored the end and the log did not take the result.
+/// The next start writes the result and no second event. A failure and a
+/// success are both that case; a deployment cut off before its task stored
+/// the end is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_the_task_s_log_did_not_take_is_written_at_the_next_start_without_a_second_event()
+{
+    async fn one(exit_at_start: bool, kind: &str) {
+        let hub = Hub::new().await;
+        let space = hub.space("sales").await;
+        if exit_at_start {
+            hub.fake.push_behaviour(Behaviour::ExitsAtStart { code: 1 });
+        }
+        hub.backend.hold_prepare(true);
+        let project = project("sales", "[access]\nvisibility = \"public\"\n");
+        let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_PY)).await;
+        hub.until("the build to be held", || async {
+            hub.backend.prepares_begun() > 0
+        })
+        .await;
+        hub.deployer
+            .logs()
+            .open(begun.id)
+            .await
+            .unwrap()
+            .refuse_after(0);
+        hub.backend.hold_prepare(false);
+        let ended = hub.finish(begun.id).await;
+        let want = if exit_at_start {
+            DeploymentState::Failed
+        } else {
+            DeploymentState::Succeeded
+        };
+        assert_eq!(ended.state, want, "{ended:?}");
+        assert!(
+            !log_ends_with_result(&hub, begun.id),
+            "the result was refused"
+        );
+        let note = hub.deployer.logs().path(begun.id).with_extension("owed");
+        assert!(note.is_file(), "the task noted the end");
+        let before = hub
+            .events
+            .all()
+            .iter()
+            .filter(|event| {
+                event.kind == kind && event.detail["deployment"] == begun.id.to_string()
+            })
+            .count();
+        assert_eq!(before, 1, "the task stored the one event");
+
+        let next = Hub::on(hub.host.clone(), config());
+        assert_eq!(next.deployer.recover().await.unwrap().ends, vec![begun.id]);
+        assert!(log_ends_with_result(&next, begun.id));
+        assert!(
+            !note.is_file(),
+            "the note is removed once the result is written"
+        );
+        // The test sink keeps the task's event in memory, not in the
+        // database. A second event would be recorded by this process and
+        // stored. Neither happens.
+        let again = next
+            .events
+            .all()
+            .iter()
+            .filter(|event| {
+                event.kind == kind && event.detail["deployment"] == begun.id.to_string()
+            })
+            .count();
+        assert_eq!(again, 0, "no second event");
+        assert_eq!(stored_kind_of(&next, kind, begun.id).await, 0);
+        assert_eq!(next.deployer.recover().await.unwrap().ends, vec![]);
+    }
+    one(true, "deployment.failed").await;
+    one(false, "deployment.succeeded").await;
+
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    hub.backend.hold_prepare(true);
+    let project = project("sales", "");
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_PY)).await;
+    hub.until("the build to be held", || async {
+        hub.backend.prepares_begun() > 0
+    })
+    .await;
+    hub.deployer
+        .logs()
+        .open(begun.id)
+        .await
+        .unwrap()
+        .refuse_after(0);
+    hub.deployer.cancel_deployment(begun.id).await.unwrap();
+    hub.backend.hold_prepare(false);
+    let ended = hub.finish(begun.id).await;
+    assert_eq!(ended.state, DeploymentState::Cancelled);
+    assert!(!log_ends_with_result(&hub, begun.id));
+    let noted = hub
+        .events
+        .all()
+        .iter()
+        .filter(|event| {
+            event.kind == "deployment.cancelled"
+                && event.detail["deployment"] == begun.id.to_string()
+        })
+        .count();
+    assert_eq!(noted, 1, "the task stored the one event");
+    let next = Hub::on(hub.host.clone(), config());
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![begun.id]);
+    assert!(log_ends_with_result(&next, begun.id));
+    let again = next
+        .events
+        .all()
+        .iter()
+        .filter(|event| {
+            event.kind == "deployment.cancelled"
+                && event.detail["deployment"] == begun.id.to_string()
+        })
+        .count();
+    assert_eq!(again, 0, "no second event");
+    assert_eq!(
+        stored_kind_of(&next, "deployment.cancelled", begun.id).await,
+        0
+    );
+}
+
+/// [C132(2)] The looks a request and a plan make at the bundle go through
+/// guarded calls.
+#[test]
+fn the_request_and_the_plan_look_at_the_bundle_through_guarded_calls() {
+    let source = include_str!("../src/deployment.rs");
+    let full = source
+        .split("async fn create_deployment_full(")
+        .nth(1)
+        .unwrap();
+    let full = &full[..full.find("\n    async fn ").unwrap()];
+    assert!(!full.contains(".is_dir()"), "{full}");
+    assert!(!full.contains("std::fs::read_to_string"), "{full}");
+    assert!(full.contains("shared_files::is_dir"));
+    assert!(full.contains("shared_files::read"));
+    let plan = source.split("async fn plan(").nth(1).unwrap();
+    let plan = &plan[..plan.find("\n    async fn ").unwrap()];
+    assert!(!plan.contains("std::fs::read_to_string"));
+    assert!(!plan.contains("std::fs::symlink_metadata"));
+    assert!(plan.contains("shared_files::read"));
+    assert!(plan.contains("shared_files::symlink_metadata"));
 }
 
 /// A deployment read the moment it is stored as failed, before its log
