@@ -17,6 +17,9 @@ const LIMIT: Duration = Duration::from_millis(300);
 
 static STILL: AtomicBool = AtomicBool::new(false);
 
+/// The pool of guarded calls is the process's: the tests take turns.
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn stand_still_while_asked() {
     let pool = Guarded::new(Some(LIMIT));
     pool.set_before(|| {
@@ -33,6 +36,7 @@ fn stand_still_while_asked() {
 /// that the listing found.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_listing_of_environments_to_put_right_does_not_wait_on_a_directory_that_stands_still() {
+    let _turn = TURN.lock().await;
     stand_still_while_asked();
     let dir = tempfile::tempdir().unwrap();
     let layout = Layout::new(dir.path(), dir.path().join("run"));
@@ -79,6 +83,7 @@ fn stand_still_at_one_call() {
 /// there. A rename made on the caller's task would never fail so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_rename_that_sets_an_environment_aside_is_a_call_that_can_stand_still() {
+    let _turn = TURN.lock().await;
     let key = "b".repeat(64);
     let mut messages = Vec::new();
     let mut kept = false;
