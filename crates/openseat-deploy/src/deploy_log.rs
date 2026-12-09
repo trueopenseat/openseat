@@ -448,11 +448,8 @@ impl DeployLogs {
 
     /// Writes the note of a result the log did not take. The new text is
     /// renamed into place. Whether the note is on the disk.
-    pub(crate) async fn note_owed_result(
-        &self,
-        deployment: DeploymentId,
-        result: &ResultEvent,
-    ) -> bool {
+    #[doc(hidden)]
+    pub async fn note_owed_result(&self, deployment: DeploymentId, result: &ResultEvent) -> bool {
         let path = self.owed_path(deployment);
         let Ok(text) = serde_json::to_vec(result) else {
             return false;
@@ -464,12 +461,18 @@ impl DeployLogs {
             // The text is on the disk before the name is: a cut must not
             // leave a note that is a part of one (C135(2)).
             let temporary = path.with_extension("tmp");
-            let mut file = std::fs::File::create(&temporary)?;
-            std::io::Write::write_all(&mut file, &text)?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(&temporary, &path)?;
-            Ok(())
+            let made = (|| {
+                let mut file = std::fs::File::create(&temporary)?;
+                std::io::Write::write_all(&mut file, &text)?;
+                file.sync_all()?;
+                drop(file);
+                std::fs::rename(&temporary, &path)
+            })();
+            if made.is_err() {
+                // A write that fails leaves no temporary file (C135(4)).
+                let _ = std::fs::remove_file(&temporary);
+            }
+            made
         })
         .await
         .is_ok()

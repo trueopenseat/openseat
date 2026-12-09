@@ -1785,6 +1785,40 @@ async fn a_result_the_task_s_log_did_not_take_is_written_at_the_next_start_witho
     );
 }
 
+/// [C135(4)] The note of a result the log did not take is removed with its
+/// log, and a write of a note that fails leaves no temporary file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_goes_with_its_log_and_a_failed_note_write_leaves_no_temporary_file() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    let project = project("sales", "");
+    let first = hub
+        .deploy(space.id, &fastapi_files(&project, MAIN_PY))
+        .await;
+    let logs = hub.deployer.logs();
+    let note = logs.note_path(first.id);
+    std::fs::create_dir_all(note.parent().unwrap()).unwrap();
+    std::fs::write(&note, b"{}").unwrap();
+    assert!(logs.path(first.id).is_file());
+    hub.deployer.delete_space(space.id, None).await.unwrap();
+    assert!(!logs.path(first.id).exists(), "the log is removed");
+    assert!(!note.exists(), "the note stays after its log");
+
+    // The name of the note is taken by a directory, so the rename fails.
+    let other = openseat_types::id::DeploymentId::new();
+    let target = logs.note_path(other);
+    std::fs::create_dir_all(&target).unwrap();
+    let result = openseat_types::api::deployments::ResultEvent {
+        state: openseat_types::api::deployments::DeploymentState::Failed,
+        error: None,
+    };
+    assert!(!logs.note_owed_result(other, &result).await);
+    assert!(
+        !target.with_extension("tmp").exists(),
+        "a temporary file is left"
+    );
+}
+
 /// [C132(2)] The looks a request and a plan make at the bundle go through
 /// guarded calls.
 #[test]
