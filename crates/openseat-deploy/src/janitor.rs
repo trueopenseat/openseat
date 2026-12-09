@@ -734,8 +734,7 @@ impl<S: Store + 'static> Janitor<S> {
         let cleaned: Vec<&NodeId> = members
             .iter()
             .filter(|(member, _)| {
-                cleaned_now(&member.id)
-                    || (member.state.is_ended() && member.cleaned_at.is_some())
+                cleaned_now(&member.id) || (member.state.is_ended() && member.cleaned_at.is_some())
             })
             .map(|(member, _)| &member.id)
             .collect();
