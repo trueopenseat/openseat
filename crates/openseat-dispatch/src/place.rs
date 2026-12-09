@@ -225,6 +225,23 @@ pub(crate) async fn call(
             PlaceCall::Restamp { version, from, to } => {
                 placed.placement.restamp(space, *version, *from, *to).await
             }
+            PlaceCall::Reclaim {
+                version,
+                wanted,
+                limits,
+                ..
+            } => placed
+                .placement
+                .claim(space, *version, *wanted, *limits, ClaimReason::Demand, None)
+                .await
+                .map(|claimed| match claimed {
+                    Claimed::Yes => true,
+                    Claimed::Stale { wanted } => {
+                        (placed.stale)(space, wanted);
+                        false
+                    }
+                    Claimed::Full | Claimed::HeldBy(_) | Claimed::UserElsewhere(_) => false,
+                }),
             PlaceCall::Declare { wanted, min } => placed
                 .placement
                 .declare(space, *wanted, *min)
@@ -257,6 +274,15 @@ pub(crate) enum PlaceCall {
         version: VersionId,
         wanted: i64,
         min: u32,
+    },
+    /// The place of an instance that took work while the question whether
+    /// it may be stopped was open: the store freed it, and it is asked for
+    /// again as a claim for demand (C131(1)).
+    Reclaim {
+        instance: InstanceId,
+        version: VersionId,
+        wanted: i64,
+        limits: PlaceLimits,
     },
     /// The space's number changed and its spec did not.
     Restamp {
@@ -567,11 +593,32 @@ impl SpaceCore {
                 self.shrinking = None;
                 let gone = std::mem::take(&mut self.shrunk_gone);
                 if answer == Some(true) {
+                    // It took work while the question was open (it is not
+                    // set aside meanwhile, C131(1)): it is kept, and its
+                    // place, which the store freed, is asked for again.
+                    let busy = self.instances.get(&instance).is_some_and(|found| {
+                        found.state == InstanceState::Ready && found.in_use > 0
+                    });
+                    let limits = self
+                        .instances
+                        .get(&instance)
+                        .and_then(|found| self.spec_of(found))
+                        .map(|spec| limits_of(&spec));
                     if let Some(found) = self.instances.get_mut(&instance) {
                         // Its place is given up: it has none to give back.
                         found.place = Place::None;
                     }
-                    self.drain(&instance, "idle", now);
+                    match (busy, limits) {
+                        (true, Some(limits)) => {
+                            self.effects.push(Effect::Place(PlaceCall::Reclaim {
+                                instance,
+                                version,
+                                wanted,
+                                limits,
+                            }));
+                        }
+                        _ => self.drain(&instance, "idle", now),
+                    }
                 } else {
                     let idle = self
                         .current
@@ -587,6 +634,27 @@ impl SpaceCore {
                 }
                 self.moved();
             }
+            PlaceCall::Reclaim {
+                instance, wanted, ..
+            } => match answer {
+                Some(true) => {
+                    if let Some(found) = self.instances.get_mut(&instance) {
+                        found.place = Place::Held(wanted);
+                    }
+                }
+                // Refused: the instance stays while its sessions last, and
+                // the comparison asks again; one that is idle now goes.
+                Some(false) => {
+                    let idle = self.instances.get(&instance).is_some_and(|found| {
+                        found.state == InstanceState::Ready && found.in_use == 0
+                    });
+                    if idle {
+                        self.drain(&instance, "idle", now);
+                    }
+                }
+                // No answer: the next comparison asks.
+                None => {}
+            },
             PlaceCall::Restamp { version, from, to } => {
                 if answer == Some(true) {
                     for instance in self.instances.values_mut() {

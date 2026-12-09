@@ -770,3 +770,83 @@ async fn a_space_that_is_told_it_is_short_and_cannot_start_does_not_wake_every_f
         "{passes} passes in ten seconds of a space that can do nothing"
     );
 }
+
+/// [C131(1)] An idle instance whose scaling down is being asked about
+/// goes on taking work. A visitor who arrives while the question is open is
+/// served by it; when the answer comes it says yes, the instance is no
+/// longer idle, so it is kept and its place, which the store freed, is
+/// asked for again. It is not drained under the visitor.
+#[tokio::test]
+async fn an_idle_instance_takes_work_while_its_scaling_down_is_asked_about() {
+    let places = Places::default();
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    let app = service(4).tune(|s| {
+        s.capacity.min_instances = Some(1);
+        s.capacity.idle_timeout = Some(units::Duration::from_secs(10));
+    });
+    let instance = deployed(&h, &app, "h1").await;
+    // Another node has an instance of the space, so the answer will be
+    // yes: this one may go.
+    let other = places.node(std::sync::Arc::new(|| 0));
+    assert_eq!(
+        other
+            .claim(
+                app.space,
+                app.version,
+                0,
+                limits(4, 1),
+                ClaimReason::Demand,
+                None
+            )
+            .await
+            .unwrap(),
+        Claimed::Yes
+    );
+    h.run(secs(9)).await;
+    // The question that comes at ten seconds is held. While it is open
+    // nothing settles, so time is moved by hand.
+    places.answer(Answers::Held);
+    let tick = |h: &Hub| {
+        h.clock.advance(secs(1));
+        h.d.poke_all();
+    };
+    let spin = || async {
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+    };
+    for _ in 0..2 {
+        tick(&h);
+        spin().await;
+    }
+    assert!(!h.d.is_quiet(), "the question was not asked");
+    let waiting = asking(&h, &app);
+    spin().await;
+    assert!(
+        waiting.is_finished(),
+        "the visitor was not served by the idle instance"
+    );
+    let lease = match waiting.await.unwrap() {
+        Acquired::Granted(lease) => lease,
+        _ => panic!("the visitor was not granted"),
+    };
+    // The answer comes: yes. The visitor holds the instance.
+    places.release();
+    spin().await;
+    tick(&h);
+    spin().await;
+    assert_eq!(
+        h.events.count("instance.draining"),
+        0,
+        "drained under a visitor"
+    );
+    assert_eq!(h.in_state(app.space, InstanceState::Ready), vec![instance]);
+    assert_eq!(h.starts(), 1);
+    assert_eq!(
+        places.of(&node.id, app.space),
+        1,
+        "its place was not asked for again"
+    );
+    drop(lease);
+}

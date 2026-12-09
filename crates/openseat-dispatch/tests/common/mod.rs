@@ -652,6 +652,9 @@ pub enum Answers {
     Fails,
     /// No call is answered.
     Never,
+    /// A call waits until [`Places::release`], and is then answered as with
+    /// `Yes`.
+    Held,
 }
 
 /// One call a `Places` got.
@@ -718,6 +721,7 @@ impl PlacesInner {
 #[derive(Clone, Default)]
 pub struct Places {
     inner: Arc<Mutex<PlacesInner>>,
+    notify: Arc<tokio::sync::Notify>,
 }
 
 impl Places {
@@ -737,6 +741,26 @@ impl Places {
 
     pub fn answer(&self, answers: Answers) {
         self.lock().answers = answers;
+    }
+
+    /// Lets the calls that wait under [`Answers::Held`] go on, and answers
+    /// the next as `Yes`.
+    pub fn release(&self) {
+        self.lock().answers = Answers::Yes;
+        self.notify.notify_waiters();
+    }
+
+    /// Waits until the calls are released, or at once if they were.
+    async fn released(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.lock().answers != Answers::Held {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// The space's spec changed: its number is raised.
@@ -809,6 +833,13 @@ impl NodePlaces {
                 "the test's places do not answer",
             )),
             Answers::Never => std::future::pending().await,
+            Answers::Held => {
+                let released = self.places.released();
+                // The flag is read before the wait: a release that comes
+                // between is not lost.
+                released.await;
+                Ok(())
+            }
         }
     }
 }

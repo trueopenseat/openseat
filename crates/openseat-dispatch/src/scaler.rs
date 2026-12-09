@@ -180,11 +180,6 @@ impl SpaceCore {
     /// one instance per user, a user's instance of an earlier spec does
     /// until that user has no open session.
     pub(crate) fn takes_new_work(&self, i: &crate::instance::Instance) -> bool {
-        // An instance whose stop for being idle is being asked about
-        // takes nothing new: its place may be given up already.
-        if self.shrinking.as_ref() == Some(&i.id) {
-            return false;
-        }
         i.generation == self.generation || (self.per_user() && i.user.is_some())
     }
 
@@ -289,7 +284,10 @@ impl SpaceCore {
                 if places {
                     // The cluster is asked first, one instance at a
                     // time: it refuses below the space's minimum.
-                    if self.shrinking.is_some() || now < self.shrink_again {
+                    // Not while the database is out of reach (C131(1)): the
+                    // question would only wait for its limit.
+                    if !self.ctx.may_start() || self.shrinking.is_some() || now < self.shrink_again
+                    {
                         break;
                     }
                     if self.ask_to_shrink(&id, s.min_instances) {

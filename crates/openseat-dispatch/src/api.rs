@@ -910,6 +910,12 @@ impl Dispatcher {
     /// Whether nothing is in progress: no backend call in flight and no
     /// pass owed to any space. For tests that wait for the dispatcher to
     /// settle.
+    /// The backend and placement calls that are under way. For tests.
+    #[doc(hidden)]
+    pub fn calls_in_flight(&self) -> usize {
+        self.ctx.in_flight.load(Ordering::SeqCst)
+    }
+
     pub fn is_quiet(&self) -> bool {
         self.ctx.in_flight.load(Ordering::SeqCst) == 0
             && (self.ctx.stopped.load(Ordering::SeqCst)
