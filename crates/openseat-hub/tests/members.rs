@@ -249,8 +249,8 @@ fn a_deployment_cut_by_a_stop_or_a_kill_has_its_event_and_the_end_of_its_log_aft
     let ended = |state: &str| matches!(state, "succeeded" | "failed" | "cancelled");
     // [C121(1)] The third case: after the kill the first start joins,
     // which ends the deployment in the database, and is then refused
-    // (its content types cannot be loaded) before its recovery. The
-    // start after it writes the end all the same, once.
+    // (its keys cannot be read) before its recovery. The start after it
+    // writes the end all the same, once.
     for (killed, refused) in [(false, false), (true, false), (true, true)] {
         let how = match (killed, refused) {
             (false, _) => "a stop",
@@ -299,10 +299,12 @@ fn a_deployment_cut_by_a_stop_or_a_kill_has_its_event_and_the_end_of_its_log_aft
         let _ = asking.wait();
         std::fs::remove_file(&held).unwrap();
         if refused {
-            let broken = types.path().join("broken.star");
-            std::fs::write(&broken, "this is not a content type (\n").unwrap();
-            std::fs::set_permissions(&broken, std::os::unix::fs::PermissionsExt::from_mode(0o644))
-                .unwrap();
+            // The keys are read after the join: a file in the place of
+            // their directory refuses the start there.
+            let keys = hub.dir.path().join("keys");
+            let aside = hub.dir.path().join("keys.aside");
+            std::fs::rename(&keys, &aside).unwrap();
+            std::fs::write(&keys, "not a directory").unwrap();
             let before = hub.log().len();
             hub.launch();
             let status = hub
@@ -311,10 +313,11 @@ fn a_deployment_cut_by_a_stop_or_a_kill_has_its_event_and_the_end_of_its_log_aft
             assert!(!status.success(), "{}", hub.log());
             let said = hub.log()[before..].to_owned();
             assert!(
-                said.contains("the content types cannot be loaded"),
+                said.contains("cannot be used"),
                 "the start was refused otherwise: {said}"
             );
-            std::fs::remove_file(&broken).unwrap();
+            std::fs::remove_file(&keys).unwrap();
+            std::fs::rename(&aside, &keys).unwrap();
         }
         hub.start();
         // The row.
