@@ -880,6 +880,9 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
         "retry_runtime" => answer(set.retry_runtime(route.named).await),
         // Asked by the backend's name, of a backend that refuses (C149(1)).
         "runtime_test" => answer(set.runtime_test(route.named)),
+        // Asked of the backend a move names, with the error of its
+        // preparation of a space (C160(1)).
+        "move_refusal" => answer(set.prepare_space_for_move(route.named, route.space).await),
         // Asked of the backend of a run found gone (C151(3)).
         "start_record_lasts" => answer(set.start_record_lasts(&run).await),
         other => panic!(
@@ -991,7 +994,8 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
             }
             // A move names its backend, not a record.
             "hand_over_space" | "take_space" | "refused_on_image" | "space_data_size"
-            | "room_for_move" | "runtime_refusal" | "retry_runtime" | "runtime_test" => assert_eq!(
+            | "room_for_move" | "move_refusal" | "runtime_refusal" | "retry_runtime"
+            | "runtime_test" => assert_eq!(
                 got,
                 Answer::Refused(BackendError::Missing("gone".into())),
                 "{op}"
