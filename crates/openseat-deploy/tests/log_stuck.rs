@@ -52,7 +52,11 @@ async fn a_log_whose_directory_stands_still_holds_a_deployment_once_and_readers_
         logs.read_page(deployment, 0, 1024).await.is_err(),
         "a page that was not read is an error, never the end of the log"
     );
-    assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
 
     still.store(false, Ordering::SeqCst);
     // The file holds what was written before; the lines of the time the

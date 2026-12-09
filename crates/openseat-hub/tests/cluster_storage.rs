@@ -548,9 +548,11 @@ fn a_node_whose_directory_stands_still_is_shown_stuck_and_answers_404() {
         .sql("SELECT kind FROM events WHERE kind = 'node.storage_stuck'");
     assert_eq!(events.len(), 1, "{events:?}");
     // The balancer sends it no new browser, and keeps its own.
-    balancer.wait_for("the node to get no new browser", Duration::from_secs(20), |view| {
-        view.standing(0) == Standing::In && view.standing(1) == Standing::Kept
-    });
+    balancer.wait_for(
+        "the node to get no new browser",
+        Duration::from_secs(20),
+        |view| view.standing(0) == Standing::In && view.standing(1) == Standing::Kept,
+    );
     for _ in 0..20 {
         let mut browser = balancer.browser();
         assert_eq!(browser.get(LIVE).status, 200);
@@ -622,9 +624,11 @@ fn a_node_whose_directory_stands_still_is_shown_stuck_and_answers_404() {
     );
     // It serves the output again, gets new browsers again, and starts
     // a run again: of the runs asked for now, one is started by it.
-    eventually("the output to be served again", Duration::from_secs(15), || {
-        page_of(node, &token, "site").status == 200
-    });
+    eventually(
+        "the output to be served again",
+        Duration::from_secs(15),
+        || page_of(node, &token, "site").status == 200,
+    );
     balancer.wait_for("the node to be in again", Duration::from_secs(30), |view| {
         view.standing(0) == Standing::In && view.standing(1) == Standing::In
     });
@@ -642,7 +646,10 @@ fn a_node_whose_directory_stands_still_is_shown_stuck_and_answers_404() {
             break;
         }
     }
-    assert!(by_node, "the node started no run of twenty after its directory answered");
+    assert!(
+        by_node,
+        "the node started no run of twenty after its directory answered"
+    );
     eventually(
         "the node to be shown as answering",
         Duration::from_secs(15),
@@ -700,7 +707,10 @@ fn a_line_of_a_run_on_one_node_is_returned_by_the_log_api_of_another() {
     // within 3 s.
     let own = read(writer, Duration::from_secs(60));
     assert!(own.contains("FIRST line of the run"), "{own}");
-    assert!(!own.contains("LAST line"), "the run is still under way: {own}");
+    assert!(
+        !own.contains("LAST line"),
+        "the run is still under way: {own}"
+    );
     let began = Instant::now();
     let other = read(reader, Duration::from_secs(3));
     assert!(

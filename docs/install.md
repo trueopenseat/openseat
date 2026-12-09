@@ -723,7 +723,10 @@ supported. What must hold:
 
 *   **Root on the Hub's machine is root on the export.** An export that
     maps root to another user ("root squash") cannot be used: the helper
-    could not give a space's files to the space's user.
+    could not give a space's files to the space's user. With the
+    `systemd` backend a Hub on PostgreSQL tries this through the helper
+    before it becomes active, and `openseat-hub check` tries it too
+    (the check `root is root`).
 *   **The export is open to the Hub's machines only.** Whoever mounts it
     as root reads every space's files and secrets.
 *   **Mount it with `hard`, with working locks, and writable.** On

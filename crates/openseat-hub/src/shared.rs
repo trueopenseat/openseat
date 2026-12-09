@@ -467,11 +467,7 @@ pub fn layer_trial(layer: &Layer) -> Option<Finding> {
 /// The socket of the helper, where a backend that works with it is
 /// configured.
 pub fn helper_socket(config: &openseat_types::config::HubConfig) -> Option<std::path::PathBuf> {
-    config
-        .backends
-        .iter()
-        .any(|backend| backend.kind == openseat_types::config::BackendKind::Systemd)
-        .then(|| std::path::PathBuf::from(openseat_types::helper_protocol::HELPER_SOCKET))
+    openseat_exec::kinds::helper_socket(config.backends.iter().map(|backend| backend.kind))
 }
 
 /// What the trial "root is root" came to.
@@ -2567,7 +2563,10 @@ mod tests {
                     "read_tail",
                 ],
             ),
-            ("openseat-deploy/src/output.rs", &["choose_index", "measure"]),
+            (
+                "openseat-deploy/src/output.rs",
+                &["choose_index", "measure"],
+            ),
             (
                 "openseat-proxy/src/static_output.rs",
                 &["open_beneath", "lookup"],
@@ -2583,7 +2582,8 @@ mod tests {
             let text = std::fs::read_to_string(crates.join(file)).unwrap();
             for name in work {
                 assert!(
-                    text.contains(&format!("\nfn {name}(")) || text.contains(&format!("\nfn {name}<"))
+                    text.contains(&format!("\nfn {name}("))
+                        || text.contains(&format!("\nfn {name}<"))
                         || text.contains(&format!("\npub fn {name}(")),
                     "{file} has no function `{name}`"
                 );
@@ -2723,7 +2723,8 @@ mod tests {
         let runtime = "async fn f() {\n    tokio::fs::File::open(p).await;\n    \
                        tokio::task::spawn_blocking(move || 1).await;\n}\n";
         assert_eq!(check(runtime), (0, vec![2, 3]));
-        let opened = "fn f() {\n    let f = File::open(p);\n    for e in std::fs::read_dir(d) {}\n}\n";
+        let opened =
+            "fn f() {\n    let f = File::open(p);\n    for e in std::fs::read_dir(d) {}\n}\n";
         assert_eq!(check(opened), (0, vec![2, 3]));
         // A function that is the work of a guarded call, and one that
         // is not.

@@ -221,9 +221,10 @@ impl DeployLogs {
         let path = self.path(deployment);
         // In a guarded thread (C74). Counting reads the whole file, so
         // it is long work, not one call.
-        let (file, last_id, lines) = shared_files::long(move || Ok(reopen(&dir, &path)))
-            .await
-            .map_err(|e| io_error("cannot open the deployment log", &e))??;
+        let (file, last_id, lines) =
+            shared_files::long(move || Ok(reopen(&dir, &path)))
+                .await
+                .map_err(|e| io_error("cannot open the deployment log", &e))??;
         let (tx, _) = broadcast::channel(1024);
         let live = Arc::new(Live {
             state: Mutex::new(LiveState {

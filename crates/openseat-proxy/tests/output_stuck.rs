@@ -11,8 +11,8 @@ use common::*;
 use openseat_proxy::ProxyConfig;
 use openseat_types::ports::{OutputDir, StaticContent};
 use openseat_types::shared::{self, Guarded};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const REPORT: &str = "report.apps.example.com";

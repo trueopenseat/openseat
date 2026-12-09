@@ -4596,11 +4596,22 @@ mod tests {
         let from = source.find("fn read_record_now(").unwrap();
         let body = &source[from..];
         let body = &body[..body.find("\n}\n").unwrap()];
-        let parent = body.find("rustix::fs::open(").expect("the parent is opened");
-        let tree = body.find("openat(&parent, name").expect("the tree, by name");
-        let record = body.find("&dir,\n        RECORD_FILE").expect("the record, by name");
+        let parent = body
+            .find("rustix::fs::open(")
+            .expect("the parent is opened");
+        let tree = body
+            .find("openat(&parent, name")
+            .expect("the tree, by name");
+        let record = body
+            .find("&dir,\n        RECORD_FILE")
+            .expect("the record, by name");
         assert!(parent < tree && tree < record, "{parent} {tree} {record}");
-        for path_look in ["symlink_metadata(", "std::fs::read(", ".join(", "std::fs::metadata("] {
+        for path_look in [
+            "symlink_metadata(",
+            "std::fs::read(",
+            ".join(",
+            "std::fs::metadata(",
+        ] {
             assert!(!body.contains(path_look), "a look at a path: {path_look}");
         }
         // And it is one guarded call.

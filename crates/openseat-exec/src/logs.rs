@@ -278,7 +278,10 @@ pub fn rotate(path: &Path, max_bytes: u64, keep: u32) -> io::Result<bool> {
         return Ok(true);
     }
     move_up(path, keep)?;
-    let source = Arc::new(open_how(path, std::fs::OpenOptions::new().read(true).clone())?);
+    let source = Arc::new(open_how(
+        path,
+        std::fs::OpenOptions::new().read(true).clone(),
+    )?);
     let first = rotated(path, 1);
     let out = Arc::new(open_how(
         &first,
@@ -861,7 +864,11 @@ mod tests {
         let null = PathBuf::from("/dev/null");
         assert_eq!(sync_all(&[null, a.clone()]).await, 1);
         assert_eq!(sync_all(&[]).await, 0);
-        assert_eq!(std::fs::read_to_string(&a).unwrap(), "one\n", "nothing is written");
+        assert_eq!(
+            std::fs::read_to_string(&a).unwrap(),
+            "one\n",
+            "nothing is written"
+        );
     }
 
     #[tokio::test]
@@ -873,7 +880,10 @@ mod tests {
         let syncer = Syncer::start_every(rx, Duration::from_millis(20));
         let began = std::time::Instant::now();
         while syncer.synced() < 3 {
-            assert!(began.elapsed() < Duration::from_secs(10), "no round is made");
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "no round is made"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         // The list changes: the log is synced no more.
@@ -881,19 +891,29 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let after = syncer.synced();
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(syncer.synced(), after, "a log that left the list is still synced");
+        assert_eq!(
+            syncer.synced(),
+            after,
+            "a log that left the list is still synced"
+        );
         // And a log that joins it is.
         tx.send(vec![a]).unwrap();
         let began = std::time::Instant::now();
         while syncer.synced() == after {
-            assert!(began.elapsed() < Duration::from_secs(10), "the new list is not read");
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "the new list is not read"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         // Without anybody who names logs the syncer ends.
         drop(tx);
         let began = std::time::Instant::now();
         while !syncer.task.is_finished() {
-            assert!(began.elapsed() < Duration::from_secs(10), "the syncer does not end");
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "the syncer does not end"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
