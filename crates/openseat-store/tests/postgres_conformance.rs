@@ -1569,6 +1569,7 @@ const WRITE_METHODS: &[&str] = &[
     "join_member",
     "activate_member",
     "witness_member",
+    "record_member_fingerprints",
     "beat",
     "drain_member",
     "declare_gone",

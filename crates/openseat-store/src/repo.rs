@@ -1163,6 +1163,18 @@ pub trait MemberRepo: Send + Sync {
         rule: &JoinRule,
     ) -> impl Future<Output = StoreResult<(Joined, Vec<EndedDeployment>)>> + Send;
 
+    /// Records what the member `id` says of its likeness (§6), which its
+    /// join could not write: the keys are read after the join, so that a
+    /// start whose keys cannot be read is refused after it joined
+    /// (C121(1)). Whether it was recorded: only while the row is not
+    /// ended. A row that is ended, or that is not there, is left as it
+    /// is.
+    fn record_member_fingerprints(
+        &self,
+        id: &NodeId,
+        fingerprints: &BTreeMap<String, String>,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
     /// Makes a `joining` member `active`: when another member has seen
     /// its file, or no other member is active.
     fn activate_member(
