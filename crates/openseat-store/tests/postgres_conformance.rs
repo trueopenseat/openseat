@@ -1695,6 +1695,7 @@ const WRITE_METHODS: &[&str] = &[
     "restamp_place",
     "declare_place",
     "make_place",
+    "unbind_user",
     "raise_wanted",
     "set_own_entries",
 ];
