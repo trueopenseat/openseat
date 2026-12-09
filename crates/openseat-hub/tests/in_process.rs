@@ -207,8 +207,9 @@ async fn every_route_of_the_api_is_mounted() {
     // mail, and the three of stage 3b: the secrets batch, foreign bundles
     // and interpreters, the parameters of stage 3d, the list of
     // variants, the five of stage 4: backends and rebuilds, and the
-    // image list of stage 4.3.
-    assert_eq!(ROUTES.len(), 92);
+    // image list of stage 4.3, and the seven of the follow switch and the
+    // Hub socket's attachments.
+    assert_eq!(ROUTES.len(), 99);
     for route in ROUTES {
         let path = concrete(route.path);
         let mut headers = vec![("content-type", "application/json")];

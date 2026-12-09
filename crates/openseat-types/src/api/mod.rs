@@ -850,6 +850,15 @@ pub const ROUTES: &[Route] = &[
     images::LIST,
     // Stage 5, milestone 5.2.
     nodes::LIST,
+    // The follow switch of a source, and the Hub socket's attachments,
+    // which the Hub mounts on its API too.
+    sources::UNFOLLOW,
+    hub_socket::LIST_ATTACHMENTS,
+    hub_socket::ATTACH,
+    hub_socket::DETACH,
+    hub_socket::APPROVE,
+    hub_socket::MY_GRANTS,
+    hub_socket::WITHDRAW_GRANT,
 ];
 
 #[cfg(test)]
@@ -895,7 +904,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 92);
+        assert_eq!(ROUTES.len(), 99);
     }
 
     #[test]

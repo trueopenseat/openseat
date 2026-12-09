@@ -3,7 +3,7 @@
 use super::changes::change_out;
 use super::{
     ApiResult, Caller, IfMatch, Json, Query, Role, accepted, created, forbidden, invalid,
-    no_content, ok, page, space_for, user_name,
+    no_content, ok, space_for, user_name,
 };
 use crate::state::App;
 use axum::extract::{Path, State};
@@ -11,19 +11,20 @@ use axum::response::Response;
 use openseat_auth::access::{self, SpaceAccess, Who};
 use openseat_deploy::change::mixed_with_a_change;
 use openseat_deploy::{SettingsOutcome, WithSettings};
-use openseat_store::model;
+use openseat_store::model::{self, AccessRule, ServerRole, SpaceRole as StoredRole};
 use openseat_store::repo::{
     AccessRepo, DeploymentRepo, IntegrationRepo, SpaceRepo, StoreError, UserRepo,
 };
 use openseat_types::api::spaces::{
     CreateSpace, CurrentOutput, External, LastRun, OWNER_ME, RoleFilter, Space, SpaceKind,
-    SpaceListQuery, SpaceState, SpaceSummary, StateDetail, UpdateSpace,
+    SpaceListQuery, SpaceSort, SpaceState, SpaceSummary, StateDetail, UpdateSpace,
 };
 use openseat_types::api::tokens::Needed;
-use openseat_types::api::{Page, Timestamp};
-use openseat_types::id::UserId;
+use openseat_types::api::{Page, SpaceRole, Timestamp};
+use openseat_types::id::{SpaceId, UserId};
 use openseat_types::project::Visibility;
 use openseat_types::{Error, ErrorCode};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 const MAX_TITLE_CHARS: usize = 200;
@@ -205,7 +206,11 @@ async fn space_fields(app: &App, space: model::Space, viewer: UserId) -> ApiResu
     })
 }
 
-async fn summary_out(app: &App, space: model::Space) -> ApiResult<SpaceSummary> {
+async fn summary_out(
+    app: &App,
+    space: model::Space,
+    my_role: Option<SpaceRole>,
+) -> ApiResult<SpaceSummary> {
     let state = match job_of(app, &space).await? {
         Some(job) => job.state,
         None => state_of(app, &space).await.0,
@@ -226,6 +231,7 @@ async fn summary_out(app: &App, space: model::Space) -> ApiResult<SpaceSummary> 
         owner_id: Some(space.owner_id),
         created_at: Some(Timestamp::from_millis(space.created_at)),
         revision: space.revision,
+        my_role,
     })
 }
 
@@ -257,25 +263,105 @@ pub async fn list(
     caller: Caller,
     Query(query): Query<SpaceListQuery>,
 ) -> ApiResult<Response> {
-    caller.p.require(Needed::Read, None)?;
-    let subject = caller.p.subject();
+    Ok(ok(&list_for(&app, &caller.p, &query).await?))
+}
+
+/// What a space is in the order of a list: the time of its last change,
+/// where the sort uses it, and its name.
+fn order_key(sort: SpaceSort, space: &model::Space) -> (i64, &str) {
+    let time = match sort {
+        SpaceSort::Name | SpaceSort::NameDesc => 0,
+        SpaceSort::Updated | SpaceSort::UpdatedDesc => space.updated_at,
+    };
+    (time, space.name.as_str())
+}
+
+/// How two keys of [`order_key`] stand in a list of this sort. The
+/// name breaks a tie of time, so the order is total.
+fn order(sort: SpaceSort, a: (i64, &str), b: (i64, &str)) -> std::cmp::Ordering {
+    let ascending = a.cmp(&b);
+    match sort {
+        SpaceSort::Name | SpaceSort::Updated => ascending,
+        SpaceSort::NameDesc | SpaceSort::UpdatedDesc => ascending.reverse(),
+    }
+}
+
+/// The text of `next`, and of `after`: the name, or for a sort by time the
+/// time in milliseconds, a colon and the name. A space that changes while
+/// a person pages through the list does not make the next `after` invalid.
+fn page_key(sort: SpaceSort, space: &model::Space) -> String {
+    match sort {
+        SpaceSort::Name | SpaceSort::NameDesc => space.name.to_string(),
+        SpaceSort::Updated | SpaceSort::UpdatedDesc => {
+            format!("{}:{}", space.updated_at, space.name)
+        }
+    }
+}
+
+/// The key `after` stands for, or the refusal of a value that is not the
+/// `next` of this sort.
+fn read_after(sort: SpaceSort, after: &str) -> ApiResult<(i64, String)> {
+    let bad = || {
+        invalid(
+            "`after` is not the `next` of a page of this list; start again without it, and \
+             keep `sort` the same for every page.",
+        )
+    };
+    match sort {
+        SpaceSort::Name | SpaceSort::NameDesc => Ok((0, after.to_owned())),
+        SpaceSort::Updated | SpaceSort::UpdatedDesc => {
+            let (time, name) = after.split_once(':').ok_or_else(bad)?;
+            Ok((time.parse().map_err(|_| bad())?, name.to_owned()))
+        }
+    }
+}
+
+fn role_out(role: StoredRole) -> SpaceRole {
+    match role {
+        StoredRole::Owner => SpaceRole::Owner,
+        StoredRole::Collaborator => SpaceRole::Collaborator,
+        StoredRole::Viewer => SpaceRole::Viewer,
+    }
+}
+
+/// The spaces `p` may open, narrowed by `query`, in the order of
+/// `query.sort`, as one page. The API's list and the Hub's front page both
+/// answer with it.
+///
+/// The rules of access are read with one query, whatever the number of
+/// spaces: those that name the caller or a group of the caller. A space
+/// the caller owns, or any space for an administrator, needs none.
+pub async fn list_for(
+    app: &App,
+    p: &openseat_auth::Principal,
+    query: &SpaceListQuery,
+) -> ApiResult<Page<SpaceSummary>> {
+    p.require(Needed::Read, None)?;
+    let subject = p.subject();
     let owner = match &query.owner {
         // `me` is the caller, whatever user may have that name.
-        Some(name) if name == OWNER_ME => Some(caller.user_id()),
+        Some(name) if name == OWNER_ME => Some(subject.user_id),
         Some(name) => match app.store.user_by_name(name).await? {
             Some(user) => Some(user.id),
             // Nobody of that name owns anything.
-            None => return Ok(ok(&Page::<SpaceSummary>::last(Vec::new()))),
+            None => return Ok(Page::last(Vec::new())),
         },
         None => None,
     };
+    let sort = query.sort.unwrap_or_default();
     let q = query.q.as_deref().map(str::to_lowercase);
     // An exact name is one space at most: it alone is read.
     let candidates = match &query.name {
         Some(name) => app.store.space_by_name(name).await?.into_iter().collect(),
         None => app.store.list_spaces().await?,
     };
-    let mut visible = Vec::new();
+    let mut rules: HashMap<SpaceId, Vec<AccessRule>> = HashMap::new();
+    if subject.role != ServerRole::Admin {
+        for rule in app.store.list_access_rules_of_user(subject.user_id).await? {
+            rules.entry(rule.space_id).or_default().push(rule);
+        }
+    }
+    let mut visible: Vec<(model::Space, Option<SpaceRole>)> = Vec::new();
     for space in candidates {
         if query
             .content_type
@@ -310,41 +396,40 @@ pub async fn list(
             }
         }
         // A token limited to one space lists that space only.
-        if !caller.p.allows(Needed::Read, Some(&space.name)) {
+        if !p.allows(Needed::Read, Some(&space.name)) {
             continue;
         }
-        // The owner has every role in their space: its rules are not read,
-        // which keeps a list of one's own spaces at one query.
-        if space.owner_id != subject.user_id {
-            let rules = app.store.list_access_rules(space.id).await?;
-            let access = SpaceAccess::of(&space, &rules);
-            if !access::may_open(Who::User(&subject), &access) {
-                continue;
-            }
-            // `role=collaborator`: only spaces the caller may deploy to.
-            if query.role == Some(RoleFilter::Collaborator)
-                && !access::may_deploy(&subject, &access)
-            {
-                continue;
-            }
+        let of_space = rules.get(&space.id).map_or(&[][..], Vec::as_slice);
+        let access = SpaceAccess::of(&space, of_space);
+        if !access::may_open(Who::User(&subject), &access) {
+            continue;
         }
-        visible.push(space);
+        // `role=collaborator`: only spaces the caller may deploy to.
+        if query.role == Some(RoleFilter::Collaborator) && !access::may_deploy(&subject, &access) {
+            continue;
+        }
+        let role = access::space_role(&subject, &access).map(role_out);
+        visible.push((space, role));
     }
-    visible.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
-    let page = page(
-        visible,
-        |s| s.name.to_string(),
-        query.after.as_deref(),
-        query.limit,
-    )?;
-    let mut items = Vec::with_capacity(page.items.len());
-    for space in page.items {
-        items.push(summary_out(&app, space).await?);
+    visible.sort_by(|(a, _), (b, _)| order(sort, order_key(sort, a), order_key(sort, b)));
+    if let Some(after) = query.after.as_deref() {
+        let (time, name) = read_after(sort, after)?;
+        visible.retain(|(space, _)| {
+            order(sort, order_key(sort, space), (time, name.as_str())).is_gt()
+        });
     }
-    Ok(ok(&Page {
-        items,
-        next: page.next,
-    }))
+    let limit = openseat_types::api::page_limit(query.limit) as usize;
+    let more = visible.len() > limit;
+    visible.truncate(limit);
+    let next = visible
+        .last()
+        .filter(|_| more)
+        .map(|(space, _)| page_key(sort, space));
+    let mut items = Vec::with_capacity(visible.len());
+    for (space, role) in visible {
+        items.push(summary_out(app, space, role).await?);
+    }
+    Ok(Page { items, next })
 }
 
 fn check_title(title: Option<&str>) -> ApiResult<()> {
