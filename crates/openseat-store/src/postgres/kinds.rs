@@ -393,6 +393,7 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ),
     ("take_run", Kind::C, Guard::First(members::PLACE_PLACEMENT)),
     ("update_run_as", Kind::R, Guard::First(runs::UPDATE_RUN_AS)),
+    ("set_run_deadline", Kind::R, Guard::None),
     ("move_run", Kind::R, Guard::None),
     ("insert_output", Kind::R, Guard::None),
     (

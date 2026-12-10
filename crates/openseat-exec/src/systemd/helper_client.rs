@@ -7,6 +7,7 @@ use super::protocol::{
     encode_frame,
 };
 use openseat_types::error::{Error, ErrorCode};
+use openseat_types::helper_protocol::MIN_DEADLINE_GRACE_MS;
 use openseat_types::helper_protocol::stop_wait;
 use openseat_types::id::{InstanceId, RunId, SpaceId};
 use openseat_types::spec::{RunFinished, RunStatus};
@@ -164,6 +165,50 @@ impl HelperClient {
     /// Sends one operation and returns the helper's reply.
     pub async fn call(&self, operation: Operation) -> std::result::Result<Reply, HelperError> {
         self.call_within(operation, self.timeout).await
+    }
+
+    /// Gives the helper a deadline on the clock that counts from boot
+    /// and goes on in a suspension (C91). `grace` is `cluster.run_grace`.
+    /// The helper reads that clock itself and arms a timer for what is
+    /// left.
+    pub async fn set_deadline(
+        &self,
+        unit: String,
+        deadline_ms: u64,
+        grace: Duration,
+    ) -> std::result::Result<Reply, HelperError> {
+        let grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+        self.call(Operation::SetDeadline {
+            unit,
+            deadline_ms,
+            grace_ms,
+        })
+        .await
+    }
+
+    /// Asks whether the helper can arm a deadline at all: sends the
+    /// request for a unit of a run that was never there. A helper that
+    /// has the request says that there is no such unit going
+    /// (`not_found`), and arms nothing; a helper of an earlier release
+    /// answers in its own version ([`HelperError::OlderHelper`]) and is
+    /// `false`. Any other failure, the helper not answering among them,
+    /// says nothing about the helper and is the error (C141(1)).
+    pub async fn can_set_deadline(&self) -> std::result::Result<bool, HelperError> {
+        let unit = openseat_types::paths::run_unit(&InstanceId::new());
+        match self
+            .set_deadline(unit, 0, Duration::from_millis(MIN_DEADLINE_GRACE_MS))
+            .await
+        {
+            Err(HelperError::Refused {
+                code: HelperErrorCode::NotFound,
+                ..
+            }) => Ok(true),
+            Err(error) if error.is_unsupported_version() => Ok(false),
+            // It armed a timer for a unit that was not there: it knows
+            // the request, and it is not what this release's helper does.
+            Ok(_) => Ok(true),
+            Err(other) => Err(other),
+        }
     }
 
     async fn call_within(

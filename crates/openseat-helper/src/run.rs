@@ -42,6 +42,14 @@ use std::time::{Duration, Instant};
 /// The command of the unit's `ExecStopPost` program.
 pub const ENDED_COMMAND: &str = "run-ended";
 
+/// The command of the program the deadline's timer starts (C101).
+pub const DEADLINE_COMMAND: &str = "deadline";
+
+/// The mark the deadline's program makes beside a run's result, by an
+/// exclusive create, before it stops the unit. The end is `deadline` only
+/// with the mark and a unit that did not end by itself (C101).
+pub const DEADLINE_MARK: &str = "deadline";
+
 /// The largest result file read.
 const MAX_RESULT: u64 = 4096;
 
@@ -207,6 +215,67 @@ pub fn ended(dir: &Path) -> Result<(), String> {
     write_result(&dir, &text, Writer::RunEnded).map(|_| ())
 }
 
+/// What a run's result says once the deadline's mark is taken into
+/// account (C101). With the mark, an end that the stop explains — the
+/// unit was stopped, or killed by the signal that follows a stop — is the
+/// deadline's. A unit that ended by itself, by its own exit status, a
+/// timeout or a lack of memory, keeps that end whether or not the mark is
+/// there: it finished in the moment its deadline came.
+pub fn with_deadline(status: RunStatus, marked: bool) -> RunStatus {
+    match status {
+        RunStatus::Ended {
+            end: RunEnd::Stopped | RunEnd::Failed,
+            exit_code: None,
+        } if marked => RunStatus::Ended {
+            end: RunEnd::Deadline,
+            exit_code: None,
+        },
+        other => other,
+    }
+}
+
+/// The program the deadline's timer starts, as root: makes the mark in
+/// `dir`, the run's result directory, by an exclusive create (a mark that
+/// is there already is left), and only then stops `unit`. `dir` is `None`
+/// for a unit that is no run's: it is stopped with no mark. A failure to
+/// make the mark is a failure of the program: the unit is not stopped
+/// without it, as the end would then be read as a stop nobody asked for.
+pub fn deadline_reached(
+    dir: Option<&Path>,
+    unit: &str,
+    stop: &dyn Fn(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    if !rustix::process::getuid().is_root() {
+        return Err("`deadline` is run by systemd, as root".to_owned());
+    }
+    if let Some(dir) = dir {
+        let relative = dir
+            .strip_prefix("/")
+            .map_err(|_| "the result directory is not an absolute path".to_owned())?;
+        let root = files::open_root(Path::new("/")).map_err(|e| e.to_string())?;
+        let dir = files::open_beneath(&root, relative).map_err(|e| e.to_string())?;
+        let stat = files::stat_fd(&dir).map_err(|e| e.to_string())?;
+        if stat.st_uid != 0 || stat.st_mode & 0o077 != 0 {
+            return Err("the result directory is not root's own".to_owned());
+        }
+        make_mark(&dir)?;
+    }
+    stop(unit)
+}
+
+/// Makes the mark in `dir`; a mark that is there already is as good.
+pub fn make_mark(dir: impl AsFd) -> Result<(), String> {
+    match rustix::fs::openat(
+        dir.as_fd(),
+        DEADLINE_MARK,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_bits_truncate(0o600),
+    ) {
+        Ok(_) | Err(Errno::EXIST) => Ok(()),
+        Err(e) => Err(format!("cannot make the deadline's mark: {e}")),
+    }
+}
+
 /// Who writes a run's result, and so under which temporary name and
 /// whether over a result that is there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -321,12 +390,16 @@ fn result_of(status: &RunStatus) -> Option<String> {
         (RunEnd::Failed, None) => result_text("signal", "", ""),
         (RunEnd::TimedOut, _) => result_text("timeout", "", ""),
         (RunEnd::OomKilled, _) => result_text("oom-kill", "", ""),
-        (RunEnd::Stopped, _) => result_text("success", "killed", "TERM"),
+        // The file is the stop's; the deadline's mark beside it makes the
+        // end the deadline's when it is read (C101).
+        (RunEnd::Stopped | RunEnd::Deadline, _) => result_text("success", "killed", "TERM"),
         // No unit of this kind watches its trees (C140(2)).
         (RunEnd::TreeLimit, _) => return None,
     };
     // The file must say what was answered.
-    (parse_result(&text) == *status).then_some(text)
+    let read = parse_result(&text);
+    let read = with_deadline(read, matches!(end, RunEnd::Deadline));
+    (read == *status).then_some(text)
 }
 
 fn running(state: UnitState) -> bool {
@@ -468,7 +541,7 @@ fn from_record(record: &UnitRecord) -> FromRecord {
 }
 
 impl Helper {
-    fn run_relative(instance: &InstanceId) -> PathBuf {
+    pub(crate) fn run_relative(instance: &InstanceId) -> PathBuf {
         Path::new("r").join(instance.as_str())
     }
 
@@ -653,7 +726,11 @@ impl Helper {
         }
         let (_, content) =
             files::read_owned_file(&dir, OsStr::new(RUN_RESULT_FILE_NAME), 0, MAX_RESULT)?;
-        Ok(Some(parse_result(&String::from_utf8_lossy(&content))))
+        let marked = files::stat_at(&dir, OsStr::new(DEADLINE_MARK))?.is_some();
+        Ok(Some(with_deadline(
+            parse_result(&String::from_utf8_lossy(&content)),
+            marked,
+        )))
     }
 
     pub(crate) fn run_status(&self, run: RunId, instance: &InstanceId) -> Done<RunStatus> {
@@ -740,7 +817,10 @@ impl Helper {
         match recorded {
             Ok(Written::Written) => {
                 note(&format!("{what}; recorded as the run's result"));
-                Ok(lasting(answer.status))
+                // Read back, so that the deadline's mark beside it counts.
+                Ok(lasting(
+                    self.read_result(instance)?.unwrap_or(answer.status),
+                ))
             }
             Ok(Written::WasThere) => match self.read_result(instance)? {
                 Some(there) => {
@@ -1643,5 +1723,47 @@ mod tests {
         }
         assert_eq!(result_of(&RunStatus::Lost), None);
         assert_eq!(result_of(&RunStatus::Running), None);
+    }
+
+    /// C101: with the deadline's mark, a stop or a kill by the signal that
+    /// follows it is the deadline's end; a unit that ended by itself keeps
+    /// its own end, mark or no mark.
+    #[test]
+    fn the_mark_makes_a_stop_the_deadlines_and_leaves_an_end_of_the_unit_s_own() {
+        let ended = |end, exit_code| RunStatus::Ended { end, exit_code };
+        let deadline = ended(RunEnd::Deadline, None);
+        for stopped in [ended(RunEnd::Stopped, None), ended(RunEnd::Failed, None)] {
+            assert_eq!(with_deadline(stopped.clone(), true), deadline);
+            assert_eq!(with_deadline(stopped.clone(), false), stopped);
+        }
+        for own in [
+            ended(RunEnd::Success, Some(0)),
+            ended(RunEnd::Failed, Some(3)),
+            ended(RunEnd::TimedOut, None),
+            ended(RunEnd::OomKilled, None),
+            RunStatus::Lost,
+            RunStatus::Running,
+        ] {
+            assert_eq!(with_deadline(own.clone(), true), own, "{own:?}");
+        }
+        // Written for a unit that left no result, it reads back as itself
+        // beside the mark.
+        let text = result_of(&deadline).unwrap();
+        assert_eq!(with_deadline(parse_result(&text), true), deadline);
+    }
+
+    /// C101: the mark is made by an exclusive create, once; a second
+    /// program finds it there and leaves it.
+    #[test]
+    fn the_mark_is_made_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = std::fs::File::open(tmp.path()).unwrap();
+        make_mark(&dir).unwrap();
+        make_mark(&dir).unwrap();
+        let names: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [DEADLINE_MARK]);
     }
 }
