@@ -974,7 +974,7 @@ fn migration_18_is_sqlite_s_translated() {
     assert!(postgres.iter().all(|s| !s.contains("STRICT")));
 }
 
-/// Undoes migrations 24, 23, 22, 21 and 20 on Postgres: the tables of
+/// Undoes migrations 25, 24, 23, 22, 21 and 20 on Postgres: the tables of
 /// placement of 5.2c1 first, then the deadline column and the table of
 /// the spaces' rows, then the members' tables of 5.2a1, then the
 /// installation's id.
@@ -996,7 +996,7 @@ const UNDO_20: &str = "DELETE FROM schema_migrations WHERE number = 25;
     DROP TABLE installation;
     DELETE FROM schema_migrations WHERE number = 20;";
 
-/// Undoes migrations 24, 23, 22, 21, 20, 19 and 18 on Postgres, as `UNDO_20`,
+/// Undoes migrations 25, 24, 23, 22, 21, 20, 19 and 18 on Postgres, as `UNDO_20`,
 /// `UNDO_19` and `UNDO_18` of the SQLite tests do there: what the
 /// baseline at 17 had is left.
 const UNDO_18: &str = "DELETE FROM schema_migrations WHERE number = 25;
@@ -1061,7 +1061,7 @@ async fn a_populated_database_at_17_takes_migration_18() {
             .fetch_all(&mut conn)
             .await
             .unwrap();
-    assert_eq!(applied, [17, 18, 19, 20, 21, 22, 23, 24]);
+    assert_eq!(applied, [17, 18, 19, 20, 21, 22, 23, 24, 25]);
     assert_eq!(
         store.space(space.id).await.unwrap().unwrap().name,
         space.name
