@@ -10552,6 +10552,157 @@ gives none and the dispatcher decides alone, as before.
 - Not in this round: what C128(8) names; the other direct file calls
   of the executor, which belong to the trees of 5.2b2.
 
+### Stage 5, C140: what the review of the C135 and C137 fixes found
+
+- A note that an earlier version left beside its log (`<id>.owed`) is
+  read when the end of that deployment is written, if there is no note in
+  the runtime directory. It is removed with the end it gave, and with its
+  log. A file there that is not a note is logged and left. No listing of
+  the directory of the logs is made for it.
+- A listing of the notes in the runtime directory that fails is now
+  logged. Before, it was answered as an empty list.
+- A note lost with a reboot loses only the message and the phase the task
+  noted. The next start writes the result from the stored record. The
+  Hub's log line says so (it said "after the database was out of reach").
+- With a shared data directory, only the node whose task wrote a note can
+  read it (`docs/cluster.md`).
+- The two tests that shorten the wait between rereads take turns.
+
+### Dashboard, piece D1: the front page lists your spaces
+
+- The Hub's front page (`/` on the Hub's host) now lists the spaces you may
+  open. It has search by name or title, filters for type and owner, four
+  sorts, and fifty spaces to a page. Everything is in the address, so a
+  result can be linked. The page has no script. Each space is a link to its
+  primary address, in the same tab, with no referrer. A signed-out visitor
+  goes to the sign-in page and comes back to the same list. A Hub with a
+  testing-only backend shows its usual warning here too. The page still
+  says "You are signed in as ..." and has the sign-out button.
+- `GET /api/v1/spaces` takes `sort`: `name` (the default), `-name`,
+  `updated` and `-updated`. Paging holds for each. The `next` of a sort by
+  time holds the time and the name together, so spaces that changed at the
+  same moment keep one order. `after` now means "after this place in the
+  order", so a page after a deleted or changed space goes on, where the
+  list before refused it. A value of `after` that does not fit the sort is
+  refused with `request.invalid`. Because the query refuses fields it does
+  not know, an older Hub refuses `sort`.
+- Each row of the list has `my_role`: the caller's role in the space
+  (`viewer`, `collaborator` or `owner`), left out when only the space's
+  visibility lets the caller open it. The name is not `role`, which is the
+  filter.
+- A change of what `role=collaborator` returns: the filter now also applies
+  to the caller's own spaces. Before, an owner got every space they own
+  under `role=collaborator`. Now an owner whose server role is `viewer` no
+  longer gets their own spaces there, because a viewer may not deploy. This
+  holds for the Connect-compatible lookups, which use the same list.
+- The API's list and the page are made by one function. It reads the rules
+  of access with one query for the caller and their groups, where it read
+  them space by space. With 4,000 spaces, a page of fifty took 643 ms and
+  now takes 250 ms; all 15 pages of 200 took 11.4 s and now take 4.1 s.
+  How it was measured is in [docs/performance.md](./docs/performance.md#the-list-of-spaces).
+- A test goes over every route of the Hub's host, signed in and signed
+  out, and checks that each answer is marked (`nosniff`, no framing, a
+  policy, no caching and the cross-origin headers). All are. Three kinds of
+  answer are marked less on purpose: the health addresses, the `421` for a
+  host the Hub does not serve, and `/s/<space>/` in the `same-origin` mode.
+  The reason for each is in [docs/spaces-list.md](./docs/spaces-list.md).
+  The test also found seven routes that the Hub mounts and the list
+  `ROUTES` of the types crate did not hold: `DELETE
+  /spaces/{name}/source/follow` and the six routes of the Hub socket's
+  attachments. They are now in `ROUTES`, which holds 99 routes. The `421`
+  answer now carries `nosniff` and `no-store`, as the health answers do.
+  A second test makes a real space with a bundle and a deployment and
+  checks the marks of the answers that carry a publisher's bytes: the
+  deployment's log, the space's logs and outputs, and a file of the bundle.
+- New document: [docs/spaces-list.md](./docs/spaces-list.md).
+- Not in this change: a link to the dashboard (there is none yet), the
+  account pages, and a `--sort` option of the `openseat` command.
+
+### Dashboard, piece D3a1: the dashboard's address, its policy and the second guard
+
+- New `[dashboard]` table: `enabled` (default `false`) and `host`. With the
+  dashboard off nothing is served and no cross-origin header is sent; a table
+  with `enabled = false` is still checked for form. The second guard below
+  holds whether the dashboard is on or off. With it on, the Hub serves a placeholder page on
+  `dashboard.host`, with its files embedded in the binary under hashed names
+  kept for a year. The page carries the policy of decision DB-21, never
+  framed, with no referrer and no caching; violations that browsers report
+  to `/csp-report` are counted by rule and blocked origin, in memory and
+  bounded. The real dashboard is a later piece.
+- The Hub refuses to start, and `check` reports, a `dashboard.host` that is
+  the Hub's host, the content host or domain or a name under it, an address
+  of a space, or any host in `same-origin` mode. It warns of a name under
+  the Hub's host. The API refuses to attach the dashboard's host to a space.
+  `check` has a `dashboard:` line and warns when the Hub's certificate does
+  not name the host.
+- With the dashboard on, the API (`/api/...`) allows calls from the
+  dashboard's origin alone: `Access-Control-Allow-Origin` is that origin,
+  never `*`, with no `Access-Control-Allow-Credentials`; a preflight from any
+  other origin is refused. With it off, no `Access-Control-*` header is sent.
+- The origin rule for changes on the Hub's pages has a second guard: a
+  request that carries `Sec-Fetch-Site` with any value but `same-origin` is
+  refused, besides one whose `Origin` is not the Hub's. A request without the
+  header is judged by `Origin` alone. Calls with a token and no cookie, and
+  SAML's response address, stay exempt. A `GET` of the Hub's pages creates
+  only protocol state (a sign-in flow, a one-time code, a pending
+  connection) and changes no setting, password, token or grant.
+- New test program `dashboard_serving`. The configuration example gains the
+  table. Not in this change: the dashboard's code, its token and sign-in
+  (D3a2), and the count's display to administrators.
+
+### Dashboard, piece D2a: the password and tokens pages
+
+- Two pages of the Hub, beside `/auth/account`, with no script:
+  `/auth/account/password` changes the password and has "Sign out
+  everywhere else"; `/auth/account/tokens` lists your own tokens with
+  their last use, makes one (label, scopes `read`, `deploy`, `run` and,
+  for administrators, `admin`, an optional space, an expiry) and revokes
+  one. The value of a new token is shown once. The account page links to
+  both and no longer says that passwords and tokens are for the command
+  line only. New document: [docs/account-pages.md](./docs/account-pages.md).
+- A fresh proof, at most five minutes old, is needed to make a token (for
+  every scope) and to change the password (DB-17): the password typed
+  again on the page; the host password for a `pam` account; or a sign-in
+  again at the provider. The page for Posit Connect's tokens uses the same
+  proof in place of its 15-minute window, so there is one mechanism.
+  `Auth::create_token`, which the API calls, refuses a caller that is a
+  browser session unless its sign-in is at most five minutes old. The
+  Hub's API takes no cookie today, so no cookie can reach that rule
+  through a route; a caller that is a token is not asked.
+- One rule for providers (DB-24): the new key `fresh_sign_in` of
+  `[[auth.providers]]` (`oidc` and `saml` only, off by default) says that a
+  provider may be asked to sign a person in again, for `--fresh`,
+  `--admin`, the Connect page and the account pages. Every linked provider
+  is looked at, not the first only. An account that cannot give the proof
+  is told so, with the command line's commands, and is never sent round in
+  a circle (DB-18). **Upgrade note:** `--fresh`, `--admin` and the Connect
+  page used to trust any linked provider; now only one that is set. See
+  [docs/upgrade.md](./docs/upgrade.md).
+- `openseat login` without `--admin` or `--fresh` asks for the password
+  again, or accepts a browser session at most five minutes old; an older
+  one gets a page to sign out and in again, with the code kept (DB-23).
+- An account that `auth.local = "admin_only"` gives no password is not
+  shown a password form, and no failed sign-in is counted for it. A forced
+  sign-in at an `oidc` provider that returns another account ends with a
+  page and proves nothing. The page that shows a new token is sent with
+  `Cache-Control: no-store`. A failed list of tokens before a revoke gives
+  an error page. A `user_code` in the address of the page for codes is
+  ignored; a code kept through sign-out and sign-in travels in a short
+  cookie that the approval page sets. `FreshProof` is taken by value.
+- Changing the password keeps the session it is made in, ends the other
+  sessions and revokes every API token, as the API's change of the password
+  did; the page now says so. No migration.
+- One test of the library, `an_expired_token_is_refused_as_expired`, takes a
+  new session after the hour it waits, since a session an hour old no
+  longer makes a token. Older tests that relied on any linked provider
+  being trusted now set `fresh_sign_in = true` on it, with their
+  assertions kept; tests of the Connect page and of device approval now
+  type the password or sign in again where the rules ask for it. The tests are in `tests/dashboard_account.rs`,
+  `tests/sign_in.rs` and the unit tests of `openseat-auth`; the new routes
+  are in the list of `tests/hub_marking.rs`.
+- Not in this change: the second guard of DB-22 (`Sec-Fetch-Site`), the
+  page of sessions (D2b), and a browser test of the forms.
+
 ### Stage 5, C137: what the review of the C134 fixes found
 
 - An end that stays owed after an unreadable row (C134(1)) is written for
@@ -10573,8 +10724,6 @@ gives none and the dispatcher decides alone, as before.
   (1 048 576 bytes). A longer file fails the plan with the code
   `plan.invalid_project_file`, and the text names the file and the limit
   and no path (C135(5)). Before the C132 fixes a project file had no limit.
-  An error of the executor's `heal_all` that is not "not found" is now
-  reported with the key `envs`; it was not reported before.
 - The note of a result the log did not take is kept in the node's runtime
   directory, not in the directory of the logs (C135(1)); one that cannot
   be read as a note is removed and the end is written as for none
@@ -10617,6 +10766,34 @@ gives none and the dispatcher decides alone, as before.
 - A test of a late success whose mark lands and whose event insert fails
   (C134(3)), and the comment on recovery names the event before the
   failed try, as the code does (C134(4)).
+
+### Stage 5, piece 5.2b3: nodes must be alike where it matters
+
+- A member records a fingerprint of each item that must be equal between
+  nodes (`crates/openseat-hub/src/likeness.rs`): the signing key and the
+  key that seals new secrets, the platform, the data directory's path,
+  the content mode and domain and `server.hub_host`,
+  `cluster.node_timeout` and `cluster.run_grace`, each backend's name,
+  kind and id range, and the kind of the shared file system with its NFS
+  major version. A key is hashed with a fixed label
+  (`Keys::likeness`); no fingerprint shows a value.
+- A joining node is compared with the active member that has been one
+  longest, before its shared-directory checks, and again at a rejoin. A
+  difference in an item that must be equal keeps it `joining` and ends
+  the start, or the rejoin, with `node.mismatch` naming the items. The
+  first node has nothing to compare with. A member of an earlier
+  release, which recorded none, is not compared.
+- The interpreters, the tools and the mount's options are recorded and
+  only shown. `GET /api/v1/admin/nodes` lists each node's `differences`
+  (`item`, `enforced`), and `openseat admin nodes` prints a line for
+  each.
+- Not in this piece: `cluster.balancer_cookie` (it comes with the
+  setting, in 5.2c3) and the ids of container images, which need a
+  question to the backend.
+- The key that seals new secrets is compared by its newest id and its
+  value, on purpose: `rotate-keys` runs only while every member is
+  ended and the keys directory is shared, so a node with another newest
+  key missed a rotation or reads another directory.
 
 ### Stage 5, C130: what the review of the C125 and C127 rounds found
 
@@ -10764,3 +10941,75 @@ again in its process left its runs `running` for ever.
   deployer's tests, as the harness's job stores none. H6 is a comment
   that says what is true now; the case of a schedule whose holder left
   a run going was not added.
+
+### Stage 5, piece 5.2b3, the fix round: what the review of the piece found (C136)
+
+The round answers decision C136 of the specification (the review
+`review-52b3.md`) and message 0021 of the board.
+
+- **The test of the likeness is built and run** (C136(1)): the job
+  `cluster` builds `tests/cluster_likeness.rs` and runs it, and
+  `cargo xtask check-cluster-tests` fails when a test program of the
+  cluster is in no job of the workflow.
+- **A node is compared with the members that record fingerprints**
+  (C136(2)): the reference is the active member that has been one
+  longest among those that record fingerprints. A member of a release
+  before the piece recorded none: it is not compared, and the log and
+  `admin nodes` say so.
+- **`openseat check` shows the likeness** (C136(3)): which node's
+  values are the cluster's, what each other member differs in, and
+  what this host's own configuration differs in. It reads the keys of
+  this host and makes none.
+- **Three shown items** (C136(4)): the images of the backends that run
+  content in images, whether each backend can set a deadline for a
+  run, and a fingerprint of the rest of the configuration.
+- **The join comes first again** (message 0021): the keys for the
+  fingerprint are read after the join, so a start whose keys cannot be
+  read joins, ends what the earlier member left, and is refused by the
+  start itself. The new store method `record_member_fingerprints`
+  writes the fingerprints into the member's row after the join; a node
+  whose keys cannot be read records nothing and says so.
+- **Low points of the review in the files of the round** (C136(6)):
+  `admin nodes` says "stays joining" only of a node that is joining;
+  `server.hub_host` is no longer enforced, since section 6 does not
+  name it, and is part of the shown configuration; the comment of
+  `NodeDifference.item` names `shown.interpreters`; the kind of the
+  file system has a fixed text in the fingerprints; `docs/cluster.md`
+  says that two nodes that join while no member is active are both
+  first. The key that seals secrets is still compared by its newest id
+  (C136(7)).
+- Tests: the unit tests of `xtask`, of the reference, of `admin
+  nodes`, of the shown items, of `check` and of the store's new
+  method (a conformance case); `tests/cluster_members.rs` on
+  PostgreSQL: a node that differs in an enforced item stays `joining`,
+  and a node with an extra R version joins.
+
+### Stage 5, piece 5.2b3, the second fix round: what the review of the first fix round found (C142)
+
+The round answers decision C142 of the specification (the review
+`review-52b3-fix.md`) and messages 0034, 0036 and 0039 of the board.
+
+- **A node records its fingerprints through its own handle** (C142(1)):
+  on PostgreSQL the handle the store was opened with writes nothing but
+  a join once a member is held, so the write was refused and no node
+  recorded its fingerprints. `recorded_fingerprints` takes the member's
+  hold, and the store's guard-first test calls the method.
+- **A write that the store does not take refuses the start** (C142(2)):
+  it is asked again each second for as long as a join waits for a
+  database that does not answer (five seconds), and then the start is
+  refused with `storage.database_unavailable` and the cause. A node
+  whose keys cannot be read still records nothing and says so. The
+  member's row is ended again before the refusal, as far as the store
+  answers.
+- **The fingerprint of a value that is not a key is keyed** (C142(3)):
+  a keyed hash (HMAC-SHA256) of the item's name and the value under the
+  key that seals new secrets (`Keys::likeness_of`), so that a secret
+  written inline in the configuration cannot be guessed from the
+  members' rows. Two nodes with other keys now differ in every item
+  that must be equal; before, they differed in the keys alone.
+- **Low points of the review** (C142(4)): the comments of `check` say
+  that it is `check` that makes no keys, while a Hub that starts makes
+  them where they are absent; `docs/cluster.md` says that the reference
+  changes when it ends.
+- Tests: unit tests of the keyed fingerprint, of the retry and the
+  refusal, and of the likeness with other keys.

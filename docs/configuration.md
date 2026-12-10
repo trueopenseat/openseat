@@ -248,6 +248,61 @@ What the Hub does in this mode:
 *   The details, and the same rules for `host` mode, are in
     [addresses.md](./addresses.md#the-host-mode).
 
+## `[dashboard]`
+
+The dashboard is a web application that the Hub serves on a host name of its
+own, a different browser origin from the Hub's. This release serves a
+placeholder page there; the dashboard itself comes later. It is off unless
+both keys below are set.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `enabled` | true or false | `false` | Whether the Hub serves the dashboard. With `false`, nothing is served on the host, the Hub answers `421` for it, and the API sends no cross-origin header. |
+| `host` | text | unset; required when `enabled` is `true` | The dashboard's host name, in lower case, without scheme, port or path. |
+
+The Hub refuses to start, and `openseat-hub check` reports, when `host`:
+
+*   is `server.hub_host`;
+*   is `content.domain` or a name under it (`subdomain` mode), or is
+    `content.host` or a name under it (`host` mode);
+*   is already an address of a space, such as a custom domain. While the
+    dashboard is on, the API also refuses to attach that name to a space;
+*   is set with `enabled = true` in `content.mode = "same-origin"`, where
+    spaces share the Hub's host.
+
+The Hub warns when `host` is a name under `server.hub_host`. Use a name
+beside the Hub's, for example `dashboard.example.com` for
+`hub.example.com`.
+
+What you provide: a DNS name that reaches the Hub, and a certificate. The
+Hub serves the dashboard with its own certificate (`server.tls_cert`), which
+must name the host; `check` warns when it does not. Behind a proxy that
+ends TLS, send the name to the Hub as for any other.
+
+What the Hub does for the host:
+
+*   It serves one page at `/`, and its files under names that hold a hash of
+    their content, at `/assets/`, kept by browsers for a year. The page is
+    never kept. Both are part of the Hub's binary. Nothing else is served
+    there: no API, no sign-in, no cookie.
+*   The page carries a policy that loads nothing but its own files, runs no
+    inline script, and connects only to the Hub's origin. Browsers report
+    violations of it to `/csp-report`; the Hub counts them by rule and
+    blocked origin, in memory and bounded, and does not write them to the
+    event log.
+*   The Hub's API (`/api/...` on the Hub's host) tells a browser that this
+    one origin may call it, without cookies: `Access-Control-Allow-Origin`
+    names the dashboard's origin exactly, never `*`, and
+    `Access-Control-Allow-Credentials` is never sent. A preflight from any
+    other origin is refused with `auth.origin_refused`. The Hub's pages get
+    no such header.
+
+A `[dashboard]` table with `enabled = false` is still checked for form: a
+`host` that is not a host name, or that is the Hub's host or under the
+content domain, is refused even though nothing is served. The rule for
+changes on the Hub's own pages is not part of this table; it holds with the
+dashboard on or off, see [addresses.md](./addresses.md#changes-on-the-hubs-own-pages).
+
 ## `[isolation]`
 
 | Key | Type | Default | Meaning |
@@ -489,6 +544,7 @@ accounts only.
 | `create_accounts` | text or list | `"never"` | `"never"`, `"always"` (not with `oauth2`), or a list of provider groups whose members get an account at their first sign-in. |
 | `default_role` | text | `"viewer"` | The role of a created account: `"viewer"` or `"publisher"`. |
 | `group_map` | table | empty | Provider group = Hub group. A Hub group may be named by one provider only. |
+| `fresh_sign_in` | boolean | `false` | `oidc` and `saml` only. Whether the account pages may send a person to this provider to prove who they are again, to make a token (see [account-pages.md](./account-pages.md)). Turn it on only after you tested that the provider signs a person in again when asked (`prompt=login` and `max_age=0`, or `ForceAuthn`) and reports when. Off, an account that signs in only here makes tokens with the command line. Local accounts and `pam` accounts always prove it with their password. |
 
 Addresses must be `https`, without a fragment; `http` is accepted for a
 loopback address only, and an `oidc` issuer may publish such addresses only
@@ -514,6 +570,7 @@ and these keys of its own; the keys of `oidc` and `oauth2` are refused.
 | `username_attribute` | text | none: the subject | The attribute a created account's user name is made from. |
 | `email_attribute`, `display_name_attribute`, `groups_attribute` | text | none | Attribute names. |
 | `trust_email` | boolean | `false` | Whether the e-mail attribute counts as verified, so that the Hub sends mail to it. |
+| `fresh_sign_in` | boolean | `false` | As for `oidc` above. |
 
 The Hub must be served over HTTPS (`tls_cert`, or a proxy that ends TLS
 with `allow_insecure_cookies = false`); otherwise the configuration is

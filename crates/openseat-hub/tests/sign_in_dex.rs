@@ -182,7 +182,7 @@ fn hub_toml(dir: &Path, port: u16, issuer: &str, secret: &Path) -> String {
          [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
          [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\n[safeguards]\nallow_unprotected = true\n\
          [auth]\n\
-         [[auth.providers]]\nid = \"dex\"\nname = \"dex\"\ntype = \"oidc\"\n\
+         [[auth.providers]]\nid = \"dex\"\nname = \"dex\"\ntype = \"oidc\"\nfresh_sign_in = true\n\
          issuer = \"{issuer}\"\nclient_id = \"{CLIENT_ID}\"\nclient_secret_file = \"{1}\"\n\
          scopes = [\"openid\", \"profile\", \"email\", \"groups\"]\n\
          create_accounts = [\"data-team\"]\n\

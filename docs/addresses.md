@@ -474,3 +474,17 @@ Not tested:
     fake backend.
 *   More than one Hub process. An alias made on one node would reach
     another only after `access.cache_ttl`; this release runs one node.
+
+## Changes on the Hub's own pages
+
+This holds whether or not the dashboard is on. A request that changes
+something on the Hub's host (any method but `GET`, `HEAD` and `OPTIONS`) is
+refused with `auth.origin_refused` when its `Origin` header is not the Hub's
+own, and also when it carries `Sec-Fetch-Site` with any value but
+`same-origin`; a browser sets that header and a script cannot change it. A
+request without `Sec-Fetch-Site`, such as the CLI's, is judged by `Origin`
+alone. Two kinds of request are exempt: a call with a token and no cookie,
+and the post of a SAML provider to its response address, which is bound by
+the response's signature and the sign-in's own cookie. No `GET` of the
+Hub's pages changes a setting, password, token, access rule or grant.
+

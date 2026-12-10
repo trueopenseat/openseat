@@ -1278,10 +1278,19 @@ directory`.
 
 HTTP none. Fault: operator.
 
-A Hub refused to join because a member that is not ended runs a release
-more than one before or after this one. The message gives both serial
-numbers. Upgrade the nodes one release at a time; on a node that is
-behind, install a newer release.
+A Hub refused to join for one of two reasons.
+
+A member that is not ended runs a release more than one before or after
+this one. The message gives both serial numbers. Upgrade the nodes one
+release at a time; on a node that is behind, install a newer release.
+
+Or the node is not like the cluster in something that must be equal
+([Nodes must be alike](./cluster.md#nodes-must-be-alike)). The message
+names each item, for example `signing_key` or `data_dir`, and the node
+that has been a member longest, whose values the cluster has. The node
+stays `joining` and does no work. Make the named items equal on this
+node, then start it again. A node that rejoins after it was declared
+gone is compared again, and is refused the same way.
 
 ### `node.filesystem`
 
@@ -1563,11 +1572,18 @@ The message says which case it is:
     provider is never recent, nor is a browser session older than 15
     minutes.
 
+A token is also made on the account page, [Your API
+tokens](account-pages.md), which asks for your password again, or for a
+sign-in at your provider within the last five minutes. If it says that your
+account cannot make a token there, make it with the command line:
+`openseat login`, then `openseat tokens create`.
+
 Run `openseat login --fresh` and try again within 15 minutes. The approval
 page asks for your password again, or sends you to sign in again at your
-provider. An account whose only way to sign in is an `oauth2` provider
-cannot prove a recent sign-in; use a local password or an `oidc` or
-`saml` provider. See [When a sign-in must be
+provider, but only a provider the operator set `fresh_sign_in = true` on.
+An account whose only way to sign in is an `oauth2` provider, or a provider
+that is not set, cannot prove a recent sign-in; use a local password or an
+`oidc` or `saml` provider that is set. See [When a sign-in must be
 recent](sign-in.md#when-a-sign-in-must-be-recent).
 
 ### `source.invalid`

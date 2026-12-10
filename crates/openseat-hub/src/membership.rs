@@ -585,6 +585,8 @@ pub struct Membership {
     base: HubStore,
     name: String,
     platform: String,
+    /// What this node records for the likeness of §6 (piece 5.2b3).
+    fingerprints: BTreeMap<String, String>,
     node_timeout: Duration,
     wait: Duration,
     lock: RuntimeLock,
@@ -684,10 +686,19 @@ impl Membership {
         );
         let node_timeout = config.cluster.node_timeout.as_std();
         let wait = wait_of(config.cluster.run_grace.as_std());
+        // The join comes first, as before this piece (C121(1)): a start
+        // whose keys cannot be read joins, ends what the earlier member
+        // left, and is then refused by the start itself, which reads the
+        // keys; the next start writes what the join ended. The keys for
+        // the fingerprint are read after the join.
+        let none = BTreeMap::new();
         let (hold, case) = join_as(
             store,
-            &facts.name,
-            &facts.platform,
+            Own {
+                name: &facts.name,
+                platform: &facts.platform,
+                fingerprints: &none,
+            },
             &mark,
             node_timeout,
             wait,
@@ -695,6 +706,23 @@ impl Membership {
         )
         .await
         .map_err(|refusal| refusal.text())?;
+        // Through the member's own handle: on PostgreSQL the handle the
+        // store was opened with writes nothing but a join once a member
+        // is held, and the write would be refused (the store's fence).
+        let fingerprints = match recorded_fingerprints(&hold, config, &facts.platform).await {
+            Ok(fingerprints) => fingerprints,
+            Err(refusal) => {
+                // The row this start made is ended again, so that the
+                // next start is not kept out by it; a store that is away
+                // leaves the row to time out.
+                if let Err(e) = hold.leave(false).await {
+                    tracing::warn!(
+                        "the member of this start could not be ended after the refusal: {e}"
+                    );
+                }
+                return Err(refusal.text());
+            }
+        };
         facts.lock.note(Some(hold.id()));
         // A Hub whose store is closed has stopped: a Hub built after it
         // in this process may take the lock over.
@@ -710,6 +738,7 @@ impl Membership {
             base: store.clone(),
             name: facts.name,
             platform: facts.platform,
+            fingerprints,
             node_timeout,
             wait,
             lock: facts.lock,
@@ -800,6 +829,60 @@ impl Membership {
     pub fn announce(&self) {
         if let Some(line) = locked(&self.joined_as).take() {
             tracing::info!(node = %self.name, member = %self.id(), "{line}");
+        }
+    }
+
+    /// The likeness of §6 (piece 5.2b3): this member's fingerprints are
+    /// compared with those of the active member that has been one
+    /// longest among those that record fingerprints (C136(2)). A
+    /// difference in an item that must be equal is a refusal with the
+    /// code `node.mismatch`, which names the items; the node stays
+    /// `joining`. Differences that are only shown are not a refusal.
+    /// With no other active member that records fingerprints this node
+    /// is the first, and its values become the cluster's. A member of a
+    /// release before the piece records none: it cannot be compared, and
+    /// the log says so. Nothing is compared on SQLite.
+    pub async fn check_alike(&self) -> Result<(), Refusal> {
+        if self.kind != DatabaseKind::Postgres {
+            return Ok(());
+        }
+        let (id, _) = self.own_row().await?;
+        let rows = self.base.members().await.map_err(|e| {
+            Refusal::new(
+                ErrorCode::StorageDatabaseUnavailable,
+                format!("the members could not be read to compare this node with them: {e}"),
+            )
+        })?;
+        let others = || {
+            rows.iter()
+                .map(|(member, _)| member)
+                .filter(|member| member.state == MemberState::Active && member.id != id)
+        };
+        let Some(reference) = reference_of(&rows, Some(&id)) else {
+            let unrecorded = others().count();
+            if unrecorded > 0 {
+                tracing::warn!(
+                    "{unrecorded} active member(s) record no fingerprints (a release before this \
+                     piece): this node is not compared with them, and its values are the \
+                     cluster's until a member of this piece is active"
+                );
+            }
+            return Ok(());
+        };
+        let unrecorded = others()
+            .filter(|member| member.fingerprints.is_empty())
+            .count();
+        if unrecorded > 0 {
+            tracing::warn!(
+                "{unrecorded} active member(s) record no fingerprints (a release before this \
+                 piece): they are not compared with the node `{}`",
+                reference.name
+            );
+        }
+        let found = crate::likeness::differences(&self.fingerprints, &reference.fingerprints);
+        match crate::likeness::mismatch_text(&found, &reference.name) {
+            Some(text) => Err(Refusal::new(ErrorCode::NodeMismatch, text)),
+            None => Ok(()),
         }
     }
 
@@ -1281,8 +1364,11 @@ impl Membership {
         // Step 2: a new member row, and a new handle.
         let joined = join_as(
             &self.base,
-            &self.name,
-            &self.platform,
+            Own {
+                name: &self.name,
+                platform: &self.platform,
+                fingerprints: &self.fingerprints,
+            },
             &self.mark,
             self.node_timeout,
             self.wait,
@@ -1328,9 +1414,12 @@ impl Membership {
         }
         // Step 4: the checks of the shared directory run again: the new
         // member writes its file, reads the oldest member's, and waits
-        // to be seen again (C117(12)). The checks of likeness come with
-        // piece 5.2b3.
-        if let Err(refusal) = self.check_shared_patiently(REJOIN_PATIENCE).await {
+        // to be seen again (C117(12)). The likeness of §6 is checked first.
+        let alike = self.check_alike().await;
+        if let Err(refusal) = match alike {
+            Ok(()) => self.check_shared_patiently(REJOIN_PATIENCE).await,
+            Err(refusal) => Err(refusal),
+        } {
             tracing::error!("this Hub could not rejoin and leaves: {}", refusal.text());
             if let Some(steps) = self.steps.get() {
                 (steps.refused)().await;
@@ -1487,26 +1576,170 @@ pub(crate) async fn record_node_event(
 /// "alone", for another member; and 45 s for a fresh row of the name that
 /// this host cannot succeed. A rejoin (`None`) waits for a command's
 /// lease alone: another member in its place refuses it at once.
+/// The active member that has been one longest among those that record
+/// fingerprints, other than `own`: the cluster's values are its values
+/// (§6). `rows` are oldest first. A member of a release before the piece
+/// recorded none and is never the reference (C136(2)).
+pub fn reference_of<'a>(
+    rows: &'a [(Member, Option<Beat>)],
+    own: Option<&NodeId>,
+) -> Option<&'a Member> {
+    rows.iter()
+        .map(|(member, _)| member)
+        .filter(|member| {
+            member.state == MemberState::Active
+                && Some(&member.id) != own
+                && !member.fingerprints.is_empty()
+        })
+        .min_by_key(|member| member.created_at)
+}
+
+/// What this node records for the likeness of §6: the keys, the
+/// configuration and the mount of the data directory, read in a guarded
+/// thread.
+async fn own_fingerprints(
+    config: &HubConfig,
+    platform: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let config = config.clone();
+    let platform = platform.to_owned();
+    crate::shared::once(move || {
+        let keys = openseat_secrets::Keys::load_or_create(&config.server.keys_dir)
+            .map_err(|e| format!("the keys cannot be read: {e}"))?;
+        let mount = crate::mounts::of(&config.server.data_dir);
+        Ok(crate::likeness::fingerprints(
+            &config,
+            &keys,
+            mount.as_ref(),
+            &platform,
+        ))
+    })
+    .await
+    .map_err(|_| "the keys directory and the data directory did not answer".to_owned())?
+}
+
+/// What this node records for the likeness of §6, after its join: what
+/// [`own_fingerprints`] finds, written into the member's row through the
+/// member's own handle. A node whose keys or data directory cannot be
+/// read records nothing, and says so: the start itself refuses such a
+/// node (C121(1)), and a member that records nothing is not compared
+/// with the others (C136(2)). A write that the store does not take is
+/// asked again within the join's own time; when that is over the start
+/// is refused with `storage.database_unavailable` and the cause
+/// (C142(2)): a node that went on without fingerprints would skip the
+/// only comparison that keeps nodes with other keys or another
+/// configuration out.
+async fn recorded_fingerprints(
+    hold: &MemberHold,
+    config: &HubConfig,
+    platform: &str,
+) -> Result<BTreeMap<String, String>, Refusal> {
+    let found = match own_fingerprints(config, platform).await {
+        Ok(found) => found,
+        Err(why) => {
+            tracing::warn!(
+                "this node records no fingerprints for the likeness of the nodes: {why}"
+            );
+            return Ok(BTreeMap::new());
+        }
+    };
+    // The hold's own handle, never the one the store was opened with:
+    // on PostgreSQL that one writes nothing but a join.
+    let store = hold.store();
+    match write_fingerprints(|| store.record_member_fingerprints(hold.id(), &found)).await {
+        Ok(true) => Ok(found),
+        // The row is ended or gone: asking again cannot change that.
+        Ok(false) => Err(Refusal::new(
+            ErrorCode::StorageDatabaseUnavailable,
+            "this node's row ended before its fingerprints were recorded",
+        )),
+        Err(e) => Err(fingerprints_refusal(&e)),
+    }
+}
+
+/// Writes the fingerprints, asking again each second while the store
+/// does not answer, for as long as the join itself waits for a database
+/// that does not answer ([`crate::database::STALLED_WAIT`]). A refusal
+/// that asking again cannot change (the role's sign-in, TLS, a corrupt
+/// database) ends the wait at once, as it does in the join.
+async fn write_fingerprints<F, Fut>(mut write: F) -> Result<bool, StoreError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = openseat_store::repo::StoreResult<bool>>,
+{
+    let started = tokio::time::Instant::now();
+    let mut said = false;
+    loop {
+        let e = match write().await {
+            Ok(written) => return Ok(written),
+            Err(e) => e,
+        };
+        if e.is_lasting() || started.elapsed() >= crate::database::STALLED_WAIT {
+            return Err(e);
+        }
+        if !said {
+            tracing::warn!(
+                "this node's fingerprints could not be recorded: {e}; waiting up to {} s for it",
+                crate::database::STALLED_WAIT.as_secs()
+            );
+            said = true;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// The refusal of a start whose fingerprints could not be recorded: the
+/// store's own words, and `storage.database_unavailable` (C142(2)).
+fn fingerprints_refusal(e: &StoreError) -> Refusal {
+    Refusal::new(
+        ErrorCode::StorageDatabaseUnavailable,
+        format!(
+            "this node's fingerprints could not be recorded: {}",
+            openseat_store::repo::composed_cause(&e.to_string())
+        ),
+    )
+}
+
+/// What a node says of itself when it joins.
+struct Own<'a> {
+    name: &'a str,
+    platform: &'a str,
+    fingerprints: &'a BTreeMap<String, String>,
+}
+
 async fn join_as(
     store: &HubStore,
-    name: &str,
-    platform: &str,
+    own: Own<'_>,
     mark: &HostMark,
     node_timeout: Duration,
     wait: Duration,
     start_wait: Option<Duration>,
 ) -> Result<(Box<MemberHold>, StartCase), Refusal> {
+    let Own {
+        name,
+        platform,
+        fingerprints,
+    } = own;
     let rejoin = start_wait.is_none();
     let start_wait = start_wait.unwrap_or(ALONE_WAIT);
     let started = std::time::Instant::now();
     let mut said = false;
     loop {
-        let (waiting, refusal) =
-            match try_join(store, name, platform, mark, node_timeout, wait).await {
-                Tried::Held(hold, case) => return Ok((hold, case)),
-                Tried::Refused(refusal) => return Err(refusal),
-                Tried::Wait(waiting, refusal) => (waiting, refusal),
-            };
+        let (waiting, refusal) = match try_join(
+            store,
+            name,
+            platform,
+            fingerprints,
+            mark,
+            node_timeout,
+            wait,
+        )
+        .await
+        {
+            Tried::Held(hold, case) => return Ok((hold, case)),
+            Tried::Refused(refusal) => return Err(refusal),
+            Tried::Wait(waiting, refusal) => (waiting, refusal),
+        };
         let limit = match waiting {
             // A rejoining node finds another member in its place: it
             // leaves at once.
@@ -1539,6 +1772,7 @@ async fn try_join(
     store: &HubStore,
     name: &str,
     platform: &str,
+    fingerprints: &BTreeMap<String, String>,
     mark: &HostMark,
     node_timeout: Duration,
     wait: Duration,
@@ -1586,8 +1820,7 @@ async fn try_join(
             serial: openseat_types::release::SERIAL,
         },
         platform: platform.to_owned(),
-        // Piece 5.2b3 fills what must be alike between nodes.
-        fingerprints: BTreeMap::new(),
+        fingerprints: fingerprints.clone(),
         host: mark.clone(),
         proof: random_proof(),
     };
@@ -1691,6 +1924,65 @@ fn random_proof() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [C142(2)] A write of the fingerprints that the store does not
+    /// take is asked again within the join's own time, and then the
+    /// start is refused with `storage.database_unavailable`. A refusal
+    /// that asking again cannot change ends the wait at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_of_the_fingerprints_is_asked_again_and_then_refuses_the_start() {
+        let away = || {
+            Err(StoreError::Unavailable(
+                "the connection was ended".to_owned(),
+            ))
+        };
+        let mut tries = 0;
+        let written = write_fingerprints(|| {
+            tries += 1;
+            let answer = if tries < 3 { away() } else { Ok(true) };
+            async move { answer }
+        })
+        .await;
+        assert_eq!(written, Ok(true));
+        assert_eq!(tries, 3);
+
+        let mut tries = 0;
+        let refused = write_fingerprints(|| {
+            tries += 1;
+            async { away() }
+        })
+        .await;
+        assert!(matches!(refused, Err(StoreError::Unavailable(_))));
+        // The join's own time for a database that does not answer: five
+        // seconds, one ask each second, and the last ask at the end.
+        assert_eq!(tries, 6);
+
+        let mut tries = 0;
+        let lasting = write_fingerprints(|| {
+            tries += 1;
+            async {
+                Err(StoreError::Invalid(
+                    "the fingerprints cannot be written as JSON",
+                ))
+            }
+        })
+        .await;
+        assert!(lasting.is_err());
+        assert_eq!(
+            tries, 1,
+            "a refusal that asking again cannot change is not asked again"
+        );
+
+        let refusal = fingerprints_refusal(&StoreError::Unavailable(
+            "the connection was ended".to_owned(),
+        ));
+        assert_eq!(refusal.code, ErrorCode::StorageDatabaseUnavailable);
+        assert!(
+            refusal.text().ends_with("(storage.database_unavailable)"),
+            "{}",
+            refusal.text()
+        );
+    }
 
     /// [C130(1)] The row of the node's own heartbeats is timed by the
     /// database: each accepted heartbeat counts at the time its answer
@@ -1819,6 +2111,52 @@ mod tests {
             cleaned_at: None,
             drain_deadline: None,
         }
+    }
+
+    /// [C136(2)] The reference is the active member that has been one
+    /// longest among those that record fingerprints: a member of a
+    /// release before the piece recorded none and is never the
+    /// reference, so a node with other keys is still compared with a
+    /// member of this piece.
+    #[test]
+    fn the_reference_is_the_oldest_active_member_that_records_fingerprints() {
+        let recorded = |id: &str, created_at: Millis, items: &[(&str, &str)]| {
+            let mut member = row(id, mark());
+            member.created_at = created_at;
+            member.fingerprints = items
+                .iter()
+                .map(|(item, value)| ((*item).to_owned(), (*value).to_owned()))
+                .collect();
+            member
+        };
+        let earlier = recorded("earlier", 1, &[]);
+        let first = recorded("first", 2, &[("data_dir", "a")]);
+        let second = recorded("second", 3, &[("data_dir", "b")]);
+        let joining = recorded("joining", 0, &[("data_dir", "c")]);
+        let mut joining = joining;
+        joining.state = MemberState::Joining;
+        let rows: Vec<(Member, Option<Beat>)> = [earlier, first.clone(), second, joining]
+            .into_iter()
+            .map(|member| (member, None))
+            .collect();
+        // The member of the release before the piece is older, and is
+        // not the reference; nor is a member that is still joining.
+        assert_eq!(
+            reference_of(&rows, None).map(|member| member.id.as_str()),
+            Some("first")
+        );
+        // The node itself is never its own reference.
+        let own = first.id.clone();
+        assert_eq!(
+            reference_of(&rows, Some(&own)).map(|member| member.id.as_str()),
+            Some("second")
+        );
+        // No member records fingerprints: there is nothing to compare
+        // with, and this node is the first.
+        let mut none = row("earlier", mark());
+        none.fingerprints.clear();
+        let rows = vec![(none, None)];
+        assert!(reference_of(&rows, None).is_none());
     }
 
     fn ended(mut member: Member, state: MemberState, why: EndedWhy, at: Millis) -> Member {

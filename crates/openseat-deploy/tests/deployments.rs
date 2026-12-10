@@ -1661,6 +1661,74 @@ async fn a_project_file_over_the_limit_fails_the_plan_without_naming_a_path() {
     assert!(!error.message.contains('/'), "{}", error.message);
 }
 
+/// [C135, L2] A note that an earlier version left beside its log is read
+/// at the next start, and removed with the end it gave. A failed
+/// deployment: the noted message and phase are in the result, and the row
+/// alone would give neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_left_beside_its_log_by_an_earlier_version_gives_its_message_and_phase() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    hub.fake.push_behaviour(Behaviour::ExitsAtStart { code: 1 });
+    hub.backend.hold_prepare(true);
+    let project = project("sales", "[access]\nvisibility = \"public\"\n");
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_PY)).await;
+    hub.until("the build to be held", || async {
+        hub.backend.prepares_begun() > 0
+    })
+    .await;
+    hub.deployer
+        .logs()
+        .open(begun.id)
+        .await
+        .unwrap()
+        .refuse_after(0);
+    hub.backend.hold_prepare(false);
+    let ended = hub.finish(begun.id).await;
+    assert_eq!(ended.state, DeploymentState::Failed, "{ended:?}");
+    let note = hub.deployer.logs().note_path(begun.id);
+    assert!(note.is_file(), "the task noted the end");
+    // The note as the earlier version would have left it: another message
+    // and another phase than the row has.
+    let mut text: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&note).unwrap()).unwrap();
+    let phase = if text["error"]["phase"] == "plan" {
+        "restore"
+    } else {
+        "plan"
+    };
+    text["error"]["phase"] = phase.into();
+    text["error"]["message"] = "the message that the task noted".into();
+    let old = hub.deployer.logs().old_note_path(begun.id);
+    assert_eq!(old.parent(), hub.deployer.logs().path(begun.id).parent());
+    std::fs::write(&old, serde_json::to_vec(&text).unwrap()).unwrap();
+    std::fs::remove_file(&note).unwrap();
+
+    let next = Hub::on(hub.host.clone(), config());
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![begun.id]);
+    let records = next.deployer.logs().read(begun.id, 0);
+    let Some(DeploymentLogEvent::Result(result)) = records.last().map(|record| &record.event)
+    else {
+        panic!("the log has no result: {records:?}");
+    };
+    let error = result.error.as_ref().expect("a failed result has an error");
+    assert_eq!(error.message, "the message that the task noted");
+    assert_eq!(
+        serde_json::to_value(error.phase).unwrap(),
+        serde_json::Value::from(phase)
+    );
+    let log = std::fs::read_to_string(next.deployer.logs().path(begun.id)).unwrap();
+    assert!(
+        log.lines().any(|line| line.contains("\"event\":\"phase\"")
+            && line.contains("\"failed\"")
+            && line.contains(phase)),
+        "the noted phase is written as failed: {log}"
+    );
+    assert!(!old.exists(), "the old note is removed");
+    assert!(!note.exists());
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![]);
+}
+
 /// [C132(1)] The task stored the end and the log did not take the result.
 /// The next start writes the result and no second event. A failure and a
 /// success are both that case; a deployment cut off before its task stored
@@ -1939,12 +2007,28 @@ async fn a_failed_read_after_a_conflict_does_not_let_the_losing_worker_publish_i
     );
 }
 
+/// Held by a test while it shortens the wait between rereads.
+static SHORT_REREAD_WAIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Puts the usual wait between rereads back when it is dropped.
+struct UsualRereadWait;
+
+impl Drop for UsualRereadWait {
+    fn drop(&mut self) {
+        openseat_deploy::set_end_reread_wait(None);
+    }
+}
+
 /// The worker of a deployment loses a conflict, and the row stays
 /// unreadable for every reread: the outcome is unknown, and the worker
 /// writes no end of its own. Another member had ended the row in `state`
 /// with `code`; the end the process writes is what the row says,
 /// late, once (C137(1)).
 async fn unknown_outcome_then_a_start(state: DeploymentState, code: ErrorCode, phase_failed: bool) {
+    // The short wait is the process's: the tests that set it take turns,
+    // and the usual wait is put back also when one of them fails.
+    let _turn = SHORT_REREAD_WAIT.lock().await;
+    let _usual = UsualRereadWait;
     openseat_deploy::set_end_reread_wait(Some(std::time::Duration::from_millis(1)));
     let hub = Hub::new().await;
     let (space, _first) = deployed(&hub, "sales").await;
@@ -1973,7 +2057,7 @@ async fn unknown_outcome_then_a_start(state: DeploymentState, code: ErrorCode, p
     hub.store.arm("deployment", 13);
     hub.backend.hold_prepare(false);
     hub.deployer.wait_deployment(id).await.unwrap();
-    openseat_deploy::set_end_reread_wait(None);
+    drop(_usual);
     assert_eq!(hub.store.fired("deployment"), fired + 13);
     // The worker's own end is not published; what its process writes is
     // the end the row has, late, once.

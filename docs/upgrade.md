@@ -655,6 +655,23 @@ deployment. A client of stage 4 or later reads a trigger, a state or a
 protection it does not know and shows it as `unknown`, or leaves the
 protection out.
 
+### Provider setting `fresh_sign_in` (dashboard D2a)
+
+No migration. One rule for which provider may be asked to sign a person in
+again: `fresh_sign_in = true` on an `oidc` or `saml` provider. It is off by
+default. Before this release, `openseat login --fresh`, `--admin` and the
+page for Posit Connect's tokens trusted every linked `oidc` or `saml`
+provider. After it, an account whose providers are not set, and that has
+no password and no host account, is told that it cannot grant `--admin` or
+`--fresh` in the browser. If your administrators sign in only at a
+provider, set `fresh_sign_in = true` on it before you upgrade, after you
+have tried that it signs a person in again when asked, or they will have to
+use `openseat login --password` with a local password. The page for Posit
+Connect's tokens now asks for the password again, or a sign-in again at a
+provider that is set, in place of a sign-in at most 15 minutes old. A plain
+`openseat login` now asks for the password again, or a browser session at
+most five minutes old.
+
 ## Moving to PostgreSQL
 
 An installation on SQLite moves to PostgreSQL with `openseat-hub db copy`

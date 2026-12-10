@@ -898,6 +898,7 @@ forward! {
         fn members_named(name: &str) -> StoreResult<Vec<(Member, Option<Beat>)>>;
         fn join_member(member: &NewMember, rule: &JoinRule) -> StoreResult<Joined>;
         fn join_member_ending(member: &NewMember, rule: &JoinRule) -> StoreResult<(Joined, Vec<EndedDeployment>)>;
+        fn record_member_fingerprints(id: &NodeId, fingerprints: &BTreeMap<String, String>) -> StoreResult<bool>;
         fn activate_member(id: &NodeId) -> StoreResult<MemberActivated>;
         fn unseen_members() -> StoreResult<Vec<Member>>;
         fn witness_member(joining: &NodeId, by: &NodeId) -> StoreResult<bool>;

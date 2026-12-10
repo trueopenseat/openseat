@@ -16,6 +16,7 @@ compile_error!(
 
 pub mod api;
 pub mod config;
+pub mod dashboard;
 pub mod domain;
 pub mod error;
 pub mod event;

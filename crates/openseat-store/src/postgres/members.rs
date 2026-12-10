@@ -223,6 +223,11 @@ const WITNESS: &str = "UPDATE nodes SET seen_by = $2
     WHERE id = $1 AND state = 'joining' AND seen_by IS NULL
       AND EXISTS (SELECT 1 FROM nodes w WHERE w.id = $2 AND w.state = 'active')";
 
+/// What a member says of its likeness, after its join: `$1` the member,
+/// `$2` the fingerprints as JSON.
+const RECORD_FINGERPRINTS: &str = "UPDATE nodes SET fingerprints = $2
+    WHERE id = $1 AND ended_at IS NULL";
+
 /// The heartbeat (kind R): `$1` the member, `$2` what it publishes. Every
 /// ending deletes the heartbeat's row under the member's lock, so a row
 /// that is there belongs to a member that is not ended; the member's row
@@ -818,6 +823,26 @@ impl MemberRepo for PgStore {
                 .execute(sql(WITNESS).bind(joining.as_str()).bind(by.as_str()))
                 .await?;
             Ok(End::Commit(seen == 1))
+        })
+    }
+
+    async fn record_member_fingerprints(
+        &self,
+        id: &NodeId,
+        fingerprints: &BTreeMap<String, String>,
+    ) -> StoreResult<bool> {
+        let fingerprints = serde_json::to_string(fingerprints)
+            .map_err(|_| StoreError::Invalid("the fingerprints cannot be written as JSON"))?;
+        with_retry!(self, "record_member_fingerprints", |tx| {
+            tx.guard_member_alone(id.as_str()).await?;
+            let written = tx
+                .execute(
+                    sql(RECORD_FINGERPRINTS)
+                        .bind(id.as_str())
+                        .bind(fingerprints.as_str()),
+                )
+                .await?;
+            Ok(End::Commit(written == 1))
         })
     }
 

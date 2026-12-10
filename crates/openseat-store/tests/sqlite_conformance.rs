@@ -197,6 +197,42 @@ async fn the_facts_of_the_safeguards_are_read_alike() {
     );
 }
 
+/// `check` reads an address from the file and makes no file: no `-wal` and
+/// no `-shm` appear beside a database that has none.
+#[tokio::test]
+async fn the_reader_of_an_address_for_check_makes_no_side_file() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("hub.db");
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    store.close().await;
+    drop(store);
+    for suffix in ["-wal", "-shm"] {
+        let mut side = path.as_os_str().to_owned();
+        side.push(suffix);
+        let _ = std::fs::remove_file(side);
+    }
+    let found = SqliteStore::read_address_kind(&path, "dash.test").await;
+    assert_eq!(found.unwrap(), None);
+    let names: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.ends_with("-wal") || n.ends_with("-shm")),
+        "{names:?}"
+    );
+    // Half of the side files is a database in use: not read.
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    std::fs::write(&wal, b"").unwrap();
+    assert!(matches!(
+        SqliteStore::read_address_kind(&path, "dash.test").await,
+        Err(StoreError::Unavailable(_))
+    ));
+}
+
 #[tokio::test]
 async fn a_second_process_is_refused() {
     let dir = TempDir::new().unwrap();
