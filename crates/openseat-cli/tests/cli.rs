@@ -91,6 +91,7 @@ fn change(id: ChangeId, kind: ChangeKind, state: ChangeState) -> Change {
         kind,
         state,
         error: None,
+        note: None,
         created_at: ts(),
         finished_at: None,
     }

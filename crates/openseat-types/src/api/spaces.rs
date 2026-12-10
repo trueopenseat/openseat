@@ -958,6 +958,7 @@ mod tests {
             kind: ChangeKind::Settings,
             state: ChangeState::Starting,
             error: None,
+            note: None,
             created_at: ts("2026-11-29T12:00:00Z"),
             finished_at: None,
         };
