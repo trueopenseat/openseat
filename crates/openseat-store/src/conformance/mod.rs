@@ -495,6 +495,11 @@ where
         &open().await,
     )
     .await;
+    boxed(
+        claims::a_build_replaces_the_tree_the_row_records_when_it_ends,
+        &open().await,
+    )
+    .await;
     boxed(claims::a_cache_has_one_claim, &open().await).await;
     boxed(claims::the_succession_moves_the_claims, &open().await).await;
     if expect.several_members {

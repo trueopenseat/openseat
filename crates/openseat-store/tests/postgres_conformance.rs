@@ -603,6 +603,8 @@ cases! {
         conformance::claims::a_build_is_claimed_by_one_member_at_a_time,
     claims_a_rebuild_leaves_an_old_tree_and_raises_wanted =>
         conformance::claims::a_rebuild_leaves_an_old_tree_and_raises_wanted,
+    claims_a_build_replaces_the_tree_the_row_records_when_it_ends =>
+        conformance::claims::a_build_replaces_the_tree_the_row_records_when_it_ends,
     claims_a_cache_has_one_claim => conformance::claims::a_cache_has_one_claim,
     claims_the_succession_moves_the_claims => conformance::claims::the_succession_moves_the_claims,
     claims_a_cleaned_member_lets_go_of_its_claims =>

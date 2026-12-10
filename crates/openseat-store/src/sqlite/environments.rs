@@ -319,10 +319,30 @@ impl EnvironmentRepo for SqliteStore {
         if ended == 0 {
             return Err(StoreError::Conflict);
         }
+        // The tree the row records now is the one this build replaces: read
+        // here, in the transaction, so that a tree another member
+        // recorded meanwhile is not lost (C145). The caller's name serves
+        // for a row that records none (the key of earlier releases).
+        let recorded = fetch_opt(
+            sqlx::query("SELECT tree FROM environment_claims WHERE environment_id = ?")
+                .bind(id.to_string()),
+            &mut *tx,
+            |row| get::<Option<String>>(row, "tree"),
+        )
+        .await?
+        .flatten();
+        let replaced = recorded.as_deref().or(replaced);
         execute(
             sqlx::query("UPDATE environment_claims SET tree = ? WHERE environment_id = ?")
                 .bind(tree)
                 .bind(id.to_string()),
+            &mut *tx,
+        )
+        .await?;
+        // A name that an earlier row of the same key left as old is the
+        // tree's own now: a number may be given again to a new row (C145).
+        execute(
+            sqlx::query("DELETE FROM old_trees WHERE name = ?").bind(tree),
             &mut *tx,
         )
         .await?;

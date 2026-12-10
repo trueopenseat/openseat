@@ -269,6 +269,158 @@ pub async fn a_rebuild_leaves_an_old_tree_and_raises_wanted<S: Store>(store: &S)
     assert_eq!(store.recorded_trees().await.unwrap(), vec!["4567.2"]);
 }
 
+/// The tree a build replaces is the one the row records when the claim
+/// ends, read by the store and not taken from the caller: a tree another
+/// member finished between the caller's read and its claim is not lost
+/// (C145). A name an earlier row of the same key left as old is forgotten
+/// when a tree of that name is recorded (C145).
+pub async fn a_build_replaces_the_tree_the_row_records_when_it_ends<S: Store>(store: &S) {
+    let env = environment("5678");
+    store.insert_environment(&env).await.unwrap();
+    let (a, b) = (NodeId::new(), NodeId::new());
+    let finish = async |member: &NodeId, number: i64, tree: &str, replaced: Option<&str>| {
+        store
+            .finish_environment_claim(
+                env.id,
+                &ClaimEnd {
+                    number,
+                    member,
+                    tree,
+                    replaced,
+                    size: None,
+                },
+                NOW + number,
+            )
+            .await
+            .unwrap();
+    };
+    let claim =
+        async |member: &NodeId| match store.claim_environment(env.id, member, NOW).await.unwrap() {
+            EnvironmentClaimed::Yes(number) => number,
+            other => panic!("not claimed: {other:?}"),
+        };
+    let one = claim(&a).await;
+    finish(&a, one, "5678.1", None).await;
+    // The member that will build next read the row when it recorded
+    // "5678.1"; another member rebuilds before its claim.
+    let two = claim(&b).await;
+    finish(&b, two, "5678.2", Some("5678.1")).await;
+    let three = claim(&a).await;
+    // The stale name is not what is replaced: the row's tree is.
+    finish(&a, three, "5678.3", Some("5678.1")).await;
+    let mut old: Vec<String> = store
+        .removable_old_trees(NOW + 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|tree| tree.name)
+        .collect();
+    old.sort();
+    assert_eq!(old, vec!["5678.1", "5678.2"]);
+    // A row that is not ready but records a tree: the tree is replaced
+    // when the caller names none.
+    let four = claim(&b).await;
+    assert!(
+        store
+            .release_environment_claim(env.id, four, &b, EnvironmentState::Failed, NOW)
+            .await
+            .unwrap()
+    );
+    let five = claim(&b).await;
+    finish(&b, five, "5678.5", None).await;
+    let mut old: Vec<String> = store
+        .removable_old_trees(NOW + 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|tree| tree.name)
+        .collect();
+    old.sort();
+    assert_eq!(old, vec!["5678.1", "5678.2", "5678.3"]);
+    // A number that comes again for a new row of the key: its name was
+    // old under the earlier row, and is the tree's own now.
+    let again = environment("9abc");
+    store.insert_environment(&again).await.unwrap();
+    let first = match store.claim_environment(again.id, &a, NOW).await.unwrap() {
+        EnvironmentClaimed::Yes(number) => number,
+        other => panic!("not claimed: {other:?}"),
+    };
+    store
+        .finish_environment_claim(
+            again.id,
+            &ClaimEnd {
+                number: first,
+                member: &a,
+                tree: "9abc.1",
+                replaced: None,
+                size: None,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let second = match store.claim_environment(again.id, &a, NOW).await.unwrap() {
+        EnvironmentClaimed::Yes(number) => number,
+        other => panic!("not claimed: {other:?}"),
+    };
+    store
+        .finish_environment_claim(
+            again.id,
+            &ClaimEnd {
+                number: second,
+                member: &a,
+                tree: "9abc.2",
+                replaced: Some("9abc.1"),
+                size: None,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .removable_old_trees(NOW + 100)
+            .await
+            .unwrap()
+            .iter()
+            .any(|tree| tree.name == "9abc.1")
+    );
+    // The row is deleted and a new row of the same key is claimed: its
+    // first tree has the old name again.
+    let revision = store.environment(again.id).await.unwrap().unwrap().revision;
+    store.delete_environment(again.id, revision).await.unwrap();
+    let new_row = environment("9abc");
+    store.insert_environment(&new_row).await.unwrap();
+    let first = match store.claim_environment(new_row.id, &a, NOW).await.unwrap() {
+        EnvironmentClaimed::Yes(number) => number,
+        other => panic!("not claimed: {other:?}"),
+    };
+    assert_eq!(first, 1, "the numbers of a new row start again");
+    store
+        .finish_environment_claim(
+            new_row.id,
+            &ClaimEnd {
+                number: first,
+                member: &a,
+                tree: "9abc.1",
+                replaced: None,
+                size: None,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !store
+            .removable_old_trees(NOW + 100)
+            .await
+            .unwrap()
+            .iter()
+            .any(|tree| tree.name == "9abc.1"),
+        "the tree the new row records is not an old tree"
+    );
+}
+
 /// A writable cache has one claim; the claim of a member is its own to
 /// let go (C97).
 pub async fn a_cache_has_one_claim<S: Store>(store: &S) {

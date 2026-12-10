@@ -1019,7 +1019,8 @@ pub trait EnvironmentRepo: Send + Sync {
     /// Claims the build of the environment for `member` (C97): in one
     /// transaction, under the environment row's lock, when no member
     /// holds the claim the caller gets the next number of the row, and
-    /// the environment is `building`. Otherwise the holder is answered.
+    /// the claim is the caller's. Otherwise the holder is answered. The
+    /// state of the row is not changed: the deployer sets `building`.
     /// [`StoreError::NotFound`] when the environment does not exist.
     fn claim_environment(
         &self,
@@ -1030,11 +1031,14 @@ pub trait EnvironmentRepo: Send + Sync {
 
     /// Ends the claim `end.number` of `end.member` with a finished tree named
     /// `end.tree`, in one transaction: the row records the name and is
-    /// `ready` with `size`, the claim is let go. `replaced` is the name
-    /// of the tree the new one replaces, if any: it becomes an old tree,
-    /// and the `wanted` number of every space that uses the environment
-    /// is raised, so that instances from the old tree are replaced
-    /// (C97). [`StoreError::Conflict`] when the claim is not the
+    /// `ready` with `size`, the claim is let go. The tree the row records
+    /// before this call is the one the new one replaces, read inside the
+    /// transaction (C145); `replaced` names it only for a row that
+    /// records none (the key of earlier releases). The replaced tree
+    /// becomes an old tree, and the `wanted` number of every space that
+    /// uses the environment is raised, so that instances from the old
+    /// tree are replaced (C97). An old tree of the new tree's own name,
+    /// left by an earlier row of the same key, is forgotten. [`StoreError::Conflict`] when the claim is not the
     /// caller's any more (the member was cleaned, or declared gone and
     /// its claim given to another): nothing is written then.
     fn finish_environment_claim(
@@ -1091,8 +1095,8 @@ pub trait EnvironmentRepo: Send + Sync {
 
     /// Claims a writable cache for `member`. The claim of a member that
     /// is gone stays until the janitor releases it after the wait: nothing
-    /// else releases it (C112(3)). The caller's claim is answered as its
-    /// own. Whether it was claimed, else who holds it.
+    /// else releases it (C112(3)). `Ok` when the claim was made; `Err`
+    /// with the claim that stands, also when it is the caller's own.
     fn claim_cache(
         &self,
         cache: &str,

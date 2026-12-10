@@ -36,6 +36,10 @@ const END_BUILD: &str = "DELETE FROM environment_builds
 
 const SET_TREE: &str = "UPDATE environment_claims SET tree = $2 WHERE environment_id = $1";
 
+const READ_TREE: &str = "SELECT tree FROM environment_claims WHERE environment_id = $1";
+
+const FORGET_OLD_OF_NAME: &str = "DELETE FROM old_trees WHERE name = $1";
+
 const MAKE_OLD: &str = "INSERT INTO old_trees (name, environment_id, became_old_at)
     VALUES ($1, $2, $3) ON CONFLICT (name) DO NOTHING";
 
@@ -325,8 +329,23 @@ impl EnvironmentRepo for PgStore {
             if ended == 0 {
                 return Ok(End::Rollback(Err(StoreError::Conflict)));
             }
+            // The tree the row records now is the one this build replaces:
+            // read in the transaction, under the row's lock, so that a
+            // tree another member recorded meanwhile is not lost (C145).
+            // The caller's name serves for a row that records none (the
+            // key of earlier releases).
+            let recorded: Option<Option<String>> = tx
+                .optional(sql(READ_TREE).bind(id.to_string()), |row| {
+                    get::<Option<String>, _>(row, "tree")
+                })
+                .await?;
+            let recorded = recorded.flatten();
+            let replaced = recorded.as_deref().or(replaced);
             tx.execute(sql(SET_TREE).bind(id.to_string()).bind(tree))
                 .await?;
+            // A name that an earlier row of the same key left as old is
+            // the tree's own now: a number may be given again to a new row.
+            tx.execute(sql(FORGET_OLD_OF_NAME).bind(tree)).await?;
             if let Some(replaced) = replaced.filter(|name| *name != tree) {
                 tx.execute(sql(MAKE_OLD).bind(replaced).bind(id.to_string()).bind(now))
                     .await?;
