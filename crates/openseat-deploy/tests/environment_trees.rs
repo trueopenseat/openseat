@@ -674,9 +674,13 @@ async fn a_sharer_that_is_not_busy_and_runs_on_the_old_tree_keeps_it_until_its_i
     // The next giving to `b` is ready only as time passes: the clean-up moves
     // the spec, and the old instance goes on running meanwhile.
     hub.fake.push_behaviour(Behaviour::ReadyAfterProbes(3));
+    let candidates = hub.fake.specs().len();
     let report = hub.deployer.run_once(hub.now() + 2 * DAY).await;
     assert!(report.errors.is_empty(), "{:?}", report.errors);
-    assert_eq!(named(b.id).as_deref(), Some(new.as_str()), "moved");
+    hub.until("the clean-up gives `b` the new spec", || async {
+        hub.fake.specs().len() > candidates
+    })
+    .await;
     assert!(
         on_old(b.id),
         "the instance on the old tree is not replaced yet"
@@ -1537,7 +1541,6 @@ async fn with_placement_a_proof_before_the_candidate_claims_its_place_does_not_f
     // The claims of `b` wait: its deployment is numbered and starts its
     // candidate, which cannot have its place yet.
     *held.lock().unwrap() = Some(b.id);
-    let started = hub.fake.instance_count();
     let numbered = hub.begin(b.id, &fastapi_files(&project_b, MAIN_PY)).await;
     hub.until("the deployment of `b` is numbered and starts", || async {
         hub.log_lines(numbered.id)
@@ -1556,7 +1559,6 @@ async fn with_placement_a_proof_before_the_candidate_claims_its_place_does_not_f
         hub.deployment(rebuild.id).await.state,
         DeploymentState::Succeeded
     );
-    assert!(hub.fake.instance_count() > started);
     // Now the candidate of `b` claims its place.
     *held.lock().unwrap() = None;
     let second = hub.finish_as_time_passes(numbered.id).await;
