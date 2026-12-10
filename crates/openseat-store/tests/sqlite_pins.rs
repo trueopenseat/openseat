@@ -58,7 +58,7 @@ const PINS: &[(&str, usize, &str)] = &[
     ("src/sqlite/providers.rs", 22, "ecf52883d7727f98258b6b235519f19f6220f7b49c6043dfcbf9ff1569457f1e"),
     ("src/sqlite/rebuilds.rs", 14, "6ffb25df7355577e59831b9fd9b069290046522ce9eb757045b62b7dd646b8e0"),
     ("src/sqlite/remains.rs", 13, "92bd483355888df33d91e7089136c10ae1300a62f5536e216845681e779f01cd"),
-    ("src/sqlite/runs.rs", 48, "fe54c8076b78ba4cb86665e2c6845ff865d3d35a91c5aa8d391e3021648e93e2"),
+    ("src/sqlite/runs.rs", 49, "0fef4dc91510e659e44945b4502ceda1220d35e533c37744a96268c56f1aba2b"),
     ("src/sqlite/safeguards.rs", 7, "19ea649fa60ed11ae8e2ec6ebbbf7a92d93af597b0ba23c79d06c9074ddee12b"),
     ("src/sqlite/saml.rs", 13, "665b7774bc36c47a7a0f9692f67cad5e435c506f74d1f34f2fedc5935df85e8d"),
     ("src/sqlite/schedules.rs", 14, "9179392e372bd9585eb4fd90b4f7b13817b58f0d7003cc9763c6d839f827cb5d"),

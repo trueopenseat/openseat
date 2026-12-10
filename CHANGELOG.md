@@ -11193,6 +11193,85 @@ instance on one node.
   `insert_version`, `delete_version` and `insert_address` do not raise
   the number. L6 and L7 have no test of their own.
 
+### Stage 5, piece 5.2d2, the fix round: what the review found (C141)
+
+- **A run has a deadline from its start, or is recorded as having none**
+  (C141(1)): a run is taken with no deadline recorded. The first one is
+  armed right after the unit starts, and only the backend's answer writes
+  `has_deadline` (a new store call, `set_run_deadline`, which changes
+  nothing else). The extension loop records it too after a successful
+  arm, and skips a backend that cannot arm. A Hub that dies before the
+  answer, or a helper that does not know the request, leaves a run that is
+  not started again, never one that runs twice.
+- **The capability is advertised after the helper said it can arm**: the
+  `systemd` backend asks the helper once at its start (a request for a
+  unit that cannot exist: `not found` means it can arm, an older protocol
+  means it cannot), and an older helper met later ends the capability.
+- **The helper** refuses a deadline for a unit that is not going; one rule
+  (`is_hub_unit`) decides which units are the Hub's; timer names do not
+  repeat in one instant.
+- **On podman** the deadline file is in the run's directory on the host,
+  which the container mounts read-only, so a run cannot write or remove
+  it; no directory is made for a run that is gone.
+- Docs: `docs/jobs.md` (what stops a run), `docs/cluster.md`,
+  `docs/security-review.md` and `packaging/README.md` (the helper's unit
+  file is unchanged).
+- Tests: the helper's two clocks with a ten-minute difference, a second
+  timer replacing the first, the refusals; the backend's capability;
+  `podman_fake` for the command and for the file; a conformance case of a
+  deadline; the store's call; four tests of the first arming in the runner.
+  Tests on a booted host are written and were not run on the machine of
+  this round.
+
+### Stage 5, piece 5.2d2, the second fix round (C151)
+
+- **Only an armed timer records a deadline.** `move_run_deadline` now
+  answers `Armed` or `NotGoing`. A unit that is not started yet or is
+  over (`systemd`), or a run directory that is not there (`podman`), is
+  `NotGoing` and records nothing, in the first arming and in every round.
+  Before, a round between the take and the start of the unit took that
+  answer for an arming, and a Hub that died then left a run that said it
+  had a deadline and had no timer, which another node could start again
+  beside it.
+- **The Podman deadline file is readable by the run** whatever the Hub's
+  file mask: the mode is set after the file is made, since the packaged
+  unit's mask of 077 cut it to 0600. Each write has a temporary name of
+  its own. The shim says once in its log when it cannot read the file.
+- **One deadline of a unit is armed at a time** in the helper, and a new
+  timer stops only the timers with a lower counter, so that two requests
+  at once leave one timer. The helper no longer stops the timer of
+  another unit whose name starts with this unit's.
+- **A run whose backend can no longer arm** a deadline is recorded as
+  having none again (`set_run_deadline` takes the value to write).
+- Docs: sentences of `packaging/README.md`, `docs/security-review.md`
+  (the timer's program runs outside the helper unit's settings; builds
+  are accepted by the helper), `docs/jobs.md` (kill after 10 s on
+  `systemd`, 5 s on `podman`; the Hub arms runs only) say what the code
+  does. `docs/cluster.md` names the lines of the plan for several nodes on
+  a real backend as not tested.
+
+### Stage 5, piece 5.2d2, the third fix round (C153)
+
+- **A Podman run of an earlier release gets no deadline.** Its shim does
+  not read the deadline file, so arming it was no proof that it would be
+  stopped. The Hub writes a note beside each run's socket directory when
+  it makes the run; without the note, `move_run_deadline` answers
+  `NotGoing` and nothing is recorded. No call to the engine is made. The
+  run is lost as `may_still_run` and not retried if its node goes (see
+  `docs/upgrade.md`).
+- **The shim reads the deadline file once before it starts the
+  command.** A run whose deadline passed while its container was made
+  does no work; it says so in its log and ends with the record of a
+  deadline.
+- **The helper's arming lock is per unit**, kept only while in use, and
+  every command of an arming has a limit of 20 seconds, after which the
+  child is killed and the request fails with the earlier timer standing.
+- `is_older_timer` takes digits only.
+- Docs: what a downgraded helper's old timers do; the Podman run of an
+  earlier release.
+- Tests: the first arming answered "not going" (`jobs.rs`), the note and
+  the shim's start check, two units arming at once, a hung command.
+
 ### Stage 5, piece 5.2c2, fix round (C144, C126, C131, C148 to C152)
 
 - **A change under way is left alone.** The poll of the Hub no longer

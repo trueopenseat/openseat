@@ -597,6 +597,28 @@ impl Backends {
         self.named.iter().find(|n| n.name == name)
     }
 
+    /// Whether the backend `name` stops a run at a deadline that the Hub
+    /// moves (C91). A backend this Hub does not have has none.
+    pub fn moves_deadline(&self, name: &str) -> bool {
+        self.get(name)
+            .is_some_and(|n| n.backend.capabilities().moving_deadline)
+    }
+
+    /// Moves one run's deadline on the backend `name` (C91). A backend
+    /// this Hub does not have is skipped.
+    pub async fn move_run_deadline(
+        &self,
+        name: &str,
+        run: &RunRef,
+        deadline: Duration,
+        grace: Duration,
+    ) -> Result<crate::backend::DeadlineSet> {
+        let Some(named) = self.get(name) else {
+            return Ok(crate::backend::DeadlineSet::NotGoing);
+        };
+        named.backend.move_run_deadline(run, deadline, grace).await
+    }
+
     pub fn default_name(&self) -> &str {
         &self.default
     }

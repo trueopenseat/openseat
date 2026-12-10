@@ -349,6 +349,37 @@ fn main() -> ExitCode {
             }
         };
     }
+    if args
+        .peek()
+        .is_some_and(|a| a == openseat_helper::run::DEADLINE_COMMAND)
+    {
+        args.next();
+        // The program of a deadline's timer: systemd runs it, as root. It
+        // makes the mark beside the run's result, and stops the unit.
+        let (Some(unit), Some(dir), None) = (args.next(), args.next(), args.next()) else {
+            eprintln!(
+                "openseat-helper: `deadline` takes the unit and the result directory, or -\n{USAGE}"
+            );
+            return ExitCode::from(2);
+        };
+        let unit = unit.to_string_lossy().into_owned();
+        if openseat_helper::deadline::unit_kind(&unit).is_none() {
+            eprintln!("openseat-helper: `{unit}` is not a unit of the Hub");
+            return ExitCode::from(2);
+        }
+        let dir = (dir != "-").then(|| std::path::PathBuf::from(dir));
+        return match openseat_helper::run::deadline_reached(
+            dir.as_deref(),
+            &unit,
+            &openseat_helper::deadline::stop_unit,
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(why) => {
+                eprintln!("openseat-helper: {why}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.peek().is_some_and(|a| a == "probe-inside") {
         args.next();
         let mut arguments: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();

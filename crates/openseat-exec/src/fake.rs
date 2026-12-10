@@ -163,6 +163,12 @@ pub enum Call {
     StopRun {
         run: RunId,
     },
+    /// `move_run_deadline` (C91).
+    MoveDeadline {
+        run: RunId,
+        deadline: Duration,
+        grace: Duration,
+    },
     FinishRun {
         run: RunId,
         keep_output: bool,
@@ -328,6 +334,11 @@ struct Inner {
     start_record_lasts: bool,
     /// `stop_run` waits, once it is recorded, while this is set.
     held_stops: bool,
+    /// `move_run_deadline` waits, once it is recorded, while this is set:
+    /// a helper that has not answered yet.
+    held_deadlines: bool,
+    /// `move_run_deadline` answers with this error: a helper that refuses.
+    failing_deadlines: Option<Error>,
     /// `prepare` waits while this is set, as a long build does.
     held_prepares: bool,
     /// What `prepare` does instead of its own answer, when set: for a test
@@ -484,6 +495,8 @@ impl FakeBackend {
                 started_as: Vec::new(),
                 start_record_lasts: false,
                 held_stops: false,
+                held_deadlines: false,
+                failing_deadlines: None,
                 held_prepares: false,
                 held_finishes: false,
                 failing_finishes: 0,
@@ -1254,6 +1267,19 @@ impl FakeBackend {
         self.lock().held_stops = hold;
     }
 
+    /// Holds every `move_run_deadline` once it is recorded in
+    /// [`FakeBackend::calls`], until released: a helper that has not
+    /// answered yet.
+    pub fn hold_deadlines(&self, hold: bool) {
+        self.lock().held_deadlines = hold;
+    }
+
+    /// `move_run_deadline` answers with this error from now on; `None`
+    /// ends it.
+    pub fn fail_deadlines(&self, error: Option<Error>) {
+        self.lock().failing_deadlines = error;
+    }
+
     /// Every `prepare` from now on is `with`'s, for example a real
     /// builder's with a runner of the test's; `None` ends it.
     pub fn prepare_with(&self, with: Option<PrepareWith>) {
@@ -1990,6 +2016,38 @@ impl Backend for FakeBackend {
     fn runtime_test(&self) -> bool {
         let inner = self.lock();
         inner.runtime_refusal.is_some() && inner.runtime_test
+    }
+
+    async fn move_run_deadline(
+        &self,
+        run: &RunRef,
+        deadline: Duration,
+        grace: Duration,
+    ) -> Result<crate::backend::DeadlineSet> {
+        use crate::backend::DeadlineSet;
+        self.lock().calls.push(Call::MoveDeadline {
+            run: run.run_id,
+            deadline,
+            grace,
+        });
+        while self.lock().held_deadlines {
+            tokio::task::yield_now().await;
+        }
+        if let Some(error) = self.lock().failing_deadlines.clone() {
+            return Err(error);
+        }
+        // As a real backend: a run that is not started yet, or is over,
+        // has nothing to hold a deadline (C151(1)).
+        let going = self
+            .lock()
+            .runs
+            .get(&run.run_id)
+            .is_some_and(|held| held.status == RunStatus::Running);
+        Ok(if going {
+            DeadlineSet::Armed
+        } else {
+            DeadlineSet::NotGoing
+        })
     }
 
     async fn stop_run(&self, run: &RunRef, _grace: Duration) -> Result<()> {

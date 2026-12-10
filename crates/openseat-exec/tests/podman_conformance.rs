@@ -860,6 +860,15 @@ async fn runs_on_the_real_podman() {
         ))
     })
     .await;
+    checked("RUN-DEADLINE", &mut failed, async {
+        runs::ends_a_run_at_its_moving_deadline(&backend, &harness).await;
+        Ok(
+            "a run ended `Deadline` when its moving deadline came, not at the one that was moved \
+             on, and a run that ended by itself kept its own end"
+                .to_owned(),
+        )
+    })
+    .await;
     checked("RUN-CANCEL", &mut failed, async {
         runs::stops_a_run(&backend, &harness).await;
         Ok("a stopped run reads as stopped, never as a success".to_owned())

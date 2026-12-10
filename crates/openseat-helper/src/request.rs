@@ -352,6 +352,9 @@ pub struct Helper {
     /// file system that does not have it; see
     /// [`Helper::without_noreplace_rename`].
     no_noreplace: std::sync::atomic::AtomicBool,
+    /// What arms a deadline's timer: the service manager's, unless a test
+    /// puts another.
+    timers: Box<dyn crate::deadline::TimerHost>,
 }
 
 type MoveHook = Arc<dyn Fn(MoveStep, &Helper) + Send + Sync>;
@@ -446,6 +449,13 @@ fn subject(operation: &Operation) -> Option<String> {
         | Operation::FinishRun { instance_id, .. }
         | Operation::RemoveRun { instance_id, .. } => run_unit(instance_id),
         Operation::ProbeShared { scratch } => format!("trial {scratch}"),
+        Operation::SetDeadline { unit, .. } => {
+            if is_hub_unit(unit) {
+                unit.clone()
+            } else {
+                format!("(not a unit of the Hub, {} bytes)", unit.len())
+            }
+        }
         Operation::List | Operation::Probe {} => return None,
     })
 }
@@ -489,7 +499,17 @@ impl Helper {
             move_hook: Mutex::new(None),
             settling_since: Mutex::new(HashMap::new()),
             no_noreplace: std::sync::atomic::AtomicBool::new(false),
+            timers: Box::new(crate::deadline::SystemdTimers),
         }
+    }
+
+    /// Arms deadlines with `timers`: for tests that have no service
+    /// manager.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_timers(mut self, timers: Box<dyn crate::deadline::TimerHost>) -> Self {
+        self.timers = timers;
+        self
     }
 
     /// From now on the no-replace rename answers "invalid" to this
@@ -696,7 +716,82 @@ impl Helper {
             Operation::HandOverSpace { space_id } => self.hand_over_space(*space_id, stop),
             Operation::TakeSpace { space_id } => self.take_space(*space_id, stop),
             Operation::ProbeShared { scratch } => self.probe_shared(scratch),
+            Operation::SetDeadline {
+                unit,
+                deadline_ms,
+                grace_ms,
+            } => self.set_deadline(unit, *deadline_ms, *grace_ms),
         }
+    }
+
+    /// Arms the moving deadline of a unit of the Hub (C91). The time is
+    /// on the clock that goes on in a suspension. This process reads
+    /// that clock itself. A deadline further ahead than the grace is
+    /// refused. The timer is armed by [`crate::deadline::arm_deadline`].
+    fn set_deadline(&self, unit: &str, deadline_ms: u64, grace_ms: u64) -> Done<Reply> {
+        let now_ms = u64::try_from(crate::deadline::boot_now().as_millis()).unwrap_or(u64::MAX);
+        let grace = Duration::from_millis(grace_ms);
+        if !crate::deadline::within_grace(deadline_ms, now_ms, grace) {
+            return Err(Refusal::invalid(
+                "the deadline is further ahead than the grace",
+            ));
+        }
+        // Only a unit of the Hub's own: an instance, a build or a run.
+        let kind = crate::deadline::unit_kind(unit).ok_or_else(|| {
+            Refusal::invalid("a deadline is set on a run, build or instance unit of the Hub")
+        })?;
+        // A timer is bound to a unit that goes: for one that is not going
+        // there is nothing to stop, and a timer made for it would be a
+        // stray one. This is also how a Hub asks whether the helper can
+        // arm at all: a helper that does, answers `not_found` for a unit
+        // that was never there; an earlier helper does not know the
+        // request.
+        match self.systemd.status(unit)? {
+            Some(record)
+                if matches!(
+                    record.info.state,
+                    openseat_types::helper_protocol::UnitState::Active
+                        | openseat_types::helper_protocol::UnitState::Activating
+                ) && !record.settling => {}
+            _ => {
+                return Err(Refusal::new(
+                    HelperErrorCode::NotFound,
+                    format!("`{unit}` is not going; there is nothing to set a deadline on"),
+                ));
+            }
+        }
+        let result_dir = match kind {
+            crate::deadline::UnitKind::Run(instance) => Some(
+                self.policy
+                    .run_dir
+                    .join(Self::run_relative(&instance))
+                    .join(openseat_types::paths::RUN_RESULT_DIR_NAME),
+            ),
+            _ => None,
+        };
+        // The program the timer starts is this helper, as it is for the
+        // run's own end: the launcher the units name.
+        let helper = self.policy.host.launcher.to_str().ok_or_else(|| {
+            Refusal::new(
+                HelperErrorCode::Failed,
+                "the helper's own path is not known",
+            )
+        })?;
+        let program = crate::deadline::deadline_program(
+            helper,
+            unit,
+            result_dir.as_deref().and_then(|dir| dir.to_str()),
+        );
+        let left = crate::deadline::time_left(deadline_ms, now_ms);
+        crate::deadline::arm_deadline(self.timers.as_ref(), unit, left, program).map_err(
+            |message| {
+                Refusal::new(
+                    HelperErrorCode::Failed,
+                    format!("the deadline of `{unit}` was not armed: {message}"),
+                )
+            },
+        )?;
+        Ok(Reply::Done)
     }
 
     /// The helper's lock: a mutex that serialises its own threads' work

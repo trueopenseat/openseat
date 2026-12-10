@@ -3570,6 +3570,7 @@ impl Backend for PodmanBackend {
         let mut caps = Capabilities::uniform(KIND, &Established::pending("not established yet"));
         caps.protections = state.protections.clone();
         caps.location = Location::Node;
+        caps.moving_deadline = true;
         caps.listen_modes = vec![ListenMode::Unix];
         caps.storage = Storage::Path;
         caps.output = Output::File;
@@ -3823,6 +3824,35 @@ impl Backend for PodmanBackend {
             self.forget_move_note(space).await?;
         }
         Ok(())
+    }
+
+    fn move_run_deadline(
+        &self,
+        run: &RunRef,
+        deadline: Duration,
+        grace: Duration,
+    ) -> impl Future<Output = Result<crate::backend::DeadlineSet>> + Send {
+        use crate::backend::DeadlineSet;
+        let _ = grace;
+        let dir = self.host.trees.run_h.join(run.instance_id.as_str());
+        async move {
+            // A run of an earlier release has a shim that does not read
+            // the file: nothing is armed, and the answer says so (C153(1)).
+            if !dir.join(runs::DEADLINE_NOTE).exists() {
+                return Ok(DeadlineSet::NotGoing);
+            }
+            let written =
+                tokio::task::spawn_blocking(move || runs::write_moving_deadline(&dir, deadline))
+                    .await
+                    .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+            match written {
+                Ok(()) => Ok(DeadlineSet::Armed),
+                // The run's directory is not there, yet or any more: no
+                // shim reads a file, and nothing was armed (C151(1)).
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DeadlineSet::NotGoing),
+                Err(e) => Err(io_error("cannot write the run's deadline", &e)),
+            }
+        }
     }
 
     async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
