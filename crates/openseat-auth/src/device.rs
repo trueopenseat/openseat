@@ -649,6 +649,64 @@ impl<S: Store + Clone + 'static> Auth<S> {
         }))
     }
 
+    /// What both ends of a sign-in again at a provider check, for a device
+    /// code and for a review: the provider can say when the person signed
+    /// in and the operator set `fresh_sign_in` on it (looked at again now,
+    /// it may have been turned off since), the provider signed the person
+    /// in just now, and it signed in the account that asked, who is the
+    /// one in the browser. Gives that account and the time of the sign-in.
+    /// `again_from` says where to start again in the refusals.
+    pub(crate) async fn checked_reauthentication(
+        &self,
+        provider: &External,
+        identity: &ExternalIdentity,
+        reauth: &Reauthentication,
+        signed_in: Option<User>,
+        again_from: &str,
+    ) -> Result<(User, Option<Millis>)> {
+        let refused = |why: &str| Error::new(ErrorCode::AuthForbidden, why.to_owned());
+        if !matches!(
+            provider.config.kind,
+            ProviderKind::Oidc | ProviderKind::Saml
+        ) {
+            return Err(refused(
+                "This provider cannot say when you signed in, so it cannot prove a recent \
+                 sign-in. Nothing was granted.",
+            ));
+        }
+        if !provider.config.fresh_sign_in {
+            return Err(refused(
+                "The operator has not set this provider to be asked to sign you in again \
+                 (`fresh_sign_in = true`). Nothing was granted. Deny the request, and sign \
+                 in from the CLI without `--admin` or `--fresh`.",
+            ));
+        }
+        let now = self.now();
+        if !crate::accounts::signed_in_just_now(identity.auth_time, now) {
+            return Err(refused(&format!(
+                "The provider did not sign you in again just now, so nothing was granted. \
+                 Start again from {again_from} and sign in at the provider when asked."
+            )));
+        }
+        // Within the last five minutes, and never later than now.
+        let signed_in_at = identity
+            .auth_time
+            .map(|seconds| seconds.saturating_mul(SECOND).min(now));
+        let Some(user) = signed_in.filter(|u| !u.disabled) else {
+            return Err(refused(
+                "You are not signed in. Sign in and try again.",
+            ));
+        };
+        let linked = self.linked_account(provider, identity).await?;
+        if user.id.to_string() != reauth.user || linked.map(|u| u.id) != Some(user.id) {
+            return Err(refused(
+                "You signed in at the provider as someone else than the account that is \
+                 approving. Nothing was granted.",
+            ));
+        }
+        Ok((user, signed_in_at))
+    }
+
     /// The end of a sign-in again at the provider: approves the device
     /// code if the provider says the person signed in within the last five
     /// minutes, as the account that asked. The token's sign-in is then the
@@ -667,47 +725,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
         client_addr: IpAddr,
     ) -> Result<Approved> {
         let refused = |why: &str| Error::new(ErrorCode::AuthForbidden, why.to_owned());
-        if !matches!(
-            provider.config.kind,
-            ProviderKind::Oidc | ProviderKind::Saml
-        ) {
-            return Err(refused(
-                "This provider cannot say when you signed in, so it cannot prove a recent \
-                 sign-in. Nothing was granted.",
-            ));
-        }
-        // The operator's setting is looked at again when the provider
-        // answers: it may have been turned off since the approval began.
-        if !provider.config.fresh_sign_in {
-            return Err(refused(
-                "The operator has not set this provider to be asked to sign you in again \
-                 (`fresh_sign_in = true`). Nothing was granted. Deny the request, and sign \
-                 in from the CLI without `--admin` or `--fresh`.",
-            ));
-        }
-        let now = self.now();
-        if !crate::accounts::signed_in_just_now(identity.auth_time, now) {
-            return Err(refused(
-                "The provider did not sign you in again just now, so nothing was granted. \
-                 Start again from the code page and sign in at the provider when asked.",
-            ));
-        }
-        // Within the last five minutes, and never later than now.
-        let signed_in_at = identity
-            .auth_time
-            .map(|seconds| seconds.saturating_mul(SECOND).min(now));
-        let Some(user) = signed_in.filter(|u| !u.disabled) else {
-            return Err(refused(
-                "You are not signed in. Sign in and type the code again.",
-            ));
-        };
-        let linked = self.linked_account(provider, identity).await?;
-        if user.id.to_string() != reauth.user || linked.map(|u| u.id) != Some(user.id) {
-            return Err(refused(
-                "You signed in at the provider as someone else than the account that is \
-                 approving. Nothing was granted.",
-            ));
-        }
+        let (user, signed_in_at) = self
+            .checked_reauthentication(provider, identity, reauth, signed_in, "the code page")
+            .await?;
         let gone = || {
             refused("This sign-in was decided already or has expired. Run `openseat login` again.")
         };

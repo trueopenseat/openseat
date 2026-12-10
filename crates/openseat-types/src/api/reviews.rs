@@ -3,8 +3,11 @@
 //! a page of the Hub's own, and made by the Hub as the person, by their
 //! session (`docs/designs/dashboard.md` section 5, DB-5).
 
+use super::access::AccessRule;
+use super::hub_socket::AttachedAs;
 use super::{Method, Route, Timestamp};
 use crate::id::SpaceName;
+use crate::project::Visibility;
 use crate::settings::SpaceSettings;
 use serde::{Deserialize, Serialize};
 
@@ -52,6 +55,57 @@ pub enum ReviewChange {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         force: bool,
     },
+    /// The space's access in the form the API takes it (`PUT
+    /// /spaces/{name}/access`): who may open it, and the whole rule list.
+    /// The review shows what changes, and is refused if the access is not
+    /// as it was when the review was prepared. Strong.
+    Access {
+        visibility: Visibility,
+        rules: Vec<AccessRule>,
+    },
+    /// The space's access to its own state over its Hub socket, on or off
+    /// (`PATCH /spaces/{name}` with `self_access`). Strong. Made in the one
+    /// update of the review's settings.
+    SelfAccess { enabled: bool },
+    /// An alias, or a custom domain (`domain: true`), added to the space.
+    /// Strong.
+    AddressAdd {
+        value: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        domain: bool,
+    },
+    /// An alias or domain taken off the space. Strong.
+    AddressRemove { value: String },
+    /// The address that names the space is the one given. Strong.
+    AddressPrimary { value: String },
+    /// An integration attached to the space, as `viewer`, `service` or
+    /// `owner` (for `owner`, with the state the owner saw). Strong.
+    IntegrationAttach {
+        integration: String,
+        #[serde(rename = "as")]
+        attached_as: AttachedAs,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<String>,
+    },
+    /// An integration detached. Strong.
+    IntegrationDetach { integration: String },
+    /// The owner approves the state of the integrations of the space that
+    /// jobs use their token for. Strong.
+    OwnerApprove { state: String },
+    /// The space deleted, with what it holds. The only change of its
+    /// review. Strong.
+    DeleteSpace {},
+}
+
+/// How much a review asks of the person (`dashboard.md`, §5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Strength {
+    /// Read the change; press the button.
+    Confirm,
+    /// The same, after the password (or a sign-in again at the provider,
+    /// for this review), and the name of the space typed.
+    Strong,
 }
 
 impl std::fmt::Debug for ReviewChange {
@@ -73,6 +127,47 @@ impl std::fmt::Debug for ReviewChange {
                 .field("name", name)
                 .field("force", force)
                 .finish(),
+            Self::Access { visibility, rules } => f
+                .debug_struct("Access")
+                .field("visibility", visibility)
+                .field("rules", rules)
+                .finish(),
+            Self::SelfAccess { enabled } => f
+                .debug_struct("SelfAccess")
+                .field("enabled", enabled)
+                .finish(),
+            Self::AddressAdd { value, domain } => f
+                .debug_struct("AddressAdd")
+                .field("value", value)
+                .field("domain", domain)
+                .finish(),
+            Self::AddressRemove { value } => f
+                .debug_struct("AddressRemove")
+                .field("value", value)
+                .finish(),
+            Self::AddressPrimary { value } => f
+                .debug_struct("AddressPrimary")
+                .field("value", value)
+                .finish(),
+            Self::IntegrationAttach {
+                integration,
+                attached_as,
+                state,
+            } => f
+                .debug_struct("IntegrationAttach")
+                .field("integration", integration)
+                .field("as", attached_as)
+                .field("state", state)
+                .finish(),
+            Self::IntegrationDetach { integration } => f
+                .debug_struct("IntegrationDetach")
+                .field("integration", integration)
+                .finish(),
+            Self::OwnerApprove { state } => f
+                .debug_struct("OwnerApprove")
+                .field("state", state)
+                .finish(),
+            Self::DeleteSpace {} => f.debug_struct("DeleteSpace").finish(),
         }
     }
 }
@@ -120,6 +215,8 @@ pub struct Review {
     pub expires_at: Timestamp,
     /// The page of the Hub the browser is sent to, on the Hub's own host.
     pub page: String,
+    /// What the person is asked: the strongest of its changes.
+    pub strength: Strength,
     /// The code of the error that ended a failed review.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
