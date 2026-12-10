@@ -423,6 +423,8 @@ schedule. `openseat-hub backup` does not include outputs.
 
 ### Fixed
 
+- The mail library `lettre` is 0.11.26, which mends five advisories
+  (RUSTSEC-2026-0665 to 0669) published against 0.11.25.
 - Streamlit and the R types did not start under the packaged Hub: it runs
   with `UMask=0077`, so the launch script it wrote into an environment could
   not be read by the instance's user. The mode is now set. Found by the long
