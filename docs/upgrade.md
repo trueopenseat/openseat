@@ -592,7 +592,12 @@ environment was built for the platform before is in the state
 `platform_changed`, and none of its instances is started, until it is
 deployed again. The new build is a new tree beside the old one (the tree is
 never replaced in its place), so what still runs from the old one is not
-disturbed; the old tree is removed by the clean-up once nothing uses it. An
+disturbed; the old tree is removed by the clean-up a day later, once nothing uses
+it: no entry, no run and no instance on the node of the clean-up that runs from
+the environment. A start of the Hub no longer puts right the notes of builds
+that an earlier release left under the key of an environment (`.building-<key>`,
+`.replaced-<key>`, `.removing-<key>`); stop such a Hub in good order, and let a
+build finish, before the upgrade. An
 administrator deploys them all again, with their
 settings, with one command:
 

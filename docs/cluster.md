@@ -549,13 +549,34 @@ first; a member that finds the claim held waits and does not look at the
 directory. The build writes into a tree no one else uses. A rebuild, or
 the repair of a tree that is not whole, is a new build under a new claim:
 a tree is never built again in its place, so the instances that run from
-the old tree go on. A tree that a rebuild replaced is an *old tree*; the
-holder of the lease `retention` removes it once no version that uses the
-environment has an entry of a member that is not ended, and no run is
-unfinished. The same holder removes a tree under the environments'
-directory that no row records, no claim is making and no old-tree row
-names, when it is a day old. A cache's claim is released only by the
-janitor, after the wait; nothing in this piece takes one.
+the old tree go on. The tree that a rebuild replaces is the one the row
+records when the build ends, read by the store in the same transaction
+that records the new tree. It is an *old tree*; the holder of the lease
+`retention` removes it a day later, once nothing runs from it: no version
+that uses the environment has an entry of a member that is not ended, no
+run of such a version is unfinished, and no instance on the node of the
+holder runs a version that uses the environment. The last condition is
+what holds the tree where the Hub keeps no entries (SQLite): a space that
+shares a rebuilt environment and was not deployed again goes on from the
+old tree for as long as its instance runs. An instance holds every old
+tree of its environment until it ends. The same holder removes a tree
+under the environments' directory that no row records, no claim is making
+and no old-tree row names, and the note of a build beside it, when it is a
+day old by the pass's clock. That day is its own and is not the grace of
+an unused bundle.
+
+**What a start touches.** A start heals no note and removes no tree under
+the environments' directory except the trees of the claims it lets go:
+those of the members whose work it takes (the member it succeeds, the
+ended members of its own name, and every ended member where the build
+admits one member). A build of a member that lives, and the build of an
+ended member of another name, are left as they are; the first is its
+builder's, the second is the janitor's, and a tree no one owns is removed
+by the pass above. A row that is `building` and that no claim holds is
+judged by the tree it records (`ready` again when that tree is whole);
+a row with no recorded tree is marked `failed` only where no ended member
+of another name may have made the build. A cache's claim is released only
+by the janitor, after the wait; no part of the Hub takes one yet.
 
 **Logs across nodes.** A file that one node writes is on the file
 server only once it is synced. On PostgreSQL each Hub therefore syncs,
