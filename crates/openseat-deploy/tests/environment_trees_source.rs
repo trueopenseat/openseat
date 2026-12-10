@@ -509,3 +509,29 @@ fn the_reading_finds_a_heal_and_a_wrapper_named_as_a_value() {
     );
     assert_eq!(violations(&value).len(), 1);
 }
+
+/// [C150(2)] A spec reads the minimum of its space before the tree it names:
+/// a proof between the two reads then leaves a spec that is stale and is
+/// given again, not an old tree with the new number, which no poll moves.
+#[test]
+fn a_spec_reads_the_minimum_of_its_space_before_the_tree() {
+    let files = sources();
+    let (_, text) = files
+        .iter()
+        .find(|(name, _)| name == "openseat-deploy/src/lib.rs")
+        .expect("the deployer's source");
+    let start = text.find("async fn spec_with(").expect("spec_with");
+    let body = &text[start..];
+    let wanted = body
+        .find("self.wanted_number(")
+        .expect("the minimum is read");
+    let tree = body
+        .find("served_tree_of(&environment)")
+        .expect("the tree is read");
+    assert!(wanted < tree, "the tree is read before the minimum");
+    assert!(
+        body[..wanted].matches("wanted_number(").count() == 1
+            && !body[wanted..].contains("spec.wanted = self.wanted_number"),
+        "the minimum is not read again after the spec is built"
+    );
+}

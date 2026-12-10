@@ -1,5 +1,6 @@
 //! `bundles`, `deployments`, `changes` and `versions`.
 
+use super::environments::LOCK_ENVIRONMENT;
 use super::spaces::LOCK_SPACE;
 use super::tx::End;
 use super::{
@@ -382,6 +383,12 @@ impl DeploymentRepo for PgStore {
         proves: &crate::model::Proves<'_>,
     ) -> StoreResult<Deployment> {
         with_retry!(self, "update_deployment_proving", |tx| {
+            // The environment's lock first, as the claims' methods take it:
+            // this call reads the claims row and decides on it. No other
+            // method holds a row of a deployment or a space and waits for
+            // this lock, so the order cannot meet another.
+            tx.guard_row(sql(LOCK_ENVIRONMENT).bind(proves.environment.to_string()))
+                .await?;
             let written = tx
                 .optional(
                     sql(
@@ -415,16 +422,19 @@ impl DeploymentRepo for PgStore {
             };
             if deployment.state == DeploymentState::Succeeded {
                 let environment = proves.environment.to_string();
-                let before: Option<Option<String>> = tx
+                let claim: Option<(Option<String>, Option<String>)> = tx
                     .optional(
-                        sql("SELECT proved_tree FROM environment_claims
+                        sql("SELECT tree, proved_tree FROM environment_claims
                              WHERE environment_id = $1 FOR UPDATE")
                         .bind(environment.clone()),
-                        |row| get::<Option<String>, _>(row, "proved_tree"),
+                        |row| Ok((get(row, "tree")?, get(row, "proved_tree")?)),
                     )
                     .await?;
-                let before = before.flatten();
-                if before.as_deref() != Some(proves.tree) {
+                // A proof never goes back: a deployment that ends after a
+                // newer tree was proved writes its end alone (C150(1)).
+                if let Some((current, proved)) = claim
+                    && proves.proves_now(current.as_deref(), proved.as_deref())
+                {
                     tx.execute(
                         sql("UPDATE environment_claims SET proved_tree = $2
                              WHERE environment_id = $1")
@@ -432,15 +442,36 @@ impl DeploymentRepo for PgStore {
                         .bind(proves.tree),
                     )
                     .await?;
-                    // Another proved tree is replaced: the other spaces that
-                    // use the environment follow it (C149).
-                    if before.is_some() {
+                    if let Some(before) = proved {
+                        // The tree that stops being the proved one counts
+                        // its grace from now, not from the rebuild that
+                        // made it old (C150(3)).
+                        if current.as_deref() != Some(before.as_str()) {
+                            tx.execute(
+                                sql("INSERT INTO old_trees (name, environment_id, became_old_at)
+                                     VALUES ($1, $2, $3)
+                                     ON CONFLICT (name) DO UPDATE
+                                     SET became_old_at = EXCLUDED.became_old_at")
+                                .bind(before)
+                                .bind(environment.clone())
+                                .bind(deployment.updated_at),
+                            )
+                            .await?;
+                        }
+                        // The other spaces that use the environment follow
+                        // the new tree; a space with a deployment under
+                        // way is not raised, its candidate was numbered
+                        // with the old minimum (C150(5)).
                         tx.execute(
                             sql("UPDATE space_placement
                                  SET wanted = wanted + 1, revision = revision + 1
                                  WHERE space_id <> $2
                                    AND space_id IN (SELECT space_id FROM versions
-                                                    WHERE environment_id = $1)")
+                                                    WHERE environment_id = $1)
+                                   AND NOT EXISTS (SELECT 1 FROM deployments d
+                                                   WHERE d.space_id = space_placement.space_id
+                                                     AND d.state NOT IN
+                                                         ('succeeded', 'failed', 'cancelled'))")
                             .bind(environment.clone())
                             .bind(deployment.space_id.to_string()),
                         )

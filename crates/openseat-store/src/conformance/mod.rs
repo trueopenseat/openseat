@@ -500,6 +500,12 @@ where
         &open().await,
     )
     .await;
+    boxed(claims::a_proof_never_goes_back, &open().await).await;
+    boxed(
+        claims::a_proof_raises_no_space_with_a_deployment_under_way,
+        &open().await,
+    )
+    .await;
     boxed(
         claims::a_build_replaces_the_tree_the_row_records_when_it_ends,
         &open().await,

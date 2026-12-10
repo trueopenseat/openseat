@@ -904,6 +904,30 @@ pub struct Proves<'a> {
     pub tree: &'a str,
 }
 
+impl Proves<'_> {
+    /// Whether the end of a deployment that ran from this tree proves it,
+    /// given the environment's current tree and its proved tree (C150(1)):
+    /// when it is the current tree, or its claim number is greater than
+    /// the proved one's. A proof never goes back, so a deployment that
+    /// ends late, out of order, writes its end alone. A name with no
+    /// claim number counts as 0.
+    pub fn proves_now(&self, current: Option<&str>, proved: Option<&str>) -> bool {
+        if proved == Some(self.tree) {
+            return false;
+        }
+        current.is_none_or(|current| current == self.tree)
+            || proved.is_none_or(|proved| claim_number_of(self.tree) > claim_number_of(proved))
+    }
+}
+
+/// The claim number in a tree's name (`<key>.<number>`); 0 for the bare
+/// key or a name that has none.
+pub fn claim_number_of(name: &str) -> i64 {
+    name.rsplit_once('.')
+        .and_then(|(_, number)| number.parse::<i64>().ok())
+        .unwrap_or(0)
+}
+
 /// A tree that a rebuild replaced (C97).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OldTree {

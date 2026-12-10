@@ -575,8 +575,25 @@ with a place of theirs gives the spec anew, built from the proved tree. If
 the deployment fails, nothing moves: the other spaces keep the tree they
 run from, which stays held, also after a restart of the Hub.
 
-Nothing gives a space its spec anew while the space has a deployment or
-a change under way, or a giving of this node in flight: the check and the
+A proof never goes back. The end of a deployment proves its tree only when
+that is the current tree of the environment or has a greater claim number
+than the proved one; the end of a deployment that ran from an older tree and
+comes after a newer proof is written alone and raises nothing. A succeeded
+end that is written late, after a crash, follows the same rule. The tree that
+stops being the proved one counts its day before removal from the moment of
+the proof, not from the rebuild that made it old; that day is longer than
+the period of the clean-up pass, because specs on other nodes may name the
+tree until that pass has moved them. The proof raises the `wanted` number of
+the other spaces that use the environment except one that has a deployment
+under way: its candidate was numbered with the old value, and that space is
+moved by the end of its own deployment and by the clean-up. A spec is built
+by reading the space's `wanted` number first and the tree after, so that a
+proof between the two reads leaves a spec that is stale and is given again.
+
+Nothing gives a space its spec anew while the space has a deployment of
+this node or a change under way, or a giving of this node in flight (a
+deployment on another node does not count: the space may need a place here
+while it lasts): the check and the
 giving are not split (the giving holds the space's gate until the spec is
 handed over), and it holds for the Hub's own answer to a stale placement
 as well. A giving that waits for its candidate is not superseded by the

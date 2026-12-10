@@ -420,15 +420,25 @@ impl DeploymentRepo for SqliteStore {
         let stored = stored.ok_or(StoreError::NotFound)?;
         if deployment.state == DeploymentState::Succeeded {
             let environment = proves.environment.to_string();
-            let before = fetch_opt(
-                sqlx::query("SELECT proved_tree FROM environment_claims WHERE environment_id = ?")
-                    .bind(&environment),
+            let claim = fetch_opt(
+                sqlx::query(
+                    "SELECT tree, proved_tree FROM environment_claims WHERE environment_id = ?",
+                )
+                .bind(&environment),
                 &mut *tx,
-                |row| get::<Option<String>>(row, "proved_tree"),
+                |row| {
+                    Ok((
+                        get::<Option<String>>(row, "tree")?,
+                        get::<Option<String>>(row, "proved_tree")?,
+                    ))
+                },
             )
-            .await?
-            .flatten();
-            if before.as_deref() != Some(proves.tree) {
+            .await?;
+            // A proof never goes back: a deployment that ends after a newer
+            // tree was proved writes its end alone (C150(1)).
+            if let Some((current, proved)) = claim
+                && proves.proves_now(current.as_deref(), proved.as_deref())
+            {
                 execute(
                     sqlx::query(
                         "UPDATE environment_claims SET proved_tree = ? WHERE environment_id = ?",
@@ -438,16 +448,39 @@ impl DeploymentRepo for SqliteStore {
                     &mut *tx,
                 )
                 .await?;
-                // Another proved tree is replaced: the other spaces that use
-                // the environment follow it (C149).
-                if before.is_some() {
+                if let Some(before) = proved {
+                    // The tree that stops being the proved one counts its
+                    // grace from now, not from the rebuild that made it old
+                    // (C150(3)).
+                    if current.as_deref() != Some(before.as_str()) {
+                        execute(
+                            sqlx::query(
+                                "INSERT INTO old_trees (name, environment_id, became_old_at)
+                                 VALUES (?, ?, ?)
+                                 ON CONFLICT (name) DO UPDATE
+                                 SET became_old_at = excluded.became_old_at",
+                            )
+                            .bind(before)
+                            .bind(&environment)
+                            .bind(deployment.updated_at),
+                            &mut *tx,
+                        )
+                        .await?;
+                    }
+                    // The other spaces that use the environment follow the
+                    // new tree; a space with a deployment under way is not
+                    // raised, its candidate was numbered with the old minimum
+                    // (C150(5)).
                     execute(
-                        sqlx::query(
+                        sqlx::query(&format!(
                             "UPDATE space_placement SET wanted = wanted + 1, revision = revision + 1
                              WHERE space_id <> ?
                                AND space_id IN (SELECT space_id FROM versions
-                                                WHERE environment_id = ?)",
-                        )
+                                                WHERE environment_id = ?)
+                               AND NOT EXISTS (SELECT 1 FROM deployments d
+                                               WHERE d.space_id = space_placement.space_id
+                                                 AND NOT d.{DEPLOYMENT_OVER})"
+                        ))
                         .bind(deployment.space_id.to_string())
                         .bind(&environment),
                         &mut *tx,

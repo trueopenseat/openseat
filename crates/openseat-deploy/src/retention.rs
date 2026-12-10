@@ -22,6 +22,16 @@ use std::time::{Duration, SystemTime};
 /// bundle that is not used does not change it (C145).
 const OLD_TREE_GRACE: Duration = Duration::from_secs(24 * 3600);
 
+/// How often the clean-up pass runs on each node, and with it
+/// `give_stale_specs`. The Hub calls `Deployer::run_once`
+/// this often.
+pub const CLEANUP_PERIOD: Duration = Duration::from_secs(60 * 60);
+
+// A tree that stopped being the proved one counts its grace from the proof;
+// specs on other nodes may name it until the clean-up pass there gives them
+// the new one, so the grace is longer than the period of that pass (C150(3)).
+const _: () = assert!(OLD_TREE_GRACE.as_secs() > CLEANUP_PERIOD.as_secs());
+
 /// What this node holds: the trees its specs and its instances name, and
 /// the environments of instances whose tree is not known.
 #[derive(Default)]
@@ -653,12 +663,17 @@ impl<S: Store + 'static> Deployer<S> {
         let Ok(held) = gate.try_lock_owned() else {
             return Ok(false);
         };
+        // Only what this node drives keeps the space from being given its
+        // spec: a deployment on another node does not (C150(4)). A space
+        // below its minimum after a node was lost gets its place during a
+        // deployment elsewhere.
+        let me = self.node_id();
         let busy = inner
             .store
             .list_unfinished_deployments()
             .await?
             .iter()
-            .any(|row| row.space_id == space);
+            .any(|row| row.space_id == space && row.node_id == me);
         if busy {
             return Ok(false);
         }

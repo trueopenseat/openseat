@@ -605,6 +605,9 @@ cases! {
         conformance::claims::a_rebuild_leaves_an_old_tree_and_raises_wanted,
     claims_a_proof_is_recorded_with_the_end_of_a_deployment =>
         conformance::claims::a_proof_is_recorded_with_the_end_of_a_deployment,
+    claims_a_proof_never_goes_back => conformance::claims::a_proof_never_goes_back,
+    claims_a_proof_raises_no_space_with_a_deployment_under_way =>
+        conformance::claims::a_proof_raises_no_space_with_a_deployment_under_way,
     claims_a_build_replaces_the_tree_the_row_records_when_it_ends =>
         conformance::claims::a_build_replaces_the_tree_the_row_records_when_it_ends,
     claims_a_cache_has_one_claim => conformance::claims::a_cache_has_one_claim,

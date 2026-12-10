@@ -49,6 +49,20 @@ See the status and the known limitations in the [README](./README.md).
   environment; the proof does, for the spaces other than the deploying one.
   A failed rebuild moves nothing, and the old tree survives the day after a
   restart.
+- A proof never goes back: the end of a deployment proves its tree only when
+  that is the environment's current tree or has a greater claim number than
+  the proved one, so two deployments that end out of order no longer move
+  every space to the older tree. A deployment whose succeeded end is written
+  late, after a crash, proves under the same rule. The tree that stops being
+  the proved one counts its day before removal from the proof, a day that is
+  longer than the period of the clean-up pass, since specs on other nodes
+  may name it until that pass. The proof raises no space that has a
+  deployment under way; that space is moved by the end of its own deployment
+  and by the clean-up. A spec reads its space's number before the tree it
+  names, so a proof in between leaves a spec that is given again. A space is
+  busy for a giving only by what its own node drives, so a deployment on
+  another node no longer keeps a space below its minimum from getting a
+  place.
 - Nothing gives a space its spec anew while it has a deployment or a change
   under way or a giving in flight, also for the Hub's answer to a stale
   placement, and the check is made under the space's gate. The clean-up

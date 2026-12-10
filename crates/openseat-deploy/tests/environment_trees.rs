@@ -409,6 +409,12 @@ fn built_for_another_platform(hub: &Hub, tree: &str) -> PathBuf {
 /// says (nothing drives it): the space is busy, and nothing gives it its
 /// spec anew while it lasts (C149(4)).
 async fn busy_with_a_deployment(hub: &Hub, space: &openseat_store::model::Space) -> Deployment {
+    let node = hub.deployer.config().node_id.clone();
+    busy_on_node(hub, space, &node).await
+}
+
+/// As [`busy_with_a_deployment`], of the node `node`.
+async fn busy_on_node(hub: &Hub, space: &openseat_store::model::Space, node: &str) -> Deployment {
     let version = hub.active_version(space.id).await;
     let row = Deployment {
         id: DeploymentId::new(),
@@ -425,7 +431,7 @@ async fn busy_with_a_deployment(hub: &Hub, space: &openseat_store::model::Space)
         fault: None,
         version_id: None,
         finished_at: None,
-        node_id: hub.deployer.config().node_id.clone(),
+        node_id: node.to_owned(),
         run_id: None,
         source: None,
         trigger: Default::default(),
@@ -502,13 +508,13 @@ async fn one_rebuilt_for_two(
 }
 
 /// [C145(2)] An old tree is held by what runs from it, whatever the
-/// database holds. On a Hub that keeps no placement entries (SQLite, and
-/// a Hub without a placement), a space that runs from the old tree (it was
-/// given its spec before the rebuild) holds it: the retention pass keeps
-/// the tree past the day while its instance runs, and removes it after
-/// the space was given its spec anew and the instance has ended.
+/// database holds. A space that runs from the old tree and has a deployment
+/// under way (a row that nothing drives, so that the clean-up leaves the
+/// space alone, C149(4)) holds it past the day; the tree goes after the
+/// deployment is over, the space was given its spec anew and its instance
+/// has ended. The space that is not busy is in the test below.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_old_tree_stays_while_an_instance_of_a_space_that_was_not_deployed_again_runs() {
+async fn an_old_tree_stays_while_a_space_with_a_deployment_under_way_runs_from_it() {
     let hub = Hub::new().await;
     let (old, new, a, b, old_spec) = one_rebuilt_for_two(&hub).await;
     let old_path = old.clone();
@@ -563,10 +569,13 @@ async fn an_old_tree_stays_while_an_instance_of_a_space_that_was_not_deployed_ag
 }
 
 /// [C147(2)] A space with no instance, which is the default (a minimum of
-/// 0), holds the tree its spec names. Its next start works from that tree;
-/// once the space is given its spec anew, the old tree goes.
+/// 0), holds the tree its spec names while it has a deployment under way
+/// (which keeps the clean-up from giving it its spec anew, C149(4)). Its
+/// next start works from that tree; once the deployment is over and the
+/// space is given its spec anew, the old tree goes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_idle_space_holds_the_tree_its_spec_names_and_its_next_start_works() {
+async fn an_idle_space_with_a_deployment_under_way_holds_the_tree_its_spec_names_and_its_next_start_works()
+ {
     let hub = Hub::new().await;
     let (old, new, a, b, old_spec) = one_rebuilt_for_two(&hub).await;
     let old_path = old.clone();
@@ -624,6 +633,76 @@ async fn an_idle_space_holds_the_tree_its_spec_names_and_its_next_start_works() 
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert!(!old.exists(), "the old tree goes once nothing names it");
     drop(a);
+}
+
+/// [C150(3)] A sharer that is idle (no deployment, no change) and has a
+/// running instance on the old tree is not busy: the clean-up moves its spec
+/// to the proved tree, and the old tree stays while that instance runs. Once
+/// the instance is replaced by one on the new tree, the next pass removes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sharer_that_is_not_busy_and_runs_on_the_old_tree_keeps_it_until_its_instance_is_replaced()
+ {
+    let hub = Hub::new().await;
+    let (old, dir, a, b) = sharing_pair(&hub).await;
+    assert_eq!(hub.instances(b.id, InstanceState::Ready).len(), 1);
+    // The candidate of `a` is ready; the first giving to `b` is refused, so
+    // `b` goes on with its instance on the old tree and a spec that names it.
+    hub.fake.push_behaviour(Behaviour::ReadyAfterProbes(0));
+    hub.fake.push_behaviour(Behaviour::ExitsAtStart { code: 1 });
+    let project_a = project("a", "");
+    let done = hub.deploy(a.id, &fastapi_files(&project_a, MAIN_PY)).await;
+    assert_eq!(done.state, DeploymentState::Succeeded);
+    let row = hub
+        .store
+        .environment(hub.active_version(a.id).await.environment_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let new = hub.tree(&row).await;
+    assert_ne!(new, old);
+    for _ in 0..40 {
+        hub.breathe().await;
+    }
+    let named = |space| hub.dispatcher.status(space).unwrap().environment_tree;
+    assert_eq!(named(b.id).as_deref(), Some(old.as_str()), "`b` is stale");
+    let on_old = |space| {
+        hub.instances(space, InstanceState::Ready)
+            .iter()
+            .any(|i| hub.spec_of(i).env_path == dir)
+    };
+    assert!(on_old(b.id), "an instance of `b` runs on the old tree");
+    // The next giving to `b` is ready only as time passes: the clean-up moves
+    // the spec, and the old instance goes on running meanwhile.
+    hub.fake.push_behaviour(Behaviour::ReadyAfterProbes(3));
+    let report = hub.deployer.run_once(hub.now() + 2 * DAY).await;
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(named(b.id).as_deref(), Some(new.as_str()), "moved");
+    assert!(
+        on_old(b.id),
+        "the instance on the old tree is not replaced yet"
+    );
+    assert!(
+        dir.join(RECORD_FILE).exists(),
+        "the old tree stays while an instance runs from it"
+    );
+    // The instance is replaced as time passes; the old tree goes after.
+    for _ in 0..4000 {
+        if !on_old(b.id) && hub.instances(b.id, InstanceState::Ready).len() == 1 {
+            break;
+        }
+        hub.clock.advance(Duration::from_secs(1));
+        hub.breathe().await;
+    }
+    assert!(!on_old(b.id), "the instance was replaced");
+    let report = hub.deployer.run_once(hub.now() + 2 * DAY).await;
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(!dir.exists(), "the old tree goes once nothing runs from it");
+    let ready = hub.instances(b.id, InstanceState::Ready);
+    assert_eq!(ready.len(), 1);
+    assert_eq!(
+        hub.spec_of(&ready[0]).env_path,
+        hub.layout.environment(&new)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -901,6 +980,114 @@ async fn a_space_whose_new_spec_was_refused_is_given_it_again_by_the_clean_up() 
     .await;
 }
 
+/// [C150(4)] A space is busy for a giving only by what this node drives. A
+/// deployment of the space on another node does not keep this node from
+/// giving the space its spec: a space below its minimum after a node was lost
+/// would otherwise get no place anywhere while a deployment lasts elsewhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_of_a_space_on_another_node_does_not_keep_this_node_from_giving_its_spec() {
+    let hub = Hub::new().await;
+    let (old, _dir, a, b) = sharing_pair(&hub).await;
+    // The candidate of `a` is ready; the giving to `b` is refused: `b`
+    // names the old tree.
+    hub.fake.push_behaviour(Behaviour::ReadyAfterProbes(0));
+    hub.fake.push_behaviour(Behaviour::ExitsAtStart { code: 1 });
+    let project_a = project("a", "");
+    let done = hub.deploy(a.id, &fastapi_files(&project_a, MAIN_PY)).await;
+    assert_eq!(done.state, DeploymentState::Succeeded);
+    let row = hub
+        .store
+        .environment(hub.active_version(a.id).await.environment_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let new = hub.tree(&row).await;
+    assert_ne!(new, old);
+    for _ in 0..40 {
+        hub.breathe().await;
+    }
+    let named = |space| hub.dispatcher.status(space).unwrap().environment_tree;
+    assert_eq!(named(b.id).as_deref(), Some(old.as_str()), "`b` is stale");
+    // A deployment of `b` is under way on another member.
+    join_member_as(&hub.store.inner, "elsewhere", "elsewhere", false).await;
+    let elsewhere = busy_on_node(&hub, &b, "elsewhere").await;
+    hub.until("`b` on the new tree in spite of it", || async {
+        hub.deployer.run_once(hub.now()).await;
+        named(b.id).as_deref() == Some(new.as_str())
+            && hub.instances(b.id, InstanceState::Ready).len() == 1
+    })
+    .await;
+    // The row is that of the other node: this node does not end it.
+    assert!(
+        !hub.deployment(elsewhere.id).await.state.is_terminal(),
+        "the deployment of the other node is not touched"
+    );
+}
+
+/// [C150(1)] A proof never goes back. `a` deploys from a tree that is not
+/// proved yet and starts slowly; `b` rebuilds meanwhile, succeeds, and its
+/// tree is proved. When `a` succeeds after it, its end is written, the
+/// proved tree stays the newer one, and the cluster does not go back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_that_ends_after_a_newer_tree_was_proved_does_not_move_the_proof_back() {
+    let hub = Hub::new().await;
+    let (old, _dir, a, b) = sharing_pair(&hub).await;
+    let (project_a, project_b) = (project("a", ""), project("b", ""));
+    let environment = hub.active_version(a.id).await.environment_id.unwrap();
+    let proved = || async {
+        hub.store
+            .environment_claim(environment)
+            .await
+            .unwrap()
+            .unwrap()
+            .proved
+    };
+    // `a` rebuilds: its tree is the next one, and its instance is ready only
+    // as time passes.
+    let started = hub.fake.specs().len();
+    hub.fake.push_behaviour(Behaviour::ReadyAfterProbes(3));
+    let slow = hub.begin(a.id, &fastapi_files(&project_a, MAIN_PY)).await;
+    hub.until("the candidate of `a`", || async {
+        hub.fake.specs().len() > started
+    })
+    .await;
+    let row = hub.store.environment(environment).await.unwrap().unwrap();
+    let second = hub.tree(&row).await;
+    assert_ne!(second, old);
+    assert_eq!(proved().await.as_deref(), Some(old.as_str()));
+    // `b` rebuilds again and succeeds before `a` has ended.
+    built_for_another_platform(&hub, &second);
+    hub.fake.push_behaviour(Behaviour::ReadyAfterProbes(0));
+    let fast = hub.deploy(b.id, &fastapi_files(&project_b, MAIN_PY)).await;
+    assert_eq!(fast.state, DeploymentState::Succeeded);
+    let third = hub.tree(&row).await;
+    assert_ne!(third, second);
+    assert_eq!(proved().await.as_deref(), Some(third.as_str()));
+    // `a` ends last.
+    let slow = hub.finish_as_time_passes(slow.id).await;
+    assert_eq!(slow.state, DeploymentState::Succeeded);
+    assert_eq!(
+        proved().await.as_deref(),
+        Some(third.as_str()),
+        "the older tree did not become the proved one"
+    );
+    for _ in 0..40 {
+        hub.breathe().await;
+    }
+    hub.until("every space on the proved tree", || async {
+        hub.deployer.run_once(hub.now()).await;
+        [a.id, b.id].iter().all(|space| {
+            hub.dispatcher
+                .status(*space)
+                .unwrap()
+                .environment_tree
+                .as_deref()
+                == Some(third.as_str())
+        })
+    })
+    .await;
+}
+
 /// Two spaces on one environment with `b` idle, and a rebuild by `a` whose
 /// new tree does not start: the deployment fails. The old tree and its
 /// directory, and the two spaces.
@@ -1092,6 +1279,8 @@ async fn an_outage_of_the_store_in_a_pass_moves_nothing_and_loses_nothing() {
 struct StorePort {
     store: Arc<TestStore>,
     node: openseat_types::id::NodeId,
+    /// The space whose claims of a place wait while it is set.
+    held: Arc<std::sync::Mutex<Option<openseat_types::id::SpaceId>>>,
 }
 
 impl openseat_types::ports::Placement for StorePort {
@@ -1108,6 +1297,9 @@ impl openseat_types::ports::Placement for StorePort {
         openseat_types::error::Result<openseat_types::ports::Claimed>,
     > {
         Box::pin(async move {
+            while *self.held.lock().unwrap() == Some(space) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             let claim = PlaceClaim {
                 node: self.node.clone(),
                 space,
@@ -1189,7 +1381,9 @@ impl openseat_types::ports::Placement for StorePort {
     }
 }
 
-/// One look at the spaces below their minimum, as the Hub's poll makes it:
+/// One look at the spaces below their minimum, as the Hub's poll makes it
+/// (a copy of `placement::poll_once` of the Hub, and the stale callback in
+/// its startup is copied in `placed_pair`; change them together):
 /// a node that has no spec of the space, or one built from another number,
 /// gets the spec again from the deployer.
 async fn poll(hub: &Hub) {
@@ -1215,14 +1409,17 @@ async fn placed_pair() -> Option<(
     PathBuf,
     openseat_store::model::Space,
     openseat_store::model::Space,
+    Arc<std::sync::Mutex<Option<openseat_types::id::SpaceId>>>,
 )> {
     let hub = Hub::new().await;
     if hub.postgres_only("a pair of spaces with the placement of a cluster") {
         return None;
     }
+    let held = Arc::new(std::sync::Mutex::new(None));
     let port = Arc::new(StorePort {
         store: Arc::clone(&hub.store),
         node: openseat_types::id::NodeId(hub.deployer.config().node_id.clone()),
+        held: Arc::clone(&held),
     });
     let deployer = hub.deployer.clone();
     hub.dispatcher.place_with(
@@ -1243,16 +1440,16 @@ async fn placed_pair() -> Option<(
         poll(&hub).await;
         hub.breathe().await;
     }
-    Some((hub, old, dir, a, b))
+    Some((hub, old, dir, a, b, held))
 }
 
-/// [C149(3), F1] On a database of a cluster, the end of a build raises
-/// nobody's `wanted` number: the placement of another space's node does not
-/// find its spec stale and does not give it again, so the deployment of
-/// that space that is under way is not cancelled.
+/// [C149(3), F1] On a database of a cluster, the end of a build does not
+/// raise the `wanted` number of a space that has a deployment under way
+/// (C150(5)): the placement of that space's node does not find its spec
+/// stale and does not give it again, so the deployment is not cancelled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn with_placement_a_rebuild_does_not_cancel_the_deployment_of_another_space() {
-    let Some((hub, _old, _dir, a, b)) = placed_pair().await else {
+    let Some((hub, _old, _dir, a, b, _held)) = placed_pair().await else {
         return;
     };
     let (project_a, project_b) = (project("a", ""), project("b", ""));
@@ -1295,7 +1492,7 @@ async fn with_placement_a_rebuild_does_not_cancel_the_deployment_of_another_spac
 /// finds nothing stale, so the space goes on from the proved tree.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn with_placement_a_failed_rebuild_does_not_move_a_sharer_to_the_new_tree() {
-    let Some((hub, old, _dir, a, b)) = placed_pair().await else {
+    let Some((hub, old, _dir, a, b, _held)) = placed_pair().await else {
         return;
     };
     let project_a = project("a", "");
@@ -1322,5 +1519,50 @@ async fn with_placement_a_failed_rebuild_does_not_move_a_sharer_to_the_new_tree(
             .as_deref(),
         Some(old.as_str()),
         "the sharer keeps the proved tree"
+    );
+}
+
+/// [C150(5)] The proof of a tree does not raise the minimum of a space that
+/// has a deployment under way. The deployment of `b` is numbered; the proof
+/// of the rebuild of `a` lands before the candidate of `b` claims its place;
+/// had it raised `b`, the claim would be refused as stale, no place would be
+/// given and the deployment would fail on readiness. It succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_placement_a_proof_before_the_candidate_claims_its_place_does_not_fail_the_deployment()
+{
+    let Some((hub, _old, _dir, a, b, held)) = placed_pair().await else {
+        return;
+    };
+    let (project_a, project_b) = (project("a", ""), project("b", ""));
+    // The claims of `b` wait: its deployment is numbered and starts its
+    // candidate, which cannot have its place yet.
+    *held.lock().unwrap() = Some(b.id);
+    let started = hub.fake.instance_count();
+    let numbered = hub.begin(b.id, &fastapi_files(&project_b, MAIN_PY)).await;
+    hub.until("the deployment of `b` is numbered and starts", || async {
+        hub.log_lines(numbered.id)
+            .iter()
+            .any(|line| line.contains("starting one instance of the new version"))
+    })
+    .await;
+    // The rebuild of `a` ends and proves its tree meanwhile.
+    let rebuild = hub.begin(a.id, &fastapi_files(&project_a, MAIN_PY)).await;
+    hub.until("the rebuild is over", || async {
+        poll(&hub).await;
+        hub.deployment(rebuild.id).await.state.is_terminal()
+    })
+    .await;
+    assert_eq!(
+        hub.deployment(rebuild.id).await.state,
+        DeploymentState::Succeeded
+    );
+    assert!(hub.fake.instance_count() > started);
+    // Now the candidate of `b` claims its place.
+    *held.lock().unwrap() = None;
+    let second = hub.finish_as_time_passes(numbered.id).await;
+    assert_eq!(
+        second.state,
+        DeploymentState::Succeeded,
+        "the proof did not make the claim of the candidate stale"
     );
 }

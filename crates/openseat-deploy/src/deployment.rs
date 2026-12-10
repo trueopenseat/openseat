@@ -3148,7 +3148,43 @@ impl<S: Store + 'static> Deployer<S> {
         last.fault = None;
         last.updated_at = self.now();
         last.finished_at = Some(last.updated_at);
-        match inner.store.update_deployment(&last, expected).await {
+        // The end proves the tree as the end of a live deployment does,
+        // under the same rule: the store proves it only when it is the
+        // current one or newer than the proved one (C150(6)). What the
+        // deployment ran from is not known after the crash; the tree its
+        // environment records now is the best answer, and the store does
+        // not let it go back.
+        let environment = match row.version_id {
+            Some(version) => match inner.store.version(version).await? {
+                Some(version) if version.plan.service().is_some() => version.environment_id,
+                _ => None,
+            },
+            None => None,
+        };
+        let proves = match environment {
+            Some(id) => match inner.store.environment(id).await? {
+                Some(environment) => Some((id, self.tree_of(&environment).await?)),
+                None => None,
+            },
+            None => None,
+        };
+        let written = match &proves {
+            Some((environment, tree)) => {
+                inner
+                    .store
+                    .update_deployment_proving(
+                        &last,
+                        expected,
+                        &openseat_store::model::Proves {
+                            environment: *environment,
+                            tree,
+                        },
+                    )
+                    .await
+            }
+            None => inner.store.update_deployment(&last, expected).await,
+        };
+        match written {
             Ok(_) => {}
             Err(StoreError::Conflict) => return Ok(false),
             Err(e) => return Err(e.into()),

@@ -295,7 +295,11 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("delete_bundle", Kind::R, Guard::None),
     ("lock_space", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     ("update_deployment", Kind::R, Guard::None),
-    ("update_deployment_proving", Kind::R, Guard::None),
+    (
+        "update_deployment_proving",
+        Kind::O,
+        Guard::First(environments::LOCK_ENVIRONMENT),
+    ),
     ("insert_change", Kind::R, Guard::None),
     ("update_change", Kind::R, Guard::None),
     ("insert_version", Kind::S, Guard::First(spaces::LOCK_SPACE)),

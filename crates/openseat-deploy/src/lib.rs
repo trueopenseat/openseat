@@ -688,6 +688,16 @@ impl<S: Store + 'static> Deployer<S> {
             .environment(environment_id)
             .await?
             .ok_or_else(gone)?;
+        // The minimum is read before the tree: a proof between the two
+        // reads then leaves a spec that has the old minimum and the new
+        // tree, which the next poll finds stale and gives again. The other
+        // order leaves an old tree with the new minimum, which no poll
+        // moves (C150(2)).
+        let wanted = if inner.numbering.load(std::sync::atomic::Ordering::SeqCst) {
+            Some(self.wanted_number(space.id).await?)
+        } else {
+            None
+        };
         let tree = if served {
             self.served_tree_of(&environment).await?
         } else {
@@ -720,8 +730,8 @@ impl<S: Store + 'static> Deployer<S> {
             image: version.image_id.clone(),
         };
         let mut spec = spec_builder::build(inputs, &inner.config, &inner.layout)?;
-        if inner.numbering.load(std::sync::atomic::Ordering::SeqCst) {
-            spec.wanted = self.wanted_number(space.id).await?;
+        if let Some(wanted) = wanted {
+            spec.wanted = wanted;
         }
         Ok(spec)
     }
