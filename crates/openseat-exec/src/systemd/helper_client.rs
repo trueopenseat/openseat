@@ -7,6 +7,7 @@ use super::protocol::{
     encode_frame,
 };
 use openseat_types::error::{Error, ErrorCode};
+use openseat_types::helper_protocol::MIN_DEADLINE_GRACE_MS;
 use openseat_types::helper_protocol::stop_wait;
 use openseat_types::id::{InstanceId, RunId, SpaceId};
 use openseat_types::spec::{RunFinished, RunStatus};
@@ -183,6 +184,31 @@ impl HelperClient {
             grace_ms,
         })
         .await
+    }
+
+    /// Asks whether the helper can arm a deadline at all: sends the
+    /// request for a unit of a run that was never there. A helper that
+    /// has the request says that there is no such unit going
+    /// (`not_found`), and arms nothing; a helper of an earlier release
+    /// answers in its own version ([`HelperError::OlderHelper`]) and is
+    /// `false`. Any other failure, the helper not answering among them,
+    /// says nothing about the helper and is the error (C141(1)).
+    pub async fn can_set_deadline(&self) -> std::result::Result<bool, HelperError> {
+        let unit = openseat_types::paths::run_unit(&InstanceId::new());
+        match self
+            .set_deadline(unit, 0, Duration::from_millis(MIN_DEADLINE_GRACE_MS))
+            .await
+        {
+            Err(HelperError::Refused {
+                code: HelperErrorCode::NotFound,
+                ..
+            }) => Ok(true),
+            Err(error) if error.is_unsupported_version() => Ok(false),
+            // It armed a timer for a unit that was not there: it knows
+            // the request, and it is not what this release's helper does.
+            Ok(_) => Ok(true),
+            Err(other) => Err(other),
+        }
     }
 
     async fn call_within(

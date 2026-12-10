@@ -7119,6 +7119,73 @@ fn binds(body: &Value) -> Vec<(String, bool)> {
         .collect()
 }
 
+/// [C91, C141(2)] The moving deadline of a run is a file in its Hub socket
+/// directory, the one directory of the run that the container sees
+/// read-only and that the workload cannot make or remove entries in: one
+/// line with the clock and the second, put in place whole and again by
+/// the next arming. Nothing of it is in the run's own directory, which the
+/// run writes. For a run whose directory is gone nothing is made: the run
+/// is over, and what is made for it would stay.
+#[tokio::test]
+async fn the_moving_deadline_of_a_run_is_a_file_beside_its_socket_which_the_run_cannot_change() {
+    use std::os::unix::fs::MetadataExt;
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let spec = run_spec(&place, &["/bin/sh", "-c", "echo hi"]);
+    let run = run_ref(&spec);
+    backend.start_run(spec.clone()).await.unwrap();
+    let id = &spec.instance_id;
+    let file = place.trees.run_h.join(id.as_str()).join("deadline");
+    assert!(!file.exists(), "no deadline is there before one is given");
+    let grace = Duration::from_secs(120);
+    backend
+        .move_run_deadline(&run, Duration::from_secs(4242), grace)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "boottime 4242\n");
+    assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o7777, 0o644);
+    // The next arming puts the new line in place and leaves no other file.
+    backend
+        .move_run_deadline(&run, Duration::from_secs(5000), grace)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "boottime 5000\n");
+    let names: Vec<_> = std::fs::read_dir(file.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names.iter().all(|n| n == "deadline" || n == "l"),
+        "only the log's socket and the deadline are there: {names:?}"
+    );
+    // Not in the directory the run writes.
+    assert!(
+        !place
+            .trees
+            .run_i
+            .join(id.as_str())
+            .join("deadline")
+            .exists()
+    );
+    // The file is in the directory the container is given read-only.
+    let body = instance_body(&place, &container_name(id));
+    let sockets = format!("{RUN_ROOT}/h/{id}");
+    assert!(binds(&body).contains(&(sockets.clone(), false)));
+    // A run that is over and removed is given nothing, and no directory
+    // is made for it.
+    let _ = ended_status(&backend, &run).await;
+    backend.remove_run(&run).await.unwrap();
+    assert!(!place.trees.run_h.join(id.as_str()).exists());
+    backend
+        .move_run_deadline(&run, Duration::from_secs(6000), grace)
+        .await
+        .unwrap();
+    assert!(!place.trees.run_h.join(id.as_str()).exists());
+}
+
 /// [4.3-H] A run's container: an instance's shape in every respect a
 /// probe covers (its id, network, capabilities and limits), its working
 /// copy and output as the space's own trees, its log through a socket in
@@ -7186,6 +7253,10 @@ async fn a_run_is_made_as_planned_succeeds_and_hands_over_its_output() {
             &format!("{run_dir}/exit"),
             "--deadline",
             "60",
+            // The moving deadline's file is in the Hub socket directory,
+            // which the run sees read-only (C141(2), L3).
+            "--deadline-file",
+            &format!("{sockets}/deadline"),
             "--watch",
             &watch_work,
             "--watch",

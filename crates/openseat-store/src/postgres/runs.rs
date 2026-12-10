@@ -634,6 +634,23 @@ impl RunRepo for PgStore {
         })
     }
 
+    async fn set_run_deadline(&self, run: RunId, node: &NodeId) -> StoreResult<bool> {
+        with_retry!(self, "set_run_deadline", |tx| {
+            // The flag only; the revision stays, as the run's own task
+            // writes the row by it. A run that has the flag is as it should
+            // be: the answer is the same.
+            let found = tx
+                .execute(
+                    sql("UPDATE runs SET has_deadline = true
+                         WHERE id = $1 AND node_id = $2 AND state = 'running'")
+                    .bind(run.to_string())
+                    .bind(node.as_str().to_owned()),
+                )
+                .await?;
+            Ok(End::Commit(found == 1))
+        })
+    }
+
     async fn move_run(&self, run: RunId, from: &NodeId, to: &NodeId) -> StoreResult<bool> {
         with_retry!(self, "move_run", |tx| {
             let moved = tx

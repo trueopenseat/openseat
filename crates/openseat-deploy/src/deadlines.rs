@@ -55,6 +55,8 @@ pub struct HeldRun {
     pub run_id: RunId,
     pub instance_id: InstanceId,
     pub backend: String,
+    /// Whether the run's row says that it has a deadline already.
+    pub has_deadline: bool,
 }
 
 /// What one round did.
@@ -132,10 +134,17 @@ impl<S: Store> Deployer<S> {
         let Some(backend) = space.backend else {
             return Ok(None);
         };
+        // A backend that does not stop a run at a deadline, or has not
+        // said that it can, is given none: the run has none, and its row
+        // says so (C141(1)).
+        if !self.inner.backends.moves_deadline(&backend) {
+            return Ok(None);
+        }
         Ok(Some(HeldRun {
             run_id: run.id,
             instance_id,
             backend,
+            has_deadline: run.has_deadline,
         }))
     }
 
@@ -146,22 +155,51 @@ impl<S: Store> Deployer<S> {
         me: &str,
         beat_sent: Duration,
         grace: Duration,
-    ) -> Result<Round, openseat_types::error::Error> {
+    ) -> Result<Round, openseat_types::error::Error>
+    where
+        S: 'static,
+    {
         let runs = self.runs_to_extend(me).await?;
         let deadline = deadline_at(beat_sent, grace);
         let backends = Arc::clone(&self.inner.backends);
+        let deployer = self.clone();
+        let holder = me.to_owned();
         let round = one_round(&runs, deadline, grace, |run, deadline, grace| {
             let backends = Arc::clone(&backends);
+            let deployer = deployer.clone();
+            let holder = holder.clone();
             let target = RunRef {
                 run_id: run.run_id,
                 instance_id: run.instance_id.clone(),
             };
             let name = run.backend.clone();
+            let had = run.has_deadline;
             async move {
-                backends
+                match backends
                     .move_run_deadline(&name, &target, deadline, grace)
                     .await
-                    .map_err(|e| e.to_string())
+                {
+                    Ok(()) => {
+                        // The first timer that was armed for the run is
+                        // the moment its row may say that it has a
+                        // deadline (C141(1)).
+                        if !had {
+                            deployer.record_deadline_of(target.run_id, &holder).await;
+                        }
+                        Ok(())
+                    }
+                    Err(error) => {
+                        // Said each round, so that a node whose deadlines
+                        // are refused is not silent (L2 of the review).
+                        tracing::warn!(
+                            run = %target.run_id,
+                            backend = %name,
+                            "the deadline of the run was not moved: {}",
+                            error.message
+                        );
+                        Err(error.to_string())
+                    }
+                }
             }
         })
         .await;
@@ -239,6 +277,7 @@ mod tests {
             run_id: RunId::new(),
             instance_id: InstanceId::new(),
             backend: "systemd".into(),
+            has_deadline: false,
         }];
         let round = one_round(
             &runs,

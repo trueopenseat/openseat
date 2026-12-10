@@ -3833,10 +3833,19 @@ impl Backend for PodmanBackend {
         grace: Duration,
     ) -> impl Future<Output = Result<()>> + Send {
         let _ = grace;
-        let instance = run.instance_id.clone();
+        let dir = self.host.trees.run_h.join(run.instance_id.as_str());
         async move {
-            runs::write_moving_deadline(&instance, deadline)
-                .map_err(|e| io_error("cannot write the run's deadline", &e))
+            let written =
+                tokio::task::spawn_blocking(move || runs::write_moving_deadline(&dir, deadline))
+                    .await
+                    .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+            match written {
+                Ok(()) => Ok(()),
+                // The run's directory is gone: it is over and removed, and
+                // needs no deadline.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(io_error("cannot write the run's deadline", &e)),
+            }
         }
     }
 

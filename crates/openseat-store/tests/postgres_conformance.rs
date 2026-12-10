@@ -400,6 +400,8 @@ cases! {
     schedules_a_firing_passes_the_gate => conformance::schedules::a_firing_passes_the_gate,
     runs_a_request_passes_the_gate => conformance::runs::a_request_passes_the_gate,
     runs_a_waiting_run_is_taken_once => conformance::runs::a_waiting_run_is_taken_once,
+    runs_a_run_s_deadline_is_recorded_by_its_holder_only =>
+        conformance::runs::a_run_s_deadline_is_recorded_by_its_holder_only,
     runs_a_run_is_ended_by_its_holder_only => conformance::runs::a_run_is_ended_by_its_holder_only,
     runs_a_run_is_changed_by_its_holder_only =>
         conformance::runs::a_run_is_changed_by_its_holder_only,
@@ -1649,6 +1651,7 @@ const WRITE_METHODS: &[&str] = &[
     "set_deployment_run",
     "request_run",
     "take_run",
+    "set_run_deadline",
     "update_run_as",
     "move_run",
     "insert_output",

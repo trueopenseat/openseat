@@ -87,6 +87,7 @@ pub async fn run_all<B: Backend>(backend: &B, harness: &Harness, prevented: &[Ho
     reports_the_exit_code_of_a_failure(backend, harness).await;
     ends_a_run_at_its_time_limit(backend, harness).await;
     stops_a_run(backend, harness).await;
+    ends_a_run_at_its_moving_deadline(backend, harness).await;
     refuses_an_output_with_a_link(backend, harness).await;
     for (hostile, found) in refuses_a_hostile_output(backend, harness, prevented).await {
         eprintln!("hostile output: {}: {found:?}", hostile.name());
@@ -297,6 +298,145 @@ pub async fn stops_a_run<B: Backend>(backend: &B, harness: &Harness) {
         .expect("stopping twice is fine");
     let finished = backend.finish_run(&run, false).await.unwrap();
     assert_eq!(finished.output, OutputTree::None);
+    backend.remove_run(&run).await.unwrap();
+}
+
+/// The clock that counts from boot, as the Hub counts a deadline on it.
+fn boot_now() -> Duration {
+    let at = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    Duration::new(
+        u64::try_from(at.tv_sec).unwrap_or(0),
+        u32::try_from(at.tv_nsec).unwrap_or(0),
+    )
+}
+
+/// The grace a Hub gives with a deadline: the smallest `cluster.run_grace`.
+const DEADLINE_GRACE: Duration = Duration::from_secs(120);
+
+/// The moving deadline of a run has one meaning on every kind (C79, C91,
+/// C101, C112). A kind that says it stops a run at a deadline
+/// (`moving_deadline`): a run whose deadline comes ends `Deadline`, within
+/// the stop's time of it; a deadline moved on before it comes is the new
+/// one, and the run goes on past the first; a run that ends by itself
+/// before its deadline keeps its own end. A kind that does not say so
+/// takes a deadline and does nothing with it: the run goes on, and the
+/// Hub, which asks nothing of such a kind, records it as having none.
+pub async fn ends_a_run_at_its_moving_deadline<B: Backend>(backend: &B, harness: &Harness) {
+    let moves = backend.capabilities().moving_deadline;
+    let ahead = |seconds: u64| boot_now() + Duration::from_secs(seconds);
+
+    // A run that goes on.
+    let run = backend
+        .start_run(harness.run_spec("echo started; sleep 300"))
+        .await
+        .unwrap();
+    backend
+        .move_run_deadline(&run, ahead(4), DEADLINE_GRACE)
+        .await
+        .expect("a deadline is taken");
+    let set_at = Instant::now();
+    if moves {
+        let status = wait_ended(backend, &run, LIMIT).await;
+        let took = set_at.elapsed();
+        assert!(
+            matches!(
+                status,
+                RunStatus::Ended {
+                    end: RunEnd::Deadline,
+                    ..
+                }
+            ),
+            "a run at its deadline ends `Deadline`, not {status:?}"
+        );
+        // Within the deadline's second, and the stop: the shim's grace of
+        // five seconds, or the unit's stop time, and what a look takes.
+        assert!(
+            took >= Duration::from_secs(2) && took <= Duration::from_secs(25),
+            "a deadline 4 s ahead ended the run after {took:?}"
+        );
+    } else {
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(
+            backend.run_status(&run).await.unwrap(),
+            RunStatus::Running,
+            "a kind that has no moving deadline does not stop a run at one"
+        );
+        backend
+            .stop_run(&run, Duration::from_secs(2))
+            .await
+            .unwrap();
+        wait_ended(backend, &run, LIMIT).await;
+    }
+    backend.finish_run(&run, false).await.unwrap();
+    backend.remove_run(&run).await.unwrap();
+
+    // A deadline moved on before it comes: the run is not stopped at the
+    // first, and is at the second.
+    let run = backend
+        .start_run(harness.run_spec("echo started; sleep 300"))
+        .await
+        .unwrap();
+    backend
+        .move_run_deadline(&run, ahead(4), DEADLINE_GRACE)
+        .await
+        .unwrap();
+    backend
+        .move_run_deadline(&run, ahead(20), DEADLINE_GRACE)
+        .await
+        .unwrap();
+    let moved_at = Instant::now();
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(
+        backend.run_status(&run).await.unwrap(),
+        RunStatus::Running,
+        "the run is not stopped at the deadline that was moved on"
+    );
+    if moves {
+        let status = wait_ended(backend, &run, LIMIT).await;
+        let took = moved_at.elapsed();
+        assert!(
+            matches!(
+                status,
+                RunStatus::Ended {
+                    end: RunEnd::Deadline,
+                    ..
+                }
+            ),
+            "{status:?}"
+        );
+        assert!(
+            took >= Duration::from_secs(16) && took <= Duration::from_secs(45),
+            "a deadline 20 s ahead ended the run after {took:?}"
+        );
+    } else {
+        backend
+            .stop_run(&run, Duration::from_secs(2))
+            .await
+            .unwrap();
+        wait_ended(backend, &run, LIMIT).await;
+    }
+    backend.finish_run(&run, false).await.unwrap();
+    backend.remove_run(&run).await.unwrap();
+
+    // A run that ends by itself before its deadline keeps its own end.
+    let run = backend
+        .start_run(harness.run_spec("echo done"))
+        .await
+        .unwrap();
+    backend
+        .move_run_deadline(&run, ahead(300), DEADLINE_GRACE)
+        .await
+        .unwrap();
+    let status = wait_ended(backend, &run, LIMIT).await;
+    assert_eq!(
+        status,
+        RunStatus::Ended {
+            end: RunEnd::Success,
+            exit_code: Some(0)
+        },
+        "a run that ended by itself is not a deadline's"
+    );
+    backend.finish_run(&run, false).await.unwrap();
     backend.remove_run(&run).await.unwrap();
 }
 

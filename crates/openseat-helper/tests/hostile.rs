@@ -10,6 +10,7 @@
 //!
 //! The tests run as root, like the helper: they change owners of files.
 
+use openseat_helper::deadline::{TimerHost, TimerPlan};
 use openseat_helper::files::Owner;
 use openseat_helper::host::Accounts;
 use openseat_helper::log::{Event, Log, Record};
@@ -176,8 +177,50 @@ impl Victim {
     }
 }
 
+/// The service manager's timers, as a record: what was asked to be armed
+/// and stopped, and when the timers' own clock says it is.
+#[derive(Default)]
+struct Timers {
+    armed: Mutex<Vec<TimerPlan>>,
+    stopped: Mutex<Vec<(String, String)>>,
+    now: Mutex<Duration>,
+    next: std::sync::atomic::AtomicU64,
+}
+
+struct SharedTimers(Arc<Timers>);
+
+impl TimerHost for SharedTimers {
+    fn timer_now(&self) -> Duration {
+        *self.0.now.lock().unwrap()
+    }
+    fn generation(&self, _service: &str) -> u64 {
+        self.0
+            .next
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+    fn start_timer(&self, plan: &TimerPlan) -> Result<(), String> {
+        self.0.armed.lock().unwrap().push(TimerPlan {
+            unit: plan.unit.clone(),
+            on_boot_secs: plan.on_boot_secs,
+            service: plan.service.clone(),
+            program: plan.program.clone(),
+        });
+        Ok(())
+    }
+    fn stop_earlier(&self, service: &str, keep: &str) -> Result<(), String> {
+        self.0
+            .stopped
+            .lock()
+            .unwrap()
+            .push((service.to_owned(), keep.to_owned()));
+        Ok(())
+    }
+}
+
 struct World {
     _dir: tempfile::TempDir,
+    timers: Arc<Timers>,
     data: PathBuf,
     run: PathBuf,
     victim: Victim,
@@ -314,6 +357,7 @@ impl World {
         let (log, records) = Log::memory();
         let script = Script::default();
         let probe_starts = Starts::default();
+        let timers = Arc::new(Timers::default());
         let helper = Helper::new(
             policy,
             Box::new(Shared(
@@ -322,8 +366,10 @@ impl World {
                 Arc::clone(&probe_starts),
             )),
             log,
-        );
+        )
+        .with_timers(Box::new(SharedTimers(Arc::clone(&timers))));
         Self {
+            timers,
             script,
             probe_starts,
             victim: Victim::new(dir.path()),
@@ -6850,4 +6896,151 @@ fn the_trial_as_root_is_refused_in_an_older_version_and_with_a_name_that_leads_o
     }
     assert!(!world.data.join("probes").exists(), "nothing was made");
     world.victim.assert_untouched();
+}
+
+fn going(world: &World, unit: &str, state: UnitState) {
+    world.systemd.insert(
+        UnitInfo {
+            unit: unit.to_owned(),
+            state,
+            exit_code: None,
+            signal: None,
+            oom_killed: false,
+        },
+        None,
+    );
+}
+
+fn now_ms() -> u64 {
+    u64::try_from(openseat_helper::deadline::boot_now().as_millis()).unwrap()
+}
+
+/// C91: the Hub gives a time on the clock that counts from boot; the
+/// helper reads that clock itself and arms the timer for what is left, on
+/// the timer's own clock. The two clocks are given ten minutes' difference
+/// here, and a deadline 30 s ahead is armed 30 s ahead of the timer's now.
+/// A helper that armed with the time it was given fails this.
+#[test]
+fn a_deadline_is_armed_for_what_is_left_on_the_timers_own_clock() {
+    let world = World::new();
+    let instance = InstanceId::new();
+    let unit = openseat_types::paths::run_unit(&instance);
+    going(&world, &unit, UnitState::Active);
+    *world.timers.now.lock().unwrap() = Duration::from_secs(10_000);
+    let deadline_ms = now_ms() + 30_000;
+    world.done(Operation::SetDeadline {
+        unit: unit.clone(),
+        deadline_ms,
+        grace_ms: 120_000,
+    });
+    let armed = world.timers.armed.lock().unwrap();
+    assert_eq!(armed.len(), 1);
+    // 30 s left on the boot clock, within the time the call took; rounded
+    // up to a whole second.
+    assert!(
+        (10_029..=10_031).contains(&armed[0].on_boot_secs),
+        "{}",
+        armed[0].on_boot_secs
+    );
+    assert_ne!(armed[0].on_boot_secs, deadline_ms / 1000);
+    assert_eq!(armed[0].service, unit);
+    // The program the timer starts makes the mark and stops the unit.
+    let program = &armed[0].program;
+    assert_eq!(program[1], "deadline");
+    assert_eq!(program[2], unit);
+    let result = world
+        .run
+        .join(format!("r/{instance}"))
+        .join(openseat_types::paths::RUN_RESULT_DIR_NAME);
+    assert_eq!(program[3], result.to_str().unwrap());
+}
+
+/// C101: the next arming leaves the timer made, and the earlier ones of
+/// the unit are stopped after it.
+#[test]
+fn a_second_deadline_of_a_unit_stops_the_earlier_timers() {
+    let world = World::new();
+    let unit = openseat_types::paths::run_unit(&InstanceId::new());
+    going(&world, &unit, UnitState::Active);
+    for _ in 0..2 {
+        world.done(Operation::SetDeadline {
+            unit: unit.clone(),
+            deadline_ms: now_ms() + 30_000,
+            grace_ms: 120_000,
+        });
+    }
+    let armed = world.timers.armed.lock().unwrap();
+    let stopped = world.timers.stopped.lock().unwrap();
+    assert_eq!(armed.len(), 2);
+    assert_ne!(armed[0].unit, armed[1].unit);
+    assert_eq!(
+        *stopped,
+        [
+            (unit.clone(), armed[0].unit.clone()),
+            (unit.clone(), armed[1].unit.clone())
+        ],
+        "after each arming the earlier timers are stopped, the new one kept"
+    );
+}
+
+/// The helper arms nothing for a deadline further away than the grace,
+/// for a unit that is not the Hub's or not a run, build or instance, or
+/// for a unit that is not going.
+#[test]
+fn a_deadline_is_refused_beyond_the_grace_for_a_foreign_unit_and_for_a_unit_not_going() {
+    let world = World::new();
+    let unit = openseat_types::paths::run_unit(&InstanceId::new());
+    going(&world, &unit, UnitState::Active);
+    world.refused(
+        Operation::SetDeadline {
+            unit: unit.clone(),
+            deadline_ms: now_ms() + 3_600_000,
+            grace_ms: 120_000,
+        },
+        Invalid,
+        "further ahead",
+    );
+    world.refused(
+        Operation::SetDeadline {
+            unit: unit.clone(),
+            deadline_ms: now_ms(),
+            grace_ms: 1_000,
+        },
+        Invalid,
+        "grace",
+    );
+    for name in [
+        "sshd.service",
+        "openseat-hub.service",
+        "openseat-r-x.service",
+        "",
+    ] {
+        going(&world, name, UnitState::Active);
+        world.refused(
+            Operation::SetDeadline {
+                unit: name.to_owned(),
+                deadline_ms: now_ms(),
+                grace_ms: 120_000,
+            },
+            Invalid,
+            "not a run",
+        );
+    }
+    // A unit of the right form that was never there, and one that ended:
+    // there is nothing to stop, and no timer is made for it.
+    let never = openseat_types::paths::run_unit(&InstanceId::new());
+    let ended = openseat_types::paths::run_unit(&InstanceId::new());
+    going(&world, &ended, UnitState::Exited);
+    for unit in [never, ended] {
+        world.refused(
+            Operation::SetDeadline {
+                unit,
+                deadline_ms: now_ms(),
+                grace_ms: 120_000,
+            },
+            NotFound,
+            "not going",
+        );
+    }
+    assert!(world.timers.armed.lock().unwrap().is_empty());
 }

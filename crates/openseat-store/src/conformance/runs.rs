@@ -1310,6 +1310,70 @@ pub async fn a_request_passes_the_gate<S: Store>(store: &S) {
     );
 }
 
+/// [C141(1)] A run is taken with no deadline, and its holder records that
+/// one is armed: only the member the row names, and only while it is
+/// `running`. The write changes nothing else of the row, its revision
+/// included, so that the task that carries the run goes on writing it.
+pub async fn a_run_s_deadline_is_recorded_by_its_holder_only<S: Store>(store: &S) {
+    let w = world(store).await;
+    let stored = taken(store, &w, "node-1").await;
+    assert!(!stored.has_deadline, "taken with no deadline armed");
+    // Another member does not record it.
+    assert!(
+        !store
+            .set_run_deadline(stored.id, &node("node-2"))
+            .await
+            .unwrap()
+    );
+    assert!(!store.run(stored.id).await.unwrap().unwrap().has_deadline);
+    // The holder does, and nothing but the flag changes.
+    assert!(
+        store
+            .set_run_deadline(stored.id, &node("node-1"))
+            .await
+            .unwrap()
+    );
+    let after = store.run(stored.id).await.unwrap().unwrap();
+    assert!(after.has_deadline);
+    assert_eq!(
+        Run {
+            has_deadline: false,
+            ..after.clone()
+        },
+        stored
+    );
+    // Again: the same answer, the same row.
+    assert!(
+        store
+            .set_run_deadline(stored.id, &node("node-1"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.run(stored.id).await.unwrap().unwrap(), after);
+    // The run's task writes it by the revision it knows, and keeps the flag.
+    let mut ended = stored.clone();
+    ended.state = RunState::Succeeded;
+    ended.finished_at = Some(T0 + 9);
+    let written = store
+        .update_run_as(&ended, RunState::Running, &node("node-1"))
+        .await
+        .unwrap();
+    assert!(written.has_deadline);
+    // A run that is over, or one that is not there, has none recorded.
+    assert!(
+        !store
+            .set_run_deadline(stored.id, &node("node-1"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .set_run_deadline(RunId::new(), &node("node-1"))
+            .await
+            .unwrap()
+    );
+}
+
 /// [5.2d1] A waiting run is taken once, by one member: the row then
 /// names the taker and says whether it has a deadline. No room at the
 /// space's limit or, unless runs overlap, beside a run of the same

@@ -83,21 +83,37 @@ use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// The name of the file the shim reads for the moving deadline.
+pub(crate) const DEADLINE_FILE: &str = "deadline";
+
 /// The file the shim reads for the moving deadline, on the clock that
-/// counts from boot (C91). The run's directory is mounted at the same
-/// path in the container. The new text is renamed into place, so a reader
-/// never sees a half-written line.
+/// counts from boot (C91): `deadline` in the run's Hub socket directory
+/// `dir`,
+/// which the container sees read-only and the workload cannot make or
+/// remove entries in. The run's own directory is writable by the run, and
+/// a workload that removed or replaced the file there would have no
+/// moving deadline while its row says it has one (L3 of the review). The
+/// new text is renamed into place, so a reader never sees a half-written
+/// line. A directory that is gone is not made again: the run is over, and
+/// what is made for it would stay (L5).
 pub(crate) fn write_moving_deadline(
-    instance: &openseat_types::id::InstanceId,
+    dir: &Path,
     deadline: std::time::Duration,
 ) -> std::io::Result<()> {
-    let path = std::path::PathBuf::from(format!("{RUN_ROOT}/i/{instance}/deadline"));
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_extension("tmp");
-    std::fs::write(&temporary, format!("boottime {}\n", deadline.as_secs()))?;
-    std::fs::rename(&temporary, &path)
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let temporary = dir.join(format!("{DEADLINE_FILE}.tmp"));
+    // Only the Hub's user can make a file here. One left by a Hub that
+    // stopped half-way is replaced; an exclusive create never follows a link.
+    let _ = std::fs::remove_file(&temporary);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&temporary)?;
+    file.write_all(format!("boottime {}\n", deadline.as_secs()).as_bytes())?;
+    drop(file);
+    std::fs::rename(&temporary, dir.join(DEADLINE_FILE))
 }
 
 /// The label of a run's container that holds its run id.
@@ -1026,7 +1042,7 @@ impl PodmanBackend {
             "--deadline".to_owned(),
             deadline.to_string(),
             "--deadline-file".to_owned(),
-            format!("{run}/deadline"),
+            format!("{sockets}/{DEADLINE_FILE}"),
         ]
         .into();
         // The run's trees, watched while it runs (C140(2)): the output by

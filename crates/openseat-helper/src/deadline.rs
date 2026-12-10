@@ -37,6 +37,28 @@ pub fn on_timer_clock(timer_now: Duration, time_left: Duration) -> u64 {
         .saturating_add(extra)
 }
 
+/// The last number [`next_generation`] gave in this process.
+static LAST_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A number for the next timer of a unit: the timer's clock in
+/// microseconds, and always more than the last one this process gave, so
+/// that two armings of one unit in the same instant still get two names.
+/// A name that was taken by an earlier timer would make `systemd-run`
+/// fail, and the earlier timer would stay (L1 of the review). Numbers of
+/// an earlier process are smaller: the clock does not go back.
+pub fn next_generation(now: Duration, last: &std::sync::atomic::AtomicU64) -> u64 {
+    use std::sync::atomic::Ordering;
+    let clock = u64::try_from(now.as_micros()).unwrap_or(u64::MAX);
+    let mut seen = last.load(Ordering::SeqCst);
+    loop {
+        let next = clock.max(seen.saturating_add(1));
+        match last.compare_exchange(seen, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return next,
+            Err(now) => seen = now,
+        }
+    }
+}
+
 /// The timer unit for one arming of `service`.
 pub fn timer_unit(service: &str, generation: u64) -> String {
     let stem = service.strip_suffix(".service").unwrap_or(service);
@@ -52,26 +74,24 @@ pub enum UnitKind {
     Instance,
 }
 
-/// The kind of unit `name` is, if it is one the Hub made: `openseat-r-`,
-/// `openseat-b-` or `openseat-i-`, an id of letters and digits, and
-/// `.service`. Nothing else may be given a deadline.
+/// The kind of unit `name` is, if it is one the Hub made. The rule of
+/// what a unit of the Hub is stays in one place, `is_hub_unit` of the
+/// protocol, which the request is checked with before it gets here: a
+/// name that one takes and this refuses would be a deadline that is
+/// never armed (L7 of the review). Nothing else may be given a deadline.
 pub fn unit_kind(name: &str) -> Option<UnitKind> {
-    let stem = name.strip_suffix(".service")?;
-    let (prefix, id) = [
-        ("openseat-r-", 'r'),
-        ("openseat-b-", 'b'),
-        ("openseat-i-", 'i'),
-    ]
-    .iter()
-    .find_map(|(prefix, kind)| Some((kind, stem.strip_prefix(prefix)?)))?;
-    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+    if !openseat_types::helper_protocol::is_hub_unit(name) {
         return None;
     }
-    match prefix {
-        'r' => Some(UnitKind::Run(id.parse().ok()?)),
-        'b' => Some(UnitKind::Build),
-        _ => Some(UnitKind::Instance),
+    let stem = name.strip_suffix(".service")?;
+    if let Some(id) = stem.strip_prefix("openseat-r-") {
+        return Some(UnitKind::Run(id.parse().ok()?));
     }
+    if stem.starts_with("openseat-b-") {
+        return Some(UnitKind::Build);
+    }
+    stem.starts_with("openseat-i-")
+        .then_some(UnitKind::Instance)
 }
 
 /// What the base asks systemd to run. The trial replaces the caller, not
@@ -130,7 +150,7 @@ pub fn systemd_run_args(plan: &TimerPlan) -> Vec<String> {
 }
 
 /// What [`arm_deadline`] needs from the service manager.
-pub trait TimerHost {
+pub trait TimerHost: Send + Sync {
     /// Now on the clock the base's timer counts on.
     fn timer_now(&self) -> Duration;
     /// A new number for this service's next timer.
@@ -168,13 +188,8 @@ impl TimerHost for SystemdTimers {
         monotonic_now()
     }
 
-    fn generation(&self, service: &str) -> u64 {
-        // The seconds on the timer's clock, so a second arming in the
-        // same second still gets a later name.
-        monotonic_now()
-            .as_secs()
-            .saturating_mul(1000)
-            .saturating_add(u64::from(service.len() as u16))
+    fn generation(&self, _service: &str) -> u64 {
+        next_generation(monotonic_now(), &LAST_GENERATION)
     }
 
     fn start_timer(&self, plan: &TimerPlan) -> Result<(), String> {
@@ -368,18 +383,15 @@ mod tests {
 
     #[test]
     fn only_a_unit_of_the_hub_is_given_a_deadline() {
+        use openseat_types::id::{BuildId, InstanceId};
+        use openseat_types::paths::{build_unit, instance_unit, run_unit};
+        let id = InstanceId::new();
+        assert_eq!(unit_kind(&run_unit(&id)), Some(UnitKind::Run(id.clone())));
         assert_eq!(
-            unit_kind("openseat-r-abcdefghijkl.service"),
-            Some(UnitKind::Run("abcdefghijkl".parse().unwrap()))
-        );
-        assert_eq!(
-            unit_kind("openseat-b-abcdefghijkl.service"),
+            unit_kind(&build_unit(BuildId::new())),
             Some(UnitKind::Build)
         );
-        assert_eq!(
-            unit_kind("openseat-i-abcdefghijkl.service"),
-            Some(UnitKind::Instance)
-        );
+        assert_eq!(unit_kind(&instance_unit(&id)), Some(UnitKind::Instance));
         for refused in [
             "sshd.service",
             "openseat-r-.service",
@@ -390,6 +402,56 @@ mod tests {
             "",
         ] {
             assert_eq!(unit_kind(refused), None, "{refused:?}");
+        }
+    }
+
+    /// L1: two armings of one unit in the same instant get two names; the
+    /// second timer is not refused for the name of the first.
+    #[test]
+    fn two_armings_in_the_same_instant_get_two_timer_names() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let last = AtomicU64::new(0);
+        let at = Duration::from_secs(1_000);
+        let first = next_generation(at, &last);
+        let second = next_generation(at, &last);
+        let third = next_generation(at, &last);
+        assert!(first < second && second < third, "{first} {second} {third}");
+        assert_ne!(
+            timer_unit("openseat-r-1.service", first),
+            timer_unit("openseat-r-1.service", second)
+        );
+        // A later clock is the number: it follows the clock where it can.
+        let later = next_generation(Duration::from_secs(2_000), &last);
+        assert_eq!(later, 2_000_000_000);
+        assert_eq!(last.load(Ordering::SeqCst), later);
+    }
+
+    /// L7: the helper's rule and the protocol's rule of what a unit of the
+    /// Hub is are one: every name the protocol takes has a kind, and no
+    /// name it refuses has one.
+    #[test]
+    fn the_helper_and_the_protocol_agree_on_what_a_unit_of_the_hub_is() {
+        use openseat_types::helper_protocol::is_hub_unit;
+        use openseat_types::id::{BuildId, InstanceId};
+        use openseat_types::paths::{build_unit, instance_unit, run_unit};
+        let ids = InstanceId::new();
+        for taken in [
+            run_unit(&ids),
+            instance_unit(&ids),
+            build_unit(BuildId::new()),
+        ] {
+            assert!(is_hub_unit(&taken), "{taken}");
+            assert!(unit_kind(&taken).is_some(), "{taken}");
+        }
+        for name in [
+            "openseat-r-abcdefghijkl.service",
+            "openseat-i-ABCDEFGHIJKL.service",
+            "openseat-b-0.service",
+            "openseat-i-.service",
+            "openseat-r-abcdefghijkl-.service",
+            "dl-openseat-r-1-7.timer",
+        ] {
+            assert_eq!(is_hub_unit(name), unit_kind(name).is_some(), "{name}");
         }
     }
 }

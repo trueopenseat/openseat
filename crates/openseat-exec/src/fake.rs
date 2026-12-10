@@ -333,6 +333,11 @@ struct Inner {
     start_record_lasts: bool,
     /// `stop_run` waits, once it is recorded, while this is set.
     held_stops: bool,
+    /// `move_run_deadline` waits, once it is recorded, while this is set:
+    /// a helper that has not answered yet.
+    held_deadlines: bool,
+    /// `move_run_deadline` answers with this error: a helper that refuses.
+    failing_deadlines: Option<Error>,
     /// `prepare` waits while this is set, as a long build does.
     held_prepares: bool,
     /// What `prepare` does instead of its own answer, when set: for a test
@@ -488,6 +493,8 @@ impl FakeBackend {
                 started_as: Vec::new(),
                 start_record_lasts: false,
                 held_stops: false,
+                held_deadlines: false,
+                failing_deadlines: None,
                 held_prepares: false,
                 held_finishes: false,
                 failing_finishes: 0,
@@ -1258,6 +1265,19 @@ impl FakeBackend {
         self.lock().held_stops = hold;
     }
 
+    /// Holds every `move_run_deadline` once it is recorded in
+    /// [`FakeBackend::calls`], until released: a helper that has not
+    /// answered yet.
+    pub fn hold_deadlines(&self, hold: bool) {
+        self.lock().held_deadlines = hold;
+    }
+
+    /// `move_run_deadline` answers with this error from now on; `None`
+    /// ends it.
+    pub fn fail_deadlines(&self, error: Option<Error>) {
+        self.lock().failing_deadlines = error;
+    }
+
     /// Every `prepare` from now on is `with`'s, for example a real
     /// builder's with a runner of the test's; `None` ends it.
     pub fn prepare_with(&self, with: Option<PrepareWith>) {
@@ -2004,7 +2024,13 @@ impl Backend for FakeBackend {
             deadline,
             grace,
         });
-        Ok(())
+        while self.lock().held_deadlines {
+            tokio::task::yield_now().await;
+        }
+        match self.lock().failing_deadlines.clone() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     async fn stop_run(&self, run: &RunRef, _grace: Duration) -> Result<()> {

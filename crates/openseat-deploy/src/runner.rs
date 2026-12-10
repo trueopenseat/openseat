@@ -2736,20 +2736,17 @@ impl<S: Store + 'static> Deployer<S> {
                 next.instance_id = Some(InstanceId::new());
                 next.time_limit = Some(millis(context.settings.run_timeout.as_std()));
                 let gate = take_gate(&run, context.settings.concurrency, limits.per_space);
-                // A run has a deadline where the loop that moves it runs
-                // (PostgreSQL) and its backend stops at one (C79). The
-                // row says so, and a run without one is never retried by
-                // itself after its node is gone.
-                let deadline = inner.deadlines.get().is_some()
-                    && backend_of(&context.version)
-                        .is_ok_and(|name| inner.backends.moves_deadline(name));
-                let mut answer = inner.store.take_run(&next, &me, gate, deadline).await;
+                // A run is taken with no deadline. The row says that it has
+                // one only after a timer was armed for it and the backend
+                // answered (C141(1)): the janitor reads the flag as proof
+                // that the run was stopped, and starts it again.
+                let mut answer = inner.store.take_run(&next, &me, gate, false).await;
                 if answer.is_err() {
                     // The take may have been made and its answer lost
                     // (C41). Asked again as it was, the store answers a
                     // take that was made with the stored row (C129(3)):
                     // else the run were going with no task to carry it.
-                    answer = inner.store.take_run(&next, &me, gate, deadline).await;
+                    answer = inner.store.take_run(&next, &me, gate, false).await;
                 }
                 let taken = match answer {
                     Ok(Taken::Yes(stored)) => Ok(stored),
@@ -3704,16 +3701,18 @@ impl<S: Store + 'static> Deployer<S> {
         }
     }
 
-    /// Gives a run that has a deadline its first one as soon as its unit
-    /// is started, so that it does not go until the next round of the
-    /// loop with none (C79). Before the first heartbeat there is nothing
-    /// to count from: the loop gives it one then. A failure is logged;
-    /// the next round tries again.
+    /// Gives a run its first deadline as soon as its unit is started, and
+    /// only then records that it has one (C141(1)). Before the first
+    /// heartbeat there is nothing to count from; a backend that does not
+    /// stop a run at a deadline, or has not said that it can, has none
+    /// to give. In both cases the row says that the run has none, and
+    /// the loop gives it one at its next round, if it can then. A failure
+    /// is logged.
     async fn arm_first_deadline(&self, run: &Run, name: &str) {
         let inner = &self.inner;
         let (Some(source), true, Some(instance_id)) = (
             inner.deadlines.get(),
-            run.has_deadline,
+            inner.backends.moves_deadline(name),
             run.instance_id.clone(),
         ) else {
             return;
@@ -3734,6 +3733,22 @@ impl<S: Store + 'static> Deployer<S> {
                 run = %run.id,
                 "the first deadline of the run could not be set; the next round sets it: {}",
                 error.message
+            );
+            return;
+        }
+        self.record_deadline_of(run.id, &run.node_id).await;
+    }
+
+    /// Writes that the run, which `node` holds, has a deadline: a timer
+    /// was armed for it. A write that fails is logged; the loop writes it
+    /// at its next round.
+    pub(crate) async fn record_deadline_of(&self, run: RunId, node: &str) {
+        let holder = NodeId(node.to_owned());
+        if let Err(error) = self.inner.store.set_run_deadline(run, &holder).await {
+            tracing::warn!(
+                run = %run,
+                "the run's deadline was armed but could not be recorded; the next round tries \
+                 again: {error}"
             );
         }
     }
