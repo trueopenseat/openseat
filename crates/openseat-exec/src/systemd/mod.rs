@@ -786,6 +786,12 @@ impl Backend for SystemdBackend {
         let deadline_ms = u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX);
         let can_arm = &self.can_arm;
         async move {
+            // What the backend says it can do and what it does agree: until
+            // the helper has answered that it can arm, nothing is armed and
+            // the answer is that nothing is going to hold a deadline.
+            if !can_arm.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(DeadlineSet::NotGoing);
+            }
             match client.set_deadline(unit, deadline_ms, grace).await {
                 Ok(_) => Ok(DeadlineSet::Armed),
                 // The unit is not going: it is not started yet, it ended,
@@ -1967,6 +1973,45 @@ mod tests {
         );
         let _ = Backend::establish(&backend).await;
         assert!(!backend.capabilities().moving_deadline);
+    }
+
+    /// [Host test] A backend that has not asked the helper about deadlines
+    /// says it has none, and arms none: the capability and the behaviour
+    /// agree, whatever the helper could do.
+    #[tokio::test]
+    async fn a_backend_that_did_not_learn_that_the_helper_can_arm_arms_nothing() {
+        let current = deadline_helper(u32::MAX);
+        let backend = backend_on(&current);
+        assert!(!backend.capabilities().moving_deadline);
+        let run = RunRef {
+            run_id: openseat_types::id::RunId::new(),
+            instance_id: InstanceId::new(),
+        };
+        let answer = Backend::move_run_deadline(
+            &backend,
+            &run,
+            Duration::from_secs(5),
+            Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer, crate::backend::DeadlineSet::NotGoing);
+        assert!(
+            !current.operations().contains(&"set_deadline"),
+            "nothing was asked of the helper: {:?}",
+            current.operations()
+        );
+        // Once it has learned, the same call goes to the helper.
+        backend.learn_deadline().await;
+        assert!(backend.capabilities().moving_deadline);
+        let _ = Backend::move_run_deadline(
+            &backend,
+            &run,
+            Duration::from_secs(5),
+            Duration::from_secs(120),
+        )
+        .await;
+        assert!(current.operations().contains(&"set_deadline"));
     }
 
     /// The probe is the first thing the backend asks of the helper, and

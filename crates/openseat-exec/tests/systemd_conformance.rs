@@ -54,6 +54,14 @@ async fn the_systemd_backend_passes_the_conformance_suite() {
     // to its own file and a link out are not forbidden by its properties
     // (`@system-service` has `mknodat` and `linkat`; the link is its own
     // file), so those must be made and refused by name.
+    // The helper is asked once whether it can arm a deadline, as the Hub
+    // does when it establishes the backend; the case of the moving
+    // deadline then runs on the real host with what the backend says.
+    first.learn_deadline().await;
+    assert!(
+        first.capabilities().moving_deadline,
+        "the helper of this build can arm a deadline"
+    );
     runs::run_all(&first, &harness, &[runs::Hostile::SetId]).await;
     runs::outlives_the_backend_object(|| host.backend(), &harness, None).await;
 
