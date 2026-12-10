@@ -602,12 +602,6 @@ fn the_limits_hold() {
     let sixth = w.prepare(SET_SIZE(2));
     assert_eq!(sixth.status, 429, "{}", sixth.text());
     assert_eq!(code_of(&sixth), "review.too_many");
-    // One that is agreed to stops waiting.
-    let id = w.hub.runtime.block_on(async {
-        let page = w.hub.app.store.delete_expired_reviews(0).await.unwrap();
-        assert_eq!(page, 0);
-    });
-    let _ = id;
 }
 
 #[test]

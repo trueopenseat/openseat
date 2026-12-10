@@ -692,7 +692,8 @@ pub trait ReviewRepo: Send + Sync {
         session: SessionId,
         now: Millis,
     ) -> impl Future<Output = StoreResult<Option<Review>>> + Send;
-    /// Records how a used review ended.
+    /// Records how a used review ended, and empties its changes: a secret's
+    /// sealed value does not stay in the row.
     fn finish_review(
         &self,
         id: &str,

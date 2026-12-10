@@ -42,7 +42,7 @@ use openseat_store::postgres::{
 };
 use openseat_store::repo::{
     DashboardRepo, EnvironmentRepo, EventRepo, GroupRepo, HostAccountRepo, LeaseRepo, ProviderRepo,
-    SamlRepo, SessionRepo, SpaceRepo, StoreError, TokenRepo, UserRepo, VariantRepo,
+    ReviewRepo, SamlRepo, SessionRepo, SpaceRepo, StoreError, TokenRepo, UserRepo, VariantRepo,
 };
 use openseat_store::sqlite::SqliteStore;
 use openseat_store::{LeaseTiming, lease_clock};

@@ -100,7 +100,7 @@ impl ReviewRepo for SqliteStore {
     async fn finish_review(&self, id: &str, outcome: &str, now: Millis) -> StoreResult<()> {
         execute(
             sqlx::query(
-                "UPDATE reviews SET outcome = ?1, updated_at = ?2, revision = revision + 1
+                "UPDATE reviews SET outcome = ?1, changes = '[]', updated_at = ?2, revision = revision + 1
                  WHERE id = ?3",
             )
             .bind(outcome)

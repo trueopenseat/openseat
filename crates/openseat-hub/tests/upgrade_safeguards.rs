@@ -107,7 +107,6 @@ async fn at_migration_16(database: &Path) {
     for sql in UNDO_25
         .into_iter()
         .chain(UNDO_24)
-        .into_iter()
         .chain(UNDO_23)
         .chain(UNDO_22)
         .chain(UNDO_21)

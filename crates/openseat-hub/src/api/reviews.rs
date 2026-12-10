@@ -46,6 +46,7 @@ pub fn page_path(id: &str) -> String {
 /// What the Hub keeps of one change: what it needs to words it again and to
 /// make it. A secret's value is sealed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Stored {
     Settings {

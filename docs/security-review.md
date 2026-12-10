@@ -1138,19 +1138,19 @@ page the dashboard does not write; the Hub then makes it as the person.
     `review.used`.
 *   **A short life.** Five minutes to agree; the row is kept an hour more
     and the sweep removes it. A press after the five minutes makes nothing.
-*   **The revision.** The review notes the space's revision; the changes
-    are made on that revision (`If-Match` of the ordinary routes), so a
-    space that changed refuses all of them. The changes are made in order;
-    if one fails the review is `failed`, with the error, and the ones
-    before it stay made: each is an ordinary change with its own event.
+*   **The revision.** The review notes the space's revision; before the
+    first change the Hub checks that the space still has it and has the same
+    identity, else none is made (`review.object_changed`). The changes then
+    follow in order, each on the revision the earlier one left; if one
+    fails the review is `failed` with the error, and the ones before it
+    stay made: each is an ordinary change with its own event.
 *   **Secrets.** A secret's value is sealed in the row with the Hub's key
-    at prepare time (the same key as the stored secrets) and removed from
-    the row when the review ends. `Debug` of a change shows no value; no
+    at prepare time (the Hub's key for sealed values) and the row's
+    changes are emptied when the review ends, with whatever outcome. `Debug` of a change shows no value; no
     event, log line or answer has it.
-*   **No sign-in.** A review reads the session and writes nothing to it
-    (`live_session_touching(false)` is not needed: the page's cookie is the
-    ordinary one and the review makes no `signed_in_at`). A test shows that
-    after a review a change needing a fresh sign-in still needs one (DB-5).
+*   **No sign-in.** A review reads the session and writes nothing to it, and
+    makes no token: no `signed_in_at` is set, so a change that needs a
+    fresh sign-in still needs one. A test shows it (DB-5).
 *   **At most five** reviews wait for a session, decided under an advisory
     lock on PostgreSQL.
 *   **What is left.** The strong kind (D3a4), the words for other changes,

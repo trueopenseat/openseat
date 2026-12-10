@@ -26,6 +26,8 @@ pub const MAX_WAITING: usize = 5;
 pub const MAX_RETURN_BYTES: usize = 200;
 
 /// One change to the space of a review.
+// A request body of at most twenty, read once: the size of the variants is no cost.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReviewChange {

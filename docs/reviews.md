@@ -29,7 +29,7 @@ words and the strong kind of review come with a later piece.
 
 A secret's name is checked, and a name with odd characters is shown with them
 made visible. The value of a secret is sealed in the review's row with the
-Hub's key and is gone from it once the review ends.
+Hub's key, and the row's changes are emptied once the review ends.
 
 ## The steps
 
@@ -62,7 +62,9 @@ Hub's key and is gone from it once the review ends.
 - **At most five waiting** for a session (`review.too_many`, 429).
 - **The revision.** The review notes the space's revision. If the space has
   changed since, the Hub makes none of the changes (`review.object_changed`,
-  409): prepare the change again.
+  409): prepare the change again. Once it starts, the changes follow in
+  order; if one fails, the ones before it stay made and the review is
+  `failed`.
 - **As the person.** What the person may not do, the review does not do
   either; a person with no role in the space cannot prepare a review.
 - **Not a sign-in.** A review reads the session and never writes it: it does

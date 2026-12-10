@@ -113,7 +113,7 @@ impl ReviewRepo for PgStore {
         with_retry!(self, "finish_review", |tx| {
             tx.execute(
                 sql(
-                    "UPDATE reviews SET outcome = $1, updated_at = $2, revision = revision + 1
+                    "UPDATE reviews SET outcome = $1, changes = '[]', updated_at = $2, revision = revision + 1
                      WHERE id = $3",
                 )
                 .bind(outcome)
