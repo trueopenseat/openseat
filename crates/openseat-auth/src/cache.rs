@@ -489,6 +489,7 @@ impl<D: AccessSource> AccessCache<D> {
         let shaped = match form {
             TokenForm::Hub => value.starts_with(TOKEN_PREFIX) && value.len() <= 128,
             TokenForm::Connect => is_connect_token_shape(value),
+            TokenForm::Dashboard => crate::dashboard::is_dashboard_token_shape(value),
         };
         if !shaped {
             return TokenLookup::Unknown;

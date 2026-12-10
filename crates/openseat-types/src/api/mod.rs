@@ -750,6 +750,8 @@ pub const ROUTES: &[Route] = &[
     meta::GET,
     auth::TOKEN,
     auth::PASSWORD,
+    auth::DASHBOARD_TOKEN,
+    auth::DASHBOARD_RENEW,
     users::ME,
     spaces::LIST,
     spaces::CREATE,
@@ -904,7 +906,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 99);
+        assert_eq!(ROUTES.len(), 101);
     }
 
     #[test]

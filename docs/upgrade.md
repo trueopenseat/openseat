@@ -341,6 +341,14 @@ What happens, and what the test checks:
     `openseat db copy` leaves them out, and deleting a space removes its
     rows. The way back is the backup taken before the upgrade: a Hub of
     an earlier release refuses a schema with the twenty-third migration.
+
+    The dashboard's token (piece D3a2) adds a migration, `0024_dashboard_token.sql`
+    (the number is the next free one at merge time), with the tables
+    `dashboard_codes` and `dashboard_tokens`. They hold the one-time codes of
+    the dashboard's exchange (a minute) and what binds each dashboard token to
+    its sign-in session. It changes no row. `openseat db copy` carries
+    them like sessions. The way back is the backup
+    taken before the upgrade: a Hub of an earlier release refuses the schema.
 *   **The Hub is a member of its database (stage 5).** A configuration
     of the release before needs no change. What is different:
     *   *The member's lock.* A Hub holds a lock on the file `member.lock`

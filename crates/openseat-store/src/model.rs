@@ -686,6 +686,41 @@ pub struct AuthCode {
     pub used_at: Option<Millis>,
 }
 
+/// The single-use code of the dashboard's exchange (design §4): good for
+/// a minute, and only with the secret whose digest it holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DashboardCode {
+    pub id: AuthCodeId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub code_hash: String,
+    /// The hash of the digest the browser sent as `challenge`.
+    pub challenge_hash: String,
+    pub session_id: SessionId,
+    pub expires_at: Millis,
+    pub used_at: Option<Millis>,
+}
+
+/// What binds a token of the `dashboard` form to a sign-in session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DashboardBinding {
+    pub token_id: TokenId,
+    pub session_id: SessionId,
+    /// Set when a renewal replaced the token.
+    pub replaced_at: Option<Millis>,
+}
+
+/// What [`crate::repo::DashboardRepo::issue_dashboard_token`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DashboardIssue {
+    /// The token was stored; the one it replaced, if any, is replaced.
+    Issued,
+    /// The token to replace was already replaced, or is not there: nothing
+    /// was stored.
+    NotCurrent,
+}
+
 /// Who an access rule names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Principal {

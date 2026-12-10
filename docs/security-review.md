@@ -889,6 +889,82 @@ Decisions DB-19 to DB-22. Not yet read by a second person.
     the dashboard off. Firefox and WebKit have not run the policy; that is
     owed before the dashboard's code is released (DB-21).
 
+## The dashboard's token (dashboard, piece D3a2, 2026-12-10)
+
+Decisions DB-17 to DB-24, design `dashboard.md` §4 and §8. Not yet read by a
+second person. The document that says what the token is and does:
+[dashboard-token.md](./dashboard-token.md).
+
+*   **What the token can reach.** One table, `api/dashboard_table.rs`, lists
+    every route of the API with a rule: open, read, administrator's read,
+    allowed (with the one scope it takes) or refused. `Caller` looks the
+    request up (method and the path template the router matched) before a
+    handler runs, and gives the request the scopes of its rule alone. A
+    route that is not in the table is refused, so a route added later and
+    forgotten is out of reach. A test reads the router's source and fails
+    for a mounted route with no row, and for a row with no route; further
+    tests fix the five actions the table allows and that nothing that is
+    not a `GET` is a read.
+*   **Defence in depth, apart from the table.** `Auth::make_token` refuses a
+    dashboard principal (`auth.review_required`), whatever route led there;
+    the password route refuses one; `insert_token_of` never makes the form;
+    the lookup for API extensions refuses its value with or without the
+    extension's mark; the principal has no `session`, `signed_in_at` or
+    `session_signed_in_at`, so every rule that asks for a sign-in in person
+    or a fresh proof fails for it.
+*   **The exchange.** The code is 43 characters of base64url from the
+    system's random source, stored as a hash, good for one minute and one
+    use; the use is one statement that decides who gets it. It is bound to
+    a digest of a secret that never left the dashboard's page; the secret is
+    checked in constant time against the stored hash of the digest. A
+    wrong secret uses the code up. The redirect goes to the configured
+    dashboard origin only: no parameter names a place. The code travels in
+    the fragment, with `no-referrer` and `no-store`. The page makes a row
+    on `GET`; a stranger can make rows (a minute each) but cannot read the
+    code, which goes to the dashboard's address; this is the same shape as
+    `/auth/authorize` (D3a1's review of `GET` pages).
+*   **The exchange on the origin rule.** The dashboard's call for a token
+    carries `Sec-Fetch-Site: same-site` and no cookie, which `origin::check`
+    would refuse; `POST /api/v1/auth/dashboard-token` is exempt, like the
+    SAML response address. It changes nothing without a code and its
+    secret, and takes no cookie into account. A test sends it from a
+    stranger's origin: the answer carries no permission for that origin, and
+    the code is used up.
+*   **Binding to the session.** Every use looks the binding up and the
+    session with it, so the end of a session ends its tokens at once,
+    without waiting for the cache: deleting a session (sign-out, "sign out
+    the others", the idle and total limits, a changed password, the
+    sweep) deletes its codes, its bindings and their tokens in the same
+    transaction on both databases. A disabled user, and one who must change
+    the password, stop at the next look-up of the user (the access cache's
+    delay, as for any token) and at once for a renewal. The token's life is
+    cut to its session's end. Renewal reads the session without touching
+    it.
+*   **A copy.** A replaced token stays in the database, marked, until it
+    expires. Its use ends every dashboard token of the session and records
+    `dashboard.token_reused` (the user, the address, a count; never a
+    value). The replacement is one statement that decides, so two renewals
+    of one token make one successor and the second ends the session's
+    tokens. A client that sends a call with the old token while its renewal
+    is in flight ends its own session's tokens: it must queue its calls.
+*   **Administrators.** The administrator's reads need `signed_in_at` of
+    the bound session within fifteen minutes: the password checked at
+    sign-in, or a provider asked again. A session from an ordinary
+    provider sign-in has none, so such an administrator reads nothing of
+    the server until the browser signs in afresh (Q50, `fresh_sign_in`).
+    The scope `admin` is given only for the request of such a read; the
+    table refuses every administrator's write.
+*   **What is left.** The dashboard's pages, which hold the token in memory
+    (D3b); the review pages (D3a3). The limit on codes per browser is not
+    there. Firefox and WebKit have not run the exchange (DB-21).
+*   **Tests.** `tests/dashboard_token.rs` (the exchange through the pages
+    and the API, the table over every row, the never-list, administrators'
+    reads, the copy and its event, the end with the session by sign-out,
+    "sign out the others", a disabled user and a changed password), the
+    unit tests of `openseat-auth` (`dashboard_tests.rs`: the code, the
+    secret, a renewal that is no activity, the end with the session) and
+    the store's conformance for both databases (`dashboard_tokens`).
+
 ## The password and tokens pages (dashboard D2a, 2026-12-09)
 
 The piece was written and tested by its author. This section records what

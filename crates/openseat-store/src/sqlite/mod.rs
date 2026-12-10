@@ -5,6 +5,7 @@ mod accounts;
 mod addresses;
 mod backends;
 pub mod copy;
+mod dashboard;
 mod deploys;
 mod environments;
 mod events;
@@ -139,6 +140,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (
         23,
         include_str!("../../migrations/sqlite/0023_placement.sql"),
+    ),
+    (
+        24,
+        include_str!("../../migrations/sqlite/0024_dashboard_token.sql"),
     ),
 ];
 

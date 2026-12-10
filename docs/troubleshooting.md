@@ -147,6 +147,29 @@ the `openseat` client. Behind a reverse proxy, the operator checks that the
 proxy passes the `Host`, and that its address is in
 `server.trusted_proxies`.
 
+### `auth.review_required`
+
+HTTP 403. Fault: caller.
+
+The request came with the dashboard's token, and that token may not do this.
+The dashboard's token answers what your role may read, and starts and cancels
+runs, pauses and resumes schedules and cancels deployments; it changes no
+setting, secret, access, integration, user or password and makes no token.
+Do the change with the `openseat` client, or on the Hub's own pages, where
+you confirm it yourself. See [dashboard-token.md](dashboard-token.md).
+
+### `auth.fresh_signin_required`
+
+HTTP 403. Fault: caller.
+
+An administrator's read (users, groups, server status) came with the
+dashboard's token, and the session behind it has not signed in by proof in the
+last 15 minutes: with the password, or at a provider that was asked to sign
+the person in again. The dashboard sends the browser to sign in again and
+back, and the session and its other tabs stay. An account whose provider
+cannot prove a fresh sign-in cannot use the administrators' pages of the
+dashboard. See [dashboard-token.md](dashboard-token.md).
+
 ### `auth.no_account`
 
 HTTP 403. Fault: caller.

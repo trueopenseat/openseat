@@ -11,6 +11,7 @@ pub mod backends;
 pub mod bundles;
 pub mod changes;
 pub mod content_types;
+pub mod dashboard_table;
 pub mod deployments;
 pub mod device;
 pub mod follow;
@@ -392,6 +393,10 @@ impl FromRequestParts<Arc<App>> for Caller {
             }
             None => authenticated(app, &parts.headers, &ctx).await?,
         };
+        let mut p = p;
+        if p.is_dashboard() {
+            apply_dashboard_table(&mut p, parts, app.auth.now())?;
+        }
         let token = token.to_owned();
         Ok(Caller {
             p,
@@ -400,6 +405,48 @@ impl FromRequestParts<Arc<App>> for Caller {
             inner,
         })
     }
+}
+
+/// What a request with a token of the `dashboard` form may do: the table
+/// in [`dashboard_table`]. A refused request is refused before its handler
+/// runs. What is allowed runs with the scopes of its rule alone: the
+/// token's own never include more.
+fn apply_dashboard_table(p: &mut Principal, parts: &Parts, now: i64) -> ApiResult<()> {
+    use dashboard_table::Rule;
+    use openseat_types::api::tokens::TokenScope;
+    let template = parts
+        .extensions
+        .get::<axum::extract::MatchedPath>()
+        .map_or("", |m| m.as_str());
+    let mut scopes = vec![TokenScope::Read];
+    match dashboard_table::rule_of(parts.method.as_str(), template) {
+        Rule::Open | Rule::Read => {}
+        Rule::Allow(Needed::Run) => scopes.push(TokenScope::RUN),
+        Rule::Allow(Needed::Deploy) => scopes.push(TokenScope::DEPLOY),
+        Rule::Allow(Needed::Read) => {}
+        Rule::Allow(Needed::Admin) | Rule::Refuse => {
+            return Err(openseat_auth::dashboard::review_required().into());
+        }
+        Rule::AdminRead => {
+            // An administrator's read: only for a session that signed in by
+            // proof a short while ago (C7). Anyone else is answered as
+            // their role says, which for these routes is a refusal.
+            if rules::may_administer(&p.subject()) {
+                if !p.has_fresh_dashboard_sign_in(now) {
+                    return Err(Error::new(
+                        ErrorCode::AuthFreshSigninRequired,
+                        "An administrator's reads need a sign-in within the last 15 minutes, \
+                         with the password or the provider asked again. Sign in again, and \
+                         the dashboard goes on.",
+                    )
+                    .into());
+                }
+                scopes.push(TokenScope::Admin);
+            }
+        }
+    }
+    p.scopes = Some(scopes);
+    Ok(())
 }
 
 /// A JSON request body. An empty body reads as `{}`.
@@ -664,6 +711,8 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_meta::GET, meta::get)
         .mount(&t_auth::TOKEN, auth::token)
         .mount(&t_auth::PASSWORD, auth::password)
+        .mount(&t_auth::DASHBOARD_TOKEN, auth::dashboard_token)
+        .mount(&t_auth::DASHBOARD_RENEW, auth::dashboard_renew)
         .mount(&t_device::START, device::start)
         .mount(&t_device::TOKEN, device::token)
         .mount(&t_users::ME, users::me)

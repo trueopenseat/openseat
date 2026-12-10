@@ -10,7 +10,12 @@ use axum::http::HeaderMap;
 use axum::http::request::Parts;
 use axum::response::Response;
 use bytes::Bytes;
-use openseat_types::api::auth::{CHANGE_TOKEN_PREFIX, PasswordRequest, TokenRequest};
+use openseat_types::api::Timestamp;
+use openseat_types::api::auth::{
+    CHANGE_TOKEN_PREFIX, DashboardTokenRequest, DashboardTokenResponse, PasswordRequest,
+    TokenRequest,
+};
+use openseat_types::{Error, ErrorCode};
 use std::convert::Infallible;
 use std::sync::Arc;
 
@@ -66,6 +71,10 @@ pub async fn password(
     }
     // Who asks is settled before what they ask is read.
     let p = authenticate(&app, &headers, &ctx).await?;
+    // The dashboard's token changes no password (design, §4).
+    if p.is_dashboard() {
+        return Err(openseat_auth::dashboard::review_required().into());
+    }
     let request: PasswordRequest = parse_json(&body)?;
     let Some(current) = &request.current_password else {
         return Err(invalid(
@@ -83,4 +92,49 @@ pub async fn password(
         )
         .await?;
     Ok(no_content())
+}
+
+/// `POST /auth/dashboard-token`: the dashboard's token for the code and the
+/// secret (design, §4). Needs no token.
+pub async fn dashboard_token(
+    State(app): State<Arc<App>>,
+    ctx: Ctx,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let mut request: DashboardTokenRequest = parse_json(&body)?;
+    let issued = app
+        .auth
+        .exchange_dashboard_code(&request.code, &request.secret)
+        .await;
+    zeroize::Zeroize::zeroize(&mut request.secret);
+    let _ = &ctx;
+    let issued = issued?;
+    Ok(ok(&DashboardTokenResponse {
+        token: issued.value,
+        expires_at: Timestamp::from_millis(issued.expires_at),
+    }))
+}
+
+/// `POST /auth/dashboard-token/renew`: a successor for the dashboard token
+/// presented, which it replaces.
+pub async fn dashboard_renew(
+    State(app): State<Arc<App>>,
+    ctx: Ctx,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let Some(token) = bearer(&headers) else {
+        return Err(Error::new(
+            ErrorCode::AuthInvalidCredentials,
+            "The request carries no token. Present the dashboard's current token.",
+        )
+        .into());
+    };
+    let issued = app
+        .auth
+        .renew_dashboard_token(token, Some(ctx.client))
+        .await?;
+    Ok(ok(&DashboardTokenResponse {
+        token: issued.value,
+        expires_at: Timestamp::from_millis(issued.expires_at),
+    }))
 }

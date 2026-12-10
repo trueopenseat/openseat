@@ -3340,3 +3340,165 @@ pub async fn a_deleted_version_is_never_made_active<S: Store>(store: &S) {
         assert_eq!(store.space_by_name("born").await.unwrap(), None);
     }
 }
+
+/// The dashboard's codes and tokens (design `dashboard.md`, §4).
+pub async fn dashboard_tokens<S: Store>(store: &S) {
+    use crate::model::{AuthCodeId, DashboardBinding, DashboardCode, DashboardIssue, Session};
+    use openseat_types::api::tokens::TokenForm;
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let laptop = session(&ada, "d-laptop");
+    let phone = session(&ada, "d-phone");
+    store.insert_session(&laptop).await.unwrap();
+    store.insert_session(&phone).await.unwrap();
+    let code = |of: &Session, hash: &str| DashboardCode {
+        id: AuthCodeId::new(),
+        created_at: T0,
+        updated_at: T0,
+        revision: 1,
+        code_hash: hash.to_owned(),
+        challenge_hash: "challenge".to_owned(),
+        session_id: of.id,
+        expires_at: T0 + 60_000,
+        used_at: None,
+    };
+    let dashboard_token = |hash: &str| {
+        let mut t = token(&ada, hash);
+        t.form = TokenForm::Dashboard;
+        t
+    };
+
+    // A code is used once, and only before it expires.
+    let c1 = code(&laptop, "dc-1");
+    let mut stale = code(&laptop, "dc-old");
+    stale.expires_at = T0 + 10;
+    for c in [&c1, &stale, &c1] {
+        store.insert_dashboard_code(c).await.unwrap();
+    }
+    assert_eq!(store.use_dashboard_code("dc-0", T0).await.unwrap(), None);
+    assert_eq!(
+        store.use_dashboard_code("dc-old", T0 + 10).await.unwrap(),
+        None
+    );
+    let used = store
+        .use_dashboard_code("dc-1", T0 + 5)
+        .await
+        .unwrap()
+        .expect("an unused code is given out");
+    assert_eq!((used.used_at, used.revision), (Some(T0 + 5), 2));
+    assert_eq!((used.id, used.session_id), (c1.id, laptop.id));
+    assert_eq!(used.challenge_hash, "challenge");
+    assert_eq!(
+        store.use_dashboard_code("dc-1", T0 + 6).await.unwrap(),
+        None
+    );
+
+    // A token is stored with its binding, as a token of its own form.
+    let first = dashboard_token("dt-1");
+    assert_eq!(
+        store
+            .issue_dashboard_token(&first, laptop.id, None, T0)
+            .await
+            .unwrap(),
+        DashboardIssue::Issued
+    );
+    assert_eq!(
+        store.token_by_hash("dt-1").await.unwrap().unwrap().form,
+        TokenForm::Dashboard
+    );
+    assert_eq!(
+        store.dashboard_binding(first.id).await.unwrap(),
+        Some(DashboardBinding {
+            token_id: first.id,
+            session_id: laptop.id,
+            replaced_at: None
+        })
+    );
+    assert_eq!(store.dashboard_binding(TokenId::new()).await.unwrap(), None);
+
+    // A successor replaces it, once. A second successor for the same token
+    // is not stored, and neither is one for another session's token.
+    let second = dashboard_token("dt-2");
+    assert_eq!(
+        store
+            .issue_dashboard_token(&second, laptop.id, Some(first.id), T0 + 7)
+            .await
+            .unwrap(),
+        DashboardIssue::Issued
+    );
+    let binding = store.dashboard_binding(first.id).await.unwrap().unwrap();
+    assert_eq!(binding.replaced_at, Some(T0 + 7));
+    let again = dashboard_token("dt-3");
+    assert_eq!(
+        store
+            .issue_dashboard_token(&again, laptop.id, Some(first.id), T0 + 8)
+            .await
+            .unwrap(),
+        DashboardIssue::NotCurrent
+    );
+    assert_eq!(store.token_by_hash("dt-3").await.unwrap(), None);
+    assert_eq!(store.dashboard_binding(again.id).await.unwrap(), None);
+    let elsewhere = dashboard_token("dt-4");
+    assert_eq!(
+        store
+            .issue_dashboard_token(&elsewhere, phone.id, Some(second.id), T0 + 9)
+            .await
+            .unwrap(),
+        DashboardIssue::NotCurrent
+    );
+    assert_eq!(
+        store
+            .dashboard_binding(second.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .replaced_at,
+        None
+    );
+
+    // Ending a session's tokens takes the replaced ones too, and no other
+    // session's.
+    let theirs = dashboard_token("dt-5");
+    store
+        .issue_dashboard_token(&theirs, phone.id, None, T0)
+        .await
+        .unwrap();
+    assert_eq!(store.end_dashboard_tokens(laptop.id).await.unwrap(), 2);
+    assert_eq!(store.token_by_hash("dt-1").await.unwrap(), None);
+    assert_eq!(store.token_by_hash("dt-2").await.unwrap(), None);
+    assert_eq!(store.dashboard_binding(first.id).await.unwrap(), None);
+    assert_eq!(store.dashboard_binding(second.id).await.unwrap(), None);
+    assert!(store.dashboard_binding(theirs.id).await.unwrap().is_some());
+    assert_eq!(store.end_dashboard_tokens(laptop.id).await.unwrap(), 0);
+
+    // Deleting a session takes its codes, its tokens and their bindings.
+    let c2 = code(&phone, "dc-2");
+    store.insert_dashboard_code(&c2).await.unwrap();
+    store.delete_session(phone.id).await.unwrap();
+    assert_eq!(
+        store.use_dashboard_code("dc-2", T0 + 1).await.unwrap(),
+        None
+    );
+    assert_eq!(store.token_by_hash("dt-5").await.unwrap(), None);
+    assert_eq!(store.dashboard_binding(theirs.id).await.unwrap(), None);
+
+    // The clean-up: expired codes, and bindings of tokens that are gone.
+    let third = dashboard_token("dt-6");
+    store
+        .issue_dashboard_token(&third, laptop.id, None, T0)
+        .await
+        .unwrap();
+    store.delete_token(third.id).await.unwrap();
+    assert!(store.dashboard_binding(third.id).await.unwrap().is_some());
+    assert_eq!(store.delete_expired_dashboard(T0 + 9).await.unwrap(), 1);
+    assert_eq!(store.dashboard_binding(third.id).await.unwrap(), None);
+    assert_eq!(store.delete_expired_dashboard(T0 + 10).await.unwrap(), 1);
+    assert_eq!(
+        store.delete_expired_dashboard(T0 + 60_000).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        store.delete_expired_dashboard(T0 + 60_000).await.unwrap(),
+        0
+    );
+}

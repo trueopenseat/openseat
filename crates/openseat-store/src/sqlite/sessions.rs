@@ -112,7 +112,17 @@ impl SqliteStore {
     async fn delete_sessions(&self, which: Sessions) -> StoreResult<u64> {
         let condition = which.condition();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
-        for table in ["auth_codes", "content_sessions"] {
+        // The dashboard's tokens end with their session, in the same step.
+        for sql in [
+            "DELETE FROM tokens WHERE id IN (SELECT token_id FROM dashboard_tokens
+                WHERE session_id IN (SELECT id FROM sessions WHERE {condition}))",
+            "DELETE FROM dashboard_tokens
+                WHERE session_id IN (SELECT id FROM sessions WHERE {condition})",
+        ] {
+            let sql = sql.replace("{condition}", condition);
+            execute(which.bind(sqlx::query(&sql)), &mut *tx).await?;
+        }
+        for table in ["auth_codes", "content_sessions", "dashboard_codes"] {
             let sql = format!(
                 "DELETE FROM {table}
                  WHERE session_id IN (SELECT id FROM sessions WHERE {condition})"

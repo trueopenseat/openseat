@@ -6,6 +6,7 @@ pub mod account;
 pub mod authorize;
 pub mod connect_tokens;
 pub mod consent;
+pub mod dashboard;
 pub mod device;
 pub mod home;
 pub mod host;
@@ -49,6 +50,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route(CHANGE_PATH, post(signin::change))
         .route(SIGNOUT_PATH, post(signin::sign_out))
         .route(AUTHORIZE_PATH, get(authorize::authorize))
+        .route(dashboard::DASHBOARD_PATH, get(dashboard::authorize))
         .route(
             PROVIDER_SIGNIN_ROUTE,
             get(provider::begin).post(host::submit),

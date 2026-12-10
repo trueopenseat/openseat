@@ -15,13 +15,13 @@
 use crate::model::EndedDeployment;
 use crate::model::{
     AccessRule, Address, AddressAdded, Approved, Attachment, AttemptPolicy, AuthCode, Bundle,
-    Change, ChangeState, Connection, ContentSession, Deployment, DeploymentSource, DeploymentState,
-    DeviceCode, DeviceCodeId, DevicePoll, DeviceStart, DeviceStartLimit, EndWrites, EndedRun,
-    Environment, EnvironmentState, Firing, ForeignBundle, Grant, Group, Identity, IdentityId,
-    Integration, Lease, LoginAttempt, LoginReservation, LoginReservations, MailCount, Millis,
-    OutboxRow, Output, Principal, ProviderRecord, Run, SamlCaps, SamlFinish, SamlRequest,
-    ScheduleRow, SealedTokens, Secret, SecretChange, Session, Source, Space, SpaceHub, SpaceMail,
-    StrayUnit, Token, User, Version,
+    Change, ChangeState, Connection, ContentSession, DashboardBinding, DashboardCode,
+    DashboardIssue, Deployment, DeploymentSource, DeploymentState, DeviceCode, DeviceCodeId,
+    DevicePoll, DeviceStart, DeviceStartLimit, EndWrites, EndedRun, Environment, EnvironmentState,
+    Firing, ForeignBundle, Grant, Group, Identity, IdentityId, Integration, Lease, LoginAttempt,
+    LoginReservation, LoginReservations, MailCount, Millis, OutboxRow, Output, Principal,
+    ProviderRecord, Run, SamlCaps, SamlFinish, SamlRequest, ScheduleRow, SealedTokens, Secret,
+    SecretChange, Session, Source, Space, SpaceHub, SpaceMail, StrayUnit, Token, User, Version,
 };
 use crate::model::{Activated, GoneVariant, PurgedVariant, Remain};
 use crate::model::{Admitted, Ended, RunGate, TakeGate, Taken};
@@ -614,6 +614,52 @@ pub trait SessionRepo: Send + Sync {
     /// Deletes codes that expired at or before `now`, used or not. Returns
     /// how many.
     fn delete_expired_auth_codes(
+        &self,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+}
+
+/// The dashboard's token (design §4): the codes of its exchange and the
+/// binding of each token to a sign-in session. A token itself is a row of
+/// `tokens` of the form `dashboard`. Deleting a session deletes its codes,
+/// its bindings and their tokens (see [`SessionRepo::delete_session`]).
+pub trait DashboardRepo: Send + Sync {
+    fn insert_dashboard_code(
+        &self,
+        code: &DashboardCode,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Uses the code: marks it used at `now` if it exists, is unused and
+    /// has not expired, and returns it. Of several callers exactly one gets
+    /// the code.
+    fn use_dashboard_code(
+        &self,
+        code_hash: &str,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Option<DashboardCode>>> + Send;
+    /// Stores `token`, bound to `session`. With `replaces`, in one step
+    /// first marks that token replaced at `now`, only if it is bound to the
+    /// same session and not yet replaced; if it is not, stores nothing and
+    /// answers [`DashboardIssue::NotCurrent`].
+    fn issue_dashboard_token(
+        &self,
+        token: &Token,
+        session: SessionId,
+        replaces: Option<TokenId>,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<DashboardIssue>> + Send;
+    fn dashboard_binding(
+        &self,
+        token: TokenId,
+    ) -> impl Future<Output = StoreResult<Option<DashboardBinding>>> + Send;
+    /// Deletes every dashboard token of the session, replaced or not, with
+    /// its binding. Returns how many tokens.
+    fn end_dashboard_tokens(
+        &self,
+        session: SessionId,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+    /// Deletes codes that expired at or before `now`, and bindings whose
+    /// token is gone. Returns how many rows.
+    fn delete_expired_dashboard(
         &self,
         now: Millis,
     ) -> impl Future<Output = StoreResult<u64>> + Send;
@@ -2690,6 +2736,7 @@ pub trait Store:
     + ProviderRepo
     + TokenRepo
     + SessionRepo
+    + DashboardRepo
     + SpaceRepo
     + ForeignBundleRepo
     + AddressRepo
@@ -2720,6 +2767,7 @@ impl<T> Store for T where
         + ProviderRepo
         + TokenRepo
         + SessionRepo
+        + DashboardRepo
         + SpaceRepo
         + ForeignBundleRepo
         + AddressRepo

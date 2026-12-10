@@ -6,8 +6,8 @@
 //! fails for a write method that this table leaves out.
 
 use super::{
-    accounts, backends, events, hub_socket, images, integrations, leases, members, providers,
-    rebuilds, remains, runs, saml, schedules, sessions, spaces,
+    accounts, backends, dashboard, events, hub_socket, images, integrations, leases, members,
+    providers, rebuilds, remains, runs, saml, schedules, sessions, spaces,
 };
 
 /// How a transaction keeps its decision at READ COMMITTED (§1, P8).
@@ -119,6 +119,16 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Guard::First(sessions::USE_AUTH_CODE),
     ),
     ("delete_expired_auth_codes", Kind::R, Guard::None),
+    // dashboard.rs
+    ("insert_dashboard_code", Kind::R, Guard::None),
+    (
+        "use_dashboard_code",
+        Kind::R,
+        Guard::First(dashboard::USE_DASHBOARD_CODE),
+    ),
+    ("issue_dashboard_token", Kind::R, Guard::None),
+    ("end_dashboard_tokens", Kind::N, Guard::None),
+    ("delete_expired_dashboard", Kind::R, Guard::None),
     // providers.rs
     (
         "record_provider",

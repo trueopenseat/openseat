@@ -10638,6 +10638,38 @@ gives none and the dispatcher decides alone, as before.
   table. Not in this change: the dashboard's code, its token and sign-in
   (D3a2), and the count's display to administrators.
 
+### Dashboard, piece D3a2: the dashboard's token
+
+- New token form `dashboard` (values begin with `osd_`). The dashboard
+  gets one by the exchange of a space's content session: it keeps a secret,
+  sends the browser to `GET /auth/dashboard?challenge=<digest>&state=...`,
+  and the Hub, for a signed-in browser, redirects to the dashboard's address
+  with a one-time code in the fragment (a minute, one use). The dashboard
+  gives `POST /api/v1/auth/dashboard-token` the code and the secret. With
+  the dashboard off the page answers 404.
+- The token lives ten minutes and never past its sign-in session, and is
+  bound to it: sign-out, "sign out the others", the end of the session, a
+  changed password and a disabled account end it. `POST
+  /api/v1/auth/dashboard-token/renew` gives a successor, which replaces it,
+  without counting as activity of the session. A replaced token that is used
+  again ends every dashboard token of its session and records the event
+  `dashboard.token_reused`.
+- What the token may do is one table of the API
+  (`api/dashboard_table.rs`): every read the person's role allows; an
+  administrator's reads only after a sign-in by proof within fifteen
+  minutes (`403 auth.fresh_signin_required`); starting and cancelling runs,
+  cancelling deployments, pausing and resuming schedules; everything else
+  `403 auth.review_required`. A route with no row is refused, and a test
+  fails until it has one. The token makes no token, changes no password and
+  is accepted by no API extension.
+- New error codes `auth.review_required` and `auth.fresh_signin_required`.
+  `ROUTES` now holds 101 routes. The exchange's `POST` is exempt from the
+  origin rule, like the SAML response address.
+- Migration 24 (the next free number at merge time), tables
+  `dashboard_codes` and `dashboard_tokens`; `db copy` carries them. New
+  document [docs/dashboard-token.md](./docs/dashboard-token.md). Not in this
+  change: reviews and their page (D3a3), the dashboard's pages (D3b).
+
 ### Dashboard, piece D2a: the password and tokens pages
 
 - Two pages of the Hub, beside `/auth/account`, with no script:

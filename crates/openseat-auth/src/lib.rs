@@ -8,6 +8,7 @@ pub mod access;
 pub mod accounts;
 pub mod admin;
 pub mod cache;
+pub mod dashboard;
 pub mod device;
 pub mod flow;
 pub mod follow;
@@ -34,6 +35,8 @@ compile_error!(
      and must not be in a build without debug assertions"
 );
 
+#[cfg(test)]
+mod dashboard_tests;
 #[cfg(test)]
 mod testing;
 #[cfg(test)]
@@ -223,8 +226,37 @@ pub struct Principal {
     /// An ordinary sign-in through a provider has this and no
     /// `session_signed_in_at`.
     pub session_started_at: Option<Millis>,
+    /// For a token of the `dashboard` form: the sign-in session it is bound
+    /// to. Such a principal has no `session`, no `signed_in_at` and no
+    /// `session_signed_in_at`: it is never "signed in in person".
+    pub dashboard: Option<DashboardSession>,
     /// The address the request came from, for the event log.
     pub source_addr: Option<IpAddr>,
+}
+
+/// The session a dashboard token is bound to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DashboardSession {
+    pub session: SessionId,
+    /// When that session's person signed in by proof (the password checked,
+    /// or a provider asked again); `None` for an ordinary sign-in through a
+    /// provider. Read for the reads of administrators (design, C7).
+    pub signed_in_at: Option<Millis>,
+}
+
+impl Principal {
+    /// Whether the request came with a token of the `dashboard` form.
+    pub fn is_dashboard(&self) -> bool {
+        self.dashboard.is_some()
+    }
+
+    /// Whether the dashboard's session signed in by proof within fifteen
+    /// minutes (design, C7). False for any other credential.
+    pub fn has_fresh_dashboard_sign_in(&self, now: Millis) -> bool {
+        self.dashboard
+            .and_then(|d| d.signed_in_at)
+            .is_some_and(|at| at <= now + MINUTE && now - at <= dashboard::FRESH_SIGN_IN)
+    }
 }
 
 /// How long after a sign-in in person an action that needs one may be
@@ -482,6 +514,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             signed_in_at: None,
             session_signed_in_at: session.signed_in_at,
             session_started_at: Some(session.created_at),
+            dashboard: None,
             source_addr,
         })
     }
@@ -501,6 +534,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if is_connect_token_shape(value) {
             return Err(connect_token_elsewhere());
         }
+        if dashboard::is_dashboard_token_shape(value) {
+            return self.authenticate_dashboard(value, source_addr).await;
+        }
         self.principal_of(self.inner.cache.token_lookup(value).await, source_addr)
     }
 
@@ -516,6 +552,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
         via_extension: bool,
         source_addr: Option<IpAddr>,
     ) -> Result<Principal> {
+        // A dashboard token is accepted by no extension (design, §4).
+        if dashboard::is_dashboard_token_shape(value) {
+            return Err(Error::new(
+                ErrorCode::AuthInvalidCredentials,
+                "A dashboard token is not accepted here.",
+            ));
+        }
         if !is_connect_token_shape(value) {
             return self.authenticate_bearer(value, source_addr).await;
         }
@@ -549,6 +592,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     .flatten(),
                 session_signed_in_at: None,
                 session_started_at: None,
+                dashboard: None,
                 source_addr,
             }),
             TokenLookup::Unknown => Err(Error::new(
@@ -578,6 +622,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let now = self.now();
         let store = &self.inner.store;
         store.delete_expired_auth_codes(now).await.map_err(db)?;
+        store.delete_expired_dashboard(now).await.map_err(db)?;
         store
             .delete_expired_content_sessions(now)
             .await

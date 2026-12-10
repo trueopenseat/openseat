@@ -31,6 +31,7 @@ use crate::model::{
 use crate::model::{
     BelowMinimum, Claimed, Dropped, Entry, PlaceClaim, PlacementRow, RunningPlaces,
 };
+use crate::model::{DashboardBinding, DashboardCode, DashboardIssue};
 #[cfg(feature = "postgres")]
 use crate::postgres::{HubLease, MembersRule, PgMemberHold, PgStore};
 use crate::repo::*;
@@ -1071,6 +1072,14 @@ forward! {
         fn versions_stored() -> StoreResult<bool>;
         fn forget_images(backend: &str, on_host: &[String]) -> StoreResult<u64>;
         fn images_needed() -> StoreResult<Vec<String>>;
+    }
+    DashboardRepo {
+        fn insert_dashboard_code(code: &DashboardCode) -> StoreResult<()>;
+        fn use_dashboard_code(code_hash: &str, now: Millis) -> StoreResult<Option<DashboardCode>>;
+        fn issue_dashboard_token(token: &Token, session: SessionId, replaces: Option<TokenId>, now: Millis) -> StoreResult<DashboardIssue>;
+        fn dashboard_binding(token: TokenId) -> StoreResult<Option<DashboardBinding>>;
+        fn end_dashboard_tokens(session: SessionId) -> StoreResult<u64>;
+        fn delete_expired_dashboard(now: Millis) -> StoreResult<u64>;
     }
     RemainsRepo {
         fn delete_space_leaving(id: SpaceId, revision: i64, remains: &[Remain], event: &Event) -> StoreResult<bool>;

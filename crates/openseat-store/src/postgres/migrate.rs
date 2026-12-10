@@ -43,6 +43,10 @@ pub(crate) const MIGRATIONS: &[(i64, &str)] = &[
         23,
         include_str!("../../migrations/postgres/0023_placement.sql"),
     ),
+    (
+        24,
+        include_str!("../../migrations/postgres/0024_dashboard_token.sql"),
+    ),
 ];
 
 /// The number of the newest migration.

@@ -252,6 +252,31 @@ pub const TABLES: &[TableSpec] = &[
         ],
     },
     TableSpec {
+        name: "dashboard_codes",
+        key: &["id"],
+        columns: &[
+            col("id", Text, true),
+            col("created_at", Integer, false),
+            col("updated_at", Integer, false),
+            col("revision", Integer, false),
+            col("code_hash", Text, true),
+            col("challenge_hash", Text, false),
+            col("session_id", Text, true),
+            col("expires_at", Integer, false),
+            col("used_at", Integer, false),
+        ],
+    },
+    TableSpec {
+        name: "dashboard_tokens",
+        key: &["token_id"],
+        columns: &[
+            col("token_id", Text, true),
+            col("session_id", Text, true),
+            col("created_at", Integer, false),
+            col("replaced_at", Integer, false),
+        ],
+    },
+    TableSpec {
         name: "deployments",
         key: &["id"],
         columns: &[

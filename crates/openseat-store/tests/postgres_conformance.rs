@@ -41,8 +41,8 @@ use openseat_store::postgres::{
     Fault, Migrations, Password, PgSettings, PgStore, Point, TlsMode, UNIQUE_KEYS,
 };
 use openseat_store::repo::{
-    EnvironmentRepo, EventRepo, GroupRepo, HostAccountRepo, LeaseRepo, ProviderRepo, SamlRepo,
-    SessionRepo, SpaceRepo, StoreError, TokenRepo, UserRepo, VariantRepo,
+    DashboardRepo, EnvironmentRepo, EventRepo, GroupRepo, HostAccountRepo, LeaseRepo, ProviderRepo,
+    SamlRepo, SessionRepo, SpaceRepo, StoreError, TokenRepo, UserRepo, VariantRepo,
 };
 use openseat_store::sqlite::SqliteStore;
 use openseat_store::{LeaseTiming, lease_clock};
@@ -372,6 +372,7 @@ cases! {
     crud_login_attempts => conformance::crud::login_attempts,
     crud_reserved_login_attempts => conformance::crud::reserved_login_attempts,
     crud_sessions => conformance::crud::sessions,
+    crud_dashboard_tokens => conformance::crud::dashboard_tokens,
     crud_access_rules => conformance::crud::access_rules,
     crud_secrets => conformance::crud::secrets,
     crud_bundles_and_deployments => conformance::crud::bundles_and_deployments,
@@ -908,6 +909,21 @@ fn migration_22_is_sqlite_s_translated() {
 }
 
 #[test]
+fn migration_24_is_sqlite_s_translated() {
+    let sqlite = statements(include_str!(
+        "../migrations/sqlite/0024_dashboard_token.sql"
+    ));
+    let postgres = statements(include_str!(
+        "../migrations/postgres/0024_dashboard_token.sql"
+    ));
+    assert_eq!(sqlite.len(), 4, "{sqlite:#?}");
+    assert_eq!(sqlite.iter().filter(|s| s.ends_with(") STRICT")).count(), 2);
+    let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
+    assert_eq!(postgres, want);
+    assert!(postgres.iter().all(|s| !s.contains("STRICT")));
+}
+
+#[test]
 fn migration_23_is_sqlite_s_translated() {
     let sqlite = statements(include_str!("../migrations/sqlite/0023_placement.sql"));
     let postgres = statements(include_str!("../migrations/postgres/0023_placement.sql"));
@@ -940,11 +956,14 @@ fn migration_18_is_sqlite_s_translated() {
     assert!(postgres.iter().all(|s| !s.contains("STRICT")));
 }
 
-/// Undoes migrations 23, 22, 21 and 20 on Postgres: the tables of
-/// placement of 5.2c1 first, then the deadline column and the table of
+/// Undoes migrations 24, 23, 22, 21 and 20 on Postgres: the tables of the
+/// dashboard's token first, then the tables of placement of 5.2c1, then the deadline column and the table of
 /// the spaces' rows, then the members' tables of 5.2a1, then the
 /// installation's id.
-const UNDO_20: &str = "DROP TABLE bound_instances;
+const UNDO_20: &str = "DROP TABLE dashboard_tokens;
+    DROP TABLE dashboard_codes;
+    DELETE FROM schema_migrations WHERE number = 24;
+    DROP TABLE bound_instances;
     DROP TABLE placement_entries;
     DELETE FROM schema_migrations WHERE number = 23;
     ALTER TABLE runs DROP COLUMN has_deadline;
@@ -956,10 +975,13 @@ const UNDO_20: &str = "DROP TABLE bound_instances;
     DROP TABLE installation;
     DELETE FROM schema_migrations WHERE number = 20;";
 
-/// Undoes migrations 23, 22, 21, 20, 19 and 18 on Postgres, as `UNDO_20`,
+/// Undoes migrations 24, 23, 22, 21, 20, 19 and 18 on Postgres, as `UNDO_20`,
 /// `UNDO_19` and `UNDO_18` of the SQLite tests do there: what the
 /// baseline at 17 had is left.
-const UNDO_18: &str = "DROP TABLE bound_instances;
+const UNDO_18: &str = "DROP TABLE dashboard_tokens;
+    DROP TABLE dashboard_codes;
+    DELETE FROM schema_migrations WHERE number = 24;
+    DROP TABLE bound_instances;
     DROP TABLE placement_entries;
     DELETE FROM schema_migrations WHERE number = 23;
     ALTER TABLE runs DROP COLUMN has_deadline;
@@ -1015,7 +1037,7 @@ async fn a_populated_database_at_17_takes_migration_18() {
             .fetch_all(&mut conn)
             .await
             .unwrap();
-    assert_eq!(applied, [17, 18, 19, 20, 21, 22, 23]);
+    assert_eq!(applied, [17, 18, 19, 20, 21, 22, 23, 24]);
     assert_eq!(
         store.space(space.id).await.unwrap().unwrap().name,
         space.name
@@ -1549,6 +1571,11 @@ const WRITE_METHODS: &[&str] = &[
     "insert_auth_code",
     "use_auth_code",
     "delete_expired_auth_codes",
+    "insert_dashboard_code",
+    "use_dashboard_code",
+    "issue_dashboard_token",
+    "end_dashboard_tokens",
+    "delete_expired_dashboard",
     "record_provider",
     "insert_device_code",
     "start_device_code",
@@ -1821,6 +1848,33 @@ async fn call(store: &PgStore, method: &str) {
         }
         "use_auth_code" => ignore(store.use_auth_code(&random_hex(), NOW).await.unwrap()),
         "delete_expired_auth_codes" => ignore(store.delete_expired_auth_codes(NOW).await.unwrap()),
+        "insert_dashboard_code" => store
+            .insert_dashboard_code(&openseat_store::model::DashboardCode {
+                id: AuthCodeId::new(),
+                created_at: NOW,
+                updated_at: NOW,
+                revision: 1,
+                code_hash: random_hex(),
+                challenge_hash: random_hex(),
+                session_id: s.id,
+                expires_at: NOW + 60_000,
+                used_at: None,
+            })
+            .await
+            .unwrap(),
+        "use_dashboard_code" => ignore(store.use_dashboard_code(&random_hex(), NOW).await.unwrap()),
+        "issue_dashboard_token" => {
+            let mut t = token(&owner, &random_hex());
+            t.form = TokenForm::Dashboard;
+            ignore(
+                store
+                    .issue_dashboard_token(&t, s.id, None, NOW)
+                    .await
+                    .unwrap(),
+            )
+        }
+        "end_dashboard_tokens" => ignore(store.end_dashboard_tokens(s.id).await.unwrap()),
+        "delete_expired_dashboard" => ignore(store.delete_expired_dashboard(NOW).await.unwrap()),
         "record_provider" => ignore(
             store
                 .record_provider(&random_hex(), "https://issuer.example", NOW)
