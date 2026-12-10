@@ -464,6 +464,14 @@ pub trait ProviderRepo: Send + Sync {
         now: Millis,
         min_interval: Millis,
     ) -> impl Future<Output = StoreResult<DevicePoll>> + Send;
+    /// Deletes the codes of `user` that were approved and not yet taken by
+    /// a poll: an approval that has not become a token. Pending codes
+    /// have no user, and a used code has become a token already. Returns
+    /// how many.
+    fn delete_approved_device_codes_of_user(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
     /// Deletes device codes that expired at or before `now`. Returns how
     /// many.
     fn delete_expired_device_codes(

@@ -486,6 +486,15 @@ impl ProviderRepo for SqliteStore {
         })
     }
 
+    async fn delete_approved_device_codes_of_user(&self, user: UserId) -> StoreResult<u64> {
+        execute(
+            sqlx::query("DELETE FROM device_codes WHERE user_id = ? AND state = 'approved'")
+                .bind(user.to_string()),
+            &self.writer,
+        )
+        .await
+    }
+
     async fn delete_expired_device_codes(&self, now: Millis) -> StoreResult<u64> {
         execute(
             sqlx::query("DELETE FROM device_codes WHERE expires_at <= ?").bind(now),

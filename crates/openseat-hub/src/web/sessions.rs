@@ -43,13 +43,42 @@ async fn render(
                 } else {
                     ""
                 };
+                // How it signed in is shown only where the row holds it
+                // (DB-32): a session made from a SAML assertion has its
+                // end, and one that came from a proof (a password the Hub
+                // checked, or a forced provider sign-in) has the time of
+                // that proof. No other row says how.
+                let mut how = String::new();
+                if let Some(at) = row.signed_in_at {
+                    how.push_str(&format!(
+                        "<dt>Proved who you were</dt><dd>{}</dd>",
+                        shown_time(at)
+                    ));
+                }
+                if let Some(at) = row.not_after {
+                    how.push_str(&format!(
+                        "<dt>Signed in through SAML, ends no later than</dt><dd>{}</dd>",
+                        shown_time(at)
+                    ));
+                }
                 body.push_str(&format!(
-                    "<section><h2>Browser session{current}</h2><dl>                     <dt>Began</dt><dd>{}</dd><dt>Last used</dt><dd>{}</dd></dl>                     <form method=\"post\" action=\"/auth/account/sessions/{}/end\">                     <input type=\"hidden\" name=\"form_token\" value=\"{token}\">                     <button type=\"submit\">End this session</button></form></section>",
-                    shown_time(row.created_at), shown_time(row.last_seen_at), row.id,
+                    "<section><h2>Browser session{current}</h2><dl>\
+                     <dt>Began</dt><dd>{}</dd><dt>Last used</dt><dd>{}</dd>{how}</dl>\
+                     <form method=\"post\" action=\"/auth/account/sessions/{}/end\">\
+                     <input type=\"hidden\" name=\"form_token\" value=\"{token}\">\
+                     <button type=\"submit\">End this session</button></form></section>",
+                    shown_time(row.created_at),
+                    shown_time(row.last_seen_at),
+                    row.id,
                 ));
             }
             body.push_str(&format!(
-                "<form method=\"post\" action=\"{END_OTHERS_ROUTE}\">                 <input type=\"hidden\" name=\"form_token\" value=\"{token}\">                 <button type=\"submit\">End all other sessions</button></form>"
+                "<form method=\"post\" action=\"{END_OTHERS_ROUTE}\">\
+                 <input type=\"hidden\" name=\"form_token\" value=\"{token}\">\
+                 <button type=\"submit\">End all other sessions</button></form>\
+                 <p>Ending a session also ends the sign-ins of the command line that were \
+                 approved in a browser and not yet collected. API tokens and tokens for \
+                 Posit Connect's clients stay; end them on the tokens page.</p>"
             ));
         }
         (Err(e), _) | (_, Err(e)) => body.push_str(&format!(

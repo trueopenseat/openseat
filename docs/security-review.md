@@ -915,7 +915,13 @@ There are five ways to get a token. Each is listed with what it asks for.
 | `POST /api/v1/tokens` (`openseat tokens create`) | A token with the scopes asked for, as before. A browser session is refused if its sign-in is more than five minutes old, for every scope; the API reads no cookie today, so a session cannot reach it. |
 
 The password page also asks for a proof: the current password. Revoking a
-token and "Sign out everywhere else" ask for none.
+token, "Sign out everywhere else" and the sessions page (`/auth/account/sessions`:
+end one session, end all the others; DB-32) ask for none. The sessions page
+needs the browser session and a form value signed for that session alone
+(`SignPurpose::State`, tag `openseat.sessions.form.v1`); a session of another
+person is answered as not found. Ending sessions also deletes the user's
+approved device codes that no poll has taken (the row does not say which
+session approved), and leaves every API and Connect token.
 
 ### The fresh proof
 

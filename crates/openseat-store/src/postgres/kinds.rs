@@ -141,6 +141,7 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Kind::O,
         Guard::First(providers::LOCK_DEVICE_CODE),
     ),
+    ("delete_approved_device_codes_of_user", Kind::R, Guard::None),
     ("delete_expired_device_codes", Kind::R, Guard::None),
     // saml.rs
     (

@@ -8,6 +8,22 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### Dashboard D2b: the sessions page (order 034, DB-32)
+
+- `/auth/account/sessions` lists the user's own browser sessions: when each
+  began, when it was last used, this one marked; how it signed in only
+  where the row holds it (the time of a proof, a SAML session's latest
+  end). No migration. It is linked from the account page.
+- `POST /auth/account/sessions/{id}/end` and
+  `POST /auth/account/sessions/end-others` end one session or all the
+  others, with the browser session and a form value signed for it, and no
+  fresh sign-in. Another person's session is not found. Both are among
+  the changing pages that the same-origin guard tests (DB-22).
+- Ending sessions also deletes the user's approved device codes that were
+  not yet collected; API and Connect tokens stay. "Sign out everywhere
+  else" does the same. New store methods `sessions_of_user` and
+  `delete_approved_device_codes_of_user`, on both databases.
+
 ### Piece 5.2b2 of stage 5: claims on environments
 
 - An environment's tree is named `<key>.<claim number>`. A deployment that
