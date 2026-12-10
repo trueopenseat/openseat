@@ -307,6 +307,11 @@ fn two_nodes(test: &str) -> Option<(Cluster, String)> {
 /// the time to the file that is returned, five times a second, while
 /// the file `hold` beside it exists, and then the line `end`.
 fn steady_job(cluster: &Cluster, space: &str) -> (PathBuf, PathBuf) {
+    steady_job_with(cluster, space, None)
+}
+
+/// As [`steady_job`], with the job's `retries` set when given.
+fn steady_job_with(cluster: &Cluster, space: &str, retries: Option<u32>) -> (PathBuf, PathBuf) {
     let dir = cluster.dir().join("projects").join(space);
     std::fs::create_dir_all(&dir).unwrap();
     let lines = cluster.dir().join(format!("{space}.lines"));
@@ -324,6 +329,16 @@ fn steady_job(cluster: &Cluster, space: &str) -> (PathBuf, PathBuf) {
     .unwrap();
     let init = cluster.cli("admin", Some(&dir), &["init"], None);
     assert_eq!(init.code, 0, "{}", init.all());
+    if let Some(retries) = retries {
+        let path = dir.join("openseat.toml");
+        let mut file: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        file.entry("job")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .unwrap()
+            .insert("retries".to_owned(), i64::from(retries).into());
+        std::fs::write(&path, file.to_string()).unwrap();
+    }
     let deployed = cluster.cli("admin", Some(&dir), &["deploy"], None);
     assert_eq!(deployed.code, 0, "{}", deployed.all());
     (lines, hold)
@@ -715,14 +730,7 @@ fn a_run_without_a_deadline_on_a_node_that_is_gone_is_lost_as_may_still_run_and_
         return;
     };
     let space = "nodeadline";
-    let (lines, hold) = steady_job(&cluster, space);
-    let patched = cluster.node(0).api().request(
-        "PATCH",
-        &format!("/api/v1/spaces/{space}"),
-        Some(&token),
-        Some(r#"{"settings": {"job": {"retries": 1}}}"#),
-    );
-    assert_eq!(patched.status, 200, "{:?}", patched.json());
+    let (lines, hold) = steady_job_with(&cluster, space, Some(1));
     runs_done(&cluster);
     std::fs::write(&hold, "").unwrap();
     let (run, node, earlier) = run_going(&cluster, &token, space, &lines);

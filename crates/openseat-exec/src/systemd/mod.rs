@@ -1942,10 +1942,7 @@ mod tests {
         let _ = Backend::establish(&backend).await;
         assert!(backend.capabilities().moving_deadline);
         assert!(
-            current
-                .operations()
-                .iter()
-                .any(|name| *name == "set_deadline"),
+            current.operations().contains(&"set_deadline"),
             "{:?}",
             current.operations()
         );
