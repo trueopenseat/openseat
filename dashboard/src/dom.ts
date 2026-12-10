@@ -27,9 +27,10 @@ type Handlers = { [event in "click" | "input"]?: (e: Event) => void };
 const ADDRESSES = new Set(["http:", "https:"]);
 
 // An address the dashboard may link to (design §6): one of its own screens
-// (`#/...`), or an `https` address with no credentials in it.
+// (`#/...`), the one fixed place in its own page (`#main`, the skip link), or
+// an `https` address with no credentials in it.
 function checkedHref(href: string): string | null {
-  if (href.startsWith("#/")) {
+  if (href.startsWith("#/") || href === "#main") {
     return href;
   }
   let url: URL;
@@ -38,13 +39,19 @@ function checkedHref(href: string): string | null {
   } catch {
     return null;
   }
-  if (url.protocol !== "https:" && !(url.protocol === "http:" && isLocalTest(url.hostname))) {
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && localTestPage() && isLocalTest(url.hostname))) {
     return null;
   }
   if (url.username !== "" || url.password !== "") {
     return null;
   }
   return url.href;
+}
+
+// Whether the page itself is served from a host of one machine: only then
+// does a link to `http` there make sense.
+function localTestPage(): boolean {
+  return isLocalTest(new URL(document.baseURI).hostname);
 }
 
 // Hosts of a Hub on one machine (development): `http` is allowed there.

@@ -38,8 +38,10 @@ function frame(user: string): void {
           "ul",
           { class: "bar" },
           h("li", null, "Signed in as ", bdi(user)),
-          h("li", null, link(getHubOrigin() + "/", "Account pages")),
-          h("li", null, on(h("button", { type: "button" }, "Sign out"), { click: () => signOut() })),
+          h("li", null, link(getHubOrigin() + "/auth/account", "Account pages")),
+          // The Hub's sign-out is a form that posts to the Hub; its front page
+          // has the button. The token is forgotten on the way.
+          h("li", null, on(link(getHubOrigin() + "/", "Sign out at the Hub"), { click: () => forgetSession() })),
         ),
       ),
     ),
@@ -82,6 +84,7 @@ async function start(): Promise<void> {
     return;
   }
   setHubOrigin(origin);
+  dropStaleTrip();
   const back = codeFromFragment();
   if (back !== null) {
     const worked = await exchange(back.code, back.state);
