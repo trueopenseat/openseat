@@ -926,6 +926,7 @@ pub const UNIQUE_KEYS: &[(&str, UniqueMeans)] = &[
     ("dashboard_codes_code_hash_key", UniqueMeans::NameTaken),
     ("dashboard_tokens_pkey", UniqueMeans::NameTaken),
     ("reviews_pkey", UniqueMeans::NameTaken),
+    ("review_proofs_pkey", UniqueMeans::NameTaken),
     ("deployments_pkey", UniqueMeans::NameTaken),
     ("device_codes_pkey", UniqueMeans::NameTaken),
     ("device_codes_device_code_hash_key", UniqueMeans::NameTaken),

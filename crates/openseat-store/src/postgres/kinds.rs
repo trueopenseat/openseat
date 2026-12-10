@@ -150,7 +150,6 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("use_review", Kind::R, Guard::First(reviews::USE_REVIEW)),
     ("finish_review", Kind::R, Guard::None),
     ("prove_review", Kind::R, Guard::None),
-    ("review_proof", Kind::R, Guard::None),
     ("empty_expired_reviews", Kind::R, Guard::None),
     ("empty_running_reviews", Kind::R, Guard::None),
     ("delete_expired_reviews", Kind::R, Guard::None),

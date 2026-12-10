@@ -1655,7 +1655,6 @@ const WRITE_METHODS: &[&str] = &[
     "insert_review",
     "use_review",
     "prove_review",
-    "review_proof",
     "finish_review",
     "empty_expired_reviews",
     "empty_running_reviews",
@@ -1997,12 +1996,6 @@ async fn call(store: &PgStore, method: &str) {
         "prove_review" => ignore(
             store
                 .prove_review(&random_hex(), s.id, s.user_id, NOW)
-                .await
-                .unwrap(),
-        ),
-        "review_proof" => ignore(
-            store
-                .review_proof(&random_hex(), s.id, s.user_id)
                 .await
                 .unwrap(),
         ),
