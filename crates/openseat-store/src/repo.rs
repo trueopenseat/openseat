@@ -1050,12 +1050,16 @@ pub trait EnvironmentRepo: Send + Sync {
 
     /// Lets go of the claim `number` of `member` without a tree: the
     /// environment gets `state` (a `failed` one, or `ready` again when it
-    /// has a tree). Whether the claim was the caller's.
+    /// has a tree). `caller` is the member that asks. The claim is let go
+    /// only when `member` is the caller, or when the row of `member` is
+    /// ended or gone: a claim of a member that lives is never let go by
+    /// another (C147(3)). Whether the claim was let go.
     fn release_environment_claim(
         &self,
         id: EnvironmentId,
         number: i64,
         member: &NodeId,
+        caller: &NodeId,
         state: EnvironmentState,
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;

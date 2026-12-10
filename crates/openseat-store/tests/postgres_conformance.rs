@@ -609,6 +609,8 @@ cases! {
     claims_the_succession_moves_the_claims => conformance::claims::the_succession_moves_the_claims,
     claims_a_cleaned_member_lets_go_of_its_claims =>
         conformance::claims::a_cleaned_member_lets_go_of_its_claims,
+    claims_a_claim_of_a_living_member_is_not_let_go_by_another =>
+        conformance::claims::a_claim_of_a_living_member_is_not_let_go_by_another,
 }
 
 /// A trigger that refuses to delete the record of a gone variant of the
@@ -2003,7 +2005,14 @@ async fn call(store: &PgStore, method: &str) {
             } else {
                 ignore(
                     store
-                        .release_environment_claim(e.id, 1, &member, EnvironmentState::Failed, NOW)
+                        .release_environment_claim(
+                            e.id,
+                            1,
+                            &member,
+                            &member,
+                            EnvironmentState::Failed,
+                            NOW,
+                        )
                         .await
                         .unwrap(),
                 );

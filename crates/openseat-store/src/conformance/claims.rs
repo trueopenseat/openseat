@@ -80,7 +80,7 @@ pub async fn a_build_is_claimed_by_one_member_at_a_time<S: Store>(store: &S) {
     ));
     assert!(
         !store
-            .release_environment_claim(env.id, 1, &b, EnvironmentState::Failed, NOW)
+            .release_environment_claim(env.id, 1, &b, &b, EnvironmentState::Failed, NOW)
             .await
             .unwrap()
     );
@@ -112,7 +112,7 @@ pub async fn a_build_is_claimed_by_one_member_at_a_time<S: Store>(store: &S) {
     );
     assert!(
         store
-            .release_environment_claim(env.id, 2, &b, EnvironmentState::Failed, NOW + 1)
+            .release_environment_claim(env.id, 2, &b, &b, EnvironmentState::Failed, NOW + 1)
             .await
             .unwrap()
     );
@@ -144,7 +144,7 @@ pub async fn a_build_is_claimed_by_one_member_at_a_time<S: Store>(store: &S) {
     // Deleting the environment removes its claim row.
     let row = store.environment(env.id).await.unwrap().unwrap();
     store
-        .release_environment_claim(env.id, 3, &a, EnvironmentState::Ready, NOW)
+        .release_environment_claim(env.id, 3, &a, &a, EnvironmentState::Ready, NOW)
         .await
         .unwrap();
     let row = store.environment(row.id).await.unwrap().unwrap();
@@ -322,7 +322,7 @@ pub async fn a_build_replaces_the_tree_the_row_records_when_it_ends<S: Store>(st
     let four = claim(&b).await;
     assert!(
         store
-            .release_environment_claim(env.id, four, &b, EnvironmentState::Failed, NOW)
+            .release_environment_claim(env.id, four, &b, &b, EnvironmentState::Failed, NOW)
             .await
             .unwrap()
     );
@@ -539,5 +539,76 @@ pub async fn a_cleaned_member_lets_go_of_its_claims<S: Store>(store: &S) {
     assert_eq!(
         store.cache_claim("uv").await.unwrap().unwrap().claimed_by,
         beta.id
+    );
+}
+
+/// A claim is let go by another member only when its holder is ended
+/// (C147(3)): a member that joined after a start's snapshot and builds
+/// keeps its claim.
+pub async fn a_claim_of_a_living_member_is_not_let_go_by_another<S: Store>(store: &S) {
+    let alpha = joined(store, "alpha").await;
+    store.activate_member(&alpha.id).await.unwrap();
+    let beta = joined(store, "beta").await;
+    store.activate_member(&beta.id).await.unwrap();
+    let env = environment("abab");
+    store.insert_environment(&env).await.unwrap();
+    assert_eq!(
+        store
+            .claim_environment(env.id, &beta.id, NOW)
+            .await
+            .unwrap(),
+        EnvironmentClaimed::Yes(1)
+    );
+    // Beta lives: alpha cannot let its claim go.
+    assert!(
+        !store
+            .release_environment_claim(
+                env.id,
+                1,
+                &beta.id,
+                &alpha.id,
+                EnvironmentState::Failed,
+                NOW
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.claims_of(&beta.id).await.unwrap(), vec![(env.id, 1)]);
+    // Beta ended: it can.
+    assert!(store.leave_member(&beta.id, true).await.unwrap());
+    assert!(
+        store
+            .release_environment_claim(
+                env.id,
+                1,
+                &beta.id,
+                &alpha.id,
+                EnvironmentState::Failed,
+                NOW
+            )
+            .await
+            .unwrap()
+    );
+    assert!(store.claims_of(&beta.id).await.unwrap().is_empty());
+    // The holder lets go of its own claim while it lives.
+    assert_eq!(
+        store
+            .claim_environment(env.id, &alpha.id, NOW)
+            .await
+            .unwrap(),
+        EnvironmentClaimed::Yes(2)
+    );
+    assert!(
+        store
+            .release_environment_claim(
+                env.id,
+                2,
+                &alpha.id,
+                &alpha.id,
+                EnvironmentState::Failed,
+                NOW
+            )
+            .await
+            .unwrap()
     );
 }

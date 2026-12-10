@@ -32,7 +32,10 @@ const START_BUILD: &str =
     VALUES ($1, $2, $3)";
 
 const END_BUILD: &str = "DELETE FROM environment_builds
-    WHERE environment_id = $1 AND claimed_by = $2 AND claim_number = $3";
+    WHERE environment_id = $1 AND claimed_by = $2 AND claim_number = $3
+      AND (claimed_by = $4
+           OR NOT EXISTS (SELECT 1 FROM nodes
+                          WHERE nodes.id = claimed_by AND nodes.ended_at IS NULL))";
 
 const SET_TREE: &str = "UPDATE environment_claims SET tree = $2 WHERE environment_id = $1";
 
@@ -323,7 +326,8 @@ impl EnvironmentRepo for PgStore {
                     sql(END_BUILD)
                         .bind(id.to_string())
                         .bind(member.as_str())
-                        .bind(number),
+                        .bind(number)
+                        .bind(member.as_str()),
                 )
                 .await?;
             if ended == 0 {
@@ -374,6 +378,7 @@ impl EnvironmentRepo for PgStore {
         id: EnvironmentId,
         number: i64,
         member: &NodeId,
+        caller: &NodeId,
         state: EnvironmentState,
         now: Millis,
     ) -> StoreResult<bool> {
@@ -385,7 +390,8 @@ impl EnvironmentRepo for PgStore {
                     sql(END_BUILD)
                         .bind(id.to_string())
                         .bind(member.as_str())
-                        .bind(number),
+                        .bind(number)
+                        .bind(caller.as_str()),
                 )
                 .await?;
             if ended == 0 {

@@ -516,6 +516,11 @@ where
             &open().await,
         )
         .await;
+        boxed(
+            claims::a_claim_of_a_living_member_is_not_let_go_by_another,
+            &open().await,
+        )
+        .await;
     }
 }
 

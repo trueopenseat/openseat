@@ -393,6 +393,7 @@ impl EnvironmentRepo for SqliteStore {
         id: EnvironmentId,
         number: i64,
         member: &NodeId,
+        caller: &NodeId,
         state: EnvironmentState,
         now: Millis,
     ) -> StoreResult<bool> {
@@ -400,11 +401,15 @@ impl EnvironmentRepo for SqliteStore {
         let ended = execute(
             sqlx::query(
                 "DELETE FROM environment_builds
-                 WHERE environment_id = ? AND claimed_by = ? AND claim_number = ?",
+                 WHERE environment_id = ? AND claimed_by = ? AND claim_number = ?
+                   AND (claimed_by = ?
+                        OR NOT EXISTS (SELECT 1 FROM nodes
+                                       WHERE nodes.id = claimed_by AND nodes.ended_at IS NULL))",
             )
             .bind(id.to_string())
             .bind(member.as_str())
-            .bind(number),
+            .bind(number)
+            .bind(caller.as_str()),
             &mut *tx,
         )
         .await?;

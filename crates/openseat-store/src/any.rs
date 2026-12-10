@@ -878,7 +878,7 @@ forward! {
         fn environment_claim(id: EnvironmentId) -> StoreResult<Option<EnvironmentClaim>>;
         fn claim_environment(id: EnvironmentId, member: &NodeId, now: Millis) -> StoreResult<EnvironmentClaimed>;
         fn finish_environment_claim(id: EnvironmentId, end: &ClaimEnd<'_>, now: Millis) -> StoreResult<Environment>;
-        fn release_environment_claim(id: EnvironmentId, number: i64, member: &NodeId, state: EnvironmentState, now: Millis) -> StoreResult<bool>;
+        fn release_environment_claim(id: EnvironmentId, number: i64, member: &NodeId, caller: &NodeId, state: EnvironmentState, now: Millis) -> StoreResult<bool>;
         fn claims_of(member: &NodeId) -> StoreResult<Vec<(EnvironmentId, i64)>>;
         fn held_builds() -> StoreResult<Vec<(EnvironmentId, NodeId, i64)>>;
         fn recorded_trees() -> StoreResult<Vec<String>>;
