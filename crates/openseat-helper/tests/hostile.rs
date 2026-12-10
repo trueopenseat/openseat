@@ -6946,6 +6946,7 @@ fn a_deadline_is_armed_for_what_is_left_on_the_timers_own_clock() {
     assert_eq!(armed[0].service, unit);
     // The program the timer starts makes the mark and stops the unit.
     let program = &armed[0].program;
+    assert_eq!(program[0], "/usr/lib/openseat/openseat-helper");
     assert_eq!(program[1], "deadline");
     assert_eq!(program[2], unit);
     let result = world

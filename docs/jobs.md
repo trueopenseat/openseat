@@ -431,6 +431,42 @@ a stop finds nothing, and the run, `lost`, is not tried again; its
 message says so. A start refused with `run.failed` is tried again as
 `retries` says.
 
+### What stops a run
+
+A run ends in one of these ways, and its record says which.
+
+*   **It ends by itself.** Its own exit code is kept. A run that ends
+    between the moment a stop is decided and the moment the stop
+    arrives keeps its own end; it is not recorded as stopped.
+*   **Its time limit.** `run_timeout`, kept with the run (see above).
+*   **A cancel.** A cancelled run is recorded `cancelled`, whatever else
+    happened to it at the same time, and is not started again.
+*   **Its moving deadline.** On a cluster (PostgreSQL) and on a backend
+    that can arm one (`systemd` with the current helper, and `podman`),
+    the Hub gives each run a deadline: the time of its last good
+    heartbeat plus `cluster.run_grace`, on the boot clock of the host.
+    The Hub moves it on one sixth of the grace after the last move
+    (at a grace of 2 minutes: every 20 seconds), and tries a refused
+    round again after 5 seconds. A Hub that is stopped, killed or cut
+    off from the database moves nothing, and the host stops the run at
+    its deadline, not the Hub: on `systemd` a timer of the helper stops
+    the unit, on `podman` the run's supervisor reads a file the Hub
+    writes. A run that ignores the stop signal is killed 10 seconds
+    later. The run's result says `deadline`, and its record says `lost`
+    with the detail `deadline`; **such a run is started again by
+    `retries`**, because it is known to be stopped.
+*   **No deadline.** A run that has none (the `process` backend, a
+    helper that cannot arm one, SQLite) goes on while the Hub is away.
+    On a cluster a run like that on a node that is gone is recorded
+    `lost` with the detail `may_still_run` and is not started again. On
+    SQLite the one Hub records the end of the run when it is back, and
+    the run's unit has no timer.
+
+A build that writes a cache has a deadline like any other run. A run is
+recorded as having a deadline only once the backend has answered that
+the first one is armed: a Hub that dies before that leaves a run that is
+not started again, never one that runs twice.
+
 ### Directories of runs that are left behind
 
 Each run has a directory `runs/<run id>` in the data directory, which is

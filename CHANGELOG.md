@@ -11014,3 +11014,33 @@ The round answers decision C142 of the specification (the review
   is made. `tests/cluster_storage.rs` uses it for a copy of the data
   directory, and gives the first node of the attribute-times test the
   same kind of file system as the second.
+
+### Stage 5, piece 5.2d2, the fix round: what the review found (C141)
+
+- **A run has a deadline from its start, or is recorded as having none**
+  (C141(1)): a run is taken with no deadline recorded. The first one is
+  armed right after the unit starts, and only the backend's answer writes
+  `has_deadline` (a new store call, `set_run_deadline`, which changes
+  nothing else). The extension loop records it too after a successful
+  arm, and skips a backend that cannot arm. A Hub that dies before the
+  answer, or a helper that does not know the request, leaves a run that is
+  not started again, never one that runs twice.
+- **The capability is advertised after the helper said it can arm**: the
+  `systemd` backend asks the helper once at its start (a request for a
+  unit that cannot exist: `not found` means it can arm, an older protocol
+  means it cannot), and an older helper met later ends the capability.
+- **The helper** refuses a deadline for a unit that is not going; one rule
+  (`is_hub_unit`) decides which units are the Hub's; timer names do not
+  repeat in one instant.
+- **On podman** the deadline file is in the run's directory on the host,
+  which the container mounts read-only, so a run cannot write or remove
+  it; no directory is made for a run that is gone.
+- Docs: `docs/jobs.md` (what stops a run), `docs/cluster.md`,
+  `docs/security-review.md` and `packaging/README.md` (the helper's unit
+  file is unchanged).
+- Tests: the helper's two clocks with a ten-minute difference, a second
+  timer replacing the first, the refusals; the backend's capability;
+  `podman_fake` for the command and for the file; a conformance case of a
+  deadline; the store's call; four tests of the first arming in the runner.
+  Tests on a booted host are written and were not run on the machine of
+  this round.

@@ -769,17 +769,16 @@ impl Helper {
             ),
             _ => None,
         };
-        let helper = std::env::current_exe()
-            .ok()
-            .and_then(|path| path.to_str().map(str::to_owned))
-            .ok_or_else(|| {
-                Refusal::new(
-                    HelperErrorCode::Failed,
-                    "the helper's own path is not known",
-                )
-            })?;
+        // The program the timer starts is this helper, as it is for the
+        // run's own end: the launcher the units name.
+        let helper = self.policy.host.launcher.to_str().ok_or_else(|| {
+            Refusal::new(
+                HelperErrorCode::Failed,
+                "the helper's own path is not known",
+            )
+        })?;
         let program = crate::deadline::deadline_program(
-            &helper,
+            helper,
             unit,
             result_dir.as_deref().and_then(|dir| dir.to_str()),
         );

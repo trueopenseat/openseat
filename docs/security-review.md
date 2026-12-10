@@ -1019,3 +1019,49 @@ token and "Sign out everywhere else" ask for none.
 *   The "someone else signed in" check is tested for `oidc` only.
 *   A provider that really honours `prompt=login`, `max_age=0` and
     `ForceAuthn` was not run; the tests use a stand-in provider.
+
+## The helper's request `set_deadline` (stage 5, piece 5.2d2, 2026-12-10)
+
+The helper has a new request, `set_deadline`, and a new program mode,
+`deadline`. Both are read, tested with a stand-in for systemd, and (where
+a host is available) tested on a booted host; the host tests were not
+run when this was written.
+
+### What the request does as root
+
+*   It names a unit and a time on the boot clock. The helper refuses the
+    request unless the unit is a run or an instance of the Hub, by the
+    same rule the protocol uses for every unit (`is_hub_unit`), unless
+    the unit is going now (active or activating, not ending), and unless
+    the time is no further than the grace from the helper's own reading
+    of the boot clock. A unit that is not going is answered `not found`,
+    which is also how the Hub learns that the helper knows the request.
+*   It makes a transient timer of systemd bound to the unit, for what is
+    left by the helper's own clock, and stops the timers it made for the
+    unit before. The timer's name has a counter that never repeats, also
+    for two requests in one instant.
+*   The timer starts the helper itself (the path of the helper's unit,
+    not the running binary) as `deadline <unit> <result>`. That program
+    makes the file `deadline` beside the result by exclusive create, so
+    that a mark is made once and a result that exists is not changed, and
+    then stops the unit. The end is `deadline` only with the mark and a
+    unit that did not end by itself.
+
+### Why this does not widen what the helper can do
+
+*   The caller is the Hub's user, as for every request. The request can
+    only end a unit of the Hub's own, sooner than its own limit; it
+    starts nothing and takes no path from the caller: the result's
+    directory is made by the helper from the unit's name.
+*   The helper's unit file is unchanged: the four capabilities and the
+    other settings are as before (see `packaging/README.md`).
+*   A run cannot move its own deadline. On podman the deadline file is in
+    the run's directory on the host, which the container mounts
+    read-only, so the workload can neither write nor remove it.
+
+### Not tested
+
+*   The tests on a booted host (`host_systemd.rs`, `e2e_systemd.rs`) are
+    written and compile. They run in the scheduled jobs on hosted
+    machines; they were not run here, where there is no systemd as the
+    first process.

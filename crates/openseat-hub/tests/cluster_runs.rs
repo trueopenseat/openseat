@@ -699,3 +699,71 @@ fn a_hub_started_again_after_it_was_declared_gone_takes_its_run_back() {
     );
     assert_eq!(requested(&cluster, space).len(), 1, "no second run");
 }
+
+/// [5.2d2, C141, C91] A run that has no deadline, because the node's
+/// backend cannot arm one (the `process` backend of the harness), on a
+/// node whose Hub is gone: after the wait it is recorded `lost` with
+/// `may_still_run`, and `retries` does not start it again, since it may
+/// still be going. The lines of the plan that need a deadline (a run
+/// stopped at its deadline and retried on the other node) need the
+/// `systemd` backend, which the harness does not give a node; they are
+/// in `e2e_systemd.rs` and run on a booted host.
+#[test]
+fn a_run_without_a_deadline_on_a_node_that_is_gone_is_lost_as_may_still_run_and_not_retried() {
+    let test = "a_run_without_a_deadline_on_a_node_that_is_gone";
+    let Some((cluster, token)) = two_nodes(test) else {
+        return;
+    };
+    let space = "nodeadline";
+    let (lines, hold) = steady_job(&cluster, space);
+    let patched = cluster.node(0).api().request(
+        "PATCH",
+        &format!("/api/v1/spaces/{space}"),
+        Some(&token),
+        Some(r#"{"settings": {"job": {"retries": 1}}}"#),
+    );
+    assert_eq!(patched.status, 200, "{:?}", patched.json());
+    runs_done(&cluster);
+    std::fs::write(&hold, "").unwrap();
+    let (run, node, earlier) = run_going(&cluster, &token, space, &lines);
+    assert_eq!(
+        cluster
+            .database()
+            .sql(&format!("SELECT has_deadline FROM runs WHERE id = '{run}'"))[0]["has_deadline"],
+        false,
+        "the process backend arms no deadline"
+    );
+
+    node.kill_hub();
+    let killed = Instant::now();
+    eventually("the run to be lost", Duration::from_secs(360), || {
+        let row = run_row(&cluster, &run);
+        if row["state"] == "running" {
+            return false;
+        }
+        assert_eq!(row["state"], "lost", "{row:?}");
+        true
+    });
+    assert!(
+        killed.elapsed() >= WAIT - Duration::from_secs(6),
+        "lost before the wait was over: {:?}",
+        killed.elapsed()
+    );
+    let lost = run_row(&cluster, &run);
+    assert_eq!(lost["node_id"], earlier.as_str(), "{lost:?}");
+    let events = run_events(&cluster, "run.lost", &run);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(
+        events[0]["detail"].to_string().contains("may_still_run"),
+        "{events:?}"
+    );
+    std::thread::sleep(Duration::from_secs(20));
+    assert_eq!(requested(&cluster, space).len(), 1, "no second run");
+    assert!(
+        cluster
+            .database()
+            .sql(&format!("SELECT id FROM runs WHERE retry_of = '{run}'"))
+            .is_empty()
+    );
+    std::fs::remove_file(&hold).unwrap();
+}

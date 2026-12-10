@@ -622,6 +622,33 @@ instances there are. On SQLite the Hub is alone and decides by itself.
 *   A node that cannot reach the database starts no instance, counts
     no crash, and serves the sessions it has.
 
+## The moving deadline of a run
+
+Each run on a backend that can arm one has a deadline. The node that
+holds the run moves it on while the node is well: the new deadline is
+the time of the last good heartbeat plus `cluster.run_grace`, on the
+boot clock of the host (a clock that does not follow changes of the wall
+clock). The Hub does not keep the deadline: the helper arms a timer of
+systemd bound to the run's unit, and a podman run's supervisor reads a
+file. The host stops the run at the deadline also when the Hub is dead,
+stopped or cut off from the database.
+
+*   The helper reads the boot clock itself and arms the timer for what is
+    left, so a difference between the Hub's clock and the helper's does
+    no harm.
+*   A run stopped at its deadline says `deadline` in its result, and is
+    recorded `lost` with `"detail": "deadline"` after the janitor's wait
+    (see [The runs of a member that is gone](#the-runs-of-a-member-that-is-gone)).
+    Because it is known to be stopped, **`retries` starts it again**,
+    also on another node.
+*   A run that ends by itself between the deadline's mark and the stop
+    keeps its own end.
+*   A run is recorded as having a deadline only after the first one is
+    armed. A Hub that dies before that leaves a run without one, which is
+    not started again.
+*   Whether a node's backends can arm a deadline is one of the items in
+    which nodes are compared (see [Nodes must be alike](#nodes-must-be-alike)).
+
 ## `[cluster]`
 
 Three keys set how nodes watch each other. They are used only with
@@ -650,14 +677,11 @@ records that member's runs as `lost`.
 These parts of stage 5.2 are not built yet:
 
 *   several nodes serving one database at one time;
-*   a deadline for each run, by which a run of a node that went silent
-    is stopped on that node and can then be started again on another
-    by its `retries`. What is built: a space's limits on runs hold
-    across nodes, a run is ended and its output written only by the
-    node that holds it (see
-    [jobs.md](./jobs.md#the-operators-limits)), a node that comes back
-    takes its runs back, and a run of a node that stays away is
-    recorded `lost` and left for an administrator to start again;
+*   a deadline on backends that cannot arm one: the `process` kind, and
+    a helper older than this release. A run of such a backend on a node
+    that stays away is recorded `lost` with `may_still_run` and left for
+    an administrator to start again (see
+    [The moving deadline of a run](#the-moving-deadline-of-a-run));
 *   a user's own instance on one node, and a browser's session on another
     node ([`node.session_elsewhere`](./troubleshooting.md#nodesession_elsewhere));
 *   the trees of builds, runs and instances through the guarded calls

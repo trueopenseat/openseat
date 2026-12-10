@@ -1385,7 +1385,9 @@ pub trait Backend: Send + Sync + 'static {
 
     /// Moves the run's deadline to `deadline` on the clock that counts
     /// from boot (C91). `grace` is `cluster.run_grace`. Kinds with no
-    /// moving deadline do nothing.
+    /// moving deadline do nothing. Only runs have one for now: the design
+    /// sketch names a call for any target, and builds and instances take
+    /// it up when they need it.
     fn move_run_deadline(
         &self,
         run: &RunRef,

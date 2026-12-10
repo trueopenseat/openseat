@@ -5255,3 +5255,35 @@ async fn a_run_stopped_at_its_deadline_is_lost_with_the_detail_and_tried_again()
     let retry = runs_of(&hub, space.id, 2).await[0].clone();
     assert_eq!(retry.retry_of, Some(run.id));
 }
+
+/// [C141(5), L4] A run that was cancelled, and that the backend then says
+/// ended at its deadline, ends `cancelled` and is not tried again: the
+/// cancel is decided before the way the run ended is looked at.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_run_that_the_backend_reports_stopped_at_its_deadline_stays_cancelled() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "[job]\nretries = 2\n").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    hub.fake.hold_run_stops(true);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    hub.deployer
+        .cancel_run(going.id, Some(hub.user))
+        .await
+        .unwrap();
+    // The stop is held, so the run is still there to be ended by the
+    // host's timer in the same moment.
+    assert!(hub.fake.end_run(going.id, RunEnd::Deadline, None));
+    hub.fake.hold_run_stops(false);
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Cancelled, "{run:?}");
+    assert_eq!(run.reason, Some(ErrorCode::RunCancelled));
+    for _ in 0..20 {
+        tick(&hub).await;
+    }
+    assert_eq!(
+        hub.store.list_runs(space.id, None, 10).await.unwrap().len(),
+        1,
+        "a cancelled run is not tried again"
+    );
+}

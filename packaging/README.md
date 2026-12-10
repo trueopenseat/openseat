@@ -244,6 +244,22 @@ Checked on the files here without starting anything:
     `openseat-helper.service`; builds get these three and nothing else of
     the helper's environment.
 
+## The helper's unit file and the moving deadline
+
+`openseat-helper.service` is unchanged by the moving deadline of runs
+(`set_deadline`, see `docs/cluster.md`). Its capabilities are the four
+of before: `CAP_CHOWN`, `CAP_FOWNER`, `CAP_DAC_OVERRIDE` and
+`CAP_DAC_READ_SEARCH`. The reason is that the helper does not do the
+work of the deadline itself. It asks systemd, which it already talks to
+for every unit, for a transient timer bound to the run's unit; systemd
+starts the timer's program, `openseat-helper deadline <unit> <result>`,
+in a unit of its own as root, makes the mark beside the result and stops
+the unit. The path of that program is the helper's own, which must stay
+under `/usr` as for every unit. Nothing new is written or opened that the
+unit's file systems did not already allow. A host that cannot start the
+timer's program does not give a deadline, and the Hub then records runs
+without one.
+
 ## Known limits
 
 *   Instances with `network = "allow"` can reach every
