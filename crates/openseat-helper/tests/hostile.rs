@@ -199,7 +199,11 @@ impl TimerHost for SharedTimers {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1
     }
-    fn start_timer(&self, plan: &TimerPlan) -> Result<(), String> {
+    fn start_timer(
+        &self,
+        plan: &TimerPlan,
+        _budget: &openseat_helper::deadline::Budget,
+    ) -> Result<(), String> {
         self.0.armed.lock().unwrap().push(TimerPlan {
             unit: plan.unit.clone(),
             on_boot_secs: plan.on_boot_secs,
@@ -208,7 +212,12 @@ impl TimerHost for SharedTimers {
         });
         Ok(())
     }
-    fn stop_earlier(&self, service: &str, keep: &str) -> Result<(), String> {
+    fn stop_earlier(
+        &self,
+        service: &str,
+        keep: &str,
+        _budget: &openseat_helper::deadline::Budget,
+    ) -> Result<(), String> {
         self.0
             .stopped
             .lock()
@@ -7062,13 +7071,22 @@ impl TimerHost for LiveTimers {
     fn generation(&self, _service: &str) -> u64 {
         self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
     }
-    fn start_timer(&self, plan: &TimerPlan) -> Result<(), String> {
+    fn start_timer(
+        &self,
+        plan: &TimerPlan,
+        _budget: &openseat_helper::deadline::Budget,
+    ) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(30));
         self.live.lock().unwrap().push(plan.unit.clone());
         std::thread::sleep(Duration::from_millis(30));
         Ok(())
     }
-    fn stop_earlier(&self, service: &str, keep: &str) -> Result<(), String> {
+    fn stop_earlier(
+        &self,
+        service: &str,
+        keep: &str,
+        _budget: &openseat_helper::deadline::Budget,
+    ) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(30));
         let prefix = format!(
             "dl-{}-",
@@ -7096,7 +7114,7 @@ fn two_deadlines_of_one_unit_at_once_leave_exactly_one_timer_the_newer() {
                     openseat_helper::deadline::arm_deadline(
                         &host,
                         unit,
-                        Duration::from_secs(30),
+                        boot_ms() + 30_000,
                         vec!["/bin/true".to_owned()],
                     )
                     .unwrap();
@@ -7125,7 +7143,11 @@ impl TimerHost for Meeting {
     fn generation(&self, _service: &str) -> u64 {
         1
     }
-    fn start_timer(&self, _plan: &TimerPlan) -> Result<(), String> {
+    fn start_timer(
+        &self,
+        _plan: &TimerPlan,
+        _budget: &openseat_helper::deadline::Budget,
+    ) -> Result<(), String> {
         use std::sync::atomic::Ordering;
         self.inside.fetch_add(1, Ordering::SeqCst);
         let waited = std::time::Instant::now();
@@ -7137,7 +7159,12 @@ impl TimerHost for Meeting {
         }
         Ok(())
     }
-    fn stop_earlier(&self, _service: &str, _keep: &str) -> Result<(), String> {
+    fn stop_earlier(
+        &self,
+        _service: &str,
+        _keep: &str,
+        _budget: &openseat_helper::deadline::Budget,
+    ) -> Result<(), String> {
         Ok(())
     }
 }
@@ -7157,7 +7184,7 @@ fn the_deadlines_of_two_units_are_armed_at_the_same_time() {
                 openseat_helper::deadline::arm_deadline(
                     host,
                     unit,
-                    Duration::from_secs(30),
+                    boot_ms() + 30_000,
                     vec!["/bin/true".to_owned()],
                 )
                 .unwrap();
@@ -7168,5 +7195,326 @@ fn the_deadlines_of_two_units_are_armed_at_the_same_time() {
         host.met.load(std::sync::atomic::Ordering::SeqCst),
         2,
         "each saw the other inside its start"
+    );
+}
+
+/// The boot clock in milliseconds, as the helper reads it.
+fn boot_ms() -> u64 {
+    u64::try_from(openseat_helper::deadline::boot_now().as_millis()).unwrap()
+}
+
+/// A service manager whose first start of a timer is slow, and which
+/// remembers for what time each timer was made on the boot clock.
+struct Slow {
+    started: std::sync::atomic::AtomicU64,
+    first_delay: Duration,
+    plans: Mutex<Vec<u64>>,
+    clock: std::time::Instant,
+    boot0: Duration,
+}
+
+impl TimerHost for Slow {
+    fn timer_now(&self) -> Duration {
+        self.boot0 + self.clock.elapsed()
+    }
+    fn boot_now(&self) -> Duration {
+        self.boot0 + self.clock.elapsed()
+    }
+    fn generation(&self, _service: &str) -> u64 {
+        self.started
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+    fn start_timer(
+        &self,
+        plan: &TimerPlan,
+        _budget: &openseat_helper::deadline::Budget,
+    ) -> Result<(), String> {
+        self.plans.lock().unwrap().push(plan.on_boot_secs);
+        if plan.unit.ends_with("-1.timer") {
+            std::thread::sleep(self.first_delay);
+        }
+        Ok(())
+    }
+    fn stop_earlier(
+        &self,
+        _service: &str,
+        _keep: &str,
+        _budget: &openseat_helper::deadline::Budget,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn slow(first_delay: Duration) -> Slow {
+    Slow {
+        started: Default::default(),
+        first_delay,
+        plans: Default::default(),
+        clock: std::time::Instant::now(),
+        boot0: Duration::from_secs(10_000),
+    }
+}
+
+/// Waits until `done` holds, for up to 20 s.
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let began = std::time::Instant::now();
+    while !done() {
+        assert!(began.elapsed() < Duration::from_secs(20), "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// [C154(1)] An arming that waited behind another of its unit arms for the
+/// deadline it was given, not for that deadline and the wait.
+#[test]
+fn an_arming_that_waited_behind_another_arms_for_the_original_deadline() {
+    let host = slow(Duration::from_secs(2));
+    let unit = "openseat-r-3-1.service";
+    let deadline_ms = 10_000_000 + 30_000; // 30 s after the boot clock's start
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            openseat_helper::deadline::arm_deadline(&host, unit, deadline_ms, vec![]).unwrap();
+        });
+        // The second request comes while the first is slow, and waits.
+        until("the first to be at work", || {
+            !host.plans.lock().unwrap().is_empty()
+        });
+        scope.spawn(|| {
+            openseat_helper::deadline::arm_deadline(&host, unit, deadline_ms, vec![]).unwrap();
+        });
+    });
+    let plans = host.plans.lock().unwrap().clone();
+    assert_eq!(plans.len(), 2);
+    // Whole seconds, rounded up: a few milliseconds may carry over.
+    assert!((10_030..=10_031).contains(&plans[0]), "{plans:?}");
+    assert!(
+        (10_030..=10_031).contains(&plans[1]),
+        "the second waited about 2 s and still arms for the deadline: {plans:?}"
+    );
+}
+
+/// [C154(2)] A unit takes one arming at work and one waiting. A third
+/// request is refused at once as busy, and a wait has a limit.
+#[test]
+fn a_unit_takes_no_second_waiting_request_and_a_wait_has_a_limit() {
+    use openseat_helper::deadline::{ArmError, arm_deadline_waiting, unit_waiting};
+    let host = slow(Duration::from_secs(6));
+    let unit = "openseat-r-4-1.service";
+    let deadline_ms = 10_000_000 + 30_000;
+    let arm = |wait: Duration| {
+        arm_deadline_waiting(
+            &host,
+            unit,
+            deadline_ms,
+            vec![],
+            wait,
+            Duration::from_secs(60),
+        )
+    };
+    let (waiter_answer, third_answer, third_took) = std::thread::scope(|scope| {
+        scope.spawn(|| arm(Duration::from_secs(30)));
+        until("the first to be at work", || {
+            !host.plans.lock().unwrap().is_empty()
+        });
+        // One waits, with a limit shorter than the first's work.
+        let waiter = scope.spawn(|| arm(Duration::from_secs(2)));
+        until("the waiter to wait", || unit_waiting(unit));
+        // A third is refused at once.
+        let began = std::time::Instant::now();
+        let third = arm(Duration::from_secs(30));
+        let took = began.elapsed();
+        (waiter.join().unwrap(), third, took)
+    });
+    assert!(
+        matches!(third_answer, Err(ArmError::Busy(_))),
+        "{third_answer:?}"
+    );
+    assert!(third_took < Duration::from_secs(1), "{third_took:?}");
+    assert!(
+        matches!(waiter_answer, Err(ArmError::Failed(ref m)) if m.contains("waited")),
+        "{waiter_answer:?}"
+    );
+    assert_eq!(
+        host.plans.lock().unwrap().len(),
+        1,
+        "the waiter armed nothing"
+    );
+    // After all that no unit is kept.
+    assert_eq!(
+        openseat_helper::deadline::unit_locks_kept("openseat-r-4-"),
+        0,
+        "the slots are given back"
+    );
+}
+
+/// [C154 round 3, 1] The waiter goes before a newcomer that arrives when
+/// the holder lets go: a newcomer is refused as busy while a waiter has
+/// not taken the free slot, and is not let past it. Many newcomers try at
+/// once and over again; the waiter's timer is made second, and none of
+/// the newcomers' is made before it.
+#[test]
+fn a_newcomer_does_not_take_the_slot_from_the_waiter_that_came_first() {
+    use openseat_helper::deadline::{ArmError, arm_deadline_waiting, unit_waiting};
+    let host = slow(Duration::from_millis(400));
+    let unit = "openseat-r-6-1.service";
+    let arm = |deadline_ms: u64| {
+        arm_deadline_waiting(
+            &host,
+            unit,
+            deadline_ms,
+            vec![],
+            Duration::from_secs(10),
+            Duration::from_secs(60),
+        )
+    };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        // The holder, for the deadline of second 30, then the waiter, for 40.
+        scope.spawn(|| arm(10_000_000 + 30_000).unwrap());
+        until("the holder to be at work", || {
+            !host.plans.lock().unwrap().is_empty()
+        });
+        let waiter = scope.spawn(|| arm(10_000_000 + 40_000).unwrap());
+        until("the waiter to wait", || unit_waiting(unit));
+        // Newcomers for the deadline of second 50, over and over, until
+        // the waiter is done.
+        let newcomers: Vec<_> = (0..3)
+            .map(|_| {
+                scope.spawn(|| {
+                    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        match arm(10_000_000 + 50_000) {
+                            Ok(()) | Err(ArmError::Busy(_)) => {}
+                            Err(other) => panic!("{other:?}"),
+                        }
+                        std::thread::yield_now();
+                    }
+                })
+            })
+            .collect();
+        waiter.join().unwrap();
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        for newcomer in newcomers {
+            newcomer.join().unwrap();
+        }
+    });
+    let plans = host.plans.lock().unwrap().clone();
+    assert!((10_030..=10_031).contains(&plans[0]), "{plans:?}");
+    assert!(
+        (10_040..=10_041).contains(&plans[1]),
+        "the waiter, which came first, goes next: {plans:?}"
+    );
+}
+
+/// [C154 round 3, 2] One request has one budget: a request whose budget
+/// runs out while it waits for the unit fails, and the host is not asked.
+#[test]
+fn a_request_whose_budget_is_spent_waiting_fails_before_it_asks_the_host() {
+    use openseat_helper::deadline::{ArmError, arm_deadline_waiting, unit_waiting};
+    let host = slow(Duration::from_secs(4));
+    let unit = "openseat-r-7-1.service";
+    let answer = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            arm_deadline_waiting(
+                &host,
+                unit,
+                10_000_000 + 30_000,
+                vec![],
+                Duration::from_secs(30),
+                Duration::from_secs(60),
+            )
+        });
+        until("the first to be at work", || {
+            !host.plans.lock().unwrap().is_empty()
+        });
+        let _ = unit_waiting(unit);
+        // The wait is allowed 30 s, the whole request only 1 s.
+        arm_deadline_waiting(
+            &host,
+            unit,
+            10_000_000 + 30_000,
+            vec![],
+            Duration::from_secs(30),
+            Duration::from_secs(1),
+        )
+    });
+    assert!(
+        matches!(answer, Err(ArmError::Failed(ref m)) if m.contains("waited")),
+        "{answer:?}"
+    );
+    assert_eq!(host.plans.lock().unwrap().len(), 1);
+}
+
+/// [C154(3, 6)] Many armings of many units, with waits and refusals at
+/// once, leave no slot behind; a panic in an arming gives its slot back.
+#[test]
+fn the_slots_of_units_are_empty_after_concurrent_armings_and_after_a_panic() {
+    use openseat_helper::deadline::arm_deadline_waiting;
+    struct Panics;
+    impl TimerHost for Panics {
+        fn timer_now(&self) -> Duration {
+            Duration::from_secs(1)
+        }
+        fn generation(&self, _service: &str) -> u64 {
+            1
+        }
+        fn start_timer(
+            &self,
+            _plan: &TimerPlan,
+            _budget: &openseat_helper::deadline::Budget,
+        ) -> Result<(), String> {
+            panic!("scripted fault: the arming panics");
+        }
+        fn stop_earlier(
+            &self,
+            _service: &str,
+            _keep: &str,
+            _budget: &openseat_helper::deadline::Budget,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let host = LiveTimers::default();
+    std::thread::scope(|scope| {
+        for n in 0..16 {
+            let host = &host;
+            scope.spawn(move || {
+                let unit = format!("openseat-r-5-{}.service", n % 3);
+                let _ = arm_deadline_waiting(
+                    host,
+                    &unit,
+                    boot_ms() + 30_000,
+                    vec![],
+                    Duration::from_secs(5),
+                    Duration::from_secs(30),
+                );
+            });
+        }
+    });
+    let panicked = std::thread::spawn(|| {
+        let _ = arm_deadline_waiting(
+            &Panics,
+            "openseat-r-5-9.service",
+            boot_ms() + 30_000,
+            vec![],
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+        );
+    })
+    .join();
+    assert!(panicked.is_err(), "the arming panicked");
+    // The unit is free again.
+    arm_deadline_waiting(
+        &LiveTimers::default(),
+        "openseat-r-5-9.service",
+        boot_ms() + 30_000,
+        vec![],
+        Duration::from_secs(1),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    assert_eq!(
+        openseat_helper::deadline::unit_locks_kept("openseat-r-5-"),
+        0
     );
 }

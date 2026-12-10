@@ -11262,7 +11262,8 @@ instance on one node.
 - **The shim reads the deadline file once before it starts the
   command.** A run whose deadline passed while its container was made
   does no work; it says so in its log and ends with the record of a
-  deadline.
+  deadline. Where the Hub can read that record the run is retried;
+  elsewhere it ends as failed with status 143 and is not retried.
 - **The helper's arming lock is per unit**, kept only while in use, and
   every command of an arming has a limit of 20 seconds, after which the
   child is killed and the request fails with the earlier timer standing.
@@ -11271,6 +11272,36 @@ instance on one node.
   earlier release.
 - Tests: the first arming answered "not going" (`jobs.rs`), the note and
   the shim's start check, two units arming at once, a hung command.
+
+### Stage 5, piece 5.2d2, after the merge (C154)
+
+- **The helper counts the time left after it holds the unit's lock.**
+  `arm_deadline` takes the deadline itself and reads the boot clock when
+  the lock is held, just before the timer is made, so a request that
+  waited does not arm later than the deadline the Hub records. A deadline
+  that has passed by then arms a timer for this second, which stops the
+  unit at once, as before.
+- **The wait for a unit's lock has a limit** of 10 seconds, shorter than
+  the Hub's time for a request. A unit has one arming at work and one
+  waiting; a third request is refused at once as busy, which the Hub
+  treats as an error to try again in its next round.
+- The lock map is emptied by a guard, also after a panic. A command that
+  was killed leaves no newer timer behind where a stop can reach it, and
+  its output is read without a thread that a grandchild could block.
+- Docs: a run not started for a deadline that had passed is retried only
+  where the Hub can read the shim's record.
+- Tests: an arming behind another arms for the original deadline; the
+  busy and the limit; the slots after concurrent armings and a panic; the
+  probe comes first in `establish`.
+- **Last points of the review of C154.** A request that arrives while a
+  waiter has not yet taken a free unit is refused as busy, so the older
+  request goes first and its timer cannot stop a newer one. One request
+  has one budget of 24 seconds from its arrival, for the wait and every
+  command; the helper answers an error when it is spent, and with the
+  best-effort stop after a failure it has answered before the Hub's 30
+  seconds. A timer's second is the sum of the clock and what is left,
+  rounded up as one, so it never fires before the deadline. A command
+  whose wait failed is killed and reaped.
 
 ### Stage 5, piece 5.2c2, fix round (C144, C126, C131, C148 to C152)
 

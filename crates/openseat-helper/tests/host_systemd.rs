@@ -3234,10 +3234,19 @@ fn after_a_helper_killed_between_a_timer_and_the_stop_of_the_earlier_one_one_tim
         fn generation(&self, service: &str) -> u64 {
             SystemdTimers.generation(service)
         }
-        fn start_timer(&self, plan: &TimerPlan) -> Result<(), String> {
-            SystemdTimers.start_timer(plan)
+        fn start_timer(
+            &self,
+            plan: &TimerPlan,
+            _budget: &openseat_helper::deadline::Budget,
+        ) -> Result<(), String> {
+            SystemdTimers.start_timer(plan, _budget)
         }
-        fn stop_earlier(&self, _service: &str, _keep: &str) -> Result<(), String> {
+        fn stop_earlier(
+            &self,
+            _service: &str,
+            _keep: &str,
+            _budget: &openseat_helper::deadline::Budget,
+        ) -> Result<(), String> {
             Err("the helper was killed".to_owned())
         }
     }
@@ -3258,7 +3267,7 @@ fn after_a_helper_killed_between_a_timer_and_the_stop_of_the_earlier_one_one_tim
         let killed = openseat_helper::deadline::arm_deadline(
             &Killed,
             &unit,
-            Duration::from_secs(60),
+            boot_ms() + 60_000,
             program.clone(),
         );
         assert!(killed.is_err());
@@ -3294,7 +3303,7 @@ fn a_deadline_is_refused_for_a_unit_that_is_not_the_hubs_and_for_one_beyond_the_
     if !should_run() {
         return;
     }
-    let world = World::new(60000, None, Vec::new());
+    let world = World::new(58900, None, Vec::new());
     let run = HostRun::new(&world, "echo started\nsleep 300\n");
     run.start(&world, Duration::from_secs(300));
     let unit = run_unit(&run.instance);
