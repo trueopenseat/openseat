@@ -483,13 +483,18 @@ pub async fn create(
     // A sealed value is emptied when the review runs out, not at the next
     // sweep (DB-26 (6)): this review's end is the time, and only the
     // reviews that have run out by then are emptied (DB-28 (3)).
-    let (store, wait) = (app.store.clone(), REVIEW_SECS as u64 + 1);
-    let clock = app.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-        let _ = store.empty_expired_reviews(clock.now()).await;
-    });
+    tokio::spawn(empty_when_over(
+        app.clone(),
+        std::time::Duration::from_secs(REVIEW_SECS as u64 + 1),
+    ));
     Ok(created(&to_api(&row, now)?))
+}
+
+/// After `wait`, empties the reviews that have run out by then: those, and
+/// no other (DB-28 (3)); a review that still waits keeps its changes.
+pub async fn empty_when_over(app: Arc<App>, wait: std::time::Duration) {
+    tokio::time::sleep(wait).await;
+    let _ = app.store.empty_expired_reviews(app.now()).await;
 }
 
 /// `GET /reviews/{id}`: only for the session that prepared it.
