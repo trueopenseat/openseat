@@ -52,6 +52,12 @@ jobs:
         run: cargo clippy -p openseat-hub --no-default-features --all-targets --locked -- -D warnings
       - name: Dependency rule
         run: cargo xtask check-deps
+      # The files the Hub serves for the dashboard are what its source builds.
+      - name: The dashboard's built files are current
+        working-directory: dashboard
+        run: |
+          npm ci --ignore-scripts
+          node build.mjs --check
       # Only the code of a backend kind names that kind (C37, C53).
       - name: Kind-neutral code
         run: cargo xtask check-kinds

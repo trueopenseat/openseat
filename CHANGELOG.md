@@ -11145,3 +11145,25 @@ The round answers decision C142 of the specification (the review
 - Tests: `tests/reviews.rs` (12), unit tests of the words and the limits,
   the store's conformance on both databases; the table of the dashboard's
   token lists the two routes.
+
+### Dashboard, piece D3b: the first screens
+
+- The dashboard's own code: TypeScript in `dashboard/src/`, no library, built
+  by `dashboard/build.mjs` with `tsc` (one pinned tool, `npm ci
+  --ignore-scripts`) into the three files in `crates/openseat-hub/dashboard/`
+  that the Hub embeds and serves at `dashboard.host`. The page names the
+  Hub through a `<meta>` the Hub fills in.
+- The shell: sign-in by the exchange of D3a2 (secret kept for the round
+  trip only; the token in memory only), renewal with calls queued while it
+  runs, sign-out (forgets the token and goes to the Hub).
+- Read-only screens: the list of spaces and a space's page with status
+  (instances), versions, deployments (one deployment's log followed) and logs
+  (followed, searched in what is loaded). Foreign text is shown as text;
+  control characters and characters that turn text round are made visible.
+- The build rule for foreign text (DB-20) is a test:
+  `tests/dashboard_build_rule.rs`, with tests of its own.
+- Chromium test `tests/e2e_dashboard_browser.rs`: the exchange, the screens, a
+  title with markup shown as text, renewal, 320 pixels wide, probes of the
+  page's policy started from the page. Firefox and WebKit have not run.
+- Docs: `docs/dashboard-build.md`.
+
