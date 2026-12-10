@@ -3,7 +3,7 @@
 use super::{SqliteStore, execute, fetch_opt, get, parsed};
 use crate::model::{Millis, Review};
 use crate::repo::{ReviewRepo, StoreResult};
-use openseat_types::id::SessionId;
+use openseat_types::id::{SessionId, UserId};
 use sqlx::sqlite::SqliteRow;
 
 fn from_row(row: &SqliteRow) -> StoreResult<Review> {
@@ -112,6 +112,53 @@ impl ReviewRepo for SqliteStore {
         Ok(())
     }
 
+    async fn prove_review(
+        &self,
+        id: &str,
+        session: SessionId,
+        user: UserId,
+        now: Millis,
+    ) -> StoreResult<bool> {
+        // One statement: only a review that waits, of this session and this
+        // user, takes a proof; a later proof replaces an earlier one.
+        let made = execute(
+            sqlx::query(
+                "INSERT INTO review_proofs (review_id, session_id, user_id, proved_at)
+                 SELECT id, session_id, user_id, ?1 FROM reviews
+                 WHERE id = ?2 AND session_id = ?3 AND user_id = ?4
+                   AND used_at IS NULL AND expires_at > ?1
+                 ON CONFLICT (review_id) DO UPDATE SET proved_at = excluded.proved_at",
+            )
+            .bind(now)
+            .bind(id)
+            .bind(session.to_string())
+            .bind(user.to_string()),
+            &self.writer,
+        )
+        .await?;
+        Ok(made == 1)
+    }
+
+    async fn review_proof(
+        &self,
+        id: &str,
+        session: SessionId,
+        user: UserId,
+    ) -> StoreResult<Option<Millis>> {
+        fetch_opt(
+            sqlx::query(
+                "SELECT proved_at FROM review_proofs
+                 WHERE review_id = ? AND session_id = ? AND user_id = ?",
+            )
+            .bind(id)
+            .bind(session.to_string())
+            .bind(user.to_string()),
+            &self.readers,
+            |row| get(row, "proved_at"),
+        )
+        .await
+    }
+
     async fn empty_expired_reviews(&self, now: Millis) -> StoreResult<u64> {
         execute(
             sqlx::query(
@@ -125,6 +172,16 @@ impl ReviewRepo for SqliteStore {
     }
 
     async fn delete_expired_reviews(&self, before: Millis) -> StoreResult<u64> {
+        execute(
+            sqlx::query(
+                "DELETE FROM review_proofs
+                 WHERE review_id IN (SELECT id FROM reviews WHERE expires_at <= ?1)
+                    OR review_id NOT IN (SELECT id FROM reviews)",
+            )
+            .bind(before),
+            &self.writer,
+        )
+        .await?;
         execute(
             sqlx::query("DELETE FROM reviews WHERE expires_at <= ?").bind(before),
             &self.writer,

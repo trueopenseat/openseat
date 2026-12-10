@@ -300,6 +300,16 @@ pub const TABLES: &[TableSpec] = &[
         ],
     },
     TableSpec {
+        name: "review_proofs",
+        key: &["review_id"],
+        columns: &[
+            col("review_id", Text, true),
+            col("session_id", Text, true),
+            col("user_id", Text, false),
+            col("proved_at", Integer, false),
+        ],
+    },
+    TableSpec {
         name: "deployments",
         key: &["id"],
         columns: &[

@@ -4,7 +4,7 @@ use super::tx::End;
 use super::{PgStore, get, parsed, sql};
 use crate::model::{Millis, Review};
 use crate::repo::{ReviewRepo, StoreResult};
-use openseat_types::id::SessionId;
+use openseat_types::id::{SessionId, UserId};
 use sqlx::postgres::PgRow;
 
 fn from_row(row: &PgRow) -> StoreResult<Review> {
@@ -34,6 +34,8 @@ pub(crate) const USE_REVIEW: &str =
      RETURNING *";
 
 pub(super) const DELETE_REVIEWS_OF: &str = "DELETE FROM reviews WHERE session_id = ANY($1)";
+pub(super) const DELETE_REVIEW_PROOFS_OF: &str =
+    "DELETE FROM review_proofs WHERE session_id = ANY($1)";
 
 impl ReviewRepo for PgStore {
     async fn insert_review(
@@ -125,6 +127,50 @@ impl ReviewRepo for PgStore {
         })
     }
 
+    async fn prove_review(
+        &self,
+        id: &str,
+        session: SessionId,
+        user: UserId,
+        now: Millis,
+    ) -> StoreResult<bool> {
+        with_retry!(self, "prove_review", |tx| {
+            let made = tx
+                .execute(
+                    sql(
+                        "INSERT INTO review_proofs (review_id, session_id, user_id, proved_at)
+                         SELECT id, session_id, user_id, $1 FROM reviews
+                         WHERE id = $2 AND session_id = $3 AND user_id = $4
+                           AND used_at IS NULL AND expires_at > $1
+                         ON CONFLICT (review_id) DO UPDATE SET proved_at = excluded.proved_at",
+                    )
+                    .bind(now)
+                    .bind(id)
+                    .bind(session.to_string())
+                    .bind(user.to_string()),
+                )
+                .await?;
+            Ok(End::Commit(made == 1))
+        })
+    }
+
+    async fn review_proof(
+        &self,
+        id: &str,
+        session: SessionId,
+        user: UserId,
+    ) -> StoreResult<Option<Millis>> {
+        self.fetch_opt(
+            sql("SELECT proved_at FROM review_proofs
+                 WHERE review_id = $1 AND session_id = $2 AND user_id = $3")
+            .bind(id)
+            .bind(session.to_string())
+            .bind(user.to_string()),
+            |row| get(row, "proved_at"),
+        )
+        .await
+    }
+
     async fn empty_expired_reviews(&self, now: Millis) -> StoreResult<u64> {
         with_retry!(self, "empty_expired_reviews", |tx| {
             let n = tx
@@ -140,6 +186,13 @@ impl ReviewRepo for PgStore {
 
     async fn delete_expired_reviews(&self, before: Millis) -> StoreResult<u64> {
         with_retry!(self, "delete_expired_reviews", |tx| {
+            tx.execute(
+                sql("DELETE FROM review_proofs
+                     WHERE review_id IN (SELECT id FROM reviews WHERE expires_at <= $1)
+                        OR review_id NOT IN (SELECT id FROM reviews)")
+                .bind(before),
+            )
+            .await?;
             let n = tx
                 .execute(sql("DELETE FROM reviews WHERE expires_at <= $1").bind(before))
                 .await?;

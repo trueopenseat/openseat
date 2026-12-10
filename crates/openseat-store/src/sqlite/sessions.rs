@@ -127,6 +127,7 @@ impl SqliteStore {
             "content_sessions",
             "dashboard_codes",
             "reviews",
+            "review_proofs",
         ] {
             let sql = format!(
                 "DELETE FROM {table}

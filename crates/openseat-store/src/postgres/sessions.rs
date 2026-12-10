@@ -164,6 +164,8 @@ macro_rules! delete_sessions {
                 .await?;
             tx.execute(sql(super::reviews::DELETE_REVIEWS_OF).bind(&ids))
                 .await?;
+            tx.execute(sql(super::reviews::DELETE_REVIEW_PROOFS_OF).bind(&ids))
+                .await?;
             let deleted = tx.execute(sql(DELETE_SESSIONS).bind(&ids)).await?;
             Ok(End::Commit(deleted))
         })

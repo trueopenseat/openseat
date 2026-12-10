@@ -3653,8 +3653,112 @@ pub async fn reviews<S: Store>(store: &S) {
     );
     assert_eq!(store.empty_expired_reviews(T0 + 2_000).await.unwrap(), 0);
 
+    // The proof of a strong review (D3a4): for a review that waits, of this
+    // session and this user, replaced by a later one, and gone with the
+    // review or the session.
+    let mut strong = review("rv-strong", &phone);
+    strong.expires_at = T0 + 100_000;
+    assert!(store.insert_review(&strong, 9, T0).await.unwrap());
+    let other_user = user("grace");
+    store.insert_user(&other_user).await.unwrap();
+    assert!(
+        !store
+            .prove_review("rv-strong", laptop.id, ada.id, T0 + 1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .prove_review("rv-strong", phone.id, other_user.id, T0 + 1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .prove_review("rv-missing", phone.id, ada.id, T0 + 1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .prove_review("rv-strong", phone.id, ada.id, T0 + 200_000)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .review_proof("rv-strong", phone.id, ada.id)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        store
+            .prove_review("rv-strong", phone.id, ada.id, T0 + 2)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .prove_review("rv-strong", phone.id, ada.id, T0 + 3)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .review_proof("rv-strong", phone.id, ada.id)
+            .await
+            .unwrap(),
+        Some(T0 + 3)
+    );
+    // Another session or user does not see it.
+    assert_eq!(
+        store
+            .review_proof("rv-strong", laptop.id, ada.id)
+            .await
+            .unwrap(),
+        None
+    );
+    // A used review takes no proof.
+    store
+        .use_review("rv-strong", phone.id, T0 + 4)
+        .await
+        .unwrap()
+        .expect("used");
+    assert!(
+        !store
+            .prove_review("rv-strong", phone.id, ada.id, T0 + 5)
+            .await
+            .unwrap()
+    );
+    // It goes with the review, at the sweep.
+    store.delete_expired_reviews(T0 + 200_000).await.unwrap();
+    assert_eq!(
+        store
+            .review_proof("rv-strong", phone.id, ada.id)
+            .await
+            .unwrap(),
+        None
+    );
+    let mut again = review("rv-again", &phone);
+    again.expires_at = T0 + 100_000;
+    assert!(store.insert_review(&again, 9, T0).await.unwrap());
+    assert!(
+        store
+            .prove_review("rv-again", phone.id, ada.id, T0 + 1)
+            .await
+            .unwrap()
+    );
+
     // A review ends with its session.
     store.delete_session(phone.id).await.unwrap();
+    assert_eq!(
+        store
+            .review_proof("rv-again", phone.id, ada.id)
+            .await
+            .unwrap(),
+        None
+    );
     assert!(store.review("rv-4").await.unwrap().is_none());
     assert!(store.review("rv-5").await.unwrap().is_some());
 }

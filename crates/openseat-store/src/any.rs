@@ -1102,6 +1102,8 @@ forward! {
         fn review(id: &str) -> StoreResult<Option<Review>>;
         fn use_review(id: &str, session: SessionId, now: Millis) -> StoreResult<Option<Review>>;
         fn finish_review(id: &str, outcome: &str, now: Millis) -> StoreResult<()>;
+        fn prove_review(id: &str, session: SessionId, user: UserId, now: Millis) -> StoreResult<bool>;
+        fn review_proof(id: &str, session: SessionId, user: UserId) -> StoreResult<Option<Millis>>;
         fn empty_expired_reviews(now: Millis) -> StoreResult<u64>;
         fn delete_expired_reviews(before: Millis) -> StoreResult<u64>;
     }

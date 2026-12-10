@@ -931,6 +931,19 @@ fn migration_22_is_sqlite_s_translated() {
 }
 
 #[test]
+fn migration_27_is_sqlite_s_translated() {
+    let sqlite = statements(include_str!("../migrations/sqlite/0027_review_proofs.sql"));
+    let postgres = statements(include_str!(
+        "../migrations/postgres/0027_review_proofs.sql"
+    ));
+    assert_eq!(sqlite.len(), 2, "{sqlite:#?}");
+    assert!(sqlite[0].ends_with(") STRICT"));
+    let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
+    assert_eq!(postgres, want);
+    assert!(postgres.iter().all(|s| !s.contains("STRICT")));
+}
+
+#[test]
 fn migration_26_is_sqlite_s_translated() {
     let sqlite = statements(include_str!("../migrations/sqlite/0026_reviews.sql"));
     let postgres = statements(include_str!("../migrations/postgres/0026_reviews.sql"));
@@ -1005,7 +1018,9 @@ fn migration_18_is_sqlite_s_translated() {
 /// placement of 5.2c1, then the deadline column and the table of the
 /// spaces' rows, then the members' tables of 5.2a1, then the installation's
 /// id.
-const UNDO_20: &str = "DROP TABLE reviews;
+const UNDO_20: &str = "DROP TABLE review_proofs;
+    DELETE FROM schema_migrations WHERE number = 27;
+    DROP TABLE reviews;
     DELETE FROM schema_migrations WHERE number = 26;
     DROP TABLE dashboard_tokens;
     DROP TABLE dashboard_codes;
@@ -1030,7 +1045,9 @@ const UNDO_20: &str = "DROP TABLE reviews;
 /// Undoes migrations 24, 23, 22, 21, 20, 19 and 18 on Postgres, as `UNDO_20`,
 /// `UNDO_19` and `UNDO_18` of the SQLite tests do there: what the
 /// baseline at 17 had is left.
-const UNDO_18: &str = "DROP TABLE reviews;
+const UNDO_18: &str = "DROP TABLE review_proofs;
+    DELETE FROM schema_migrations WHERE number = 27;
+    DROP TABLE reviews;
     DELETE FROM schema_migrations WHERE number = 26;
     DROP TABLE dashboard_tokens;
     DROP TABLE dashboard_codes;
@@ -1096,7 +1113,7 @@ async fn a_populated_database_at_17_takes_migration_18() {
             .fetch_all(&mut conn)
             .await
             .unwrap();
-    assert_eq!(applied, [17, 18, 19, 20, 21, 22, 23, 24, 25, 26]);
+    assert_eq!(applied, [17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]);
     assert_eq!(
         store.space(space.id).await.unwrap().unwrap().name,
         space.name
@@ -1637,6 +1654,8 @@ const WRITE_METHODS: &[&str] = &[
     "delete_expired_dashboard",
     "insert_review",
     "use_review",
+    "prove_review",
+    "review_proof",
     "finish_review",
     "empty_expired_reviews",
     "delete_expired_reviews",
@@ -1973,6 +1992,18 @@ async fn call(store: &PgStore, method: &str) {
                 .unwrap(),
         ),
         "use_review" => ignore(store.use_review(&random_hex(), s.id, NOW).await.unwrap()),
+        "prove_review" => ignore(
+            store
+                .prove_review(&random_hex(), s.id, s.user_id, NOW)
+                .await
+                .unwrap(),
+        ),
+        "review_proof" => ignore(
+            store
+                .review_proof(&random_hex(), s.id, s.user_id)
+                .await
+                .unwrap(),
+        ),
         "finish_review" => store
             .finish_review(&random_hex(), "done", NOW)
             .await

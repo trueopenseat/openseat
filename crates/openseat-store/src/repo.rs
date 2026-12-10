@@ -703,6 +703,25 @@ pub trait ReviewRepo: Send + Sync {
         outcome: &str,
         now: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Records that the person proved who they are again for the review
+    /// `id` at `now`: only for a review that waits, of this session and this
+    /// user. Not a sign-in of the session (DB-5). Returns whether it was
+    /// recorded.
+    fn prove_review(
+        &self,
+        id: &str,
+        session: SessionId,
+        user: UserId,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// When the proof of the review `id` was made, if it was made for this
+    /// session and this user.
+    fn review_proof(
+        &self,
+        id: &str,
+        session: SessionId,
+        user: UserId,
+    ) -> impl Future<Output = StoreResult<Option<Millis>>> + Send;
     /// Empties the changes of reviews that ran out unused at or before
     /// `now`, so a sealed value does not outlive its review (DB-26 (6)).
     /// Returns how many.
