@@ -2574,7 +2574,11 @@ async fn a_write_between_the_number_and_the_settings_never_leaves_old_settings_w
     }
     // The write that another node makes in between.
     let mut next = hub.store.space(space.id).await.unwrap().unwrap();
-    next.settings.capacity.max_instances = Some(7);
+    // A key that enters the hash of the spec (the launch environment).
+    next.settings
+        .launch
+        .env
+        .insert("BETWEEN".to_string(), "1".to_string());
     hub.store
         .update_title_settings_and_self_access(&next, None)
         .await
@@ -2584,6 +2588,10 @@ async fn a_write_between_the_number_and_the_settings_never_leaves_old_settings_w
     let stored = hub.store.wanted_of(&[space.id]).await.unwrap()[0].1;
     assert!(stored > before.wanted, "the write raised the number");
     let current = hub.deployer.wanted_spec(space.id).await.unwrap().unwrap();
+    assert_ne!(
+        spec.spec_hash, before.spec_hash,
+        "the key written between the reads enters the hash"
+    );
     if spec.wanted == stored {
         assert_eq!(
             spec.spec_hash, current.spec_hash,

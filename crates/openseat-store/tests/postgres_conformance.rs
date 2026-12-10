@@ -582,6 +582,10 @@ cases! {
         conformance::placement::the_maximum_and_a_stale_number,
     placement_a_new_number_for_the_same_instances =>
         conformance::placement::a_new_number_for_the_same_instances,
+    placement_a_place_stamped_anew_stays_under_the_maximum_of_one_member =>
+        conformance::placement::a_place_stamped_anew_stays_under_the_maximum_of_one_member,
+    placement_two_members_stamping_places_anew_stay_under_the_maximum =>
+        conformance::placement::two_members_stamping_places_anew_stay_under_the_maximum,
     placement_the_minimum => conformance::placement::the_minimum,
     placement_the_comparison_subtracts_and_adds_nothing =>
         conformance::placement::the_comparison_subtracts_and_adds_nothing,
