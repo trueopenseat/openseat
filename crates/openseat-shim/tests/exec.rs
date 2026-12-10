@@ -2415,3 +2415,49 @@ fn the_deadline_is_not_read_as_a_tree_past_its_limit() {
     assert_eq!(output.status.code(), Some(128 + 15));
     assert!(b.record().deadline);
 }
+
+/// [C153(2)] A run whose deadline file already holds a deadline that has
+/// passed does no work: the command is not started, the shim says so, and
+/// the record says what a deadline says.
+#[test]
+fn a_command_whose_deadline_passed_before_it_started_is_not_started() {
+    let b = Run::new(&[]);
+    let file = b.run.join("deadline");
+    std::fs::write(&file, "boottime 1\n").unwrap();
+    let marker = b.run.join("started");
+    let output = b
+        .command(
+            &["--deadline-file", file.to_str().unwrap()],
+            &["/bin/sh", "-c", &format!("touch {}", marker.display())],
+        )
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(143));
+    assert!(!marker.exists(), "the command ran");
+    let record = b.record();
+    assert!(record.deadline && record.moved_deadline, "{record:?}");
+    assert_eq!(record.status, Some(143));
+    assert!(b.log().contains("deadline had passed"), "{}", b.log());
+}
+
+/// A deadline that has not passed, or no file, or one not yet in form,
+/// starts the command as before.
+#[test]
+fn a_command_whose_deadline_is_ahead_or_unreadable_is_started() {
+    for text in [None, Some("boottime 99999999999\n"), Some("garbage")] {
+        let b = Run::new(&[]);
+        let file = b.run.join("deadline");
+        if let Some(text) = text {
+            std::fs::write(&file, text).unwrap();
+        }
+        let output = b
+            .command(
+                &["--deadline-file", file.to_str().unwrap()],
+                &["/bin/sh", "-c", "echo ran >> \"$OUT\""],
+            )
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{text:?}");
+        assert_eq!(b.out().trim(), "ran", "{text:?}");
+    }
+}

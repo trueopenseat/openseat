@@ -449,6 +449,12 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
                 .await
                 .unwrap(),
         ),
+        "set_run_deadline" => ignore(
+            store
+                .set_run_deadline(run.id, &NodeId("node-1".to_owned()), true)
+                .await
+                .unwrap(),
+        ),
         "move_run" => ignore(
             store
                 .move_run(

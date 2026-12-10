@@ -32,6 +32,7 @@ pub mod backends;
 pub mod bundle;
 pub mod change;
 pub mod config;
+pub mod deadlines;
 pub mod deploy_log;
 pub mod deployment;
 pub mod follower;
@@ -186,6 +187,9 @@ pub(crate) struct Inner<S> {
     /// what they left unfinished is this process's to end (C116(1)).
     pub(crate) earlier: Mutex<Vec<String>>,
     pub(crate) jobs: runner::Jobs,
+    /// Where a run's deadline comes from, once the loop that moves it
+    /// runs: on PostgreSQL only (C79). Set once, by [`deadlines::start`].
+    pub(crate) deadlines: std::sync::OnceLock<deadlines::Source>,
     /// Set once the task that looks at schedules was started.
     pub(crate) scheduler_started: std::sync::atomic::AtomicBool,
     /// Set when places are asked for among the nodes of a cluster: a spec
@@ -417,6 +421,7 @@ impl<S: Store + 'static> Deployer<S> {
                 changes: Mutex::new(BTreeMap::new()),
                 earlier: Mutex::new(Vec::new()),
                 jobs: runner::Jobs::new(),
+                deadlines: std::sync::OnceLock::new(),
                 scheduler_started: std::sync::atomic::AtomicBool::new(false),
                 numbering: std::sync::atomic::AtomicBool::new(false),
                 mail: std::sync::OnceLock::new(),

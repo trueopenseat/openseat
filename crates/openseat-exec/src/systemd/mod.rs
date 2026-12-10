@@ -176,6 +176,11 @@ pub struct SystemdBackend {
     /// What the helper cannot see of the host's name service, read from
     /// `/etc/nsswitch.conf` once (C121(4)).
     name_service: Option<String>,
+    /// Whether the helper has answered that it can arm a deadline (C141(1)).
+    /// A helper of the release before does not know the request, and a
+    /// run on it has no moving deadline: until the helper has answered,
+    /// the backend does not say that it stops a run at one.
+    can_arm: std::sync::atomic::AtomicBool,
 }
 
 impl SystemdBackend {
@@ -212,6 +217,29 @@ impl SystemdBackend {
             name_service: std::fs::read_to_string("/etc/nsswitch.conf")
                 .ok()
                 .and_then(|text| name_service_warning(&text)),
+            can_arm: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Asks the helper whether it can arm a deadline, and keeps the
+    /// answer: the backend says that it stops a run at a deadline only
+    /// after the helper has answered that it can (C141(1)). A helper that
+    /// did not answer leaves the answer as it was.
+    pub async fn learn_deadline(&self) {
+        match self.client.can_set_deadline().await {
+            Ok(can) => {
+                self.can_arm.store(can, std::sync::atomic::Ordering::SeqCst);
+                if !can {
+                    tracing::warn!(
+                        "the helper is of an earlier release and cannot arm a deadline: runs on \
+                         this node have no moving deadline and are not tried again by themselves \
+                         when the node is gone"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!("the helper was not asked about its deadlines: {error}");
+            }
         }
     }
 
@@ -448,6 +476,7 @@ impl Backend for SystemdBackend {
             None => UNVERIFIED.to_owned(),
         });
         caps.location = Location::Node;
+        caps.moving_deadline = self.can_arm.load(std::sync::atomic::Ordering::SeqCst);
         caps.listen_modes = vec![ListenMode::Unix];
         caps.storage = Storage::Path;
         caps.output = Output::File;
@@ -460,7 +489,12 @@ impl Backend for SystemdBackend {
     /// The helper's probe. A probe that could not be run leaves every
     /// protection pending, and is the error.
     async fn establish(&self) -> Result<Capabilities> {
-        SystemdBackend::establish(self).await?;
+        // Whether the helper can arm a deadline is asked after the probe,
+        // and whatever the probe finds: the two are separate answers, and
+        // the probe is the first thing the helper is asked.
+        let probed = SystemdBackend::establish(self).await;
+        self.learn_deadline().await;
+        probed?;
         Ok(Backend::capabilities(self))
     }
 
@@ -738,6 +772,39 @@ impl Backend for SystemdBackend {
     ) -> openseat_types::error::Error {
         let _ = (asked, space);
         error
+    }
+
+    fn move_run_deadline(
+        &self,
+        run: &RunRef,
+        deadline: Duration,
+        grace: Duration,
+    ) -> impl Future<Output = Result<crate::backend::DeadlineSet>> + Send {
+        use crate::backend::DeadlineSet;
+        let unit = run_unit(&run.instance_id);
+        let client = Arc::clone(&self.client);
+        let deadline_ms = u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX);
+        let can_arm = &self.can_arm;
+        async move {
+            match client.set_deadline(unit, deadline_ms, grace).await {
+                Ok(_) => Ok(DeadlineSet::Armed),
+                // The unit is not going: it is not started yet, it ended,
+                // or the host was restarted. Nothing was armed, and the
+                // caller must not take this for success (C151(1)).
+                Err(HelperError::Refused {
+                    code: HelperErrorCode::NotFound,
+                    ..
+                }) => Ok(DeadlineSet::NotGoing),
+                Err(error) => {
+                    // A helper of the release before does not arm; from
+                    // now on the backend says so.
+                    if error.is_unsupported_version() {
+                        can_arm.store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Err(Error::from(error))
+                }
+            }
+        }
     }
 
     async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
@@ -1838,6 +1905,115 @@ mod tests {
         assert_eq!(err.code, ErrorCode::IsolationProtectionMissing);
     }
 
+    /// A helper that can arm answers `not_found` to a deadline for a unit
+    /// that was never there; one of the release before answers in its own
+    /// version. Each is asked by the backend's `establish`.
+    fn deadline_helper(newest: u32) -> FakeHelper {
+        FakeHelper::speaking(
+            Arc::new(|request: &Request| match &request.operation {
+                Operation::SetDeadline { .. } => Outcome::Error {
+                    code: HelperErrorCode::NotFound,
+                    message: "the unit is not going".into(),
+                },
+                Operation::Probe {} => Outcome::Ok {
+                    reply: Reply::Probes { checks: Vec::new() },
+                },
+                _ => Outcome::Ok { reply: Reply::Done },
+            }),
+            newest,
+        )
+    }
+
+    fn backend_on(helper: &FakeHelper) -> SystemdBackend {
+        SystemdBackend::new(
+            Layout::new("/nonexistent/data", "/nonexistent/run"),
+            HelperClient::new(&helper.socket),
+            BuildSettings::default(),
+        )
+    }
+
+    /// C141(1): the capability is advertised only after the helper has
+    /// answered that it can arm. Before the answer, and beside a helper of
+    /// the release before, a run is recorded as having no deadline.
+    #[tokio::test]
+    async fn a_deadline_is_advertised_only_after_the_helper_answered_that_it_can_arm() {
+        let current = deadline_helper(u32::MAX);
+        let backend = backend_on(&current);
+        assert!(
+            !backend.capabilities().moving_deadline,
+            "nothing was asked yet"
+        );
+        let _ = Backend::establish(&backend).await;
+        assert!(backend.capabilities().moving_deadline);
+        assert!(
+            current.operations().contains(&"set_deadline"),
+            "{:?}",
+            current.operations()
+        );
+
+        // A helper that speaks only version 5 does not know the request.
+        let older = deadline_helper(5);
+        let backend = backend_on(&older);
+        let _ = Backend::establish(&backend).await;
+        assert!(
+            !backend.capabilities().moving_deadline,
+            "an older helper arms nothing, and the backend must not say that it does"
+        );
+        // A helper that cannot be reached has not answered either.
+        let backend = SystemdBackend::new(
+            Layout::new("/nonexistent/data", "/nonexistent/run"),
+            HelperClient::new("/nonexistent/helper.sock"),
+            BuildSettings::default(),
+        );
+        let _ = Backend::establish(&backend).await;
+        assert!(!backend.capabilities().moving_deadline);
+    }
+
+    /// A helper that was upgraded and then put back, or whose answer
+    /// changes, is believed at its next answer: a deadline it refuses as
+    /// unknown makes the backend stop saying that it has one.
+    #[tokio::test]
+    async fn an_older_helper_found_when_a_deadline_is_set_ends_the_capability() {
+        let current = deadline_helper(u32::MAX);
+        let backend = backend_on(&current);
+        let _ = Backend::establish(&backend).await;
+        assert!(backend.capabilities().moving_deadline);
+        let older = deadline_helper(5);
+        let behind = SystemdBackend::new(
+            Layout::new("/nonexistent/data", "/nonexistent/run"),
+            HelperClient::new(&older.socket),
+            BuildSettings::default(),
+        );
+        behind
+            .can_arm
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let run = RunRef {
+            run_id: openseat_types::id::RunId::new(),
+            instance_id: InstanceId::new(),
+        };
+        let answer = Backend::move_run_deadline(
+            &behind,
+            &run,
+            Duration::from_secs(5),
+            Duration::from_secs(120),
+        )
+        .await;
+        assert!(answer.is_err());
+        assert!(!behind.capabilities().moving_deadline);
+        // A unit that is not going is not an error, and is not an arming:
+        // the answer says so (C151(1)).
+        let not_going = Backend::move_run_deadline(
+            &backend,
+            &run,
+            Duration::from_secs(5),
+            Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
+        assert_eq!(not_going, crate::backend::DeadlineSet::NotGoing);
+        assert!(backend.capabilities().moving_deadline);
+    }
+
     #[test]
     fn before_its_probe_every_protection_is_pending_and_the_declarations_are_the_hosts() {
         let backend = SystemdBackend::new(
@@ -1866,7 +2042,7 @@ mod tests {
         assert_eq!(caps.capacity, Capacity::Host);
         assert!(!caps.testing_only);
         assert!(crate::kinds::check_declarations(&caps).is_ok());
-        assert_eq!(Backend::kind_version(&backend), "helper protocol 5");
+        assert_eq!(Backend::kind_version(&backend), "helper protocol 6");
     }
 
     #[tokio::test]

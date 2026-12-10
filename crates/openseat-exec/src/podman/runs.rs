@@ -83,6 +83,63 @@ use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// The name of the file the shim reads for the moving deadline.
+pub(crate) const DEADLINE_FILE: &str = "deadline";
+
+/// The note, in a run's Hub socket directory, that the run's container is
+/// made with a shim that reads [`DEADLINE_FILE`] (C153(1)). A release
+/// before this one made the directory and no note, and its shims do not
+/// read the file: a run it started, adopted after an upgrade, is never
+/// given a deadline, and its row says it has none. It is written with the
+/// directory, so no call to the engine is needed to know.
+pub(crate) const DEADLINE_NOTE: &str = "deadline-read";
+
+/// The file the shim reads for the moving deadline, on the clock that
+/// counts from boot (C91): `deadline` in the run's Hub socket directory
+/// `dir`,
+/// which the container sees read-only and the workload cannot make or
+/// remove entries in. The run's own directory is writable by the run, and
+/// a workload that removed or replaced the file there would have no
+/// moving deadline while its row says it has one (L3 of the review). The
+/// new text is renamed into place, so a reader never sees a half-written
+/// line. A directory that is gone is not made again: the run is over, and
+/// what is made for it would stay (L5).
+pub(crate) fn write_moving_deadline(
+    dir: &Path,
+    deadline: std::time::Duration,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    // A name of its own for each write, so that two writers never share a
+    // file. Only the Hub's user can make a file here; an exclusive create
+    // never follows a link.
+    let temporary = dir.join(format!(
+        "{DEADLINE_FILE}.tmp.{}.{}",
+        std::process::id(),
+        WRITES.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&temporary)?;
+    let written = (|| {
+        // The mode is set after the create: the create's is cut by the
+        // Hub's file mask, which the packaged unit sets to 077, and the
+        // run's user must be able to read the file (C151(2)).
+        file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        file.write_all(format!("boottime {}\n", deadline.as_secs()).as_bytes())?;
+        drop(file);
+        std::fs::rename(&temporary, dir.join(DEADLINE_FILE))
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
+}
+
 /// The label of a run's container that holds its run id.
 pub const RUN_LABEL: &str = "openseat.run";
 /// The Hub's directory of its notes of runs on this kind, in its data
@@ -449,6 +506,8 @@ pub const LIMIT_TOLERANCE: Duration = Duration::from_secs(1);
 ///     [`LIMIT_TOLERANCE`] of it and ended by `TERM` or `KILL` (143, 137)
 ///     or with the shim's claim of the deadline. Where Podman's times
 ///     cannot be read, the limit is never believed and the status decides;
+///     (a run the shim ended at its moving deadline is [`RunEnd::Deadline`],
+///     after this and before 3.);
 /// 3.  stopped by the Hub: the Hub asked, and the status is 143 or 137 or
 ///     the record names a signal that the status carries;
 /// 4.  ended for a tree past its limits: the shim's status 251, unless
@@ -498,6 +557,15 @@ pub fn run_end(
     };
     if notes.limit || at_limit {
         return without(RunEnd::TimedOut);
+    }
+    // The moving deadline (C112): the shim ended it at the deadline file's
+    // time, which the Hub keeps on its own clock; a claim of the record
+    // alone, read with the status the kill gives.
+    if claim.is_some_and(|c| c.moved_deadline)
+        && ended.deadline
+        && (matches!(code, Some(143 | 137)) || signalled.is_some())
+    {
+        return without(RunEnd::Deadline);
     }
     if notes.stopped && (matches!(code, Some(143 | 137)) || signalled.is_some()) {
         return without(RunEnd::Stopped);
@@ -997,6 +1065,8 @@ impl PodmanBackend {
             format!("{run}/{}", rundir::EXIT_FILE),
             "--deadline".to_owned(),
             deadline.to_string(),
+            "--deadline-file".to_owned(),
+            format!("{sockets}/{DEADLINE_FILE}"),
         ]
         .into();
         // The run's trees, watched while it runs (C140(2)): the output by
@@ -1384,6 +1454,7 @@ impl PodmanBackend {
             let dir = rundir::make_run_dir(&run_i, &id, runtime_uid, host, hub_uid)?;
             rundir::write_env(dir.as_fd(), &env, host)?;
             rundir::make_socket_dir(&run_h, &id, runtime_uid, host)?;
+            std::fs::write(run_h.join(&id).join(DEADLINE_NOTE), b"")?;
             Ok(())
         })
         .await
@@ -2304,6 +2375,70 @@ const SHIM_GRACE: Duration = Duration::from_secs(5);
 mod tests {
     use super::*;
 
+    /// [C151(2)] The packaged unit sets the Hub's file mask to 077. The
+    /// file the run's user reads is still made with mode 0644. The mask is
+    /// set in a child process, so that it does not reach other tests.
+    #[test]
+    fn the_deadline_file_is_readable_by_the_run_whatever_the_hub_s_file_mask() {
+        use std::os::unix::fs::PermissionsExt;
+        const NAME: &str = "podman::kind::runs::tests::the_deadline_file_is_readable_by_the_run_whatever_the_hub_s_file_mask";
+        if let Ok(dir) = std::env::var("OPENSEAT_TEST_MASK_DIR") {
+            rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+            let dir = Path::new(&dir);
+            write_moving_deadline(dir, std::time::Duration::from_secs(77)).unwrap();
+            let file = dir.join(DEADLINE_FILE);
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o644, "the mode of the file under a mask of 077");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "boottime 77\n");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env("OPENSEAT_TEST_MASK_DIR", dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            ran.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&ran.stdout),
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&ran.stdout).contains("1 passed"),
+            "the child ran the test"
+        );
+        assert!(dir.path().join(DEADLINE_FILE).exists());
+    }
+
+    /// [C151, L-a] Writers do not share a temporary file: many at once
+    /// leave one complete file and nothing else.
+    #[test]
+    fn writers_of_the_deadline_file_at_once_leave_one_file_and_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            for n in 0..8u64 {
+                let path = dir.path();
+                scope.spawn(move || {
+                    for k in 0..50u64 {
+                        write_moving_deadline(path, std::time::Duration::from_secs(n * 100 + k))
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![DEADLINE_FILE.to_owned()]);
+        let text = std::fs::read_to_string(dir.path().join(DEADLINE_FILE)).unwrap();
+        assert!(
+            text.starts_with("boottime ") && text.ends_with('\n'),
+            "{text:?}"
+        );
+    }
+
     #[test]
     fn podmans_times_are_read() {
         assert_eq!(epoch_nanos("1970-01-01T00:00:00Z"), Some(0));
@@ -2414,6 +2549,49 @@ mod tests {
         assert_eq!(
             run_end(&exited(3, false, SHORT), hit, limit),
             ended(RunEnd::Failed, 3)
+        );
+    }
+
+    /// [C112] A run the shim ended at the moving deadline is `Deadline`,
+    /// only with the claim, the Hub's own agreement and a kill's status;
+    /// the fixed deadline's end stays the time limit's.
+    #[test]
+    fn the_moving_deadline_ends_a_run_as_deadline() {
+        let limit = EndNotes {
+            timeout: Some(Duration::from_secs(3600)),
+            ..EndNotes::default()
+        };
+        let moved = Some(openseat_shim::exit::ExitRecord {
+            status: Some(143),
+            deadline: true,
+            moved_deadline: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            run_end(&exited(143, false, SHORT), moved, limit),
+            RunStatus::Ended {
+                end: RunEnd::Deadline,
+                exit_code: None
+            }
+        );
+        // A status that is no kill's, or no claim, is no deadline.
+        assert_eq!(
+            run_end(&exited(3, false, SHORT), moved, limit),
+            RunStatus::Ended {
+                end: RunEnd::Failed,
+                exit_code: Some(3)
+            }
+        );
+        let fixed = moved.map(|c| openseat_shim::exit::ExitRecord {
+            moved_deadline: false,
+            ..c
+        });
+        assert_ne!(
+            run_end(&exited(143, false, SHORT), fixed, limit),
+            RunStatus::Ended {
+                end: RunEnd::Deadline,
+                exit_code: None
+            }
         );
     }
 

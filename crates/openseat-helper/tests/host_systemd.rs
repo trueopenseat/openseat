@@ -2997,3 +2997,328 @@ fn a_run_cannot_reach_the_kernel_keyrings() {
     run.finish(&world, false);
     run.remove(&world);
 }
+
+// ---------------------------------------------------------------------
+// The moving deadline of a run (stage 5, piece 5.2d2; C79, C91, C101).
+// The Hub gives a time on the clock that counts from boot; the helper
+// arms a timer of the service manager for what is left, and the timer's
+// program makes the mark and stops the unit.
+// ---------------------------------------------------------------------
+
+/// Now on the clock that counts from boot, in milliseconds.
+fn boot_ms() -> u64 {
+    u64::try_from(openseat_helper::deadline::boot_now().as_millis()).unwrap()
+}
+
+/// Gives the run's unit a deadline `ahead` of now, as the Hub does, and
+/// returns the moment it comes.
+fn set_deadline(world: &World, run: &HostRun, ahead: Duration) -> Instant {
+    let at = Instant::now() + ahead;
+    world.done(Operation::SetDeadline {
+        unit: run_unit(&run.instance),
+        deadline_ms: boot_ms() + u64::try_from(ahead.as_millis()).unwrap(),
+        grace_ms: 120_000,
+    });
+    at
+}
+
+/// The deadline timers that exist for `unit`.
+fn deadline_timers(unit: &str) -> Vec<String> {
+    let stem = unit.strip_suffix(".service").unwrap();
+    systemctl(&[
+        "list-units",
+        "--all",
+        "--type=timer",
+        "--no-legend",
+        "--plain",
+        &format!("dl-{stem}-*"),
+    ])
+    .lines()
+    .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
+    .collect()
+}
+
+/// Waits until the run has ended and says when that was, to a tenth of a
+/// second.
+fn ended_at(world: &World, run: &HostRun) -> (RunStatus, Instant) {
+    let limit = Instant::now() + Duration::from_secs(90);
+    loop {
+        let status = run.status(world);
+        if status != RunStatus::Running {
+            return (status, Instant::now());
+        }
+        assert!(Instant::now() < limit, "the run did not end");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+const DEADLINE_END: RunStatus = RunStatus::Ended {
+    end: RunEnd::Deadline,
+    exit_code: None,
+};
+
+/// A run whose deadline is moved on every 5 s for 30 s and then not is
+/// stopped within a second of the last deadline, and its result says
+/// `deadline`: the mark beside the result and an end that is the stop's.
+/// The same with a reload of the service manager in the middle, and with
+/// its re-execution. The deadline is the helper's own reading of the clock
+/// that counts from boot (the timer's clock may be another one, and the
+/// helper arms for what is left on it).
+#[test]
+fn a_run_is_stopped_at_its_moving_deadline_and_its_result_says_deadline() {
+    if !should_run() {
+        return;
+    }
+    let world = World::new(59700, None, Vec::new());
+
+    // --- moved on every 5 s for 30 s, then not ---
+    let run = HostRun::new(&world, "echo started\nsleep 300\n");
+    run.start(&world, Duration::from_secs(300));
+    let first = Instant::now();
+    let mut deadline = set_deadline(&world, &run, Duration::from_secs(12));
+    while first.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_secs(5));
+        assert_eq!(
+            run.status(&world),
+            RunStatus::Running,
+            "stopped while its deadline was moved on"
+        );
+        deadline = set_deadline(&world, &run, Duration::from_secs(12));
+        // The timer of the earlier arming goes when the next is made.
+        assert_eq!(
+            deadline_timers(&run_unit(&run.instance)).len(),
+            1,
+            "one timer for the unit"
+        );
+    }
+    let (status, at) = ended_at(&world, &run);
+    assert_eq!(status, DEADLINE_END);
+    let late = at.saturating_duration_since(deadline);
+    assert!(
+        at + Duration::from_millis(300) >= deadline && late <= Duration::from_millis(1_300),
+        "the deadline came at {deadline:?} and the run ended {late:?} after it"
+    );
+    assert!(
+        run.run_dir.join("result/deadline").exists(),
+        "the mark is beside the result"
+    );
+    assert!(deadline_timers(&run_unit(&run.instance)).is_empty());
+    run.finish(&world, false);
+    run.remove(&world);
+
+    // --- a reload and a re-execution of the service manager in the middle ---
+    for (what, command) in [
+        ("reload", "daemon-reload"),
+        ("re-execution", "daemon-reexec"),
+    ] {
+        let run = HostRun::new(&world, "echo started\nsleep 300\n");
+        run.start(&world, Duration::from_secs(300));
+        let deadline = set_deadline(&world, &run, Duration::from_secs(16));
+        std::thread::sleep(Duration::from_secs(5));
+        systemctl(&[command]);
+        assert_eq!(run.status(&world), RunStatus::Running, "after the {what}");
+        assert_eq!(
+            deadline_timers(&run_unit(&run.instance)).len(),
+            1,
+            "the timer is there after the {what}"
+        );
+        let (status, at) = ended_at(&world, &run);
+        assert_eq!(status, DEADLINE_END, "after the {what}");
+        let late = at.saturating_duration_since(deadline);
+        assert!(
+            at + Duration::from_millis(300) >= deadline && late <= Duration::from_millis(1_300),
+            "after the {what} the deadline came at {deadline:?} and the run ended {late:?} after it"
+        );
+        run.finish(&world, false);
+        run.remove(&world);
+    }
+
+    // --- a run that ignores the stop signal is killed 10 s later ---
+    let stubborn = HostRun::new(
+        &world,
+        "trap '' TERM\necho started\nwhile :; do sleep 1; done\n",
+    );
+    stubborn.start(&world, Duration::from_secs(300));
+    let deadline = set_deadline(&world, &stubborn, Duration::from_secs(3));
+    let (status, at) = ended_at(&world, &stubborn);
+    assert_eq!(status, DEADLINE_END);
+    let after = at.saturating_duration_since(deadline);
+    assert!(
+        after >= Duration::from_secs(9) && after <= Duration::from_secs(14),
+        "stopped by the kill after the unit's stop time, not at the deadline: {after:?}"
+    );
+    stubborn.finish(&world, false);
+    stubborn.remove(&world);
+
+    // --- the run's own time limit still ends it as timed out ---
+    let slow = HostRun::new(&world, "echo started\nsleep 300\n");
+    slow.start(&world, Duration::from_secs(3));
+    set_deadline(&world, &slow, Duration::from_secs(100));
+    let (status, _) = ended_at(&world, &slow);
+    assert!(
+        matches!(
+            status,
+            RunStatus::Ended {
+                end: RunEnd::TimedOut,
+                ..
+            }
+        ),
+        "{status:?}"
+    );
+    assert!(!slow.run_dir.join("result/deadline").exists());
+    // A unit that is gone is given no timer.
+    let (code, message) = world.error(Operation::SetDeadline {
+        unit: run_unit(&slow.instance),
+        deadline_ms: boot_ms() + 5_000,
+        grace_ms: 120_000,
+    });
+    assert_eq!(code, HelperErrorCode::NotFound, "{message}");
+    assert!(deadline_timers(&run_unit(&slow.instance)).is_empty());
+    slow.finish(&world, false);
+    slow.remove(&world);
+}
+
+/// A run that ends by itself between the mark and the stop (held there by
+/// the test) keeps its own end: it finished in the moment of its deadline.
+/// A run that is stopped by the program of its deadline has the mark and
+/// ends `deadline`.
+#[test]
+fn a_run_that_ends_by_itself_between_the_mark_and_the_stop_keeps_its_own_end() {
+    if !should_run() {
+        return;
+    }
+    let world = World::new(59800, None, Vec::new());
+    let run = HostRun::new(
+        &world,
+        "echo started\nsleep 2\necho done > \"$OUT/index.html\"\n",
+    );
+    run.start(&world, Duration::from_secs(60));
+    let unit = run_unit(&run.instance);
+    let result_dir = run.run_dir.join("result");
+    // The program of the deadline's timer, with its stop held until the
+    // run has ended by itself.
+    openseat_helper::run::deadline_reached(Some(&result_dir), &unit, &|unit| {
+        let limit = Instant::now() + Duration::from_secs(30);
+        while run.status(&world) == RunStatus::Running {
+            assert!(Instant::now() < limit, "the run did not end by itself");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // What the timer's program does next: the unit is gone, and the
+        // stop finds nothing to stop.
+        let _ = openseat_helper::deadline::stop_unit(unit);
+        Ok(())
+    })
+    .unwrap();
+    assert!(result_dir.join("deadline").exists(), "the mark was made");
+    assert_eq!(
+        run.status(&world),
+        SUCCESS,
+        "a run that ended by itself keeps its own end, mark or no mark"
+    );
+    run.finish(&world, true);
+    run.remove(&world);
+}
+
+/// A timer that a helper made and was killed before it stopped the earlier
+/// one leaves two. The next arming leaves one, the newest.
+#[test]
+fn after_a_helper_killed_between_a_timer_and_the_stop_of_the_earlier_one_one_timer_is_left() {
+    use openseat_helper::deadline::{SystemdTimers, TimerHost, TimerPlan};
+    /// The service manager's timers, with a helper that is killed before
+    /// it stops the earlier timers.
+    struct Killed;
+    impl TimerHost for Killed {
+        fn timer_now(&self) -> Duration {
+            SystemdTimers.timer_now()
+        }
+        fn generation(&self, service: &str) -> u64 {
+            SystemdTimers.generation(service)
+        }
+        fn start_timer(&self, plan: &TimerPlan) -> Result<(), String> {
+            SystemdTimers.start_timer(plan)
+        }
+        fn stop_earlier(&self, _service: &str, _keep: &str) -> Result<(), String> {
+            Err("the helper was killed".to_owned())
+        }
+    }
+    if !should_run() {
+        return;
+    }
+    let world = World::new(59900, None, Vec::new());
+    let run = HostRun::new(&world, "echo started\nsleep 300\n");
+    run.start(&world, Duration::from_secs(300));
+    let unit = run_unit(&run.instance);
+    let helper = env!("CARGO_BIN_EXE_openseat-helper");
+    let program = openseat_helper::deadline::deadline_program(
+        helper,
+        &unit,
+        run.run_dir.join("result").to_str(),
+    );
+    for _ in 0..2 {
+        let killed = openseat_helper::deadline::arm_deadline(
+            &Killed,
+            &unit,
+            Duration::from_secs(60),
+            program.clone(),
+        );
+        assert!(killed.is_err());
+    }
+    assert_eq!(
+        deadline_timers(&unit).len(),
+        2,
+        "the killed helper left two timers"
+    );
+    set_deadline(&world, &run, Duration::from_secs(60));
+    assert_eq!(deadline_timers(&unit).len(), 1, "the next arming left one");
+    // A third arming in the same second is no refusal for its name.
+    set_deadline(&world, &run, Duration::from_secs(60));
+    assert_eq!(deadline_timers(&unit).len(), 1);
+    world.done(Operation::Stop {
+        unit: unit.clone(),
+        grace_ms: 0,
+    });
+    run.ended(&world);
+    assert!(
+        deadline_timers(&unit).is_empty(),
+        "the timer is bound to the unit and goes with it"
+    );
+    run.finish(&world, false);
+    run.remove(&world);
+}
+
+/// The helper arms a deadline only for a unit of the Hub's own that is
+/// going, and within the grace; the unit file the helper runs under is
+/// the one it had.
+#[test]
+fn a_deadline_is_refused_for_a_unit_that_is_not_the_hubs_and_for_one_beyond_the_grace() {
+    if !should_run() {
+        return;
+    }
+    let world = World::new(60000, None, Vec::new());
+    let run = HostRun::new(&world, "echo started\nsleep 300\n");
+    run.start(&world, Duration::from_secs(300));
+    let unit = run_unit(&run.instance);
+    for name in ["sshd.service", "systemd-journald.service", "dbus.service"] {
+        let (code, _) = world.error(Operation::SetDeadline {
+            unit: name.to_owned(),
+            deadline_ms: boot_ms() + 5_000,
+            grace_ms: 120_000,
+        });
+        assert_eq!(code, HelperErrorCode::Invalid, "{name}");
+        assert!(deadline_timers(name).is_empty());
+    }
+    let (code, message) = world.error(Operation::SetDeadline {
+        unit: unit.clone(),
+        deadline_ms: boot_ms() + 3_600_000,
+        grace_ms: 120_000,
+    });
+    assert_eq!(code, HelperErrorCode::Invalid, "{message}");
+    assert!(deadline_timers(&unit).is_empty());
+    world.done(Operation::Stop {
+        unit: unit.clone(),
+        grace_ms: 0,
+    });
+    run.ended(&world);
+    run.finish(&world, false);
+    run.remove(&world);
+}

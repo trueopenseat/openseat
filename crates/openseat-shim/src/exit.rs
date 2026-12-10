@@ -50,6 +50,10 @@ pub struct ExitRecord {
     pub signal: Option<i32>,
     pub oom_kills: u64,
     pub deadline: bool,
+    /// Whether the end at the deadline was the moving deadline's (C112),
+    /// named by `--deadline-file`, and not the fixed `--deadline`. Only
+    /// ever true with `deadline`; written only when true.
+    pub moved_deadline: bool,
     /// Whether the shim ended it for a tree past its limits (C140(2)),
     /// and so gave the status [`crate::watch::TREE_LIMIT_STATUS`], which
     /// a workload can also give itself (C157(3)). This release's shim
@@ -118,6 +122,9 @@ impl ExitRecord {
         }
         out.push_str(&format!("oom_kills={}\n", self.oom_kills));
         out.push_str(&format!("deadline={}\n", self.deadline));
+        if self.moved_deadline {
+            out.push_str("moved_deadline=true\n");
+        }
         if let Some(tree_limit) = self.tree_limit {
             out.push_str(&format!("tree_limit={tree_limit}\n"));
         }
@@ -146,6 +153,7 @@ impl ExitRecord {
                 "signal" => record.signal = Some(value.parse().map_err(|_| bad())?),
                 "oom_kills" => record.oom_kills = value.parse().map_err(|_| bad())?,
                 "deadline" => record.deadline = value.parse().map_err(|_| bad())?,
+                "moved_deadline" => record.moved_deadline = value.parse().map_err(|_| bad())?,
                 "tree_limit" => record.tree_limit = Some(value.parse().map_err(|_| bad())?),
                 "failed" => record.failed = Some(Failure::parse(value).ok_or_else(bad)?),
                 _ => return Err(invalid("the exit record has a key it may not have")),
@@ -388,6 +396,7 @@ mod tests {
                 signal: None,
                 oom_kills: 2,
                 deadline: false,
+                moved_deadline: false,
                 tree_limit: Some(false),
                 failed: None,
             },
@@ -396,12 +405,19 @@ mod tests {
                 signal: Some(15),
                 oom_kills: 0,
                 deadline: true,
+                moved_deadline: false,
                 tree_limit: None,
                 failed: None,
             },
             ExitRecord {
                 status: Some(0),
                 tree_limit: Some(true),
+                ..ExitRecord::default()
+            },
+            ExitRecord {
+                status: Some(143),
+                deadline: true,
+                moved_deadline: true,
                 ..ExitRecord::default()
             },
             ExitRecord {
@@ -430,6 +446,7 @@ mod tests {
             signal: Some(i32::MIN),
             oom_kills: u64::MAX,
             deadline: false,
+            moved_deadline: false,
             tree_limit: Some(false),
             failed: Some(Failure::Relay),
         };
