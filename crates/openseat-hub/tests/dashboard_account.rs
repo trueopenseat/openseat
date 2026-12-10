@@ -732,3 +732,84 @@ fn sign_out_everywhere_else_ends_the_other_sessions_and_keeps_this_one_and_the_t
     );
     assert_eq!(out.status, 303);
 }
+
+#[test]
+fn sessions_page_ends_owned_sessions_and_refuses_forged_forms_and_other_users() {
+    let w = World::start();
+    let mut here = w.sign_in("pat");
+    let mut there = w.sign_in("pat");
+    let mut admin = w.sign_in("admin");
+    let page = w.browse(&mut here, "GET", "/auth/account/sessions", None);
+    assert_eq!(page.status, 200, "{}", page.text());
+    let html = page.text();
+    assert!(html.contains("(this session)") && html.contains("Last used"));
+    assert!(!html.contains("<script"));
+    let token = html
+        .split("name=\"form_token\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let form = format!("form_token={token}");
+    let other = w.runtime.block_on(session_of(&w, "admin"));
+    let path = format!("/auth/account/sessions/{}/end", other.session.unwrap());
+    assert_eq!(w.browse(&mut here, "POST", &path, Some(&form)).status, 403);
+    assert_eq!(
+        w.browse(&mut admin, "GET", "/auth/account/sessions", None)
+            .status,
+        200
+    );
+    assert_eq!(
+        w.browse(
+            &mut here,
+            "POST",
+            "/auth/account/sessions/end-others",
+            Some("form_token=forged")
+        )
+        .status,
+        403
+    );
+    assert_eq!(
+        w.browse(&mut there, "GET", "/auth/account/sessions", None)
+            .status,
+        200
+    );
+    assert_eq!(
+        w.browse(
+            &mut here,
+            "POST",
+            "/auth/account/sessions/end-others",
+            Some(&form)
+        )
+        .status,
+        303
+    );
+    assert_eq!(
+        w.browse(&mut there, "GET", "/auth/account/sessions", None)
+            .status,
+        303
+    );
+    assert_eq!(
+        w.browse(&mut here, "GET", "/auth/account/sessions", None)
+            .status,
+        200
+    );
+    assert_eq!(w.api("GET", "/api/v1/tokens", &w.pat, None).status, 200);
+
+    let page = w.browse(&mut here, "GET", "/auth/account/sessions", None);
+    let html = page.text();
+    let path = html
+        .split("action=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    assert_eq!(w.browse(&mut here, "POST", path, Some(&form)).status, 303);
+    assert_eq!(
+        w.browse(&mut here, "GET", "/auth/account/sessions", None)
+            .status,
+        303
+    );
+}

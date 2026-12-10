@@ -522,6 +522,8 @@ fn changing_pages() -> Vec<String> {
         web::connect_tokens::REVOKE_ROUTE,
         web::password::PASSWORD_ROUTE,
         web::password::SIGN_OUT_OTHERS_ROUTE,
+        web::sessions::END_ROUTE,
+        web::sessions::END_OTHERS_ROUTE,
         web::tokens::TOKENS_ROUTE,
         web::tokens::REVOKE_ROUTE,
         web::tokens::SIGN_IN_AGAIN_ROUTE,

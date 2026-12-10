@@ -325,6 +325,85 @@ fn flow_refused() -> Error {
 }
 
 impl<S: Store + Clone + 'static> Auth<S> {
+    /// The live browser sessions owned by the signed-in person.
+    pub async fn own_sessions(&self, actor: &crate::Principal) -> Result<Vec<Session>> {
+        if actor.session.is_none() {
+            return Err(Error::new(
+                ErrorCode::AuthForbidden,
+                "Sign in with a browser to read your sessions.",
+            ));
+        }
+        let mut rows = self
+            .inner
+            .store
+            .sessions_of_user(actor.user.id)
+            .await
+            .map_err(db)?;
+        rows.retain(|row| row.expires_at > self.now());
+        Ok(rows)
+    }
+
+    /// A signed form value bound to this browser session and the sessions page.
+    pub fn sessions_form_token(&self, actor: &crate::Principal) -> Result<String> {
+        let session = actor.session.ok_or_else(|| {
+            Error::new(
+                ErrorCode::AuthForbidden,
+                "Sign in with a browser to change your sessions.",
+            )
+        })?;
+        let payload = format!("openseat.sessions.form.v1\n{session}\n{}", actor.user.id);
+        Ok(self
+            .inner
+            .signer
+            .sign(SignPurpose::State, payload.as_bytes()))
+    }
+
+    /// Checks the form before ending any session.
+    pub fn check_sessions_form(&self, actor: &crate::Principal, token: &str) -> Result<()> {
+        let session = actor.session.ok_or_else(|| {
+            Error::new(
+                ErrorCode::AuthForbidden,
+                "Sign in with a browser to change your sessions.",
+            )
+        })?;
+        let expected = format!("openseat.sessions.form.v1\n{session}\n{}", actor.user.id);
+        if self
+            .inner
+            .signer
+            .verify(SignPurpose::State, token)
+            .as_deref()
+            != Some(expected.as_bytes())
+        {
+            return Err(Error::new(
+                ErrorCode::AuthForbidden,
+                "The form has expired or is invalid. Reload your sessions page.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Ends one of the person's own sessions.
+    pub async fn sign_out_own_session(
+        &self,
+        actor: &crate::Principal,
+        id: SessionId,
+    ) -> Result<()> {
+        if actor.session.is_none() {
+            return Err(Error::new(
+                ErrorCode::AuthForbidden,
+                "Sign in with a browser to change your sessions.",
+            ));
+        }
+        let row = self.inner.store.session(id).await.map_err(db)?;
+        if row.is_some_and(|row| row.user_id == actor.user.id) {
+            return self.sign_out(id).await;
+        }
+        Err(Error::new(
+            ErrorCode::AuthForbidden,
+            "That session is not one of yours. Reload your sessions page.",
+        ))
+    }
+
     /// `auth.session_max` in milliseconds.
     pub(crate) fn session_max(&self) -> Millis {
         i64::try_from(self.inner.config.session_max.as_millis()).unwrap_or(SESSION_MAX)
@@ -818,5 +897,41 @@ impl<S: Store + Clone + 'static> Auth<S> {
             front,
             return_path,
         })
+    }
+}
+
+#[cfg(test)]
+mod sessions_page_tests {
+    use crate::testing::hub;
+    use openseat_store::model::ServerRole;
+    use openseat_store::repo::SessionRepo;
+
+    #[tokio::test]
+    async fn session_forms_are_bound_to_the_browser_and_the_owner() {
+        let hub = hub().await;
+        let user = hub.user("reader", ServerRole::Publisher).await;
+        let other = hub.user("another", ServerRole::Publisher).await;
+        let first = hub.principal(&user).await;
+        let second = hub.principal(&user).await;
+        let outsider = hub.principal(&other).await;
+        let token = hub.auth.sessions_form_token(&first).unwrap();
+        assert!(hub.auth.check_sessions_form(&first, &token).is_ok());
+        assert!(hub.auth.check_sessions_form(&second, &token).is_err());
+        assert!(hub.auth.check_sessions_form(&outsider, &token).is_err());
+        assert!(hub.auth.check_sessions_form(&first, "forged").is_err());
+        assert_eq!(hub.auth.own_sessions(&first).await.unwrap().len(), 2);
+        let target = outsider.session.unwrap();
+        assert!(hub.auth.sign_out_own_session(&first, target).await.is_err());
+        assert!(hub.store.session(target).await.unwrap().is_some());
+        let target = second.session.unwrap();
+        hub.auth.sign_out_own_session(&first, target).await.unwrap();
+        assert!(hub.store.session(target).await.unwrap().is_none());
+        assert!(
+            hub.store
+                .session(first.session.unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 }

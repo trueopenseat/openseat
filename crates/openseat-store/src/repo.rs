@@ -544,6 +544,11 @@ pub trait TokenRepo: Send + Sync {
 pub trait SessionRepo: Send + Sync {
     fn insert_session(&self, session: &Session) -> impl Future<Output = StoreResult<()>> + Send;
     fn session(&self, id: SessionId) -> impl Future<Output = StoreResult<Option<Session>>> + Send;
+    /// Lists this user's sessions, newest first, with a stable id tie-breaker.
+    fn sessions_of_user(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = StoreResult<Vec<Session>>> + Send;
     fn session_by_hash(
         &self,
         value_hash: &str,

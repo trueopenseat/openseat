@@ -790,6 +790,7 @@ forward! {
     SessionRepo {
         fn insert_session(session: &Session) -> StoreResult<()>;
         fn session(id: SessionId) -> StoreResult<Option<Session>>;
+        fn sessions_of_user(user: UserId) -> StoreResult<Vec<Session>>;
         fn session_by_hash(value_hash: &str) -> StoreResult<Option<Session>>;
         fn touch_session(id: SessionId, last_seen_at: Millis, expires_at: Millis) -> StoreResult<()>;
         fn delete_session(id: SessionId) -> StoreResult<()>;
