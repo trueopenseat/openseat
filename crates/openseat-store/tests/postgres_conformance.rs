@@ -2524,7 +2524,7 @@ async fn a_renewal_does_not_outlive_the_end_of_the_session_s_tokens() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_end_of_the_tokens_sees_the_successor_of_a_renewal_that_began_before_it() {
-    // DB-27 (4): the renewal has replaced the old token (and holds its
+    // DB-25 (2): the renewal has replaced the old token (and holds its
     // row) when the ending starts. Without the session's row taken first
     // the ending waits for the old token's row, then goes on with the
     // tokens it saw, and the successor, made meanwhile, stays. With it the

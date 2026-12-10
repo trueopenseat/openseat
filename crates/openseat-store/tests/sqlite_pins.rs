@@ -133,9 +133,19 @@ const PINS: &[(&str, usize, &str)] = &[
         "288e2420dd4f1c555ba9555de99fbed5c403270c5c121877b0118b16a75a8286",
     ),
     (
+        "migrations/sqlite/0025_dashboard_token.sql",
+        0,
+        "bd3a5c0df725b965820999afb86a0fccffe7f502225ecaeadc85bd4e5dd7bd9a",
+    ),
+    (
+        "migrations/sqlite/0026_reviews.sql",
+        0,
+        "1b96cfc02adff998c8ae0666397941bd4f1405c0d21842d93c4f2f9226414436",
+    ),
+    (
         "src/sqlite/accounts.rs",
         57,
-        "bd3f8099d03527a1f35a503b1636f84f8fca00a0548008f373a28e6ae3fcaa9e",
+        "bcb0e5e7d4b3c126245f73f9fa3476d109f262688f910e8dd0fa0703338c4e2a",
     ),
     (
         "src/sqlite/addresses.rs",
@@ -151,6 +161,11 @@ const PINS: &[(&str, usize, &str)] = &[
         "src/sqlite/copy.rs",
         12,
         "65b6f8c0d7bf84dc42464dc063d14a4902f265d0d234b2ec9b8bb55f95f82ac1",
+    ),
+    (
+        "src/sqlite/dashboard.rs",
+        11,
+        "054bfbb58fd2a8f6d1bc88b331aa175ef0f758d432096e8777cfda6d1d3b72ec",
     ),
     (
         "src/sqlite/deploys.rs",
@@ -238,6 +253,11 @@ const PINS: &[(&str, usize, &str)] = &[
         "92bd483355888df33d91e7089136c10ae1300a62f5536e216845681e779f01cd",
     ),
     (
+        "src/sqlite/reviews.rs",
+        7,
+        "02ef354bfee941e2f344bae2d169c815b93196245c9d5fd6735a1f21acefc7dc",
+    ),
+    (
         "src/sqlite/runs.rs",
         48,
         "fe54c8076b78ba4cb86665e2c6845ff865d3d35a91c5aa8d391e3021648e93e2",
@@ -264,13 +284,13 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/sessions.rs",
-        17,
-        "8cbec65fdb34e98286f642a48f3320d096ad353717d1785de1a3a209556b63f5",
+        19,
+        "4baea313d35d46e3c826b507becd0133cd52ba3798f0df6ce8482a9f8316f6f3",
     ),
     (
         "src/sqlite/spaces.rs",
-        79,
-        "3776af8234ec4304e3050c6ca5152fda8cd19fb9ccebaf527981b68339ca9cee",
+        80,
+        "201538e267195e1928626342d2f7e521d362de6317873bc291abd93147d3bf16",
     ),
     (
         "src/sqlite/variants.rs",
