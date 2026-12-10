@@ -3303,7 +3303,7 @@ fn a_deadline_is_refused_for_a_unit_that_is_not_the_hubs_and_for_one_beyond_the_
     if !should_run() {
         return;
     }
-    let world = World::new(60000, None, Vec::new());
+    let world = World::new(58900, None, Vec::new());
     let run = HostRun::new(&world, "echo started\nsleep 300\n");
     run.start(&world, Duration::from_secs(300));
     let unit = run_unit(&run.instance);
