@@ -533,10 +533,9 @@ const MAX_ARG_BYTES: usize = 8 * 1024;
 const MAX_TOOLS: usize = 32;
 
 fn is_environment_key(text: &str) -> bool {
-    text.len() == 64
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    // The name of an environment's tree: its key, and the number of the
+    // claim that built it (C97).
+    crate::paths::parse_tree_name(text).is_some()
 }
 
 /// Whether a path is absolute and has no `.` or `..` part, so that

@@ -269,6 +269,13 @@ pub(crate) const DELETE_ENDED: &str = "DELETE FROM nodes
                       WHERE deployments.node_id = nodes.id
                         AND deployments.state NOT IN ('succeeded', 'failed', 'cancelled'))";
 
+/// Lets go of the claims on environments' builds of the member `$1`
+/// that was cleaned (5.2b2, C97).
+const RELEASE_CLAIMS_OF: &str = "DELETE FROM environment_builds WHERE claimed_by = $1";
+
+/// The claims of the member `$1` are the successor `$2`'s.
+const MOVE_CLAIMS: &str = "UPDATE environment_builds SET claimed_by = $2 WHERE claimed_by = $1";
+
 /// Makes the placement row of a space if it has none (kind C; C84).
 pub(crate) const PLACE_PLACEMENT: &str = "INSERT INTO space_placement
         (space_id, revision, wanted, minimum)
@@ -582,6 +589,13 @@ async fn join_in(
         // Its entries and the rows of its users' own instances are the
         // successor's (5.2c1).
         super::placement::move_member_in(tx, earlier.as_str(), new.id.as_str()).await?;
+        // Its claims on environments' builds are the successor's.
+        tx.execute(
+            sql(MOVE_CLAIMS)
+                .bind(earlier.as_str())
+                .bind(new.id.as_str()),
+        )
+        .await?;
     }
     // 4 and 5. The other members that are not ended: those of this name,
     // and with the rule "alone" those of every name. A stale one is
@@ -720,6 +734,9 @@ async fn clean_in(
     tx.execute(sql(SET_CLEANED).bind(id)).await?;
     // Its entries and the rows of its users' own instances go (5.2c1).
     let (places, bound) = super::placement::clean_member_in(tx, id).await?;
+    // Its claims on environments' builds are let go: the next claimant
+    // gets a number of its own. A cache's claim stays (C112(3)).
+    tx.execute(sql(RELEASE_CLAIMS_OF).bind(id)).await?;
     let now = tx.one(sql(NOW), now_from).await?;
     // The event `node.gone`, here and so once (C108(3)).
     let detail = serde_json::json!({

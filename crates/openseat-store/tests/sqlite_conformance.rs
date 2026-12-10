@@ -591,12 +591,18 @@ const UNDO_17: [&str; 12] = [
     "DELETE FROM schema_migrations WHERE number = 17",
 ];
 
-/// Undoes the twenty-third migration (5.2c1): the tables of placement
+/// Undoes the twenty-fourth migration (5.2b2): the claims' tables go.
+/// Then the twenty-third (5.2c1): the tables of placement
 /// go. Then the twenty-second (5.2d1): the flag of a run's deadline
 /// goes. Then the twenty-first (5.2a1), which every database has after
 /// the twentieth: the members' tables go. Then the twentieth
 /// (5.1-C2): the installation's id goes.
-const UNDO_20: [&str; 13] = [
+const UNDO_20: [&str; 18] = [
+    "DROP TABLE cache_claims",
+    "DROP TABLE old_trees",
+    "DROP TABLE environment_builds",
+    "DROP TABLE environment_claims",
+    "DELETE FROM schema_migrations WHERE number = 24",
     "DROP TABLE bound_instances",
     "DROP TABLE placement_entries",
     "DELETE FROM schema_migrations WHERE number = 23",
@@ -762,7 +768,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
     stage_1_database(&path).await;
 
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 23);
+    assert_eq!(SqliteStore::schema_version(), 24);
 
     // Every row is as it was.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
@@ -941,7 +947,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
     assert_eq!(
         applied,
         [
-            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24
         ]
     );
     let broken = sqlx::query("PRAGMA foreign_key_check")
@@ -1336,7 +1342,7 @@ async fn a_database_of_stage_2b_takes_the_schedules_after_the_ninth_migration() 
     }
     pool.close().await;
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 23);
+    assert_eq!(SqliteStore::schema_version(), 24);
     let sales = store.space_by_name("sales").await.unwrap().unwrap();
     // No space has a schedule, and every run has no firing.
     assert!(store.list_schedules().await.unwrap().is_empty());
@@ -1400,7 +1406,7 @@ async fn a_database_of_milestone_3a1_takes_mail_after_the_tenth_migration() {
     }
     pool.close().await;
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 23);
+    assert_eq!(SqliteStore::schema_version(), 24);
     // Every user gets mail, and no space has settings.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
     assert!(!ada.mail_off);
@@ -1706,7 +1712,7 @@ async fn a_database_before_the_sixteenth_migration_keeps_its_output_schedule_and
     pool.close().await;
 
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 23);
+    assert_eq!(SqliteStore::schema_version(), 24);
     let sales = store.space_by_name("sales").await.unwrap().unwrap();
     let kept = store.run(run).await.unwrap().expect("the run");
     assert_eq!(kept.variant, "");
@@ -1781,10 +1787,11 @@ async fn the_schema_is_described_and_compared() {
     // (`container_uids` and `images`, of the eighteenth, `remains`, of
     // the nineteenth, `nodes`, `node_beats` and `space_placement`, of
     // the twenty-first, and `placement_entries` and `bound_instances`, of
-    // the twenty-third, hold none.)
+    // the twenty-third, and `environment_claims`, `environment_builds`, `old_trees` and
+    // `cache_claims`, of the twenty-fourth, hold none.)
     assert_eq!(
         schema.tables.len(),
-        57,
+        61,
         "the number of tables changed; update it here after a migration: {:?}",
         schema.tables.keys()
     );

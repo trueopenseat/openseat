@@ -113,10 +113,6 @@ impl Environments for Planner {
         Box::pin(async { Ok(()) })
     }
 
-    fn heal_all(&self) -> BoxFuture<'_, Vec<(String, openseat_types::error::Error)>> {
-        Box::pin(async { Vec::new() })
-    }
-
     fn resolve(&self, _request: ResolveRequest, _log: LogSink) -> BoxFuture<'_, Result<Resolved>> {
         Box::pin(async { unreachable!("nothing is resolved here") })
     }

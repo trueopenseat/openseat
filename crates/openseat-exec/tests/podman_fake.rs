@@ -7025,6 +7025,57 @@ async fn a_scratch_tree_never_outlives_its_note() {
     }
 }
 
+/// [C147(1)] A build under a claimed tree name (`<key>.<number>`) may be
+/// another member's, on a data directory the members share: the
+/// housekeeping of a member that is not building it leaves its note, its
+/// scratch tree and its tree alone. Only the removal that retention or a
+/// start's release asks for (`remove_environment`) puts it right. A note
+/// under a bare name, which no member builds under any more, is still put
+/// right by the housekeeping and by `heal_bare` at a start. Mutation
+/// caught: the housekeeping healing every noted key.
+#[tokio::test]
+async fn a_housekeeping_leaves_the_build_of_a_claimed_tree_to_the_removal_that_asks() {
+    use openseat_exec::backend::Environments;
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let space = SpaceId::new();
+    place.records.add_space(space);
+    let mut spec = planned(&place, &backend, space).await;
+    let bare = spec.key.clone();
+    spec.key = format!("{bare}.1");
+    drop(backend);
+    place.fake.set(|k| {
+        k.maint_delay = Some(("mkdir /build-".to_owned(), 60_000));
+        k.maint_delay_from = 1;
+    });
+    killed_inside(&place, spec.clone(), |s: &[String]| {
+        s.iter()
+            .any(|c| c.contains(" mkdir ") && c.contains("/build-"))
+    })
+    .await;
+    let (note, _) = env_files(&place, &spec.key);
+    assert!(note.is_file(), "the note of the build is there");
+    // Another member's housekeeping, and the start's heal of bare names.
+    place.fake.set(|k| k.maint_delay = None);
+    let before = place.fake.world.lock().unwrap().maint_started.len();
+    let backend = established(&place).await;
+    backend.housekeeping().await.unwrap();
+    assert!(backend.heal_bare().await.is_empty());
+    let started = place.fake.world.lock().unwrap().maint_started[before..].to_vec();
+    assert!(note.is_file(), "the housekeeping left the note");
+    assert!(
+        !started.iter().any(|c| c.contains(" remove ")),
+        "nothing was removed: {started:?}"
+    );
+    // The removal that is asked for puts it right.
+    backend.remove(&spec.key, None).await.unwrap();
+    assert!(!note.exists(), "the removal put the build right");
+}
+
 // ---------------------------------------------------------------------
 // Runs (4.3-H)
 

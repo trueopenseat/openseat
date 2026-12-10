@@ -64,7 +64,7 @@ async fn versions_bundles_and_environments_beyond_what_is_kept_are_removed() {
         .await
         .unwrap()
         .unwrap();
-    let old_env_dir = hub.layout.environment(&old_env.key);
+    let old_env_dir = hub.layout.environment(&hub.tree(&old_env).await);
     std::fs::create_dir_all(old_env_dir.join("lib")).unwrap();
     std::fs::write(old_env_dir.join("lib/module.py"), "x").unwrap();
     let old_bundle = hub.layout.bundle(space.id, versions[0].bundle_id);
@@ -671,10 +671,11 @@ async fn a_starting_hub_is_told_what_every_deployed_space_runs() {
                 .await
                 .unwrap()
                 .unwrap();
-            let dir = hub.layout.environment(&environment.key);
+            let tree = hub.tree(&environment).await;
+            let dir = hub.layout.environment(&tree);
             std::fs::create_dir_all(&dir).unwrap();
             let record = EnvRecord {
-                key: environment.key.clone(),
+                key: tree,
                 kind: EnvKind::PythonUvLock,
                 platform,
                 interpreter: openseat_exec::Interpreter {
@@ -767,11 +768,12 @@ async fn a_key_that_cannot_be_removed_does_not_stop_the_pruning_of_the_others() 
     );
     // The oldest, pruned first: a tree no build finished, under a note
     // that is not understood.
-    let first_dir = hub.layout.environment(&first.key);
+    let first_tree = hub.tree(&first).await;
+    let first_dir = hub.layout.environment(&first_tree);
     std::fs::create_dir_all(first_dir.join("lib")).unwrap();
-    let note = first_dir.with_file_name(format!(".building-{}", first.key));
+    let note = first_dir.with_file_name(format!(".building-{first_tree}"));
     std::fs::write(&note, "not an id of this Hub").unwrap();
-    let second_dir = hub.layout.environment(&second.key);
+    let second_dir = hub.layout.environment(&hub.tree(&second).await);
     std::fs::create_dir_all(second_dir.join("lib")).unwrap();
 
     let report = hub.deployer.run_once(hub.now() + 31 * DAY).await;
@@ -784,7 +786,7 @@ async fn a_key_that_cannot_be_removed_does_not_stop_the_pruning_of_the_others() 
     assert!(hub.store.environment(first.id).await.unwrap().is_some());
     let held = hub.backends.held_environments();
     assert_eq!(held.len(), 1);
-    assert_eq!(held[0].0, first.key);
+    assert_eq!(held[0].0, first_tree);
     assert_eq!(
         held[0].1.error.code,
         openseat_types::error::ErrorCode::RestoreBuildNoteUnknown
@@ -814,9 +816,11 @@ async fn a_deployment_that_finds_its_key_removed_stores_it_again() {
     ];
     hub.deploy(space.id, &files_one).await;
     let used = hub.active_version(space.id).await.environment_id.unwrap();
-    let key = hub.store.environment(used).await.unwrap().unwrap().key;
+    let row = hub.store.environment(used).await.unwrap().unwrap();
+    let key = row.key.clone();
+    let tree = hub.tree(&row).await;
     hub.deploy(space.id, &files_two).await;
-    let dir = hub.layout.environment(&key);
+    let dir = hub.layout.environment(&tree);
     std::fs::create_dir_all(dir.join("lib")).unwrap();
 
     // The deployment of the first lockfile again has read the row and

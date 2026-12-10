@@ -103,6 +103,13 @@ impl Layout {
         self.data_dir.join("envs").join(key)
     }
 
+    /// The tree of an environment of the content key `key` that the claim
+    /// `claim` built (stage 5, C97): `<key>.<claim>`, or `<key>` for an
+    /// environment built before claims had numbers.
+    pub fn environment_tree(&self, key: &str, claim: Option<i64>) -> PathBuf {
+        self.environment(&tree_name(key, claim))
+    }
+
     /// A build directory with its private cache. Removed after the build.
     pub fn build(&self, build: BuildId) -> PathBuf {
         self.data_dir.join("builds").join(build.to_string())
@@ -407,5 +414,65 @@ mod tests {
     #[should_panic(expected = "one path component")]
     fn an_environment_key_cannot_leave_its_directory() {
         let _ = Layout::default().environment("../../etc");
+    }
+}
+
+/// The name of an environment's tree: `<key>.<claim number>`, or the
+/// bare `key` where there is no claim (C97).
+pub fn tree_name(key: &str, claim: Option<i64>) -> String {
+    match claim {
+        Some(number) => format!("{key}.{number}"),
+        None => key.to_owned(),
+    }
+}
+
+/// An environment's content key (64 lower-case hexadecimal digits) and
+/// the number of the claim that built the tree, from the tree's name;
+/// `None` for a name that is neither `<key>` nor `<key>.<number>`.
+pub fn parse_tree_name(name: &str) -> Option<(&str, Option<i64>)> {
+    let (key, claim) = match name.split_once('.') {
+        Some((key, number)) => {
+            let plain = !number.is_empty()
+                && number.len() <= 18
+                && number.bytes().all(|b| b.is_ascii_digit())
+                && !number.starts_with('0');
+            (key, Some(number.parse::<i64>().ok().filter(|_| plain)?))
+        }
+        None => (name, None),
+    };
+    let key_ok = key.len() == 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    key_ok.then_some((key, claim))
+}
+
+#[cfg(test)]
+mod tree_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_tree_is_named_by_its_key_and_the_claim() {
+        let key = "ab".repeat(32);
+        assert_eq!(tree_name(&key, None), key);
+        assert_eq!(tree_name(&key, Some(3)), format!("{key}.3"));
+        assert_eq!(parse_tree_name(&key), Some((key.as_str(), None)));
+        assert_eq!(
+            parse_tree_name(&format!("{key}.12")),
+            Some((key.as_str(), Some(12)))
+        );
+        for bad in [
+            format!("{key}."),
+            format!("{key}.0"),
+            format!("{key}.01"),
+            format!("{key}.-1"),
+            format!("{key}.1.2"),
+            format!("{key}.x"),
+            format!("{key}.1234567890123456789"),
+            format!("{}.1", "AB".repeat(32)),
+            "ab.1".to_owned(),
+        ] {
+            assert_eq!(parse_tree_name(&bad), None, "{bad}");
+        }
     }
 }

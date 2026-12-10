@@ -177,6 +177,10 @@ pub(crate) struct Inner<S> {
     /// Deployments this process is taking a space's lock for, until they
     /// run: the housekeeping leaves them alone (C56(7)).
     pub locking: Mutex<std::collections::HashSet<DeploymentId>>,
+    /// Spaces of this node that are owed their spec anew, because a build
+    /// made a new tree and they were busy or refused it (C147(2)).
+    /// The spaces whose spec this node is giving anew (C149(4)).
+    pub giving: Arc<Mutex<std::collections::HashSet<SpaceId>>>,
     pub changes: Mutex<BTreeMap<ChangeId, KnownChange>>,
     /// The members this process was before it rejoined (stage 5, C92):
     /// what they left unfinished is this process's to end (C116(1)).
@@ -409,6 +413,7 @@ impl<S: Store + 'static> Deployer<S> {
                 gates: Mutex::new(HashMap::new()),
                 running: Mutex::new(HashMap::new()),
                 locking: Mutex::new(std::collections::HashSet::new()),
+                giving: Arc::new(Mutex::new(std::collections::HashSet::new())),
                 changes: Mutex::new(BTreeMap::new()),
                 earlier: Mutex::new(Vec::new()),
                 jobs: runner::Jobs::new(),
@@ -599,6 +604,29 @@ impl<S: Store + 'static> Deployer<S> {
             .await
     }
 
+    /// As [`Deployer::spec_for`], naming the environment's current tree
+    /// and not the proved one: for the deployment that builds it (C149(2)).
+    pub(crate) async fn spec_for_current(
+        &self,
+        space: &Space,
+        version: &Version,
+        settings: &SpaceSettings,
+        secrets: BTreeMap<String, String>,
+        secrets_revision: i64,
+    ) -> Result<WantedSpec> {
+        let address = self.primary_address(space).await?;
+        self.spec_with(
+            space,
+            version,
+            settings,
+            secrets,
+            secrets_revision,
+            address,
+            false,
+        )
+        .await
+    }
+
     /// As [`Deployer::spec_for`], at a primary address that may not be
     /// stored yet.
     pub(crate) async fn spec_at(
@@ -609,6 +637,31 @@ impl<S: Store + 'static> Deployer<S> {
         secrets: BTreeMap<String, String>,
         secrets_revision: i64,
         address: PrimaryAddress,
+    ) -> Result<WantedSpec> {
+        self.spec_with(
+            space,
+            version,
+            settings,
+            secrets,
+            secrets_revision,
+            address,
+            true,
+        )
+        .await
+    }
+
+    /// `served`: the tree is the one the environment serves, the proved
+    /// one; else the current one.
+    #[allow(clippy::too_many_arguments)]
+    async fn spec_with(
+        &self,
+        space: &Space,
+        version: &Version,
+        settings: &SpaceSettings,
+        secrets: BTreeMap<String, String>,
+        secrets_revision: i64,
+        address: PrimaryAddress,
+        served: bool,
     ) -> Result<WantedSpec> {
         let inner = &self.inner;
         let gone = || {
@@ -635,6 +688,21 @@ impl<S: Store + 'static> Deployer<S> {
             .environment(environment_id)
             .await?
             .ok_or_else(gone)?;
+        // The minimum is read before the tree: a proof between the two
+        // reads then leaves a spec that has the old minimum and the new
+        // tree, which the next poll finds stale and gives again. The other
+        // order leaves an old tree with the new minimum, which no poll
+        // moves (C150(2)).
+        let wanted = if inner.numbering.load(std::sync::atomic::Ordering::SeqCst) {
+            Some(self.wanted_number(space.id).await?)
+        } else {
+            None
+        };
+        let tree = if served {
+            self.served_tree_of(&environment).await?
+        } else {
+            self.tree_of(&environment).await?
+        };
         let inputs = spec_builder::SpecInputs {
             space_id: space.id,
             space_name: space.name.to_string(),
@@ -653,8 +721,8 @@ impl<S: Store + 'static> Deployer<S> {
             })?,
             plan,
             bundle_path: inner.layout.bundle(space.id, version.bundle_id),
-            env_path: inner.layout.environment(&environment.key),
-            environment_key: environment.key,
+            env_path: inner.layout.environment(&tree),
+            environment_key: tree,
             interpreter_path: version.interpreter_path.clone().unwrap_or_default().into(),
             space_data_path: inner.layout.space_data(space.id),
             secrets,
@@ -662,8 +730,8 @@ impl<S: Store + 'static> Deployer<S> {
             image: version.image_id.clone(),
         };
         let mut spec = spec_builder::build(inputs, &inner.config, &inner.layout)?;
-        if inner.numbering.load(std::sync::atomic::Ordering::SeqCst) {
-            spec.wanted = self.wanted_number(space.id).await?;
+        if let Some(wanted) = wanted {
+            spec.wanted = wanted;
         }
         Ok(spec)
     }
@@ -716,14 +784,11 @@ impl<S: Store + 'static> Deployer<S> {
     /// of the hash the space already has only replaces its settings.
     /// Nothing is done for a space that has no spec, or when it cannot be
     /// read; the next poll asks again.
+    ///
+    /// Nothing is given while the space has a deployment or a change under
+    /// way, or a giving in flight (C149(4)): the next poll asks again.
     pub async fn respec(&self, space: SpaceId) {
-        if let Ok(Some(spec)) = self.wanted_spec(space).await {
-            drop(
-                self.inner
-                    .dispatcher
-                    .set_spec(space, spec, openseat_dispatch::Gate::ReadyFirst),
-            );
-        }
+        let _ = self.give_spec(space).await;
     }
 
     /// Makes the dispatcher want what the database says, after something

@@ -157,6 +157,27 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
             store.record(true);
             ignore(store.update_deployment(&d, d.state).await.unwrap());
         }
+        "update_deployment_proving" => {
+            store.record(false);
+            let d = fx::deployment(&files, owner);
+            store.lock_space(&d).await.unwrap();
+            store.record(true);
+            let mut done = d.clone();
+            done.state = openseat_store::model::DeploymentState::Succeeded;
+            ignore(
+                store
+                    .update_deployment_proving(
+                        &done,
+                        d.state,
+                        &openseat_store::model::Proves {
+                            environment: openseat_types::id::EnvironmentId::new(),
+                            tree: "t.1",
+                        },
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
         "insert_change" => store
             .insert_change(&fx::change(&sp, owner, ChangeKind::Settings))
             .await
