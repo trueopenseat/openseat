@@ -11001,3 +11001,16 @@ The round answers decision C142 of the specification (the review
   changes when it ends.
 - Tests: unit tests of the keyed fingerprint, of the retry and the
   refusal, and of the likeness with other keys.
+
+### Stage 5, the order of a joining node's checks (C146)
+
+- A joining node runs the checks of its data directory (mount options,
+  the member's file, the sockets and the rest of `docs/cluster.md`'s
+  table) first, and the likeness of the nodes after them, at a join and
+  at a rejoin. A node whose own mount is wrong, or which is on another
+  directory than the cluster's, is told that first.
+- The stand-in layer for tests (preview builds only) has the word
+  `data_dir_as=PATH`: the path from which the fingerprint of `data_dir`
+  is made. `tests/cluster_storage.rs` uses it for a copy of the data
+  directory, and gives the first node of the attribute-times test the
+  same kind of file system as the second.
