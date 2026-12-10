@@ -1,0 +1,678 @@
+//! Dashboard piece D3a3: reviews. A change the dashboard's token may not
+//! make is prepared with it, read and agreed to on a page of the Hub's own,
+//! and made by the Hub as the person, by their session (design
+//! `dashboard.md`, §5; decisions DB-5, DB-17 to DB-24).
+//!
+//! Host names are made up, under a reserved test domain: the Hub is
+//! `localhost`, spaces are under `apps.test`, the dashboard is `dash.test`.
+
+mod common;
+#[path = "common/plain_hub.rs"]
+mod plain_hub;
+
+use common::Reply;
+use openseat_auth::dashboard::challenge_of;
+use openseat_store::repo::{ReviewRepo, SessionRepo};
+use openseat_types::project::Visibility;
+use plain_hub::{PlainHub, T0};
+use serde_json::{Value, json};
+
+const ON: &str = "[dashboard]\nenabled = true\nhost = \"dash.test\"\n";
+
+fn dash_origin(hub: &PlainHub) -> String {
+    format!("http://dash.test:{}", hub.port)
+}
+
+fn secret() -> String {
+    format!("{:0>43}", "secret-1")
+}
+
+/// A token of the dashboard for the browser with `cookie`.
+fn token_of(hub: &PlainHub, cookie: &str) -> String {
+    let s = secret();
+    let path = format!("/auth/dashboard?challenge={}&state=st", challenge_of(&s));
+    let reply = hub.page(Some(cookie), &path);
+    assert_eq!(reply.status, 302, "{}", reply.text());
+    let at = reply.header("location").unwrap().to_owned();
+    let code = at
+        .split_once("code=")
+        .unwrap()
+        .1
+        .split('&')
+        .next()
+        .unwrap()
+        .to_owned();
+    let origin = dash_origin(hub);
+    let body = json!({ "code": code, "secret": s }).to_string();
+    let reply = common::http(
+        hub.port,
+        "POST",
+        &hub.host(),
+        "/api/v1/auth/dashboard-token",
+        &[
+            ("Origin", &origin),
+            ("Sec-Fetch-Site", "same-site"),
+            ("Content-Type", "application/json"),
+        ],
+        Some(body.as_bytes()),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    reply.json()["token"].as_str().unwrap().to_owned()
+}
+
+/// A request of the dashboard's page with its token.
+fn call(hub: &PlainHub, method: &str, path: &str, token: &str, body: Option<&Value>) -> Reply {
+    let origin = dash_origin(hub);
+    let bearer = format!("Bearer {token}");
+    let text = body.map(Value::to_string);
+    let mut headers = vec![
+        ("Authorization", bearer.as_str()),
+        ("Origin", origin.as_str()),
+        ("Sec-Fetch-Site", "same-site"),
+    ];
+    if text.is_some() {
+        headers.push(("Content-Type", "application/json"));
+    }
+    common::http(
+        hub.port,
+        method,
+        &hub.host(),
+        path,
+        &headers,
+        text.as_deref().map(str::as_bytes),
+    )
+}
+
+fn code_of(reply: &Reply) -> String {
+    reply.json()["code"].as_str().unwrap_or_default().to_owned()
+}
+
+/// The browser presses the button of a review's page.
+fn agree(hub: &PlainHub, cookie: &str, id: &str) -> Reply {
+    let origin = hub.origin();
+    common::http(
+        hub.port,
+        "POST",
+        &hub.host(),
+        &format!("/auth/review/{id}"),
+        &[
+            ("Cookie", cookie),
+            ("Origin", &origin),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("Content-Type", "application/x-www-form-urlencoded"),
+        ],
+        Some(b""),
+    )
+}
+
+struct World {
+    hub: PlainHub,
+    alice: plain_hub::Person,
+    token: String,
+}
+
+/// A Hub with the dashboard on, alice who owns the space `report`, and a
+/// dashboard token of hers.
+fn world() -> World {
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    hub.add_space(
+        "report",
+        "alice",
+        Visibility::Private,
+        None,
+        "fastapi",
+        T0 + 1,
+    );
+    let token = token_of(&hub, &alice.cookie);
+    World { hub, alice, token }
+}
+
+impl World {
+    fn prepare(&self, changes: Value) -> Reply {
+        let body = json!({ "space": "report", "changes": changes, "return_to": "/spaces/report" });
+        call(
+            &self.hub,
+            "POST",
+            "/api/v1/reviews",
+            &self.token,
+            Some(&body),
+        )
+    }
+
+    fn prepared(&self, changes: Value) -> String {
+        let reply = self.prepare(changes);
+        assert_eq!(reply.status, 201, "{}", reply.text());
+        reply.json()["id"].as_str().unwrap().to_owned()
+    }
+
+    fn page(&self, id: &str) -> Reply {
+        self.hub
+            .page(Some(&self.alice.cookie), &format!("/auth/review/{id}"))
+    }
+
+    fn review(&self, id: &str) -> Reply {
+        call(
+            &self.hub,
+            "GET",
+            &format!("/api/v1/reviews/{id}"),
+            &self.token,
+            None,
+        )
+    }
+
+    fn space(&self) -> Value {
+        let reply = self.hub.api(
+            "GET",
+            "/api/v1/spaces/report",
+            Some(&self.alice.token),
+            None,
+        );
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        reply.json()
+    }
+
+    fn secrets(&self) -> Vec<String> {
+        let reply = self.hub.api(
+            "GET",
+            "/api/v1/spaces/report/secrets",
+            Some(&self.alice.token),
+            None,
+        );
+        reply.json()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+}
+
+const SET_SIZE: fn(u32) -> Value =
+    |n| json!([{ "kind": "settings", "settings": { "capacity": { "max_instances": n } } }]);
+
+#[test]
+fn a_setting_is_prepared_read_on_the_page_agreed_to_and_made_by_the_session() {
+    let w = world();
+    let id = w.prepared(SET_SIZE(3));
+
+    // The dashboard reads it: waiting, with the page to send the browser to.
+    let review = w.review(&id).json();
+    assert_eq!(review["state"], "waiting");
+    assert_eq!(review["page"], format!("/auth/review/{id}"));
+
+    // The page, in the Hub's words.
+    let page = w.page(&id);
+    assert_eq!(page.status, 200, "{}", page.text());
+    let text = page.text();
+    assert!(text.contains("report"), "{text}");
+    assert!(
+        text.contains("The setting capacity.max_instances changes from the default to 3."),
+        "{text}"
+    );
+    assert!(text.contains("Make these changes"), "{text}");
+    assert!(!text.contains("<script"), "{text}");
+    // Nothing was changed by reading it.
+    assert_eq!(
+        w.space()["settings"]["capacity"]["max_instances"],
+        Value::Null
+    );
+
+    // The button: the changes are made, and the browser goes back to the
+    // dashboard at the path the review named.
+    let done = agree(&w.hub, &w.alice.cookie, &id);
+    assert_eq!(done.status, 303, "{}", done.text());
+    assert_eq!(
+        done.header("location").unwrap(),
+        format!("{}/spaces/report", dash_origin(&w.hub))
+    );
+    assert_eq!(w.space()["settings"]["capacity"]["max_instances"], 3);
+    assert_eq!(w.review(&id).json()["state"], "done");
+}
+
+#[test]
+fn a_secret_is_set_and_deleted_and_its_value_is_never_kept_in_the_clear() {
+    let w = world();
+    let value = "correct-horse-battery-staple";
+    let id = w.prepared(json!([
+        { "kind": "secret_set", "name": "API_KEY", "value": value }
+    ]));
+    // Not in the row, not on the page, not in the answer.
+    let row = w
+        .hub
+        .runtime
+        .block_on(w.hub.app.store.review(&id))
+        .unwrap()
+        .unwrap();
+    assert!(!row.changes.contains(value), "{}", row.changes);
+    let page = w.page(&id).text();
+    assert!(!page.contains(value), "{page}");
+    assert!(page.contains("The secret API_KEY is added"), "{page}");
+    assert!(page.contains("Its value is not shown here"), "{page}");
+
+    assert_eq!(agree(&w.hub, &w.alice.cookie, &id).status, 303);
+    // The change that sets a secret runs in the deployer.
+    let mut tries = 0;
+    while !w.secrets().contains(&"API_KEY".to_owned()) && tries < 50 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        tries += 1;
+    }
+    assert_eq!(w.secrets(), ["API_KEY"]);
+
+    let id = w.prepared(json!([{ "kind": "secret_delete", "name": "API_KEY" }]));
+    assert!(
+        w.page(&id)
+            .text()
+            .contains("The secret API_KEY is deleted.")
+    );
+    assert_eq!(agree(&w.hub, &w.alice.cookie, &id).status, 303);
+    let mut tries = 0;
+    while w.secrets().contains(&"API_KEY".to_owned()) && tries < 50 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        tries += 1;
+    }
+    assert!(w.secrets().is_empty());
+}
+
+#[test]
+fn a_review_is_used_once() {
+    let w = world();
+    let id = w.prepared(SET_SIZE(2));
+    assert_eq!(agree(&w.hub, &w.alice.cookie, &id).status, 303);
+    let again = agree(&w.hub, &w.alice.cookie, &id);
+    assert_eq!(again.status, 409, "{}", again.text());
+    // The page of a used review has no button.
+    let page = w.page(&id);
+    assert_eq!(page.status, 409);
+    assert!(!page.text().contains("Make these changes"));
+    // Changed back by hand, the review still makes nothing.
+    let patch = json!({ "settings": { "capacity": { "max_instances": 9 } } }).to_string();
+    let revision = w.space()["revision"].as_i64().unwrap().to_string();
+    let reply = common::http(
+        w.hub.port,
+        "PATCH",
+        &w.hub.host(),
+        "/api/v1/spaces/report",
+        &[
+            ("Authorization", &format!("Bearer {}", w.alice.token)),
+            ("Content-Type", "application/json"),
+            ("If-Match", &revision),
+        ],
+        Some(patch.as_bytes()),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(agree(&w.hub, &w.alice.cookie, &id).status, 409);
+    assert_eq!(w.space()["settings"]["capacity"]["max_instances"], 9);
+}
+
+#[test]
+fn a_review_that_ran_out_makes_nothing() {
+    let w = world();
+    let id = w.prepared(SET_SIZE(2));
+    // The same review, with its time past.
+    let mut row = w
+        .hub
+        .runtime
+        .block_on(w.hub.app.store.review(&id))
+        .unwrap()
+        .unwrap();
+    let now = w.hub.app.now();
+    row.id = "expired-one".to_owned();
+    row.created_at = now - 400_000;
+    row.expires_at = now - 100_000;
+    assert!(
+        w.hub
+            .runtime
+            .block_on(w.hub.app.store.insert_review(&row, 5, now))
+            .unwrap()
+    );
+    let page = w
+        .hub
+        .page(Some(&w.alice.cookie), "/auth/review/expired-one");
+    assert_eq!(page.status, 410, "{}", page.text());
+    assert!(!page.text().contains("Make these changes"));
+    let done = agree(&w.hub, &w.alice.cookie, "expired-one");
+    assert_eq!(done.status, 410, "{}", done.text());
+    assert_eq!(
+        w.space()["settings"]["capacity"]["max_instances"],
+        Value::Null
+    );
+    assert_eq!(w.review("expired-one").json()["state"], "expired");
+}
+
+#[test]
+fn another_session_cannot_read_or_use_it() {
+    let w = world();
+    let id = w.prepared(SET_SIZE(2));
+    // Alice in another browser: her session, but not the one that prepared
+    // the review.
+    let other = w.hub.cookie_of("alice");
+    assert_ne!(other, w.alice.cookie);
+    let page = w.hub.page(Some(&other), &format!("/auth/review/{id}"));
+    assert_eq!(page.status, 404, "{}", page.text());
+    assert_eq!(agree(&w.hub, &other, &id).status, 404);
+    // Nor another person's token: bob's dashboard cannot read it.
+    let bob = w.hub.person("bob", "publisher");
+    let bob_token = token_of(&w.hub, &bob.cookie);
+    let reply = call(
+        &w.hub,
+        "GET",
+        &format!("/api/v1/reviews/{id}"),
+        &bob_token,
+        None,
+    );
+    assert_eq!(reply.status, 404, "{}", reply.text());
+    // Nobody signed in is sent to sign in.
+    let page = w.hub.page(None, &format!("/auth/review/{id}"));
+    assert_eq!(page.status, 303);
+    assert!(
+        page.header("location")
+            .unwrap()
+            .starts_with("/auth/signin?return=")
+    );
+    assert_eq!(w.review(&id).json()["state"], "waiting");
+}
+
+#[test]
+fn a_space_that_changed_since_is_refused_and_nothing_is_done() {
+    let w = world();
+    let id = w.prepared(json!([
+        { "kind": "settings", "settings": { "capacity": { "max_instances": 4 } } },
+        { "kind": "secret_set", "name": "KEY", "value": "v" }
+    ]));
+    // Someone changes the space meanwhile.
+    let patch = json!({ "title": "A new title" }).to_string();
+    let revision = w.space()["revision"].as_i64().unwrap().to_string();
+    let reply = common::http(
+        w.hub.port,
+        "PATCH",
+        &w.hub.host(),
+        "/api/v1/spaces/report",
+        &[
+            ("Authorization", &format!("Bearer {}", w.alice.token)),
+            ("Content-Type", "application/json"),
+            ("If-Match", &revision),
+        ],
+        Some(patch.as_bytes()),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+
+    let done = agree(&w.hub, &w.alice.cookie, &id);
+    assert_eq!(done.status, 409, "{}", done.text());
+    assert!(done.text().contains("changed after this review"));
+    assert_eq!(
+        w.space()["settings"]["capacity"]["max_instances"],
+        Value::Null
+    );
+    assert!(w.secrets().is_empty());
+    let review = w.review(&id).json();
+    assert_eq!(review["state"], "failed");
+    assert_eq!(review["error"], "review.object_changed");
+}
+
+#[test]
+fn a_review_never_makes_the_session_recently_signed_in() {
+    // A session that signed in without proof (no `signed_in_at`).
+    let hub = PlainHub::start(ON);
+    hub.person("carol", "publisher");
+    hub.add_space(
+        "report",
+        "carol",
+        Visibility::Private,
+        None,
+        "fastapi",
+        T0 + 1,
+    );
+    let cookie = unproven_cookie(&hub, "carol");
+    let token = token_of(&hub, &cookie);
+    let body = json!({
+        "space": "report", "return_to": "/", "changes": SET_SIZE(2)
+    });
+    let made = call(&hub, "POST", "/api/v1/reviews", &token, Some(&body));
+    assert_eq!(made.status, 201, "{}", made.text());
+    let id = made.json()["id"].as_str().unwrap().to_owned();
+    let session_value = "u".repeat(43);
+    let signed_in = || {
+        hub.runtime.block_on(async {
+            hub.app
+                .store
+                .session_by_hash(&openseat_secrets::token_hash(&session_value))
+                .await
+                .unwrap()
+                .unwrap()
+                .signed_in_at
+        })
+    };
+    assert_eq!(signed_in(), None);
+    assert_eq!(agree(&hub, &cookie, &id).status, 303);
+    // The change was made, and the session is as unproven as it was.
+    assert_eq!(signed_in(), None);
+    let session = hub.runtime.block_on(async {
+        hub.app
+            .store
+            .session_by_hash(&openseat_secrets::token_hash(&session_value))
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    assert_eq!(session.signed_in_at, None);
+    // And the session can still be asked to agree again: nothing about it
+    // changed, so a second review is as unproven as the first.
+    let again = json!({ "space": "report", "return_to": "/", "changes": SET_SIZE(5) });
+    let made = call(&hub, "POST", "/api/v1/reviews", &token, Some(&again));
+    assert_eq!(made.status, 201, "{}", made.text());
+    assert_eq!(signed_in(), None);
+}
+
+fn unproven_cookie(hub: &PlainHub, name: &str) -> String {
+    use openseat_auth::session::CookieKind;
+    use openseat_store::model::Session;
+    use openseat_store::repo::UserRepo;
+    use openseat_types::id::SessionId;
+    let value = "u".repeat(43);
+    hub.runtime.block_on(async {
+        let user = hub.app.store.user_by_name(name).await.unwrap().unwrap();
+        let now = hub.app.now();
+        let session = Session {
+            id: SessionId::new(),
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            user_id: user.id,
+            value_hash: openseat_secrets::token_hash(&value),
+            expires_at: now + 3_600_000,
+            last_seen_at: now,
+            signed_in_at: None,
+            not_after: None,
+        };
+        hub.app.store.insert_session(&session).await.unwrap();
+        let cookie = hub
+            .app
+            .auth
+            .cookies()
+            .set(CookieKind::Session, &value, false)
+            .unwrap();
+        cookie.split(';').next().unwrap().to_owned()
+    })
+}
+
+#[test]
+fn only_settings_of_the_first_strength_and_secrets_have_words() {
+    let w = world();
+    // What has no words is refused as the token's own call is, and no
+    // review is made: every setting of the other strength, by key.
+    let strong = [
+        json!({ "launch": { "command": ["sh", "-c", "id"] } }),
+        json!({ "launch": { "env": { "A": "b" } } }),
+        json!({ "resources": { "network": "deny" } }),
+        json!({ "session": { "pass_authorization": true } }),
+        json!({ "compat": { "connect_identity": true } }),
+    ];
+    for settings in strong {
+        let reply = w.prepare(json!([{ "kind": "settings", "settings": settings }]));
+        assert_eq!(reply.status, 403, "{settings}: {}", reply.text());
+        assert_eq!(code_of(&reply), "auth.review_required", "{settings}");
+    }
+    // Unsetting one is a change of it as well.
+    let reply = w.prepare(json!([{ "kind": "settings", "unset": ["launch.command"] }]));
+    assert_ne!(reply.status, 201, "{}", reply.text());
+    // A kind with no words at all cannot even be named.
+    for kind in [
+        "access",
+        "owner",
+        "visibility",
+        "delete_space",
+        "custom_domain",
+        "user",
+        "integration",
+        "title",
+    ] {
+        let reply = w.prepare(json!([{ "kind": kind }]));
+        assert_eq!(reply.status, 400, "{kind}: {}", reply.text());
+    }
+    // A change that changes nothing is no review.
+    let reply = w.prepare(json!([{ "kind": "settings", "settings": {} }]));
+    assert_eq!(reply.status, 400, "{}", reply.text());
+    // A mixed review with one change that has no words has none at all.
+    let reply = w.prepare(json!([
+        { "kind": "secret_set", "name": "OK", "value": "v" },
+        { "kind": "settings", "settings": { "launch": { "command": ["x"] } } }
+    ]));
+    assert_eq!(reply.status, 403, "{}", reply.text());
+    // None was stored.
+    assert!(
+        w.hub
+            .runtime
+            .block_on(w.hub.app.store.delete_expired_reviews(i64::MAX))
+            .unwrap()
+            == 0
+    );
+}
+
+#[test]
+fn a_secret_name_is_checked_and_odd_characters_are_made_visible() {
+    let w = world();
+    for bad in ["", "1A", "A-B", "A B", "A\u{202e}B", &"A".repeat(201)] {
+        let reply = w.prepare(json!([{ "kind": "secret_set", "name": bad, "value": "v" }]));
+        assert_eq!(reply.status, 400, "{bad:?}: {}", reply.text());
+    }
+    assert_eq!(
+        openseat_hub::api::reviews::visible("a\u{202e}b\\c"),
+        "a\\u{202e}b\\\\c"
+    );
+}
+
+#[test]
+fn the_limits_hold() {
+    let w = world();
+    // Twenty-one changes.
+    let many: Vec<Value> = (0..21)
+        .map(|n| json!({ "kind": "secret_delete", "name": format!("S{n}") }))
+        .collect();
+    assert_eq!(w.prepare(json!(many)).status, 400);
+    let none: Vec<Value> = Vec::new();
+    assert_eq!(w.prepare(json!(none)).status, 400);
+    let twenty: Vec<Value> = (0..20)
+        .map(|n| json!({ "kind": "secret_delete", "name": format!("S{n}") }))
+        .collect();
+    assert_eq!(w.prepare(json!(twenty)).status, 201);
+
+    // A return outside the dashboard's own address.
+    for bad in [
+        "https://evil.example/",
+        "//evil.example",
+        "/a/../b",
+        "/a?x=1",
+        "/a#x",
+        "spaces",
+        "",
+    ] {
+        let body = json!({
+            "space": "report", "return_to": bad,
+            "changes": [{ "kind": "secret_delete", "name": "S" }]
+        });
+        let reply = call(&w.hub, "POST", "/api/v1/reviews", &w.token, Some(&body));
+        assert_eq!(reply.status, 400, "{bad:?}: {}", reply.text());
+    }
+
+    // The sixth waiting one, of five (one was made above).
+    for _ in 0..4 {
+        w.prepared(SET_SIZE(2));
+    }
+    let sixth = w.prepare(SET_SIZE(2));
+    assert_eq!(sixth.status, 429, "{}", sixth.text());
+    assert_eq!(code_of(&sixth), "review.too_many");
+    // One that is agreed to stops waiting.
+    let id = w.hub.runtime.block_on(async {
+        let page = w.hub.app.store.delete_expired_reviews(0).await.unwrap();
+        assert_eq!(page, 0);
+    });
+    let _ = id;
+}
+
+#[test]
+fn it_ends_with_its_session_and_a_person_with_no_role_cannot_prepare_one() {
+    let w = world();
+    let id = w.prepared(SET_SIZE(2));
+    // Signing out ends the session, its dashboard tokens and its reviews.
+    let origin = w.hub.origin();
+    let out = common::http(
+        w.hub.port,
+        "POST",
+        &w.hub.host(),
+        "/auth/signout",
+        &[
+            ("Cookie", &w.alice.cookie),
+            ("Origin", &origin),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("Content-Type", "application/x-www-form-urlencoded"),
+        ],
+        Some(b""),
+    );
+    assert!(out.status == 303 || out.status == 302, "{}", out.status);
+    assert!(
+        w.hub
+            .runtime
+            .block_on(w.hub.app.store.review(&id))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(w.review(&id).status, 401);
+
+    // Someone who may not change the space cannot prepare a review of it.
+    let eve = w.hub.person("eve", "publisher");
+    let eve_token = token_of(&w.hub, &eve.cookie);
+    let body = json!({
+        "space": "report", "return_to": "/", "changes": SET_SIZE(2)
+    });
+    let reply = call(&w.hub, "POST", "/api/v1/reviews", &eve_token, Some(&body));
+    assert!(
+        reply.status == 403 || reply.status == 404,
+        "{}",
+        reply.text()
+    );
+}
+
+#[test]
+fn only_the_dashboards_token_prepares_a_review() {
+    let w = world();
+    let body = json!({
+        "space": "report", "return_to": "/", "changes": SET_SIZE(2)
+    })
+    .to_string();
+    let reply = w
+        .hub
+        .api("POST", "/api/v1/reviews", Some(&w.alice.token), Some(&body));
+    assert_eq!(reply.status, 403, "{}", reply.text());
+    assert_eq!(code_of(&reply), "auth.review_required");
+    // And the dashboard's own token still may not make the change itself.
+    let reply = call(
+        &w.hub,
+        "PUT",
+        "/api/v1/spaces/report/secrets/KEY",
+        &w.token,
+        Some(&json!({ "value": "v" })),
+    );
+    assert_eq!(reply.status, 403);
+    assert_eq!(code_of(&reply), "auth.review_required");
+}

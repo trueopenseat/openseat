@@ -12,6 +12,7 @@ pub mod home;
 pub mod host;
 pub mod password;
 pub mod provider;
+pub mod review;
 pub mod saml;
 pub mod signin;
 pub mod space;
@@ -51,6 +52,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route(SIGNOUT_PATH, post(signin::sign_out))
         .route(AUTHORIZE_PATH, get(authorize::authorize))
         .route(dashboard::DASHBOARD_PATH, get(dashboard::authorize))
+        .route(review::REVIEW_ROUTE, get(review::show).post(review::decide))
         .route(
             PROVIDER_SIGNIN_ROUTE,
             get(provider::begin).post(host::submit),

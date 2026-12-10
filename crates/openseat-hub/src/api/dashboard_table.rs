@@ -97,6 +97,7 @@ pub fn table() -> &'static [Entry] {
             t_hub::LIST_ATTACHMENTS,
             t_hub::MY_GRANTS,
             t_mail::GET,
+            types::reviews::GET,
         ],
         Rule::AdminRead => [
             t_users::LIST,
@@ -114,6 +115,7 @@ pub fn table() -> &'static [Entry] {
             t_deployments::CANCEL,
             t_schedules::PAUSE,
             t_schedules::RESUME,
+            types::reviews::CREATE,
         ],
         Rule::Refuse => [
             t_spaces::CREATE,
@@ -258,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn what_may_change_is_the_five_actions_and_nothing_else() {
+    fn what_may_change_is_the_five_actions_and_a_review_and_nothing_else() {
         let allowed: BTreeSet<_> = table()
             .iter()
             .filter(|e| matches!(e.rule, Rule::Allow(_)))
@@ -272,6 +274,8 @@ mod tests {
                 ("POST", "/api/v1/deployments/{id}/cancel"),
                 ("POST", "/api/v1/spaces/{name}/schedule/pause"),
                 ("POST", "/api/v1/spaces/{name}/schedule/resume"),
+                // Prepares a review: changes nothing.
+                ("POST", "/api/v1/reviews"),
             ])
         );
     }

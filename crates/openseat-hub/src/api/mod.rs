@@ -28,6 +28,7 @@ pub mod meta;
 pub mod nodes;
 pub mod operator_types;
 pub mod rebuilds;
+pub mod reviews;
 pub mod runs;
 pub mod schedules;
 pub mod secrets;
@@ -248,6 +249,17 @@ impl Again {
 }
 
 impl Caller {
+    /// A caller that is the person themselves, by their session, for what
+    /// the Hub does for them after they agreed to it on a page of its own.
+    pub(crate) fn of_person(p: Principal, ctx: Ctx) -> Self {
+        Self {
+            p,
+            ctx,
+            token: String::new(),
+            inner: false,
+        }
+    }
+
     pub fn again_later(&self) -> Again {
         Again {
             token: self.token.clone(),
@@ -713,6 +725,8 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_auth::PASSWORD, auth::password)
         .mount(&t_auth::DASHBOARD_TOKEN, auth::dashboard_token)
         .mount(&t_auth::DASHBOARD_RENEW, auth::dashboard_renew)
+        .mount(&types::reviews::CREATE, reviews::create)
+        .mount(&types::reviews::GET, reviews::get)
         .mount(&t_device::START, device::start)
         .mount(&t_device::TOKEN, device::token)
         .mount(&t_users::ME, users::me)

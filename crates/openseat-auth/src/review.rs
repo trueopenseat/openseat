@@ -17,6 +17,11 @@ fn binding(review: &str) -> Vec<u8> {
 }
 
 impl<S: Store + Clone + 'static> Auth<S> {
+    /// A new, unguessable id for a review.
+    pub fn new_review_id(&self) -> Result<String> {
+        crate::random_value()
+    }
+
     /// `value` sealed for the review `review`, as text for its row.
     pub fn seal_review_value(&self, review: &str, value: &str) -> Result<String> {
         let (key_id, sealed) = self
