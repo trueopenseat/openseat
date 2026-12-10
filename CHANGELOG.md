@@ -18,6 +18,23 @@ See the status and the known limitations in the [README](./README.md).
   typed. Neither makes a session or a token recently signed in. An account
   that cannot prove itself again is told the CLI command. Migration 27
   adds the table `review_proofs`.
+### Order 041: fixes after three reviews (DB-29, DB-30)
+
+- No path of the deployer writes whole settings: a space never deployed and a
+  change that applies at once lay their keys on the settings as they stand.
+  The merged settings are checked in the write (a merge that is not valid is
+  refused as `conflict.revision`); after a rollout that stored another
+  person's key, the instances are brought to the stored settings; the owner's
+  approval is recorded only when the stored settings are what this change
+  made (a change says so in `note`). The settings patch carries a variant's
+  parameters of any shape and empty variant tables.
+- Adding or replacing a secret is a strong review. The owner's approval is
+  shown in words and refused when the state moved; access rules and
+  integrations are noted by id; `review.proved` is recorded for password
+  proofs; an account whose proof cannot be checked is refused when the review
+  is prepared; the typed space name is compared as typed. The page counts
+  lines, not changes.
+
 ### Order 040: fixes of reviews (DB-28)
 
 - A change of a space's settings is carried as the keys that change; they are

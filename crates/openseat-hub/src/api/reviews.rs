@@ -15,21 +15,25 @@
 //! secrets. Every other change has no words and so no review: the token
 //! gets `auth.review_required` as before (D3a4 adds the rest).
 
-use super::{ApiResult, Caller, Ctx, IfMatch, Json, Role, created, invalid, ok, space_for};
+use super::{
+    ApiResult, Caller, Ctx, HostTransport, IfMatch, Json, Role, created, invalid, ok, space_for,
+};
 use crate::safeguards::Asked;
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_auth::Principal;
-use openseat_auth::proof::{FreshWay, ReviewProof, cannot_prove_words};
+use openseat_auth::proof::ReviewProof;
 use openseat_store::model::Review as Row;
-use openseat_store::repo::{AccessRepo, IntegrationRepo, ReviewRepo, SpaceRepo};
+use openseat_store::repo::{
+    AccessRepo, GroupRepo, IntegrationRepo, ReviewRepo, SpaceRepo, UserRepo,
+};
 use openseat_types::api::PrincipalKind;
 use openseat_types::api::Timestamp;
 use openseat_types::api::access::AccessRule;
 use openseat_types::api::access::PutAccess;
 use openseat_types::api::addresses::{AddAddress, AddressKind};
-use openseat_types::api::hub_socket::{Approve, Attach, AttachedAs};
+use openseat_types::api::hub_socket::{Approve, Attach, AttachedAs, StateChange};
 use openseat_types::api::reviews::{
     MAX_CHANGES, MAX_WAITING, PrepareReview, REVIEW_SECS, Review, ReviewChange, ReviewState,
     Strength, is_simple_return,
@@ -76,6 +80,11 @@ pub enum Stored {
         visibility: Visibility,
         rules: Vec<AccessRule>,
         shown: Vec<String>,
+        /// The id each principal the review names stood for when it was
+        /// prepared: a name that stands for another id at the agreement
+        /// refuses the review (DB-30 (3)).
+        #[serde(default)]
+        noted: Vec<Noted>,
     },
     AddressAdd {
         value: String,
@@ -91,12 +100,26 @@ pub enum Stored {
         integration: String,
         attached_as: AttachedAs,
         state: Option<String>,
+        /// The integration's id and kind when the review was prepared.
+        #[serde(default)]
+        noted: Option<NotedIntegration>,
+        /// For an attachment as the owner's, what changed in the space's
+        /// state since the owner last approved it (DB-30 (2)).
+        #[serde(default)]
+        changed: Vec<StateChange>,
     },
     IntegrationDetach {
         integration: String,
+        #[serde(default)]
+        noted: Option<NotedIntegration>,
     },
     OwnerApprove {
         state: String,
+        /// What changed in the space's state since the owner last
+        /// approved it, as the Hub worked it out when the review was
+        /// prepared.
+        #[serde(default)]
+        changed: Vec<StateChange>,
     },
     DeleteSpace,
     SecretSet {
@@ -111,6 +134,21 @@ pub enum Stored {
         force: bool,
         exists: bool,
     },
+}
+
+/// A user or group a review names, with the id the name stood for.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Noted {
+    pub kind: PrincipalKind,
+    pub name: String,
+    pub id: String,
+}
+
+/// An integration a review names, with its id and kind.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NotedIntegration {
+    pub id: String,
+    pub kind: String,
 }
 
 /// One setting that changes: its key, and its old and new values as text
@@ -406,16 +444,24 @@ pub fn strength_of(stored: &[Stored]) -> Strength {
                     Strength::Confirm
                 }
             }
-            Stored::SecretSet { .. } | Stored::SecretDelete { .. } => Strength::Confirm,
+            // A secret reaches the instance as an environment variable: to
+            // add or replace one is as strong as `launch.env` (DB-30 (1)).
+            Stored::SecretSet { .. } => Strength::Strong,
+            Stored::SecretDelete { .. } => Strength::Confirm,
             _ => Strength::Strong,
         })
         .max()
         .unwrap_or(Strength::Confirm)
 }
 
-fn role_text(rule: &AccessRule) -> String {
+fn role_text(rule: &AccessRule, noted: &[Noted]) -> String {
+    let id = noted
+        .iter()
+        .find(|n| n.kind == rule.principal_kind && n.name == rule.principal)
+        .map(|n| format!(" (id {})", n.id))
+        .unwrap_or_default();
     format!(
-        "{} {} as {}",
+        "{} {}{id} as {}",
         match rule.principal_kind {
             PrincipalKind::User => "the user",
             PrincipalKind::Group => "the group",
@@ -433,6 +479,26 @@ fn visibility_text(visibility: Visibility) -> String {
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_default()
+}
+
+/// The id a user or group name stands for now.
+async fn principal_id(
+    app: &App,
+    kind: PrincipalKind,
+    name: &str,
+) -> Result<Option<String>, super::ApiError> {
+    Ok(match kind {
+        PrincipalKind::User => app
+            .store
+            .user_by_name(name)
+            .await?
+            .map(|u| u.id.to_string()),
+        PrincipalKind::Group => app
+            .store
+            .group_by_name(name)
+            .await?
+            .map(|g| g.id.to_string()),
+    })
 }
 
 /// The access change as words, from the access the space has: what the
@@ -456,6 +522,34 @@ async fn access_stored(
             .into());
         }
     }
+    // Each principal the review names or removes, by the id its name
+    // stands for now (DB-30 (3)).
+    let mut noted: Vec<Noted> = Vec::new();
+    for rule in target.iter().chain(current.rules.iter()) {
+        if noted
+            .iter()
+            .any(|n| n.kind == rule.principal_kind && n.name == rule.principal)
+        {
+            continue;
+        }
+        let Some(id) = principal_id(app, rule.principal_kind, &rule.principal).await? else {
+            return Err(bad(format!(
+                "There is no {} {}; a rule names an existing user or group.",
+                if rule.principal_kind == PrincipalKind::User {
+                    "user"
+                } else {
+                    "group"
+                },
+                visible(&rule.principal)
+            ))
+            .into());
+        };
+        noted.push(Noted {
+            kind: rule.principal_kind,
+            name: rule.principal.clone(),
+            id,
+        });
+    }
     let mut shown = Vec::new();
     if current.visibility != visibility {
         shown.push(format!(
@@ -470,9 +564,12 @@ async fn access_stored(
             .iter()
             .find(|r| r.principal_kind == rule.principal_kind && r.principal == rule.principal);
         match was {
-            None => shown.push(format!("{} is given the role.", role_text(rule))),
+            None => shown.push(format!("{} is given the role.", role_text(rule, &noted))),
             Some(was) if was.role != rule.role => {
-                shown.push(format!("{} replaces the role it had.", role_text(rule)));
+                shown.push(format!(
+                    "{} replaces the role it had.",
+                    role_text(rule, &noted)
+                ));
             }
             Some(_) => {}
         }
@@ -482,7 +579,7 @@ async fn access_stored(
             .iter()
             .any(|r| r.principal_kind == was.principal_kind && r.principal == was.principal)
         {
-            shown.push(format!("{} loses its role.", role_text(was)));
+            shown.push(format!("{} loses its role.", role_text(was, &noted)));
         }
     }
     if shown.is_empty() {
@@ -492,6 +589,7 @@ async fn access_stored(
         visibility,
         rules: target.to_vec(),
         shown,
+        noted,
     })
 }
 
@@ -546,6 +644,7 @@ pub fn to_api(row: &Row, now: i64) -> Result<Review, Error> {
 pub async fn create(
     State(app): State<Arc<App>>,
     caller: Caller,
+    HostTransport(transport): HostTransport,
     Json(body): Json<PrepareReview>,
 ) -> ApiResult<Response> {
     // Only the dashboard's token prepares a review (design §5): a person
@@ -667,22 +766,45 @@ pub async fn create(
                 state,
             } => {
                 refuse_twice(&mut named, "integration", integration)?;
+                let known = super::integrations::by_name(&app, integration).await?;
+                // The owner's token is attached to the state the owner
+                // saw, which is the current one (DB-30 (2)).
+                let changed = if *attached_as == AttachedAs::Owner {
+                    match state {
+                        Some(state) => approval_state(&app, &space, state).await?,
+                        None => {
+                            return Err(bad(
+                                "attaching an integration as the owner's carries `state`: \
+                                 the `current_state` of `owner_approval` of the space",
+                            )
+                            .into());
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
                 integrations.push(Stored::IntegrationAttach {
                     integration: integration.clone(),
                     attached_as: *attached_as,
                     state: state.clone(),
+                    noted: Some(noted_integration(&known)),
+                    changed,
                 });
             }
             ReviewChange::IntegrationDetach { integration } => {
                 refuse_twice(&mut named, "integration", integration)?;
+                let known = super::integrations::by_name(&app, integration).await?;
                 integrations.push(Stored::IntegrationDetach {
                     integration: integration.clone(),
+                    noted: Some(noted_integration(&known)),
                 });
             }
             ReviewChange::OwnerApprove { state } => {
                 refuse_twice(&mut named, "approval", "of the owner")?;
+                let changed = approval_state(&app, &space, state).await?;
                 approvals.push(Stored::OwnerApprove {
                     state: state.clone(),
+                    changed,
                 });
             }
             ReviewChange::DeleteSpace {} => delete = true,
@@ -753,10 +875,12 @@ pub async fn create(
     // A strong review is agreed to with a proof: an account that cannot
     // give one is told so now, with the command that makes the change
     // (W-9), not after the person has read the review.
-    if strength_of(&stored) == Strength::Strong
-        && matches!(app.auth.fresh_way(&caller.p.user).await?, FreshWay::Cannot)
-    {
-        return Err(cannot_prove_words().into());
+    // This holds for an account that proves with its host password too,
+    // where that password cannot be checked on this connection (DB-30 (5)).
+    if strength_of(&stored) == Strength::Strong {
+        app.auth
+            .check_can_prove_for_review(&caller.p.user, transport)
+            .await?;
     }
     let now = app.now();
     let row = Row {
@@ -798,6 +922,13 @@ pub async fn create(
         std::time::Duration::from_secs(REVIEW_SECS as u64 + 1),
     ));
     Ok(created(&to_api(&row, now)?))
+}
+
+fn noted_integration(integration: &openseat_store::model::Integration) -> NotedIntegration {
+    NotedIntegration {
+        id: integration.id.to_string(),
+        kind: format!("{:?}", integration.kind).to_lowercase(),
+    }
 }
 
 /// After `wait`, empties the reviews that have run out by then: those, and
@@ -887,9 +1018,11 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
                 integration,
                 attached_as,
                 state,
+                noted,
+                changed,
             } => lines.push(format!(
-                "The integration {} is attached to the space {}{}.",
-                visible(integration),
+                "The integration {} is attached to the space {}{}.{}",
+                integration_text(integration, noted.as_ref()),
                 match attached_as {
                     AttachedAs::Viewer => "for its viewers: each viewer connects their own account",
                     AttachedAs::Service => "as a service: the space acts with its own account",
@@ -898,16 +1031,22 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
                 match state {
                     Some(state) => format!(", with the state {}", visible(state)),
                     None => String::new(),
+                },
+                if *attached_as == AttachedAs::Owner {
+                    format!(" {}", approval_words(changed))
+                } else {
+                    String::new()
                 }
             )),
-            Stored::IntegrationDetach { integration } => lines.push(format!(
+            Stored::IntegrationDetach { integration, noted } => lines.push(format!(
                 "The integration {} is detached from the space.",
-                visible(integration)
+                integration_text(integration, noted.as_ref())
             )),
-            Stored::OwnerApprove { state } => lines.push(format!(
-                "The owner approves the state {} of the integrations that the space's jobs use \
-                 their token for.",
-                visible(state)
+            Stored::OwnerApprove { state, changed } => lines.push(format!(
+                "The owner approves the whole state {} of the space for the integrations that \
+                 its jobs use their token for. {}",
+                visible(state),
+                approval_words(changed)
             )),
             Stored::DeleteSpace => lines.push(
                 "The space is deleted, with its versions, its secrets, its data and its \
@@ -921,7 +1060,8 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
                 ..
             } => {
                 lines.push(format!(
-                    "The secret {name} is {}. Its value is not shown here.{}",
+                    "The secret {name} is {}. Its value is not shown here, and the space's \
+                     instances receive it as an environment variable.{}",
                     if *replaces {
                         "given a new value, replacing the one it has"
                     } else {
@@ -948,6 +1088,83 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
         }
     }
     lines
+}
+
+/// An integration as the page names it: by name, kind and id.
+fn integration_text(name: &str, noted: Option<&NotedIntegration>) -> String {
+    match noted {
+        Some(n) => format!(
+            "{} (kind: {}; id: {})",
+            visible(name),
+            visible(&n.kind),
+            n.id
+        ),
+        None => visible(name),
+    }
+}
+
+/// What changed in the space since the owner last approved its state, in
+/// words: which part, by whom, the version's number, the names (never
+/// values) (DB-30 (2)).
+fn approval_words(changed: &[StateChange]) -> String {
+    if changed.is_empty() {
+        return "Nothing has changed since the owner last approved it.".to_owned();
+    }
+    let parts: Vec<String> = changed
+        .iter()
+        .map(|c| {
+            let what = match c.part.as_str() {
+                "version" => match c.version {
+                    Some(number) => format!("the active version, now number {number}"),
+                    None => "the active version".to_owned(),
+                },
+                "settings" => "the settings".to_owned(),
+                "secrets" => "the secrets".to_owned(),
+                "backend" => match &c.approved_backend {
+                    Some(was) => format!("the backend (the owner approved {})", visible(was)),
+                    None => "the backend (none was approved)".to_owned(),
+                },
+                other => visible(other),
+            };
+            let names = if c.names.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ": {}",
+                    c.names
+                        .iter()
+                        .map(|n| visible(n))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            let by = match (&c.by, &c.at) {
+                (Some(by), Some(at)) => format!(" (last changed by {} at {at})", visible(by)),
+                (Some(by), None) => format!(" (last changed by {})", visible(by)),
+                _ => " (who changed it is not known)".to_owned(),
+            };
+            format!("{what}{names}{by}")
+        })
+        .collect();
+    format!(
+        "Changed since the owner last approved: {}.",
+        parts.join("; ")
+    )
+}
+
+/// The parts of the space's state that changed since the owner's approval,
+/// for the state the person saw; refused when that is not the current one.
+async fn approval_state(
+    app: &App,
+    space: &openseat_store::model::Space,
+    state: &str,
+) -> Result<Vec<StateChange>, super::ApiError> {
+    let hub = app.store.space_hub(space.id).await?;
+    let seen = super::attachments::approval_out(app, &hub.approved, space).await?;
+    if state != seen.current_state {
+        return Err(super::attachments::stale_state(space, &seen));
+    }
+    Ok(seen.changed)
 }
 
 fn instances(force: bool) -> &'static str {
@@ -1137,6 +1354,53 @@ pub async fn perform(
             ));
         }
     }
+    // A name that stands for another id than the review showed refuses it
+    // (DB-30 (3)).
+    for change in &stored {
+        match change {
+            Stored::Access { noted, .. } => {
+                for n in noted {
+                    let now = principal_id(app, n.kind, &n.name)
+                        .await
+                        .map_err(|e| stopped(error_of(e), 0))?;
+                    if now.as_deref() != Some(n.id.as_str()) {
+                        return Err(stopped(
+                            changed(&format!(
+                                "The account the name {} stood for",
+                                visible(&n.name)
+                            )),
+                            0,
+                        ));
+                    }
+                }
+            }
+            Stored::IntegrationAttach {
+                integration,
+                noted: Some(n),
+                ..
+            }
+            | Stored::IntegrationDetach {
+                integration,
+                noted: Some(n),
+            } => {
+                let now = app
+                    .store
+                    .integration_by_name(integration)
+                    .await
+                    .map_err(|e| stopped(e.into(), 0))?;
+                if now.map(|i| i.id.to_string()).as_deref() != Some(n.id.as_str()) {
+                    return Err(stopped(
+                        changed(&format!(
+                            "The integration the name {} stood for",
+                            visible(integration)
+                        )),
+                        0,
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
     // A strong review is made on the space as it was shown: the access, the
     // addresses and the integrations it names are those of that revision.
     if strong && space.revision != row.space_revision {
@@ -1222,6 +1486,7 @@ pub async fn perform(
                 integration,
                 attached_as,
                 state,
+                ..
             } => super::attachments::attach(
                 State(app.clone()),
                 caller(),
@@ -1229,22 +1494,44 @@ pub async fn perform(
                 Json(Attach { attached_as, state }),
             )
             .await
-            .map_err(error_of),
-            Stored::IntegrationDetach { integration } => super::attachments::detach(
+            .map_err(|error| {
+                let error = error_of(error);
+                if error.code == ErrorCode::ConflictRevision {
+                    changed(&format!(
+                        "The state of the space {}",
+                        visible(&row.space_name)
+                    ))
+                } else {
+                    error
+                }
+            }),
+            Stored::IntegrationDetach { integration, .. } => super::attachments::detach(
                 State(app.clone()),
                 caller(),
                 Path((row.space_name.clone(), integration)),
             )
             .await
             .map_err(error_of),
-            Stored::OwnerApprove { state } => super::attachments::approve(
+            // The state is the one the review noted, or the owner approves
+            // nothing.
+            Stored::OwnerApprove { state, .. } => super::attachments::approve(
                 State(app.clone()),
                 caller(),
                 Path(row.space_name.clone()),
                 Json(Approve { state }),
             )
             .await
-            .map_err(error_of),
+            .map_err(|error| {
+                let error = error_of(error);
+                if error.code == ErrorCode::ConflictRevision {
+                    changed(&format!(
+                        "The state of the space {}",
+                        visible(&row.space_name)
+                    ))
+                } else {
+                    error
+                }
+            }),
             Stored::DeleteSpace => {
                 super::spaces::delete(State(app.clone()), caller(), Path(row.space_name.clone()))
                     .await
@@ -1440,7 +1727,7 @@ mod tests {
                 "t_sources::UNFOLLOW",
                 none("a Git source is set with the client"),
             ),
-            ("t_secrets::PUT", Words::Of(Confirm, &["secret_set"])),
+            ("t_secrets::PUT", Words::Of(Strong, &["secret_set"])),
             ("t_secrets::DELETE", Words::Of(Confirm, &["secret_delete"])),
             (
                 "t_secrets::BATCH",
@@ -1619,6 +1906,7 @@ mod tests {
                         visibility: Visibility::Private,
                         rules: Vec::new(),
                         shown: Vec::new(),
+                        noted: Vec::new(),
                     },
                     "address_add" => Stored::AddressAdd {
                         value: "a".into(),
@@ -1630,11 +1918,17 @@ mod tests {
                         integration: "i".into(),
                         attached_as: AttachedAs::Viewer,
                         state: None,
+                        noted: None,
+                        changed: Vec::new(),
                     },
                     "integration_detach" => Stored::IntegrationDetach {
                         integration: "i".into(),
+                        noted: None,
                     },
-                    "owner_approve" => Stored::OwnerApprove { state: "s".into() },
+                    "owner_approve" => Stored::OwnerApprove {
+                        state: "s".into(),
+                        changed: Vec::new(),
+                    },
                     _ => continue,
                 };
                 assert_eq!(strength_of(&[change]), strength, "{name}");

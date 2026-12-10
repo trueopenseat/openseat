@@ -598,6 +598,29 @@ impl<S: Store + Clone + 'static> Auth<S> {
         }))
     }
 
+    /// Whether a host password could be checked now, for the account of
+    /// `user`, from a request that came by `transport`: the host provider
+    /// works and the connection may carry a password. Asks no program and
+    /// counts nothing.
+    pub(crate) async fn check_host_proof_possible(
+        &self,
+        user: &User,
+        transport: Transport,
+    ) -> Result<()> {
+        let Some((identity, _)) = self.host_identity_of(user).await? else {
+            return Err(Error::new(
+                ErrorCode::AuthForbidden,
+                "This account has no host account to prove it with.",
+            ));
+        };
+        let (provider, _) = self.host_provider(&identity.provider)?;
+        provider.usable()?;
+        if !transport.carries_passwords() {
+            return Err(plain_http());
+        }
+        Ok(())
+    }
+
     /// The host password typed again by a signed-in person, for the
     /// `admin` scope: the program must accept it for the name of the
     /// account's linked identity, and answer with that identity's subject.

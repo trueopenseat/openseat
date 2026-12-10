@@ -17,13 +17,14 @@ dashboard's token, and no review can be made for it.
 | Change (`kind`) | The words say | Strength |
 | --- | --- | --- |
 | `settings` of the first strength | "The setting *key* changes from *old* to *new*" | Confirm |
-| `secret_set`, `secret_delete` | The name of the secret, and that its value is sealed and never shown | Confirm |
+| `secret_set` | The name of the secret, that its value is sealed and never shown, and that the instances receive it as an environment variable | Strong |
+| `secret_delete` | The name of the secret | Confirm |
 | `settings` of the launch command, its environment, the network, the identity a space is given, what it passes on, the connect identity | The same words | Strong |
 | `self_access` | "The space's access to its own state … is switched on (it is off now)" | Strong |
-| `access` | The visibility, and each rule given, replaced or lost | Strong |
+| `access` | The visibility, and each rule given, replaced or lost, each principal by name, kind and id | Strong |
 | `address_add`, `address_remove`, `address_primary` | An alias or custom domain added, taken off, or made the name of the space | Strong |
-| `integration_attach`, `integration_detach` | The integration, and as whom it acts (viewers, the service, the owner) | Strong |
-| `owner_approve` | The state the owner approves | Strong |
+| `integration_attach`, `integration_detach` | The integration by name, kind and id, and as whom it acts (viewers, the service, the owner); for the owner, what changed in the space since the last approval | Strong |
+| `owner_approve` | That the owner approves the whole state, and what changed since the last approval: which part, who changed it, the version's number, the names | Strong |
 | `delete_space` | That the space is deleted with its versions, secrets, data and addresses, and cannot be brought back | Strong |
 
 Settings of the first strength are `capacity.*`, `retention.*`,
@@ -41,6 +42,20 @@ and a strength nor a refusal.
 A review has the strength of its strongest change. The answer to the
 dashboard says it (`strength`: `confirm` or `strong`). There is no setting
 of "allowed origins" in the Hub, so no review has words for one yet.
+
+Adding or replacing a secret is strong because a secret reaches the instance
+as an environment variable, as `launch.env` does (DB-30 (1)); removing one
+stays at Confirm.
+
+For the owner's approval (`owner_approve`, and an attachment as the owner's)
+the Hub works out when the review is prepared what the approval would cover
+and refuses a `state` that is not the space's current one. The page shows the
+parts that changed since the last approval, with who changed them, the
+version's number and the names (never values). At the agreement the Hub
+refuses the review (`review.object_changed`) if the state is no longer the
+one noted. An access rule's user or group and an integration are noted by id
+when the review is prepared and shown by name, kind and id; at the agreement
+a name that now stands for another id refuses the review.
 
 A secret's name is checked, and a name with odd characters is shown with them
 made visible. The value of a secret is sealed in the review's row with the
@@ -100,10 +115,12 @@ used, so a mistake burns nothing:
    of no use for another. An account that can do neither is told when the
    review is prepared (`auth.recent_signin_required`), with the command of
    the CLI that makes the change: `openseat login`, then `openseat access`,
-   `addresses` or `integrations`.
+   `addresses` or `integrations`. So is an account that proves itself with a
+   host password where that password cannot be checked on the connection of
+   the request (plain HTTP) or whose host provider does not work.
 2. **The name of the space, typed.** The page's one button is not enough for
    a strong change: the person types the space's name in a field, and the
-   Hub compares it with the review's own. This is the deliberate act of
+   Hub compares it with the review's own, as typed (no spaces are trimmed). This is the deliberate act of
    DB-26 (9) for the strong kind. A review of the first strength keeps its one
    button at a fixed place, and the risk that a double click moves the window
    under the pointer stays recorded for it.
@@ -171,4 +188,6 @@ checking the proof alone gives.
 ## What the Hub records
 
 The events are those of the ordinary changes, made by the person. A review
-adds no event of its own, and no event holds a secret's value.
+adds one event of its own for a strong review, `review.proved`, whether the
+proof was a password, a host password or a sign-in at a provider; no event
+holds a secret's value or a password.

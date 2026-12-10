@@ -288,6 +288,36 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Ok(id)
     }
 
+    /// Whether `user` can give the proof of a strong review on a page at
+    /// all, from a request that came by `transport`: refused now, when the
+    /// review is prepared, and not at the button (W-9, DB-30 (5)). An
+    /// account that proves with its host password needs a host provider
+    /// that works and a connection that may carry a password.
+    pub async fn check_can_prove_for_review(
+        &self,
+        user: &User,
+        transport: Transport,
+    ) -> Result<()> {
+        match self.fresh_way(user).await? {
+            FreshWay::Cannot => Err(cannot_prove_words()),
+            FreshWay::HostPassword(_) => self
+                .check_host_proof_possible(user, transport)
+                .await
+                .map_err(|e| {
+                    Error::new(
+                        ErrorCode::AuthRecentSigninRequired,
+                        format!(
+                            "This account proves who it is with its host password, which cannot \
+                             be checked here: {} Make the change with the command line: \
+                             `openseat login`, then the same command with `openseat`.",
+                            e.message
+                        ),
+                    )
+                }),
+            FreshWay::Password | FreshWay::Provider(_) => Ok(()),
+        }
+    }
+
     /// Checks the proof of the person who agrees to a **strong** review
     /// (D3a4), on the review's page: the password typed on the page, or the
     /// sign-in again at the provider that was recorded for this review at
@@ -315,8 +345,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 format!("Type {what} again to go on."),
             )
         };
+        let mut by = "provider";
         match self.fresh_way(&actor.user).await? {
             FreshWay::Password => {
+                by = "password";
                 let password = password.ok_or_else(|| again("your password"))?;
                 let user = self
                     .check_password(&actor.user.name, password, client_addr)
@@ -326,6 +358,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 }
             }
             FreshWay::HostPassword(_) => {
+                by = "host_password";
                 let password =
                     password.ok_or_else(|| again("the password of your host account"))?;
                 self.check_host_password_again(
@@ -354,6 +387,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 }
             }
             FreshWay::Cannot => return Err(cannot_prove_words()),
+        }
+        // A proof at a provider is recorded where the provider's answer
+        // is taken; one by password is recorded here (DB-30 (4)).
+        if by != "provider" {
+            let mut event = Event::new("review.proved", self.now()).actor(actor.user.id, None);
+            event.detail =
+                serde_json::json!({ "user": actor.user.name, "review": review_id, "by": by });
+            self.record(event);
         }
         Ok(ReviewProof(()))
     }

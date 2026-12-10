@@ -403,7 +403,7 @@ fn backend_unprotected(app: &App, space: &Space) -> bool {
 }
 
 /// The refusal of a state the owner saw that is no longer the space's.
-fn stale_state(space: &Space, seen: &OwnerApproval) -> super::ApiError {
+pub(super) fn stale_state(space: &Space, seen: &OwnerApproval) -> super::ApiError {
     let changed: Vec<String> = seen
         .changed
         .iter()

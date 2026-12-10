@@ -1014,7 +1014,16 @@ impl<S: Store + 'static> Deployer<S> {
                 &inner.config,
             )?;
             per_user_needs_sign_in(effective.identity, space.visibility)?;
+            let names = crate::approval::changed_settings(&space.settings, &settings);
             let stored = self.store_settings(&space, &settings, with).await?;
+            // Nothing runs, but who changed what is still the log's to say.
+            self.event(
+                "space.settings_changed",
+                space_id,
+                Some(user),
+                None,
+                json!({ "restart": false, "names": names }),
+            );
             self.record_settings_approval(&stored, &settings, user)
                 .await;
             return Ok(SettingsOutcome::Applied(Box::new(stored)));

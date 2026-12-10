@@ -87,8 +87,18 @@ fn code_of(reply: &Reply) -> String {
     reply.json()["code"].as_str().unwrap_or_default().to_owned()
 }
 
-/// The browser presses the button of a review's page.
+/// The browser presses the button of a review's page; of a strong review
+/// (one whose page asks for the password and the name) it gives both.
 fn agree(hub: &PlainHub, cookie: &str, id: &str) -> Reply {
+    let page = hub.page(Some(cookie), &format!("/auth/review/{id}"));
+    if page.text().contains("name=\"confirm\"") {
+        return agree_strong(hub, cookie, id, PASSWORD, "report");
+    }
+    agree_bare(hub, cookie, id)
+}
+
+/// The button alone, as a review of the first strength has it.
+fn agree_bare(hub: &PlainHub, cookie: &str, id: &str) -> Reply {
     let origin = hub.origin();
     common::http(
         hub.port,
@@ -848,7 +858,7 @@ fn a_review_that_stopped_part_way_says_what_was_made() {
     // The page of a used review says it too.
     let page = w.page(&id);
     assert!(
-        page.text().contains("1 of 2 changes were made"),
+        page.text().contains("1 of the 2 lines above were made"),
         "{}",
         page.text()
     );
@@ -1024,7 +1034,7 @@ fn a_strong_review_asks_for_the_password_and_the_name_and_a_mistake_burns_nothin
 
     // The button alone, as a review of the first strength has it, does
     // nothing.
-    let bare = agree(&w.hub, &w.alice.cookie, &id);
+    let bare = agree_bare(&w.hub, &w.alice.cookie, &id);
     assert_eq!(bare.status, 400, "{}", bare.text());
     // The wrong name, the wrong password: each is refused and the review
     // is as it was.
@@ -1087,6 +1097,56 @@ fn a_strong_review_makes_neither_the_session_nor_a_token_recently_signed_in() {
     let made = call(&w.hub, "POST", "/api/v1/reviews", &token, Some(&again));
     assert_eq!(made.status, 201, "{}", made.text());
     assert_eq!(read().signed_in_at, None);
+
+    // Another strong change, tried without a proof, is refused: the first
+    // review left nothing behind that a second could use (DB-5).
+    let second = json!({
+        "space": "report", "return_to": "/",
+        "changes": [{ "kind": "settings", "settings": { "launch": { "command": ["sh", "-c", "ls"] } } }]
+    });
+    let made = call(&w.hub, "POST", "/api/v1/reviews", &token, Some(&second));
+    assert_eq!(made.status, 201, "{}", made.text());
+    let id = made.json()["id"].as_str().unwrap().to_owned();
+    // The button alone, and the name with no password.
+    assert_eq!(agree_bare(&w.hub, &cookie, &id).status, 400);
+    let no_password = agree_strong(&w.hub, &cookie, &id, "", "report");
+    assert!(
+        [400, 401, 403].contains(&no_password.status),
+        "{}",
+        no_password.text()
+    );
+    assert_eq!(
+        w.space()["settings"]["launch"]["command"],
+        json!(["sh", "-c", "id"]),
+        "the second change was not made"
+    );
+    assert_eq!(read().signed_in_at, None);
+    // A call of the API that needs a sign-in in person is refused too:
+    // the review made neither the session nor a token recently signed in.
+    // (A token made with `tokens create` carries no recent sign-in.)
+    let made = w.hub.api(
+        "POST",
+        "/api/v1/tokens",
+        Some(&w.alice.token),
+        Some(r#"{"label":"plain","scopes":["read","deploy"]}"#),
+    );
+    assert_eq!(made.status, 201, "{}", made.text());
+    let plain = made.json()["value"].as_str().unwrap().to_owned();
+    let revision = w.space()["revision"].as_i64().unwrap().to_string();
+    let direct = common::http(
+        w.hub.port,
+        "PATCH",
+        &w.hub.host(),
+        "/api/v1/spaces/report",
+        &[
+            ("Authorization", &format!("Bearer {plain}")),
+            ("Content-Type", "application/json"),
+            ("If-Match", &revision),
+        ],
+        Some(json!({ "self_access": true }).to_string().as_bytes()),
+    );
+    assert_eq!(direct.status, 403, "{}", direct.text());
+    assert_eq!(code_of(&direct), "auth.recent_signin_required");
 }
 
 #[test]
@@ -1102,7 +1162,7 @@ fn a_strong_review_of_access_is_shown_and_made_on_the_revision_it_noted() {
         "{page}"
     );
     assert!(
-        page.contains("the user bob as viewer is given the role"),
+        page.contains("the user bob (id ") && page.contains(") as viewer is given the role"),
         "{page}"
     );
 
@@ -1333,4 +1393,232 @@ fn reviews_left_running_are_emptied_when_a_hub_starts() {
     assert_eq!(emptied, 1);
     assert_eq!(w.row(&id).changes, "[]");
     assert_eq!(w.review(&id).json()["state"], "running");
+}
+
+// ---- order 041: DB-30 ----------------------------------------------------
+
+#[test]
+fn adding_or_replacing_a_secret_is_strong_and_removing_one_is_not() {
+    let w = world();
+    let id = w.prepared(json!([{ "kind": "secret_set", "name": "TOKEN", "value": "v1" }]));
+    assert_eq!(w.review(&id).json()["strength"], "strong");
+    let page = w.page(&id).text();
+    assert!(page.contains("name=\"password\""), "{page}");
+    assert!(page.contains("environment variable"), "{page}");
+    // The button alone does nothing, and nothing is stored.
+    assert_eq!(agree_bare(&w.hub, &w.alice.cookie, &id).status, 400);
+    assert!(w.secrets().is_empty());
+    assert_eq!(agree(&w.hub, &w.alice.cookie, &id).status, 303);
+    let mut tries = 0;
+    while w.secrets().is_empty() && tries < 50 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        tries += 1;
+    }
+    assert_eq!(w.secrets(), ["TOKEN"]);
+    // Replacing one is as strong.
+    let id = w.prepared(json!([{ "kind": "secret_set", "name": "TOKEN", "value": "v2" }]));
+    assert_eq!(w.review(&id).json()["strength"], "strong");
+    // Removing one is of the first strength: one button.
+    let id = w.prepared(json!([{ "kind": "secret_delete", "name": "TOKEN" }]));
+    assert_eq!(w.review(&id).json()["strength"], "confirm");
+    assert_eq!(agree_bare(&w.hub, &w.alice.cookie, &id).status, 303);
+}
+
+/// The state of the space's approval, as a refused prepare tells it.
+fn current_state(w: &World) -> String {
+    let reply = w.prepare(json!([{ "kind": "owner_approve", "state": "x" }]));
+    assert_eq!(reply.status, 409, "{}", reply.text());
+    let text = reply.json()["message"].as_str().unwrap().to_owned();
+    let (_, rest) = text.split_once("it is ").expect("the state is told");
+    rest.split(',').next().unwrap().to_owned()
+}
+
+#[test]
+fn the_owners_approval_is_worked_out_when_prepared_shown_in_words_and_refused_when_it_moved() {
+    let w = world();
+    // A state that is not the current one is refused at prepare.
+    let state = current_state(&w);
+    assert_eq!(state.len(), 64, "{state}");
+    // A collaborator changes the settings; the owner has approved nothing.
+    let bob = w.hub.person("bob", "publisher");
+    let space_id = w.hub.runtime.block_on(async {
+        use openseat_store::repo::SpaceRepo;
+        w.hub
+            .app
+            .store
+            .space_by_name("report")
+            .await
+            .unwrap()
+            .unwrap()
+            .id
+    });
+    w.hub.grant_user(
+        space_id,
+        "bob",
+        openseat_store::model::SpaceRole::Collaborator,
+    );
+    let revision = w.space()["revision"].as_i64().unwrap().to_string();
+    let changed = common::http(
+        w.hub.port,
+        "PATCH",
+        &w.hub.host(),
+        "/api/v1/spaces/report",
+        &[
+            ("Authorization", &format!("Bearer {}", bob.token)),
+            ("Content-Type", "application/json"),
+            ("If-Match", &revision),
+        ],
+        Some(
+            json!({ "settings": { "capacity": { "max_instances": 2 } } })
+                .to_string()
+                .as_bytes(),
+        ),
+    );
+    assert_eq!(changed.status, 200, "{}", changed.text());
+    w.hub.runtime.block_on(w.hub.app.events.flush());
+    let state = current_state(&w);
+    let id = w.prepared(json!([{ "kind": "owner_approve", "state": state }]));
+    assert_eq!(w.review(&id).json()["strength"], "strong");
+    let page = w.page(&id).text();
+    assert!(page.contains("approves the whole state"), "{page}");
+    assert!(
+        page.contains("Changed since the owner last approved"),
+        "{page}"
+    );
+    assert!(page.contains("the active version"), "{page}");
+    assert!(
+        page.contains("the settings: capacity.max_instances"),
+        "{page}"
+    );
+    assert!(page.contains("last changed by bob"), "{page}");
+    assert!(page.contains("the secrets"), "{page}");
+    // The opaque digest is not the words.
+    assert!(page.contains(&state), "{page}");
+    // The space's state moves (a secret is set by the owner's own route)
+    // before the agreement: the review makes nothing.
+    let set = w.hub.api(
+        "PUT",
+        "/api/v1/spaces/report/secrets/LATE",
+        Some(&w.alice.token),
+        Some(r#"{"value":"v"}"#),
+    );
+    assert!(set.status < 300, "{}", set.text());
+    let mut tries = 0;
+    while !w.secrets().contains(&"LATE".to_owned()) && tries < 50 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        tries += 1;
+    }
+    let refused = agree(&w.hub, &w.alice.cookie, &id);
+    assert_eq!(refused.status, 409, "{}", refused.text());
+    assert!(
+        refused
+            .text()
+            .contains("changed after this review was prepared"),
+        "{}",
+        refused.text()
+    );
+    assert_eq!(w.review(&id).json()["state"], "failed");
+}
+
+#[test]
+fn an_access_rule_is_noted_by_id_and_a_name_that_changed_hands_refuses_the_review() {
+    use openseat_store::repo::UserRepo;
+    let w = world();
+    w.hub.person("bob", "publisher");
+    let bob_id = |w: &World| {
+        w.hub
+            .runtime
+            .block_on(async { w.hub.app.store.user_by_name("bob").await.unwrap().unwrap() })
+    };
+    let first = bob_id(&w);
+    let rules = json!([{ "principal_kind": "user", "principal": "bob", "role": "viewer" }]);
+    let id = w.prepared(json!([{ "kind": "access", "visibility": "all_users", "rules": rules }]));
+    let page = w.page(&id).text();
+    assert!(page.contains(&format!("(id {})", first.id)), "{page}");
+    // `bob` is deleted and another person is given the name.
+    w.hub.runtime.block_on(async {
+        w.hub
+            .app
+            .store
+            .delete_user(first.id, first.revision)
+            .await
+            .unwrap();
+    });
+    w.hub.person("bob", "publisher");
+    assert_ne!(bob_id(&w).id, first.id);
+    let refused = agree(&w.hub, &w.alice.cookie, &id);
+    assert_eq!(refused.status, 409, "{}", refused.text());
+    assert!(
+        refused
+            .text()
+            .contains("changed after this review was prepared"),
+        "{}",
+        refused.text()
+    );
+    assert!(w.space()["visibility"] != "all_users");
+}
+
+#[test]
+fn an_integration_is_noted_by_id_and_shown_by_name_kind_and_id() {
+    use openseat_store::repo::IntegrationRepo;
+    let w = world();
+    let made = openseat_store::conformance::integrations::integration("gh");
+    w.hub
+        .runtime
+        .block_on(w.hub.app.store.insert_integration(&made))
+        .unwrap();
+    let change = json!([{ "kind": "integration_attach", "integration": "gh", "as": "viewer" }]);
+    let id = w.prepared(change);
+    let page = w.page(&id).text();
+    assert!(page.contains("gh (kind: user; id:"), "{page}");
+    assert!(page.contains(&made.id.to_string()), "{page}");
+    // The name is given to another integration before the agreement.
+    let other = openseat_store::conformance::integrations::integration("gh");
+    w.hub.runtime.block_on(async {
+        w.hub.app.store.delete_integration(made.id).await.unwrap();
+        w.hub.app.store.insert_integration(&other).await.unwrap();
+    });
+    let refused = agree(&w.hub, &w.alice.cookie, &id);
+    assert_eq!(refused.status, 409, "{}", refused.text());
+    assert!(
+        refused
+            .text()
+            .contains("changed after this review was prepared"),
+        "{}",
+        refused.text()
+    );
+}
+
+#[test]
+fn a_proof_by_password_is_recorded_as_an_event_and_the_name_is_compared_as_typed() {
+    let w = world();
+    let id = w.prepared(strong_launch());
+    // The name as typed: a space after it is not the name.
+    let padded = agree_strong(&w.hub, &w.alice.cookie, &id, PASSWORD, "report%20");
+    assert_eq!(padded.status, 400, "{}", padded.text());
+    let kinds = || {
+        w.hub.runtime.block_on(async {
+            use openseat_store::repo::EventRepo;
+            w.hub.app.events.flush().await;
+            w.hub
+                .app
+                .store
+                .list_events(None, None, 1000)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|e| e.kind)
+                .collect::<Vec<_>>()
+        })
+    };
+    assert!(!kinds().contains(&"review.proved".to_owned()));
+    assert_eq!(
+        agree_strong(&w.hub, &w.alice.cookie, &id, PASSWORD, "report").status,
+        303
+    );
+    assert!(
+        kinds().contains(&"review.proved".to_owned()),
+        "{:?}",
+        kinds()
+    );
 }

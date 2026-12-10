@@ -154,7 +154,9 @@ pub async fn show(
     if row.used_at.is_some() {
         let counts = failure(&row)
             .and_then(|(_, made, total)| Some((made?, total?)))
-            .map(|(made, total)| format!(" {made} of {total} changes were made before it stopped."))
+            .map(|(made, total)| {
+                format!(" {made} of the {total} lines above were made before it stopped.")
+            })
             .unwrap_or_default();
         let note = match &row.outcome {
             Some(begun) if begun == "begun" => {
@@ -462,7 +464,7 @@ async fn strong_proof(
         return Ok(None);
     }
     // The deliberate act: the name of the space, as it is, typed.
-    if form.confirm.trim() != row.space_name {
+    if form.confirm != row.space_name {
         return Err(refuse(Error::new(
             ErrorCode::RequestInvalid,
             "The name typed is not the name of the space. Type it as the page shows it.",

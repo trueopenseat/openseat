@@ -1173,6 +1173,25 @@ page the dashboard does not write; the Hub then makes it as the person.
     (DB-26 (9)).
 *   **Sealed values.** `Debug` of a change shows no value; no
     event, log line or answer has it.
+*   **Strong secrets, the owner's approval, names and ids (DB-30).** Adding
+    or replacing a secret is a strong review (a secret reaches the instance
+    as an environment variable, as `launch.env` does); removing one is not.
+    The owner's approval is worked out when the review is prepared (a state
+    that is not the current one is refused), shown in words (the parts that
+    changed since the last approval, by whom, the version's number, the
+    names) and refused at the agreement if the state moved. Access rules and
+    integrations are noted by id and shown by name, kind and id; a name that
+    stands for another id at the agreement refuses the review. A proof by
+    password is recorded as `review.proved` as a proof at a provider is. An
+    account whose proof cannot be checked on the request's transport is
+    refused when the review is prepared. The typed name of the space is
+    compared as typed.
+*   **Settings are stored as keys everywhere (DB-29).** No path of the
+    deployer writes whole settings. The merged settings are checked against
+    the plan in the write and refused as a conflict when they are not valid;
+    a rollout that stored a key another person set meanwhile brings the
+    instances to the stored settings; the owner's approval is recorded only
+    for settings that hold what the change made and nothing more.
 *   **No sign-in.** A review reads the session and writes nothing to it, and
     makes no token: no `signed_in_at` is set, so a change that needs a
     fresh sign-in still needs one. A test shows it (DB-5).
