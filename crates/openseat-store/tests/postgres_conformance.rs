@@ -2606,6 +2606,74 @@ async fn a_session_keeps_ten_unused_codes_under_many_callers_at_once() {
     }
 }
 
+/// A review of `of`'s, for the races below.
+fn review_of(of: &Session, user: &User, id: &str) -> openseat_store::model::Review {
+    openseat_store::model::Review {
+        id: id.to_owned(),
+        created_at: NOW,
+        updated_at: NOW,
+        revision: 1,
+        session_id: of.id,
+        user_id: user.id,
+        space_id: openseat_types::id::SpaceId::new(),
+        space_name: "report".to_owned(),
+        space_revision: 1,
+        return_to: "/".to_owned(),
+        changes: "[]".to_owned(),
+        from_addr: "192.0.2.1".to_owned(),
+        expires_at: NOW + 300_000,
+        used_at: None,
+        outcome: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_review_is_used_once_and_five_wait_at_most_under_many_callers() {
+    // DB-26 (9) of the order: one statement decides each.
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    let u = user("u");
+    store.insert_user(&u).await.unwrap();
+    let s = session(&u, "s");
+    store.insert_session(&s).await.unwrap();
+    assert!(
+        store
+            .insert_review(&review_of(&s, &u, "rv-once"), 5, NOW)
+            .await
+            .unwrap()
+    );
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let store = store.clone();
+        let id = s.id;
+        tasks.push(tokio::spawn(async move {
+            store.use_review("rv-once", id, NOW + 1).await.unwrap()
+        }));
+    }
+    let mut won = 0;
+    for task in tasks {
+        if task.await.unwrap().is_some() {
+            won += 1;
+        }
+    }
+    assert_eq!(won, 1);
+    // Twenty callers ask to leave a review waiting: five get one.
+    let mut tasks = Vec::new();
+    for n in 0..20 {
+        let (store, row) = (store.clone(), review_of(&s, &u, &format!("rv-{n}")));
+        tasks.push(tokio::spawn(async move {
+            store.insert_review(&row, 5, NOW + 2).await.unwrap()
+        }));
+    }
+    let mut stored = 0;
+    for task in tasks {
+        if task.await.unwrap() {
+            stored += 1;
+        }
+    }
+    assert_eq!(stored, 5);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dashboard_code_is_used_by_one_caller() {
     // DB-25 (2): of two callers with one code exactly one gets it.
