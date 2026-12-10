@@ -36,7 +36,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 /// How often the clean-up runs.
-const HOUSEKEEPING: Duration = Duration::from_secs(60 * 60);
+const HOUSEKEEPING: Duration = openseat_deploy::retention::CLEANUP_PERIOD;
 /// How often the housekeeping looks at the environment keys held because
 /// they could not be put right; each is tried again only once its own
 /// pause, which grows to a bound, has passed (C129(1)).
@@ -1109,6 +1109,9 @@ async fn build_app(
                         )
                     })
                 }) {
+            // The `placed_pair` setup of the deploy crate's
+            // `environment_trees` test copies this callback and the poll of
+            // `placement::poll_once`; change them together.
             let stale = {
                 let deployer = deployer.clone();
                 Arc::new(move |space, _wanted| {

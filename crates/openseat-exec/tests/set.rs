@@ -365,10 +365,10 @@ async fn what_is_recorded_nowhere_is_removed_nowhere_and_a_missing_backend_refus
 
 /// What a cut-off build left under a key is put right before the key is
 /// removed, on the backend recorded for it (C121(7)): only its runner can
-/// remove what is still a build's. At start, every backend puts right
-/// what cut-off builds left under any key.
+/// remove what is still a build's. A start puts right nothing of the
+/// kind for every key (C145).
 #[tokio::test]
-async fn cut_off_builds_are_put_right_before_a_removal_and_at_start() {
+async fn cut_off_builds_are_put_right_before_a_removal() {
     let two = Two::new();
     let set = two.set();
     two.records.set_environment("on-b", "b");
@@ -378,17 +378,6 @@ async fn cut_off_builds_are_put_right_before_a_removal_and_at_start() {
         two.b.healed(),
         [Some("on-b".to_owned()), Some("removed on-b".to_owned())]
     );
-
-    let healed = set.heal_environments().await;
-    assert_eq!(
-        healed
-            .iter()
-            .map(|(name, failed)| (name.as_str(), failed.as_ref().unwrap().len()))
-            .collect::<Vec<_>>(),
-        [("a", 0), ("b", 0)]
-    );
-    assert_eq!(two.a.healed(), [None]);
-    assert_eq!(two.b.healed().last(), Some(&None));
 }
 
 #[tokio::test]
@@ -796,8 +785,8 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
                 .map(|(n, _)| n)
                 .collect(),
         ),
-        "heal_all" => names(
-            set.heal_environments()
+        "heal_bare" => names(
+            set.heal_bare_environments()
                 .await
                 .into_iter()
                 .map(|(n, _)| n)
@@ -923,7 +912,7 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
         // Asked of each backend at the Hub's start, before `establish`.
         "establish_needed",
         "housekeeping",
-        "heal_all",
+        "heal_bare",
         // Read by admin status and check, of every backend (C139(5)).
         "unreadable_notes",
     ];
@@ -2304,6 +2293,13 @@ async fn memory_records_allocated_at_once_agree() {
 
 /// The error a heal fails with while the earlier environment cannot be
 /// put back.
+fn unknown_note() -> Error {
+    Error::new(
+        ErrorCode::RestoreBuildNoteUnknown,
+        "the note is not understood",
+    )
+}
+
 fn heal_failure() -> Error {
     Error::new(
         ErrorCode::RestorePackageBuildFailed,
@@ -2324,6 +2320,18 @@ fn held<T: std::fmt::Debug>(result: Result<T, Error>, key: &str) {
     assert_eq!(e.code, ErrorCode::RestorePackageBuildFailed, "{e}");
     assert!(e.message.contains("is being put right"), "{e}");
     assert!(e.message.contains("was not answered"), "{e}");
+    assert_eq!(
+        e.detail.as_ref().and_then(|d| d["environment"].as_str()),
+        Some(key)
+    );
+}
+
+/// The refusal of a start of the key `key` that is held for a note no
+/// build owns.
+fn held_by_a_note<T: std::fmt::Debug>(result: Result<T, Error>, key: &str) {
+    let e = result.unwrap_err();
+    assert_eq!(e.code, ErrorCode::RestoreBuildNoteUnknown, "{e}");
+    assert!(e.message.contains("is being put right"), "{e}");
     assert_eq!(
         e.detail.as_ref().and_then(|d| d["environment"].as_str()),
         Some(key)
@@ -2395,23 +2403,22 @@ async fn a_heal_that_keeps_failing_holds_the_key_until_a_pass_puts_it_right() {
     drop(set.hold_environment("a", &key).await.unwrap());
 }
 
-/// C129(1): the failures of the heal at start hold their keys as a
-/// failure at use does, so that a restart leads to the same held state
-/// and not to a key that is believed. A use of the key once it can be put
-/// right tries again and goes on.
+/// C129(1): a key whose note no build owns, found by the heal before its
+/// removal, is held; a use of the key once it can be put right tries
+/// again and goes on. (No start heals every key, C145.)
 #[tokio::test]
-async fn a_key_that_could_not_be_put_right_at_start_is_held_and_healed_at_use() {
+async fn a_key_that_could_not_be_put_right_before_its_removal_is_held_and_healed_at_use() {
     let two = Two::new();
     let set = two
         .set()
         .with_held_pauses(Duration::from_millis(50), Duration::from_millis(50));
     let (space, version) = two.space_on("a");
     let key = "ef".repeat(32);
-    two.a.fail_heals_of(&key, Some(heal_failure()));
-    let failed = set.heal_environments().await;
-    assert_eq!(failed[0].1.as_ref().unwrap().len(), 1);
+    two.a.fail_heals_of(&key, Some(unknown_note()));
+    two.records.set_environment(&key, "a");
+    assert!(set.remove_environment(&key, None).await.is_err());
     assert_eq!(set.held_environments().len(), 1);
-    held(set.start(instance_from(space, version, &key)).await, &key);
+    held_by_a_note(set.start(instance_from(space, version, &key)).await, &key);
 
     two.a.fail_heals_of(&key, None);
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2726,11 +2733,6 @@ async fn while_the_hub_may_not_work_no_step_begins_on_any_backend() {
     for (_, result) in set.housekeeping_all().await {
         unavailable(result);
     }
-    // A heal skipped is said as skipped, never as nothing to put right
-    // (C59(3)).
-    for (_, result) in set.heal_environments().await {
-        unavailable(result.map(drop));
-    }
     // Stops, reads and lists begin nothing and still work.
     set.status(&instance).await.unwrap();
     assert_eq!(all_listed(&set).await.len(), 1);
@@ -2779,9 +2781,10 @@ async fn a_held_key_is_not_healed_while_the_hub_may_not_work() {
     let asked = Arc::clone(&may);
     set.gate_work(Arc::new(move || asked.load(Ordering::SeqCst)));
     let key = "ab".repeat(32);
-    two.a.fail_heals_of(&key, Some(heal_failure()));
-    let failed = set.heal_environments().await;
-    assert_eq!(failed[0].1.as_ref().unwrap().len(), 1);
+    two.a.fail_heals_of(&key, Some(unknown_note()));
+    two.records.set_environment(&key, "a");
+    assert!(set.remove_environment(&key, None).await.is_err());
+    assert_eq!(set.held_environments().len(), 1);
     two.a.fail_heals_of(&key, None);
     let healed_before = two.a.healed().len();
     tokio::time::sleep(Duration::from_millis(100)).await;

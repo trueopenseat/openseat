@@ -4019,23 +4019,19 @@ impl<S: Store + 'static> Deployer<S> {
             .prepare_space_on(on, context.space.id)
             .await?;
         let env_key = match context.version.environment_id {
-            Some(id) => Some(
-                inner
-                    .store
-                    .environment(id)
-                    .await?
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::RunLost,
-                            format!(
-                                "version {} has no environment any more; deploy the bundle \
-                                 again",
-                                context.version.number
-                            ),
-                        )
-                    })?
-                    .key,
-            ),
+            Some(id) => {
+                let row = inner.store.environment(id).await?.ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::RunLost,
+                        format!(
+                            "version {} has no environment any more; deploy the bundle again",
+                            context.version.number
+                        ),
+                    )
+                })?;
+                // The tree the row records (C97).
+                Some(self.tree_of(&row).await?)
+            }
             None => None,
         };
         // The state the run is made from, for the owner's approval (B13).

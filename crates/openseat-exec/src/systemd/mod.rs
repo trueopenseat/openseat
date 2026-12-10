@@ -1433,9 +1433,9 @@ impl SystemdBackend {
             .await
     }
 
-    /// [`crate::env::EnvBuilder::heal_all`] with the helper's runner.
-    pub async fn heal_environments(&self) -> Vec<(String, openseat_types::error::Error)> {
-        self.builder.heal_all(&self.build_runner()).await
+    /// [`crate::env::EnvBuilder::heal_bare`] with the helper's runner.
+    pub async fn heal_bare_environments(&self) -> Vec<(String, openseat_types::error::Error)> {
+        self.builder.heal_bare(&self.build_runner()).await
     }
 }
 

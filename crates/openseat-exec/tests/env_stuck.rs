@@ -1,6 +1,6 @@
 //! The environments' directory when the data directory stands still
-//! (stage 5, C132(2), C135(6)): what puts environments right at a start
-//! does not read the directory from the caller's task. The pool of this
+//! (stage 5, C132(2), C135(6)): what puts an environment right or removes it
+//! does not touch the directory from the caller's task. The pool of this
 //! process is one whose calls stand still while the test says so, and
 //! no other test of this program uses the directory.
 
@@ -10,57 +10,13 @@ use openseat_exec::env::{
 };
 use openseat_types::paths::Layout;
 use openseat_types::shared::{self, Guarded};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 const LIMIT: Duration = Duration::from_millis(300);
 
-static STILL: AtomicBool = AtomicBool::new(false);
-
 /// The pool of guarded calls is the process's: the tests take turns.
 static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-fn stand_still_while_asked() {
-    let pool = Guarded::new(Some(LIMIT));
-    pool.set_before(|| {
-        while STILL.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    });
-    shared::install(pool);
-}
-
-/// [C132(2), C135(6)] The listing of the environments to put right is one
-/// guarded call. A directory that stands still makes it fail within the
-/// limit, and the failure is named for the directory (`envs`), not for a key
-/// that the listing found.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_listing_of_environments_to_put_right_does_not_wait_on_a_directory_that_stands_still() {
-    let _turn = TURN.lock().await;
-    stand_still_while_asked();
-    let dir = tempfile::tempdir().unwrap();
-    let layout = Layout::new(dir.path(), dir.path().join("run"));
-    let builder = EnvBuilder::new(layout.clone(), BuildSettings::default());
-    // A key with a note of a build: a listing that is read finds it.
-    let key = "a".repeat(64);
-    let envs = dir.path().join("envs");
-    std::fs::create_dir_all(&envs).unwrap();
-    std::fs::write(envs.join(format!(".building-{key}")), b"").unwrap();
-
-    STILL.store(true, Ordering::SeqCst);
-    let began = Instant::now();
-    let failed = builder.heal_all(&LocalRunner).await;
-    let waited = began.elapsed();
-    STILL.store(false, Ordering::SeqCst);
-
-    assert_eq!(failed.len(), 1, "{failed:?}");
-    assert_eq!(failed[0].0, "envs", "{failed:?}");
-    assert!(waited < LIMIT * 10, "{waited:?}");
-    assert!(
-        waited >= LIMIT,
-        "the call did not wait for its limit: {waited:?}"
-    );
-}
 
 static CALLS: AtomicUsize = AtomicUsize::new(0);
 static STICK_AT: AtomicUsize = AtomicUsize::new(usize::MAX);

@@ -283,17 +283,18 @@ struct Inner {
     /// Paths whose probes are not answered until they are let go.
     held_paths: Vec<String>,
     prepared: Vec<EnvironmentSpec>,
+    /// Trees whose build finished and that are not removed.
+    built: Vec<String>,
     spaces: Vec<SpaceId>,
     run_behaviour: RunBehaviour,
     queued_runs: VecDeque<RunBehaviour>,
     runs: BTreeMap<RunId, FakeRun>,
     removed_runs: Vec<RunId>,
-    /// `Environments::heal` with its key, and `heal_all` as `None`, in
-    /// order, interleaved with the removals of environments as
-    /// `Some("removed <key>")`.
+    /// `Environments::heal` with its key, in order, interleaved with the
+    /// removals of environments as `Some("removed <key>")`.
     healed: Vec<Option<String>>,
     /// The keys whose putting right fails, and with what: at a `heal` of
-    /// the key and in `heal_all`.
+    /// the key.
     failing_heals: HashMap<String, Error>,
     /// The operations a test can find no other trace of, by name, in
     /// order: `images` and `plan_on_image`.
@@ -469,6 +470,7 @@ impl FakeBackend {
                 failing_paths: Vec::new(),
                 held_paths: Vec::new(),
                 prepared: Vec::new(),
+                built: Vec::new(),
                 spaces: Vec::new(),
                 run_behaviour: RunBehaviour::succeeds(&[("index.html", "<p>fake</p>")]),
                 queued_runs: VecDeque::new(),
@@ -1249,7 +1251,7 @@ impl FakeBackend {
     }
 
     /// Putting the key right fails with `error` from now on, at a `heal`
-    /// of it and in `heal_all`, as when the earlier environment cannot be
+    /// of it, as when the earlier environment cannot be
     /// put back; `None` ends it.
     pub fn fail_heals_of(&self, key: &str, error: Option<Error>) {
         let mut inner = self.lock();
@@ -1397,8 +1399,8 @@ impl FakeBackend {
     }
 
     /// What was put right of cut-off builds, in order: `Some(key)` for
-    /// `Environments::heal`, `None` for `heal_all`, and
-    /// `Some("removed <key>")` for each removal of an environment.
+    /// `Environments::heal`, and `Some("removed <key>")` for each removal
+    /// of an environment.
     pub fn healed(&self) -> Vec<Option<String>> {
         self.lock().healed.clone()
     }
@@ -1495,6 +1497,9 @@ impl Backend for FakeBackend {
             return Err(error);
         }
         log.line("fake build finished");
+        if !inner.built.contains(&spec.key) {
+            inner.built.push(spec.key.clone());
+        }
         Ok(EnvironmentRef {
             path: PathBuf::from("/fake/envs").join(&spec.key),
             key: spec.key,
@@ -2483,11 +2488,19 @@ impl Environments for FakeBackend {
     }
 
     fn platform_changed(&self, key: &str) -> Option<bool> {
-        self.environments()?.platform_changed(key)
+        match self.environments() {
+            Some(environments) => environments.platform_changed(key),
+            // A finished tree of this host's platform.
+            None => self.lock().built.iter().any(|b| b == key).then_some(false),
+        }
     }
 
     fn remove(&self, key: &str, still_unused: Option<ReplaceCheck>) -> BoxFuture<'_, Result<()>> {
+        let without_environments = self.environments().is_none();
         let mut inner = self.lock();
+        if without_environments {
+            inner.built.retain(|b| b != key);
+        }
         inner.calls.push(Call::RemoveEnvironment {
             key: key.to_owned(),
         });
@@ -2546,7 +2559,7 @@ impl Environments for FakeBackend {
         })
     }
 
-    fn heal_all(&self) -> BoxFuture<'_, Vec<(String, Error)>> {
+    fn heal_bare(&self) -> BoxFuture<'_, Vec<(String, Error)>> {
         let failing: Vec<(String, Error)> = {
             let mut inner = self.lock();
             inner.healed.push(None);
@@ -2561,7 +2574,7 @@ impl Environments for FakeBackend {
         let environments = self.environments();
         Box::pin(async move {
             let mut all = match environments {
-                Some(environments) => environments.heal_all().await,
+                Some(environments) => environments.heal_bare().await,
                 None => Vec::new(),
             };
             all.extend(failing);
