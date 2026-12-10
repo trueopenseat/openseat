@@ -137,6 +137,12 @@ pub enum RunEnd {
     /// request or from inside the unit (C137(9)). It says nothing about the
     /// program; who asked for the stop decides what the run's end is.
     Stopped,
+    /// Its moving deadline came while it went: the backend stopped it
+    /// because the node had not been heard from for the grace (C79,
+    /// C101). The Hub records the run lost with the detail `deadline`,
+    /// and, as the run is certainly stopped, tries it again by the job's
+    /// `retries`.
+    Deadline,
 }
 
 /// What a backend knows about a run. The four answers of S2A-15.

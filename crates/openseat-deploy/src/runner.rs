@@ -452,6 +452,9 @@ struct Ending {
     /// retried, whatever `retries` says: a second copy of a script must
     /// not start while the first may still go.
     given_up: bool,
+    /// What the event of the end says of its cause beyond the code: the
+    /// run was stopped at its moving deadline (C79, C101).
+    detail: Option<&'static str>,
     /// The run ends with a refusal's code and is tried again under the
     /// job's retries all the same, with an attempt used: its backend's
     /// kind refused its runtime after it started and stopped it (C146(4)),
@@ -475,6 +478,7 @@ impl Ending {
             message: Some(message.into()),
             exit_code: None,
             given_up: false,
+            detail: None,
             retried_on_refusal: false,
         }
     }
@@ -1737,22 +1741,47 @@ impl<S: Store + 'static> Deployer<S> {
         let mut last = row.clone();
         last.state = RunState::Lost;
         last.reason = Some(ErrorCode::RunLost);
-        last.message = Some(
+        // A run that has a deadline was stopped by it long before this
+        // pass: the wait of §4 is longer than the grace (C79, C101). It is
+        // certainly not going, so it is lost as one stopped at its
+        // deadline and tried again by the job's `retries`. One without
+        // may still be going on its node, and is never started again by
+        // itself.
+        let stopped = row.has_deadline;
+        last.message = Some(if stopped {
+            "the node that ran this run stopped answering and was declared gone. The run's \
+             deadline came there, so it was stopped, and it is not going any more"
+                .to_owned()
+        } else {
             "the node that ran this run stopped answering and was declared gone. The run may \
              still be going there, or may have ended with nothing to say how. It was not \
              started again: look at what it changed, then start it again if that is safe"
-                .to_owned(),
-        );
+                .to_owned()
+        });
         last.exit_code = None;
         last.updated_at = self.now();
         last.finished_at = Some(last.updated_at);
+        let retry = if stopped {
+            let retries = self
+                .read_context(row)
+                .await
+                .ok()
+                .map(|context| context.settings.retries);
+            let ending = Ending {
+                detail: Some("deadline"),
+                ..Ending::failed(ErrorCode::RunLost, "")
+            };
+            will_retry(&last, &ending, retries).then(|| self.retry_of(&last))
+        } else {
+            None
+        };
         let writes = EndWrites {
             mail: if self.mail_on() {
                 crate::outbox::mail_kind(last.trigger, last.state)
             } else {
                 None
             },
-            retry: None,
+            retry,
         };
         // Built before the write so the stored event and the one handed
         // to the sink are the same event (C133(3)).
@@ -1765,7 +1794,7 @@ impl<S: Store + 'static> Deployer<S> {
                 "attempt": last.attempt,
                 "exit_code": last.exit_code,
                 "message": last.message,
-                "detail": "may_still_run",
+                "detail": if stopped { "deadline" } else { "may_still_run" },
                 "node": member.as_str(),
             }));
         let ended = match self
@@ -1782,15 +1811,38 @@ impl<S: Store + 'static> Deployer<S> {
             Err(e) => return Err(e.into()),
         };
         let stored = &ended.run;
-        tracing::warn!(
-            run = %stored.id,
-            member = %member.as_str(),
-            "a run of a member that was declared gone was recorded lost; it may still be going \
-             on that node"
-        );
+        if stopped {
+            tracing::warn!(
+                run = %stored.id,
+                member = %member.as_str(),
+                "a run of a member that was declared gone was recorded lost at its deadline"
+            );
+        } else {
+            tracing::warn!(
+                run = %stored.id,
+                member = %member.as_str(),
+                "a run of a member that was declared gone was recorded lost; it may still be \
+                 going on that node"
+            );
+        }
         // Already stored with the end. The sink skips an id it has.
         self.inner.events.record(event);
         self.run_done(stored.id);
+        if let Some(retry) = &ended.retry {
+            let _ = self.track(retry.id);
+            self.event(
+                "run.queued",
+                retry.space_id,
+                None,
+                None,
+                json!({
+                    "run": retry.id.to_string(),
+                    "retry_of": stored.id.to_string(),
+                    "attempt": retry.attempt,
+                    "trigger": "retry",
+                }),
+            );
+        }
         if ended.unwritten > 0 {
             self.outbox_full(stored, ended.unwritten).await;
         }
@@ -2684,7 +2736,10 @@ impl<S: Store + 'static> Deployer<S> {
                 next.instance_id = Some(InstanceId::new());
                 next.time_limit = Some(millis(context.settings.run_timeout.as_std()));
                 let gate = take_gate(&run, context.settings.concurrency, limits.per_space);
-                // No run has a deadline yet: piece 5.2d2 brings it.
+                // A run is taken with no deadline. The row says that it has
+                // one only after a timer was armed for it and the backend
+                // answered (C141(1)): the janitor reads the flag as proof
+                // that the run was stopped, and starts it again.
                 let mut answer = inner.store.take_run(&next, &me, gate, false).await;
                 if answer.is_err() {
                     // The take may have been made and its answer lost
@@ -3646,6 +3701,64 @@ impl<S: Store + 'static> Deployer<S> {
         }
     }
 
+    /// Gives a run its first deadline as soon as its unit is started, and
+    /// only then records that it has one (C141(1)). Before the first
+    /// heartbeat there is nothing to count from; a backend that does not
+    /// stop a run at a deadline, or has not said that it can, has none
+    /// to give. In both cases the row says that the run has none, and
+    /// the loop gives it one at its next round, if it can then. A failure
+    /// is logged.
+    async fn arm_first_deadline(&self, run: &Run, name: &str) {
+        let inner = &self.inner;
+        let (Some(source), true, Some(instance_id)) = (
+            inner.deadlines.get(),
+            inner.backends.moves_deadline(name),
+            run.instance_id.clone(),
+        ) else {
+            return;
+        };
+        let Some(deadline) = source.now() else {
+            return;
+        };
+        let target = RunRef {
+            run_id: run.id,
+            instance_id,
+        };
+        match inner
+            .backends
+            .move_run_deadline(name, &target, deadline, source.grace)
+            .await
+        {
+            Ok(openseat_exec::backend::DeadlineSet::Armed) => {}
+            // The unit is not going: nothing is armed, and the row must
+            // not say that it is (C151(1)). The next round tries again.
+            Ok(openseat_exec::backend::DeadlineSet::NotGoing) => return,
+            Err(error) => {
+                tracing::warn!(
+                    run = %run.id,
+                    "the first deadline of the run could not be set; the next round sets it: {}",
+                    error.message
+                );
+                return;
+            }
+        }
+        self.record_deadline_of(run.id, &run.node_id).await;
+    }
+
+    /// Writes that the run, which `node` holds, has a deadline: a timer
+    /// was armed for it. A write that fails is logged; the loop writes it
+    /// at its next round.
+    pub(crate) async fn record_deadline_of(&self, run: RunId, node: &str) {
+        let holder = NodeId(node.to_owned());
+        if let Err(error) = self.inner.store.set_run_deadline(run, &holder, true).await {
+            tracing::warn!(
+                run = %run,
+                "the run's deadline was armed but could not be recorded; the next round tries \
+                 again: {error}"
+            );
+        }
+    }
+
     /// Asks the backend `name` to start the run, again while it answers
     /// busy: the helper answers busy before it has made anything for the
     /// run (the space taken by a move, its account locked by another
@@ -3663,6 +3776,7 @@ impl<S: Store + 'static> Deployer<S> {
             match inner.backends.start_run_on(name, spec.clone()).await {
                 Ok(_) => {
                     locked(&inner.jobs.earlier).remove(&run.id);
+                    self.arm_first_deadline(run, name).await;
                     return Ok(());
                 }
                 Err(error)
@@ -4099,6 +4213,22 @@ impl<S: Store + 'static> Deployer<S> {
                         )),
                         None,
                     ),
+                    // Its moving deadline came and the backend stopped it
+                    // (C101): lost, and so retried by the job's `retries`
+                    // — the run is certainly not going any more, which a
+                    // run that was only given up is not.
+                    RunEnd::Deadline => (
+                        Ending {
+                            detail: Some("deadline"),
+                            ..with_code(Ending::failed(
+                                ErrorCode::RunLost,
+                                "the run was stopped at its deadline: the node had not been \
+                                 heard from for the grace of `cluster.run_grace`. It is not \
+                                 going any more",
+                            ))
+                        },
+                        None,
+                    ),
                     RunEnd::Success if !keep => (
                         Ending {
                             state: RunState::Succeeded,
@@ -4106,6 +4236,7 @@ impl<S: Store + 'static> Deployer<S> {
                             message: None,
                             exit_code: code,
                             given_up: false,
+                            detail: None,
                             retried_on_refusal: false,
                         },
                         None,
@@ -4175,6 +4306,7 @@ impl<S: Store + 'static> Deployer<S> {
                                     message: None,
                                     exit_code: code,
                                     given_up: false,
+                                    detail: None,
                                     retried_on_refusal: false,
                                 },
                                 Some(output),
@@ -4322,18 +4454,22 @@ impl<S: Store + 'static> Deployer<S> {
                             stored.message.as_deref().unwrap_or_default()
                         );
                     }
+                    let mut detail = json!({
+                        "run": stored.id.to_string(),
+                        "version": stored.version_number,
+                        "attempt": stored.attempt,
+                        "exit_code": stored.exit_code,
+                        "message": stored.message,
+                    });
+                    if let Some(cause) = ending.detail {
+                        detail["detail"] = json!(cause);
+                    }
                     self.event(
                         &format!("run.{}", stored.state.as_str()),
                         stored.space_id,
                         None,
                         stored.reason,
-                        json!({
-                            "run": stored.id.to_string(),
-                            "version": stored.version_number,
-                            "attempt": stored.attempt,
-                            "exit_code": stored.exit_code,
-                            "message": stored.message,
-                        }),
+                        detail,
                     );
                     self.run_done(id);
                     if let Some(retry) = &ended.retry {

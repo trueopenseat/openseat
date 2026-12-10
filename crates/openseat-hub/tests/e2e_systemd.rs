@@ -138,6 +138,11 @@ fn sign_in_administrator(hub: &Hub, one_time_password: Option<&str>) {
 /// groups cannot enforce those; the FastAPI test shows what `check` and a
 /// deployment say there.
 fn serving_hub(host: &HubConfig) -> Hub {
+    serving_hub_with(host, "")
+}
+
+/// As [`serving_hub`], with `more` added to the configuration.
+fn serving_hub_with(host: &HubConfig, more: &str) -> Hub {
     let controllers = missing_controllers();
     let five = [
         "fs_isolation",
@@ -156,7 +161,7 @@ fn serving_hub(host: &HubConfig) -> Hub {
         );
         Some(&five[..])
     };
-    let mut hub = Hub::with_config(|_, port| hub_config(host, port, require));
+    let mut hub = Hub::with_config(|_, port| format!("{}{more}", hub_config(host, port, require)));
     let check = hub.operator(&["check"]);
     assert_eq!(check.code, 0, "{}", check.all());
     let otp = first_administrator(&hub);
@@ -1208,6 +1213,117 @@ fn a_script_runs_in_a_unit_and_its_end_is_recorded_also_when_the_hub_was_stopped
     assert_eq!(run["state"], "timed_out", "{run}");
     assert_eq!(run["reason"], "run.timed_out", "{run}");
 
+    delete_job_space(&hub, space);
+}
+
+/// [5.2d2, C141] "Runs have no moving deadline" on SQLite: an installation
+/// with one node has no janitor and no deadline. A job goes on while the
+/// Hub is stopped for longer than the default grace of a cluster
+/// (5 minutes), the Hub started again records the job's own end, and the
+/// run's unit has no timer of a deadline. Runs on a booted host only.
+#[test]
+fn on_sqlite_a_run_has_no_moving_deadline_and_goes_on_while_the_hub_is_stopped_beyond_the_grace() {
+    let Some(host) = host_or_skip() else {
+        return;
+    };
+    if common::on_postgres() {
+        eprintln!("skipped: this test is for SQLite; the database is PostgreSQL");
+        return;
+    }
+    let mut hub = serving_hub(&host);
+    let space = "no-deadline-on-sqlite";
+    let dir = hub.dir.path().join("projects").join(space);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("main.sh"),
+        "echo going\nsleep 320\necho gone\nexit 4\n",
+    )
+    .unwrap();
+    hub.cli("admin", Some(&dir), &["init"], None).ok();
+    deploy(&hub, &dir);
+    let id = start_run(&hub, space);
+    // The first deadline is armed right after the unit starts, if it is
+    // armed at all: give it the time it would need.
+    std::thread::sleep(Duration::from_secs(5));
+    let timers = systemctl(&["list-timers", "--all", "--no-legend", "dl-*"]);
+    assert!(timers.trim().is_empty(), "a timer of a deadline: {timers}");
+    hub.stop();
+    std::thread::sleep(Duration::from_secs(310));
+    // The job is still going: nothing stopped it.
+    let units = systemctl(&[
+        "list-units",
+        "--no-legend",
+        "--state=active",
+        "openseat-r-*",
+    ]);
+    assert!(!units.trim().is_empty(), "the run's unit was stopped");
+    let timers = systemctl(&["list-timers", "--all", "--no-legend", "dl-*"]);
+    assert!(timers.trim().is_empty(), "a timer of a deadline: {timers}");
+    hub.start();
+    let run = run_over(&hub, &id);
+    assert_eq!(run["state"], "failed", "{run}");
+    assert_eq!(run["exit_code"], 4, "{run}");
+    assert_eq!(run["reason"], "run.failed", "{run}");
+    delete_job_space(&hub, space);
+}
+
+/// [5.2d2, C141, C91] On PostgreSQL with the shortest grace (2 minutes),
+/// the Hub of a node is killed alone while a job runs, and the unit goes
+/// on without it. Nobody extends the deadline, so the host stops the unit
+/// at the last deadline: within 2 minutes of the last heartbeat plus the
+/// stop. The Hub started again finds the run ended with the mark
+/// `deadline` and records it `lost` with the detail `deadline`; `retries`
+/// does not apply to a run of a Hub that was never silent for the whole
+/// wait, so no second run is looked for here. Runs on a booted host
+/// only; the same line on two nodes (the retry on the other node) needs
+/// a cluster of units, which the harness does not make.
+#[test]
+fn on_postgres_a_run_whose_hub_was_killed_is_stopped_at_its_deadline_and_recorded_with_it() {
+    let Some(host) = host_or_skip() else {
+        return;
+    };
+    if !common::on_postgres() {
+        eprintln!("skipped: this test needs PostgreSQL");
+        return;
+    }
+    let mut hub = serving_hub_with(
+        &host,
+        "\n[cluster]\nnode_timeout = \"25s\"\nrun_grace = \"2m\"\n",
+    );
+    let space = "deadline-on-systemd";
+    let dir = hub.dir.path().join("projects").join(space);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.sh"), "echo going\nsleep 600\n").unwrap();
+    hub.cli("admin", Some(&dir), &["init"], None).ok();
+    deploy(&hub, &dir);
+    let id = start_run(&hub, space);
+    std::thread::sleep(Duration::from_secs(5));
+    let timers = systemctl(&["list-timers", "--all", "--no-legend", "dl-*"]);
+    assert!(!timers.trim().is_empty(), "no timer of a deadline");
+
+    hub.kill();
+    let killed = Instant::now();
+    // The last deadline is at most the grace after the last heartbeat,
+    // and the stop takes a moment.
+    let mut ended = false;
+    while killed.elapsed() < Duration::from_secs(150) {
+        let units = systemctl(&[
+            "list-units",
+            "--no-legend",
+            "--state=active",
+            "openseat-r-*",
+        ]);
+        if units.trim().is_empty() {
+            ended = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    assert!(ended, "the unit was not stopped at its deadline");
+    hub.start();
+    let run = run_over(&hub, &id);
+    assert_eq!(run["state"], "lost", "{run}");
+    assert_eq!(run["reason"], "run.lost", "{run}");
     delete_job_space(&hub, space);
 }
 

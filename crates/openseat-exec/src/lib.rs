@@ -38,10 +38,10 @@ pub mod set;
 pub mod systemd;
 
 pub use backend::{
-    Backend, BoxFuture, Capabilities, Capacity, Check, DynBackend, EnvKind, EnvironmentHold,
-    EnvironmentRef, EnvironmentSpec, Environments, Established, ExitReason, FileWork, FoundImage,
-    HubSocketPlace, ImageUse, InstanceRef, Interpreter, LastEstablished, ListedInstance,
-    ListenMode, Location, LogSink, Output, ProbeResult, Protection, ProtectionReport, ReplaceCheck,
-    RunRef, Status, Storage, Work,
+    Backend, BoxFuture, Capabilities, Capacity, Check, DeadlineSet, DynBackend, EnvKind,
+    EnvironmentHold, EnvironmentRef, EnvironmentSpec, Environments, Established, ExitReason,
+    FileWork, FoundImage, HubSocketPlace, ImageUse, InstanceRef, Interpreter, LastEstablished,
+    ListedInstance, ListenMode, Location, LogSink, Output, ProbeResult, Protection,
+    ProtectionReport, ReplaceCheck, RunRef, Status, Storage, Work,
 };
 pub use logs::{LogLine, LogStream};

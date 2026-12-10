@@ -1682,6 +1682,24 @@ pub trait RunRepo: Send + Sync {
         node: &NodeId,
     ) -> impl Future<Output = StoreResult<Run>> + Send;
 
+    /// Records that the run, `running` under `node`, has a deadline: a
+    /// timer was armed for it and the helper answered (C141(1)). A run is
+    /// taken with no deadline, and the one who armed the first writes
+    /// this: the janitor reads the flag as proof that the run was
+    /// stopped, so it is never written before the arming. It changes
+    /// nothing else of the row, its revision included: the task that
+    /// carries the run goes on writing it. `has` is `false` for a run
+    /// whose backend can no longer arm a deadline, so that the row does
+    /// not claim a timer that the next one cannot keep (C151). Returns
+    /// whether the row was written: `false` when it is not `running`
+    /// under `node`.
+    fn set_run_deadline(
+        &self,
+        run: RunId,
+        node: &NodeId,
+        has: bool,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
     /// Moves a run from the member `from` to the member `to`, on the
     /// condition that its row names `from` and is `running` (C83), and
     /// that `from` is not a member that lives: a member that is

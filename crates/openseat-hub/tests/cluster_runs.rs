@@ -307,6 +307,11 @@ fn two_nodes(test: &str) -> Option<(Cluster, String)> {
 /// the time to the file that is returned, five times a second, while
 /// the file `hold` beside it exists, and then the line `end`.
 fn steady_job(cluster: &Cluster, space: &str) -> (PathBuf, PathBuf) {
+    steady_job_with(cluster, space, None)
+}
+
+/// As [`steady_job`], with the job's `retries` set when given.
+fn steady_job_with(cluster: &Cluster, space: &str, retries: Option<u32>) -> (PathBuf, PathBuf) {
     let dir = cluster.dir().join("projects").join(space);
     std::fs::create_dir_all(&dir).unwrap();
     let lines = cluster.dir().join(format!("{space}.lines"));
@@ -324,6 +329,16 @@ fn steady_job(cluster: &Cluster, space: &str) -> (PathBuf, PathBuf) {
     .unwrap();
     let init = cluster.cli("admin", Some(&dir), &["init"], None);
     assert_eq!(init.code, 0, "{}", init.all());
+    if let Some(retries) = retries {
+        let path = dir.join("openseat.toml");
+        let mut file: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        file.entry("job")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .unwrap()
+            .insert("retries".to_owned(), i64::from(retries).into());
+        std::fs::write(&path, file.to_string()).unwrap();
+    }
     let deployed = cluster.cli("admin", Some(&dir), &["deploy"], None);
     assert_eq!(deployed.code, 0, "{}", deployed.all());
     (lines, hold)
@@ -698,4 +713,65 @@ fn a_hub_started_again_after_it_was_declared_gone_takes_its_run_back() {
         "ended by its own member, not by the janitor: {lost:?}"
     );
     assert_eq!(requested(&cluster, space).len(), 1, "no second run");
+}
+
+/// [5.2d2, C141, C91] A run that has no deadline, because the node's
+/// backend cannot arm one (the `process` backend of the harness), on a
+/// node whose Hub is gone: after the wait it is recorded `lost` with
+/// `may_still_run`, and `retries` does not start it again, since it may
+/// still be going. The lines of the plan that need a deadline (a run
+/// stopped at its deadline and retried on the other node) need the
+/// `systemd` backend, which the harness does not give a node; they are
+/// in `e2e_systemd.rs` and run on a booted host.
+#[test]
+fn a_run_without_a_deadline_on_a_node_that_is_gone_is_lost_as_may_still_run_and_not_retried() {
+    let test = "a_run_without_a_deadline_on_a_node_that_is_gone";
+    let Some((cluster, token)) = two_nodes(test) else {
+        return;
+    };
+    let space = "nodeadline";
+    let (lines, hold) = steady_job_with(&cluster, space, Some(1));
+    runs_done(&cluster);
+    std::fs::write(&hold, "").unwrap();
+    let (run, node, earlier) = run_going(&cluster, &token, space, &lines);
+    assert_eq!(
+        cluster
+            .database()
+            .sql(&format!("SELECT has_deadline FROM runs WHERE id = '{run}'"))[0]["has_deadline"],
+        false,
+        "the process backend arms no deadline"
+    );
+
+    node.kill_hub();
+    let killed = Instant::now();
+    eventually("the run to be lost", Duration::from_secs(360), || {
+        let row = run_row(&cluster, &run);
+        if row["state"] == "running" {
+            return false;
+        }
+        assert_eq!(row["state"], "lost", "{row:?}");
+        true
+    });
+    assert!(
+        killed.elapsed() >= WAIT - Duration::from_secs(6),
+        "lost before the wait was over: {:?}",
+        killed.elapsed()
+    );
+    let lost = run_row(&cluster, &run);
+    assert_eq!(lost["node_id"], earlier.as_str(), "{lost:?}");
+    let events = run_events(&cluster, "run.lost", &run);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(
+        events[0]["detail"].to_string().contains("may_still_run"),
+        "{events:?}"
+    );
+    std::thread::sleep(Duration::from_secs(20));
+    assert_eq!(requested(&cluster, space).len(), 1, "no second run");
+    assert!(
+        cluster
+            .database()
+            .sql(&format!("SELECT id FROM runs WHERE retry_of = '{run}'"))
+            .is_empty()
+    );
+    std::fs::remove_file(&hold).unwrap();
 }
