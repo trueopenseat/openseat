@@ -2107,6 +2107,12 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
         }
     }
 
+    // A review that was used and never ended (this Hub stopped, or another
+    // did) keeps no sealed value in its row (DB-28); a Hub that is making
+    // one holds its changes in memory.
+    if let Err(e) = openseat_store::repo::ReviewRepo::empty_running_reviews(&app.store).await {
+        tracing::warn!("reviews that were left running were not emptied: {e}");
+    }
     let address = app.config.server.listen;
     let tcp = tokio::net::TcpListener::bind(address).await.map_err(|e| {
         format!("cannot listen on {address}: {e}. Change `server.listen`, or free the port.")

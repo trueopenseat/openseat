@@ -1639,6 +1639,7 @@ const WRITE_METHODS: &[&str] = &[
     "use_review",
     "finish_review",
     "empty_expired_reviews",
+    "empty_running_reviews",
     "delete_expired_reviews",
     "record_provider",
     "insert_device_code",
@@ -1688,6 +1689,7 @@ const WRITE_METHODS: &[&str] = &[
     "delete_access_rule",
     "replace_access_rules",
     "change_secret",
+    "change_secret_if",
     "change_secrets",
     "insert_address",
     "delete_address",
@@ -1978,6 +1980,7 @@ async fn call(store: &PgStore, method: &str) {
             .await
             .unwrap(),
         "empty_expired_reviews" => ignore(store.empty_expired_reviews(NOW).await.unwrap()),
+        "empty_running_reviews" => ignore(store.empty_running_reviews().await.unwrap()),
         "delete_expired_reviews" => ignore(store.delete_expired_reviews(NOW).await.unwrap()),
         "record_provider" => ignore(
             store

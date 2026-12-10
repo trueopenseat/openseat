@@ -774,8 +774,25 @@ impl AccessRepo for SqliteStore {
         change: &SecretChange,
         now: Millis,
     ) -> StoreResult<i64> {
-        self.secret_changes(space, std::slice::from_ref(change), now, true)
+        self.secret_changes(space, std::slice::from_ref(change), now, true, None)
             .await
+    }
+
+    async fn change_secret_if(
+        &self,
+        space: SpaceId,
+        change: &SecretChange,
+        present: bool,
+        now: Millis,
+    ) -> StoreResult<i64> {
+        self.secret_changes(
+            space,
+            std::slice::from_ref(change),
+            now,
+            true,
+            Some(present),
+        )
+        .await
     }
 
     async fn change_secrets(
@@ -784,7 +801,7 @@ impl AccessRepo for SqliteStore {
         changes: &[SecretChange],
         now: Millis,
     ) -> StoreResult<i64> {
-        self.secret_changes(space, changes, now, false).await
+        self.secret_changes(space, changes, now, false, None).await
     }
 }
 
@@ -797,6 +814,7 @@ impl SqliteStore {
         changes: &[SecretChange],
         now: Millis,
         strict: bool,
+        expect: Option<bool>,
     ) -> StoreResult<i64> {
         let space = space.to_string();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
@@ -816,6 +834,23 @@ impl SqliteStore {
         let Some(secrets_revision) = secrets_revision else {
             return Err(StoreError::NotFound);
         };
+        // What the caller was shown of the secret, checked in this
+        // transaction (DB-28 (2)); dropping it rolls the revisions back.
+        if let Some(present) = expect {
+            let name = match &changes[0] {
+                SecretChange::Set { name, .. } | SecretChange::Delete { name } => name,
+            };
+            let found: Option<i64> =
+                sqlx::query_scalar("SELECT 1 FROM secrets WHERE space_id = ? AND name = ?")
+                    .bind(&space)
+                    .bind(name)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(map_error)?;
+            if found.is_some() != present {
+                return Err(StoreError::Conflict);
+            }
+        }
         for change in changes {
             match change {
                 SecretChange::Set {

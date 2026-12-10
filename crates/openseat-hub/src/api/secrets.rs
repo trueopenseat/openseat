@@ -44,21 +44,36 @@ pub async fn put(
     Path((name, secret)): Path<(String, String)>,
     Json(body): Json<PutSecret>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
+    put_expecting(&app, &caller, &name, &secret, &body, None).await
+}
+
+/// [`put`] that stores the value only if the secret is there (`Some(true)`)
+/// or is not (`Some(false)`) in the transaction of the write: what a review
+/// noted of the secret (DB-28 (2)).
+pub async fn put_expecting(
+    app: &Arc<App>,
+    caller: &Caller,
+    name: &str,
+    secret: &str,
+    body: &PutSecret,
+    expect: Option<bool>,
+) -> ApiResult<Response> {
+    let granted = space_for(app, &caller.p, name, Role::Collaborator, Needed::Deploy).await?;
     // C67: refused before anything is sealed, stored or given to an
     // instance.
     app.refuse_unprotected(Some(&granted.space), Asked::Secret)?;
     let change = app
         .deployer
-        .set_secret(
+        .set_secret_expecting(
             granted.space.id,
             caller.user_id(),
-            &secret,
+            secret,
             &body.value,
             body.force,
+            expect,
         )
         .await?;
-    Ok(accepted(&change_out(&app, change, &granted.space.name)))
+    Ok(accepted(&change_out(app, change, &granted.space.name)))
 }
 
 pub async fn delete(
@@ -67,17 +82,32 @@ pub async fn delete(
     Path((name, secret)): Path<(String, String)>,
     Query(query): Query<DeleteSecretQuery>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
+    delete_expecting(
+        &app,
+        &caller,
+        &name,
+        &secret,
+        query.force.unwrap_or(false),
+        None,
+    )
+    .await
+}
+
+/// [`delete`] with the check of [`put_expecting`].
+pub async fn delete_expecting(
+    app: &Arc<App>,
+    caller: &Caller,
+    name: &str,
+    secret: &str,
+    force: bool,
+    expect: Option<bool>,
+) -> ApiResult<Response> {
+    let granted = space_for(app, &caller.p, name, Role::Collaborator, Needed::Deploy).await?;
     let change = app
         .deployer
-        .delete_secret(
-            granted.space.id,
-            caller.user_id(),
-            &secret,
-            query.force.unwrap_or(false),
-        )
+        .delete_secret_expecting(granted.space.id, caller.user_id(), secret, force, expect)
         .await?;
-    Ok(accepted(&change_out(&app, change, &granted.space.name)))
+    Ok(accepted(&change_out(app, change, &granted.space.name)))
 }
 
 /// `PUT /spaces/{name}/secrets`: several secrets as one change (stage 3b).
