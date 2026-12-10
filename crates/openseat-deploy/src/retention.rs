@@ -22,6 +22,20 @@ use std::time::{Duration, SystemTime};
 /// bundle that is not used does not change it (C145).
 const OLD_TREE_GRACE: Duration = Duration::from_secs(24 * 3600);
 
+/// What this node holds: the trees its specs and its instances name, and
+/// the environments of instances whose tree is not known.
+#[derive(Default)]
+struct Held {
+    trees: HashSet<String>,
+    environments: HashSet<openseat_types::id::EnvironmentId>,
+}
+
+impl Held {
+    fn holds(&self, old: &openseat_store::model::OldTree) -> bool {
+        self.trees.contains(&old.name) || self.environments.contains(&old.environment_id)
+    }
+}
+
 /// What a deletion did (C126(5), C131(7)): the space is gone; `waiting`
 /// things of it could not be removed yet. `message` says, for an
 /// administrator, which and why, and that `openseat admin status` names
@@ -509,19 +523,39 @@ impl<S: Store + 'static> Deployer<S> {
         let inner = &self.inner;
         let cutoff = now.saturating_sub(millis(OLD_TREE_GRACE));
         let mut removed = 0;
-        let mut running = None;
         for old in inner.store.removable_old_trees(cutoff).await? {
-            if running.is_none() {
-                running = Some(self.environments_of_live_instances().await?);
-            }
-            if running
-                .as_ref()
-                .is_some_and(|held| held.contains(&old.environment_id))
-            {
+            if self.trees_held_here().await?.holds(&old) {
                 continue;
             }
-            if let Err(e) = inner.backends.remove_environment(&old.name, None).await {
-                tracing::warn!(tree = %old.name, code = %e.code, "not removed: {}", e.message);
+            // Asked again under the lock of the key, right before the
+            // removal: a spec given between the first look and the removal
+            // that names the tree stops it (C147(2)).
+            let taken = Arc::new(AtomicBool::new(false));
+            let check = {
+                let (deployer, old, taken) = (self.clone(), old.clone(), Arc::clone(&taken));
+                ReplaceCheck::new(move || {
+                    let (deployer, old, taken) =
+                        (deployer.clone(), old.clone(), Arc::clone(&taken));
+                    Box::pin(async move {
+                        if deployer.trees_held_here().await?.holds(&old) {
+                            taken.store(true, Ordering::SeqCst);
+                            return Err(Error::new(
+                                ErrorCode::ConflictRevision,
+                                "a spec or an instance holds the old tree",
+                            ));
+                        }
+                        Ok(())
+                    })
+                })
+            };
+            if let Err(e) = inner
+                .backends
+                .remove_environment(&old.name, Some(check))
+                .await
+            {
+                if !taken.load(Ordering::SeqCst) {
+                    tracing::warn!(tree = %old.name, code = %e.code, "not removed: {}", e.message);
+                }
                 continue;
             }
             inner.store.forget_old_tree(&old.name).await?;
@@ -530,31 +564,68 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(removed)
     }
 
-    /// The environments whose version a live instance of this node runs.
-    async fn environments_of_live_instances(
-        &self,
-    ) -> Result<std::collections::HashSet<openseat_types::id::EnvironmentId>> {
+    /// Gives the spec anew to each space of this node whose spec names a
+    /// tree of the environment `id` other than `tree`: a rebuild replaced
+    /// the tree, and what a space holds must not be the old one (C147(2)).
+    pub(crate) async fn respec_users_of(&self, id: openseat_types::id::EnvironmentId, tree: &str) {
         let inner = &self.inner;
-        let mut versions = std::collections::HashSet::new();
         for space in inner.dispatcher.spaces() {
             let Some(status) = inner.dispatcher.status(space) else {
                 continue;
             };
+            let (Some(version), Some(named)) = (status.version_id, status.environment_tree) else {
+                continue;
+            };
+            if named == tree {
+                continue;
+            }
+            let uses = matches!(
+                inner.store.version(version).await,
+                Ok(Some(version)) if version.environment_id == Some(id)
+            );
+            if uses {
+                self.respec(space).await;
+            }
+        }
+    }
+
+    /// The trees this node holds, and the environments of the instances
+    /// whose tree is not known. A tree is held by every spec the
+    /// dispatcher has that names it and by every instance that lives and
+    /// runs from it, in every mode (C147(2)); an adopted instance of a
+    /// spec the space no longer wants names none, so it holds every old
+    /// tree of its version's environment.
+    async fn trees_held_here(&self) -> Result<Held> {
+        let inner = &self.inner;
+        let mut held = Held::default();
+        let mut unknown = std::collections::HashSet::new();
+        for space in inner.dispatcher.spaces() {
+            let Some(status) = inner.dispatcher.status(space) else {
+                continue;
+            };
+            held.trees.extend(status.environment_tree);
             for instance in status.instances {
-                if !instance.state.is_terminal() {
-                    versions.insert(instance.version_id);
+                if instance.state.is_terminal() {
+                    continue;
+                }
+                match instance.environment_tree {
+                    Some(tree) => {
+                        held.trees.insert(tree);
+                    }
+                    None => {
+                        unknown.insert(instance.version_id);
+                    }
                 }
             }
         }
-        let mut held = std::collections::HashSet::new();
-        for version in versions {
+        for version in unknown {
             if let Some(environment) = inner
                 .store
                 .version(version)
                 .await?
                 .and_then(|version| version.environment_id)
             {
-                held.insert(environment);
+                held.environments.insert(environment);
             }
         }
         Ok(held)

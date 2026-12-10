@@ -6,7 +6,7 @@ mod common;
 
 use common::*;
 use openseat_deploy::DeployConfig;
-use openseat_dispatch::InstanceState;
+use openseat_dispatch::{Gate, InstanceState, WantedSpec};
 use openseat_exec::EnvKind;
 use openseat_exec::env::{EnvRecord, Platform, RECORD_FILE};
 use openseat_store::model::{
@@ -411,6 +411,7 @@ async fn one_rebuilt_for_two(
     String,
     openseat_store::model::Space,
     openseat_store::model::Space,
+    WantedSpec,
 ) {
     let (project_a, project_b) = (project("a", ""), project("b", ""));
     let files_a = fastapi_files(&project_a, MAIN_PY);
@@ -427,25 +428,58 @@ async fn one_rebuilt_for_two(
     let old = hub.tree(&row).await;
     let dir = built_for_another_platform(hub, &old);
     assert_eq!(hub.instances(b.id, InstanceState::Ready).len(), 1);
-    // The first is deployed again: a new tree, beside the old one.
+    // The spec of the second space as it is before the rebuild: it names
+    // the old tree.
+    let old_spec = hub.deployer.wanted_spec(b.id).await.unwrap().unwrap();
+    assert_eq!(old_spec.environment_tree.as_deref(), Some(old.as_str()));
+    // The first is deployed again: a new tree, beside the old one. The
+    // spaces that use the environment are given their spec anew (C147(2)),
+    // so the second goes on from the new tree.
     hub.deploy(a.id, &files_a).await;
     let new = hub.tree(&row).await;
     assert_ne!(new, old, "a new tree");
     assert!(dir.join(RECORD_FILE).exists(), "the old tree is left");
-    (dir, new, a, b)
+    let new_path = hub.layout.environment(&new);
+    hub.until("the second space on the new tree", || async {
+        let status = hub.dispatcher.status(b.id).unwrap();
+        status.environment_tree.as_deref() == Some(new.as_str())
+            && hub.instances(b.id, InstanceState::Ready).len() == 1
+            && hub
+                .instances(b.id, InstanceState::Ready)
+                .iter()
+                .all(|i| hub.spec_of(i).env_path == new_path)
+            && status
+                .instances
+                .iter()
+                .all(|i| i.state.is_terminal() || i.state == InstanceState::Ready)
+    })
+    .await;
+    (dir, new, a, b, old_spec)
 }
 
 /// [C145(2)] An old tree is held by what runs from it, whatever the
 /// database holds. On a Hub that keeps no placement entries (SQLite, and
-/// a Hub without a placement), a space that shares a rebuilt environment
-/// and was not deployed again goes on from the old tree: the retention
-/// pass keeps the tree past the day while its instance runs, and removes
-/// it after the instance has ended.
+/// a Hub without a placement), a space that runs from the old tree (it was
+/// given its spec before the rebuild) holds it: the retention pass keeps
+/// the tree past the day while its instance runs, and removes it after
+/// the space was given its spec anew and the instance has ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_old_tree_stays_while_an_instance_of_a_space_that_was_not_deployed_again_runs() {
     let hub = Hub::new().await;
-    let (old, new, a, b) = one_rebuilt_for_two(&hub).await;
-    assert_eq!(hub.instances(b.id, InstanceState::Ready).len(), 1);
+    let (old, new, a, b, old_spec) = one_rebuilt_for_two(&hub).await;
+    let old_path = old.clone();
+    // The second space runs from the old tree.
+    hub.dispatcher
+        .set_spec(b.id, old_spec, Gate::Force)
+        .wait()
+        .await
+        .unwrap();
+    hub.until("an instance of `b` on the old tree", || async {
+        hub.instances(b.id, InstanceState::Ready)
+            .iter()
+            .any(|i| hub.spec_of(i).env_path == old_path)
+    })
+    .await;
 
     // Two days on: the old tree is past its day, and `b` runs from it.
     for days in [2, 5] {
@@ -453,17 +487,21 @@ async fn an_old_tree_stays_while_an_instance_of_a_space_that_was_not_deployed_ag
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert!(old.join(RECORD_FILE).exists(), "kept at day {days}");
     }
-    // The instances end (an instance holds every old tree of the
-    // environment of its version). The pass after removes the tree, and
-    // not the one the row records.
-    hub.dispatcher.remove_space(b.id).await;
-    hub.dispatcher.remove_space(a.id).await;
+    // The space is given its spec anew: its instance goes on the new tree
+    // and the one on the old tree ends. The pass after removes the old
+    // tree, and not the one the row records.
+    hub.deployer.respec(b.id).await;
+    hub.until("`b` on the new tree only", || async {
+        let status = hub.dispatcher.status(b.id).unwrap();
+        status.environment_tree.as_deref() == Some(new.as_str())
+            && status.instances.iter().all(|i| {
+                i.state.is_terminal() || i.environment_tree.as_deref() == Some(new.as_str())
+            })
+    })
+    .await;
     let report = hub.deployer.run_once(hub.now() + 5 * DAY).await;
     assert!(report.errors.is_empty(), "{:?}", report.errors);
-    assert!(
-        !old.exists(),
-        "the old tree goes after the instance has ended"
-    );
+    assert!(!old.exists(), "the old tree goes after the respec");
     assert!(
         hub.store
             .removable_old_trees(hub.now() + 9 * DAY)
@@ -473,17 +511,75 @@ async fn an_old_tree_stays_while_an_instance_of_a_space_that_was_not_deployed_ag
         "it is forgotten once removed"
     );
     assert!(hub.store.recorded_trees().await.unwrap().contains(&new));
+    drop(a);
 }
 
-/// [5.2b2] A rebuild while instances run from the tree: new instances run
-/// from the new tree, and the old tree is there until the last entry from
-/// before has gone and a day has passed, and gone at the pass after. The
-/// entries are those of another node, so this runs on PostgreSQL.
+/// [C147(2)] A space with no instance, which is the default (a minimum of
+/// 0), holds the tree its spec names. Its next start works from that tree;
+/// once the space is given its spec anew, the old tree goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_space_holds_the_tree_its_spec_names_and_its_next_start_works() {
+    let hub = Hub::new().await;
+    let (old, new, a, b, old_spec) = one_rebuilt_for_two(&hub).await;
+    let old_path = old.clone();
+    // `b` is idle, with the spec that names the old tree.
+    for instance in hub.instances(b.id, InstanceState::Ready) {
+        hub.dispatcher.stop_instance(b.id, &instance).unwrap();
+    }
+    hub.until("no instance of `b`", || async {
+        let status = hub.dispatcher.status(b.id).unwrap();
+        status.instances.iter().all(|i| i.state.is_terminal())
+    })
+    .await;
+    hub.dispatcher
+        .set_spec(b.id, old_spec, Gate::ReadyFirst)
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(
+        hub.dispatcher
+            .status(b.id)
+            .unwrap()
+            .environment_tree
+            .as_deref(),
+        Some(old.file_name().unwrap().to_str().unwrap())
+    );
+    assert!(hub.instances(b.id, InstanceState::Ready).is_empty());
+
+    // Past the day, twice: nothing runs from the old tree, and its spec
+    // still names it.
+    for days in [2, 6] {
+        let report = hub.deployer.run_once(hub.now() + days * DAY).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(old.join(RECORD_FILE).exists(), "kept at day {days}");
+    }
+    // The next start works, from the tree that was kept.
+    hub.served_by(b.id).await;
+    let ready = hub.instances(b.id, InstanceState::Ready);
+    assert_eq!(ready.len(), 1);
+    assert_eq!(hub.spec_of(&ready[0]).env_path, old_path);
+
+    // The space is given its spec anew: the old tree is let go.
+    hub.deployer.respec(b.id).await;
+    hub.until("`b` on the new tree only", || async {
+        let status = hub.dispatcher.status(b.id).unwrap();
+        status.environment_tree.as_deref() == Some(new.as_str())
+            && status.instances.iter().all(|i| {
+                i.state.is_terminal() || i.environment_tree.as_deref() == Some(new.as_str())
+            })
+    })
+    .await;
+    let report = hub.deployer.run_once(hub.now() + 6 * DAY).await;
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(!old.exists(), "the old tree goes once nothing names it");
+    drop(a);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn new_instances_run_from_the_new_tree_and_the_old_tree_goes_with_its_last_entry() {
     let hub = Hub::new().await;
     // The new tree, on either database: a space that starts again runs from it.
-    let (old, new, a, b) = one_rebuilt_for_two(&hub).await;
+    let (old, new, a, b, _) = one_rebuilt_for_two(&hub).await;
     // The node asks for the spec of `b` again, as it does when its entries
     // are stale: the instance that replaces the old one runs from the new
     // tree.

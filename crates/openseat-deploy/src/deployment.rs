@@ -103,7 +103,7 @@ impl<S: Store + 'static> Drop for ClaimHeld<S> {
             let _ = deployer
                 .inner
                 .store
-                .release_environment_claim(environment, number, &member, state, now)
+                .release_environment_claim(environment, number, &member, &member, state, now)
                 .await;
         });
     }
@@ -2295,6 +2295,26 @@ impl<S: Store + 'static> Deployer<S> {
                 }
             }
         };
+        // Made right after the claim, before anything else can fail: the
+        // claim is let go also when this future is dropped, as a
+        // cancelled deployment's is.
+        let held = match &claimed {
+            Claimed::Build {
+                number, was_ready, ..
+            } => Some(ClaimHeld {
+                deployer: self.clone(),
+                environment: row.id,
+                number: *number,
+                member: node.clone(),
+                state: if *was_ready {
+                    EnvironmentState::Ready
+                } else {
+                    EnvironmentState::Failed
+                },
+                armed: std::sync::atomic::AtomicBool::new(true),
+            }),
+            Claimed::Reuse(_) => None,
+        };
         if let Claimed::Build { was_ready, .. } = &claimed
             && !was_ready
         {
@@ -2316,25 +2336,6 @@ impl<S: Store + 'static> Deployer<S> {
         if matches!(claimed, Claimed::Reuse(_)) {
             spec.taking_up = Some(self.taking_up(&row));
         }
-        // The claim is let go also when this future is dropped, as a
-        // cancelled deployment's is.
-        let held = match &claimed {
-            Claimed::Build {
-                number, was_ready, ..
-            } => Some(ClaimHeld {
-                deployer: self.clone(),
-                environment: row.id,
-                number: *number,
-                member: node.clone(),
-                state: if *was_ready {
-                    EnvironmentState::Ready
-                } else {
-                    EnvironmentState::Failed
-                },
-                armed: std::sync::atomic::AtomicBool::new(true),
-            }),
-            Claimed::Reuse(_) => None,
-        };
         let built = match &planned.moving {
             Some(ends) => {
                 inner
@@ -2348,9 +2349,6 @@ impl<S: Store + 'static> Deployer<S> {
         // Let go of the claim when the build did not finish: the row is
         // `ready` again where it had a tree, else `failed`.
         let let_go = async |this: &Self| {
-            if let Some(held) = &held {
-                held.disarm();
-            }
             if let Claimed::Build {
                 number, was_ready, ..
             } = &claimed
@@ -2362,8 +2360,13 @@ impl<S: Store + 'static> Deployer<S> {
                 };
                 let _ = inner
                     .store
-                    .release_environment_claim(row.id, *number, &node, state, this.now())
+                    .release_environment_claim(row.id, *number, &node, &node, state, this.now())
                     .await;
+            }
+            // Only after the release was awaited: a future dropped while
+            // it ran still lets the claim go.
+            if let Some(held) = &held {
+                held.disarm();
             }
         };
         // The space may have been deleted while its environment was built:
@@ -2458,7 +2461,14 @@ impl<S: Store + 'static> Deployer<S> {
                     held.disarm();
                 }
                 match finished {
-                    Ok(_) => {}
+                    Ok(_) => {
+                        // The spaces of this node that use the environment
+                        // are given their spec anew, so that none names the
+                        // tree that is old now, and instances start from
+                        // the new one. Another node does it by the number
+                        // the store raised (C147(2)).
+                        self.respec_users_of(row.id, &tree).await;
+                    }
                     // The claim is not this member's any more: the member
                     // was declared gone and cleaned (a member that was
                     // declared gone is refused by the fence earlier, so
@@ -3917,6 +3927,7 @@ impl<S: Store + 'static> Deployer<S> {
     async fn release_earlier_builds(&self, earlier: &Earlier) -> Result<usize> {
         let inner = &self.inner;
         let mut released = 0;
+        let me = NodeId(self.node_id());
         for (id, by, number) in inner.store.held_builds().await? {
             if !earlier.takes(by.as_str()) {
                 continue;
@@ -3937,7 +3948,7 @@ impl<S: Store + 'static> Deployer<S> {
             };
             if inner
                 .store
-                .release_environment_claim(id, number, &by, state, self.now())
+                .release_environment_claim(id, number, &by, &me, state, self.now())
                 .await?
             {
                 let tree = openseat_types::paths::tree_name(&row.key, Some(number));
@@ -4069,6 +4080,23 @@ impl<S: Store + 'static> Deployer<S> {
         // The builds that members of this start's work were making are not
         // being made (C97).
         report.environments += self.release_earlier_builds(&earlier).await?;
+        // What a build in place of an earlier release left under a bare
+        // name (no claim number), once: no member builds under such a name
+        // any more, so it is no other member's build, also on a shared
+        // directory. A tree with a claim number is never touched here
+        // (C147(4)).
+        for (backend, failed) in inner.backends.heal_bare_environments().await {
+            // A heal skipped because the Hub may not work leaves it to
+            // the next start (C59(3)).
+            let failed = failed?;
+            for (key, e) in failed {
+                tracing::warn!(
+                    backend = %backend,
+                    environment = %key,
+                    "what a build of an earlier release left could not be put right: {e}"
+                );
+            }
+        }
         if !earlier.others.is_empty() {
             // Build directories of deployments that no living member
             // drives: this node's own cut-off builds among them.
@@ -4259,6 +4287,7 @@ impl<S: Store + 'static> Deployer<S> {
             .map(|(member, _)| member.name.clone());
         let mut earlier = Earlier {
             one_member: self.inner.config.one_member,
+            me: me.to_owned(),
             ..Earlier::default()
         };
         for (member, _) in members {
@@ -4268,7 +4297,10 @@ impl<S: Store + 'static> Deployer<S> {
             }
             if !member.state.is_ended() {
                 earlier.others.insert(id);
-            } else if name.as_ref().is_some_and(|name| *name != member.name) {
+                continue;
+            }
+            earlier.ended.insert(id.clone());
+            if name.as_ref().is_some_and(|name| *name != member.name) {
                 earlier.of_other_nodes.insert(id);
             }
         }
@@ -4636,14 +4668,24 @@ pub(crate) struct Earlier {
     pub others: std::collections::HashSet<String>,
     /// The ended members of other names than this node's.
     pub of_other_nodes: std::collections::HashSet<String>,
+    /// The members the snapshot showed ended, other than this process's
+    /// own. A member that joined after the snapshot is in none of the
+    /// sets, and its work is never taken (C147(3)).
+    pub ended: std::collections::HashSet<String>,
+    /// This process's own member: its work is this start's.
+    pub me: String,
 }
 
 impl Earlier {
-    /// Whether work stored with the member `node` is this start's: never
-    /// that of a member that is not ended, and among several nodes never
-    /// that of an ended member of another name.
+    /// Whether work stored with the member `node` is this start's: only
+    /// that of this process's own member and of the members seen ended in
+    /// the snapshot; never that of a member that is not ended or that
+    /// joined later, and among several nodes never that of an ended
+    /// member of another name.
     pub fn takes(&self, node: &str) -> bool {
-        !self.others.contains(node) && (self.one_member || !self.of_other_nodes.contains(node))
+        (node == self.me || self.ended.contains(node))
+            && !self.others.contains(node)
+            && (self.one_member || !self.of_other_nodes.contains(node))
     }
 }
 
@@ -4681,5 +4723,34 @@ impl Drop for Locking<'_> {
         if let Some(id) = self.id.take() {
             locked(self.set).remove(&id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Earlier;
+
+    /// A start takes over the work of its own member and of the members its
+    /// snapshot showed ended, and of no other: a member that joined after
+    /// the snapshot, or that lives, is no one's to take over (C147(3)).
+    #[test]
+    fn a_start_takes_over_only_the_members_it_saw_ended() {
+        let mut earlier = Earlier {
+            me: "now".into(),
+            ..Earlier::default()
+        };
+        earlier.ended.insert("old".into());
+        earlier.others.insert("living".into());
+        assert!(earlier.takes("now"));
+        assert!(earlier.takes("old"));
+        assert!(!earlier.takes("living"));
+        assert!(!earlier.takes("joined-after-the-snapshot"));
+        // An ended member of another node's name is taken only where the
+        // build admits one member.
+        earlier.ended.insert("elsewhere".into());
+        earlier.of_other_nodes.insert("elsewhere".into());
+        assert!(!earlier.takes("elsewhere"));
+        earlier.one_member = true;
+        assert!(earlier.takes("elsewhere"));
     }
 }

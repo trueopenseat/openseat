@@ -1610,3 +1610,73 @@ async fn rebuilds_in_one_millisecond_are_each_given_their_own_deployment() {
     assert_eq!(second.spaces[0].deployment_id, Some(later), "{second:?}");
     assert_eq!(second.spaces[0].state, RebuildSpaceState::Succeeded);
 }
+
+/// A build in place that a stop of an earlier release cut off, under a
+/// key (a bare name, with no claim number) that is never deployed again,
+/// is put right once at the next start (C121(7), C147(4)): the earlier
+/// environment is back, and neither the note of the build nor what it wrote
+/// is left. A tree with a claim number, and its note, may be another
+/// member's build and are not touched by the start.
+#[tokio::test]
+async fn a_build_in_place_cut_off_by_a_stop_is_put_right_at_the_next_start() {
+    use openseat_exec::env::{EnvRecord, RECORD_FILE};
+    use openseat_store::repo::EnvironmentRepo;
+    let hub = Hub::new().await;
+    let space = deployed(&hub, "sales").await;
+    let environment_id = hub.active_version(space.id).await.environment_id.unwrap();
+    let key = hub
+        .store
+        .environment(environment_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .key;
+    let mut before = platform();
+    before.os_version = "0".into();
+    let record = EnvRecord {
+        key: key.clone(),
+        kind: openseat_exec::EnvKind::PythonUvLock,
+        platform: before,
+        interpreter: openseat_exec::Interpreter {
+            version: "3.12.0".into(),
+            path: "/usr/bin/python3".into(),
+        },
+        private_space_id: None,
+        built_at: 0,
+    };
+    let env = hub.layout.environment(&key);
+    std::fs::create_dir_all(&env).unwrap();
+    std::fs::write(env.join(RECORD_FILE), serde_json::to_vec(&record).unwrap()).unwrap();
+    // What the stop left: the earlier environment aside, the note of the
+    // build, and a half-written tree at the key's place.
+    let aside = env.with_file_name(format!(".replaced-{key}"));
+    let note = env.with_file_name(format!(".building-{key}"));
+    std::fs::rename(&env, &aside).unwrap();
+    std::fs::create_dir_all(env.join("lib")).unwrap();
+    std::fs::write(env.join("lib/half-written"), "junk").unwrap();
+    std::fs::write(&note, openseat_types::id::BuildId::new().to_string()).unwrap();
+    assert_eq!(hub.envs.record(&key), None);
+    // A build of a claimed tree of another key, beside it: a member's.
+    let other = "9".repeat(64);
+    let claimed = hub.layout.environment(&format!("{other}.7"));
+    let claimed_note = claimed.with_file_name(format!(".building-{other}.7"));
+    std::fs::create_dir_all(claimed.join("lib")).unwrap();
+    std::fs::write(
+        &claimed_note,
+        openseat_types::id::BuildId::new().to_string(),
+    )
+    .unwrap();
+
+    let next = Hub::on(hub.host.clone(), config());
+    next.deployer.recover().await.unwrap();
+    assert!(!note.exists(), "the note is gone");
+    assert!(!aside.exists(), "nothing is left beside it");
+    assert!(!env.join("lib/half-written").exists());
+    assert_eq!(next.envs.record(&key).unwrap().platform.os_version, "0");
+    assert_eq!(next.envs.platform_changed(&key), Some(true));
+    assert!(
+        claimed.join("lib").is_dir(),
+        "a claimed tree is not touched"
+    );
+    assert!(claimed_note.is_file(), "nor is its note");
+}

@@ -610,6 +610,7 @@ impl App {
             }),
             backend: DEFAULT.to_owned(),
             wanted: 0,
+            environment_tree: None,
         }
     }
 }

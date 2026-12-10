@@ -79,6 +79,10 @@ pub struct WantedSpec {
     /// 5, C99). A place among the nodes of a cluster is asked for with
     /// it; it restarts nothing. Zero where no places are asked for.
     pub wanted: i64,
+    /// The name of the tree of the environment the spec's instances run
+    /// from (`<key>.<claim>`). A tree is held by every spec that names it
+    /// (stage 5, C147(2)). `None` where the spec names none.
+    pub environment_tree: Option<String>,
 }
 
 impl fmt::Debug for WantedSpec {
@@ -415,6 +419,9 @@ pub struct InstanceStatus {
     pub spec_current: bool,
     /// The user the instance was started for (`identity = "start"`).
     pub user: Option<UserId>,
+    /// The tree the instance runs from, where its spec is known; `None`
+    /// for an adopted instance of a spec the space no longer wants.
+    pub environment_tree: Option<String>,
 }
 
 /// One space, as the API shows it.
@@ -424,6 +431,8 @@ pub struct SpaceStatus {
     pub state: SpaceState,
     pub spec_hash: Option<String>,
     pub version_id: Option<VersionId>,
+    /// The tree the space's spec names (`WantedSpec::environment_tree`).
+    pub environment_tree: Option<String>,
     /// Live instances first, then the most recent ones that have ended.
     pub instances: Vec<InstanceStatus>,
     pub slots_in_use: u32,
