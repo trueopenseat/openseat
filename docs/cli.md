@@ -862,6 +862,14 @@ Only one Hub may use a data directory at a time.
 
 Validate the configuration and test the host, without starting the server.
 
+Run it as the Hub's user (`openseat` in the package), for example
+`runuser -u openseat -- openseat-hub check --config /etc/openseat/hub.toml`.
+The helper authorises its callers by user id and answers only the Hub's
+user, so a probe made as root cannot be made. With a `systemd` backend,
+`check` run as root prints that and the command to use, and exits 1 without
+probing. A helper's refusal of any caller is reported with the helper's own
+reason, not as a fault of protocol versions.
+
 It prints the warnings, the addresses of the Hub and of spaces, the
 listener (with any listed certificate of `content.certificates` that cannot
 be used, and the names custom domains are served for), each interpreter and uv as found or not, each tool of

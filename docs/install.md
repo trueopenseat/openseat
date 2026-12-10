@@ -642,8 +642,14 @@ its attempts. It is not a protection seen to fail. Fix what the line
 names and run `check` again. A deployment that requires a protection the probe
 did not see hold is refused with `isolation.protection_missing`.
 
-Run as root, `check` reports `NOT PROBED`: the helper refuses every caller
-but `openseat`.
+Do not run `check` as root. The helper answers only the Hub's user and
+refuses every other caller, so a probe made as root decides nothing. With a
+`systemd` backend `check` run as root therefore stops at once, says so, and
+prints the command to use. From root's shell, run it as the Hub's user:
+
+```bash
+runuser -u openseat -- openseat-hub check --config /etc/openseat/hub.toml
+```
 
 ### 4. Create the administrator
 
