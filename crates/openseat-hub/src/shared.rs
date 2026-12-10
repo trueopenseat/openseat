@@ -106,7 +106,12 @@ pub const LAYER_VARIABLE: &str = "OPENSEAT_TEST_STORAGE_LAYER";
 /// *   `refuse_chown`: a change of owner is refused, as on a storage that
 ///     squashes root;
 /// *   `no_noreplace`: the no-replace rename answers "invalid" (for the
-///     second round of the piece).
+///     second round of the piece);
+/// *   `data_dir_as=PATH`: the path that the likeness of the nodes (§6)
+///     takes the data directory to be at. Only that item uses it; every
+///     call on the directory still goes to the node's real directory.
+///     It lets a test put a copy of the directory where the cluster's
+///     paths are equal, as on two hosts.
 #[derive(Clone, Debug, Default)]
 pub struct Layer {
     #[cfg(feature = "cluster-preview")]
@@ -184,6 +189,23 @@ impl Layer {
     /// Whether a change of owner is refused.
     pub fn refuses_chown(&self) -> bool {
         self.says("refuse_chown")
+    }
+
+    /// The path that the fingerprint of `data_dir` is made from, when the
+    /// layer names one. Always `None` in a build without the feature.
+    pub fn data_dir_as(&self) -> Option<std::path::PathBuf> {
+        #[cfg(feature = "cluster-preview")]
+        {
+            self.words()
+                .iter()
+                .find_map(|word| word.strip_prefix("data_dir_as="))
+                .filter(|path| !path.is_empty())
+                .map(std::path::PathBuf::from)
+        }
+        #[cfg(not(feature = "cluster-preview"))]
+        {
+            None
+        }
     }
 
     /// Whether the no-replace rename answers "invalid".
@@ -2639,6 +2661,27 @@ mod tests {
         std::fs::write(&control, "no_noreplace\n").unwrap();
         assert!(!layer.refuses_chown() && layer.lacks_noreplace());
         assert_eq!(layer_trial(&Layer::none()), None);
+    }
+
+    /// The word `data_dir_as=` names the path of the likeness; without
+    /// the layer, or without the word, there is none.
+    #[cfg(feature = "cluster-preview")]
+    #[test]
+    fn the_stand_in_may_name_the_path_the_likeness_uses() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = dir.path().join("layer");
+        let layer = Layer::at(&control);
+        assert_eq!(layer.data_dir_as(), None);
+        std::fs::write(&control, "refuse_chown\ndata_dir_as=/srv/data\n").unwrap();
+        assert_eq!(layer.data_dir_as(), Some("/srv/data".into()));
+        assert_eq!(Layer::none().data_dir_as(), None);
+    }
+
+    /// A build without the feature has no layer: no word is read.
+    #[cfg(not(feature = "cluster-preview"))]
+    #[test]
+    fn a_build_without_the_feature_ignores_the_path_word() {
+        assert_eq!(Layer::from_env().data_dir_as(), None);
     }
 
     /// What the helper answers to the trial, and what a node makes of
