@@ -561,21 +561,18 @@ fn a_node_that_differs_from_the_cluster_stays_joining_and_the_difference_is_show
     // item of a `systemd` or a `podman` backend, and the unit tests in
     // `src/likeness.rs` show it.
 
-    // Another data directory: the environments hold absolute paths.
-    let config = config_with(
-        &cluster,
-        1,
-        "n1-data",
-        CLUSTER,
-        &[(
-            &format!("data_dir = \"{}\"", cluster.data_dir().display()),
-            &format!(
-                "data_dir = \"{}\"",
-                cluster.dir().join("data-other").display()
-            ),
-        )],
-    );
+    // Another data directory path: the environments hold absolute
+    // paths. The node's own checks of its directory come first (C146),
+    // so the node is on the cluster's real directory and the stand-in
+    // layer says that it is mounted at another path, as a shared
+    // directory may be on another host.
+    let config = config_with(&cluster, 1, "n1-data", CLUSTER, &[]);
+    cluster.node(1).storage_layer(&[&format!(
+        "data_dir_as={}",
+        cluster.dir().join("data-other").display()
+    )]);
     let log = refused_at_start(&cluster, 1, &config);
+    cluster.node(1).storage_layer(&[]);
     assert!(log.contains("node.mismatch"), "{log}");
     assert!(log.contains("data_dir"), "{log}");
     assert_eq!(state_of_name(&cluster, "n1-data"), "joining");
@@ -586,6 +583,12 @@ fn a_node_that_differs_from_the_cluster_stays_joining_and_the_difference_is_show
         &cluster.data_dir(),
         "nfs4",
         "rw,vers=4.2,hard,proto=tcp,timeo=600,retrans=2,sec=sys,local_lock=none",
+    );
+    // The runtime directory is on the machine's own file system, as on a
+    // node of a real cluster; the node's own checks come first (C146).
+    let line = format!(
+        "{line}{}",
+        cluster::Node::mount_line(&cluster.data_dir().join("run"), "tmpfs", "rw")
     );
     cluster.node(1).mount_table(&line);
     let config = config_with(&cluster, 1, "n1-nfs", CLUSTER, &[]);

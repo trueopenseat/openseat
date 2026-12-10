@@ -384,7 +384,8 @@ be equal:
     `build_uids` of a `podman` backend);
 *   the kind of the shared file system and, for NFS, its major version.
 
-A node that differs in one of them stays `joining` and is refused with
+A joining node runs the checks of its own data directory first (see
+below) and is compared with the cluster after them. A node that differs in one of them stays `joining` and is refused with
 [`node.mismatch`](./troubleshooting.md#nodemismatch), which names the
 items. A node that rejoins is compared again. These are only shown:
 the interpreters, the tools, the mount's options, the images of the
