@@ -9,8 +9,9 @@ use openseat_dispatch::InstanceState;
 use openseat_store::model::Version;
 use openseat_store::repo::EnvironmentRepo;
 
-/// The directory of the version's environment. The fake backend of these
-/// tests builds none: a test makes it, as a real build leaves one behind.
+/// The directory of the tree the version's environment serves, named by its
+/// claim (C97). The fake backend of these tests builds none: a test makes
+/// it, as a real build leaves one behind.
 async fn environment_dir(hub: &Hub, version: &Version) -> std::path::PathBuf {
     let id = version
         .environment_id
@@ -21,7 +22,7 @@ async fn environment_dir(hub: &Hub, version: &Version) -> std::path::PathBuf {
         .await
         .unwrap()
         .expect("the environment's row");
-    hub.layout.environment(&environment.key)
+    hub.layout.environment(&hub.tree(&environment).await)
 }
 
 fn unavailable_events(hub: &Hub) -> usize {
