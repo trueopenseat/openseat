@@ -343,6 +343,14 @@ impl Backend for Scripted {
     async fn stop_run(&self, run: &RunRef, grace: Duration) -> Result<()> {
         Backend::stop_run(&self.fake, run, grace).await
     }
+    async fn move_run_deadline(
+        &self,
+        run: &RunRef,
+        deadline: Duration,
+        grace: Duration,
+    ) -> Result<openseat_exec::backend::DeadlineSet> {
+        Backend::move_run_deadline(&self.fake, run, deadline, grace).await
+    }
     async fn finish_run(&self, run: &RunRef, keep_output: bool) -> Result<RunFinished> {
         Backend::finish_run(&self.fake, run, keep_output).await
     }

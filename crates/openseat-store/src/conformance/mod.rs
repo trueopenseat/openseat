@@ -136,6 +136,11 @@ where
     boxed(schedules::the_row_follows_the_settings, &open().await).await;
     boxed(runs::a_request_passes_the_gate, &open().await).await;
     boxed(runs::a_waiting_run_is_taken_once, &open().await).await;
+    boxed(
+        runs::a_run_s_deadline_is_recorded_by_its_holder_only,
+        &open().await,
+    )
+    .await;
     boxed(runs::a_run_is_ended_by_its_holder_only, &open().await).await;
     boxed(runs::a_run_is_changed_by_its_holder_only, &open().await).await;
     boxed(runs::a_living_member_s_run_is_not_moved, &open().await).await;

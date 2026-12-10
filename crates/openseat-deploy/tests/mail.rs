@@ -1520,6 +1520,21 @@ impl openseat_deploy::janitor::MemberView for JanitorOf {
 /// row can be removed although a waiting run still names it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_janitor_loses_the_runs_a_gone_member_left_after_both_waits() {
+    the_janitor_loses_the_run_a_gone_member_left(false).await;
+}
+
+/// The same, for a run that has a moving deadline (C79, C101): the wait is
+/// longer than the grace, so the run was stopped by its deadline. It is
+/// lost with the detail `deadline` and, as it certainly does not go any
+/// more, tried again under the job's `retries`; the retry is stored with
+/// the end and there is no mail of a failure for a run that is tried
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_janitor_loses_the_run_of_a_gone_member_that_has_a_deadline_as_one_to_try_again() {
+    the_janitor_loses_the_run_a_gone_member_left(true).await;
+}
+
+async fn the_janitor_loses_the_run_a_gone_member_left(deadline: bool) {
     use openseat_deploy::janitor::{self, Janitor, MemberView, Times};
     use openseat_store::model::NodeId;
     use openseat_store::repo::MemberRepo;
@@ -1590,6 +1605,12 @@ async fn the_janitor_loses_the_runs_a_gone_member_left_after_both_waits() {
     })
     .await;
     let (left, taken_back) = (going[0].id, going[1].id);
+    if deadline {
+        hub.on_the_database(&format!(
+            "UPDATE runs SET has_deadline = true WHERE id = '{left}'"
+        ))
+        .await;
+    }
     // The member stops: it starts nothing more and writes no end.
     starts.store(false, Ordering::SeqCst);
     silent.deployer.release_runs();
@@ -1697,14 +1718,24 @@ async fn the_janitor_loses_the_runs_a_gone_member_left_after_both_waits() {
     assert!(row.finished_at.is_some());
     let event = hub.events.last("run.lost").expect("the event run.lost");
     assert_eq!(event.detail["run"], left.to_string());
-    assert_eq!(event.detail["detail"], "may_still_run");
-    // Not started again by itself, whatever `retries` says.
     let runs = hub.store.list_runs(spaces[0].id, None, 10).await.unwrap();
-    assert_eq!(runs.len(), 1, "no retry is stored: {runs:?}");
-    // The mail of a failure is queued with the end.
-    let rows = outbox(hub, left).await;
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].entry, "owner");
+    if deadline {
+        assert_eq!(event.detail["detail"], "deadline");
+        assert_eq!(runs.len(), 2, "the retry is stored: {runs:?}");
+        assert!(
+            runs.iter().any(|run| run.retry_of == Some(left)),
+            "{runs:?}"
+        );
+        assert!(outbox(hub, left).await.is_empty());
+    } else {
+        assert_eq!(event.detail["detail"], "may_still_run");
+        // Not started again by itself, whatever `retries` says.
+        assert_eq!(runs.len(), 1, "no retry is stored: {runs:?}");
+        // The mail of a failure is queued with the end.
+        let rows = outbox(hub, left).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].entry, "owner");
+    }
     // The run that was taken back, and the one that waits.
     let row = hub.deployer.run(taken_back).await.unwrap();
     assert_eq!(row.state, RunState::Running, "{row:?}");

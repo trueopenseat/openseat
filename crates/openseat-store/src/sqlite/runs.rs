@@ -568,6 +568,21 @@ impl RunRepo for SqliteStore {
             .ok_or(StoreError::NotFound)
     }
 
+    async fn set_run_deadline(&self, run: RunId, node: &NodeId, has: bool) -> StoreResult<bool> {
+        let found = execute(
+            sqlx::query(
+                "UPDATE runs SET has_deadline = ?3
+                 WHERE id = ?1 AND node_id = ?2 AND state = 'running'",
+            )
+            .bind(run.to_string())
+            .bind(node.as_str())
+            .bind(has),
+            &self.writer,
+        )
+        .await?;
+        Ok(found == 1)
+    }
+
     async fn move_run(&self, run: RunId, from: &NodeId, to: &NodeId) -> StoreResult<bool> {
         let moved = execute(
             sqlx::query(

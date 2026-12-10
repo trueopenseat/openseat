@@ -5064,3 +5064,341 @@ async fn admin_status_says_only_the_store_s_own_words_of_a_run_it_cannot_read() 
     assert!(!said.contains("`run`"), "{said}");
     assert!(!said.contains("the answer was lost"), "{said}");
 }
+
+/// A hub on PostgreSQL with a moving deadline whose backend says that it
+/// stops a run at one, and a run of a job that hangs, ready to be asked for.
+async fn deadline_hub(grace: Duration) -> (Hub, Space) {
+    use openseat_exec::backend::Backend;
+    let hub = Hub::new().await;
+    let mut caps = Backend::capabilities(&hub.fake);
+    caps.moving_deadline = true;
+    hub.fake.set_capabilities(caps);
+    hub.deployer
+        .set_deadline_source(std::sync::Arc::new(|| Duration::from_secs(1_000)), grace);
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "");
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one")]));
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    (hub, space)
+}
+
+fn deadline_calls(hub: &Hub, run: RunId) -> Vec<(Duration, Duration)> {
+    hub.fake
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            Call::MoveDeadline {
+                run: of,
+                deadline,
+                grace,
+            } if of == run => Some((deadline, grace)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// [C79, C91, C141(1)] On a Hub with a moving deadline, a run on a backend
+/// that stops at one is given a deadline as soon as its unit starts, on
+/// the boot clock, from the last heartbeat that was sent plus the grace;
+/// and its row says that it has one once that is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_has_a_deadline_from_its_start_where_the_backend_stops_at_one() {
+    let (hub, space) = deadline_hub(Duration::from_secs(120)).await;
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    hub.until("the row to say that the run has a deadline", || async {
+        hub.deployer.run(going.id).await.unwrap().has_deadline
+    })
+    .await;
+    assert_eq!(
+        deadline_calls(&hub, going.id),
+        vec![(Duration::from_secs(1_120), Duration::from_secs(120))]
+    );
+}
+
+/// [C141(1)] A run is not recorded as having a deadline before a timer is
+/// armed for it: while the backend has not answered the first arming, the
+/// row says that the run has none, so that the janitor does not take the
+/// flag for proof that the run was stopped when a Hub that died there
+/// leaves it going. The row says it once the backend has answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_is_not_recorded_as_having_a_deadline_before_its_first_arming_is_answered() {
+    let (hub, space) = deadline_hub(Duration::from_secs(120)).await;
+    hub.fake.hold_deadlines(true);
+    let going = request(&hub, space.id).await;
+    hub.until("the first arming to be asked", || async {
+        !deadline_calls(&hub, going.id).is_empty()
+    })
+    .await;
+    let run = hub.deployer.run(going.id).await.unwrap();
+    assert_eq!(run.state, RunState::Running, "{run:?}");
+    for _ in 0..20 {
+        tick(&hub).await;
+    }
+    let stored = hub.deployer.run(going.id).await.unwrap();
+    assert!(
+        !run.has_deadline && !stored.has_deadline,
+        "the arming was not answered: {stored:?}"
+    );
+    hub.fake.hold_deadlines(false);
+    hub.until("the row to say that the run has a deadline", || async {
+        hub.deployer.run(going.id).await.unwrap().has_deadline
+    })
+    .await;
+}
+
+/// [C141(1)] A first arming that the backend refuses leaves the row saying
+/// that the run has none, and so the run is not tried again by itself if
+/// its node is gone (`may_still_run`). The loop that moves deadlines
+/// records it once it can arm.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_whose_first_arming_is_refused_is_recorded_as_having_none_until_one_is_armed() {
+    let (hub, space) = deadline_hub(Duration::from_secs(120)).await;
+    hub.fake.fail_deadlines(Some(Error::new(
+        ErrorCode::InstanceLost,
+        "scripted fault: the helper is not there",
+    )));
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    hub.until("the first arming to be tried", || async {
+        !deadline_calls(&hub, going.id).is_empty()
+    })
+    .await;
+    for _ in 0..20 {
+        tick(&hub).await;
+    }
+    assert!(!hub.deployer.run(going.id).await.unwrap().has_deadline);
+    // The next round arms, and then the row says so.
+    hub.fake.fail_deadlines(None);
+    let me = hub.deployer.run(going.id).await.unwrap().node_id;
+    hub.deployer
+        .extend_deadlines(&me, Duration::from_secs(2_000), Duration::from_secs(120))
+        .await
+        .unwrap();
+    assert!(hub.deployer.run(going.id).await.unwrap().has_deadline);
+}
+
+/// [C141(1)] A backend that has not said that it can arm (a helper of the
+/// release before) is given no deadline: none is asked for, the row says
+/// that the run has none, and a round of the loop leaves it so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_on_a_backend_that_did_not_say_it_can_arm_has_none_and_none_is_asked_for() {
+    use openseat_exec::backend::Backend;
+    let (hub, space) = deadline_hub(Duration::from_secs(120)).await;
+    let mut caps = Backend::capabilities(&hub.fake);
+    caps.moving_deadline = false;
+    hub.fake.set_capabilities(caps);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    let me = hub.deployer.run(going.id).await.unwrap().node_id;
+    let round = hub
+        .deployer
+        .extend_deadlines(&me, Duration::from_secs(2_000), Duration::from_secs(120))
+        .await
+        .unwrap();
+    assert_eq!(round, openseat_deploy::deadlines::Round::default());
+    for _ in 0..20 {
+        tick(&hub).await;
+    }
+    assert!(!hub.deployer.run(going.id).await.unwrap().has_deadline);
+    assert!(deadline_calls(&hub, going.id).is_empty());
+}
+
+/// [C79] Without a moving deadline (SQLite, or a backend that does not
+/// stop at one) a run has none, and none is set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_has_no_deadline_where_none_moves() {
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "");
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one")]));
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    let run = until_running(&hub, going.id).await;
+    assert!(!run.has_deadline, "{run:?}");
+    assert!(
+        !hub.fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::MoveDeadline { .. }))
+    );
+}
+
+/// A run that its backend stopped at its moving deadline ends lost with
+/// the detail `deadline` in the event, and, because it certainly does not
+/// go any more, is tried again under the job's `retries` (C79, C101). A
+/// run that was only given up is not (checked by the tests of the
+/// janitor).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_stopped_at_its_deadline_is_lost_with_the_detail_and_tried_again() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "[job]\nretries = 1\n").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    assert!(hub.fake.end_run(going.id, RunEnd::Deadline, None));
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Lost, "{run:?}");
+    assert_eq!(run.reason, Some(ErrorCode::RunLost));
+    assert!(
+        run.message.unwrap_or_default().contains("its deadline"),
+        "the message names the deadline"
+    );
+    let lost = hub.events.last("run.lost").expect("the event of the end");
+    assert_eq!(lost.detail["detail"], "deadline", "{:?}", lost.detail);
+    let retry = runs_of(&hub, space.id, 2).await[0].clone();
+    assert_eq!(retry.retry_of, Some(run.id));
+}
+
+/// [C141(5), L4] A run that was cancelled, and that the backend then says
+/// ended at its deadline, ends `cancelled` and is not tried again: the
+/// cancel is decided before the way the run ended is looked at.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_run_that_the_backend_reports_stopped_at_its_deadline_stays_cancelled() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "[job]\nretries = 2\n").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    hub.fake.hold_run_stops(true);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    hub.deployer
+        .cancel_run(going.id, Some(hub.user))
+        .await
+        .unwrap();
+    // The stop is held, so the run is still there to be ended by the
+    // host's timer in the same moment.
+    assert!(hub.fake.end_run(going.id, RunEnd::Deadline, None));
+    hub.fake.hold_run_stops(false);
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Cancelled, "{run:?}");
+    assert_eq!(run.reason, Some(ErrorCode::RunCancelled));
+    for _ in 0..20 {
+        tick(&hub).await;
+    }
+    assert_eq!(
+        hub.store.list_runs(space.id, None, 10).await.unwrap().len(),
+        1,
+        "a cancelled run is not tried again"
+    );
+}
+
+/// [C151(1)] A round that lands between the take and the start of the unit
+/// is told that the unit is not going. That is not an arming: the row says
+/// that the run has no deadline, and says so until a timer is armed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_round_before_the_unit_starts_leaves_the_run_recorded_as_having_no_deadline() {
+    let (hub, space) = deadline_hub(Duration::from_secs(120)).await;
+    hub.fake.hold_run_starts(true);
+    let going = request(&hub, space.id).await;
+    hub.until("the run to be recorded as running", || async {
+        let row = hub.deployer.run(going.id).await.unwrap();
+        row.state == RunState::Running && row.instance_id.is_some()
+    })
+    .await;
+    let me = hub.deployer.run(going.id).await.unwrap().node_id;
+    let round = hub
+        .deployer
+        .extend_deadlines(&me, Duration::from_secs(2_000), Duration::from_secs(120))
+        .await
+        .unwrap();
+    assert_eq!(round.failed, 0, "{round:?}");
+    assert_eq!(
+        deadline_calls(&hub, going.id).len(),
+        1,
+        "the round asked the backend"
+    );
+    assert!(
+        !hub.deployer.run(going.id).await.unwrap().has_deadline,
+        "nothing was armed"
+    );
+    // The unit starts, the first arming is answered, and then it says so.
+    hub.fake.hold_run_starts(false);
+    hub.until("the row to say that the run has a deadline", || async {
+        hub.deployer.run(going.id).await.unwrap().has_deadline
+    })
+    .await;
+}
+
+/// [C151(1)] A round that lands after the unit ended, before the Hub has
+/// stored the end, arms nothing and records nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_round_after_the_unit_ended_leaves_the_run_recorded_as_having_no_deadline() {
+    let (hub, space) = deadline_hub(Duration::from_secs(120)).await;
+    hub.fake.fail_deadlines(Some(Error::new(
+        ErrorCode::InstanceLost,
+        "scripted fault: the helper is not there",
+    )));
+    hub.fake.hold_run_finishes(true);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    hub.until("the first arming to be tried", || async {
+        !deadline_calls(&hub, going.id).is_empty()
+    })
+    .await;
+    assert!(hub.fake.end_run(going.id, RunEnd::Success, Some(0)));
+    hub.fake.fail_deadlines(None);
+    let me = hub.deployer.run(going.id).await.unwrap().node_id;
+    let before = deadline_calls(&hub, going.id).len();
+    hub.deployer
+        .extend_deadlines(&me, Duration::from_secs(2_000), Duration::from_secs(120))
+        .await
+        .unwrap();
+    assert!(
+        deadline_calls(&hub, going.id).len() > before,
+        "it was asked"
+    );
+    assert!(!hub.deployer.run(going.id).await.unwrap().has_deadline);
+    hub.fake.hold_run_finishes(false);
+}
+
+/// [C151, L-b] A run recorded as having a deadline, whose backend can no
+/// longer arm one, is recorded as having none again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_whose_backend_can_no_longer_arm_is_recorded_as_having_none_again() {
+    use openseat_exec::backend::Backend;
+    let (hub, space) = deadline_hub(Duration::from_secs(120)).await;
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    hub.until("the row to say that the run has a deadline", || async {
+        hub.deployer.run(going.id).await.unwrap().has_deadline
+    })
+    .await;
+    let mut caps = Backend::capabilities(&hub.fake);
+    caps.moving_deadline = false;
+    hub.fake.set_capabilities(caps);
+    let me = hub.deployer.run(going.id).await.unwrap().node_id;
+    hub.deployer
+        .extend_deadlines(&me, Duration::from_secs(2_000), Duration::from_secs(120))
+        .await
+        .unwrap();
+    assert!(!hub.deployer.run(going.id).await.unwrap().has_deadline);
+}
+
+/// [C153(6)] The first arming of a run whose unit is over by the time the
+/// backend answers is told "not going" and records nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_arming_answered_not_going_leaves_the_run_recorded_as_having_no_deadline() {
+    let (hub, space) = deadline_hub(Duration::from_secs(120)).await;
+    hub.fake.hold_deadlines(true);
+    hub.fake.hold_run_finishes(true);
+    let going = request(&hub, space.id).await;
+    hub.until("the first arming to be asked", || async {
+        !deadline_calls(&hub, going.id).is_empty()
+    })
+    .await;
+    assert!(hub.fake.end_run(going.id, RunEnd::Success, Some(0)));
+    hub.fake.hold_deadlines(false);
+    for _ in 0..20 {
+        tick(&hub).await;
+    }
+    let row = hub.deployer.run(going.id).await.unwrap();
+    assert_eq!(row.state, RunState::Running, "its end is held: {row:?}");
+    assert!(!row.has_deadline, "{row:?}");
+    hub.fake.hold_run_finishes(false);
+}

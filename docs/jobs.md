@@ -431,6 +431,63 @@ a stop finds nothing, and the run, `lost`, is not tried again; its
 message says so. A start refused with `run.failed` is tried again as
 `retries` says.
 
+### What stops a run
+
+A run ends in one of these ways, and its record says which.
+
+*   **It ends by itself.** Its own exit code is kept. A run that ends
+    between the moment a stop is decided and the moment the stop
+    arrives keeps its own end; it is not recorded as stopped.
+*   **Its time limit.** `run_timeout`, kept with the run (see above).
+*   **A cancel.** A cancelled run is recorded `cancelled`, whatever else
+    happened to it at the same time, and is not started again.
+*   **Its moving deadline.** On a cluster (PostgreSQL) and on a backend
+    that can arm one (`systemd` with the current helper, and `podman`),
+    the Hub gives each run a deadline: the time of its last good
+    heartbeat plus `cluster.run_grace`, on the boot clock of the host.
+    The Hub moves it on one sixth of the grace after the last move
+    (at a grace of 2 minutes: every 20 seconds), and tries a refused
+    round again after 5 seconds. A Hub that is stopped, killed or cut
+    off from the database moves nothing, and the host stops the run at
+    its deadline, not the Hub: on `systemd` a timer of the helper stops
+    the unit, on `podman` the run's supervisor reads a file the Hub
+    writes. A run that ignores the stop signal is killed later: 10
+    seconds after on `systemd`, 5 seconds after on `podman`. The run's result says `deadline`, and its record says `lost`
+    with the detail `deadline`; **such a run is started again by
+    `retries`**, because it is known to be stopped.
+*   **No deadline.** A run that has none (the `process` backend, a
+    helper that cannot arm one, SQLite) goes on while the Hub is away.
+    On a cluster a run like that on a node that is gone is recorded
+    `lost` with the detail `may_still_run` and is not started again. On
+    SQLite the one Hub records the end of the run when it is back, and
+    the run's unit has no timer.
+
+The Hub arms deadlines for runs only. A build or an instance has none
+from the Hub, although the helper would arm one for the unit of a build
+or an instance if it were asked. A run is recorded as having a deadline
+only once the backend has answered that a timer or a file holds it: an
+answer that the unit or the run's directory is not there (not started
+yet, or over) records nothing. A Hub that dies before the first answer
+leaves a run that is recorded as having none, which is not started again
+by itself. A run whose backend can no longer arm one, for instance
+after the helper was replaced by an older one, is recorded as having none
+again at the next round. A run with no timer or file that the Hub knows
+of is never retried; a timer that the helper armed and the Hub did not
+hear of leaves a run that is stopped and not retried, which is the safe
+side.
+
+After a helper is replaced by an older one, the timers it armed before
+are still there. A timer fires at its deadline whatever the Hub says
+afterwards, so a healthy run that the Hub can no longer extend is stopped
+within the grace, and is recorded without a deadline and not retried. A
+Podman run that was started by an earlier release has a shim that does
+not read the deadline file. The Hub gives it none, its row says so, and
+it is not retried when its node is lost. A shim that finds its deadline
+already passed when it starts does not start the command. Where the Hub
+can read the shim's record, the run ends as stopped at its deadline and
+is retried. Where it cannot, the run ends as failed with status 143 and
+is not retried.
+
 ### Directories of runs that are left behind
 
 Each run has a directory `runs/<run id>` in the data directory, which is
