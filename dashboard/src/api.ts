@@ -25,8 +25,20 @@ const RENEW_BEFORE_MS = 120_000;
 // The most a followed stream keeps unread in its buffer.
 const MAX_FRAME_BYTES = 1_000_000;
 
+// What a token's life is taken to be when the Hub's answer does not say
+// (the Hub's `Date` header is not readable from the dashboard's origin
+// unless the Hub exposes it): half of the ten minutes it lives.
+const ASSUMED_LIFE_MS = 300_000;
+
 let token: string | null = null;
-let expiresAt = 0;
+// When the token ends, on the page's own clock (`performance.now()`), counted
+// from the moment its answer arrived. The Hub's `expires_at` is the Hub's
+// time and is never compared with the browser's.
+let endsAt = 0;
+// The token that was sent for renewal. Whatever became of the answer, that
+// token is never sent again: a second renewal of one token is taken by the
+// Hub for a theft (DB-27 (3), DB-29 (6)).
+let sentForRenewal: string | null = null;
 let renewing: Promise<void> | null = null;
 let hubOrigin = "";
 
@@ -42,15 +54,35 @@ function haveToken(): boolean {
   return token !== null;
 }
 
-function setToken(value: string, expires: string): void {
+// How long a token lives, from the Hub's answer: its `expires_in` (seconds)
+// if it has one, else `expires_at` less the time the answer says (its `Date`
+// header), both the Hub's, so that the two clocks never meet; else a fixed
+// part of the usual life.
+function lifeOf(response: Response, answer: { expires_at?: unknown; expires_in?: unknown }): number {
+  if (typeof answer.expires_in === "number" && Number.isFinite(answer.expires_in)) {
+    return Math.max(0, answer.expires_in * 1000);
+  }
+  const date = response.headers.get("Date");
+  if (date !== null && typeof answer.expires_at === "string") {
+    const hubNow = Date.parse(date);
+    const hubEnd = Date.parse(answer.expires_at);
+    if (!Number.isNaN(hubNow) && !Number.isNaN(hubEnd)) {
+      return Math.max(0, hubEnd - hubNow);
+    }
+  }
+  return ASSUMED_LIFE_MS;
+}
+
+// Keeps the token a Hub's answer gave, with its life counted from `arrived`.
+function setToken(value: string, life: number, arrived: number): void {
   token = value;
-  const at = Date.parse(expires);
-  expiresAt = Number.isNaN(at) ? Date.now() + 600_000 : at;
+  endsAt = arrived + life;
 }
 
 function forgetToken(): void {
   token = null;
-  expiresAt = 0;
+  endsAt = 0;
+  sentForRenewal = null;
 }
 
 function failure(status: number, body: unknown): ApiFailure {
@@ -63,7 +95,12 @@ function failure(status: number, body: unknown): ApiFailure {
 }
 
 async function readBody(response: Response): Promise<unknown> {
-  const text = await response.text();
+  let text: string;
+  try {
+    text = await response.text();
+  } catch {
+    return null;
+  }
   if (text === "") {
     return null;
   }
@@ -75,7 +112,9 @@ async function readBody(response: Response): Promise<unknown> {
 }
 
 // Asks for a successor of the token. One renewal at a time: every call
-// that comes meanwhile waits for it.
+// that comes meanwhile waits for it. Any failure (a refusal, an answer that
+// is lost, an answer that is no token) forgets the token; the callers then go
+// back through the Hub, once.
 function renew(): Promise<void> {
   if (renewing !== null) {
     return renewing;
@@ -85,22 +124,34 @@ function renew(): Promise<void> {
     if (current === null) {
       return;
     }
-    const response = await fetch(hubOrigin + "/api/v1/auth/dashboard-token/renew", {
-      method: "POST",
-      credentials: "omit",
-      headers: { Authorization: "Bearer " + current },
-    });
+    if (current === sentForRenewal) {
+      forgetToken();
+      throw failure(401, null);
+    }
+    sentForRenewal = current;
+    let response: Response;
+    try {
+      response = await fetch(hubOrigin + "/api/v1/auth/dashboard-token/renew", {
+        method: "POST",
+        credentials: "omit",
+        headers: { Authorization: "Bearer " + current },
+      });
+    } catch {
+      forgetToken();
+      throw failure(0, null);
+    }
+    const arrived = performance.now();
     const body = await readBody(response);
     if (!response.ok) {
       forgetToken();
       throw failure(response.status, body);
     }
-    const answer = body as { token?: unknown; expires_at?: unknown };
-    if (typeof answer.token !== "string" || typeof answer.expires_at !== "string") {
+    const answer = (body ?? {}) as { token?: unknown; expires_at?: unknown; expires_in?: unknown };
+    if (typeof answer.token !== "string") {
       forgetToken();
       throw failure(response.status, null);
     }
-    setToken(answer.token, answer.expires_at);
+    setToken(answer.token, lifeOf(response, answer), arrived);
   };
   renewing = run().finally(() => {
     renewing = null;
@@ -111,7 +162,7 @@ function renew(): Promise<void> {
 async function fresh(): Promise<string> {
   if (renewing !== null) {
     await renewing;
-  } else if (token !== null && Date.now() > expiresAt - RENEW_BEFORE_MS) {
+  } else if (token !== null && performance.now() > endsAt - RENEW_BEFORE_MS) {
     await renew();
   }
   if (token === null) {
@@ -140,13 +191,20 @@ async function call<T>(path: string): Promise<T> {
   if (!response.ok) {
     throw failure(response.status, body);
   }
+  onCallSucceeded();
   return body as T;
 }
 
+// The token is no good (the Hub said so, or a renewal failed): forget it and
+// go back through the Hub, once. Throws a 401 either way, so that the screen
+// that asked does not show a second message over the trip.
 function unauthenticated(e: unknown): never {
   forgetToken();
   onUnauthenticated();
-  throw e;
+  if ((e as Partial<ApiFailure>).status === 401) {
+    throw e;
+  }
+  throw failure(401, null);
 }
 
 // Frames of a followed stream (server-sent events, read from the body
@@ -157,7 +215,12 @@ async function follow(
   signal: AbortSignal,
   onFrame: (frame: StreamFrame) => void,
 ): Promise<void> {
-  const bearer = await fresh();
+  let bearer: string;
+  try {
+    bearer = await fresh();
+  } catch (e) {
+    return unauthenticated(e);
+  }
   const response = await fetch(hubOrigin + path, {
     method: "GET",
     credentials: "omit",
@@ -228,19 +291,29 @@ function itemsOf<T>(answer: Page<T> | T[]): T[] {
 // The exchange: the code and the secret for a token. Answers whether the
 // Hub gave one, and keeps it.
 async function exchangeCode(code: string, secret: string): Promise<boolean> {
-  const response = await fetch(hubOrigin + "/api/v1/auth/dashboard-token", {
-    method: "POST",
-    credentials: "omit",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ code, secret }),
-  });
+  let response: Response;
+  try {
+    response = await fetch(hubOrigin + "/api/v1/auth/dashboard-token", {
+      method: "POST",
+      credentials: "omit",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code, secret }),
+    });
+  } catch {
+    return false;
+  }
+  const arrived = performance.now();
   if (!response.ok) {
     return false;
   }
-  const body = (await response.json()) as { token?: unknown; expires_at?: unknown };
-  if (typeof body.token !== "string" || typeof body.expires_at !== "string") {
+  const body = (await readBody(response)) as {
+    token?: unknown;
+    expires_at?: unknown;
+    expires_in?: unknown;
+  } | null;
+  if (body === null || typeof body !== "object" || typeof body.token !== "string") {
     return false;
   }
-  setToken(body.token, body.expires_at);
+  setToken(body.token, lifeOf(response, body), arrived);
   return true;
 }

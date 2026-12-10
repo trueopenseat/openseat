@@ -11,7 +11,7 @@ const ATTRIBUTES = [
 ];
 const ADDRESSES = new Set(["http:", "https:"]);
 function checkedHref(href) {
-    if (href.startsWith("#/")) {
+    if (href.startsWith("#/") || href === "#main") {
         return href;
     }
     let url;
@@ -21,13 +21,16 @@ function checkedHref(href) {
     catch {
         return null;
     }
-    if (url.protocol !== "https:" && !(url.protocol === "http:" && isLocalTest(url.hostname))) {
+    if (url.protocol !== "https:" && !(url.protocol === "http:" && localTestPage() && isLocalTest(url.hostname))) {
         return null;
     }
     if (url.username !== "" || url.password !== "") {
         return null;
     }
     return url.href;
+}
+function localTestPage() {
+    return isLocalTest(new URL(document.baseURI).hostname);
 }
 function isLocalTest(host) {
     return host === "localhost" || host.endsWith(".test") || host.endsWith(".localhost");
@@ -187,8 +190,10 @@ function words(state) {
 }
 const RENEW_BEFORE_MS = 120_000;
 const MAX_FRAME_BYTES = 1_000_000;
+const ASSUMED_LIFE_MS = 300_000;
 let token = null;
-let expiresAt = 0;
+let endsAt = 0;
+let sentForRenewal = null;
 let renewing = null;
 let hubOrigin = "";
 function setHubOrigin(origin) {
@@ -200,14 +205,28 @@ function getHubOrigin() {
 function haveToken() {
     return token !== null;
 }
-function setToken(value, expires) {
+function lifeOf(response, answer) {
+    if (typeof answer.expires_in === "number" && Number.isFinite(answer.expires_in)) {
+        return Math.max(0, answer.expires_in * 1000);
+    }
+    const date = response.headers.get("Date");
+    if (date !== null && typeof answer.expires_at === "string") {
+        const hubNow = Date.parse(date);
+        const hubEnd = Date.parse(answer.expires_at);
+        if (!Number.isNaN(hubNow) && !Number.isNaN(hubEnd)) {
+            return Math.max(0, hubEnd - hubNow);
+        }
+    }
+    return ASSUMED_LIFE_MS;
+}
+function setToken(value, life, arrived) {
     token = value;
-    const at = Date.parse(expires);
-    expiresAt = Number.isNaN(at) ? Date.now() + 600_000 : at;
+    endsAt = arrived + life;
 }
 function forgetToken() {
     token = null;
-    expiresAt = 0;
+    endsAt = 0;
+    sentForRenewal = null;
 }
 function failure(status, body) {
     const parsed = (body ?? {});
@@ -218,7 +237,13 @@ function failure(status, body) {
     };
 }
 async function readBody(response) {
-    const text = await response.text();
+    let text;
+    try {
+        text = await response.text();
+    }
+    catch {
+        return null;
+    }
     if (text === "") {
         return null;
     }
@@ -238,22 +263,35 @@ function renew() {
         if (current === null) {
             return;
         }
-        const response = await fetch(hubOrigin + "/api/v1/auth/dashboard-token/renew", {
-            method: "POST",
-            credentials: "omit",
-            headers: { Authorization: "Bearer " + current },
-        });
+        if (current === sentForRenewal) {
+            forgetToken();
+            throw failure(401, null);
+        }
+        sentForRenewal = current;
+        let response;
+        try {
+            response = await fetch(hubOrigin + "/api/v1/auth/dashboard-token/renew", {
+                method: "POST",
+                credentials: "omit",
+                headers: { Authorization: "Bearer " + current },
+            });
+        }
+        catch {
+            forgetToken();
+            throw failure(0, null);
+        }
+        const arrived = performance.now();
         const body = await readBody(response);
         if (!response.ok) {
             forgetToken();
             throw failure(response.status, body);
         }
-        const answer = body;
-        if (typeof answer.token !== "string" || typeof answer.expires_at !== "string") {
+        const answer = (body ?? {});
+        if (typeof answer.token !== "string") {
             forgetToken();
             throw failure(response.status, null);
         }
-        setToken(answer.token, answer.expires_at);
+        setToken(answer.token, lifeOf(response, answer), arrived);
     };
     renewing = run().finally(() => {
         renewing = null;
@@ -264,7 +302,7 @@ async function fresh() {
     if (renewing !== null) {
         await renewing;
     }
-    else if (token !== null && Date.now() > expiresAt - RENEW_BEFORE_MS) {
+    else if (token !== null && performance.now() > endsAt - RENEW_BEFORE_MS) {
         await renew();
     }
     if (token === null) {
@@ -292,15 +330,25 @@ async function call(path) {
     if (!response.ok) {
         throw failure(response.status, body);
     }
+    onCallSucceeded();
     return body;
 }
 function unauthenticated(e) {
     forgetToken();
     onUnauthenticated();
-    throw e;
+    if (e.status === 401) {
+        throw e;
+    }
+    throw failure(401, null);
 }
 async function follow(path, signal, onFrame) {
-    const bearer = await fresh();
+    let bearer;
+    try {
+        bearer = await fresh();
+    }
+    catch (e) {
+        return unauthenticated(e);
+    }
     const response = await fetch(hubOrigin + path, {
         method: "GET",
         credentials: "omit",
@@ -367,25 +415,33 @@ function itemsOf(answer) {
     return Array.isArray(answer) ? answer : answer.items;
 }
 async function exchangeCode(code, secret) {
-    const response = await fetch(hubOrigin + "/api/v1/auth/dashboard-token", {
-        method: "POST",
-        credentials: "omit",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code, secret }),
-    });
+    let response;
+    try {
+        response = await fetch(hubOrigin + "/api/v1/auth/dashboard-token", {
+            method: "POST",
+            credentials: "omit",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ code, secret }),
+        });
+    }
+    catch {
+        return false;
+    }
+    const arrived = performance.now();
     if (!response.ok) {
         return false;
     }
-    const body = (await response.json());
-    if (typeof body.token !== "string" || typeof body.expires_at !== "string") {
+    const body = (await readBody(response));
+    if (body === null || typeof body !== "object" || typeof body.token !== "string") {
         return false;
     }
-    setToken(body.token, body.expires_at);
+    setToken(body.token, lifeOf(response, body), arrived);
     return true;
 }
 const PENDING = "openseat.dashboard.pending";
 const ATTEMPTS = "openseat.dashboard.attempts";
 const MAX_ATTEMPTS = 3;
+const TRIP_LIMIT_MS = 5 * 60_000;
 const SECRET_FORM = /^[A-Za-z0-9_-]{43}$/;
 const ROUTE_FORM = /^#\/[A-Za-z0-9._~%\/-]{0,300}$/;
 function base64url(bytes) {
@@ -415,28 +471,105 @@ function codeFromFragment() {
     const state = params.get("state");
     return code !== null && state !== null ? { code, state } : null;
 }
-async function goThroughTheHub() {
-    const tried = Number(window.sessionStorage.getItem(ATTEMPTS) ?? "0");
+function stored(key) {
+    try {
+        return window.sessionStorage.getItem(key);
+    }
+    catch {
+        return null;
+    }
+}
+function store(key, value) {
+    try {
+        window.sessionStorage.setItem(key, value);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+function unstore(key) {
+    try {
+        window.sessionStorage.removeItem(key);
+    }
+    catch {
+    }
+}
+function recent(made) {
+    if (typeof made !== "number") {
+        return false;
+    }
+    const age = Date.now() - made;
+    return age >= 0 && age <= TRIP_LIMIT_MS;
+}
+function attemptsMade() {
+    const text = stored(ATTEMPTS);
+    if (text === null) {
+        return 0;
+    }
+    try {
+        const record = JSON.parse(text);
+        return typeof record.n === "number" && recent(record.made) ? record.n : 0;
+    }
+    catch {
+        return 0;
+    }
+}
+function dropStaleTrip() {
+    const text = stored(PENDING);
+    if (text !== null) {
+        let made = null;
+        try {
+            made = JSON.parse(text).made;
+        }
+        catch {
+            made = null;
+        }
+        if (!recent(made)) {
+            unstore(PENDING);
+        }
+    }
+    if (stored(ATTEMPTS) !== null && attemptsMade() === 0) {
+        unstore(ATTEMPTS);
+    }
+}
+let trip = null;
+function goThroughTheHub() {
+    if (trip === null) {
+        trip = makeTrip().then((going) => {
+            if (!going) {
+                trip = null;
+            }
+            return going;
+        });
+    }
+    return trip;
+}
+async function makeTrip() {
+    const tried = attemptsMade();
     if (tried >= MAX_ATTEMPTS) {
         return false;
     }
-    window.sessionStorage.setItem(ATTEMPTS, String(tried + 1));
     const secret = randomText();
     const state = randomText().slice(0, 22);
     const at = window.location.hash;
-    window.sessionStorage.setItem(PENDING, JSON.stringify({ secret, state, at: ROUTE_FORM.test(at) ? at : "#/" }));
+    const kept = store(ATTEMPTS, JSON.stringify({ n: tried + 1, made: Date.now() })) &&
+        store(PENDING, JSON.stringify({ secret, state, at: ROUTE_FORM.test(at) ? at : "#/", made: Date.now() }));
+    if (!kept) {
+        return false;
+    }
     const challenge = await digestOf(secret);
     const query = new URLSearchParams({ challenge, state });
     window.location.assign(getHubOrigin() + "/auth/dashboard?" + query.toString());
     return true;
 }
 async function exchange(code, state) {
-    const stored = window.sessionStorage.getItem(PENDING);
-    window.sessionStorage.removeItem(PENDING);
+    const text = stored(PENDING);
+    unstore(PENDING);
     let pending = {};
-    if (stored !== null) {
+    if (text !== null) {
         try {
-            pending = JSON.parse(stored);
+            pending = JSON.parse(text);
         }
         catch {
             pending = {};
@@ -446,33 +579,54 @@ async function exchange(code, state) {
     window.history.replaceState(null, "", window.location.pathname + at);
     if (typeof pending.secret !== "string" ||
         !SECRET_FORM.test(pending.secret) ||
-        pending.state !== state) {
+        pending.state !== state ||
+        !recent(pending.made)) {
         return false;
     }
-    if (!(await exchangeCode(code, pending.secret))) {
-        return false;
-    }
-    window.sessionStorage.removeItem(ATTEMPTS);
-    return true;
+    return exchangeCode(code, pending.secret);
 }
 function clearAttempts() {
-    window.sessionStorage.removeItem(ATTEMPTS);
+    unstore(ATTEMPTS);
+    unstore(PENDING);
+    trip = null;
+}
+let proven = false;
+function onCallSucceeded() {
+    if (!proven) {
+        proven = true;
+        clearAttempts();
+    }
 }
 function routeParts() {
     const path = window.location.hash.replace(/^#\/?/, "");
-    return path === "" ? [] : path.split("/").map((p) => decodeURIComponent(p));
+    if (path === "") {
+        return [];
+    }
+    try {
+        return path.split("/").map((p) => decodeURIComponent(p));
+    }
+    catch {
+        return null;
+    }
 }
-function signOut() {
+function forgetSession() {
     forgetToken();
-    window.sessionStorage.removeItem(PENDING);
-    window.location.assign(getHubOrigin() + "/");
+    clearAttempts();
 }
 function onUnauthenticated() {
-    void goThroughTheHub();
+    void goThroughTheHub().then((going) => {
+        if (!going) {
+            problem("The Hub did not give the dashboard a sign-in. Try again.", true);
+        }
+    });
 }
 const MAX_LINES = 2000;
 const LINE_CUT = 1000;
 let stopCurrent = null;
+let screenCount = 0;
+function stale(mine) {
+    return mine !== screenCount;
+}
 function root() {
     const el = document.getElementById("view");
     if (el === null) {
@@ -482,6 +636,12 @@ function root() {
 }
 function failureText(e) {
     const f = e;
+    if (f.code === "auth.fresh_signin_required") {
+        return "This needs a fresh sign-in. Sign in again at the Hub, then reload this screen.";
+    }
+    if (f.code === "auth.review_required") {
+        return "This change needs a review; not built in this screen yet.";
+    }
     if (typeof f.status === "number" && typeof f.message === "string") {
         const code = f.code ? " (" + visible(cut(f.code, 60)) + ")" : "";
         return visible(cut(f.message, 400)) + code;
@@ -489,7 +649,10 @@ function failureText(e) {
     return "Something went wrong.";
 }
 function failed(e) {
-    return h("p", { role: "alert", class: "problem" }, failureText(e));
+    const again = e.code === "auth.fresh_signin_required"
+        ? [" ", link(getHubOrigin() + "/auth/account/tokens", "Sign in again at the Hub")]
+        : [];
+    return h("p", { role: "alert", class: "problem" }, failureText(e), ...again);
 }
 function table(head, rows) {
     return h("div", { class: "scroll", role: "region", "aria-label": "Table", tabindex: "0" }, h("table", null, h("thead", null, h("tr", null, ...head.map((name) => h("th", { scope: "col" }, name)))), h("tbody", null, ...rows.map((cells) => h("tr", null, ...cells.map((cell) => h("td", null, cell)))))));
@@ -497,7 +660,7 @@ function table(head, rows) {
 function stateMark(state) {
     return h("span", { class: "state", "data-state": state }, words(state));
 }
-async function listScreen() {
+async function listScreen(mine) {
     const view = root();
     mount(view, h("h1", null, "Spaces"), h("p", { "aria-busy": "true" }, "Loading."));
     const rows = [];
@@ -518,12 +681,17 @@ async function listScreen() {
         try {
             const after = next === null ? "" : "&after=" + encodeURIComponent(next);
             const answer = await call("/api/v1/spaces?limit=50" + after);
+            if (stale(mine)) {
+                return;
+            }
             rows.push(...answer.items);
             next = answer.next;
             draw();
         }
         catch (e) {
-            mount(holder, failed(e));
+            if (!stale(mine)) {
+                mount(holder, failed(e));
+            }
         }
     };
     mount(view, h("h1", null, "Spaces"), holder, more);
@@ -544,7 +712,7 @@ const TABS = [
     ["deployments", "Deployments"],
     ["logs", "Logs"],
 ];
-async function spaceScreen(name, tab, id) {
+async function spaceScreen(mine, name, tab, id) {
     const view = root();
     mount(view, h("p", { "aria-busy": "true" }, "Loading."));
     let space;
@@ -552,7 +720,12 @@ async function spaceScreen(name, tab, id) {
         space = await call("/api/v1/spaces/" + encodeURIComponent(name));
     }
     catch (e) {
-        mount(view, link(route(), "All spaces"), failed(e));
+        if (!stale(mine)) {
+            mount(view, link(route(), "All spaces"), failed(e));
+        }
+        return;
+    }
+    if (stale(mine)) {
         return;
     }
     const body = h("div", { id: "tab" });
@@ -560,28 +733,31 @@ async function spaceScreen(name, tab, id) {
     mount(view, link(route(), "All spaces"), h("h1", null, bdi(space.name)), h("p", null, stateMark(space.state), " ", spaceStateWords(space.state), " ", addressLink(space.url)), tabs, body);
     switch (tab) {
         case "versions":
-            await versionsTab(body, name);
+            await versionsTab(mine, body, name);
             break;
         case "deployments":
             if (id === null) {
-                await deploymentsTab(body, name);
+                await deploymentsTab(mine, body, name);
             }
             else {
-                await deploymentTab(body, name, id);
+                await deploymentTab(mine, body, name, id);
             }
             break;
         case "logs":
-            logsTab(body, name);
+            logsTab(mine, body, name);
             break;
         default:
-            await statusTab(body, space, name);
+            await statusTab(mine, body, space, name);
     }
 }
-async function statusTab(body, space, name) {
+async function statusTab(mine, body, space, name) {
     const facts = h("dl", null, h("dt", null, "Owner"), h("dd", null, bdi(space.owner)), h("dt", null, "Title"), h("dd", null, space.title === null ? "None" : bdi(space.title)), h("dt", null, "Type"), h("dd", null, space.type === "" ? "None yet" : bdi(space.type)), h("dt", null, "Visible to"), h("dd", null, words(space.visibility)), h("dt", null, "Active version"), h("dd", null, space.active_version === null ? "None" : String(space.active_version)), h("dt", null, "Last changed"), h("dd", null, when(space.updated_at)));
     mount(body, facts, h("h2", null, "Instances"), h("p", { "aria-busy": "true" }, "Loading."));
     try {
         const answer = await call("/api/v1/spaces/" + encodeURIComponent(name) + "/instances");
+        if (stale(mine)) {
+            return;
+        }
         const rows = itemsOf(answer);
         const counts = new Map();
         for (const i of rows) {
@@ -601,13 +777,18 @@ async function statusTab(body, space, name) {
             ])));
     }
     catch (e) {
-        mount(body, facts, h("h2", null, "Instances"), failed(e));
+        if (!stale(mine)) {
+            mount(body, facts, h("h2", null, "Instances"), failed(e));
+        }
     }
 }
-async function versionsTab(body, name) {
+async function versionsTab(mine, body, name) {
     mount(body, h("h2", null, "Versions"), h("p", { "aria-busy": "true" }, "Loading."));
     try {
         const answer = await call("/api/v1/spaces/" + encodeURIComponent(name) + "/versions");
+        if (stale(mine)) {
+            return;
+        }
         const rows = itemsOf(answer);
         mount(body, h("h2", null, "Versions"), rows.length === 0
             ? h("p", null, "No version yet.")
@@ -621,17 +802,22 @@ async function versionsTab(body, name) {
             ])));
     }
     catch (e) {
-        mount(body, h("h2", null, "Versions"), failed(e));
+        if (!stale(mine)) {
+            mount(body, h("h2", null, "Versions"), failed(e));
+        }
     }
 }
 function sourceText(source) {
     const commit = source.commit === undefined ? "" : source.commit.slice(0, 12);
     return [source.repository, source.ref, commit].filter((p) => p).join(" ");
 }
-async function deploymentsTab(body, name) {
+async function deploymentsTab(mine, body, name) {
     mount(body, h("h2", null, "Deployments"), h("p", { "aria-busy": "true" }, "Loading."));
     try {
         const answer = await call("/api/v1/spaces/" + encodeURIComponent(name) + "/deployments");
+        if (stale(mine)) {
+            return;
+        }
         const rows = itemsOf(answer);
         mount(body, h("h2", null, "Deployments"), rows.length === 0
             ? h("p", null, "No deployment yet.")
@@ -646,10 +832,15 @@ async function deploymentsTab(body, name) {
             ])));
     }
     catch (e) {
-        mount(body, h("h2", null, "Deployments"), failed(e));
+        if (!stale(mine)) {
+            mount(body, h("h2", null, "Deployments"), failed(e));
+        }
     }
 }
-async function deploymentTab(body, name, id) {
+async function deploymentTab(mine, body, name, id) {
+    if (stale(mine)) {
+        return;
+    }
     const back = link(route("spaces", name, "deployments"), "All deployments");
     const phases = h("ol", { class: "phases" });
     const log = h("pre", { class: "log", tabindex: "0", "aria-label": "Deployment log" });
@@ -657,7 +848,7 @@ async function deploymentTab(body, name, id) {
     mount(body, back, h("h2", null, "Deployment"), result, h("h3", null, "Phases"), phases, h("h3", null, "Log"), log);
     const controller = new AbortController();
     stopCurrent = () => controller.abort();
-    const lines = [];
+    const lines = logView(log, MAX_LINES, null);
     try {
         await follow("/api/v1/deployments/" + encodeURIComponent(id) + "/log?follow=true", controller.signal, (frame) => {
             let data;
@@ -672,10 +863,6 @@ async function deploymentTab(body, name, id) {
             }
             else if (frame.event === "line" && typeof data.text === "string") {
                 lines.push(lineText(data.text));
-                if (lines.length > MAX_LINES) {
-                    lines.shift();
-                }
-                mount(log, lines.join("\n"));
             }
             else if (frame.event === "result") {
                 const why = data.error?.message ? " " + visible(cut(data.error.message, 400)) : "";
@@ -692,23 +879,70 @@ async function deploymentTab(body, name, id) {
         }
     }
 }
+function logView(pre, cap, empty) {
+    const lines = [];
+    let waiting = [];
+    let scheduled = false;
+    let needle = "";
+    const matches = (line) => needle === "" || line.includes(needle);
+    const showEmpty = () => {
+        if (empty !== null) {
+            empty.hidden = pre.childNodes.length > 0;
+        }
+    };
+    const flush = () => {
+        scheduled = false;
+        const batch = waiting;
+        waiting = [];
+        for (const line of batch) {
+            if (matches(line)) {
+                add(pre, line + "\n");
+            }
+        }
+        while (pre.childNodes.length > cap && pre.firstChild !== null) {
+            pre.firstChild.remove();
+        }
+        showEmpty();
+    };
+    showEmpty();
+    return {
+        push(line) {
+            lines.push(line);
+            if (lines.length > cap) {
+                lines.shift();
+            }
+            waiting.push(line);
+            if (waiting.length > cap) {
+                waiting.splice(0, waiting.length - cap);
+            }
+            if (!scheduled) {
+                scheduled = true;
+                window.requestAnimationFrame(flush);
+            }
+        },
+        filter(text) {
+            needle = text;
+            waiting = [];
+            mount(pre, ...lines.filter(matches).slice(-cap).map((line) => line + "\n"));
+            showEmpty();
+        },
+    };
+}
 function lineText(text) {
     return visible(cut(text, LINE_CUT));
 }
-function logsTab(body, name) {
-    const lines = [];
+function logsTab(mine, body, name) {
+    if (stale(mine)) {
+        return;
+    }
     const log = h("pre", { class: "log", tabindex: "0", "aria-label": "Instance log" });
     const note = h("p", { "aria-live": "polite" }, "Connecting.");
     const search = h("input", { type: "text", id: "search", placeholder: "Text to find", "aria-label": "Find in the loaded lines" });
-    let needle = "";
-    const draw = () => {
-        const shown = needle === "" ? lines : lines.filter((l) => l.includes(needle));
-        mount(log, shown.length === 0 ? "Nothing to show." : shown.join("\n"));
-    };
+    const empty = h("p", null, "Nothing to show.");
+    const lines = logView(log, MAX_LINES, empty);
     on(search, {
         input: () => {
-            needle = search.value;
-            draw();
+            lines.filter(search.value);
         },
     });
     const controller = new AbortController();
@@ -716,7 +950,7 @@ function logsTab(body, name) {
     const stop = on(h("button", { type: "button" }, "Stop following"), {
         click: () => controller.abort(),
     });
-    mount(body, h("h2", null, "Logs"), h("p", null, h("label", null, "Find in the lines loaded ", search), " ", stop), note, log);
+    mount(body, h("h2", null, "Logs"), h("p", null, h("label", null, "Find in the lines loaded ", search), " ", stop), note, empty, log);
     const run = async () => {
         try {
             mount(note, "Following. The newest " + String(MAX_LINES) + " lines are kept.");
@@ -732,10 +966,6 @@ function logsTab(body, name) {
                     return;
                 }
                 lines.push(when(data.at) + " " + words(data.stream) + " " + lineText(data.text));
-                if (lines.length > MAX_LINES) {
-                    lines.shift();
-                }
-                draw();
             });
             mount(note, "The stream ended.");
         }
@@ -743,22 +973,34 @@ function logsTab(body, name) {
             mount(note, controller.signal.aborted ? "Stopped following." : failureText(e));
         }
     };
-    draw();
     void run();
 }
+function notFound() {
+    mount(root(), h("h1", null, "Not found"), h("p", null, "There is no such screen. "), link(route(), "All spaces"));
+}
 async function show() {
+    screenCount += 1;
+    const mine = screenCount;
     if (stopCurrent !== null) {
         stopCurrent();
         stopCurrent = null;
     }
-    const [first, name, tab, id] = routeParts();
+    const parts = routeParts();
+    if (parts === null) {
+        notFound();
+        focusHeading();
+        return;
+    }
+    const [first, name, tab, id] = parts;
     if (first === "spaces" && name !== undefined) {
-        await spaceScreen(name, tab ?? "status", id ?? null);
+        await spaceScreen(mine, name, tab ?? "status", id ?? null);
     }
     else {
-        await listScreen();
+        await listScreen(mine);
     }
-    focusHeading();
+    if (!stale(mine)) {
+        focusHeading();
+    }
 }
 function hubFromPage() {
     const meta = document.querySelector('meta[name="openseat-hub"]');
@@ -779,7 +1021,7 @@ function frame(user) {
     if (app === null) {
         return;
     }
-    mount(app, h("header", { class: "top" }, h("a", { href: "#main", class: "skip" }, "Skip to the content"), link(route(), "Open Seat"), h("nav", { "aria-label": "The dashboard" }, h("ul", { class: "bar" }, h("li", null, "Signed in as ", bdi(user)), h("li", null, link(getHubOrigin() + "/", "Account pages")), h("li", null, on(h("button", { type: "button" }, "Sign out"), { click: () => signOut() }))))), h("main", { id: "main" }, h("div", { id: "view" })));
+    mount(app, h("header", { class: "top" }, h("a", { href: "#main", class: "skip" }, "Skip to the content"), link(route(), "Open Seat"), h("nav", { "aria-label": "The dashboard" }, h("ul", { class: "bar" }, h("li", null, "Signed in as ", bdi(user)), h("li", null, link(getHubOrigin() + "/auth/account", "Account pages")), h("li", null, on(link(getHubOrigin() + "/", "Sign out at the Hub"), { click: () => forgetSession() }))))), h("main", { id: "main" }, h("div", { id: "view" })));
 }
 function problem(text, retry) {
     const app = document.getElementById("app");
@@ -806,6 +1048,7 @@ async function start() {
         return;
     }
     setHubOrigin(origin);
+    dropStaleTrip();
     const back = codeFromFragment();
     if (back !== null) {
         const worked = await exchange(back.code, back.state);
