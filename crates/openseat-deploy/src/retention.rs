@@ -17,6 +17,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
+/// How long a tree that a rebuild replaced, or that no row records, stays
+/// before the retention pass removes it. Its own setting: the grace of a
+/// bundle that is not used does not change it (C145).
+const OLD_TREE_GRACE: Duration = Duration::from_secs(24 * 3600);
+
 /// What a deletion did (C126(5), C131(7)): the space is gone; `waiting`
 /// things of it could not be removed yet. `message` says, for an
 /// administrator, which and why, and that `openseat admin status` names
@@ -494,11 +499,27 @@ impl<S: Store + 'static> Deployer<S> {
     /// nothing holds it (C73), by the holder of the lease `retention`.
     /// One that cannot be removed now stays and is tried at the next
     /// clean-up.
+    ///
+    /// What runs from a tree holds it, in every mode (C145): the store
+    /// names the entries of members that live and the runs, and a Hub that
+    /// keeps no entries (SQLite) asks this node's own instances here. An
+    /// instance holds every old tree of the environment of its version for
+    /// as long as it lives, since the tree it runs from is not told.
     async fn prune_old_trees(&self, now: Millis) -> Result<u64> {
         let inner = &self.inner;
-        let cutoff = now.saturating_sub(millis(inner.config.retention.unused_bundle));
+        let cutoff = now.saturating_sub(millis(OLD_TREE_GRACE));
         let mut removed = 0;
+        let mut running = None;
         for old in inner.store.removable_old_trees(cutoff).await? {
+            if running.is_none() {
+                running = Some(self.environments_of_live_instances().await?);
+            }
+            if running
+                .as_ref()
+                .is_some_and(|held| held.contains(&old.environment_id))
+            {
+                continue;
+            }
             if let Err(e) = inner.backends.remove_environment(&old.name, None).await {
                 tracing::warn!(tree = %old.name, code = %e.code, "not removed: {}", e.message);
                 continue;
@@ -509,12 +530,67 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(removed)
     }
 
+    /// The environments whose version a live instance of this node runs.
+    async fn environments_of_live_instances(
+        &self,
+    ) -> Result<std::collections::HashSet<openseat_types::id::EnvironmentId>> {
+        let inner = &self.inner;
+        let mut versions = std::collections::HashSet::new();
+        for space in inner.dispatcher.spaces() {
+            let Some(status) = inner.dispatcher.status(space) else {
+                continue;
+            };
+            for instance in status.instances {
+                if !instance.state.is_terminal() {
+                    versions.insert(instance.version_id);
+                }
+            }
+        }
+        let mut held = std::collections::HashSet::new();
+        for version in versions {
+            if let Some(environment) = inner
+                .store
+                .version(version)
+                .await?
+                .and_then(|version| version.environment_id)
+            {
+                held.insert(environment);
+            }
+        }
+        Ok(held)
+    }
+
+    /// Removes the tree of a claim that this start let go (C97, C145): the
+    /// member that made it has ended, so nothing builds it, and no row
+    /// records it. Called by the start for the claims of the members whose
+    /// work it takes. The only removal of a tree outside the builder, the
+    /// remains and this pass is here (C145).
+    pub(crate) async fn discard_released_tree(&self, tree: &str) {
+        if let Err(e) = self.inner.backends.remove_environment(tree, None).await {
+            tracing::warn!(tree = %tree, code = %e.code, "not removed: {}", e.message);
+        }
+    }
+
+    /// [`Deployer::discard_released_tree`] on the backend `backend`, for a
+    /// tree whose row is gone: what a build made for a space that was
+    /// deleted meanwhile (C131(1)).
+    pub(crate) async fn discard_tree_on(&self, backend: &str, tree: &str) {
+        let removed = self
+            .inner
+            .backends
+            .remove_environment_on(Some(backend), tree, None)
+            .await;
+        if let Err(e) = removed {
+            tracing::warn!(tree = %tree, code = %e.code, "not removed: {}", e.message);
+        }
+    }
+
     /// Removes the trees under the environments' directory that no row
     /// records, no claim is making and no old-tree row names, and that are
     /// a day old: what a crash left (stage 5, C97). Only names of the form
     /// `<key>.<claim>` are looked at; the directories of resolutions and of
     /// environments before claims are none of this pass's.
-    async fn sweep_unrecorded_trees(&self) -> Result<u64> {
+    async fn sweep_unrecorded_trees(&self, now: Millis) -> Result<u64> {
         let inner = &self.inner;
         let recorded: std::collections::HashSet<String> =
             inner.store.recorded_trees().await?.into_iter().collect();
@@ -522,25 +598,40 @@ impl<S: Store + 'static> Deployer<S> {
         let Some(dir) = dir.parent().map(std::path::Path::to_path_buf) else {
             return Ok(0);
         };
-        let listed = tokio::task::spawn_blocking(move || -> Vec<String> {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                return Vec::new();
-            };
-            let grace = Duration::from_secs(24 * 3600);
-            entries
-                .filter_map(|e| e.ok())
-                .filter_map(|e| {
-                    let name = e.file_name().into_string().ok()?;
-                    let (_, claim) = openseat_types::paths::parse_tree_name(&name)?;
-                    claim?;
-                    let age = e.metadata().ok()?.modified().ok()?.elapsed().ok()?;
-                    (age >= grace).then_some(name)
-                })
-                .collect()
-        })
-        .await
-        .map_err(|e| crate::util::internal(e.to_string()))?;
+        // One guarded call, awaited: a directory that does not answer
+        // fails the pass within the limit and holds no thread of the
+        // runtime (C123(3), C128(2)).
+        let listed =
+            openseat_types::shared::files::call(move || -> std::io::Result<Vec<String>> {
+                let entries = match std::fs::read_dir(&dir) {
+                    Ok(entries) => entries,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                    Err(e) => return Err(e),
+                };
+                Ok(entries
+                    .filter_map(|e| e.ok())
+                    .filter_map(|e| {
+                        let name = e.file_name().into_string().ok()?;
+                        // A tree, or the note of a build beside it.
+                        let name = name.strip_prefix(".building-").unwrap_or(&name).to_owned();
+                        let (_, claim) = openseat_types::paths::parse_tree_name(&name)?;
+                        claim?;
+                        let made = e
+                            .metadata()
+                            .ok()?
+                            .modified()
+                            .ok()?
+                            .duration_since(SystemTime::UNIX_EPOCH)
+                            .ok()?;
+                        // By the pass's own clock, as the old trees' time is.
+                        (millis(made) + millis(OLD_TREE_GRACE) <= now).then_some(name)
+                    })
+                    .collect())
+            })
+            .await
+            .map_err(|e| crate::util::internal(format!("the environments' directory: {e}")))?;
         let mut removed = 0;
+        let listed: std::collections::BTreeSet<String> = listed.into_iter().collect();
         for name in listed.into_iter().filter(|n| !recorded.contains(n)) {
             match inner.backends.remove_environment(&name, None).await {
                 Ok(()) => removed += 1,
@@ -711,7 +802,7 @@ impl<S: Store + 'static> Deployer<S> {
         part!(
             unrecorded_trees,
             "unrecorded trees",
-            self.sweep_unrecorded_trees().await
+            self.sweep_unrecorded_trees(now).await
         );
         if !renewed.alive() {
             report.stopped = true;

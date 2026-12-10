@@ -65,6 +65,50 @@ enum Claimed {
     },
 }
 
+/// A claim on an environment's build that is let go when the future that
+/// holds it is dropped, as a cancelled deployment's is: the member lives
+/// and nothing else would let it go, so every other deployment of the
+/// environment would wait for it (C97). The build's own guard removes
+/// its note and its tree.
+struct ClaimHeld<S: Store + 'static> {
+    deployer: Deployer<S>,
+    environment: EnvironmentId,
+    number: i64,
+    member: NodeId,
+    /// The state the row gets: `ready` again where it had a tree.
+    state: EnvironmentState,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl<S: Store + 'static> ClaimHeld<S> {
+    /// The claim is ended by the caller, one way or the other.
+    fn disarm(&self) {
+        self.armed.store(false, Ordering::SeqCst);
+    }
+}
+
+impl<S: Store + 'static> Drop for ClaimHeld<S> {
+    fn drop(&mut self) {
+        if !self.armed.load(Ordering::SeqCst) {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (deployer, environment, number) =
+            (self.deployer.clone(), self.environment, self.number);
+        let (member, state) = (self.member.clone(), self.state);
+        runtime.spawn(async move {
+            let now = deployer.now();
+            let _ = deployer
+                .inner
+                .store
+                .release_environment_claim(environment, number, &member, state, now)
+                .await;
+        });
+    }
+}
+
 /// What a deployment deploys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeployFrom {
@@ -2272,6 +2316,25 @@ impl<S: Store + 'static> Deployer<S> {
         if matches!(claimed, Claimed::Reuse(_)) {
             spec.taking_up = Some(self.taking_up(&row));
         }
+        // The claim is let go also when this future is dropped, as a
+        // cancelled deployment's is.
+        let held = match &claimed {
+            Claimed::Build {
+                number, was_ready, ..
+            } => Some(ClaimHeld {
+                deployer: self.clone(),
+                environment: row.id,
+                number: *number,
+                member: node.clone(),
+                state: if *was_ready {
+                    EnvironmentState::Ready
+                } else {
+                    EnvironmentState::Failed
+                },
+                armed: std::sync::atomic::AtomicBool::new(true),
+            }),
+            Claimed::Reuse(_) => None,
+        };
         let built = match &planned.moving {
             Some(ends) => {
                 inner
@@ -2285,6 +2348,9 @@ impl<S: Store + 'static> Deployer<S> {
         // Let go of the claim when the build did not finish: the row is
         // `ready` again where it had a tree, else `failed`.
         let let_go = async |this: &Self| {
+            if let Some(held) = &held {
+                held.disarm();
+            }
             if let Claimed::Build {
                 number, was_ready, ..
             } = &claimed
@@ -2381,21 +2447,30 @@ impl<S: Store + 'static> Deployer<S> {
                     replaced: replaced.as_deref(),
                     size,
                 };
-                match inner
+                let finished = inner
                     .store
                     .finish_environment_claim(row.id, &end, self.now())
-                    .await
+                    .await;
+                // The claim is ended, or it is not this member's any more.
+                if matches!(finished, Ok(_) | Err(StoreError::Conflict))
+                    && let Some(held) = &held
                 {
+                    held.disarm();
+                }
+                match finished {
                     Ok(_) => {}
-                    // The claim is not this member's any more: it was
-                    // declared gone and cleaned. What this build made has
-                    // a name no row records, and is removed by the
-                    // holder of `retention`.
+                    // The claim is not this member's any more: the member
+                    // was declared gone and cleaned (a member that was
+                    // declared gone is refused by the fence earlier, so
+                    // this is mostly a row that was deleted meanwhile).
+                    // What this build made has a name no row records, and
+                    // is removed by the holder of `retention`.
                     Err(StoreError::Conflict) => {
                         return Err(Error::new(
                             ErrorCode::DeployInterrupted,
                             "this member's claim on the environment's build ended while it \
-                             was built: the member was declared gone",
+                             was built: the member was declared gone, or the environment's row \
+                             was removed",
                         ));
                     }
                     Err(e) => return Err(e.into()),
@@ -2411,7 +2486,7 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// What a build made for a space deleted meanwhile (C131(1)): a row of
     /// remains names it, and the housekeeping removes it; when the row
-    /// cannot be written, it is removed now.
+    /// cannot be written, it is removed now (by the retention code).
     async fn left_by_build(&self, space: &Space, backend: &str, key: &str) {
         let row = openseat_store::model::Remain::new(
             space.id,
@@ -2423,14 +2498,7 @@ impl<S: Store + 'static> Deployer<S> {
         );
         if let Err(e) = self.inner.store.insert_remain(&row).await {
             tracing::warn!(space = %space.name, "a row of remains for the environment of a deleted space could not be written: {e}; it is removed now");
-            if let Err(e) = self
-                .inner
-                .backends
-                .remove_environment_on(Some(backend), key, None)
-                .await
-            {
-                tracing::warn!(space = %space.name, "the environment of a deleted space could not be removed: {}", e.message);
-            }
+            self.discard_tree_on(backend, key).await;
         }
     }
 
@@ -3873,7 +3941,7 @@ impl<S: Store + 'static> Deployer<S> {
                 .await?
             {
                 let tree = openseat_types::paths::tree_name(&row.key, Some(number));
-                let _ = inner.backends.remove_environment(&tree, None).await;
+                self.discard_released_tree(&tree).await;
                 released += 1;
             }
         }
@@ -3942,8 +4010,12 @@ impl<S: Store + 'static> Deployer<S> {
     /// once at start, before anything is deployed: every deployment and
     /// change that was not over is marked `failed` with
     /// `deploy.interrupted`, environments whose build was interrupted are
-    /// marked failed and their files removed, and temporary directories
-    /// of uploads and builds are removed.
+    /// marked failed, and temporary directories of uploads and builds are
+    /// removed. Of the trees under the environments' directory a start
+    /// touches only those of the claims it lets go, which are of members
+    /// whose work it takes (C97, C145); it heals no other note and removes
+    /// no other tree: a build of another member is its own, and what no
+    /// one owns is the retention pass's.
     ///
     /// Whose work that is (stage 5, C116(2)), see [`Earlier`]:
     ///
@@ -4038,31 +4110,38 @@ impl<S: Store + 'static> Deployer<S> {
                 );
             }
         }
-        // What builds cut off by the stop left, on every backend, also
-        // under keys that are never deployed again: the earlier environment
-        // of a build in place is back before the rows below are read.
-        for (backend, failed) in inner.backends.heal_environments().await {
-            // A heal skipped because the Hub may not work leaves the
-            // recovery to the next holder of the lease (C59(3)): what is
-            // read below would be put right on what was not healed.
-            let failed = failed?;
-            for (key, e) in failed {
-                tracing::warn!(
-                    backend = %backend,
-                    environment = %key,
-                    "what a cut-off build left could not be put right: {e}"
-                );
-            }
-        }
+        // Rows that are `building` and that no claim holds: the build that
+        // made them was cut off. A row whose claim a member that lives
+        // holds is that member's, and a row whose claim a member of this
+        // start's work held is let go above. No tree is looked at under
+        // the bare key and none is removed here: a row with a recorded tree
+        // is judged by that tree, and what a cut-off build left under its
+        // own name is the retention pass's (C97, C145).
+        let held: std::collections::HashSet<_> = inner
+            .store
+            .held_builds()
+            .await?
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
         for environment in inner
             .store
             .list_environments_in_state(EnvironmentState::Building)
             .await?
         {
-            // A finished environment has its record on its backend; one
-            // without was cut off and is discarded there. One whose backend
-            // is not configured is left as it is, for when it is back.
-            match inner.backends.platform_changed(&environment.key).await {
+            if held.contains(&environment.id) {
+                continue;
+            }
+            let tree = inner
+                .store
+                .environment_claim(environment.id)
+                .await?
+                .map(|claim| claim.tree_name(&environment.key))
+                .unwrap_or_else(|| environment.key.clone());
+            // A finished tree has its record on its backend; a row
+            // without one was cut off. One whose backend is not
+            // configured is left as it is, for when it is back.
+            match inner.backends.platform_changed(&tree).await {
                 Ok(Some(_)) => {
                     self.set_environment_state(environment.id, EnvironmentState::Ready, None)
                         .await?;
@@ -4077,10 +4156,17 @@ impl<S: Store + 'static> Deployer<S> {
                     continue;
                 }
             }
-            let _ = inner
-                .backends
-                .remove_environment(&environment.key, None)
-                .await;
+            // The member whose build it was is not known once its claim
+            // is let go. Where an ended member of another name may have
+            // been it, the row is the janitor's and is left (C116(2)).
+            if !earlier.one_member && !earlier.of_other_nodes.is_empty() {
+                tracing::warn!(
+                    environment = %environment.key,
+                    "a build that was cut off is left as it is: a member of another name \
+                     that ended may have made it"
+                );
+                continue;
+            }
             self.set_environment_state(environment.id, EnvironmentState::Failed, None)
                 .await?;
             report.environments += 1;
