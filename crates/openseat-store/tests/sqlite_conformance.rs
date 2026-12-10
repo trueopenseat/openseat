@@ -1788,7 +1788,7 @@ async fn the_schema_is_described_and_compared() {
     // the twenty-third, hold none.)
     assert_eq!(
         schema.tables.len(),
-        57,
+        59,
         "the number of tables changed; update it here after a migration: {:?}",
         schema.tables.keys()
     );

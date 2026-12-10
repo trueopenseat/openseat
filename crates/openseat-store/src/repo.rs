@@ -619,6 +619,10 @@ pub trait SessionRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<u64>> + Send;
 }
 
+/// The most unused codes of the dashboard's exchange a session holds; a
+/// new one makes the oldest go (DB-25 (6)).
+pub const MAX_UNUSED_DASHBOARD_CODES: i64 = 10;
+
 /// The dashboard's token (design §4): the codes of its exchange and the
 /// binding of each token to a sign-in session. A token itself is a row of
 /// `tokens` of the form `dashboard`. Deleting a session deletes its codes,

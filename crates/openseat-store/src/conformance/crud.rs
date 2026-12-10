@@ -3501,4 +3501,35 @@ pub async fn dashboard_tokens<S: Store>(store: &S) {
         store.delete_expired_dashboard(T0 + 60_000).await.unwrap(),
         0
     );
+
+    // At most ten unused codes a session: the oldest goes (DB-25 (6)).
+    let cap = crate::repo::MAX_UNUSED_DASHBOARD_CODES;
+    let busy = session(&ada, "d-busy");
+    store.insert_session(&busy).await.unwrap();
+    for n in 0..cap + 2 {
+        let mut c = code(&busy, &format!("cap-{n}"));
+        c.created_at = T0 + n;
+        c.expires_at = T0 + 600_000;
+        store.insert_dashboard_code(&c).await.unwrap();
+    }
+    for n in 0..2 {
+        assert_eq!(
+            store
+                .use_dashboard_code(&format!("cap-{n}"), T0 + 100)
+                .await
+                .unwrap(),
+            None,
+            "code {n} is among the oldest and is gone"
+        );
+    }
+    for n in 2..cap + 2 {
+        assert!(
+            store
+                .use_dashboard_code(&format!("cap-{n}"), T0 + 100)
+                .await
+                .unwrap()
+                .is_some(),
+            "code {n} is among the newest ten"
+        );
+    }
 }

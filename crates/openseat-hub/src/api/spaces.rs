@@ -404,6 +404,16 @@ pub async fn list_for(
         if !access::may_open(Who::User(&subject), &access) {
             continue;
         }
+        // The dashboard's token of an administrator without a fresh sign-in
+        // sees the spaces it has access to by its own account, and the
+        // public ones, not the rest (DB-25 (3)).
+        if p.is_dashboard()
+            && access::may_administer(&subject)
+            && !p.has_fresh_dashboard_sign_in(app.now())
+            && !access::may_open(Who::User(&access::without_admin_role(&subject)), &access)
+        {
+            continue;
+        }
         // `role=collaborator`: only spaces the caller may deploy to.
         if query.role == Some(RoleFilter::Collaborator) && !access::may_deploy(&subject, &access) {
             continue;

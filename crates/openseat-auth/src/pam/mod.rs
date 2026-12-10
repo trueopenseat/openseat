@@ -730,6 +730,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let Ok(principal) = self.authenticate_bearer(token, None).await else {
             return false;
         };
+        // The dashboard's token is no command line: it does not stand for
+        // a known browser (DB-25 (8)).
+        if principal.dashboard.is_some() {
+            return false;
+        }
         let Ok(identities) = self.inner.store.list_identities(principal.user.id).await else {
             return false;
         };

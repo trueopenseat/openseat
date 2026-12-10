@@ -2291,6 +2291,94 @@ async fn deleted_sessions_are_locked_before_their_content_sessions_go() {
     .await;
 }
 
+/// A dashboard code of `of`'s, for the races below.
+fn dashboard_code_of(of: &Session, hash: &str) -> openseat_store::model::DashboardCode {
+    openseat_store::model::DashboardCode {
+        id: AuthCodeId::new(),
+        created_at: NOW,
+        updated_at: NOW,
+        revision: 1,
+        code_hash: hash.to_owned(),
+        challenge_hash: "challenge".to_owned(),
+        session_id: of.id,
+        expires_at: NOW + 60_000,
+        used_at: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renewal_does_not_outlive_the_end_of_the_session_s_tokens() {
+    // DB-25 (2): making a token and ending the tokens take the session's
+    // row first, so a renewal either comes before the end (and its
+    // successor goes with the rest) or finds nothing to renew.
+    both_ways(|store, guarded| async move {
+        let u = user("u");
+        store.insert_user(&u).await.unwrap();
+        let s = session(&u, "s");
+        store.insert_session(&s).await.unwrap();
+        let mut first = token(&u, "dt-1");
+        first.form = TokenForm::Dashboard;
+        store
+            .issue_dashboard_token(&first, s.id, None, NOW)
+            .await
+            .unwrap();
+        if !guarded {
+            store.without_guard("end_dashboard_tokens");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        let mut next = token(&u, "dt-2");
+        next.form = TokenForm::Dashboard;
+        let (ended, renewed, waited) = race(
+            &store,
+            "end_dashboard_tokens",
+            Point::AfterGuard,
+            async move { a.end_dashboard_tokens(s.id).await },
+            async move {
+                b.issue_dashboard_token(&next, s.id, Some(first.id), NOW)
+                    .await
+            },
+        )
+        .await;
+        ended.unwrap();
+        renewed.unwrap();
+        let live = store.token_by_hash("dt-2").await.unwrap().is_some();
+        assert_eq!(waited, guarded);
+        if guarded {
+            assert!(!live, "the renewal came after the end and left a token");
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dashboard_code_is_used_by_one_caller() {
+    // DB-25 (2): of two callers with one code exactly one gets it.
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    let u = user("u");
+    store.insert_user(&u).await.unwrap();
+    let s = session(&u, "s");
+    store.insert_session(&s).await.unwrap();
+    store
+        .insert_dashboard_code(&dashboard_code_of(&s, "dc-race"))
+        .await
+        .unwrap();
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let store = store.clone();
+        tasks.push(tokio::spawn(async move {
+            store.use_dashboard_code("dc-race", NOW + 1).await.unwrap()
+        }));
+    }
+    let mut won = 0;
+    for task in tasks {
+        if task.await.unwrap().is_some() {
+            won += 1;
+        }
+    }
+    assert_eq!(won, 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_session_that_comes_after_the_guard_is_not_deleted() {
     // Review B1-1, probe 1: the guard locks the sessions there are; one

@@ -240,9 +240,15 @@ impl Again {
                 .authenticate_key(&self.token, true, Some(self.client))
                 .await
         } else {
-            app.auth
-                .authenticate_bearer(&self.token, Some(self.client))
-                .await
+            let p = app
+                .auth
+                .authenticate_bearer_again(&self.token, Some(self.client))
+                .await?;
+            if p.is_dashboard() {
+                refuse_with_dashboard_off(app)
+                    .map_err(|e| openseat_types::Error::new(e.0.code, e.0.message))?;
+            }
+            Ok(p)
         }
     }
 }
@@ -395,6 +401,7 @@ impl FromRequestParts<Arc<App>> for Caller {
         };
         let mut p = p;
         if p.is_dashboard() {
+            refuse_with_dashboard_off(app)?;
             apply_dashboard_table(&mut p, parts, app.auth.now())?;
         }
         let token = token.to_owned();
@@ -405,6 +412,20 @@ impl FromRequestParts<Arc<App>> for Caller {
             inner,
         })
     }
+}
+
+/// With `dashboard.enabled` off no token of the dashboard is made, renewed
+/// or accepted (DB-25 (4)): one that is left from before is as good as
+/// none.
+pub(crate) fn refuse_with_dashboard_off(app: &App) -> ApiResult<()> {
+    if crate::dashboard::origin(&app.config).is_none() {
+        return Err(Error::new(
+            ErrorCode::AuthInvalidCredentials,
+            "This Hub has no dashboard, so the token of one is not valid.",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// What a request with a token of the `dashboard` form may do: the table
@@ -584,6 +605,29 @@ async fn grant(
     // A space the caller may not even open does not exist for them.
     if !rules::may_open(rules::Who::User(&subject), &access) {
         return Err(not_found("space with this name"));
+    }
+    // What an administrator reaches in a space by the role alone, and by no
+    // access of their own, needs the fresh sign-in of C7 when the token is
+    // the dashboard's: reads and changes alike (DB-25 (3)).
+    if p.is_dashboard()
+        && rules::may_administer(&subject)
+        && !p.has_fresh_dashboard_sign_in(app.now())
+    {
+        let plain = rules::without_admin_role(&subject);
+        let by_own_access = rules::may_open(rules::Who::User(&plain), &access)
+            && match role {
+                Role::Viewer => true,
+                Role::Collaborator => rules::may_deploy(&plain, &access),
+                Role::Owner => rules::may_manage_access(&plain, &access),
+            };
+        if !by_own_access {
+            return Err(Error::new(
+                ErrorCode::AuthFreshSigninRequired,
+                "An administrator reaches a space that is not their own, or shared with them,                  only after a sign-in within the last 15 minutes, with the password or the \
+                 provider asked again. Sign in again, and the dashboard goes on.",
+            )
+            .into());
+        }
     }
     let allowed = match role {
         Role::Viewer => true,

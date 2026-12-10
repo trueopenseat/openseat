@@ -70,7 +70,8 @@ pub fn is_dashboard_exchange(path: &str) -> bool {
 ///
 /// * `GET`, `HEAD` and `OPTIONS` pass.
 /// * `POST` to a SAML assertion consumer address ([`is_saml_acs`]) passes.
-/// * `POST` to the dashboard's exchange ([`is_dashboard_exchange`]) passes.
+/// * `POST` to the dashboard's exchange ([`is_dashboard_exchange`]) passes
+///   when it carries no cookie (DB-25 (7)).
 /// * A bearer token without any cookie passes: that is a client of the
 ///   API, not a browser on someone's page.
 /// * A `Sec-Fetch-Site` header, if there is one, must say `same-origin`.
@@ -86,7 +87,9 @@ pub fn check(
     own: &[String],
 ) -> Result<(), Error> {
     if is_safe(method)
-        || (*method == Method::POST && (is_saml_acs(path) || is_dashboard_exchange(path)))
+        || (*method == Method::POST
+            && (is_saml_acs(path)
+                || (is_dashboard_exchange(path) && !headers.contains_key(header::COOKIE))))
     {
         return Ok(());
     }

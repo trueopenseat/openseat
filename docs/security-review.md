@@ -941,12 +941,20 @@ second person. The document that says what the token is and does:
     cut to its session's end. Renewal reads the session without touching
     it.
 *   **A copy.** A replaced token stays in the database, marked, until it
-    expires. Its use ends every dashboard token of the session and records
-    `dashboard.token_reused` (the user, the address, a count; never a
-    value). The replacement is one statement that decides, so two renewals
-    of one token make one successor and the second ends the session's
-    tokens. A client that sends a call with the old token while its renewal
-    is in flight ends its own session's tokens: it must queue its calls.
+    expires, and is accepted for 30 seconds after its replacement (a second
+    tab, a call in flight). A renewal with it is refused and ends nothing.
+    After the 30 seconds its use ends every dashboard token of the session
+    and records `dashboard.token_reused` (the user, the address, a count;
+    never a value). The replacement is one statement that decides, so two
+    renewals of one token make one successor. On PostgreSQL making a token
+    and ending the tokens take the session's row first (kind O), so a
+    renewal cannot leave a live successor of an ended session. A followed
+    stream keeps the token it was opened with while the session lives and
+    the user is enabled. `GET /auth/dashboard` makes a row (at most ten
+    unused codes a session, the oldest goes) and is no use of the session.
+    With the dashboard off nothing is made, renewed or accepted. The
+    exchange is exempt from the origin rule only without a cookie. The
+    password exchange does not take a dashboard token as its known browser.
 *   **Administrators.** The administrator's reads need `signed_in_at` of
     the bound session within fifteen minutes: the password checked at
     sign-in, or a provider asked again. A session from an ordinary
@@ -954,9 +962,11 @@ second person. The document that says what the token is and does:
     the server until the browser signs in afresh (Q50, `fresh_sign_in`).
     The scope `admin` is given only for the request of such a read; the
     table refuses every administrator's write.
+    An administrator who reaches a space only by the role, not as owner or by
+    a grant, needs the same fresh sign-in for its reads and its changes; the
+    list leaves such spaces out without it.
 *   **What is left.** The dashboard's pages, which hold the token in memory
-    (D3b); the review pages (D3a3). The limit on codes per browser is not
-    there. Firefox and WebKit have not run the exchange (DB-21).
+    (D3b); the review pages (D3a3). Firefox and WebKit have not run the exchange (DB-21).
 *   **Tests.** `tests/dashboard_token.rs` (the exchange through the pages
     and the API, the table over every row, the never-list, administrators'
     reads, the copy and its event, the end with the session by sign-out,
