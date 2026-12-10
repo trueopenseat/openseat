@@ -543,36 +543,36 @@ async fn launch_settings_replace_instances_ready_first_and_are_kept_only_if_that
     assert_eq!(hub.reload(empty.id).await.settings, settings);
 }
 
-/// DB-28 (1): the change carries keys and their values, and lays them on the
-/// settings as they stand where it stores them, after the rollout.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_setting_another_person_set_during_a_rollout_stays() {
+/// Runs a settings change that replaces the instances, and lets `other`
+/// write to the stored space, as another person would, while it rolls out.
+/// Returns the change, ended.
+async fn rollout_with_another_writer(
+    hub: &Hub,
+    space: &Space,
+    settings: SpaceSettings,
+    other: impl Fn(&mut SpaceSettings),
+) -> openseat_store::model::Change {
     use openseat_store::repo::SpaceRepo;
-    let hub = Hub::new().await;
-    let (space, _version) = deployed(&hub, "").await;
-    let first = only_ready(&hub, &space);
-    let original = hub.reload(space.id).await.settings;
-
     // The new instance takes several probes to be ready: the rollout lasts.
     hub.fake.push_behaviour(Behaviour::ReadyAfterProbes(3));
-    let mut settings = original.clone();
-    settings
-        .launch
-        .env
-        .insert("LOG_LEVEL".into(), "debug".into());
     let SettingsOutcome::Change(change) = hub
         .deployer
-        .change_settings(space.id, hub.user, settings.clone(), None, false)
+        .change_settings(space.id, hub.user, settings, None, false)
         .await
         .unwrap()
     else {
         panic!("a launch setting is a change to follow");
     };
-    // Another person sets a key of their own meanwhile.
+    // The rollout has begun: the new spec is with the dispatcher.
+    hub.until("the rollout to begin", || async {
+        hub.dispatcher
+            .status(space.id)
+            .is_some_and(|status| status.changing)
+    })
+    .await;
     for _ in 0..20 {
         let mut now = hub.reload(space.id).await;
-        now.settings.capacity.max_instances = Some(3);
-        now.settings.retention.versions_kept = Some(7);
+        other(&mut now.settings);
         match hub.store.update_space(&now).await {
             Ok(_) => break,
             Err(openseat_store::repo::StoreError::Conflict) => continue,
@@ -595,15 +595,189 @@ async fn a_setting_another_person_set_during_a_rollout_stays() {
         hub.clock.advance(std::time::Duration::from_secs(1));
         hub.breathe().await;
     }
-    hub.succeeded(&change).await;
+    hub.finish_change(&change).await
+}
+
+/// DB-28 (1) and DB-29 (2): the change carries keys and their values, and
+/// lays them on the settings as they stand where it stores them, after the
+/// rollout; and the instances, which were given the settings without the
+/// other person's keys, are brought to what is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_setting_another_person_set_during_a_rollout_stays() {
+    let hub = Hub::new().await;
+    let (space, _version) = deployed(&hub, "").await;
+    let first = only_ready(&hub, &space);
+    let mut settings = hub.reload(space.id).await.settings;
+    settings
+        .launch
+        .env
+        .insert("LOG_LEVEL".into(), "debug".into());
+    let change = rollout_with_another_writer(&hub, &space, settings, |s| {
+        s.capacity.max_instances = Some(3);
+        s.retention.versions_kept = Some(7);
+        // A key that replaces the instances too.
+        s.launch.env.insert("OTHER".into(), "1".into());
+    })
+    .await;
+    assert_eq!(
+        change.state,
+        ChangeState::Succeeded,
+        "{:?}",
+        hub.deployer.change_error(&change)
+    );
     let stored = hub.reload(space.id).await.settings;
     assert_eq!(
         stored.launch.env.get("LOG_LEVEL").map(String::as_str),
         Some("debug")
     );
+    assert_eq!(
+        stored.launch.env.get("OTHER").map(String::as_str),
+        Some("1")
+    );
     assert_eq!(stored.capacity.max_instances, Some(3), "{stored:?}");
     assert_eq!(stored.retention.versions_kept, Some(7), "{stored:?}");
-    let _ = replaced(&hub, &space, &first).await;
+    // What runs holds both changes.
+    hub.until("the instances to follow the stored settings", || async {
+        let wanted = hub.deployer.wanted_spec(space.id).await.unwrap().unwrap();
+        hub.dispatcher.status(space.id).unwrap().spec_hash == Some(wanted.spec_hash)
+            && hub.instances(space.id, InstanceState::Ready).len() == 1
+    })
+    .await;
+    let running = only_ready(&hub, &space);
+    assert_ne!(running, first);
+    let env = hub.spec_of(&running).env;
+    assert_eq!(env["LOG_LEVEL"], "debug");
+    assert_eq!(env["OTHER"], "1");
+    assert_in_step(&hub, &space).await;
+}
+
+/// DB-29 (3): two changes that are each valid alone are not stored as
+/// settings no deployment accepts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_changes_that_are_valid_alone_but_not_together_are_not_stored() {
+    let hub = Hub::new().await;
+    let (space, _version) =
+        deployed(&hub, "[capacity]\nmin_instances = 1\nmax_instances = 4\n").await;
+    let before = hub.reload(space.id).await.settings;
+    // This person lowers the most, and restarts the instances with it.
+    let mut settings = before.clone();
+    settings.capacity.max_instances = Some(2);
+    settings.launch.env.insert("MODE".into(), "x".into());
+    // Another person raises the least: valid with a most of 4.
+    let change = rollout_with_another_writer(&hub, &space, settings, |s| {
+        s.capacity.min_instances = Some(3);
+    })
+    .await;
+    assert_eq!(change.state, ChangeState::Failed);
+    assert_eq!(
+        change.error_code,
+        Some(ErrorCode::ConflictRevision),
+        "{:?}",
+        hub.deployer.change_error(&change)
+    );
+    let stored = hub.reload(space.id).await.settings;
+    assert_eq!(stored.capacity.min_instances, Some(3));
+    assert_eq!(stored.capacity.max_instances, Some(4), "{stored:?}");
+    assert!(!stored.launch.env.contains_key("MODE"), "{stored:?}");
+    // What runs is what is stored.
+    hub.until("the instances to follow the stored settings", || async {
+        let wanted = hub.deployer.wanted_spec(space.id).await.unwrap().unwrap();
+        hub.dispatcher.status(space.id).unwrap().spec_hash == Some(wanted.spec_hash)
+    })
+    .await;
+    for instance in hub.instances(space.id, InstanceState::Ready) {
+        assert!(!hub.spec_of(&instance).env.contains_key("MODE"));
+    }
+}
+
+/// DB-29 (4): the owner's approval is recorded for the settings of the
+/// change, not for settings that hold another person's key as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_owners_approval_is_not_recorded_for_settings_that_hold_more() {
+    use openseat_store::repo::IntegrationRepo;
+    let hub = Hub::new().await;
+    let (space, _version) = deployed(&hub, "").await;
+    let digest = |s: &Space| openseat_deploy::approval::settings_digest(&s.settings);
+    let approved_at_first = hub.store.space_hub(space.id).await.unwrap().approved;
+    assert_eq!(
+        approved_at_first.settings,
+        Some(digest(&hub.reload(space.id).await))
+    );
+
+    // Alone, the change is approved.
+    let mut settings = hub.reload(space.id).await.settings;
+    settings.launch.env.insert("A".into(), "1".into());
+    let change = rollout_with_another_writer(&hub, &space, settings, |_| {}).await;
+    assert_eq!(change.state, ChangeState::Succeeded);
+    assert!(hub.deployer.change_note(&change).is_none());
+    let now = hub.reload(space.id).await;
+    let approved = hub.store.space_hub(space.id).await.unwrap().approved;
+    assert_eq!(approved.settings, Some(digest(&now)));
+
+    // With another person's key in the stored settings, it is not.
+    let mut settings = now.settings.clone();
+    settings.launch.env.insert("B".into(), "2".into());
+    let change = rollout_with_another_writer(&hub, &space, settings, |s| {
+        s.capacity.max_instances = Some(3);
+    })
+    .await;
+    assert_eq!(change.state, ChangeState::Succeeded);
+    let after = hub.reload(space.id).await;
+    assert_eq!(after.settings.capacity.max_instances, Some(3));
+    let kept = hub.store.space_hub(space.id).await.unwrap().approved;
+    assert_eq!(
+        kept.settings, approved.settings,
+        "the approval stays as it was"
+    );
+    assert_ne!(kept.settings, Some(digest(&after)));
+    let note = hub
+        .deployer
+        .change_note(&change)
+        .expect("the change says so");
+    assert!(note.contains("approval"), "{note}");
+}
+
+/// DB-29 (1): a space that was never deployed has its settings stored as
+/// keys, never whole: a change that passed `If-Match` together with another
+/// one does not remove its key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changes_made_at_once_to_a_space_never_deployed_keep_every_key() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    let read = hub.reload(space.id).await;
+    let mut tasks = Vec::new();
+    let start = std::sync::Arc::new(tokio::sync::Barrier::new(32));
+    for n in 0..32 {
+        let start = start.clone();
+        let deployer = hub.deployer.clone();
+        let user = hub.user;
+        let mut settings = read.settings.clone();
+        settings.launch.env.insert(format!("KEY_{n}"), "x".into());
+        let id = space.id;
+        let revision = read.revision;
+        tasks.push(tokio::spawn(async move {
+            start.wait().await;
+            deployer
+                .change_settings(id, user, settings, Some(revision), false)
+                .await
+                .map(|_| n)
+        }));
+    }
+    let mut made = Vec::new();
+    for task in tasks {
+        match task.await.unwrap() {
+            Ok(n) => made.push(n),
+            Err(e) => assert_eq!(e.code, ErrorCode::ConflictRevision, "{e:?}"),
+        }
+    }
+    assert!(!made.is_empty());
+    let stored = hub.reload(space.id).await.settings;
+    for n in made {
+        assert!(
+            stored.launch.env.contains_key(&format!("KEY_{n}")),
+            "KEY_{n} was answered and lost: {stored:?}"
+        );
+    }
 }
 
 /// DB-28 (2): that a secret must be there, or must not be, is decided in the

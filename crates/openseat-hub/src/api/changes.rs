@@ -30,6 +30,7 @@ pub fn change_out(app: &App, change: model::Change, space: &SpaceName) -> Change
             model::ChangeState::Failed => ChangeState::Failed,
         },
         error: app.deployer.change_error(&change),
+        note: app.deployer.change_note(&change),
         created_at: Timestamp::from_millis(change.created_at),
         finished_at: change.finished_at.map(Timestamp::from_millis),
     }

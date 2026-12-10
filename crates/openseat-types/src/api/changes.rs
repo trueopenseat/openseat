@@ -52,6 +52,11 @@ pub struct Change {
     pub kind: ChangeKind,
     pub state: ChangeState,
     pub error: Option<ErrorBody>,
+    /// What the Hub says of a change besides its error, such as that the
+    /// owner's approval of the settings was not recorded because they were
+    /// stored together with another person's change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub created_at: Timestamp,
     pub finished_at: Option<Timestamp>,
 }

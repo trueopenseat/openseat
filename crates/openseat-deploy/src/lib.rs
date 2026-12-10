@@ -152,6 +152,9 @@ pub(crate) struct Running {
 pub(crate) struct KnownChange {
     pub done: watch::Receiver<bool>,
     pub error: Option<ErrorBody>,
+    /// What the change says besides an error (the owner's approval was not
+    /// recorded).
+    pub note: Option<String>,
 }
 
 pub(crate) struct Inner<S> {
