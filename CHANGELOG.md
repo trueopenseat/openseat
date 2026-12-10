@@ -11071,3 +11071,25 @@ The round answers decision C142 of the specification (the review
   `systemd`, 5 s on `podman`; the Hub arms runs only) say what the code
   does. `docs/cluster.md` names the lines of the plan for several nodes on
   a real backend as not tested.
+
+### Stage 5, piece 5.2d2, the third fix round (C153)
+
+- **A Podman run of an earlier release gets no deadline.** Its shim does
+  not read the deadline file, so arming it was no proof that it would be
+  stopped. The Hub writes a note beside each run's socket directory when
+  it makes the run; without the note, `move_run_deadline` answers
+  `NotGoing` and nothing is recorded. No call to the engine is made. The
+  run is lost as `may_still_run` and not retried if its node goes (see
+  `docs/upgrade.md`).
+- **The shim reads the deadline file once before it starts the
+  command.** A run whose deadline passed while its container was made
+  does no work; it says so in its log and ends with the record of a
+  deadline.
+- **The helper's arming lock is per unit**, kept only while in use, and
+  every command of an arming has a limit of 20 seconds, after which the
+  child is killed and the request fails with the earlier timer standing.
+- `is_older_timer` takes digits only.
+- Docs: what a downgraded helper's old timers do; the Podman run of an
+  earlier release.
+- Tests: the first arming answered "not going" (`jobs.rs`), the note and
+  the shim's start check, two units arming at once, a hung command.

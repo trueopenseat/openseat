@@ -652,6 +652,15 @@ deployment. A client of stage 4 or later reads a trigger, a state or a
 protection it does not know and shows it as `unknown`, or leaves the
 protection out.
 
+### Podman runs that are going during the upgrade (stage 5, piece 5.2d2)
+
+A Podman run whose container an earlier release made keeps going through
+the upgrade, and the new Hub adopts it. Its shim does not read a deadline
+file, so the Hub gives it no moving deadline and records it as having
+none. If its node is lost, the run is recorded `lost` with
+`may_still_run` and is never started again by itself. Runs started after
+the upgrade have the deadline.
+
 ### Provider setting `fresh_sign_in` (dashboard D2a)
 
 No migration. One rule for which provider may be asked to sign a person in

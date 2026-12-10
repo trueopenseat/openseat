@@ -476,6 +476,16 @@ of is never retried; a timer that the helper armed and the Hub did not
 hear of leaves a run that is stopped and not retried, which is the safe
 side.
 
+After a helper is replaced by an older one, the timers it armed before
+are still there. A timer fires at its deadline whatever the Hub says
+afterwards, so a healthy run that the Hub can no longer extend is stopped
+within the grace, and is recorded without a deadline and not retried. A
+Podman run that was started by an earlier release has a shim that does
+not read the deadline file. The Hub gives it none, its row says so, and
+it is not retried when its node is lost. A shim that finds its deadline
+already passed when it starts does not start the command; the run ends
+as stopped at its deadline.
+
 ### Directories of runs that are left behind
 
 Each run has a directory `runs/<run id>` in the data directory, which is

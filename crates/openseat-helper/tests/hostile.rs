@@ -7110,3 +7110,63 @@ fn two_deadlines_of_one_unit_at_once_leave_exactly_one_timer_the_newer() {
         host.next.store(0, std::sync::atomic::Ordering::SeqCst);
     }
 }
+
+/// A service manager whose start of a timer waits until another unit's
+/// start is there too.
+struct Meeting {
+    inside: std::sync::atomic::AtomicUsize,
+    met: std::sync::atomic::AtomicUsize,
+}
+
+impl TimerHost for Meeting {
+    fn timer_now(&self) -> Duration {
+        Duration::from_secs(1_000)
+    }
+    fn generation(&self, _service: &str) -> u64 {
+        1
+    }
+    fn start_timer(&self, _plan: &TimerPlan) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+        self.inside.fetch_add(1, Ordering::SeqCst);
+        let waited = std::time::Instant::now();
+        while self.inside.load(Ordering::SeqCst) < 2 && waited.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if self.inside.load(Ordering::SeqCst) >= 2 {
+            self.met.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+    fn stop_earlier(&self, _service: &str, _keep: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// [C153(3)] The armings of two units are at work at the same time: one
+/// does not wait for the other's commands.
+#[test]
+fn the_deadlines_of_two_units_are_armed_at_the_same_time() {
+    let host = Meeting {
+        inside: Default::default(),
+        met: Default::default(),
+    };
+    std::thread::scope(|scope| {
+        for unit in ["openseat-r-1-1.service", "openseat-r-1-2.service"] {
+            let host = &host;
+            scope.spawn(move || {
+                openseat_helper::deadline::arm_deadline(
+                    host,
+                    unit,
+                    Duration::from_secs(30),
+                    vec!["/bin/true".to_owned()],
+                )
+                .unwrap();
+            });
+        }
+    });
+    assert_eq!(
+        host.met.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "each saw the other inside its start"
+    );
+}

@@ -1051,6 +1051,14 @@ run when this was written.
     then stops the unit. The end is `deadline` only with the mark and a
     unit that did not end by itself.
 
+*   Every command the helper runs to arm a timer (`systemd-run`, the
+    `systemctl` calls) has a time limit of 20 seconds. A command that
+    does not answer is killed and the request fails; the timer armed
+    before stands. The lock that keeps two armings of a unit apart is
+    per unit, so a slow unit does not delay another. The `systemctl stop`
+    of the timer's own program, which waits for the run to stop, has no
+    limit of its own.
+
 ### Why this does not widen what the helper can do
 
 *   The caller is the Hub's user, as for every request. The request can

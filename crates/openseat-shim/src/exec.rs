@@ -714,6 +714,25 @@ pub fn run(options: &Options) -> u8 {
     let Some((program, rest)) = options.command.split_first() else {
         return 2;
     };
+    // The deadline file is read once before the command starts: a run
+    // whose deadline has passed (its Hub was gone while the container was
+    // made) does no work, and ends as if the deadline had stopped it
+    // (C153(2)).
+    if let Some(file) = &options.deadline_file
+        && deadline_file_passed(file)
+    {
+        say.line("the run's deadline had passed before it started: the command is not started");
+        let record = ExitRecord {
+            status: Some(i32::from(DEADLINE_STATUS)),
+            deadline: true,
+            moved_deadline: true,
+            tree_limit: Some(false),
+            ..ExitRecord::default()
+        };
+        write_record(place, &record, &mut say);
+        say.close();
+        return DEADLINE_STATUS;
+    }
     // Started with no signal blocked (`signals::unblocked`).
     let mut command = signals::unblocked(program);
     command.args(rest).env_clear();
@@ -936,6 +955,26 @@ pub fn deadline_reached(clock: DeadlineClock, at: u64, boot_now: u64, mono_now: 
 
 fn clock_secs(id: rustix::time::ClockId) -> u64 {
     u64::try_from(rustix::time::clock_gettime(id).tv_sec).unwrap_or(0)
+}
+
+/// The status of a run that a deadline ended before it started: that of a
+/// run ended by `TERM`, which is how the Hub reads a deadline.
+const DEADLINE_STATUS: u8 = 143;
+
+/// Whether `file` holds a deadline that is already reached.
+fn deadline_file_passed(file: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return false;
+    };
+    let Some((clock, at)) = parse_deadline_file(&text) else {
+        return false;
+    };
+    deadline_reached(
+        clock,
+        at,
+        clock_secs(rustix::time::ClockId::Boottime),
+        clock_secs(rustix::time::ClockId::Monotonic),
+    )
 }
 
 /// Reads `file` once a second. The first word is the clock its writer

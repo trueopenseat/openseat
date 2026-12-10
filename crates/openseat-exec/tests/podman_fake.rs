@@ -7159,9 +7159,23 @@ async fn the_moving_deadline_of_a_run_is_a_file_beside_its_socket_which_the_run_
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert!(
-        names.iter().all(|n| n == "deadline" || n == "l"),
+        names
+            .iter()
+            .all(|n| n == "deadline" || n == "l" || n == "deadline-read"),
         "only the log's socket and the deadline are there: {names:?}"
     );
+    // A run whose container an earlier release made has no note that its
+    // shim reads the file: nothing is armed, nothing is written (C153(1)).
+    let note = file.parent().unwrap().join("deadline-read");
+    assert!(note.exists(), "the start wrote the note");
+    std::fs::remove_file(&note).unwrap();
+    let older = backend
+        .move_run_deadline(&run, Duration::from_secs(7000), grace)
+        .await
+        .unwrap();
+    assert_eq!(older, openseat_exec::backend::DeadlineSet::NotGoing);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "boottime 5000\n");
+    std::fs::write(&note, b"").unwrap();
     // Not in the directory the run writes.
     assert!(
         !place

@@ -11,7 +11,9 @@
 //! suspension. A suspension while the timer is armed is what the trial
 //! decides; this function does not.
 
+use std::collections::BTreeMap;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// How long is left until `deadline_ms` on the boot clock, given that
@@ -164,29 +166,116 @@ pub trait TimerHost: Send + Sync {
 
 /// Arms the deadline. This is the one function the trial of C91 changes.
 ///
-/// One deadline is armed at a time: the helper serves each connection on
-/// a thread of its own, and two armings of a unit that overlapped could
-/// each stop the other's timer and leave none (C151(3)).
+/// One deadline of a unit is armed at a time: the helper serves each
+/// connection on a thread of its own, and two armings of a unit that
+/// overlapped could each stop the other's timer and leave none (C151(3)).
+/// Armings of other units do not wait for it (C153(3)).
 pub fn arm_deadline(
     host: &dyn TimerHost,
     service: &str,
     left: Duration,
     program: Vec<String>,
 ) -> Result<(), String> {
-    static ARMING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    // A panic in an earlier arming leaves nothing half-done that the next
-    // one cannot see, so a poisoned lock is taken as it is.
-    let _one_at_a_time = ARMING.lock().unwrap_or_else(|e| e.into_inner());
-    let plan = timer_plan(
-        service,
-        host.timer_now(),
-        left,
-        host.generation(service),
-        program,
-    );
-    host.start_timer(&plan)?;
-    host.stop_earlier(service, &plan.unit)?;
-    Ok(())
+    let lock = UnitLock::of(service);
+    let armed = {
+        // A panic in an earlier arming leaves nothing half-done that the
+        // next one cannot see, so a poisoned lock is taken as it is.
+        let _one_at_a_time = lock.0.lock().unwrap_or_else(|e| e.into_inner());
+        let plan = timer_plan(
+            service,
+            host.timer_now(),
+            left,
+            host.generation(service),
+            program,
+        );
+        host.start_timer(&plan)
+            .and_then(|()| host.stop_earlier(service, &plan.unit))
+    };
+    lock.release(service);
+    armed
+}
+
+/// The lock of one unit's arming. The map holds a lock only while some
+/// arming of its unit holds or waits for it, so it does not grow.
+struct UnitLock(Arc<Mutex<()>>);
+
+static UNIT_LOCKS: Mutex<BTreeMap<String, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+
+impl UnitLock {
+    fn of(service: &str) -> Self {
+        let mut map = UNIT_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        Self(Arc::clone(map.entry(service.to_owned()).or_default()))
+    }
+
+    /// Takes the unit's entry out of the map when nobody else has it.
+    fn release(self, service: &str) {
+        let mut map = UNIT_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        // The map's own and this one.
+        if Arc::strong_count(&self.0) == 2 {
+            map.remove(service);
+        }
+    }
+}
+
+/// How many unit locks are kept now. For tests.
+pub fn unit_locks_kept() -> usize {
+    UNIT_LOCKS.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+/// The longest any command of the arming may take. The timers are
+/// started and listed by systemd, which answers in a moment; one that does
+/// not answer ends the request with an error, and the earlier timer stands.
+pub const COMMAND_LIMIT: Duration = Duration::from_secs(20);
+
+/// Runs `command` and returns its status and standard output. After
+/// `limit` the child is killed and an error is returned.
+pub fn run_limited(
+    command: &mut Command,
+    limit: Duration,
+) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
+    use std::io::Read;
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "cannot run `{}`: {e}",
+                command.get_program().to_string_lossy()
+            )
+        })?;
+    let mut out = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        if let Some(out) = out.as_mut() {
+            let _ = out.read_to_end(&mut text);
+        }
+        text
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < limit => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                // The reader ends with the pipe's last writer; not waited
+                // for, in case a grandchild keeps it.
+                return Err(format!(
+                    "`{}` did not answer within {} s",
+                    command.get_program().to_string_lossy(),
+                    limit.as_secs().max(1)
+                ));
+            }
+            Err(e) => return Err(format!("cannot wait for a command: {e}")),
+        }
+    };
+    let text = reader.join().unwrap_or_default();
+    Ok((status, text))
 }
 
 /// The service manager on this host: `systemd-run`, then `systemctl`.
@@ -202,18 +291,23 @@ impl TimerHost for SystemdTimers {
     }
 
     fn start_timer(&self, plan: &TimerPlan) -> Result<(), String> {
-        let status = Command::new("systemd-run")
-            .args(systemd_run_args(plan))
-            .status()
-            .map_err(|e| format!("cannot run systemd-run: {e}"))?;
+        let (status, _) = run_limited(
+            Command::new("systemd-run").args(systemd_run_args(plan)),
+            COMMAND_LIMIT,
+        )?;
         if !status.success() {
             return Err(format!("systemd-run did not arm the timer `{}`", plan.unit));
         }
-        let shown = Command::new("systemctl")
-            .args(["show", "--property=ActiveState", "--value", &plan.unit])
-            .output()
-            .map_err(|e| format!("cannot ask systemd about `{}`: {e}", plan.unit))?;
-        let state = String::from_utf8_lossy(&shown.stdout);
+        let (_, shown) = run_limited(
+            Command::new("systemctl").args([
+                "show",
+                "--property=ActiveState",
+                "--value",
+                &plan.unit,
+            ]),
+            COMMAND_LIMIT,
+        )?;
+        let state = String::from_utf8_lossy(&shown);
         if state.trim() == "active" {
             Ok(())
         } else {
@@ -228,21 +322,21 @@ impl TimerHost for SystemdTimers {
     fn stop_earlier(&self, service: &str, keep: &str) -> Result<(), String> {
         let stem = service.strip_suffix(".service").unwrap_or(service);
         let prefix = format!("dl-{stem}-");
-        let listed = Command::new("systemctl")
-            .args([
+        let (status, listed) = run_limited(
+            Command::new("systemctl").args([
                 "list-units",
                 "--all",
                 "--type=timer",
                 "--no-legend",
                 "--plain",
                 &format!("{prefix}*"),
-            ])
-            .output()
-            .map_err(|e| format!("cannot list the deadline timers: {e}"))?;
-        if !listed.status.success() {
+            ]),
+            COMMAND_LIMIT,
+        )?;
+        if !status.success() {
             return Err("systemd did not list the deadline timers".to_owned());
         }
-        let text = String::from_utf8_lossy(&listed.stdout);
+        let text = String::from_utf8_lossy(&listed);
         for line in text.lines() {
             let Some(name) = line.split_whitespace().next() else {
                 continue;
@@ -250,10 +344,10 @@ impl TimerHost for SystemdTimers {
             if !is_older_timer(&prefix, name, keep) {
                 continue;
             }
-            let stopped = Command::new("systemctl")
-                .args(["stop", name])
-                .status()
-                .map_err(|e| format!("cannot stop the timer `{name}`: {e}"))?;
+            let (stopped, _) = run_limited(
+                Command::new("systemctl").args(["stop", name]),
+                COMMAND_LIMIT,
+            )?;
             if !stopped.success() {
                 return Err(format!("systemd did not stop the timer `{name}`"));
             }
@@ -267,11 +361,13 @@ impl TimerHost for SystemdTimers {
 /// generation cannot be read is left alone: it is not one this code made.
 pub fn is_older_timer(prefix: &str, name: &str, keep: &str) -> bool {
     let generation = |timer: &str| -> Option<u64> {
-        timer
-            .strip_prefix(prefix)?
-            .strip_suffix(".timer")?
-            .parse()
-            .ok()
+        let number = timer.strip_prefix(prefix)?.strip_suffix(".timer")?;
+        // Digits only: not a sign, which `parse` would take.
+        number
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| number.parse().ok())
+            .flatten()
     };
     match (generation(name), generation(keep)) {
         (Some(this), Some(kept)) => this < kept,
@@ -434,6 +530,49 @@ mod tests {
     /// L1: two armings of one unit in the same instant get two names; the
     /// second timer is not refused for the name of the first.
     #[test]
+    fn a_command_that_does_not_answer_is_killed_and_the_arming_fails() {
+        let started = std::time::Instant::now();
+        let hung = run_limited(Command::new("sleep").arg("30"), Duration::from_millis(300));
+        assert!(hung.unwrap_err().contains("did not answer"));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        // One that answers gives its status and output.
+        let (status, text) = run_limited(
+            Command::new("sh").args(["-c", "echo active"]),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert!(status.success());
+        assert_eq!(text, b"active\n");
+    }
+
+    #[test]
+    fn the_locks_of_units_are_not_kept_after_their_armings() {
+        let host = Fake {
+            now: Duration::from_secs(5),
+            started: Default::default(),
+            stopped: Default::default(),
+        };
+        for n in 0..50 {
+            arm_deadline(
+                &host,
+                &format!("openseat-r-9-{n}.service"),
+                Duration::from_secs(5),
+                vec![],
+            )
+            .unwrap();
+        }
+        // Other tests may arm at the same time: only those of this test's
+        // names are looked for.
+        let kept = UNIT_LOCKS
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.starts_with("openseat-r-9-"))
+            .count();
+        assert_eq!(kept, 0);
+    }
+
+    #[test]
     fn only_a_timer_with_a_lower_generation_is_older() {
         let prefix = "dl-openseat-r-1-7-";
         let keep = "dl-openseat-r-1-7-50.timer";
@@ -441,6 +580,9 @@ mod tests {
         assert!(!is_older_timer(prefix, "dl-openseat-r-1-7-50.timer", keep));
         assert!(!is_older_timer(prefix, "dl-openseat-r-1-7-51.timer", keep));
         assert!(!is_older_timer(prefix, "dl-openseat-r-1-7-x.timer", keep));
+        // Digits only: `parse` would take a sign.
+        assert!(!is_older_timer(prefix, "dl-openseat-r-1-7-+3.timer", keep));
+        assert!(!is_older_timer(prefix, "dl-openseat-r-1-7-.timer", keep));
         assert!(!is_older_timer(prefix, "dl-openseat-r-1-8-1.timer", keep));
     }
 

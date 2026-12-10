@@ -5379,3 +5379,26 @@ async fn a_run_whose_backend_can_no_longer_arm_is_recorded_as_having_none_again(
         .unwrap();
     assert!(!hub.deployer.run(going.id).await.unwrap().has_deadline);
 }
+
+/// [C153(6)] The first arming of a run whose unit is over by the time the
+/// backend answers is told "not going" and records nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_arming_answered_not_going_leaves_the_run_recorded_as_having_no_deadline() {
+    let (hub, space) = deadline_hub(Duration::from_secs(120)).await;
+    hub.fake.hold_deadlines(true);
+    hub.fake.hold_run_finishes(true);
+    let going = request(&hub, space.id).await;
+    hub.until("the first arming to be asked", || async {
+        !deadline_calls(&hub, going.id).is_empty()
+    })
+    .await;
+    assert!(hub.fake.end_run(going.id, RunEnd::Success, Some(0)));
+    hub.fake.hold_deadlines(false);
+    for _ in 0..20 {
+        tick(&hub).await;
+    }
+    let row = hub.deployer.run(going.id).await.unwrap();
+    assert_eq!(row.state, RunState::Running, "its end is held: {row:?}");
+    assert!(!row.has_deadline, "{row:?}");
+    hub.fake.hold_run_finishes(false);
+}

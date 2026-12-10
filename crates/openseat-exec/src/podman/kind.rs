@@ -3836,6 +3836,11 @@ impl Backend for PodmanBackend {
         let _ = grace;
         let dir = self.host.trees.run_h.join(run.instance_id.as_str());
         async move {
+            // A run of an earlier release has a shim that does not read
+            // the file: nothing is armed, and the answer says so (C153(1)).
+            if !dir.join(runs::DEADLINE_NOTE).exists() {
+                return Ok(DeadlineSet::NotGoing);
+            }
             let written =
                 tokio::task::spawn_blocking(move || runs::write_moving_deadline(&dir, deadline))
                     .await

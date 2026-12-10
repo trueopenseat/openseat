@@ -86,6 +86,14 @@ use std::time::Duration;
 /// The name of the file the shim reads for the moving deadline.
 pub(crate) const DEADLINE_FILE: &str = "deadline";
 
+/// The note, in a run's Hub socket directory, that the run's container is
+/// made with a shim that reads [`DEADLINE_FILE`] (C153(1)). A release
+/// before this one made the directory and no note, and its shims do not
+/// read the file: a run it started, adopted after an upgrade, is never
+/// given a deadline, and its row says it has none. It is written with the
+/// directory, so no call to the engine is needed to know.
+pub(crate) const DEADLINE_NOTE: &str = "deadline-read";
+
 /// The file the shim reads for the moving deadline, on the clock that
 /// counts from boot (C91): `deadline` in the run's Hub socket directory
 /// `dir`,
@@ -1446,6 +1454,7 @@ impl PodmanBackend {
             let dir = rundir::make_run_dir(&run_i, &id, runtime_uid, host, hub_uid)?;
             rundir::write_env(dir.as_fd(), &env, host)?;
             rundir::make_socket_dir(&run_h, &id, runtime_uid, host)?;
+            std::fs::write(run_h.join(&id).join(DEADLINE_NOTE), b"")?;
             Ok(())
         })
         .await
