@@ -2498,8 +2498,9 @@ async fn a_streamlit_deployment_finds_its_launch_script_in_the_environment() {
 
 /// [C139(1)] A deployment reads the placement row of a space and makes
 /// one only when there is none: it never writes a minimum. A space with
-/// a minimum of 3, deployed twice, still has it, and `below_minimum`
-/// still reports it.
+/// a minimum of 3, deployed twice, still has it (the number is raised by the
+/// activation, from 5.2c2 on, and the minimum is left as it was), and
+/// `below_minimum` still reports it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deploying_a_space_twice_leaves_its_minimum_as_it_was() {
     use openseat_store::repo::PlacementRepo;
@@ -2526,7 +2527,12 @@ async fn deploying_a_space_twice_leaves_its_minimum_as_it_was() {
     hub.deployer.wanted_spec(space.id).await.unwrap().unwrap();
     let again = hub.store.placement_of(space.id).await.unwrap().unwrap();
     assert_eq!(again.minimum, 3, "a deployment wrote the minimum");
-    assert_eq!(again.wanted, row.wanted);
+    // The activation of the new version raised the number, in its own
+    // transaction (5.2c2): the nodes converge to it. The minimum stays.
+    assert!(
+        again.wanted > row.wanted,
+        "the activation of a version raises the number"
+    );
     let below = hub.store.below_minimum().await.unwrap();
     assert!(below.iter().any(|b| b.space == space.id), "{below:?}");
 }

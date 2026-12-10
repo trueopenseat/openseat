@@ -1736,3 +1736,39 @@ async fn a_slow_candidate_takes_over_while_the_poll_runs_and_the_change_is_not_r
         "one candidate, not asked for again by the poll"
     );
 }
+
+/// [C144(5), C97] A node that runs a space's version does not say that it
+/// lacks the version's environment: the tree it looks for is the one the
+/// environment serves, named by its claim, not the bare key. And a node
+/// whose served tree is gone from the data directory does lack it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_runs_a_version_does_not_lack_its_tree() {
+    let hub = Hub::new().await;
+    let a = hub.space("a").await;
+    hub.deploy(a.id, &fastapi_files(&project("a", ""), MAIN_PY))
+        .await;
+    let version = hub.active_version(a.id).await;
+    let row = hub
+        .store
+        .environment(version.environment_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    // The tree is named by its claim; the fake backend leaves no
+    // directory, so one is made where the node looks.
+    let tree = hub.tree(&row).await;
+    assert_ne!(tree, row.key, "the tree is named by a claim");
+    let dir = hub.layout.environment(&tree);
+    std::fs::create_dir_all(&dir).unwrap();
+    hub.deployer.converge(a.id).await;
+    assert!(
+        hub.deployer.unavailable_versions().is_empty(),
+        "{:?}",
+        hub.deployer.unavailable_versions()
+    );
+    // The served tree removed from the directory: the version is
+    // unavailable here.
+    std::fs::remove_dir_all(&dir).unwrap();
+    hub.deployer.converge(a.id).await;
+    assert_eq!(hub.deployer.unavailable_versions(), vec![version.id]);
+}

@@ -11295,7 +11295,9 @@ instance on one node.
   the user, `restamp` takes the maximum and answers `Restamped`.
 - **What `lacks()` reads of the shared directory goes through the
   guarded calls**, as does the platform check of the set of
-  instances.
+  instances. It looks for the tree the environment serves, named by its
+  claim, and not for the bare key: a node that ran a version had said
+  that it lacked it, and no node made up the minimum of the space.
 - **The status per node of a space is for collaborators and above**
   (the `nodes` field of the space in the API), as the web page shows it.
 - A version that is no longer active loses its entry of unavailable

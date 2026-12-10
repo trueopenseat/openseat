@@ -928,8 +928,11 @@ impl<S: Store + 'static> Deployer<S> {
         // directory that does not answer is an error, not "lacks": the
         // next poll asks again.
         let look = |what: &str, e: std::io::Error| crate::util::io_error(what, &e);
-        if inner.backends.platform_changed(&environment.key).await? == Some(true)
-            || !openseat_types::shared::files::is_dir(&inner.layout.environment(&environment.key))
+        // The tree a start would run from: the one the environment serves,
+        // named by its claim (C97, C149), not the bare key.
+        let tree = self.served_tree_of(&environment).await?;
+        if inner.backends.platform_changed(&tree).await? == Some(true)
+            || !openseat_types::shared::files::is_dir(&inner.layout.environment(&tree))
                 .await
                 .map_err(|e| look("cannot look at the environment", e))?
         {
