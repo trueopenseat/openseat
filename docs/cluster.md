@@ -552,27 +552,40 @@ a tree is never built again in its place, so the instances that run from
 the old tree go on. The tree that a rebuild replaces is the one the row
 records when the build ends, read by the store in the same transaction
 that records the new tree. It is an *old tree*; the holder of the lease
-`retention` removes it a day later, once nothing runs from it: no version
+`retention` removes it a day later, once nothing holds it: no version
 that uses the environment has an entry of a member that is not ended, no
-run of such a version is unfinished, and no instance on the node of the
-holder runs a version that uses the environment. The last condition is
-what holds the tree where the Hub keeps no entries (SQLite): a space that
-shares a rebuilt environment and was not deployed again goes on from the
-old tree for as long as its instance runs. An instance holds every old
-tree of its environment until it ends. The same holder removes a tree
+run of such a version is unfinished, and nothing on the node of the
+holder names it. A tree is held by every spec the node's dispatcher has
+that names it, also for a space that has no instance (the default), and by
+every instance of the node that runs from it. That is what holds the tree
+where the Hub keeps no entries (SQLite). When a build replaces the tree of
+an environment, the spaces of the node that use it are given their spec
+anew, so that the old tree is named by none of them once their instances
+have gone on to the new one. An instance of a spec that its space no
+longer wants, found again at a start, names no tree and holds every old
+tree of its environment. The holder asks again, under the lock of the
+tree's key, right before it removes a tree. The same holder removes a tree
 under the environments' directory that no row records, no claim is making
 and no old-tree row names, and the note of a build beside it, when it is a
 day old by the pass's clock. That day is its own and is not the grace of
 an unused bundle.
 
-**What a start touches.** A start heals no note and removes no tree under
-the environments' directory except the trees of the claims it lets go:
-those of the members whose work it takes (the member it succeeds, the
-ended members of its own name, and every ended member where the build
-admits one member). A build of a member that lives, and the build of an
+**What a start touches.** A start removes no tree under the
+environments' directory except the trees of the claims it lets go: those
+of the members whose work it takes. It takes over the member it succeeds
+and the members its snapshot of the members showed ended (the ended
+members of its own name, and every ended member where the build admits
+one member); a member that joined after the snapshot is not taken, and
+the store lets a claim go only for its holder or when its holder's row is
+ended. A build of a member that lives, and the build of an
 ended member of another name, are left as they are; the first is its
 builder's, the second is the janitor's, and a tree no one owns is removed
-by the pass above. A row that is `building` and that no claim holds is
+by the pass above. The one note a start puts right is one an earlier
+release left under a bare name, with no claim number (`.building-<key>`,
+`.replaced-<key>`, `.removing-<key>`): no member builds under such a name
+any more, so it is nobody's build, also on a shared directory. The
+housekeeping of the Podman kind leaves the note of every claimed tree
+alone, since it may be another member's build. A row that is `building` and that no claim holds is
 judged by the tree it records (`ready` again when that tree is whole);
 a row with no recorded tree is marked `failed` only where no ended member
 of another name may have made the build. A cache's claim is released only

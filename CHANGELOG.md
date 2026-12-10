@@ -18,20 +18,29 @@ See the status and the known limitations in the [README](./README.md).
   `environment_claims`, `environment_builds`, `old_trees` and
   `cache_claims`; `db copy` copies the first and third and leaves out the
   others.
-- A start heals no note of a build and removes no tree except those of
-  the claims of the members whose work it takes. Rows that are `building`
-  are judged by the tree they record and by their claim. The heal of
-  every key at a start, `heal_all`, is removed from the backends.
+- A start removes no tree except those of the claims of the members whose
+  work it takes: the member it succeeds and the members its snapshot
+  showed ended; the store lets a claim go only for its holder or when its
+  holder is ended. Rows that are `building` are judged by the tree they
+  record and by their claim. The heal of every key at a start is
+  replaced by one heal of what an earlier release left under a bare name
+  (`heal_bare`); the Podman housekeeping leaves every claimed tree's note
+  alone.
 - The tree a rebuild replaces is read by the store when the claim ends,
   so a tree that another member recorded meanwhile is not lost; a number
   that comes again for a new row of a key forgets the old-tree row of its
   name.
+- The guard of a claim is made right after the claim is taken and is
+  disarmed only after the release has been awaited.
 - A deployment that is cancelled while its environment is built lets go
   of its claim at once; before, the claim stayed held by the living member
   and every other deployment of the environment waited for it.
-- An old tree is held by the instances of this node too: where the Hub
-  keeps no placement entries (SQLite), the clean-up asks the node's own
-  instances before it removes one. Old trees and unrecorded trees have a
+- An old tree is held by every spec of the node that names it and by
+  every instance of the node that runs from it, also where the Hub keeps
+  no placement entries (SQLite); a space with no instance keeps the tree
+  it would start from. When a build replaces a tree, the spaces of the
+  node that use the environment are given their spec anew. The clean-up
+  asks again under the tree's lock before it removes one. Old trees and unrecorded trees have a
   day of their own, not the grace of an unused bundle.
 
 ### What exists

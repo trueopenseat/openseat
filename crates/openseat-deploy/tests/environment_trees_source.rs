@@ -1,17 +1,33 @@
-//! Read by test (stage 5, piece 5.2b2; C97, C145): no call renames or
+//! Read by test (stage 5, piece 5.2b2; C97, C145, C147): no call renames or
 //! removes a tree under the environments' directory outside the builder
-//! (the executor crate and the helper, which does what the builder asks)
-//! and the retention pass (`retention.rs`, with the rows of remains that
-//! it works through in `remains.rs`). In particular no start, no
-//! deployment and no recovery removes a tree itself: a start lets go of
+//! (named files of the executor, and the helper, which does what the
+//! builder asks) and the retention pass (`retention.rs`, with the rows of
+//! remains that it works through in `remains.rs`). In particular no start,
+//! no deployment and no recovery removes a tree itself: a start lets go of
 //! the claims of the members it takes over and asks the retention code to
-//! remove their trees.
+//! remove their trees, by two wrappers that only two functions call.
 
 use std::path::{Path, PathBuf};
 
+/// The text of a source file up to its tests module: the first
+/// `#[cfg(test)]` that stands before a `mod` item, not the first test
+/// attribute of the file, which can be a single function.
+fn without_tests(text: &str) -> &str {
+    let mut from = 0;
+    while let Some(at) = text[from..].find("#[cfg(test)]") {
+        let at = from + at;
+        let after = text[at + "#[cfg(test)]".len()..].trim_start();
+        if after.starts_with("mod ") || after.starts_with("pub mod ") {
+            return &text[..at];
+        }
+        from = at + 1;
+    }
+    text
+}
+
 /// Every source file of the workspace's crates, without the tests
-/// directories: its path from the crates directory, and its text up to the
-/// first test module.
+/// directories and test modules: its path from the crates directory, and
+/// its text up to its tests module.
 fn sources() -> Vec<(String, String)> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -20,8 +36,13 @@ fn sources() -> Vec<(String, String)> {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
+                if path.file_name().is_some_and(|name| name == "tests") {
+                    continue;
+                }
                 walk(&path, out);
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
+            } else if path.extension().is_some_and(|ext| ext == "rs")
+                && !path.file_name().is_some_and(|name| name == "tests.rs")
+            {
                 out.push(path);
             }
         }
@@ -39,43 +60,99 @@ fn sources() -> Vec<(String, String)> {
         .into_iter()
         .map(|path| {
             let text = std::fs::read_to_string(&path).expect("a source file");
-            let text = match text.find("#[cfg(test)]") {
-                Some(at) => text[..at].to_owned(),
-                None => text,
-            };
             let name = path
                 .strip_prefix(&crates)
                 .expect("under the crates directory")
                 .to_string_lossy()
                 .replace('\\', "/");
-            (name, text)
+            (name, without_tests(&text).to_owned())
         })
         .collect()
 }
 
-/// The files that may ask a backend to remove an environment's tree: the
-/// executor, which is the builder's side, and the retention pass.
+/// The files that name `remove_environment`: the retention pass and the
+/// rows of remains call it; the executor's files define it for the
+/// backends (the trait, the set, the two kinds that own a builder).
 fn may_remove(file: &str) -> bool {
-    file.starts_with("openseat-exec/src/")
-        || file == "openseat-deploy/src/retention.rs"
-        || file == "openseat-deploy/src/remains.rs"
+    [
+        "openseat-deploy/src/retention.rs",
+        "openseat-deploy/src/remains.rs",
+        "openseat-exec/src/backend.rs",
+        "openseat-exec/src/set.rs",
+        "openseat-exec/src/process.rs",
+        "openseat-exec/src/systemd/mod.rs",
+    ]
+    .contains(&file)
 }
 
-/// The crates that may touch the files of a tree: the executor builds and
-/// removes it, the helper does it for the executor, the types crate names
-/// the paths.
+/// The functions that may call the two wrappers of retention that remove
+/// the tree of a claim a start let go, or of a build for a deleted space:
+/// file and function.
+const WRAPPER_CALLERS: [(&str, &str); 2] = [
+    (
+        "openseat-deploy/src/deployment.rs",
+        "release_earlier_builds",
+    ),
+    ("openseat-deploy/src/deployment.rs", "left_by_build"),
+];
+
+/// The files that may touch the files of a tree: the builder (the
+/// environment builder and the Podman kind's build code), the retention
+/// pass and its rows of remains, the helper that
+/// does what the builder asks, and the types crate that names the paths.
 fn may_touch_files(file: &str) -> bool {
-    ["openseat-exec/", "openseat-helper/", "openseat-types/"]
-        .iter()
-        .any(|prefix| file.starts_with(prefix))
+    [
+        "openseat-exec/src/env/mod.rs",
+        "openseat-exec/src/podman/build.rs",
+        "openseat-exec/src/hub_dir.rs",
+        "openseat-deploy/src/retention.rs",
+        "openseat-deploy/src/remains.rs",
+    ]
+    .contains(&file)
+        || file.starts_with("openseat-helper/")
+        || file.starts_with("openseat-types/")
+}
+
+/// The name of the function whose body holds the line `at`.
+fn function_at(lines: &[&str], at: usize) -> String {
+    for line in lines[..=at].iter().rev() {
+        let line = line.trim_start();
+        if let Some(rest) = line
+            .strip_prefix("pub(crate) async fn ")
+            .or_else(|| line.strip_prefix("pub async fn "))
+            .or_else(|| line.strip_prefix("async fn "))
+            .or_else(|| line.strip_prefix("pub(crate) fn "))
+            .or_else(|| line.strip_prefix("pub fn "))
+            .or_else(|| line.strip_prefix("fn "))
+        {
+            return rest
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+        }
+    }
+    String::new()
+}
+
+/// Whether `word` stands in `line` as a whole identifier.
+fn has_word(line: &str, word: &str) -> bool {
+    line.match_indices(word).any(|(at, _)| {
+        let before = line[..at].chars().next_back();
+        let after = line[at + word.len()..].chars().next();
+        let is_id = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        !is_id(before) && !is_id(after)
+    })
 }
 
 /// What the rules find in `files`.
 fn violations(files: &[(String, String)]) -> Vec<String> {
     let mut found = Vec::new();
     for (file, text) in files {
-        // Nothing heals every environment at a start any more.
-        for word in ["heal_all", "heal_environments"] {
+        let lines: Vec<&str> = text.lines().collect();
+        // Nothing heals every environment at a start: the one heal of a
+        // start is `heal_bare` of what an earlier release left (C147(4)).
+        for word in ["heal_all", "heal_environments", "heal_every"] {
             if text.contains(word) {
                 found.push(format!("{file}: `{word}` is gone (C145)"));
             }
@@ -89,29 +166,76 @@ fn violations(files: &[(String, String)]) -> Vec<String> {
                 }
             }
         }
-        if !may_touch_files(file) {
-            // A rename or a removal of files within a few lines of a path
-            // of the environments' directory.
-            let lines: Vec<&str> = text.lines().collect();
-            for (at, line) in lines.iter().enumerate() {
-                let acts = ["rename(", "remove_dir_all(", "remove_tree(", "remove_dir("]
-                    .iter()
-                    .any(|call| line.contains(call));
-                if !acts {
+        // The two wrappers of retention: called by two functions only.
+        for (at, line) in lines.iter().enumerate() {
+            for call in ["discard_released_tree(", "discard_tree_on("] {
+                if !line.contains(call) || line.contains(&format!("fn {call}")) {
                     continue;
                 }
-                let from = at.saturating_sub(4);
-                let near = lines[from..=at].join("\n");
-                if near.contains(".environment(") && !near.contains("store.environment(")
-                    || near.contains("environment_tree(")
-                    || near.contains("\"envs\"")
-                {
+                let name = function_at(&lines, at);
+                if file == "openseat-deploy/src/retention.rs" {
+                    continue;
+                }
+                if !WRAPPER_CALLERS.contains(&(file.as_str(), name.as_str())) {
                     found.push(format!(
-                        "{file}:{}: a rename or a removal near a path of the environments' \
-                         directory",
+                        "{file}:{}: `{call}` called in `{name}`, which may not remove a tree",
                         at + 1
                     ));
                 }
+            }
+        }
+        if may_touch_files(file) {
+            continue;
+        }
+        // Names that hold a path of the environments' directory, also when
+        // the call that acts on it stands in another place of the file.
+        let mut paths: Vec<String> = Vec::new();
+        let names_path = |text: &str| {
+            text.contains(".environment(") && !text.contains("store.environment(")
+                || text.contains("environment_tree(")
+                || text.contains("\"envs\"")
+        };
+        for line in &lines {
+            let line = line.trim_start();
+            if let Some(rest) = line.strip_prefix("let ")
+                && names_path(line)
+            {
+                let rest = rest.strip_prefix("mut ").unwrap_or(rest);
+                if let Some(name) = rest.split([' ', ':', '=']).next()
+                    && !name.is_empty()
+                {
+                    paths.push(name.to_owned());
+                }
+            }
+        }
+        for (at, line) in lines.iter().enumerate() {
+            let acts = [
+                "rename(",
+                "remove_dir_all(",
+                "remove_tree(",
+                "remove_dir(",
+                "remove_file(",
+            ]
+            .iter()
+            .any(|call| line.contains(call));
+            if !acts {
+                continue;
+            }
+            // A rename or a removal within a few lines of a path of the
+            // environments' directory, or of a note of a build.
+            let from = at.saturating_sub(4);
+            let near = lines[from..=at].join("\n");
+            let note = [".building-", ".replaced-", ".removing-", "building-"]
+                .iter()
+                .any(|mark| near.contains(mark));
+            let by_name = paths.iter().any(|name| has_word(line, name))
+                || ["env_path", "env_dir"].iter().any(|w| has_word(line, w));
+            if names_path(&near) || note || by_name {
+                found.push(format!(
+                    "{file}:{}: a rename or a removal near a path of the environments' \
+                     directory or the note of a build",
+                    at + 1
+                ));
             }
         }
     }
@@ -162,10 +286,63 @@ fn the_reading_finds_a_removal_outside_the_builder_and_the_retention_pass() {
         "let from = data.join(\"envs\").join(&key);\nstd::fs::rename(&from, &to)?;",
     );
     assert_eq!(violations(&renamed).len(), 1);
-    // The executor is the builder's side.
+    // The builder's own files.
     let builder = file(
         "openseat-exec/src/env/mod.rs",
         "let dir = layout.environment(&key);\nstd::fs::remove_dir_all(&dir)?;",
     );
     assert!(violations(&builder).is_empty());
+    // Not the whole executor: another file of it is no builder.
+    let other = file(
+        "openseat-exec/src/mounts.rs",
+        "let dir = layout.environment(&key);\nstd::fs::remove_dir_all(&dir)?;",
+    );
+    assert_eq!(violations(&other).len(), 1);
+    // A note of a build is removed by the builder alone.
+    let note = file(
+        "openseat-deploy/src/other.rs",
+        "let note = dir.join(\".building-x\");\nstd::fs::remove_file(&note)?;",
+    );
+    assert_eq!(violations(&note).len(), 1);
+    // A path made in one function and removed in another of the file.
+    let apart = file(
+        "openseat-deploy/src/other.rs",
+        "fn a() { let tree = layout.environment(&key); keep(tree); }\n\
+         fn b(tree: &Path) {}\nfn c() {\n    let tree = 1;\n    std::fs::remove_dir_all(tree)?;\n}",
+    );
+    assert_eq!(violations(&apart).len(), 1);
+}
+
+/// The two wrappers of retention have two callers, named by file and
+/// function: a call in another function of the same file is found.
+#[test]
+fn the_reading_finds_a_call_of_a_wrapper_in_a_function_that_may_not_remove() {
+    let file = |name: &str, text: &str| vec![(name.to_owned(), text.to_owned())];
+    let allowed = file(
+        "openseat-deploy/src/deployment.rs",
+        "async fn release_earlier_builds() {\n    self.discard_released_tree(&t).await;\n}",
+    );
+    assert!(violations(&allowed).is_empty());
+    let other = file(
+        "openseat-deploy/src/deployment.rs",
+        "async fn recover() {\n    self.discard_released_tree(&t).await;\n}",
+    );
+    assert_eq!(violations(&other).len(), 1);
+    let elsewhere = file(
+        "openseat-hub/src/startup.rs",
+        "fn start() { deployer.discard_tree_on(b, t); }",
+    );
+    assert_eq!(violations(&elsewhere).len(), 1);
+}
+
+/// A file is read up to its tests module, not up to its first test
+/// attribute: a single test function early in a file does not hide the
+/// rest of it.
+#[test]
+fn a_file_is_cut_at_its_tests_module() {
+    let text = "fn a() {}\n#[cfg(test)]\nfn helper() {}\nfn b() { remove_environment(x); }\n\
+                #[cfg(test)]\nmod tests {\n    fn t() { remove_environment(y); }\n}\n";
+    let cut = without_tests(text);
+    assert!(cut.contains("fn b()"));
+    assert!(!cut.contains("fn t()"));
 }
