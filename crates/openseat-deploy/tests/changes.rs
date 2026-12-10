@@ -543,6 +543,110 @@ async fn launch_settings_replace_instances_ready_first_and_are_kept_only_if_that
     assert_eq!(hub.reload(empty.id).await.settings, settings);
 }
 
+/// DB-28 (1): the change carries keys and their values, and lays them on the
+/// settings as they stand where it stores them, after the rollout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_setting_another_person_set_during_a_rollout_stays() {
+    use openseat_store::repo::SpaceRepo;
+    let hub = Hub::new().await;
+    let (space, _version) = deployed(&hub, "").await;
+    let first = only_ready(&hub, &space);
+    let original = hub.reload(space.id).await.settings;
+
+    // The new instance takes several probes to be ready: the rollout lasts.
+    hub.fake.push_behaviour(Behaviour::ReadyAfterProbes(3));
+    let mut settings = original.clone();
+    settings
+        .launch
+        .env
+        .insert("LOG_LEVEL".into(), "debug".into());
+    let SettingsOutcome::Change(change) = hub
+        .deployer
+        .change_settings(space.id, hub.user, settings.clone(), None, false)
+        .await
+        .unwrap()
+    else {
+        panic!("a launch setting is a change to follow");
+    };
+    // Another person sets a key of their own meanwhile.
+    for _ in 0..20 {
+        let mut now = hub.reload(space.id).await;
+        now.settings.capacity.max_instances = Some(3);
+        now.settings.retention.versions_kept = Some(7);
+        match hub.store.update_space(&now).await {
+            Ok(_) => break,
+            Err(openseat_store::repo::StoreError::Conflict) => continue,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    // The instance is ready as time passes.
+    for _ in 0..4000 {
+        if hub
+            .store
+            .change(change.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+            .is_terminal()
+        {
+            break;
+        }
+        hub.clock.advance(std::time::Duration::from_secs(1));
+        hub.breathe().await;
+    }
+    hub.succeeded(&change).await;
+    let stored = hub.reload(space.id).await.settings;
+    assert_eq!(
+        stored.launch.env.get("LOG_LEVEL").map(String::as_str),
+        Some("debug")
+    );
+    assert_eq!(stored.capacity.max_instances, Some(3), "{stored:?}");
+    assert_eq!(stored.retention.versions_kept, Some(7), "{stored:?}");
+    let _ = replaced(&hub, &space, &first).await;
+}
+
+/// DB-28 (2): that a secret must be there, or must not be, is decided in the
+/// transaction that stores it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secret_that_is_not_as_noted_is_not_stored() {
+    use openseat_store::repo::AccessRepo;
+    let hub = Hub::new().await;
+    let space = hub.space("noted").await;
+    // Noted as there, and it is not: the change fails, and stores nothing.
+    let change = hub
+        .deployer
+        .set_secret_expecting(space.id, hub.user, "TOKEN", "v", false, Some(true))
+        .await
+        .unwrap();
+    let ended = hub.finish_change(&change).await;
+    assert_eq!(ended.state, ChangeState::Failed);
+    assert!(hub.store.secret(space.id, "TOKEN").await.unwrap().is_none());
+    // Noted as not there, and it is not: stored.
+    let change = hub
+        .deployer
+        .set_secret_expecting(space.id, hub.user, "TOKEN", "v", false, Some(false))
+        .await
+        .unwrap();
+    hub.succeeded(&change).await;
+    assert!(hub.store.secret(space.id, "TOKEN").await.unwrap().is_some());
+    // Noted as not there, and another person made it: refused.
+    let change = hub
+        .deployer
+        .set_secret_expecting(space.id, hub.user, "TOKEN", "w", false, Some(false))
+        .await
+        .unwrap();
+    assert_eq!(hub.finish_change(&change).await.state, ChangeState::Failed);
+    // A removal noted as there is made once; a second finds it gone.
+    let change = hub
+        .deployer
+        .delete_secret_expecting(space.id, hub.user, "TOKEN", false, Some(true))
+        .await
+        .unwrap();
+    hub.succeeded(&change).await;
+    assert!(hub.store.secret(space.id, "TOKEN").await.unwrap().is_none());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rollback_restores_the_versions_settings_unless_they_are_kept() {
     let hub = Hub::new().await;

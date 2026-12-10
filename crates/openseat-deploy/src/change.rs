@@ -27,7 +27,7 @@ use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{AddressId, ChangeId, SpaceId, SpaceName, UserId};
 use openseat_types::plan::{PLAN_VERSION, Plan, Readiness, Routing, SlotUnit};
 use openseat_types::project::Visibility;
-use openseat_types::settings::{Identity, SpaceSettings, check_env_name, resolve};
+use openseat_types::settings::{Identity, SettingsPatch, SpaceSettings, check_env_name, resolve};
 use serde_json::json;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -61,8 +61,12 @@ pub struct WithSettings {
 
 /// What a change does once it holds the space's gate.
 enum Work {
+    /// The keys of the settings that change and their new values, not the
+    /// whole settings (DB-28 (1)): they are laid on the settings as they
+    /// stand where they are stored, so a key another person set while the
+    /// instances were replaced stays.
     Settings {
-        settings: Box<SpaceSettings>,
+        patch: SettingsPatch,
         force: bool,
     },
     /// One or more secrets, set or removed together, each with its new
@@ -73,6 +77,9 @@ enum Work {
         /// The batch of stage 3b: removing a secret that is not set is no
         /// error, whatever the number of names.
         batch: bool,
+        /// For a single secret: whether it must be there (`true`) or must
+        /// not be, as the transaction that stores it finds it (DB-28 (2)).
+        expect: Option<bool>,
     },
     Rollback {
         version: Box<Version>,
@@ -174,8 +181,11 @@ impl<S: Store + 'static> Deployer<S> {
         // (L4 of the second review): the settings that differ, or the
         // secret. Never a value.
         let names: Vec<String> = match &work {
-            Work::Settings { settings, .. } => match self.space(space).await {
-                Ok(current) => crate::approval::changed_settings(&current.settings, settings),
+            Work::Settings { patch, .. } => match self.space(space).await {
+                Ok(current) => match patch.apply(&current.settings) {
+                    Ok(next) => crate::approval::changed_settings(&current.settings, &next),
+                    Err(_) => Vec::new(),
+                },
                 Err(_) => Vec::new(),
             },
             Work::Secret { changes, .. } => changes
@@ -393,11 +403,11 @@ impl<S: Store + 'static> Deployer<S> {
                 let handle = inner.dispatcher.restart(space.id, Gate::ReadyFirst);
                 self.rollout(space.id, handle, startup).await
             }
-            Work::Settings { settings, force } => {
-                let settings = *settings;
+            Work::Settings { patch, force } => {
+                // The settings as they stand now, with the keys laid on.
+                let settings = patch.apply(&space.settings)?;
                 let Some(version) = version else {
-                    self.store_space(space.id, |s| s.settings = settings.clone())
-                        .await?;
+                    self.store_patch(space.id, &patch).await?;
                     return Ok(());
                 };
                 let secrets = self.open_secrets(space.id).await?;
@@ -406,34 +416,32 @@ impl<S: Store + 'static> Deployer<S> {
                     .await?;
                 let startup = spec.settings.startup_timeout.as_std();
                 if force {
-                    self.store_space(space.id, |s| s.settings = settings.clone())
-                        .await?;
+                    self.store_patch(space.id, &patch).await?;
                     let handle = inner.dispatcher.set_spec(space.id, spec, Gate::Force);
                     return self.rollout(space.id, handle, startup).await;
                 }
                 let handle = inner.dispatcher.set_spec(space.id, spec, Gate::ReadyFirst);
                 self.rollout(space.id, handle, startup).await?;
-                self.stored_or_resync(
-                    space.id,
-                    self.store_space(space.id, |s| s.settings = settings.clone())
-                        .await,
-                )
-                .await
+                self.stored_or_resync(space.id, self.store_patch(space.id, &patch).await)
+                    .await
             }
             Work::Secret {
                 changes,
                 force,
                 batch,
+                expect,
             } => {
                 let Some(version) = version else {
-                    self.store_secrets(space.id, &changes, batch).await?;
+                    self.store_secrets(space.id, &changes, batch, expect)
+                        .await?;
                     return Ok(());
                 };
                 let startup = self.startup_timeout(&space.settings, &version)?;
                 if force {
                     // Revoking a leaked secret: the stored value changes
                     // whatever becomes of the instances.
-                    self.store_secrets(space.id, &changes, batch).await?;
+                    self.store_secrets(space.id, &changes, batch, expect)
+                        .await?;
                     let Some(spec) = self.wanted_spec(space.id).await? else {
                         return Ok(());
                     };
@@ -455,7 +463,7 @@ impl<S: Store + 'static> Deployer<S> {
                     .await?;
                 let handle = inner.dispatcher.set_spec(space.id, spec, Gate::ReadyFirst);
                 self.rollout(space.id, handle, startup).await?;
-                let stored = self.store_secrets(space.id, &changes, batch).await;
+                let stored = self.store_secrets(space.id, &changes, batch, expect).await;
                 match stored {
                     Ok(revision) if revision == next_revision => Ok(()),
                     // Stored under another revision than the instances
@@ -559,14 +567,18 @@ impl<S: Store + 'static> Deployer<S> {
         let inner = &self.inner;
         match work {
             Work::Restart => Err(no_instances(space).into()),
-            Work::Settings { settings, .. } => {
-                let settings = *settings;
-                self.store_space(space.id, |s| s.settings = settings.clone())
-                    .await?;
+            Work::Settings { patch, .. } => {
+                self.store_patch(space.id, &patch).await?;
                 Ok(())
             }
-            Work::Secret { changes, batch, .. } => {
-                self.store_secrets(space.id, &changes, batch).await?;
+            Work::Secret {
+                changes,
+                batch,
+                expect,
+                ..
+            } => {
+                self.store_secrets(space.id, &changes, batch, expect)
+                    .await?;
                 Ok(())
             }
             // The next run is told the new address.
@@ -781,6 +793,24 @@ impl<S: Store + 'static> Deployer<S> {
         Err(StoreError::Conflict.into())
     }
 
+    /// Lays the keys of `patch` on the space's settings as they are in the
+    /// database now, in the transaction of the write: the update is
+    /// conditional on the revision it read, and is read and made again when
+    /// another writer came first (DB-28 (1)).
+    async fn store_patch(&self, id: SpaceId, patch: &SettingsPatch) -> Result<Space> {
+        for _ in 0..CAS_ATTEMPTS {
+            let mut space = self.space(id).await?;
+            space.settings = patch.apply(&space.settings)?;
+            space.updated_at = self.now();
+            match self.inner.store.update_space(&space).await {
+                Ok(stored) => return Ok(stored),
+                Err(StoreError::Conflict) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(StoreError::Conflict.into())
+    }
+
     /// Whether replacing the space's settings with `settings` needs a
     /// change that replaces its instances, which
     /// [`Deployer::change_settings`] returns to follow instead of storing
@@ -908,7 +938,7 @@ impl<S: Store + 'static> Deployer<S> {
                     user,
                     ChangeKind::Settings,
                     Work::Settings {
-                        settings: Box::new(settings),
+                        patch: SettingsPatch::between(&space.settings, &settings),
                         force,
                     },
                 )
@@ -968,6 +998,23 @@ impl<S: Store + 'static> Deployer<S> {
         value: &str,
         force: bool,
     ) -> Result<Change> {
+        self.set_secret_expecting(space_id, user, name, value, force, None)
+            .await
+    }
+
+    /// [`Deployer::set_secret`] that stores the value only if the secret is
+    /// there (`Some(true)`) or is not (`Some(false)`) in the transaction of
+    /// the write (DB-28 (2)); otherwise the change fails with
+    /// `conflict.revision` and nothing is stored.
+    pub async fn set_secret_expecting(
+        &self,
+        space_id: SpaceId,
+        user: UserId,
+        name: &str,
+        value: &str,
+        force: bool,
+        expect: Option<bool>,
+    ) -> Result<Change> {
         // A name neither database could index (C39), whatever else is
         // wrong with it.
         openseat_types::text::cap_indexed(name, "secret name")?;
@@ -1007,6 +1054,7 @@ impl<S: Store + 'static> Deployer<S> {
                 )],
                 force,
                 batch: false,
+                expect,
             },
         )
         .await
@@ -1098,6 +1146,7 @@ impl<S: Store + 'static> Deployer<S> {
                 changes,
                 force,
                 batch: true,
+                expect: None,
             },
         )
         .await
@@ -1111,10 +1160,18 @@ impl<S: Store + 'static> Deployer<S> {
         space: SpaceId,
         changes: &[(SecretChange, Option<String>)],
         batch: bool,
+        expect: Option<bool>,
     ) -> std::result::Result<i64, StoreError> {
         let store = &self.inner.store;
         match changes {
-            [(change, _)] if !batch => store.change_secret(space, change, self.now()).await,
+            [(change, _)] if !batch => match expect {
+                Some(present) => {
+                    store
+                        .change_secret_if(space, change, present, self.now())
+                        .await
+                }
+                None => store.change_secret(space, change, self.now()).await,
+            },
             _ => {
                 let rows: Vec<SecretChange> =
                     changes.iter().map(|(change, _)| change.clone()).collect();
@@ -1131,6 +1188,7 @@ impl<S: Store + 'static> Deployer<S> {
             changes,
             force,
             batch: true,
+            ..
         } = work
         else {
             return work;
@@ -1141,6 +1199,7 @@ impl<S: Store + 'static> Deployer<S> {
                 changes,
                 force,
                 batch: true,
+                expect: None,
             };
         };
         let changes = changes
@@ -1154,6 +1213,7 @@ impl<S: Store + 'static> Deployer<S> {
             changes,
             force,
             batch: true,
+            expect: None,
         }
     }
 
@@ -1164,6 +1224,20 @@ impl<S: Store + 'static> Deployer<S> {
         user: UserId,
         name: &str,
         force: bool,
+    ) -> Result<Change> {
+        self.delete_secret_expecting(space_id, user, name, force, None)
+            .await
+    }
+
+    /// [`Deployer::delete_secret`] with the check of
+    /// [`Deployer::set_secret_expecting`].
+    pub async fn delete_secret_expecting(
+        &self,
+        space_id: SpaceId,
+        user: UserId,
+        name: &str,
+        force: bool,
+        expect: Option<bool>,
     ) -> Result<Change> {
         if self.inner.store.secret(space_id, name).await?.is_none() {
             return Err(Error::new(
@@ -1184,6 +1258,7 @@ impl<S: Store + 'static> Deployer<S> {
                 )],
                 force,
                 batch: false,
+                expect,
             },
         )
         .await

@@ -1695,3 +1695,151 @@ day = { type = "date", default = 2026-01-01 }
         );
     }
 }
+
+/// A change of a space's settings as **keys and their new values** (DB-28
+/// (1)), not as the whole settings: what a writer that stores the change
+/// later, after a rollout of minutes, lays on the settings as they then
+/// stand, so that a key another person set meanwhile stays.
+///
+/// A key is a path of names (a variable of `launch.env` is one name, so a
+/// name with a dot is whole). An entry with a value sets the key; one
+/// without removes it, which returns it to its default.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SettingsPatch {
+    entries: Vec<(Vec<String>, Option<serde_json::Value>)>,
+}
+
+fn leaves_of(
+    path: &mut Vec<String>,
+    value: &serde_json::Value,
+    out: &mut BTreeMap<Vec<String>, serde_json::Value>,
+) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, inner) in map {
+                path.push(key.clone());
+                leaves_of(path, inner, out);
+                path.pop();
+            }
+        }
+        serde_json::Value::Null => {}
+        other => {
+            out.insert(path.clone(), other.clone());
+        }
+    }
+}
+
+fn leaves(settings: &SpaceSettings) -> BTreeMap<Vec<String>, serde_json::Value> {
+    let mut out = BTreeMap::new();
+    let value = serde_json::to_value(settings).unwrap_or_default();
+    leaves_of(&mut Vec::new(), &value, &mut out);
+    out
+}
+
+/// Sets (`Some`) or removes (`None`) the key at `path` in `node`; a removal
+/// of a key whose parents are not there does nothing.
+fn lay(node: &mut serde_json::Value, path: &[String], value: Option<&serde_json::Value>) {
+    let serde_json::Value::Object(map) = node else {
+        return;
+    };
+    match (path, value) {
+        ([], _) => {}
+        ([last], Some(value)) => {
+            map.insert(last.clone(), value.clone());
+        }
+        ([last], None) => {
+            map.remove(last);
+        }
+        ([first, rest @ ..], Some(_)) => {
+            let inner = map
+                .entry(first.clone())
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            lay(inner, rest, value);
+        }
+        ([first, rest @ ..], None) => {
+            if let Some(inner) = map.get_mut(first) {
+                lay(inner, rest, value);
+            }
+        }
+    }
+}
+
+impl SettingsPatch {
+    /// The keys that differ between `old` and `new`, with their values in
+    /// `new`.
+    pub fn between(old: &SpaceSettings, new: &SpaceSettings) -> Self {
+        let (before, after) = (leaves(old), leaves(new));
+        let mut entries = Vec::new();
+        for (key, value) in &after {
+            if before.get(key) != Some(value) {
+                entries.push((key.clone(), Some(value.clone())));
+            }
+        }
+        for key in before.keys() {
+            if !after.contains_key(key) {
+                entries.push((key.clone(), None));
+            }
+        }
+        Self { entries }
+    }
+
+    /// Whether the patch changes nothing.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The keys, for the names of what changes (never a value).
+    pub fn keys(&self) -> Vec<String> {
+        self.entries.iter().map(|(key, _)| key.join(".")).collect()
+    }
+
+    /// `current` with the patch laid on it: each key is set or removed,
+    /// and every other key is as `current` has it.
+    pub fn apply(&self, current: &SpaceSettings) -> Result<SpaceSettings> {
+        let broken = |_| {
+            Error::new(
+                ErrorCode::SettingsInvalid,
+                "the settings could not be rewritten",
+            )
+        };
+        let mut tree = serde_json::to_value(current).map_err(broken)?;
+        for (path, value) in &self.entries {
+            lay(&mut tree, path, value.as_ref());
+        }
+        serde_json::from_value(tree).map_err(broken)
+    }
+}
+
+#[cfg(test)]
+mod patch_tests {
+    use super::*;
+
+    fn with(f: impl FnOnce(&mut SpaceSettings)) -> SpaceSettings {
+        let mut s = SpaceSettings::default();
+        f(&mut s);
+        s
+    }
+
+    #[test]
+    fn a_patch_lays_its_keys_on_what_is_there_and_leaves_the_rest() {
+        let old = SpaceSettings::default();
+        let new = with(|s| {
+            s.capacity.max_instances = Some(3);
+            s.launch.env.insert("A.B".into(), "x".into());
+        });
+        let patch = SettingsPatch::between(&old, &new);
+        assert_eq!(patch.keys().len(), 2);
+        // Another person changed the launch command meanwhile.
+        let other = with(|s| s.launch.command = Some(vec!["serve".into()]));
+        let laid = patch.apply(&other).unwrap();
+        assert_eq!(laid.capacity.max_instances, Some(3));
+        assert_eq!(laid.launch.command, Some(vec!["serve".to_owned()]));
+        assert_eq!(laid.launch.env.get("A.B").map(String::as_str), Some("x"));
+        // The reverse removes a key and keeps the others.
+        let back = SettingsPatch::between(&new, &old).apply(&laid).unwrap();
+        assert_eq!(back.capacity.max_instances, None);
+        assert!(back.launch.env.is_empty());
+        assert_eq!(back.launch.command, Some(vec!["serve".to_owned()]));
+        assert!(SettingsPatch::between(&new, &new).is_empty());
+    }
+}

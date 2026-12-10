@@ -104,6 +104,11 @@ pub enum ReviewState {
     /// means the Hub holds it; instances take it as the deployer replaces
     /// them.
     Done,
+    /// The person agreed, and the Hub took every change but some are still
+    /// being made: a change of settings or a secret that replaces the
+    /// instances can still fail after this. The space's page shows how it
+    /// ends. Nothing was refused.
+    Begun,
     /// The person agreed and a change was refused; see `error`.
     Failed,
     /// The person did not agree in time.

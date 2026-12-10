@@ -707,6 +707,11 @@ pub trait ReviewRepo: Send + Sync {
     /// `now`, so a sealed value does not outlive its review (DB-26 (6)).
     /// Returns how many.
     fn empty_expired_reviews(&self, now: Millis) -> impl Future<Output = StoreResult<u64>> + Send;
+    /// Empties the changes of reviews that were used and have no outcome:
+    /// a Hub that stopped meanwhile leaves a sealed value in such a row
+    /// (DB-28). A Hub that is making one holds its changes in memory, so
+    /// this takes nothing from it. Returns how many.
+    fn empty_running_reviews(&self) -> impl Future<Output = StoreResult<u64>> + Send;
     /// Deletes reviews that expired at or before `before`. Returns how many.
     fn delete_expired_reviews(
         &self,
@@ -925,6 +930,17 @@ pub trait AccessRepo: Send + Sync {
         &self,
         space: SpaceId,
         change: &SecretChange,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<i64>> + Send;
+    /// [`AccessRepo::change_secret`] that also requires the secret to be
+    /// there (`present`) or not to be there, as the **same transaction**
+    /// finds it: [`StoreError::Conflict`] and nothing changed otherwise
+    /// (DB-28 (2)).
+    fn change_secret_if(
+        &self,
+        space: SpaceId,
+        change: &SecretChange,
+        present: bool,
         now: Millis,
     ) -> impl Future<Output = StoreResult<i64>> + Send;
     /// Applies several changes as one, as [`AccessRepo::change_secret`]

@@ -975,3 +975,96 @@ fn with_the_dashboard_off_no_review_is_shown_confirmed_or_read() {
         None
     );
 }
+
+#[test]
+fn one_timer_empties_the_reviews_that_ran_out_and_no_other() {
+    // DB-28 (3). The timer of a review runs `empty_when_over`; here it is
+    // run with a short wait, not the five minutes of a review.
+    let w = world();
+    let id = w.prepared(json!([{ "kind": "secret_set", "name": "K", "value": "sealed-text" }]));
+    let now = w.hub.app.now();
+    // One that runs out a second from now, one that waits five minutes.
+    clone_row(&w, &id, "soon", now - 100_000, now + 1_000);
+    assert_ne!(w.row("soon").changes, "[]");
+    w.hub
+        .runtime
+        .block_on(openseat_hub::api::reviews::empty_when_over(
+            w.hub.app.clone(),
+            std::time::Duration::from_millis(1_500),
+        ));
+    assert_eq!(w.row("soon").changes, "[]");
+    assert_ne!(
+        w.row(&id).changes,
+        "[]",
+        "the waiting review keeps its changes"
+    );
+    // It can still be agreed to, and its secret is taken.
+    let done = agree(&w.hub, &w.alice.cookie, &id);
+    assert_eq!(done.status, 303, "{}", done.text());
+}
+
+#[test]
+fn a_review_with_no_changes_left_cannot_be_confirmed_and_does_not_say_it_was_done() {
+    // DB-28 (3): the page of an emptied review that still waits.
+    let w = world();
+    let id = w.prepared(SET_SIZE(3));
+    let now = w.hub.app.now();
+    let mut row = w.row(&id);
+    row.id = "hollow".to_owned();
+    row.changes = "[]".to_owned();
+    row.expires_at = now + 300_000;
+    assert!(
+        w.hub
+            .runtime
+            .block_on(w.hub.app.store.insert_review(&row, 50, now))
+            .unwrap()
+    );
+    let done = agree(&w.hub, &w.alice.cookie, "hollow");
+    assert_ne!(done.status, 303, "{}", done.text());
+    assert_eq!(done.status, 410, "{}", done.text());
+    assert_eq!(w.review("hollow").json()["state"], "failed");
+    assert_eq!(w.review("hollow").json()["error"], "review.expired");
+    assert_eq!(
+        w.space()["settings"]["capacity"]["max_instances"],
+        Value::Null
+    );
+}
+
+#[test]
+fn a_secret_is_begun_not_made_when_the_review_ends_and_the_page_says_so() {
+    // DB-28 (4): the deployer took the secret and makes it as it replaces
+    // the instances; the review is not "done".
+    let w = world();
+    let id = w.prepared(json!([{ "kind": "secret_set", "name": "K", "value": "v" }]));
+    let done = agree(&w.hub, &w.alice.cookie, &id);
+    assert_eq!(done.status, 303, "{}", done.text());
+    assert_eq!(w.review(&id).json()["state"], "begun");
+    let page = w.page(&id).text();
+    assert!(page.contains("is making them"), "{page}");
+    assert!(!page.contains("its changes were made"), "{page}");
+}
+
+#[test]
+fn reviews_left_running_are_emptied_when_a_hub_starts() {
+    // DB-28: the sealed value of a review that was used and never ended.
+    let w = world();
+    let id = w.prepared(json!([{ "kind": "secret_set", "name": "K", "value": "sealed-text" }]));
+    let session = w.row(&id).session_id;
+    let used = w
+        .hub
+        .runtime
+        .block_on(w.hub.app.store.use_review(&id, session, w.hub.app.now()))
+        .unwrap();
+    assert!(used.is_some());
+    assert_ne!(w.row(&id).changes, "[]");
+    let emptied = w
+        .hub
+        .runtime
+        .block_on(openseat_store::repo::ReviewRepo::empty_running_reviews(
+            &w.hub.app.store,
+        ))
+        .unwrap();
+    assert_eq!(emptied, 1);
+    assert_eq!(w.row(&id).changes, "[]");
+    assert_eq!(w.review(&id).json()["state"], "running");
+}

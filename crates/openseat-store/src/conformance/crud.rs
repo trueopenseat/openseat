@@ -1697,6 +1697,49 @@ pub async fn secrets<S: Store>(store: &S) {
             .await,
         Err(StoreError::NotFound)
     );
+    // A change that expects the secret to be there, or not, is checked in
+    // its own transaction (DB-28 (2)); a refusal changes nothing, not even
+    // the revisions.
+    let before = store.space(sales.id).await.unwrap().unwrap();
+    assert_eq!(
+        store
+            .change_secret_if(sales.id, &set("DB_URL", b"x"), false, T0 + 3)
+            .await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(
+        store
+            .change_secret_if(sales.id, &set("NEW_ONE", b"x"), true, T0 + 3)
+            .await,
+        Err(StoreError::Conflict)
+    );
+    let same = store.space(sales.id).await.unwrap().unwrap();
+    assert_eq!(
+        (same.secrets_revision, same.revision),
+        (before.secrets_revision, before.revision)
+    );
+    assert!(store.secret(sales.id, "NEW_ONE").await.unwrap().is_none());
+    assert_eq!(
+        store
+            .change_secret_if(sales.id, &set("NEW_ONE", b"x"), false, T0 + 3)
+            .await
+            .unwrap(),
+        before.secrets_revision + 1
+    );
+    assert_eq!(
+        store
+            .change_secret_if(
+                sales.id,
+                &SecretChange::Delete {
+                    name: "NEW_ONE".to_owned()
+                },
+                true,
+                T0 + 4
+            )
+            .await
+            .unwrap(),
+        before.secrets_revision + 2
+    );
 }
 
 pub async fn bundles_and_deployments<S: Store>(store: &S) {
@@ -3652,6 +3695,44 @@ pub async fn reviews<S: Store>(store: &S) {
         waiting.changes
     );
     assert_eq!(store.empty_expired_reviews(T0 + 2_000).await.unwrap(), 0);
+
+    // A review that was used and has no outcome keeps its sealed value
+    // only until a Hub starts; one that ended, and one that waits, are left
+    // alone (DB-28).
+    let mut running = review("rv-running", &phone);
+    running.changes = sealed.changes.clone();
+    let mut ended = review("rv-ended", &phone);
+    ended.changes = sealed.changes.clone();
+    assert!(store.insert_review(&running, 9, T0).await.unwrap());
+    assert!(store.insert_review(&ended, 9, T0).await.unwrap());
+    assert!(
+        store
+            .use_review("rv-running", phone.id, T0 + 10)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .use_review("rv-ended", phone.id, T0 + 10)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    store
+        .finish_review("rv-ended", "done", T0 + 11)
+        .await
+        .unwrap();
+    assert_eq!(store.empty_running_reviews().await.unwrap(), 1);
+    assert_eq!(
+        store.review("rv-running").await.unwrap().unwrap().changes,
+        "[]"
+    );
+    assert_eq!(
+        store.review("rv-waiting").await.unwrap().unwrap().changes,
+        waiting.changes
+    );
+    assert_eq!(store.empty_running_reviews().await.unwrap(), 0);
 
     // A review ends with its session.
     store.delete_session(phone.id).await.unwrap();

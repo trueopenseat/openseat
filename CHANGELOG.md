@@ -8,6 +8,17 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### Order 040: fixes of reviews (DB-28)
+
+- A change of a space's settings is carried as the keys that change; they are
+  laid on the settings as they stand where they are stored, so another
+  person's change during a rollout stays (the API's own change too).
+- A secret that a review noted as there, or not, is checked again in the
+  transaction that stores it.
+- A review that ran out is emptied alone; one with no changes left cannot be
+  confirmed; one left running is emptied when a Hub starts.
+- A review whose changes the deployer only began ends `begun`, not `done`.
+
 ### Piece 5.2b2 of stage 5: claims on environments
 
 - An environment's tree is named `<key>.<claim number>`. A deployment that

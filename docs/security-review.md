@@ -1185,3 +1185,19 @@ page the dashboard does not write; the Hub then makes it as the person.
     store's conformance (`crud::reviews`), `hub_marking`, `dashboard_serving`
     and `dashboard_token`.
 
+### Fixes of the reading of order 038 (DB-28)
+
+*   **Settings by keys.** `SettingsPatch` (types) is the set of keys that
+    differ and their new values; the deployer's `Work::Settings` carries it,
+    and `store_patch` lays it on the space as read in the write's
+    transaction, repeating on a conflict. A test changes other keys during
+    the rollout of a launch setting on the path with an active version.
+*   **Secrets.** `change_secret_if` checks, after the space's row is locked,
+    that the secret is there or not as noted; a mismatch is `Conflict` and the
+    transaction (revisions included) is undone. Both databases; a conformance
+    test.
+*   **The timer.** `empty_when_over` empties the reviews that have run out at
+    that time, none other. `empty_running_reviews` at start empties a used,
+    unended review; a Hub that is making one holds its changes in memory.
+*   **Begun.** A change the deployer accepted (`202`) is `begun`, not made; the
+    review ends `begun` and the page says so.
