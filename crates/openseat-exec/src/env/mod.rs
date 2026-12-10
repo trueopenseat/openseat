@@ -27,7 +27,7 @@ use openseat_types::plan::PlanStep;
 use openseat_types::shared::files;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -182,6 +182,34 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 /// the claim that built it (C97).
 fn is_key(text: &str) -> bool {
     openseat_types::paths::parse_tree_name(text).is_some()
+}
+
+/// The keys under a bare name (no claim number) that a build in place of
+/// an earlier release left a note of, a tree set aside or a removal cut
+/// off. No member builds under a bare name any more (C145, C147), so the
+/// keys are no other member's build and may be put right on a shared
+/// directory. No directory is an empty list.
+fn bare_keys_to_heal(envs: &std::path::Path) -> std::io::Result<BTreeSet<String>> {
+    let mut keys = BTreeSet::new();
+    let entries = match std::fs::read_dir(envs) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(keys),
+        Err(e) => return Err(e),
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let key = name
+            .strip_prefix(".building-")
+            .or_else(|| name.strip_prefix(".replaced-"))
+            .or_else(|| name.strip_prefix(".removing-"));
+        if let Some(key) =
+            key.filter(|key| matches!(openseat_types::paths::parse_tree_name(key), Some((_, None))))
+        {
+            keys.insert(key.to_owned());
+        }
+    }
+    Ok(keys)
 }
 
 /// What is stored with a finished environment.
@@ -1030,6 +1058,32 @@ impl EnvBuilder {
             |build| runner.discard(key, build),
         )
         .await
+    }
+
+    /// [`EnvBuilder::heal`] for each key under a bare name (no claim
+    /// number) that an earlier release left a note of a build, a tree set
+    /// aside or a removal cut off: once, at the Hub's start. A tree with a
+    /// claim number is never touched here: it may be another member's
+    /// build. Returns the keys it could not put right, each with its
+    /// error.
+    pub async fn heal_bare(&self, runner: &impl BuildRunner) -> Vec<(String, Error)> {
+        let envs = self.layout.data_dir().join("envs");
+        let keys = match files::call(move || bare_keys_to_heal(&envs)).await {
+            Ok(keys) => keys,
+            Err(e) => {
+                return vec![(
+                    "envs".to_owned(),
+                    io_error("cannot list the environments to put right", &e),
+                )];
+            }
+        };
+        let mut failed = Vec::new();
+        for key in keys {
+            if let Err(e) = self.heal(&key, runner).await {
+                failed.push((key, e));
+            }
+        }
+        failed
     }
 
     /// Builds the environment, or returns the finished one with this key.

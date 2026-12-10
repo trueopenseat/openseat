@@ -404,6 +404,10 @@ impl Environments for SocketBackend {
         self.inner.heal(key)
     }
 
+    fn heal_bare(&self) -> BoxFuture<'_, Vec<(String, Error)>> {
+        self.inner.heal_bare()
+    }
+
     fn resolve(&self, request: ResolveRequest, log: LogSink) -> BoxFuture<'_, Result<Resolved>> {
         self.inner.resolve(request, log)
     }

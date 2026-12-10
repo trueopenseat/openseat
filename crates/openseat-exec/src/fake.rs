@@ -2500,6 +2500,29 @@ impl Environments for FakeBackend {
             }
         })
     }
+
+    fn heal_bare(&self) -> BoxFuture<'_, Vec<(String, Error)>> {
+        let failing: Vec<(String, Error)> = {
+            let mut inner = self.lock();
+            inner.healed.push(None);
+            let mut failing: Vec<_> = inner
+                .failing_heals
+                .iter()
+                .map(|(key, e)| (key.clone(), e.clone()))
+                .collect();
+            failing.sort_by(|a, b| a.0.cmp(&b.0));
+            failing
+        };
+        let environments = self.environments();
+        Box::pin(async move {
+            let mut all = match environments {
+                Some(environments) => environments.heal_bare().await,
+                None => Vec::new(),
+            };
+            all.extend(failing);
+            all
+        })
+    }
 }
 
 #[cfg(test)]

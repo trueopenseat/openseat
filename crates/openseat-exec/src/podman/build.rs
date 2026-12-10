@@ -284,6 +284,12 @@ async fn held<T: Send + 'static>(
 
 /// Whether `key` names an environment's tree: 64 lower-case hexadecimal
 /// digits, and the number of the claim that built it (C97).
+/// A tree name without a claim number: what an earlier release built
+/// under. No member builds under such a name any more.
+fn is_bare(key: &str) -> bool {
+    matches!(openseat_types::paths::parse_tree_name(key), Some((_, None)))
+}
+
 pub fn is_key(key: &str) -> bool {
     openseat_types::paths::parse_tree_name(key).is_some()
 }
@@ -922,6 +928,24 @@ impl PodmanBackend {
         }
         let lease = Lease::take(self.builds.key_lock(key)).await;
         self.heal_locked(key, &lease).await
+    }
+
+    /// [`PodmanBackend::heal_key`] for each noted key under a bare name
+    /// (no claim number) that an earlier release left: at the Hub's
+    /// start, once. A claimed tree's note may be another member's build
+    /// and is never touched here.
+    pub(super) async fn heal_bare(&self) -> Vec<(String, Error)> {
+        let keys = match self.noted_keys() {
+            Ok(keys) => keys,
+            Err(e) => return vec![(String::new(), e)],
+        };
+        let mut failed = Vec::new();
+        for key in keys.into_iter().filter(|k| is_bare(k)) {
+            if let Err(e) = self.heal_key(&key).await {
+                failed.push((key, e));
+            }
+        }
+        failed
     }
 
     /// The removal of an environment the Hub asks for (C133): unused, under
@@ -1717,7 +1741,11 @@ impl PodmanBackend {
         match self.noted_keys() {
             Ok(keys) => {
                 for key in keys {
-                    if self.builds.key_busy(&key) {
+                    // A tree with a claim number may be the build of
+                    // another member on this shared directory: it is put
+                    // right only by the removal that retention or the
+                    // start's release asks for (C147(1)).
+                    if !is_bare(&key) || self.builds.key_busy(&key) {
                         continue;
                     }
                     if let Err(e) = self.heal_key(&key).await {

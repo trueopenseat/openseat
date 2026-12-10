@@ -4387,6 +4387,10 @@ impl crate::backend::Environments for PodmanBackend {
         Box::pin(async move { self.heal_key(&key).await })
     }
 
+    fn heal_bare(&self) -> crate::backend::BoxFuture<'_, Vec<(String, Error)>> {
+        Box::pin(async move { PodmanBackend::heal_bare(self).await })
+    }
+
     fn resolve(
         &self,
         _request: crate::env::ResolveRequest,
