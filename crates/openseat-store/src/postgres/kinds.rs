@@ -6,8 +6,8 @@
 //! fails for a write method that this table leaves out.
 
 use super::{
-    accounts, backends, events, hub_socket, images, integrations, leases, members, providers,
-    rebuilds, remains, runs, saml, schedules, sessions, spaces,
+    accounts, backends, environments, events, hub_socket, images, integrations, leases, members,
+    providers, rebuilds, remains, runs, saml, schedules, sessions, spaces,
 };
 
 /// How a transaction keeps its decision at READ COMMITTED (§1, P8).
@@ -222,6 +222,24 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("set_environment_state", Kind::R, Guard::None),
     ("touch_environment", Kind::R, Guard::None),
     ("delete_environment", Kind::R, Guard::None),
+    (
+        "claim_environment",
+        Kind::O,
+        Guard::First(environments::LOCK_ENVIRONMENT),
+    ),
+    (
+        "finish_environment_claim",
+        Kind::O,
+        Guard::First(environments::LOCK_ENVIRONMENT),
+    ),
+    (
+        "release_environment_claim",
+        Kind::O,
+        Guard::First(environments::LOCK_ENVIRONMENT),
+    ),
+    ("forget_old_tree", Kind::R, Guard::None),
+    ("claim_cache", Kind::R, Guard::None),
+    ("release_cache", Kind::R, Guard::None),
     // spaces.rs
     ("insert_space", Kind::O, Guard::First(accounts::LOCK_USER)),
     ("update_space", Kind::S, Guard::First(spaces::LOCK_SPACE)),
@@ -271,6 +289,11 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("delete_bundle", Kind::R, Guard::None),
     ("lock_space", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     ("update_deployment", Kind::R, Guard::None),
+    (
+        "update_deployment_proving",
+        Kind::O,
+        Guard::First(environments::LOCK_ENVIRONMENT),
+    ),
     ("insert_change", Kind::R, Guard::None),
     ("update_change", Kind::R, Guard::None),
     ("insert_version", Kind::S, Guard::First(spaces::LOCK_SPACE)),

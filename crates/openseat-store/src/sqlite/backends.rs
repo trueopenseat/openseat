@@ -424,6 +424,8 @@ impl BackendRepo for SqliteStore {
     }
 
     async fn environment_backend(&self, key: &str) -> StoreResult<Option<String>> {
+        // A tree name `<key>.<claim>` is looked up by its key.
+        let key = openseat_types::paths::parse_tree_name(key).map_or(key, |(k, _)| k);
         one_text(
             self,
             "SELECT backend FROM environments WHERE key = ?",

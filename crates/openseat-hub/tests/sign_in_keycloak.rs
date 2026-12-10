@@ -385,7 +385,7 @@ fn hub_toml(dir: &Path, port: u16, create_accounts: &str) -> String {
          [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
          [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\n[safeguards]\nallow_unprotected = true\n\
          [extensions.connect]\nenabled = true\n\
-         [[auth.providers]]\nid = \"{PROVIDER}\"\nname = \"{PROVIDER_NAME}\"\ntype = \"saml\"\n\
+         [[auth.providers]]\nid = \"{PROVIDER}\"\nname = \"{PROVIDER_NAME}\"\ntype = \"saml\"\nfresh_sign_in = true\n\
          idp_metadata_file = \"{root}/idp.xml\"\nsubject = \"name_id\"\n\
          username_attribute = \"username\"\nemail_attribute = \"email\"\n\
          groups_attribute = \"groups\"\ncreate_accounts = {create_accounts}\n\
@@ -941,8 +941,15 @@ fn a_person_signs_in_through_keycloak_in_a_browser() {
     let form = hub.browse(&keycloak, "token_form", ANALYST_ONE, json!({}));
     let first = form["first_text"].as_str().unwrap();
     assert!(
-        first.contains("needs a sign-in within the last 15 minutes"),
+        first.contains("needs a sign-in at") && first.contains("Sign in again at"),
         "the form opened without a new sign-in: {form}"
+    );
+    // The button posted, and the answer is the page with the link.
+    assert!(
+        form["link_text"]
+            .as_str()
+            .is_some_and(|t| t.contains("Continue to sign in again")),
+        "{form}"
     );
     let request = authn_request(form["request_address"].as_str().unwrap());
     assert!(request.contains("ForceAuthn=\"true\""), "{request}");

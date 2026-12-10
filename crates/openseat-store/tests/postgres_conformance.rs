@@ -597,6 +597,27 @@ cases! {
     placement_entries_of_ended_members => conformance::placement::entries_of_ended_members,
 }
 
+// Claims on builds and caches (5.2b2).
+cases! {
+    claims_a_build_is_claimed_by_one_member_at_a_time =>
+        conformance::claims::a_build_is_claimed_by_one_member_at_a_time,
+    claims_a_rebuild_leaves_an_old_tree_and_raises_wanted =>
+        conformance::claims::a_rebuild_leaves_an_old_tree_and_raises_wanted,
+    claims_a_proof_is_recorded_with_the_end_of_a_deployment =>
+        conformance::claims::a_proof_is_recorded_with_the_end_of_a_deployment,
+    claims_a_proof_never_goes_back => conformance::claims::a_proof_never_goes_back,
+    claims_a_proof_raises_no_space_with_a_deployment_under_way =>
+        conformance::claims::a_proof_raises_no_space_with_a_deployment_under_way,
+    claims_a_build_replaces_the_tree_the_row_records_when_it_ends =>
+        conformance::claims::a_build_replaces_the_tree_the_row_records_when_it_ends,
+    claims_a_cache_has_one_claim => conformance::claims::a_cache_has_one_claim,
+    claims_the_succession_moves_the_claims => conformance::claims::the_succession_moves_the_claims,
+    claims_a_cleaned_member_lets_go_of_its_claims =>
+        conformance::claims::a_cleaned_member_lets_go_of_its_claims,
+    claims_a_claim_of_a_living_member_is_not_let_go_by_another =>
+        conformance::claims::a_claim_of_a_living_member_is_not_let_go_by_another,
+}
+
 /// A trigger that refuses to delete the record of a gone variant of the
 /// spaces listed in `fail_spaces`: a space whose purge fails.
 const FAIL_SPACES: &str = "CREATE TABLE fail_spaces (space_id text PRIMARY KEY);
@@ -908,6 +929,17 @@ fn migration_22_is_sqlite_s_translated() {
 }
 
 #[test]
+fn migration_24_is_sqlite_s_translated() {
+    let sqlite = statements(include_str!("../migrations/sqlite/0024_claims.sql"));
+    let postgres = statements(include_str!("../migrations/postgres/0024_claims.sql"));
+    assert_eq!(sqlite.len(), 5, "{sqlite:#?}");
+    assert_eq!(sqlite.iter().filter(|s| s.ends_with(") STRICT")).count(), 4);
+    let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
+    assert_eq!(postgres, want);
+    assert!(postgres.iter().all(|s| !s.contains("STRICT")));
+}
+
+#[test]
 fn migration_23_is_sqlite_s_translated() {
     let sqlite = statements(include_str!("../migrations/sqlite/0023_placement.sql"));
     let postgres = statements(include_str!("../migrations/postgres/0023_placement.sql"));
@@ -940,11 +972,16 @@ fn migration_18_is_sqlite_s_translated() {
     assert!(postgres.iter().all(|s| !s.contains("STRICT")));
 }
 
-/// Undoes migrations 23, 22, 21 and 20 on Postgres: the tables of
+/// Undoes migrations 24, 23, 22, 21 and 20 on Postgres: the tables of
 /// placement of 5.2c1 first, then the deadline column and the table of
 /// the spaces' rows, then the members' tables of 5.2a1, then the
 /// installation's id.
-const UNDO_20: &str = "DROP TABLE bound_instances;
+const UNDO_20: &str = "DROP TABLE cache_claims;
+    DROP TABLE old_trees;
+    DROP TABLE environment_builds;
+    DROP TABLE environment_claims;
+    DELETE FROM schema_migrations WHERE number = 24;
+    DROP TABLE bound_instances;
     DROP TABLE placement_entries;
     DELETE FROM schema_migrations WHERE number = 23;
     ALTER TABLE runs DROP COLUMN has_deadline;
@@ -956,10 +993,15 @@ const UNDO_20: &str = "DROP TABLE bound_instances;
     DROP TABLE installation;
     DELETE FROM schema_migrations WHERE number = 20;";
 
-/// Undoes migrations 23, 22, 21, 20, 19 and 18 on Postgres, as `UNDO_20`,
+/// Undoes migrations 24, 23, 22, 21, 20, 19 and 18 on Postgres, as `UNDO_20`,
 /// `UNDO_19` and `UNDO_18` of the SQLite tests do there: what the
 /// baseline at 17 had is left.
-const UNDO_18: &str = "DROP TABLE bound_instances;
+const UNDO_18: &str = "DROP TABLE cache_claims;
+    DROP TABLE old_trees;
+    DROP TABLE environment_builds;
+    DROP TABLE environment_claims;
+    DELETE FROM schema_migrations WHERE number = 24;
+    DROP TABLE bound_instances;
     DROP TABLE placement_entries;
     DELETE FROM schema_migrations WHERE number = 23;
     ALTER TABLE runs DROP COLUMN has_deadline;
@@ -1015,7 +1057,7 @@ async fn a_populated_database_at_17_takes_migration_18() {
             .fetch_all(&mut conn)
             .await
             .unwrap();
-    assert_eq!(applied, [17, 18, 19, 20, 21, 22, 23]);
+    assert_eq!(applied, [17, 18, 19, 20, 21, 22, 23, 24]);
     assert_eq!(
         store.space(space.id).await.unwrap().unwrap().name,
         space.name
@@ -1582,6 +1624,12 @@ const WRITE_METHODS: &[&str] = &[
     "insert_environment",
     "set_environment_state",
     "touch_environment",
+    "claim_environment",
+    "finish_environment_claim",
+    "release_environment_claim",
+    "forget_old_tree",
+    "claim_cache",
+    "release_cache",
     "delete_environment",
     "insert_space",
     "update_space",
@@ -1599,6 +1647,7 @@ const WRITE_METHODS: &[&str] = &[
     "delete_bundle",
     "lock_space",
     "update_deployment",
+    "update_deployment_proving",
     "insert_change",
     "update_change",
     "insert_version",
@@ -1925,6 +1974,71 @@ async fn call(store: &PgStore, method: &str) {
             .delete_environment(openseat_types::id::EnvironmentId::new(), 1)
             .await
             .unwrap(),
+        "claim_environment" => {
+            let e = environment(&random_hex());
+            store.record(false);
+            store.insert_environment(&e).await.unwrap();
+            store.record(true);
+            ignore(
+                store
+                    .claim_environment(e.id, &openseat_store::model::NodeId::new(), NOW)
+                    .await
+                    .unwrap(),
+            );
+        }
+        "finish_environment_claim" | "release_environment_claim" => {
+            let e = environment(&random_hex());
+            let member = openseat_store::model::NodeId::new();
+            store.record(false);
+            store.insert_environment(&e).await.unwrap();
+            store.claim_environment(e.id, &member, NOW).await.unwrap();
+            store.record(true);
+            if method == "finish_environment_claim" {
+                ignore(
+                    store
+                        .finish_environment_claim(
+                            e.id,
+                            &openseat_store::model::ClaimEnd {
+                                number: 1,
+                                member: &member,
+                                tree: "t.1",
+                                replaced: None,
+                                size: None,
+                            },
+                            NOW,
+                        )
+                        .await
+                        .unwrap(),
+                );
+            } else {
+                ignore(
+                    store
+                        .release_environment_claim(
+                            e.id,
+                            1,
+                            &member,
+                            &member,
+                            EnvironmentState::Failed,
+                            NOW,
+                        )
+                        .await
+                        .unwrap(),
+                );
+            }
+        }
+        "forget_old_tree" => store.forget_old_tree("none").await.unwrap(),
+        "claim_cache" => ignore(
+            store
+                .claim_cache(&random_hex(), &openseat_store::model::NodeId::new(), NOW)
+                .await
+                .unwrap(),
+        ),
+        "release_cache" => ignore(
+            store
+                .release_cache(&random_hex(), &openseat_store::model::NodeId::new())
+                .await
+                .unwrap(),
+        ),
         other => {
             if !calls::call(store, &owner, other).await
                 && !members::call(store, other).await

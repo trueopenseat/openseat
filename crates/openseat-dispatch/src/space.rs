@@ -569,6 +569,10 @@ impl SpaceCore {
             state,
             spec_hash: self.current.as_ref().map(|s| s.spec_hash.clone()),
             version_id: self.current.as_ref().map(|s| s.version_id),
+            environment_tree: self
+                .current
+                .as_ref()
+                .and_then(|s| s.environment_tree.clone()),
             instances,
             slots_in_use: in_use,
             slots_total,
@@ -598,6 +602,7 @@ impl SpaceCore {
             started_at: i.started_wall,
             spec_current: i.generation == self.generation,
             user: i.user,
+            environment_tree: i.spec.as_ref().and_then(|s| s.environment_tree.clone()),
         }
     }
 

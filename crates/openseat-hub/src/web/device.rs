@@ -8,14 +8,17 @@
 //! Every form is a `POST`, which the origin rule of the Hub host refuses
 //! from any other origin.
 
-use super::{DEVICE_PATH, Note, SIGNIN_PATH, add_cookie, escape, page, redirect, status_of};
-use crate::api::{Ctx, HostTransport, session_cookie};
+use super::{
+    DEVICE_PATH, Note, SIGNIN_PATH, SIGNOUT_PATH, add_cookie, escape, page, redirect, status_of,
+};
+use crate::api::{Ctx, HostTransport, cookie_value, session_cookie};
 use crate::state::App;
 use axum::extract::{Form, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use openseat_auth::Principal;
 use openseat_auth::device::{AdminGrant, Approved, DeviceDecision, DeviceRequestView};
+use openseat_auth::session::CookieKind;
 use openseat_types::api::device::display_user_code;
 use openseat_types::api::encode_segment;
 use openseat_types::api::tokens::TokenScope;
@@ -34,14 +37,15 @@ pub struct DeviceForm {
     password: String,
 }
 
-fn code_form() -> String {
+fn code_form(prefill: &str) -> String {
     format!(
         "<p>Type the code that <code>openseat login</code> shows in your terminal.</p>\
          <form method=\"post\" action=\"{DEVICE_PATH}\">\
          <label for=\"user_code\">Code</label>\
          <input id=\"user_code\" name=\"user_code\" autocomplete=\"off\" autocapitalize=\"characters\" \
-         spellcheck=\"false\" required autofocus>\
-         <button type=\"submit\">Continue</button></form>"
+         spellcheck=\"false\" required autofocus value=\"{}\">\
+         <button type=\"submit\">Continue</button></form>",
+        escape(prefill)
     )
 }
 
@@ -105,19 +109,29 @@ fn approval_body(view: &DeviceRequestView, user: &str) -> String {
     let admin = view.scopes.contains(&TokenScope::Admin);
     let needs = if admin {
         "The <code>admin</code> scope needs"
-    } else {
+    } else if view.fresh {
         "A recent sign-in, which this request asks for, needs"
+    } else {
+        "Your sign-in is more than five minutes old, so approving needs"
     };
     match &view.admin {
-        AdminGrant::NotAsked => body.push_str(&approve("")),
+        AdminGrant::SessionRecent => body.push_str(&approve("")),
+        AdminGrant::SignInAgain => body.push_str(&format!(
+            "<p class=\"note\" role=\"alert\">Your sign-in is more than five minutes old, and \
+             this account has no password the Hub can check. To approve, sign out and sign in \
+             again; you come back to the page for codes with this code kept, and can approve then.</p>\
+             <form method=\"post\" action=\"{SIGNOUT_PATH}?return={}\">\
+             <button type=\"submit\">Sign out and sign in again</button></form>",
+            encode_segment(DEVICE_PATH)
+        )),
         AdminGrant::NotAllowed if admin => body.push_str(
             "<p class=\"note\" role=\"alert\">This request asks for the <code>admin</code> \
              scope, which your account cannot grant here. You can only deny it.</p>",
         ),
         AdminGrant::NotAllowed => body.push_str(
             "<p class=\"note\" role=\"alert\">This request asks for a recent sign-in, which \
-             your account cannot prove here: its provider cannot say when you signed in. You \
-             can only deny it.</p>",
+             your account cannot prove here: its provider cannot say when you signed in, or the \
+             operator has not set it to be asked. You can only deny it.</p>",
         ),
         AdminGrant::Password => body.push_str(&approve(&format!(
             "<label for=\"password\">{needs} your password again</label>\
@@ -176,18 +190,60 @@ fn to_sign_in() -> Response {
     )
 }
 
+/// The page for the code, with the code of a request kept through a
+/// sign-out and a sign-in, if there is one. The code comes from a cookie
+/// that only the Hub's own approval page sets, never from the address:
+/// a link from elsewhere cannot fill the form.
 pub async fn show(State(app): State<Arc<App>>, ctx: Ctx, headers: HeaderMap) -> Response {
     if signed_in(&app, &ctx, &headers).await.is_none() {
         return to_sign_in();
     }
-    page(
+    let kept = cookie_value(&app, &headers, CookieKind::Device, ctx.https)
+        .filter(|c| c.len() <= 32 && c.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .unwrap_or("")
+        .to_owned();
+    let mut response = page(
         &app,
         &ctx,
         StatusCode::OK,
         "Sign in from the command line",
         Note::None,
-        &code_form(),
-    )
+        &code_form(&kept),
+    );
+    // Kept for one visit.
+    add_cookie(
+        &mut response,
+        app.auth.cookies().clear(CookieKind::Device, ctx.https),
+    );
+    response
+}
+
+/// The approval page for a request, with the cookie that keeps its code
+/// when the person has to sign out and in again to approve.
+fn approval_page(
+    app: &App,
+    ctx: &Ctx,
+    view: &DeviceRequestView,
+    user: &str,
+    note: Note<'_>,
+) -> Response {
+    let mut response = page(
+        app,
+        ctx,
+        StatusCode::OK,
+        "Approve this sign-in?",
+        note,
+        &approval_body(view, user),
+    );
+    if view.admin == AdminGrant::SignInAgain {
+        add_cookie(
+            &mut response,
+            app.auth
+                .cookies()
+                .set(CookieKind::Device, &view.user_code, ctx.https),
+        );
+    }
+    response
 }
 
 pub async fn submit(
@@ -207,7 +263,7 @@ pub async fn submit(
             status_of(error.code),
             "Sign in from the command line",
             Note::Error(&error.message),
-            &code_form(),
+            &code_form(""),
         )
     };
     let approve = match form.action.as_str() {
@@ -220,14 +276,7 @@ pub async fn submit(
                 .device_request(&principal, &form.user_code, ctx.client)
                 .await
             {
-                Ok(view) => page(
-                    &app,
-                    &ctx,
-                    StatusCode::OK,
-                    "Approve this sign-in?",
-                    Note::None,
-                    &approval_body(&view, &principal.user.name),
-                ),
+                Ok(view) => approval_page(&app, &ctx, &view, &principal.user.name, Note::None),
                 Err(error) => again(&error),
             };
         }
@@ -286,6 +335,30 @@ pub async fn submit(
             );
             add_cookie(&mut response, Some(cookie));
             response
+        }
+        // The approval failed, perhaps because the five minutes ran out
+        // since the page was opened, or the password was wrong: the code is
+        // kept, and the page is the one the person would get at first,
+        // with the reason.
+        Err(error) if approve => {
+            match app
+                .auth
+                .device_request(&principal, &form.user_code, ctx.client)
+                .await
+            {
+                Ok(view) => {
+                    let mut response = approval_page(
+                        &app,
+                        &ctx,
+                        &view,
+                        &principal.user.name,
+                        Note::Error(&error.message),
+                    );
+                    *response.status_mut() = status_of(error.code);
+                    response
+                }
+                Err(_) => again(&error),
+            }
         }
         Err(error) => again(&error),
     }

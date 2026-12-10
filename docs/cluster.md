@@ -384,7 +384,8 @@ be equal:
     `build_uids` of a `podman` backend);
 *   the kind of the shared file system and, for NFS, its major version.
 
-A node that differs in one of them stays `joining` and is refused with
+A joining node runs the checks of its own data directory first (see
+below) and is compared with the cluster after them. A node that differs in one of them stays `joining` and is refused with
 [`node.mismatch`](./troubleshooting.md#nodemismatch), which names the
 items. A node that rejoins is compared again. These are only shown:
 the interpreters, the tools, the mount's options, the images of the
@@ -540,6 +541,101 @@ an upload while it arrives, and the trees of builds, runs and
 instances that the backends make. On a directory that stands still
 such a step waits until the directory answers. The next pieces of
 stage 5.2 bring them in.
+
+**The tree of an environment (piece 5.2b2).** An environment's tree has a
+name for each build, `<key>.<claim number>`; the row of the environment
+records the name (a tree built before claims is `<key>`). A deployment
+that needs a build takes a *claim* on the environment in the database
+first; a member that finds the claim held waits and does not look at the
+directory. The build writes into a tree no one else uses. A rebuild, or
+the repair of a tree that is not whole, is a new build under a new claim:
+a tree is never built again in its place, so the instances that run from
+the old tree go on. The tree that a rebuild replaces is the one the row
+records when the build ends, read by the store in the same transaction
+that records the new tree. It is an *old tree*; the holder of the lease
+`retention` removes it a day later, once nothing holds it: no version
+that uses the environment has an entry of a member that is not ended, no
+run of such a version is unfinished, and nothing on the node of the
+holder names it. A tree is held by every spec the node's dispatcher has
+that names it, also for a space that has no instance (the default), and by
+every instance of the node that runs from it. That is what holds the tree
+where the Hub keeps no entries (SQLite).
+
+A tree is *proved* when a deployment that ran from it has succeeded; the
+database records the proved tree of the environment in the same
+transaction that ends that deployment as succeeded. Until a new tree is
+proved, only the space whose deployment builds it names it. Every other
+space of the environment, on every node and after a restart of the Hub,
+gets the last proved tree in its spec, and that tree is held, never an
+old tree to remove, while it is the last proved one. An environment with
+no proved tree gives its current tree. A rebuild raises the `wanted`
+number of no space when it ends. The number of the other spaces that use
+the environment is raised when the new tree is proved, so that every node
+with a place of theirs gives the spec anew, built from the proved tree. If
+the deployment fails, nothing moves: the other spaces keep the tree they
+run from, which stays held, also after a restart of the Hub.
+
+A proof never goes back. The end of a deployment proves its tree only when
+that is the current tree of the environment or has a greater claim number
+than the proved one; the end of a deployment that ran from an older tree and
+comes after a newer proof is written alone and raises nothing. A succeeded
+end that is written late, after a crash, follows the same rule, and proves the
+current tree only when the environment was not built again after the
+version was made (a rebuild since then made a tree the deployment never ran
+from); otherwise it is written without a proof. The tree that
+stops being the proved one counts its day before removal from the moment of
+the proof, not from the rebuild that made it old; that day is longer than
+the period of the clean-up pass, because specs on other nodes may name the
+tree until that pass has moved them. The proof raises the `wanted` number of
+the other spaces that use the environment except one that has a deployment
+under way: its candidate was numbered with the old value, and that space is
+moved by the end of its own deployment and by the clean-up. A spec is built
+by reading the space's `wanted` number first and the tree after, so that a
+proof between the two reads leaves a spec that is stale and is given again.
+
+Nothing gives a space its spec anew while the space has a deployment of
+this node or a change under way, or a giving of this node in flight (a
+deployment on another node does not count: the space may need a place here
+while it lasts): the check and the
+giving are not split (the giving holds the space's gate until the spec is
+handed over), and it holds for the Hub's own answer to a stale placement
+as well. A giving that waits for its candidate is not superseded by the
+next pass. The clean-up, on every node and with no lease, moves each space
+that is not busy and names another tree than the proved one. What is owed is
+read from the database each time; nothing is remembered between passes,
+and a pass whose reading fails gives nothing and loses nothing. An instance of a spec that its space no
+longer wants, found again at a start, names no tree and holds every old
+tree of its environment. The holder asks again, under the lock of the
+tree's key, right before it removes a tree. The same holder removes a tree
+under the environments' directory that no row records, no claim is making
+and no old-tree row names, and the note of a build beside it, when it is a
+day old by the pass's clock. That day is its own and is not the grace of
+an unused bundle.
+
+**What a start touches.** A start removes no tree under the
+environments' directory except the trees of the claims it lets go: those
+of the members whose work it takes. It takes over the member it succeeds,
+the ended members of its own name, every ended member where the build
+admits one member, and work that names no member row at all (rows of a
+release before the members name `local`). It reads the unfinished work
+and the logs that have no result before it reads the members, so a member
+that joins in between has none of it, and writes owed ends only for what it
+read; it reads the members again before the branch that is taken only when
+no other member lives, so a member that joined meanwhile does not lose its
+work. The store lets a claim go only for its holder or when its holder's
+row is ended. A build of a member that lives, and the build of an
+ended member of another name, are left as they are; the first is its
+builder's, the second is the janitor's, and a tree no one owns is removed
+by the pass above. The one note a start puts right is one an earlier
+release left under a bare name, with no claim number (`.building-<key>`,
+`.replaced-<key>`, `.removing-<key>`): no member builds under such a name
+any more, so it is nobody's build, also on a shared directory. The
+housekeeping of the Podman kind leaves the note of every claimed tree
+alone, since it may be another member's build. A row that is `building` and that no claim holds is
+judged by the tree it records (`ready` again when that tree is whole);
+a row with no recorded tree is marked `failed` only where no ended member
+of another name may have made the build. A cache's claim is released only
+by the janitor, after the wait; no part of the Hub takes one yet.
 
 **Logs across nodes.** A file that one node writes is on the file
 server only once it is synced. On PostgreSQL each Hub therefore syncs,

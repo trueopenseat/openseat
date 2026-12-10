@@ -2,7 +2,7 @@
 //! directory, and the deletion of a space.
 
 use crate::util::remove_tree;
-use crate::{Deployer, locked};
+use crate::{Deployer, Mutex, locked};
 use openseat_exec::ReplaceCheck;
 use openseat_store::model::{EnvironmentState, Millis, Remain, RemainKind, Space};
 use openseat_store::repo::{Store, StoreError};
@@ -16,6 +16,35 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
+
+/// How long a tree that a rebuild replaced, or that no row records, stays
+/// before the retention pass removes it. Its own setting: the grace of a
+/// bundle that is not used does not change it (C145).
+const OLD_TREE_GRACE: Duration = Duration::from_secs(24 * 3600);
+
+/// How often the clean-up pass runs on each node, and with it
+/// `give_stale_specs`. The Hub calls `Deployer::run_once`
+/// this often.
+pub const CLEANUP_PERIOD: Duration = Duration::from_secs(60 * 60);
+
+// A tree that stopped being the proved one counts its grace from the proof;
+// specs on other nodes may name it until the clean-up pass there gives them
+// the new one, so the grace is longer than the period of that pass (C150(3)).
+const _: () = assert!(OLD_TREE_GRACE.as_secs() > CLEANUP_PERIOD.as_secs());
+
+/// What this node holds: the trees its specs and its instances name, and
+/// the environments of instances whose tree is not known.
+#[derive(Default)]
+struct Held {
+    trees: HashSet<String>,
+    environments: HashSet<openseat_types::id::EnvironmentId>,
+}
+
+impl Held {
+    fn holds(&self, old: &openseat_store::model::OldTree) -> bool {
+        self.trees.contains(&old.name) || self.environments.contains(&old.environment_id)
+    }
+}
 
 /// What a deletion did (C126(5), C131(7)): the space is gone; `waiting`
 /// things of it could not be removed yet. `message` says, for an
@@ -42,6 +71,11 @@ pub struct RetentionReport {
     /// Bundles whose files were removed.
     pub bundles: u64,
     pub environments: u64,
+    /// Old trees a rebuild left, removed (stage 5, C97).
+    pub old_trees: u64,
+    /// Trees under the environments' directory that nothing recorded,
+    /// removed (stage 5, C97).
+    pub unrecorded_trees: u64,
     /// Published outputs of jobs beyond `outputs_kept`.
     pub outputs: u64,
     pub log_files: u64,
@@ -426,6 +460,7 @@ impl<S: Store + 'static> Deployer<S> {
             // backend is not configured waits, marked, for it to be back.
             // Whether it is still unused is read under the key's lock, which
             // a deployment that takes it up reads under too (C129(2)).
+            let tree = self.tree_of(&environment).await?;
             let taken_up = Arc::new(AtomicBool::new(false));
             let still_unused = {
                 let (store, taken_up) = (Arc::clone(&inner.store), Arc::clone(&taken_up));
@@ -453,7 +488,7 @@ impl<S: Store + 'static> Deployer<S> {
             };
             if let Err(e) = inner
                 .backends
-                .remove_environment(&environment.key, Some(still_unused))
+                .remove_environment(&tree, Some(still_unused))
                 .await
             {
                 if taken_up.load(Ordering::SeqCst) {
@@ -484,6 +519,314 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(removed)
     }
 
+    /// Removes the old trees (stage 5, C97): what a rebuild replaced, once
+    /// nothing holds it (C73), by the holder of the lease `retention`.
+    /// One that cannot be removed now stays and is tried at the next
+    /// clean-up.
+    ///
+    /// What runs from a tree holds it, in every mode (C145): the store
+    /// names the entries of members that live and the runs, and a Hub that
+    /// keeps no entries (SQLite) asks this node's own instances here. An
+    /// instance holds every old tree of the environment of its version for
+    /// as long as it lives, since the tree it runs from is not told.
+    async fn prune_old_trees(&self, now: Millis) -> Result<u64> {
+        let inner = &self.inner;
+        let cutoff = now.saturating_sub(millis(OLD_TREE_GRACE));
+        let mut removed = 0;
+        for old in inner.store.removable_old_trees(cutoff).await? {
+            if self.trees_held_here().await?.holds(&old) {
+                continue;
+            }
+            // Asked again under the lock of the key, right before the
+            // removal: a spec given between the first look and the removal
+            // that names the tree stops it (C147(2)).
+            let taken = Arc::new(AtomicBool::new(false));
+            let check = {
+                let (deployer, old, taken) = (self.clone(), old.clone(), Arc::clone(&taken));
+                ReplaceCheck::new(move || {
+                    let (deployer, old, taken) =
+                        (deployer.clone(), old.clone(), Arc::clone(&taken));
+                    Box::pin(async move {
+                        if deployer.trees_held_here().await?.holds(&old) {
+                            taken.store(true, Ordering::SeqCst);
+                            return Err(Error::new(
+                                ErrorCode::ConflictRevision,
+                                "a spec or an instance holds the old tree",
+                            ));
+                        }
+                        Ok(())
+                    })
+                })
+            };
+            if let Err(e) = inner
+                .backends
+                .remove_environment(&old.name, Some(check))
+                .await
+            {
+                if !taken.load(Ordering::SeqCst) {
+                    tracing::warn!(tree = %old.name, code = %e.code, "not removed: {}", e.message);
+                }
+                continue;
+            }
+            inner.store.forget_old_tree(&old.name).await?;
+            removed += 1;
+        }
+        Ok(removed)
+    }
+
+    /// Gives the spec anew to each space of this node, other than
+    /// `except`, whose spec names another tree than the one its
+    /// environment serves: the tree that is proved (C149). Called, in a
+    /// task of its own, when a deployment has proved a new tree. A space
+    /// with a deployment or a change of its own under way is left alone
+    /// ([`Deployer::give_spec`]); the clean-up finds it again.
+    pub(crate) async fn respec_users_after(
+        &self,
+        version: openseat_types::id::VersionId,
+        except: SpaceId,
+    ) {
+        let environment = match self.inner.store.version(version).await {
+            Ok(Some(version)) => version.environment_id,
+            _ => None,
+        };
+        let Some(environment) = environment else {
+            return;
+        };
+        for space in self.spaces_off_served_tree(Some(environment)).await {
+            if space != except {
+                let _ = self.give_spec(space).await;
+            }
+        }
+    }
+
+    /// The spaces of this node whose spec names another tree than the one
+    /// served by its environment (the proved tree, else the current one):
+    /// of `environment`, or of any. What is stale is derived from the
+    /// store each time; a space whose rows cannot be read now is left out
+    /// of this answer and is looked at again by the next pass, and nothing
+    /// is remembered between passes.
+    async fn spaces_off_served_tree(
+        &self,
+        environment: Option<openseat_types::id::EnvironmentId>,
+    ) -> Vec<SpaceId> {
+        let inner = &self.inner;
+        let mut stale = Vec::new();
+        for space in inner.dispatcher.spaces() {
+            let Some(status) = inner.dispatcher.status(space) else {
+                continue;
+            };
+            let (Some(version), Some(named)) = (status.version_id, status.environment_tree) else {
+                continue;
+            };
+            let Ok(Some(version)) = inner.store.version(version).await else {
+                continue;
+            };
+            let Some(id) = version.environment_id else {
+                continue;
+            };
+            if environment.is_some_and(|wanted| wanted != id) {
+                continue;
+            }
+            let Ok(Some(row)) = inner.store.environment(id).await else {
+                continue;
+            };
+            if self
+                .served_tree_of(&row)
+                .await
+                .is_ok_and(|served| served != named)
+            {
+                stale.push(space);
+            }
+        }
+        stale
+    }
+
+    /// Gives the dispatcher the spec the database says the space should
+    /// run, built anew, unless something else is deciding what the space
+    /// runs (C149(4)): a deployment or a change of the space is under way,
+    /// or a giving of this node is in flight. Returns `false` when it was
+    /// left alone for that reason, and an error when that could not be
+    /// told, with nothing given. The check and the giving are not split: a
+    /// change and a deployment's start hold the space's gate, which is
+    /// taken here until the spec is handed over, and a deployment is
+    /// counted from its row until it ends.
+    pub(crate) async fn give_spec(&self, space: SpaceId) -> Result<bool> {
+        let inner = &self.inner;
+        if !locked(&inner.giving).insert(space) {
+            return Ok(false);
+        }
+        let marked = Marked {
+            set: Arc::clone(&inner.giving),
+            space,
+        };
+        let gate = self.gate(space);
+        let Ok(held) = gate.try_lock_owned() else {
+            return Ok(false);
+        };
+        // Only what this node drives keeps the space from being given its
+        // spec: a deployment on another node does not (C150(4)). A space
+        // below its minimum after a node was lost gets its place during a
+        // deployment elsewhere.
+        let me = self.node_id();
+        let busy = inner
+            .store
+            .list_unfinished_deployments()
+            .await?
+            .iter()
+            .any(|row| row.space_id == space && row.node_id == me);
+        if busy {
+            return Ok(false);
+        }
+        let Some(spec) = self.wanted_spec(space).await? else {
+            return Ok(true);
+        };
+        let handle = inner
+            .dispatcher
+            .set_spec(space, spec, openseat_dispatch::Gate::ReadyFirst);
+        drop(held);
+        // The mark stays until the giving has ended; a pass that comes
+        // sooner finds the space busy and does not supersede it.
+        tokio::spawn(async move {
+            let _ = handle.wait().await;
+            drop(marked);
+        });
+        Ok(true)
+    }
+
+    /// Gives the spec anew to each space of this node whose spec names
+    /// another tree than the one its environment serves (C149(5)): by the
+    /// clean-up, on every node (it needs no lease).
+    pub(crate) async fn give_stale_specs(&self) {
+        for space in self.spaces_off_served_tree(None).await {
+            let _ = self.give_spec(space).await;
+        }
+    }
+
+    /// The trees this node holds, and the environments of the instances
+    /// whose tree is not known. A tree is held by every spec the
+    /// dispatcher has that names it and by every instance that lives and
+    /// runs from it, in every mode (C147(2)); an adopted instance of a
+    /// spec the space no longer wants names none, so it holds every old
+    /// tree of its version's environment.
+    async fn trees_held_here(&self) -> Result<Held> {
+        let inner = &self.inner;
+        let mut held = Held::default();
+        let mut unknown = std::collections::HashSet::new();
+        for space in inner.dispatcher.spaces() {
+            let Some(status) = inner.dispatcher.status(space) else {
+                continue;
+            };
+            held.trees.extend(status.environment_tree);
+            for instance in status.instances {
+                if instance.state.is_terminal() {
+                    continue;
+                }
+                match instance.environment_tree {
+                    Some(tree) => {
+                        held.trees.insert(tree);
+                    }
+                    None => {
+                        unknown.insert(instance.version_id);
+                    }
+                }
+            }
+        }
+        for version in unknown {
+            if let Some(environment) = inner
+                .store
+                .version(version)
+                .await?
+                .and_then(|version| version.environment_id)
+            {
+                held.environments.insert(environment);
+            }
+        }
+        Ok(held)
+    }
+
+    /// Removes the tree of a claim that this start let go (C97, C145): the
+    /// member that made it has ended, so nothing builds it, and no row
+    /// records it. Called by the start for the claims of the members whose
+    /// work it takes. The only removal of a tree outside the builder, the
+    /// remains and this pass is here (C145).
+    pub(crate) async fn discard_released_tree(&self, tree: &str) {
+        if let Err(e) = self.inner.backends.remove_environment(tree, None).await {
+            tracing::warn!(tree = %tree, code = %e.code, "not removed: {}", e.message);
+        }
+    }
+
+    /// [`Deployer::discard_released_tree`] on the backend `backend`, for a
+    /// tree whose row is gone: what a build made for a space that was
+    /// deleted meanwhile (C131(1)).
+    pub(crate) async fn discard_tree_on(&self, backend: &str, tree: &str) {
+        let removed = self
+            .inner
+            .backends
+            .remove_environment_on(Some(backend), tree, None)
+            .await;
+        if let Err(e) = removed {
+            tracing::warn!(tree = %tree, code = %e.code, "not removed: {}", e.message);
+        }
+    }
+
+    /// Removes the trees under the environments' directory that no row
+    /// records, no claim is making and no old-tree row names, and that are
+    /// a day old: what a crash left (stage 5, C97). Only names of the form
+    /// `<key>.<claim>` are looked at; the directories of resolutions and of
+    /// environments before claims are none of this pass's.
+    async fn sweep_unrecorded_trees(&self, now: Millis) -> Result<u64> {
+        let inner = &self.inner;
+        let recorded: std::collections::HashSet<String> =
+            inner.store.recorded_trees().await?.into_iter().collect();
+        let dir = inner.layout.environment("x");
+        let Some(dir) = dir.parent().map(std::path::Path::to_path_buf) else {
+            return Ok(0);
+        };
+        // One guarded call, awaited: a directory that does not answer
+        // fails the pass within the limit and holds no thread of the
+        // runtime (C123(3), C128(2)).
+        let listed =
+            openseat_types::shared::files::call(move || -> std::io::Result<Vec<String>> {
+                let entries = match std::fs::read_dir(&dir) {
+                    Ok(entries) => entries,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                    Err(e) => return Err(e),
+                };
+                Ok(entries
+                    .filter_map(|e| e.ok())
+                    .filter_map(|e| {
+                        let name = e.file_name().into_string().ok()?;
+                        // A tree, or the note of a build beside it.
+                        let name = name.strip_prefix(".building-").unwrap_or(&name).to_owned();
+                        let (_, claim) = openseat_types::paths::parse_tree_name(&name)?;
+                        claim?;
+                        let made = e
+                            .metadata()
+                            .ok()?
+                            .modified()
+                            .ok()?
+                            .duration_since(SystemTime::UNIX_EPOCH)
+                            .ok()?;
+                        // By the pass's own clock, as the old trees' time is.
+                        (millis(made) + millis(OLD_TREE_GRACE) <= now).then_some(name)
+                    })
+                    .collect())
+            })
+            .await
+            .map_err(|e| crate::util::internal(format!("the environments' directory: {e}")))?;
+        let mut removed = 0;
+        let listed: std::collections::BTreeSet<String> = listed.into_iter().collect();
+        for name in listed.into_iter().filter(|n| !recorded.contains(n)) {
+            match inner.backends.remove_environment(&name, None).await {
+                Ok(()) => removed += 1,
+                Err(e) => {
+                    tracing::warn!(tree = %name, code = %e.code, "not removed: {}", e.message)
+                }
+            }
+        }
+        Ok(removed)
+    }
+
     /// One clean-up. The Hub calls it every hour with the present time.
     ///
     /// Deletes expired sessions, content sessions, codes and tokens,
@@ -508,6 +851,9 @@ impl<S: Store + 'static> Deployer<S> {
     pub async fn run_once(&self, now: Millis) -> RetentionReport {
         let inner = &self.inner;
         let mut report = RetentionReport::default();
+        // On every node, with no lease: the spaces on a tree that is not
+        // the one their environment serves.
+        self.give_stale_specs().await;
         inner.bundles.forget_uploads_before(
             now.saturating_sub(millis(inner.config.retention.unused_bundle)),
         );
@@ -638,6 +984,12 @@ impl<S: Store + 'static> Deployer<S> {
             environments,
             "environments",
             self.prune_environments(now).await
+        );
+        part!(old_trees, "old trees", self.prune_old_trees(now).await);
+        part!(
+            unrecorded_trees,
+            "unrecorded trees",
+            self.sweep_unrecorded_trees(now).await
         );
         if !renewed.alive() {
             report.stopped = true;
@@ -1015,4 +1367,16 @@ fn unassigned_refusal(what: &str) -> openseat_types::Error {
              backend assign <name>`, start the Hub, and delete it again"
         ),
     )
+}
+
+/// Takes a space out of the set of givings in flight when dropped.
+struct Marked {
+    set: Arc<Mutex<HashSet<SpaceId>>>,
+    space: SpaceId,
+}
+
+impl Drop for Marked {
+    fn drop(&mut self) {
+        locked(&self.set).remove(&self.space);
+    }
 }

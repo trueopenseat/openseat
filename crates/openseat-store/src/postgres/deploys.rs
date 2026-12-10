@@ -1,5 +1,6 @@
 //! `bundles`, `deployments`, `changes` and `versions`.
 
+use super::environments::LOCK_ENVIRONMENT;
 use super::spaces::LOCK_SPACE;
 use super::tx::End;
 use super::{
@@ -372,6 +373,117 @@ impl DeploymentRepo for PgStore {
                     Err(unmatched(stored).into())
                 }
             }
+        })
+    }
+
+    async fn update_deployment_proving(
+        &self,
+        deployment: &Deployment,
+        expected: DeploymentState,
+        proves: &crate::model::Proves<'_>,
+    ) -> StoreResult<Deployment> {
+        with_retry!(self, "update_deployment_proving", |tx| {
+            // The environment's lock first, as the claims' methods take it:
+            // this call reads the claims row and decides on it. There is no
+            // cycle with `insert_version`, which holds a space row and needs
+            // a key-share lock on the environment: this call takes no space
+            // row, so nothing it holds is waited for by a holder of a space
+            // row. Two proofs that overlap can meet on the `space_placement`
+            // rows they raise; the database then ends one with 40P01 and the
+            // call is tried again.
+            tx.guard_row(sql(LOCK_ENVIRONMENT).bind(proves.environment.to_string()))
+                .await?;
+            let written = tx
+                .optional(
+                    sql(
+                        "UPDATE deployments SET updated_at = $1, revision = revision + 1,
+                            state = $2, error_code = $3, fault = $4, version_id = $5,
+                            finished_at = $6, bundle_id = $7
+                         WHERE id = $8 AND revision = $9 AND state = $10
+                         RETURNING *",
+                    )
+                    .bind(deployment.updated_at)
+                    .bind(deployment.state.as_str())
+                    .bind(deployment.error_code.map(|c| c.as_str()))
+                    .bind(deployment.fault.map(fault_text))
+                    .bind(deployment.version_id.map(|v| v.to_string()))
+                    .bind(deployment.finished_at)
+                    .bind(deployment.bundle_id.map(|b| b.to_string()))
+                    .bind(deployment.id.to_string())
+                    .bind(deployment.revision)
+                    .bind(expected.as_str()),
+                    deployment_from,
+                )
+                .await?;
+            let Some(written) = written else {
+                let stored = tx
+                    .optional(
+                        sql(DEPLOYMENT).bind(deployment.id.to_string()),
+                        deployment_from,
+                    )
+                    .await?;
+                return Err(unmatched(stored).into());
+            };
+            if deployment.state == DeploymentState::Succeeded {
+                let environment = proves.environment.to_string();
+                let claim: Option<(Option<String>, Option<String>)> = tx
+                    .optional(
+                        sql("SELECT tree, proved_tree FROM environment_claims
+                             WHERE environment_id = $1 FOR UPDATE")
+                        .bind(environment.clone()),
+                        |row| Ok((get(row, "tree")?, get(row, "proved_tree")?)),
+                    )
+                    .await?;
+                // A proof never goes back: a deployment that ends after a
+                // newer tree was proved writes its end alone (C150(1)).
+                if let Some((current, proved)) = claim
+                    && proves.proves_now(current.as_deref(), proved.as_deref())
+                {
+                    tx.execute(
+                        sql("UPDATE environment_claims SET proved_tree = $2
+                             WHERE environment_id = $1")
+                        .bind(environment.clone())
+                        .bind(proves.tree),
+                    )
+                    .await?;
+                    if let Some(before) = proved {
+                        // The tree that stops being the proved one counts
+                        // its grace from now, not from the rebuild that
+                        // made it old (C150(3)).
+                        if current.as_deref() != Some(before.as_str()) {
+                            tx.execute(
+                                sql("INSERT INTO old_trees (name, environment_id, became_old_at)
+                                     VALUES ($1, $2, $3)
+                                     ON CONFLICT (name) DO UPDATE
+                                     SET became_old_at = EXCLUDED.became_old_at")
+                                .bind(before)
+                                .bind(environment.clone())
+                                .bind(deployment.updated_at),
+                            )
+                            .await?;
+                        }
+                        // The other spaces that use the environment follow
+                        // the new tree; a space with a deployment under
+                        // way is not raised, its candidate was numbered
+                        // with the old minimum (C150(5)).
+                        tx.execute(
+                            sql("UPDATE space_placement
+                                 SET wanted = wanted + 1, revision = revision + 1
+                                 WHERE space_id <> $2
+                                   AND space_id IN (SELECT space_id FROM versions
+                                                    WHERE environment_id = $1)
+                                   AND NOT EXISTS (SELECT 1 FROM deployments d
+                                                   WHERE d.space_id = space_placement.space_id
+                                                     AND d.state NOT IN
+                                                         ('succeeded', 'failed', 'cancelled'))")
+                            .bind(environment.clone())
+                            .bind(deployment.space_id.to_string()),
+                        )
+                        .await?;
+                    }
+                }
+            }
+            Ok(End::Commit(written))
         })
     }
 

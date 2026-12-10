@@ -8,6 +8,81 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### Piece 5.2b2 of stage 5: claims on environments
+
+- An environment's tree is named `<key>.<claim number>`. A deployment that
+  needs a build claims the environment in the database first; others wait.
+  A rebuild or repair is a new build under a new claim, never in the
+  tree's place. Old trees and unrecorded trees are removed by the holder
+  of the lease `retention`. Migration 24 adds the tables
+  `environment_claims`, `environment_builds`, `old_trees` and
+  `cache_claims`; `db copy` copies the first and third and leaves out the
+  others.
+- A start removes no tree except those of the claims of the members whose
+  work it takes: the member it succeeds, the ended members, and work that
+  names no member row; the store lets a claim go only for its holder or when its
+  holder is ended. Rows that are `building` are judged by the tree they
+  record and by their claim. The heal of every key at a start is
+  replaced by one heal of what an earlier release left under a bare name
+  (`heal_bare`); the Podman housekeeping leaves every claimed tree's note
+  alone.
+- The tree a rebuild replaces is read by the store when the claim ends,
+  so a tree that another member recorded meanwhile is not lost; a number
+  that comes again for a new row of a key forgets the old-tree row of its
+  name.
+- The guard of a claim is made right after the claim is taken and is
+  disarmed only after the release has been awaited.
+- A deployment that is cancelled while its environment is built lets go
+  of its claim at once; before, the claim stayed held by the living member
+  and every other deployment of the environment waited for it.
+- A start takes the work that names no member row (the `local` of a
+  release before the members), as before; it reads the unfinished work
+  before the members, so a member that joins between the readings has
+  none of it.
+- A tree is proved when a deployment that ran from it has succeeded, and
+  the database records it in the transaction of that end (the column
+  `proved_tree` of `environment_claims`, in migration 24, which is not
+  released yet). Until then only the space whose deployment builds the new
+  tree names it; every other space, on every node and after a restart,
+  gets the last proved tree, which is held while it is the last. The end of
+  a build no longer raises the `wanted` number of the spaces that share the
+  environment; the proof does, for the spaces other than the deploying one.
+  A failed rebuild moves nothing, and the old tree survives the day after a
+  restart.
+- A proof never goes back: the end of a deployment proves its tree only when
+  that is the environment's current tree or has a greater claim number than
+  the proved one, so two deployments that end out of order no longer move
+  every space to the older tree. A deployment whose succeeded end is written
+  late, after a crash, proves under the same rule, and only when its
+  environment was not built again after its version was made; otherwise its
+  end is written without a proof. The tree that stops being
+  the proved one counts its day before removal from the proof, a day that is
+  longer than the period of the clean-up pass, since specs on other nodes
+  may name it until that pass. The proof raises no space that has a
+  deployment under way; that space is moved by the end of its own deployment
+  and by the clean-up. A spec reads its space's number before the tree it
+  names, so a proof in between leaves a spec that is given again. A space is
+  busy for a giving only by what its own node drives, so a deployment on
+  another node no longer keeps a space below its minimum from getting a
+  place.
+- Nothing gives a space its spec anew while it has a deployment or a change
+  under way or a giving in flight, also for the Hub's answer to a stale
+  placement, and the check is made under the space's gate. The clean-up
+  moves the spaces that name another tree than the proved one; what is owed
+  is read from the database in each pass, not remembered, and a failed
+  reading gives nothing. The follow-up of a deployment's end runs in a task
+  of its own.
+- A start writes owed ends only for the logs it read before the members,
+  and reads the members again before the branch that fails builds and
+  rows, so a member that joined meanwhile loses no work.
+- An old tree is held by every spec of the node that names it and by
+  every instance of the node that runs from it, also where the Hub keeps
+  no placement entries (SQLite); a space with no instance keeps the tree
+  it would start from. The proved tree is never removed while it is the
+  last proved one. The clean-up
+  asks again under the tree's lock before it removes one. Old trees and unrecorded trees have a
+  day of their own, not the grace of an unused bundle.
+
 ### What exists
 
 - `openseat-hub`, the server. One listener serves the Hub's host and every
@@ -348,6 +423,8 @@ schedule. `openseat-hub backup` does not include outputs.
 
 ### Fixed
 
+- The mail library `lettre` is 0.11.26, which mends five advisories
+  (RUSTSEC-2026-0665 to 0669) published against 0.11.25.
 - Streamlit and the R types did not start under the packaged Hub: it runs
   with `UMask=0077`, so the launch script it wrote into an environment could
   not be read by the instance's user. The mode is now set. Found by the long
@@ -10606,6 +10683,91 @@ gives none and the dispatcher decides alone, as before.
 - Not in this change: a link to the dashboard (there is none yet), the
   account pages, and a `--sort` option of the `openseat` command.
 
+### Dashboard, piece D3a1: the dashboard's address, its policy and the second guard
+
+- New `[dashboard]` table: `enabled` (default `false`) and `host`. With the
+  dashboard off nothing is served and no cross-origin header is sent; a table
+  with `enabled = false` is still checked for form. The second guard below
+  holds whether the dashboard is on or off. With it on, the Hub serves a placeholder page on
+  `dashboard.host`, with its files embedded in the binary under hashed names
+  kept for a year. The page carries the policy of decision DB-21, never
+  framed, with no referrer and no caching; violations that browsers report
+  to `/csp-report` are counted by rule and blocked origin, in memory and
+  bounded. The real dashboard is a later piece.
+- The Hub refuses to start, and `check` reports, a `dashboard.host` that is
+  the Hub's host, the content host or domain or a name under it, an address
+  of a space, or any host in `same-origin` mode. It warns of a name under
+  the Hub's host. The API refuses to attach the dashboard's host to a space.
+  `check` has a `dashboard:` line and warns when the Hub's certificate does
+  not name the host.
+- With the dashboard on, the API (`/api/...`) allows calls from the
+  dashboard's origin alone: `Access-Control-Allow-Origin` is that origin,
+  never `*`, with no `Access-Control-Allow-Credentials`; a preflight from any
+  other origin is refused. With it off, no `Access-Control-*` header is sent.
+- The origin rule for changes on the Hub's pages has a second guard: a
+  request that carries `Sec-Fetch-Site` with any value but `same-origin` is
+  refused, besides one whose `Origin` is not the Hub's. A request without the
+  header is judged by `Origin` alone. Calls with a token and no cookie, and
+  SAML's response address, stay exempt. A `GET` of the Hub's pages creates
+  only protocol state (a sign-in flow, a one-time code, a pending
+  connection) and changes no setting, password, token or grant.
+- New test program `dashboard_serving`. The configuration example gains the
+  table. Not in this change: the dashboard's code, its token and sign-in
+  (D3a2), and the count's display to administrators.
+
+### Dashboard, piece D2a: the password and tokens pages
+
+- Two pages of the Hub, beside `/auth/account`, with no script:
+  `/auth/account/password` changes the password and has "Sign out
+  everywhere else"; `/auth/account/tokens` lists your own tokens with
+  their last use, makes one (label, scopes `read`, `deploy`, `run` and,
+  for administrators, `admin`, an optional space, an expiry) and revokes
+  one. The value of a new token is shown once. The account page links to
+  both and no longer says that passwords and tokens are for the command
+  line only. New document: [docs/account-pages.md](./docs/account-pages.md).
+- A fresh proof, at most five minutes old, is needed to make a token (for
+  every scope) and to change the password (DB-17): the password typed
+  again on the page; the host password for a `pam` account; or a sign-in
+  again at the provider. The page for Posit Connect's tokens uses the same
+  proof in place of its 15-minute window, so there is one mechanism.
+  `Auth::create_token`, which the API calls, refuses a caller that is a
+  browser session unless its sign-in is at most five minutes old. The
+  Hub's API takes no cookie today, so no cookie can reach that rule
+  through a route; a caller that is a token is not asked.
+- One rule for providers (DB-24): the new key `fresh_sign_in` of
+  `[[auth.providers]]` (`oidc` and `saml` only, off by default) says that a
+  provider may be asked to sign a person in again, for `--fresh`,
+  `--admin`, the Connect page and the account pages. Every linked provider
+  is looked at, not the first only. An account that cannot give the proof
+  is told so, with the command line's commands, and is never sent round in
+  a circle (DB-18). **Upgrade note:** `--fresh`, `--admin` and the Connect
+  page used to trust any linked provider; now only one that is set. See
+  [docs/upgrade.md](./docs/upgrade.md).
+- `openseat login` without `--admin` or `--fresh` asks for the password
+  again, or accepts a browser session at most five minutes old; an older
+  one gets a page to sign out and in again, with the code kept (DB-23).
+- An account that `auth.local = "admin_only"` gives no password is not
+  shown a password form, and no failed sign-in is counted for it. A forced
+  sign-in at an `oidc` provider that returns another account ends with a
+  page and proves nothing. The page that shows a new token is sent with
+  `Cache-Control: no-store`. A failed list of tokens before a revoke gives
+  an error page. A `user_code` in the address of the page for codes is
+  ignored; a code kept through sign-out and sign-in travels in a short
+  cookie that the approval page sets. `FreshProof` is taken by value.
+- Changing the password keeps the session it is made in, ends the other
+  sessions and revokes every API token, as the API's change of the password
+  did; the page now says so. No migration.
+- One test of the library, `an_expired_token_is_refused_as_expired`, takes a
+  new session after the hour it waits, since a session an hour old no
+  longer makes a token. Older tests that relied on any linked provider
+  being trusted now set `fresh_sign_in = true` on it, with their
+  assertions kept; tests of the Connect page and of device approval now
+  type the password or sign in again where the rules ask for it. The tests are in `tests/dashboard_account.rs`,
+  `tests/sign_in.rs` and the unit tests of `openseat-auth`; the new routes
+  are in the list of `tests/hub_marking.rs`.
+- Not in this change: the second guard of DB-22 (`Sec-Fetch-Site`), the
+  page of sessions (D2b), and a browser test of the forms.
+
 ### Stage 5, C137: what the review of the C134 fixes found
 
 - An end that stays owed after an unreadable row (C134(1)) is written for
@@ -10916,6 +11078,19 @@ The round answers decision C142 of the specification (the review
   changes when it ends.
 - Tests: unit tests of the keyed fingerprint, of the retry and the
   refusal, and of the likeness with other keys.
+
+### Stage 5, the order of a joining node's checks (C146)
+
+- A joining node runs the checks of its data directory (mount options,
+  the member's file, the sockets and the rest of `docs/cluster.md`'s
+  table) first, and the likeness of the nodes after them, at a join and
+  at a rejoin. A node whose own mount is wrong, or which is on another
+  directory than the cluster's, is told that first.
+- The stand-in layer for tests (preview builds only) has the word
+  `data_dir_as=PATH`: the path from which the fingerprint of `data_dir`
+  is made. `tests/cluster_storage.rs` uses it for a copy of the data
+  directory, and gives the first node of the attribute-times test the
+  same kind of file system as the second.
 
 ### Stage 5, piece 5.2c2: changes, what the nodes publish, and a user's own instance (C126, C131, C143)
 

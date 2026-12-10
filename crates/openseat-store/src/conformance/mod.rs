@@ -6,6 +6,7 @@
 //! Failures are panics, as in any test.
 
 pub mod backends;
+pub mod claims;
 pub mod concurrency;
 pub mod crud;
 pub mod host_accounts;
@@ -546,6 +547,34 @@ where
     )
     .await;
     boxed(placement::delete_address_raises_the_number, &open().await).await;
+    boxed(
+        claims::a_build_is_claimed_by_one_member_at_a_time,
+        &open().await,
+    )
+    .await;
+    boxed(
+        claims::a_rebuild_leaves_an_old_tree_and_raises_wanted,
+        &open().await,
+    )
+    .await;
+    boxed(
+        claims::a_proof_is_recorded_with_the_end_of_a_deployment,
+        &open().await,
+    )
+    .await;
+    boxed(claims::a_proof_never_goes_back, &open().await).await;
+    boxed(
+        claims::a_proof_raises_no_space_with_a_deployment_under_way,
+        &open().await,
+    )
+    .await;
+    boxed(
+        claims::a_build_replaces_the_tree_the_row_records_when_it_ends,
+        &open().await,
+    )
+    .await;
+    boxed(claims::a_cache_has_one_claim, &open().await).await;
+    boxed(claims::the_succession_moves_the_claims, &open().await).await;
     if expect.several_members {
         boxed(placement::one_of_two_scales_down, &open().await).await;
         boxed(placement::the_members_share_one_maximum, &open().await).await;
@@ -555,6 +584,16 @@ where
         )
         .await;
         boxed(placement::entries_of_ended_members, &open().await).await;
+        boxed(
+            claims::a_cleaned_member_lets_go_of_its_claims,
+            &open().await,
+        )
+        .await;
+        boxed(
+            claims::a_claim_of_a_living_member_is_not_let_go_by_another,
+            &open().await,
+        )
+        .await;
     }
 }
 

@@ -154,6 +154,10 @@ pub const COMPARE_EVERY: Duration = Duration::from_secs(60);
 pub type Respec = Arc<dyn Fn(SpaceId) + Send + Sync>;
 
 /// One look at the spaces below their minimum.
+///
+/// The `poll` function of the deploy crate's `environment_trees` test
+/// copies this loop and the stale callback in `startup.rs`; change them
+/// together.
 pub async fn poll_once(dispatcher: &Dispatcher, store: &HubStore, respec: &Respec) {
     let below = match store.below_minimum().await {
         Ok(below) => below,

@@ -245,19 +245,21 @@ pub(crate) async fn open_as(
         return Err(why);
     }
     if let Some(membership) = opened.holding.member() {
-        // The likeness of §6 (piece 5.2b3): a node that differs from the
-        // cluster in what must be equal stays `joining`, and the start is
-        // refused with `node.mismatch`.
-        if let Err(refusal) = membership.check_alike().await {
+        // The checks of the shared directory (§3, piece 5.2b1) come
+        // first (C146): a node whose own mount is wrong, or which is on
+        // another directory than the cluster's, is told that before it
+        // is compared with the cluster. A node that fails one stays
+        // `joining`, and the start is refused with `node.filesystem`.
+        if let Err(refusal) = membership.check_shared().await {
+            // The row is not ended: the node stays `joining`.
             membership.stay_joining(&refusal).await;
             opened.finish().await;
             return Err(refusal.text());
         }
-        // The checks of the shared directory (§3, piece 5.2b1): a node
-        // that fails one stays `joining`, and the start is refused with
-        // `node.filesystem`.
-        if let Err(refusal) = membership.check_shared().await {
-            // The row is not ended: the node stays `joining`.
+        // The likeness of §6 (piece 5.2b3): a node that differs from the
+        // cluster in what must be equal stays `joining`, and the start is
+        // refused with `node.mismatch`.
+        if let Err(refusal) = membership.check_alike().await {
             membership.stay_joining(&refusal).await;
             opened.finish().await;
             return Err(refusal.text());
@@ -2116,6 +2118,11 @@ mod tests {
             .await
             .unwrap();
         for undo in [
+            "DROP TABLE cache_claims",
+            "DROP TABLE old_trees",
+            "DROP TABLE environment_builds",
+            "DROP TABLE environment_claims",
+            "DELETE FROM schema_migrations WHERE number = 24",
             "DROP TABLE bound_instances",
             "DROP TABLE placement_entries",
             "DELETE FROM schema_migrations WHERE number = 23",

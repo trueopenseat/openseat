@@ -1437,10 +1437,11 @@ impl Membership {
         }
         // Step 4: the checks of the shared directory run again: the new
         // member writes its file, reads the oldest member's, and waits
-        // to be seen again (C117(12)). The likeness of §6 is checked first.
-        let alike = self.check_alike().await;
-        if let Err(refusal) = match alike {
-            Ok(()) => self.check_shared_patiently(REJOIN_PATIENCE).await,
+        // to be seen again (C117(12)). The likeness of §6 is checked
+        // after them (C146).
+        let own = self.check_shared_patiently(REJOIN_PATIENCE).await;
+        if let Err(refusal) = match own {
+            Ok(()) => self.check_alike().await,
             Err(refusal) => Err(refusal),
         } {
             tracing::error!("this Hub could not rejoin and leaves: {}", refusal.text());
@@ -1630,6 +1631,12 @@ async fn own_fingerprints(
         let keys = openseat_secrets::Keys::load_or_create(&config.server.keys_dir)
             .map_err(|e| format!("the keys cannot be read: {e}"))?;
         let mount = crate::mounts::of(&config.server.data_dir);
+        // A test's stand-in layer may name the path to compare (preview
+        // builds only); every call on the directory uses the real one.
+        let mut config = config;
+        if let Some(path) = crate::shared::Layer::from_env().data_dir_as() {
+            config.server.data_dir = path;
+        }
         Ok(crate::likeness::fingerprints(
             &config,
             &keys,

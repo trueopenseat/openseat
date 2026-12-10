@@ -21,6 +21,48 @@ fn address_from(row: &SqliteRow) -> StoreResult<Address> {
     })
 }
 
+impl SqliteStore {
+    /// The kind of the address with this value in the database at `path`,
+    /// for `openseat-hub check`, which reads a database the Hub may be
+    /// using. `None` for a value no space has, for a database that does
+    /// not exist and for one an older release left.
+    pub async fn read_address_kind(
+        path: &std::path::Path,
+        value: &str,
+    ) -> StoreResult<Option<AddressKind>> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let options = super::options_for_check(path).map_err(StoreError::Unavailable)?;
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(map_error)?;
+        let read = async {
+            let has_table: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'addresses'",
+            )
+            .fetch_one(&pool)
+            .await
+            .map_err(map_error)?;
+            if has_table == 0 {
+                return Ok(None);
+            }
+            let found = fetch_opt(
+                sqlx::query("SELECT * FROM addresses WHERE value = ?").bind(value),
+                &pool,
+                address_from,
+            )
+            .await?;
+            Ok(found.map(|address| address.kind))
+        }
+        .await;
+        super::close_pool(&pool).await;
+        read
+    }
+}
+
 impl AddressRepo for SqliteStore {
     async fn addresses_of_space(&self, space: SpaceId) -> StoreResult<Vec<Address>> {
         fetch_list(

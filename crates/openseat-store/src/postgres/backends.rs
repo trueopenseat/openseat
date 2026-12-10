@@ -436,6 +436,8 @@ impl BackendRepo for PgStore {
     }
 
     async fn environment_backend(&self, key: &str) -> StoreResult<Option<String>> {
+        // A tree name `<key>.<claim>` is looked up by its key.
+        let key = openseat_types::paths::parse_tree_name(key).map_or(key, |(k, _)| k);
         self.one_text(
             "SELECT backend FROM environments WHERE key = $1",
             key.to_owned(),
