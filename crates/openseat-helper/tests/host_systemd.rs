@@ -3234,10 +3234,19 @@ fn after_a_helper_killed_between_a_timer_and_the_stop_of_the_earlier_one_one_tim
         fn generation(&self, service: &str) -> u64 {
             SystemdTimers.generation(service)
         }
-        fn start_timer(&self, plan: &TimerPlan) -> Result<(), String> {
-            SystemdTimers.start_timer(plan)
+        fn start_timer(
+            &self,
+            plan: &TimerPlan,
+            _budget: &openseat_helper::deadline::Budget,
+        ) -> Result<(), String> {
+            SystemdTimers.start_timer(plan, _budget)
         }
-        fn stop_earlier(&self, _service: &str, _keep: &str) -> Result<(), String> {
+        fn stop_earlier(
+            &self,
+            _service: &str,
+            _keep: &str,
+            _budget: &openseat_helper::deadline::Budget,
+        ) -> Result<(), String> {
             Err("the helper was killed".to_owned())
         }
     }

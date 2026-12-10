@@ -11192,3 +11192,12 @@ The round answers decision C142 of the specification (the review
 - Tests: an arming behind another arms for the original deadline; the
   busy and the limit; the slots after concurrent armings and a panic; the
   probe comes first in `establish`.
+- **Last points of the review of C154.** A request that arrives while a
+  waiter has not yet taken a free unit is refused as busy, so the older
+  request goes first and its timer cannot stop a newer one. One request
+  has one budget of 24 seconds from its arrival, for the wait and every
+  command; the helper answers an error when it is spent, and with the
+  best-effort stop after a failure it has answered before the Hub's 30
+  seconds. A timer's second is the sum of the clock and what is left,
+  rounded up as one, so it never fires before the deadline. A command
+  whose wait failed is killed and reaped.

@@ -29,14 +29,14 @@ pub fn within_grace(deadline_ms: u64, now_ms: u64, grace: Duration) -> bool {
 }
 
 /// The absolute time, in whole seconds on the timer's clock, at which the
-/// base arms the timer. A fraction of a second left rounds up, so the
-/// timer does not fire early.
+/// base arms the timer. A fraction of a second rounds up, so the timer
+/// does not fire early.
 pub fn on_timer_clock(timer_now: Duration, time_left: Duration) -> u64 {
-    let extra = u64::from(time_left.subsec_nanos() > 0);
-    timer_now
-        .as_secs()
-        .saturating_add(time_left.as_secs())
-        .saturating_add(extra)
+    // The sum is rounded up as one: rounding the two apart could fire the
+    // timer up to a second before the deadline.
+    let at = timer_now.saturating_add(time_left);
+    at.as_secs()
+        .saturating_add(u64::from(at.subsec_nanos() > 0))
 }
 
 /// The last number [`next_generation`] gave in this process.
@@ -163,10 +163,10 @@ pub trait TimerHost: Send + Sync {
     /// A new number for this service's next timer.
     fn generation(&self, service: &str) -> u64;
     /// Starts the timer and returns once it is active.
-    fn start_timer(&self, plan: &TimerPlan) -> Result<(), String>;
+    fn start_timer(&self, plan: &TimerPlan, budget: &Budget) -> Result<(), String>;
     /// Stops every timer of `service` that is older than `keep` (its
     /// generation is lower), leaving `keep` and any newer one.
-    fn stop_earlier(&self, service: &str, keep: &str) -> Result<(), String>;
+    fn stop_earlier(&self, service: &str, keep: &str, budget: &Budget) -> Result<(), String>;
 }
 
 /// Why a deadline was not armed.
@@ -188,9 +188,47 @@ impl std::fmt::Display for ArmError {
     }
 }
 
-/// The longest a request waits for the lock of its unit. It is shorter
-/// than the Hub's time for a request, so that the helper answers first.
+/// The longest a request waits for the lock of its unit.
 pub const WAIT_LIMIT: Duration = Duration::from_secs(10);
+
+/// What one request may use in all, from its arrival: the wait for the
+/// unit's lock and every command. The Hub gives up on a request after 30
+/// seconds; with the best-effort stop of a timer after a failure
+/// ([`CLEANUP_LIMIT`]) the helper has answered before that (C154).
+pub const REQUEST_BUDGET: Duration = Duration::from_secs(24);
+
+/// The time one request has left.
+pub struct Budget {
+    started: std::time::Instant,
+    total: Duration,
+}
+
+impl Budget {
+    pub fn new(total: Duration) -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            total,
+        }
+    }
+
+    pub fn left(&self) -> Duration {
+        self.total.saturating_sub(self.started.elapsed())
+    }
+
+    /// `limit`, or what is left if that is less. An error when nothing is
+    /// left: the request has spent its time.
+    pub fn cap(&self, limit: Duration) -> Result<Duration, String> {
+        let left = self.left();
+        if left.is_zero() {
+            Err(format!(
+                "the request spent its {} s",
+                self.total.as_secs().max(1)
+            ))
+        } else {
+            Ok(limit.min(left))
+        }
+    }
+}
 
 /// Arms the deadline `deadline_ms`, on the clock that counts from boot.
 /// This is the one function the trial of C91 changes.
@@ -200,30 +238,44 @@ pub const WAIT_LIMIT: Duration = Duration::from_secs(10);
 /// overlapped could each stop the other's timer and leave none (C151(3)).
 /// Armings of other units do not wait for it (C153(3)). A unit has one
 /// arming at work and one waiting; a third request is refused at once
-/// (`Busy`), and a wait is at most [`WAIT_LIMIT`].
+/// (`Busy`), and a wait is at most [`WAIT_LIMIT`]. A request that arrives
+/// while the unit is free but a waiter has not yet taken it is refused too:
+/// the older request goes first, since its timer has the lower generation
+/// and a newer one must not be stopped by it.
 ///
 /// What is left to the deadline is counted after the lock is held and just
 /// before the timer is made, so that a request that waited does not arm
 /// later than the deadline the Hub records (C154(1)). A deadline that has
 /// passed by then leaves nothing: the timer is armed for this second and
-/// stops the unit at once.
+/// stops the unit at once. The whole request has [`REQUEST_BUDGET`].
 pub fn arm_deadline(
     host: &dyn TimerHost,
     service: &str,
     deadline_ms: u64,
     program: Vec<String>,
 ) -> Result<(), ArmError> {
-    arm_deadline_waiting(host, service, deadline_ms, program, WAIT_LIMIT)
+    arm_deadline_waiting(
+        host,
+        service,
+        deadline_ms,
+        program,
+        WAIT_LIMIT,
+        REQUEST_BUDGET,
+    )
 }
 
-/// [`arm_deadline`] with the limit of the wait named: for tests.
+/// [`arm_deadline`] with the limits of the wait and of the whole request
+/// named: for tests.
 pub fn arm_deadline_waiting(
     host: &dyn TimerHost,
     service: &str,
     deadline_ms: u64,
     program: Vec<String>,
     wait: Duration,
+    budget: Duration,
 ) -> Result<(), ArmError> {
+    let budget = Budget::new(budget);
+    let wait = wait.min(budget.left());
     let _one_at_a_time = UnitLock::take(service, wait)?;
     let now_ms = u64::try_from(host.boot_now().as_millis()).unwrap_or(u64::MAX);
     let left = time_left(deadline_ms, now_ms);
@@ -234,8 +286,8 @@ pub fn arm_deadline_waiting(
         host.generation(service),
         program,
     );
-    host.start_timer(&plan)
-        .and_then(|()| host.stop_earlier(service, &plan.unit))
+    host.start_timer(&plan, &budget)
+        .and_then(|()| host.stop_earlier(service, &plan.unit, &budget))
         .map_err(ArmError::Failed)
 }
 
@@ -262,7 +314,9 @@ impl UnitLock {
         let mut i_wait = false;
         loop {
             let slot = map.entry(service.to_owned()).or_default();
-            if !slot.held {
+            // A newcomer takes a free slot only when nobody waits: the
+            // waiter, which came first, goes first.
+            if !slot.held && (!slot.waiting || i_wait) {
                 slot.held = true;
                 if i_wait {
                     slot.waiting = false;
@@ -313,6 +367,15 @@ impl Drop for UnitLock {
         }
         UNIT_FREED.notify_all();
     }
+}
+
+/// Whether a request waits for the unit's lock now. For tests.
+pub fn unit_waiting(service: &str) -> bool {
+    UNIT_SLOTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(service)
+        .is_some_and(|slot| slot.waiting)
 }
 
 /// How many units whose name starts with `prefix` have an arming at work
@@ -389,7 +452,11 @@ pub fn run_limited(
                     limit.as_secs().max(1)
                 ));
             }
-            Err(e) => return Err(format!("cannot wait for a command: {e}")),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("cannot wait for a command: {e}"));
+            }
         }
     }
 }
@@ -398,10 +465,10 @@ pub fn run_limited(
 pub struct SystemdTimers;
 
 impl SystemdTimers {
-    fn start_and_check(&self, plan: &TimerPlan) -> Result<(), String> {
+    fn start_and_check(&self, plan: &TimerPlan, budget: &Budget) -> Result<(), String> {
         let (status, _) = run_limited(
             Command::new("systemd-run").args(systemd_run_args(plan)),
-            COMMAND_LIMIT,
+            budget.cap(COMMAND_LIMIT)?,
         )?;
         if !status.success() {
             return Err(format!("systemd-run did not arm the timer `{}`", plan.unit));
@@ -413,7 +480,7 @@ impl SystemdTimers {
                 "--value",
                 &plan.unit,
             ]),
-            COMMAND_LIMIT,
+            budget.cap(COMMAND_LIMIT)?,
         )?;
         let state = String::from_utf8_lossy(&shown);
         if state.trim() == "active" {
@@ -437,8 +504,8 @@ impl TimerHost for SystemdTimers {
         next_generation(monotonic_now(), &LAST_GENERATION)
     }
 
-    fn start_timer(&self, plan: &TimerPlan) -> Result<(), String> {
-        let started = self.start_and_check(plan);
+    fn start_timer(&self, plan: &TimerPlan, budget: &Budget) -> Result<(), String> {
+        let started = self.start_and_check(plan, budget);
         if started.is_err() {
             // A command that was killed may have left the timer behind,
             // and a newer timer than the one that stands would fire in its
@@ -451,7 +518,7 @@ impl TimerHost for SystemdTimers {
         started
     }
 
-    fn stop_earlier(&self, service: &str, keep: &str) -> Result<(), String> {
+    fn stop_earlier(&self, service: &str, keep: &str, budget: &Budget) -> Result<(), String> {
         let stem = service.strip_suffix(".service").unwrap_or(service);
         let prefix = format!("dl-{stem}-");
         let (status, listed) = run_limited(
@@ -463,7 +530,7 @@ impl TimerHost for SystemdTimers {
                 "--plain",
                 &format!("{prefix}*"),
             ]),
-            COMMAND_LIMIT,
+            budget.cap(COMMAND_LIMIT)?,
         )?;
         if !status.success() {
             return Err("systemd did not list the deadline timers".to_owned());
@@ -478,7 +545,7 @@ impl TimerHost for SystemdTimers {
             }
             let (stopped, _) = run_limited(
                 Command::new("systemctl").args(["stop", name]),
-                COMMAND_LIMIT,
+                budget.cap(COMMAND_LIMIT)?,
             )?;
             if !stopped.success() {
                 return Err(format!("systemd did not stop the timer `{name}`"));
@@ -558,11 +625,11 @@ mod tests {
         fn generation(&self, _service: &str) -> u64 {
             7
         }
-        fn start_timer(&self, plan: &TimerPlan) -> Result<(), String> {
+        fn start_timer(&self, plan: &TimerPlan, _budget: &Budget) -> Result<(), String> {
             self.started.lock().unwrap().push(plan.unit.clone());
             Ok(())
         }
-        fn stop_earlier(&self, _service: &str, keep: &str) -> Result<(), String> {
+        fn stop_earlier(&self, _service: &str, keep: &str, _budget: &Budget) -> Result<(), String> {
             self.stopped.lock().unwrap().push(keep.to_owned());
             Ok(())
         }
@@ -678,17 +745,47 @@ mod tests {
         assert_eq!(text, b"active\n");
     }
 
-    /// [C154(4)] A grandchild that keeps the pipe open cannot hold the
-    /// call after its limit: the output is read without a thread.
+    /// [C154(4)] A grandchild that keeps the pipe open does not hold the
+    /// call after its child has ended: the output is read without a thread
+    /// that waits for the pipe's end.
     #[test]
-    fn a_grandchild_holding_the_pipe_does_not_hold_the_call_past_its_limit() {
+    fn a_grandchild_holding_the_pipe_does_not_hold_the_call() {
         let started = std::time::Instant::now();
-        let hung = run_limited(
-            Command::new("sh").args(["-c", "sleep 30 & sleep 30"]),
-            Duration::from_millis(300),
+        let (status, text) = run_limited(
+            Command::new("sh").args(["-c", "sleep 30 & echo $!; exit 0"]),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let took = started.elapsed();
+        // Not left behind.
+        let pid = String::from_utf8_lossy(&text).trim().to_owned();
+        let _ = Command::new("kill").arg(&pid).status();
+        assert!(status.success());
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert!(pid.parse::<u32>().is_ok(), "{pid:?}");
+    }
+
+    /// [C154(3)] The sum of the clock and what is left is rounded up as
+    /// one: a deadline 30.5 s on a clock at 10.9 s is armed for second 31.
+    #[test]
+    fn the_timer_is_armed_for_the_second_after_the_deadline_never_before() {
+        let now = Duration::from_millis(10_900);
+        let left = time_left(30_500, 10_900);
+        assert_eq!(on_timer_clock(now, left), 31);
+        assert_eq!(
+            on_timer_clock(Duration::from_secs(10), Duration::from_secs(20)),
+            30
         );
-        assert!(hung.is_err());
-        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A request has one budget: what the wait and each command use comes
+    /// out of it, and when it is spent the request fails.
+    #[test]
+    fn a_request_that_spent_its_budget_fails_and_each_command_gets_what_is_left() {
+        let budget = Budget::new(Duration::from_millis(200));
+        assert!(budget.cap(Duration::from_secs(20)).unwrap() <= Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(budget.cap(Duration::from_secs(20)).is_err());
     }
 
     #[test]
