@@ -515,7 +515,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     let signed_in = live.map(|(_, user)| user);
                     return self
                         .prove_review_after_reauthentication(
-                            provider, &identity, &reauth, signed_in, session,
+                            provider, &identity, reauth, signed_in, session,
                         )
                         .await
                         .map(|review| CallbackOutcome::ReviewProved { review });
