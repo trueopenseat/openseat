@@ -236,6 +236,9 @@ struct Run {
     content_type: String,
     phase: Option<Phase>,
     phase_started: u64,
+    /// The environment and the tree this deployment starts from; when it
+    /// succeeds, the tree is proved with its end (C149(1)).
+    proves: Option<(EnvironmentId, String)>,
 }
 
 struct Planned {
@@ -729,6 +732,7 @@ impl<S: Store + 'static> Deployer<S> {
             content_type: space.content_type.clone(),
             phase: None,
             phase_started: inner.clock.now(),
+            proves: None,
         };
         let deployer = self.clone();
         tokio::spawn(async move {
@@ -1014,7 +1018,25 @@ impl<S: Store + 'static> Deployer<S> {
         let mut unavailable = 0;
         let mut conflict = false;
         loop {
-            match inner.store.update_deployment(&last, expected).await {
+            // The end of a deployment that succeeded proves the tree it
+            // ran from, in the same transaction (C149(1)).
+            let written = match (&run.proves, state) {
+                (Some((environment, tree)), DeploymentState::Succeeded) => {
+                    inner
+                        .store
+                        .update_deployment_proving(
+                            &last,
+                            expected,
+                            &openseat_store::model::Proves {
+                                environment: *environment,
+                                tree,
+                            },
+                        )
+                        .await
+                }
+                _ => inner.store.update_deployment(&last, expected).await,
+            };
+            match written {
                 Ok(_) | Err(StoreError::NotFound) => break,
                 Err(StoreError::Conflict) => {
                     conflict = true;
@@ -1137,8 +1159,11 @@ impl<S: Store + 'static> Deployer<S> {
             let _ = self.prune_versions(run.row.space_id).await;
             // The tree this deployment built is shown to work: the other
             // spaces of the node that use the environment follow it (C147(2)).
+            // It does not delay this end: a task of its own gives it.
             if let Some(version) = run.row.version_id {
-                self.respec_users_after(version, run.row.space_id).await;
+                let deployer = self.clone();
+                let space = run.row.space_id;
+                tokio::spawn(async move { deployer.respec_users_after(version, space).await });
             }
         }
         false
@@ -2004,6 +2029,20 @@ impl<S: Store + 'static> Deployer<S> {
             ))
     }
 
+    /// The name of the tree the spaces of `environment` run from: the
+    /// proved tree, else the current one (C149(2)).
+    pub(crate) async fn served_tree_of(&self, environment: &Environment) -> Result<String> {
+        Ok(self
+            .inner
+            .store
+            .environment_claim(environment.id)
+            .await?
+            .map_or_else(
+                || environment.key.clone(),
+                |claim| claim.served_name(&environment.key),
+            ))
+    }
+
     /// Stores a new state of an environment, whoever else writes to it.
     async fn set_environment_state(
         &self,
@@ -2630,7 +2669,7 @@ impl<S: Store + 'static> Deployer<S> {
         }
         let secrets = self.open_secrets(space.id).await?;
         let spec = self
-            .spec_for(
+            .spec_for_current(
                 &space,
                 &version,
                 &version.settings,
@@ -2638,6 +2677,9 @@ impl<S: Store + 'static> Deployer<S> {
                 space.secrets_revision,
             )
             .await?;
+        if let (Some(id), Some(tree)) = (version.environment_id, spec.environment_tree.clone()) {
+            run.proves = Some((id, tree));
+        }
         run.log.hub("starting one instance of the new version");
 
         let limit = planned.settings.startup_timeout.as_std() + inner.config.timeouts.start_margin;
@@ -3477,7 +3519,32 @@ impl<S: Store + 'static> Deployer<S> {
     /// between the event and the result, or the log did not take the
     /// result. An end that cannot be written is logged and the next is
     /// written. The deployments written.
-    async fn write_owed_ends(&self, earlier: &Earlier) -> Vec<DeploymentId> {
+    async fn write_owed_ends(
+        &self,
+        earlier: &Earlier,
+        open: Vec<DeploymentId>,
+    ) -> Vec<DeploymentId> {
+        let mut written = Vec::new();
+        for id in open {
+            match self.write_end(id, None, Some(earlier), false).await {
+                Ok(true) => written.push(id),
+                Ok(false) => {}
+                Err(e) => tracing::warn!(
+                    deployment = %id,
+                    "the end of a deployment that was cut could not be written; the next start \
+                     tries again: {}",
+                    e.message
+                ),
+            }
+        }
+        written
+    }
+
+    /// The deployments whose log has no result, and those whose result a
+    /// note holds. Read at a start BEFORE the members, with the rest of
+    /// the work it judges (C129(2), C149(6)): a member that joins after
+    /// the reading has none of it, and its work is not ended here.
+    async fn logs_without_result(&self) -> Vec<DeploymentId> {
         let inner = &self.inner;
         let dir = inner.layout.deployment_logs();
         let notes = inner.logs.notes_dir();
@@ -3505,20 +3572,7 @@ impl<S: Store + 'static> Deployer<S> {
         open.extend(crate::deploy_log::noted_in(notes).await);
         open.sort();
         open.dedup();
-        let mut written = Vec::new();
-        for id in open {
-            match self.write_end(id, None, Some(earlier), false).await {
-                Ok(true) => written.push(id),
-                Ok(false) => {}
-                Err(e) => tracing::warn!(
-                    deployment = %id,
-                    "the end of a deployment that was cut could not be written; the next start \
-                     tries again: {}",
-                    e.message
-                ),
-            }
-        }
-        written
+        open
     }
 
     /// Writes the ends that are owed to the deployments of the ended
@@ -4056,6 +4110,7 @@ impl<S: Store + 'static> Deployer<S> {
         // joins between the two readings has none of it.
         let unfinished = inner.store.list_unfinished_deployments().await?;
         let held_builds = inner.store.held_builds().await?;
+        let open_logs = self.logs_without_result().await;
         let mut earlier = self.earlier_work().await?;
         earlier.seen = unfinished.iter().map(|row| row.id).collect();
         for row in unfinished {
@@ -4083,7 +4138,7 @@ impl<S: Store + 'static> Deployer<S> {
         }
         // Deployments that something else ended in the database, and
         // whose log has no result: the rest of their end (C121(1)).
-        report.ends = self.write_owed_ends(&earlier).await;
+        report.ends = self.write_owed_ends(&earlier, open_logs).await;
         // The builds that members of this start's work were making are not
         // being made (C97).
         report.environments += self.release_earlier_builds(&earlier, held_builds).await?;
@@ -4104,7 +4159,11 @@ impl<S: Store + 'static> Deployer<S> {
                 );
             }
         }
-        if !earlier.others.is_empty() {
+        // The members are read again for the branch: a member that joined
+        // since the first reading shares the directory, and its work is
+        // not wiped or failed here (C149(6)).
+        let joined_since = self.earlier_work().await?;
+        if !earlier.others.is_empty() || !joined_since.others.is_empty() {
             // Build directories of deployments that no living member
             // drives: this node's own cut-off builds among them.
             report.temp_dirs = self.remove_undriven_builds(&earlier).await;

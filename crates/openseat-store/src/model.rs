@@ -854,9 +854,19 @@ pub struct EnvironmentClaim {
     /// The recorded name of the finished tree. `None`: the name is the
     /// key, as every environment built before this release has it.
     pub tree: Option<String>,
+    /// The last tree a deployment that ran from it has succeeded with
+    /// (C149). `None`: no tree was proved after this was recorded.
+    pub proved: Option<String>,
 }
 
 impl EnvironmentClaim {
+    /// The name of the tree the spaces that are not building the
+    /// environment run from: the last proved tree, else the finished one,
+    /// else the key (C149).
+    pub fn served_name(&self, key: &str) -> String {
+        self.proved.clone().unwrap_or_else(|| self.tree_name(key))
+    }
+
     /// The name of the tree for the environment with this `key`: the
     /// recorded one, else the key.
     pub fn tree_name(&self, key: &str) -> String {
@@ -885,6 +895,13 @@ pub struct ClaimEnd<'a> {
     /// The name of the tree it replaces, if any.
     pub replaced: Option<&'a str>,
     pub size: Option<i64>,
+}
+
+/// The tree a succeeded deployment ran from, recorded with its end (C149).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Proves<'a> {
+    pub environment: EnvironmentId,
+    pub tree: &'a str,
 }
 
 /// A tree that a rebuild replaced (C97).

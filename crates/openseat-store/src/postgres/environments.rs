@@ -15,7 +15,8 @@ const ENVIRONMENT: &str = "SELECT * FROM environments WHERE id = $1";
 /// The guard of the claims' methods (kind O): the environment's row.
 pub(crate) const LOCK_ENVIRONMENT: &str = "SELECT id FROM environments WHERE id = $1 FOR UPDATE";
 
-const CLAIM: &str = "SELECT c.environment_id, c.last_number, b.claimed_by, b.claim_number, c.tree
+const CLAIM: &str =
+    "SELECT c.environment_id, c.last_number, b.claimed_by, b.claim_number, c.tree, c.proved_tree
     FROM environment_claims c
     LEFT JOIN environment_builds b ON b.environment_id = c.environment_id
     WHERE c.environment_id = $1";
@@ -46,11 +47,9 @@ const FORGET_OLD_OF_NAME: &str = "DELETE FROM old_trees WHERE name = $1";
 const MAKE_OLD: &str = "INSERT INTO old_trees (name, environment_id, became_old_at)
     VALUES ($1, $2, $3) ON CONFLICT (name) DO NOTHING";
 
-/// The spaces that use the environment have their `wanted` number
-/// raised: their instances from the replaced tree are replaced (C97).
-const RAISE_WANTED_OF_USERS: &str = "UPDATE space_placement
-    SET wanted = wanted + 1, revision = revision + 1
-    WHERE space_id IN (SELECT space_id FROM versions WHERE environment_id = $1)";
+/// The tree that is replaced is proved until a newer one is.
+const PROVE_REPLACED: &str = "UPDATE environment_claims SET proved_tree = $2
+    WHERE environment_id = $1 AND proved_tree IS NULL";
 
 const SET_STATE: &str = "UPDATE environments
     SET updated_at = $2, revision = revision + 1, state = $3, size = COALESCE($4, size)
@@ -62,6 +61,8 @@ const RECORDED: &str = "SELECT COALESCE(c.tree, e.key) AS name
     UNION
     SELECT e.key || '.' || b.claim_number::text
     FROM environment_builds b JOIN environments e ON e.id = b.environment_id
+    UNION
+    SELECT proved_tree FROM environment_claims WHERE proved_tree IS NOT NULL
     UNION
     SELECT name FROM old_trees";
 
@@ -78,6 +79,8 @@ const REMOVABLE_OLD: &str = "SELECT o.name, o.environment_id, o.became_old_at FR
       AND NOT EXISTS (SELECT 1 FROM environment_builds b
                       JOIN nodes n ON n.id = b.claimed_by AND n.ended_at IS NULL
                       WHERE b.environment_id = o.environment_id)
+      AND NOT EXISTS (SELECT 1 FROM environment_claims c
+                      WHERE c.environment_id = o.environment_id AND c.proved_tree = o.name)
     ORDER BY o.became_old_at, o.name";
 
 const CACHE: &str = "SELECT cache, claimed_by, claimed_at FROM cache_claims WHERE cache = $1";
@@ -90,6 +93,7 @@ fn claim_from(row: &PgRow) -> StoreResult<EnvironmentClaim> {
         last_number: get(row, "last_number")?,
         held_by: by.zip(number).map(|(by, number)| (NodeId(by), number)),
         tree: get(row, "tree")?,
+        proved: get(row, "proved_tree")?,
     })
 }
 
@@ -353,7 +357,7 @@ impl EnvironmentRepo for PgStore {
             if let Some(replaced) = replaced.filter(|name| *name != tree) {
                 tx.execute(sql(MAKE_OLD).bind(replaced).bind(id.to_string()).bind(now))
                     .await?;
-                tx.execute(sql(RAISE_WANTED_OF_USERS).bind(id.to_string()))
+                tx.execute(sql(PROVE_REPLACED).bind(id.to_string()).bind(replaced))
                     .await?;
             }
             let row = tx

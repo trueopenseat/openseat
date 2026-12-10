@@ -29,7 +29,8 @@ fn environment_from(row: &SqliteRow) -> StoreResult<Environment> {
     })
 }
 
-const CLAIM: &str = "SELECT c.environment_id, c.last_number, b.claimed_by, b.claim_number, c.tree
+const CLAIM: &str =
+    "SELECT c.environment_id, c.last_number, b.claimed_by, b.claim_number, c.tree, c.proved_tree
     FROM environment_claims c
     LEFT JOIN environment_builds b ON b.environment_id = c.environment_id
     WHERE c.environment_id = ?";
@@ -44,6 +45,7 @@ fn claim_from(row: &SqliteRow) -> StoreResult<EnvironmentClaim> {
         last_number: get(row, "last_number")?,
         held_by: by.zip(number).map(|(by, number)| (NodeId(by), number)),
         tree: get(row, "tree")?,
+        proved: get(row, "proved_tree")?,
     })
 }
 
@@ -358,11 +360,15 @@ impl EnvironmentRepo for SqliteStore {
                 &mut *tx,
             )
             .await?;
+            // The tree that is replaced is the one the other spaces run from
+            // until a newer one is proved; the minimum of the spaces is
+            // raised when it is, not now (C149).
             execute(
                 sqlx::query(
-                    "UPDATE space_placement SET wanted = wanted + 1, revision = revision + 1
-                     WHERE space_id IN (SELECT space_id FROM versions WHERE environment_id = ?)",
+                    "UPDATE environment_claims SET proved_tree = ?
+                     WHERE environment_id = ? AND proved_tree IS NULL",
                 )
+                .bind(replaced)
                 .bind(id.to_string()),
                 &mut *tx,
             )
@@ -471,6 +477,8 @@ impl EnvironmentRepo for SqliteStore {
                  SELECT e.key || '.' || b.claim_number
                  FROM environment_builds b JOIN environments e ON e.id = b.environment_id
                  UNION
+                 SELECT proved_tree FROM environment_claims WHERE proved_tree IS NOT NULL
+                 UNION
                  SELECT name FROM old_trees",
             ),
             &self.readers,
@@ -495,6 +503,9 @@ impl EnvironmentRepo for SqliteStore {
                    AND NOT EXISTS (SELECT 1 FROM environment_builds b
                                    JOIN nodes n ON n.id = b.claimed_by AND n.ended_at IS NULL
                                    WHERE b.environment_id = o.environment_id)
+                   AND NOT EXISTS (SELECT 1 FROM environment_claims c
+                                   WHERE c.environment_id = o.environment_id
+                                     AND c.proved_tree = o.name)
                  ORDER BY o.became_old_at, o.name",
             )
             .bind(cutoff),

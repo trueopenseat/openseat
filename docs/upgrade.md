@@ -595,7 +595,8 @@ environment was built for the platform before is in the state
 `platform_changed`, and none of its instances is started, until it is
 deployed again. The new build is a new tree beside the old one (the tree is
 never replaced in its place), so what still runs from the old one is not
-disturbed; the old tree is removed by the clean-up a day later, once nothing uses
+disturbed (the other spaces of the environment keep the last tree that a
+deployment proved until the new one is proved, and move to it then); the old tree is removed by the clean-up a day later, once nothing uses
 it: no entry, no run and no instance on the node of the clean-up that runs from
 the environment. The first start of the new Hub puts right, once, what
 a build of an earlier release left under the bare key of an environment

@@ -496,6 +496,11 @@ where
     )
     .await;
     boxed(
+        claims::a_proof_is_recorded_with_the_end_of_a_deployment,
+        &open().await,
+    )
+    .await;
+    boxed(
         claims::a_build_replaces_the_tree_the_row_records_when_it_ends,
         &open().await,
     )

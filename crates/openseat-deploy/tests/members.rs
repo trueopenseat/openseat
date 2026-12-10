@@ -330,16 +330,23 @@ async fn a_deployment_left_by_a_release_before_the_members_is_ended_at_the_first
         .deploy(space.id, &fastapi_files(&project, MAIN_PY))
         .await;
     assert_eq!(done.node_id, "local");
-    let mut row = hub.store.deployment(done.id).await.unwrap().unwrap();
-    row.state = DeploymentState::Restoring;
-    row.finished_at = None;
-    row.version_id = None;
-    hub.store
-        .update_deployment(&row, DeploymentState::Succeeded)
-        .await
-        .unwrap();
-
-    for one_member in [false, true] {
+    // Each case starts from a row that a stop cut off.
+    let cut = async || {
+        let mut row = hub.store.deployment(done.id).await.unwrap().unwrap();
+        let expected = row.state;
+        row.state = DeploymentState::Restoring;
+        row.finished_at = None;
+        row.version_id = None;
+        hub.store.update_deployment(&row, expected).await.unwrap();
+    };
+    // A build that admits one member, a build among several nodes with no
+    // other member living, and one with another member that lives: in
+    // every case the row that names no member is this start's.
+    for (one_member, others_live) in [(true, false), (false, false), (false, true)] {
+        cut().await;
+        if others_live {
+            join_member_as(&hub.store.inner, "alpha", "alpha", false).await;
+        }
         let next = Hub::on(
             hub.host.clone(),
             openseat_deploy::DeployConfig {
@@ -348,10 +355,12 @@ async fn a_deployment_left_by_a_release_before_the_members_is_ended_at_the_first
             },
         );
         let report = next.deployer.recover().await.unwrap();
-        if !one_member {
-            assert_eq!(report.deployments, vec![done.id]);
-            let ended = hub.store.deployment(done.id).await.unwrap().unwrap();
-            assert_eq!(ended.state, DeploymentState::Failed);
-        }
+        assert_eq!(
+            report.deployments,
+            vec![done.id],
+            "one_member {one_member}, others living {others_live}"
+        );
+        let ended = hub.store.deployment(done.id).await.unwrap().unwrap();
+        assert_eq!(ended.state, DeploymentState::Failed);
     }
 }

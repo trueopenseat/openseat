@@ -124,7 +124,8 @@ fn may_remove(file: &str) -> bool {
 
 /// The files that name a heal: the executor, which defines and routes it,
 /// the hub's socket backend that forwards it, the deployer's start
-/// (`heal_bare` once, in `deployment.rs`) and the remains' housekeeping.
+/// (`heal_bare_environments` once, in `recover` of `deployment.rs`: counted
+/// by [`violations`]) and the remains' housekeeping.
 fn may_heal(file: &str) -> bool {
     file.starts_with("openseat-exec/src/")
         || file == "openseat-hub/src/hub_socket/backend.rs"
@@ -205,6 +206,37 @@ fn has_word(line: &str, word: &str) -> bool {
     })
 }
 
+/// The start heals what an earlier release left once: one call of
+/// `heal_bare_environments`, in `recover` of the deployer's start, in all
+/// the sources that were read.
+fn heal_calls(files: &[(String, String)]) -> Vec<String> {
+    let mut calls = Vec::new();
+    for (file, text) in files {
+        // The executor and the socket backend define and forward it.
+        if file.starts_with("openseat-exec/") || file.starts_with("openseat-hub/src/hub_socket/") {
+            continue;
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        for (at, line) in lines.iter().enumerate() {
+            if has_call(line, "heal_bare_environments") && !line.contains("fn ") {
+                calls.push((file.clone(), function_at(&lines, at)));
+            }
+        }
+    }
+    let wanted = [(
+        "openseat-deploy/src/deployment.rs".to_owned(),
+        "recover".to_owned(),
+    )];
+    if calls == wanted {
+        Vec::new()
+    } else {
+        vec![format!(
+            "`heal_bare_environments(` is called at {calls:?}; once, in `recover` of \
+             deployment.rs, is the rule (C147(4))"
+        )]
+    }
+}
+
 /// What the rules find in `files`.
 fn violations(files: &[(String, String)]) -> Vec<String> {
     let mut found = Vec::new();
@@ -220,7 +252,13 @@ fn violations(files: &[(String, String)]) -> Vec<String> {
         // A heal puts a tree right or removes it: only the builder, the
         // backends' sets and the start's one call of `heal_bare` name it.
         if !may_heal(file) {
-            for word in ["heal", "heal_key", "heal_bare", "heal_environment"] {
+            for word in [
+                "heal",
+                "heal_key",
+                "heal_bare",
+                "heal_bare_environments",
+                "heal_environment",
+            ] {
                 if lines.iter().any(|line| has_call(line, word)) {
                     found.push(format!(
                         "{file}: `{word}(` outside the builder and the start"
@@ -323,8 +361,34 @@ fn no_call_renames_or_removes_a_tree_outside_the_builder_and_the_retention_pass(
             .any(|(name, _)| name == "openseat-deploy/src/retention.rs"),
         "the sources were not found"
     );
-    let found = violations(&files);
+    let mut found = violations(&files);
+    found.extend(heal_calls(&files));
     assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+/// The count of the start's heal sees a second call, and a call elsewhere.
+#[test]
+fn the_reading_counts_the_one_heal_of_the_start() {
+    let file = |name: &str, text: &str| (name.to_owned(), text.to_owned());
+    let one = "async fn recover() {\n    b.heal_bare_environments().await;\n}";
+    let ok = vec![file("openseat-deploy/src/deployment.rs", one)];
+    assert!(heal_calls(&ok).is_empty());
+    let twice = "async fn recover() {\n    b.heal_bare_environments().await;\n    \
+                 b.heal_bare_environments().await;\n}";
+    assert_eq!(
+        heal_calls(&[file("openseat-deploy/src/deployment.rs", twice)]).len(),
+        1
+    );
+    let elsewhere = "async fn start() {\n    b.heal_bare_environments().await;\n}";
+    assert_eq!(
+        heal_calls(&[file("openseat-deploy/src/deployment.rs", elsewhere)]).len(),
+        1
+    );
+    let other_file = vec![
+        file("openseat-deploy/src/deployment.rs", one),
+        file("openseat-hub/src/startup.rs", one),
+    ];
+    assert_eq!(heal_calls(&other_file).len(), 1);
 }
 
 /// The rules see what they are meant to: a start that removes a tree

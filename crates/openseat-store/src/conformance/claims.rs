@@ -3,10 +3,10 @@
 //! C112(3)).
 
 use super::members::{joined, new_member, rule};
-use super::{bundle, environment, space, user, version};
+use super::{bundle, deployment, environment, space, user, version};
 use crate::model::{
-    ClaimEnd, EnvironmentClaimed, EnvironmentState, JoinRule, Joined, MemberActivated, NodeId,
-    SpaceKind,
+    ClaimEnd, DeploymentState, EnvironmentClaimed, EnvironmentState, JoinRule, Joined,
+    MemberActivated, NodeId, SpaceKind,
 };
 use crate::repo::{Store, StoreError};
 
@@ -224,13 +224,78 @@ pub async fn a_rebuild_leaves_an_old_tree_and_raises_wanted<S: Store>(store: &S)
         )
         .await
         .unwrap();
+    // The rebuild raises nothing: the other spaces keep the tree that is
+    // proved until a deployment from the new one has succeeded (C149).
     assert_eq!(
         store.wanted_of(&[site.id]).await.unwrap(),
-        vec![(site.id, before + 1)]
+        vec![(site.id, before)]
     );
     let mut names = store.recorded_trees().await.unwrap();
     names.sort();
     assert_eq!(names, vec!["4567.1", "4567.2"]);
+    // The tree that is replaced is the proved one: it is not removable.
+    assert!(
+        store
+            .removable_old_trees(NOW + 60)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .environment_claim(env.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .proved,
+        Some("4567.1".to_owned())
+    );
+    // Another space uses the environment; a deployment of `site` from the
+    // new tree succeeds. In that one transaction the tree is proved, and the
+    // other space (not `site`) has its `wanted` raised.
+    let mut other = space("other", &ada);
+    other.kind = SpaceKind::Service;
+    store.insert_space(&other).await.unwrap();
+    let other_files = bundle(&other, "sha256:bbbb");
+    store.insert_bundle(&other_files).await.unwrap();
+    let mut other_version = version(&other_files);
+    other_version.environment_id = Some(env.id);
+    store.insert_version(&other_version).await.unwrap();
+    let other_before = store.declare_place(other.id, 0, 1).await.unwrap();
+    let queued = deployment(&files, &ada);
+    store.lock_space(&queued).await.unwrap();
+    let mut done = queued.clone();
+    done.state = DeploymentState::Succeeded;
+    done.finished_at = Some(NOW + 7);
+    done.updated_at = NOW + 7;
+    store
+        .update_deployment_proving(
+            &done,
+            DeploymentState::Queued,
+            &crate::model::Proves {
+                environment: env.id,
+                tree: "4567.2",
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.wanted_of(&[site.id]).await.unwrap(),
+        vec![(site.id, before)]
+    );
+    assert_eq!(
+        store.wanted_of(&[other.id]).await.unwrap(),
+        vec![(other.id, other_before + 1)]
+    );
+    assert_eq!(
+        store
+            .environment_claim(env.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .proved,
+        Some("4567.2".to_owned())
+    );
     // Not before the time has passed.
     assert!(store.removable_old_trees(NOW + 5).await.unwrap().is_empty());
     let old = store.removable_old_trees(NOW + 6).await.unwrap();
@@ -267,6 +332,113 @@ pub async fn a_rebuild_leaves_an_old_tree_and_raises_wanted<S: Store>(store: &S)
     store.forget_old_tree("4567.1").await.unwrap();
     assert!(store.removable_old_trees(NOW + 6).await.unwrap().is_empty());
     assert_eq!(store.recorded_trees().await.unwrap(), vec!["4567.2"]);
+}
+
+/// A tree is proved by the end of a deployment that succeeded from it, in
+/// the same transaction (C149). A first proof, the same tree again, a
+/// deployment that does not succeed and a stale write raise or prove
+/// nothing.
+pub async fn a_proof_is_recorded_with_the_end_of_a_deployment<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let site = space("site", &ada);
+    store.insert_space(&site).await.unwrap();
+    let mate = space("mate", &ada);
+    store.insert_space(&mate).await.unwrap();
+    let env = environment("6789");
+    store.insert_environment(&env).await.unwrap();
+    let files = bundle(&site, "sha256:aaaa");
+    store.insert_bundle(&files).await.unwrap();
+    let mut one = version(&files);
+    one.environment_id = Some(env.id);
+    store.insert_version(&one).await.unwrap();
+    let mate_files = bundle(&mate, "sha256:bbbb");
+    store.insert_bundle(&mate_files).await.unwrap();
+    let mut two = version(&mate_files);
+    two.environment_id = Some(env.id);
+    store.insert_version(&two).await.unwrap();
+    let wanted = store.declare_place(mate.id, 0, 1).await.unwrap();
+    let a = NodeId::new();
+    let EnvironmentClaimed::Yes(first) = store.claim_environment(env.id, &a, NOW).await.unwrap()
+    else {
+        panic!("the claim");
+    };
+    store
+        .finish_environment_claim(
+            env.id,
+            &ClaimEnd {
+                number: first,
+                member: &a,
+                tree: "6789.1",
+                replaced: None,
+                size: None,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let proved = async || {
+        store
+            .environment_claim(env.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .proved
+    };
+    assert_eq!(proved().await, None);
+    let proves = |tree| crate::model::Proves {
+        environment: env.id,
+        tree,
+    };
+    // A deployment that fails proves nothing.
+    let failed_one = deployment(&files, &ada);
+    store.lock_space(&failed_one).await.unwrap();
+    let mut failed = failed_one.clone();
+    failed.state = DeploymentState::Failed;
+    failed.updated_at = NOW + 1;
+    store
+        .update_deployment_proving(&failed, DeploymentState::Queued, &proves("6789.1"))
+        .await
+        .unwrap();
+    assert_eq!(proved().await, None);
+    // The first proof records the tree and raises nothing.
+    let queued = deployment(&files, &ada);
+    store.lock_space(&queued).await.unwrap();
+    let mut done = queued.clone();
+    done.state = DeploymentState::Succeeded;
+    done.updated_at = NOW + 2;
+    let stored = store
+        .update_deployment_proving(&done, DeploymentState::Queued, &proves("6789.1"))
+        .await
+        .unwrap();
+    assert_eq!(stored.state, DeploymentState::Succeeded);
+    assert_eq!(proved().await, Some("6789.1".to_owned()));
+    assert_eq!(
+        store.wanted_of(&[mate.id]).await.unwrap(),
+        vec![(mate.id, wanted)]
+    );
+    // A stale write is a conflict and changes nothing.
+    assert!(matches!(
+        store
+            .update_deployment_proving(&done, DeploymentState::Queued, &proves("6789.2"))
+            .await,
+        Err(StoreError::Conflict)
+    ));
+    assert_eq!(proved().await, Some("6789.1".to_owned()));
+    // The same tree proved again raises nothing.
+    let again = deployment(&files, &ada);
+    store.lock_space(&again).await.unwrap();
+    let mut again_done = again.clone();
+    again_done.state = DeploymentState::Succeeded;
+    again_done.updated_at = NOW + 3;
+    store
+        .update_deployment_proving(&again_done, DeploymentState::Queued, &proves("6789.1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.wanted_of(&[mate.id]).await.unwrap(),
+        vec![(mate.id, wanted)]
+    );
 }
 
 /// The tree a build replaces is the one the row records when the claim
@@ -316,7 +488,9 @@ pub async fn a_build_replaces_the_tree_the_row_records_when_it_ends<S: Store>(st
         .map(|tree| tree.name)
         .collect();
     old.sort();
-    assert_eq!(old, vec!["5678.1", "5678.2"]);
+    // "5678.1" is the tree that is proved (nothing was proved after it): it
+    // is held, not removable (C149).
+    assert_eq!(old, vec!["5678.2"]);
     // A row that is not ready but records a tree: the tree is replaced
     // when the caller names none.
     let four = claim(&b).await;
@@ -336,7 +510,7 @@ pub async fn a_build_replaces_the_tree_the_row_records_when_it_ends<S: Store>(st
         .map(|tree| tree.name)
         .collect();
     old.sort();
-    assert_eq!(old, vec!["5678.1", "5678.2", "5678.3"]);
+    assert_eq!(old, vec!["5678.2", "5678.3"]);
     // A number that comes again for a new row of the key: its name was
     // old under the earlier row, and is the tree's own now.
     let again = environment("9abc");

@@ -9,13 +9,19 @@
 -- without a recorded `tree` means the name `<key>` of the releases before
 -- this one.
 --
+-- A tree is proved when a deployment that ran from it has succeeded: the
+-- row records the last proved tree, written in the transaction of that
+-- deployment's end (C149). The other spaces of the environment run from
+-- it until a newer tree is proved.
+--
 -- New tables only (C105): the `environments` table is not altered, so no
 -- statement waits for a table that a member uses. A missing row in
 -- `environment_claims` says that the environment was never claimed.
 CREATE TABLE environment_claims (
     environment_id TEXT NOT NULL PRIMARY KEY,
     last_number INTEGER NOT NULL,         -- the latest number given
-    tree TEXT                             -- the name of the finished tree
+    tree TEXT,                            -- the name of the finished tree
+    proved_tree TEXT                      -- the last tree a succeeded deployment ran from
 ) STRICT;
 
 -- The build that a member does now: a row while the claim is held. It

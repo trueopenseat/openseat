@@ -855,6 +855,7 @@ forward! {
         fn list_unfinished_deployments() -> StoreResult<Vec<Deployment>>;
         fn interrupted_deployments_of(node: &NodeId) -> StoreResult<Vec<Deployment>>;
         fn update_deployment(deployment: &Deployment, expected: DeploymentState) -> StoreResult<Deployment>;
+        fn update_deployment_proving(deployment: &Deployment, expected: DeploymentState, proves: &crate::model::Proves<'_>) -> StoreResult<Deployment>;
         fn insert_change(change: &Change) -> StoreResult<()>;
         fn change(id: ChangeId) -> StoreResult<Option<Change>>;
         fn list_changes(space: SpaceId, before: Option<ChangeId>, limit: u32) -> StoreResult<Vec<Change>>;

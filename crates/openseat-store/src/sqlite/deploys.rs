@@ -382,6 +382,84 @@ impl DeploymentRepo for SqliteStore {
             .ok_or(StoreError::NotFound)
     }
 
+    async fn update_deployment_proving(
+        &self,
+        deployment: &Deployment,
+        expected: DeploymentState,
+        proves: &crate::model::Proves<'_>,
+    ) -> StoreResult<Deployment> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let changed = execute(
+            sqlx::query(
+                "UPDATE deployments SET updated_at = ?, revision = revision + 1, state = ?,
+                    error_code = ?, fault = ?, version_id = ?, finished_at = ?, bundle_id = ?
+                 WHERE id = ? AND revision = ? AND state = ?",
+            )
+            .bind(deployment.updated_at)
+            .bind(deployment.state.as_str())
+            .bind(deployment.error_code.map(|c| c.as_str()))
+            .bind(deployment.fault.map(fault_text))
+            .bind(deployment.version_id.map(|v| v.to_string()))
+            .bind(deployment.finished_at)
+            .bind(deployment.bundle_id.map(|b| b.to_string()))
+            .bind(deployment.id.to_string())
+            .bind(deployment.revision)
+            .bind(expected.as_str()),
+            &mut *tx,
+        )
+        .await?;
+        let stored = fetch_opt(
+            sqlx::query("SELECT * FROM deployments WHERE id = ?").bind(deployment.id.to_string()),
+            &mut *tx,
+            deployment_from,
+        )
+        .await?;
+        if changed == 0 {
+            return Err(unmatched(stored));
+        }
+        let stored = stored.ok_or(StoreError::NotFound)?;
+        if deployment.state == DeploymentState::Succeeded {
+            let environment = proves.environment.to_string();
+            let before = fetch_opt(
+                sqlx::query("SELECT proved_tree FROM environment_claims WHERE environment_id = ?")
+                    .bind(&environment),
+                &mut *tx,
+                |row| get::<Option<String>>(row, "proved_tree"),
+            )
+            .await?
+            .flatten();
+            if before.as_deref() != Some(proves.tree) {
+                execute(
+                    sqlx::query(
+                        "UPDATE environment_claims SET proved_tree = ? WHERE environment_id = ?",
+                    )
+                    .bind(proves.tree)
+                    .bind(&environment),
+                    &mut *tx,
+                )
+                .await?;
+                // Another proved tree is replaced: the other spaces that use
+                // the environment follow it (C149).
+                if before.is_some() {
+                    execute(
+                        sqlx::query(
+                            "UPDATE space_placement SET wanted = wanted + 1, revision = revision + 1
+                             WHERE space_id <> ?
+                               AND space_id IN (SELECT space_id FROM versions
+                                                WHERE environment_id = ?)",
+                        )
+                        .bind(deployment.space_id.to_string())
+                        .bind(&environment),
+                        &mut *tx,
+                    )
+                    .await?;
+                }
+            }
+        }
+        tx.commit().await.map_err(map_error)?;
+        Ok(stored)
+    }
+
     async fn insert_change(&self, change: &Change) -> StoreResult<()> {
         let changed = execute(
             sqlx::query(

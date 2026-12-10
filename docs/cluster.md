@@ -559,15 +559,31 @@ run of such a version is unfinished, and nothing on the node of the
 holder names it. A tree is held by every spec the node's dispatcher has
 that names it, also for a space that has no instance (the default), and by
 every instance of the node that runs from it. That is what holds the tree
-where the Hub keeps no entries (SQLite). When a build replaces the tree of
-an environment and the deployment that made it has activated its version,
-the spaces of the node that use the environment are given their spec
-anew, so that the old tree is named by none of them once their instances
-have gone on to the new one. If that deployment fails, the other spaces
-keep the old tree, which stays held. A space with a deployment of its own
-under way is not touched (a new spec would cancel it); a space whose new
-spec was refused is the same: both are owed the spec, and the clean-up,
-on every node and with no lease, gives it again once nothing is under way. An instance of a spec that its space no
+where the Hub keeps no entries (SQLite).
+
+A tree is *proved* when a deployment that ran from it has succeeded; the
+database records the proved tree of the environment in the same
+transaction that ends that deployment as succeeded. Until a new tree is
+proved, only the space whose deployment builds it names it. Every other
+space of the environment, on every node and after a restart of the Hub,
+gets the last proved tree in its spec, and that tree is held, never an
+old tree to remove, while it is the last proved one. An environment with
+no proved tree gives its current tree. A rebuild raises the `wanted`
+number of no space when it ends. The number of the other spaces that use
+the environment is raised when the new tree is proved, so that every node
+with a place of theirs gives the spec anew, built from the proved tree. If
+the deployment fails, nothing moves: the other spaces keep the tree they
+run from, which stays held, also after a restart of the Hub.
+
+Nothing gives a space its spec anew while the space has a deployment or
+a change under way, or a giving of this node in flight: the check and the
+giving are not split (the giving holds the space's gate until the spec is
+handed over), and it holds for the Hub's own answer to a stale placement
+as well. A giving that waits for its candidate is not superseded by the
+next pass. The clean-up, on every node and with no lease, moves each space
+that is not busy and names another tree than the proved one. What is owed is
+read from the database each time; nothing is remembered between passes,
+and a pass whose reading fails gives nothing and loses nothing. An instance of a spec that its space no
 longer wants, found again at a start, names no tree and holds every old
 tree of its environment. The holder asks again, under the lock of the
 tree's key, right before it removes a tree. The same holder removes a tree
@@ -582,9 +598,12 @@ of the members whose work it takes. It takes over the member it succeeds,
 the ended members of its own name, every ended member where the build
 admits one member, and work that names no member row at all (rows of a
 release before the members name `local`). It reads the unfinished work
-before it reads the members, so a member that joins in between has none
-of it, and the store lets a claim go only for its holder or when its
-holder's row is ended. A build of a member that lives, and the build of an
+and the logs that have no result before it reads the members, so a member
+that joins in between has none of it, and writes owed ends only for what it
+read; it reads the members again before the branch that is taken only when
+no other member lives, so a member that joined meanwhile does not lose its
+work. The store lets a claim go only for its holder or when its holder's
+row is ended. A build of a member that lives, and the build of an
 ended member of another name, are left as they are; the first is its
 builder's, the second is the janitor's, and a tree no one owns is removed
 by the pass above. The one note a start puts right is one an earlier

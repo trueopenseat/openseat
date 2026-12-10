@@ -39,15 +39,31 @@ See the status and the known limitations in the [README](./README.md).
   release before the members), as before; it reads the unfinished work
   before the members, so a member that joins between the readings has
   none of it.
-- The spaces that share a rebuilt environment are given their spec anew
-  only after the deployment that built it has activated its version, never
-  while they have a deployment of their own under way; those that were
-  busy or refused the new spec are given it by the clean-up.
+- A tree is proved when a deployment that ran from it has succeeded, and
+  the database records it in the transaction of that end (the column
+  `proved_tree` of `environment_claims`, in migration 24, which is not
+  released yet). Until then only the space whose deployment builds the new
+  tree names it; every other space, on every node and after a restart,
+  gets the last proved tree, which is held while it is the last. The end of
+  a build no longer raises the `wanted` number of the spaces that share the
+  environment; the proof does, for the spaces other than the deploying one.
+  A failed rebuild moves nothing, and the old tree survives the day after a
+  restart.
+- Nothing gives a space its spec anew while it has a deployment or a change
+  under way or a giving in flight, also for the Hub's answer to a stale
+  placement, and the check is made under the space's gate. The clean-up
+  moves the spaces that name another tree than the proved one; what is owed
+  is read from the database in each pass, not remembered, and a failed
+  reading gives nothing. The follow-up of a deployment's end runs in a task
+  of its own.
+- A start writes owed ends only for the logs it read before the members,
+  and reads the members again before the branch that fails builds and
+  rows, so a member that joined meanwhile loses no work.
 - An old tree is held by every spec of the node that names it and by
   every instance of the node that runs from it, also where the Hub keeps
   no placement entries (SQLite); a space with no instance keeps the tree
-  it would start from. When a build replaces a tree, the spaces of the
-  node that use the environment are given their spec anew (see above). The clean-up
+  it would start from. The proved tree is never removed while it is the
+  last proved one. The clean-up
   asks again under the tree's lock before it removes one. Old trees and unrecorded trees have a
   day of their own, not the grace of an unused bundle.
 

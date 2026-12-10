@@ -946,6 +946,19 @@ pub trait DeploymentRepo: Send + Sync {
         &self,
         space: SpaceId,
     ) -> impl Future<Output = StoreResult<Vec<Version>>> + Send;
+    /// [`DeploymentRepo::update_deployment`], and, in the same transaction,
+    /// when the new state is `succeeded`: the tree the deployment ran from
+    /// is the environment's *proved* tree (C149). When that replaces another
+    /// proved tree, the minimum (`wanted`) of the other spaces that use the
+    /// environment is raised, so that they follow it. The earlier proved
+    /// tree stays held, never an old tree to remove, while it is the last
+    /// proved one.
+    fn update_deployment_proving(
+        &self,
+        deployment: &Deployment,
+        expected: DeploymentState,
+        proves: &crate::model::Proves<'_>,
+    ) -> impl Future<Output = StoreResult<Deployment>> + Send;
     /// Deletes a version, and clears it from the deployments that produced
     /// it. [`StoreError::InUse`] if it is the active version of its space.
     /// Does nothing if it does not exist.

@@ -375,6 +375,83 @@ impl DeploymentRepo for PgStore {
         })
     }
 
+    async fn update_deployment_proving(
+        &self,
+        deployment: &Deployment,
+        expected: DeploymentState,
+        proves: &crate::model::Proves<'_>,
+    ) -> StoreResult<Deployment> {
+        with_retry!(self, "update_deployment_proving", |tx| {
+            let written = tx
+                .optional(
+                    sql(
+                        "UPDATE deployments SET updated_at = $1, revision = revision + 1,
+                            state = $2, error_code = $3, fault = $4, version_id = $5,
+                            finished_at = $6, bundle_id = $7
+                         WHERE id = $8 AND revision = $9 AND state = $10
+                         RETURNING *",
+                    )
+                    .bind(deployment.updated_at)
+                    .bind(deployment.state.as_str())
+                    .bind(deployment.error_code.map(|c| c.as_str()))
+                    .bind(deployment.fault.map(fault_text))
+                    .bind(deployment.version_id.map(|v| v.to_string()))
+                    .bind(deployment.finished_at)
+                    .bind(deployment.bundle_id.map(|b| b.to_string()))
+                    .bind(deployment.id.to_string())
+                    .bind(deployment.revision)
+                    .bind(expected.as_str()),
+                    deployment_from,
+                )
+                .await?;
+            let Some(written) = written else {
+                let stored = tx
+                    .optional(
+                        sql(DEPLOYMENT).bind(deployment.id.to_string()),
+                        deployment_from,
+                    )
+                    .await?;
+                return Err(unmatched(stored).into());
+            };
+            if deployment.state == DeploymentState::Succeeded {
+                let environment = proves.environment.to_string();
+                let before: Option<Option<String>> = tx
+                    .optional(
+                        sql("SELECT proved_tree FROM environment_claims
+                             WHERE environment_id = $1 FOR UPDATE")
+                        .bind(environment.clone()),
+                        |row| get::<Option<String>, _>(row, "proved_tree"),
+                    )
+                    .await?;
+                let before = before.flatten();
+                if before.as_deref() != Some(proves.tree) {
+                    tx.execute(
+                        sql("UPDATE environment_claims SET proved_tree = $2
+                             WHERE environment_id = $1")
+                        .bind(environment.clone())
+                        .bind(proves.tree),
+                    )
+                    .await?;
+                    // Another proved tree is replaced: the other spaces that
+                    // use the environment follow it (C149).
+                    if before.is_some() {
+                        tx.execute(
+                            sql("UPDATE space_placement
+                                 SET wanted = wanted + 1, revision = revision + 1
+                                 WHERE space_id <> $2
+                                   AND space_id IN (SELECT space_id FROM versions
+                                                    WHERE environment_id = $1)")
+                            .bind(environment.clone())
+                            .bind(deployment.space_id.to_string()),
+                        )
+                        .await?;
+                    }
+                }
+            }
+            Ok(End::Commit(written))
+        })
+    }
+
     async fn insert_change(&self, change: &Change) -> StoreResult<()> {
         with_retry!(self, "insert_change", |tx| {
             let changed = tx

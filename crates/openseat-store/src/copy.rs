@@ -310,6 +310,7 @@ pub const TABLES: &[TableSpec] = &[
             col("environment_id", Text, true),
             col("last_number", Integer, false),
             col("tree", Text, false),
+            col("proved_tree", Text, false),
         ],
     },
     TableSpec {
