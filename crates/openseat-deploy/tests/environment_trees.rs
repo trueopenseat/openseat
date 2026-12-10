@@ -1679,7 +1679,10 @@ async fn with_placement_a_proof_before_the_candidate_claims_its_place_does_not_f
 /// over: the poll finds the stored number in the change under way and does
 /// not ask for the change again, which would replace it. The command that
 /// made the change is answered done, and no second candidate is started.
-/// Runs on both databases: the poll and the change are the node's own.
+/// Runs on both databases. The space's gate and the mark of a giving in
+/// flight (C149(4)) also keep the poll's giving away from a change of this
+/// node; the rule of the dispatcher itself (`number_in_hand`) is tested in
+/// `a_change_under_way_for_the_stored_number_is_left_alone`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_candidate_takes_over_while_the_poll_runs_and_the_change_is_not_replaced() {
     let hub = Hub::new().await;
