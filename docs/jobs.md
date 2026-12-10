@@ -483,8 +483,10 @@ within the grace, and is recorded without a deadline and not retried. A
 Podman run that was started by an earlier release has a shim that does
 not read the deadline file. The Hub gives it none, its row says so, and
 it is not retried when its node is lost. A shim that finds its deadline
-already passed when it starts does not start the command; the run ends
-as stopped at its deadline.
+already passed when it starts does not start the command. Where the Hub
+can read the shim's record, the run ends as stopped at its deadline and
+is retried. Where it cannot, the run ends as failed with status 143 and
+is not retried.
 
 ### Directories of runs that are left behind
 

@@ -216,15 +216,19 @@ pub fn ended(dir: &Path) -> Result<(), String> {
 }
 
 /// What a run's result says once the deadline's mark is taken into
-/// account (C101). With the mark, an end that the stop explains — the
-/// unit was stopped, or killed by the signal that follows a stop — is the
-/// deadline's. A unit that ended by itself, by its own exit status, a
-/// timeout or a lack of memory, keeps that end whether or not the mark is
-/// there: it finished in the moment its deadline came.
+/// account (C101). With the mark, an end that the stop explains is the
+/// deadline's: the unit was stopped, killed by the signal that follows a
+/// stop, or killed after it ignored the stop signal for the whole stop
+/// time (systemd calls that end `timeout`). A unit that ended by itself, by
+/// its own exit status or a lack of memory, keeps that end whether or not
+/// the mark is there: it finished in the moment its deadline came. A run
+/// that reached its own time limit in the same seconds as its deadline,
+/// and ignored the stop signal, cannot be told from the stop's timeout and
+/// is the deadline's too. Both are stopped.
 pub fn with_deadline(status: RunStatus, marked: bool) -> RunStatus {
     match status {
         RunStatus::Ended {
-            end: RunEnd::Stopped | RunEnd::Failed,
+            end: RunEnd::Stopped | RunEnd::Failed | RunEnd::TimedOut,
             exit_code: None,
         } if marked => RunStatus::Ended {
             end: RunEnd::Deadline,
@@ -1725,21 +1729,25 @@ mod tests {
         assert_eq!(result_of(&RunStatus::Running), None);
     }
 
-    /// C101: with the deadline's mark, a stop or a kill by the signal that
-    /// follows it is the deadline's end; a unit that ended by itself keeps
-    /// its own end, mark or no mark.
+    /// C101: with the deadline's mark, a stop, a kill by the signal that
+    /// follows it, or the stop's own timeout (a run that ignored the stop
+    /// signal) is the deadline's end; a unit that ended by itself keeps its
+    /// own end, mark or no mark.
     #[test]
     fn the_mark_makes_a_stop_the_deadlines_and_leaves_an_end_of_the_unit_s_own() {
         let ended = |end, exit_code| RunStatus::Ended { end, exit_code };
         let deadline = ended(RunEnd::Deadline, None);
-        for stopped in [ended(RunEnd::Stopped, None), ended(RunEnd::Failed, None)] {
+        for stopped in [
+            ended(RunEnd::Stopped, None),
+            ended(RunEnd::Failed, None),
+            ended(RunEnd::TimedOut, None),
+        ] {
             assert_eq!(with_deadline(stopped.clone(), true), deadline);
             assert_eq!(with_deadline(stopped.clone(), false), stopped);
         }
         for own in [
             ended(RunEnd::Success, Some(0)),
             ended(RunEnd::Failed, Some(3)),
-            ended(RunEnd::TimedOut, None),
             ended(RunEnd::OomKilled, None),
             RunStatus::Lost,
             RunStatus::Running,
