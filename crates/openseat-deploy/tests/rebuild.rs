@@ -1454,13 +1454,10 @@ async fn an_environment_still_in_use_is_not_built_again_in_its_place() {
         "{rebuild:?}"
     );
     // The tree is not built again in its place under `a`: a new tree is
-    // made under a new claim, and `a` goes on from the one it has.
+    // made under a new claim. `a` is given its spec anew (C147(2)): its
+    // instance is replaced by one that runs from the new tree, and the
+    // earlier tree is left for the clean-up a day later.
     assert_eq!(hub.backend.prepares_begun(), builds + 1);
-    assert_eq!(
-        hub.instances(a.id, InstanceState::Ready),
-        serving,
-        "a still serves from it"
-    );
     assert!(dir.join(RECORD_FILE).exists(), "the earlier tree is left");
     let row = hub
         .store
@@ -1469,10 +1466,15 @@ async fn an_environment_still_in_use_is_not_built_again_in_its_place() {
         .unwrap()
         .unwrap();
     let claim = hub.store.environment_claim(environment_id).await.unwrap();
-    assert!(
-        claim.is_some_and(|c| c.tree_name(&row.key) != tree),
-        "a new tree"
-    );
+    let new_tree = claim.map(|c| c.tree_name(&row.key)).unwrap();
+    assert_ne!(new_tree, tree, "a new tree");
+    let new_path = hub.layout.environment(&new_tree);
+    hub.until("`a` serves from the new tree", || async {
+        let ready = hub.instances(a.id, InstanceState::Ready);
+        ready.len() == 1 && hub.spec_of(&ready[0]).env_path == new_path
+    })
+    .await;
+    assert_ne!(hub.instances(a.id, InstanceState::Ready), serving);
 }
 
 /// A space whose deployment could not be stored with its rebuild is

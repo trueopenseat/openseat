@@ -785,6 +785,13 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
                 .map(|(n, _)| n)
                 .collect(),
         ),
+        "heal_bare" => names(
+            set.heal_bare_environments()
+                .await
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect(),
+        ),
         "housekeeping" => names(
             set.housekeeping_all()
                 .await
@@ -894,6 +901,7 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
         // Asked of each backend at the Hub's start, before `establish`.
         "establish_needed",
         "housekeeping",
+        "heal_bare",
         // Read by admin status and check, of every backend (C139(5)).
         "unreadable_notes",
     ];
