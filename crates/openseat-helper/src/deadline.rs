@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 /// How long is left until `deadline_ms` on the boot clock, given that
@@ -29,14 +29,14 @@ pub fn within_grace(deadline_ms: u64, now_ms: u64, grace: Duration) -> bool {
 }
 
 /// The absolute time, in whole seconds on the timer's clock, at which the
-/// base arms the timer. A fraction of a second left rounds up, so the
-/// timer does not fire early.
+/// base arms the timer. A fraction of a second rounds up, so the timer
+/// does not fire early.
 pub fn on_timer_clock(timer_now: Duration, time_left: Duration) -> u64 {
-    let extra = u64::from(time_left.subsec_nanos() > 0);
-    timer_now
-        .as_secs()
-        .saturating_add(time_left.as_secs())
-        .saturating_add(extra)
+    // The sum is rounded up as one: rounding the two apart could fire the
+    // timer up to a second before the deadline.
+    let at = timer_now.saturating_add(time_left);
+    at.as_secs()
+        .saturating_add(u64::from(at.subsec_nanos() > 0))
 }
 
 /// The last number [`next_generation`] gave in this process.
@@ -155,71 +155,238 @@ pub fn systemd_run_args(plan: &TimerPlan) -> Vec<String> {
 pub trait TimerHost: Send + Sync {
     /// Now on the clock the base's timer counts on.
     fn timer_now(&self) -> Duration;
+    /// Now on the clock that counts from boot, on which the Hub records
+    /// deadlines.
+    fn boot_now(&self) -> Duration {
+        boot_now()
+    }
     /// A new number for this service's next timer.
     fn generation(&self, service: &str) -> u64;
     /// Starts the timer and returns once it is active.
-    fn start_timer(&self, plan: &TimerPlan) -> Result<(), String>;
+    fn start_timer(&self, plan: &TimerPlan, budget: &Budget) -> Result<(), String>;
     /// Stops every timer of `service` that is older than `keep` (its
     /// generation is lower), leaving `keep` and any newer one.
-    fn stop_earlier(&self, service: &str, keep: &str) -> Result<(), String>;
+    fn stop_earlier(&self, service: &str, keep: &str, budget: &Budget) -> Result<(), String>;
 }
 
-/// Arms the deadline. This is the one function the trial of C91 changes.
-///
-/// One deadline of a unit is armed at a time: the helper serves each
-/// connection on a thread of its own, and two armings of a unit that
-/// overlapped could each stop the other's timer and leave none (C151(3)).
-/// Armings of other units do not wait for it (C153(3)).
-pub fn arm_deadline(
-    host: &dyn TimerHost,
-    service: &str,
-    left: Duration,
-    program: Vec<String>,
-) -> Result<(), String> {
-    let lock = UnitLock::of(service);
-    let armed = {
-        // A panic in an earlier arming leaves nothing half-done that the
-        // next one cannot see, so a poisoned lock is taken as it is.
-        let _one_at_a_time = lock.0.lock().unwrap_or_else(|e| e.into_inner());
-        let plan = timer_plan(
-            service,
-            host.timer_now(),
-            left,
-            host.generation(service),
-            program,
-        );
-        host.start_timer(&plan)
-            .and_then(|()| host.stop_earlier(service, &plan.unit))
-    };
-    lock.release(service);
-    armed
+/// Why a deadline was not armed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ArmError {
+    /// Another arming of the unit is at work and a second is waiting: the
+    /// same request asked in the next round can succeed (C154(2)).
+    Busy(String),
+    /// The arming was tried and did not succeed, or the wait for the
+    /// unit's lock ran out.
+    Failed(String),
 }
 
-/// The lock of one unit's arming. The map holds a lock only while some
-/// arming of its unit holds or waits for it, so it does not grow.
-struct UnitLock(Arc<Mutex<()>>);
-
-static UNIT_LOCKS: Mutex<BTreeMap<String, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
-
-impl UnitLock {
-    fn of(service: &str) -> Self {
-        let mut map = UNIT_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-        Self(Arc::clone(map.entry(service.to_owned()).or_default()))
-    }
-
-    /// Takes the unit's entry out of the map when nobody else has it.
-    fn release(self, service: &str) {
-        let mut map = UNIT_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-        // The map's own and this one.
-        if Arc::strong_count(&self.0) == 2 {
-            map.remove(service);
+impl std::fmt::Display for ArmError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ArmError::Busy(m) | ArmError::Failed(m) => f.write_str(m),
         }
     }
 }
 
-/// How many unit locks are kept now. For tests.
-pub fn unit_locks_kept() -> usize {
-    UNIT_LOCKS.lock().unwrap_or_else(|e| e.into_inner()).len()
+/// The longest a request waits for the lock of its unit.
+pub const WAIT_LIMIT: Duration = Duration::from_secs(10);
+
+/// What one request may use in all, from its arrival: the wait for the
+/// unit's lock and every command. The Hub gives up on a request after 30
+/// seconds; with the best-effort stop of a timer after a failure
+/// ([`CLEANUP_LIMIT`]) the helper has answered before that (C154).
+pub const REQUEST_BUDGET: Duration = Duration::from_secs(24);
+
+/// The time one request has left.
+pub struct Budget {
+    started: std::time::Instant,
+    total: Duration,
+}
+
+impl Budget {
+    pub fn new(total: Duration) -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            total,
+        }
+    }
+
+    pub fn left(&self) -> Duration {
+        self.total.saturating_sub(self.started.elapsed())
+    }
+
+    /// `limit`, or what is left if that is less. An error when nothing is
+    /// left: the request has spent its time.
+    pub fn cap(&self, limit: Duration) -> Result<Duration, String> {
+        let left = self.left();
+        if left.is_zero() {
+            Err(format!(
+                "the request spent its {} s",
+                self.total.as_secs().max(1)
+            ))
+        } else {
+            Ok(limit.min(left))
+        }
+    }
+}
+
+/// Arms the deadline `deadline_ms`, on the clock that counts from boot.
+/// This is the one function the trial of C91 changes.
+///
+/// One deadline of a unit is armed at a time: the helper serves each
+/// connection on a thread of its own, and two armings of a unit that
+/// overlapped could each stop the other's timer and leave none (C151(3)).
+/// Armings of other units do not wait for it (C153(3)). A unit has one
+/// arming at work and one waiting; a third request is refused at once
+/// (`Busy`), and a wait is at most [`WAIT_LIMIT`]. A request that arrives
+/// while the unit is free but a waiter has not yet taken it is refused too:
+/// the older request goes first, since its timer has the lower generation
+/// and a newer one must not be stopped by it.
+///
+/// What is left to the deadline is counted after the lock is held and just
+/// before the timer is made, so that a request that waited does not arm
+/// later than the deadline the Hub records (C154(1)). A deadline that has
+/// passed by then leaves nothing: the timer is armed for this second and
+/// stops the unit at once. The whole request has [`REQUEST_BUDGET`].
+pub fn arm_deadline(
+    host: &dyn TimerHost,
+    service: &str,
+    deadline_ms: u64,
+    program: Vec<String>,
+) -> Result<(), ArmError> {
+    arm_deadline_waiting(
+        host,
+        service,
+        deadline_ms,
+        program,
+        WAIT_LIMIT,
+        REQUEST_BUDGET,
+    )
+}
+
+/// [`arm_deadline`] with the limits of the wait and of the whole request
+/// named: for tests.
+pub fn arm_deadline_waiting(
+    host: &dyn TimerHost,
+    service: &str,
+    deadline_ms: u64,
+    program: Vec<String>,
+    wait: Duration,
+    budget: Duration,
+) -> Result<(), ArmError> {
+    let budget = Budget::new(budget);
+    let wait = wait.min(budget.left());
+    let _one_at_a_time = UnitLock::take(service, wait)?;
+    let now_ms = u64::try_from(host.boot_now().as_millis()).unwrap_or(u64::MAX);
+    let left = time_left(deadline_ms, now_ms);
+    let plan = timer_plan(
+        service,
+        host.timer_now(),
+        left,
+        host.generation(service),
+        program,
+    );
+    host.start_timer(&plan, &budget)
+        .and_then(|()| host.stop_earlier(service, &plan.unit, &budget))
+        .map_err(ArmError::Failed)
+}
+
+/// Who is at work on a unit's arming, and who waits.
+#[derive(Default)]
+struct Slot {
+    held: bool,
+    waiting: bool,
+}
+
+/// The slots of the units that have an arming at work or waiting. A unit
+/// has an entry only then, so the map does not grow.
+static UNIT_SLOTS: Mutex<BTreeMap<String, Slot>> = Mutex::new(BTreeMap::new());
+static UNIT_FREED: Condvar = Condvar::new();
+
+/// The right to arm one unit, given back when it is dropped, also by a
+/// panic.
+struct UnitLock(String);
+
+impl UnitLock {
+    fn take(service: &str, wait: Duration) -> Result<Self, ArmError> {
+        let started = std::time::Instant::now();
+        let mut map = UNIT_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut i_wait = false;
+        loop {
+            let slot = map.entry(service.to_owned()).or_default();
+            // A newcomer takes a free slot only when nobody waits: the
+            // waiter, which came first, goes first.
+            if !slot.held && (!slot.waiting || i_wait) {
+                slot.held = true;
+                if i_wait {
+                    slot.waiting = false;
+                }
+                return Ok(Self(service.to_owned()));
+            }
+            if slot.waiting && !i_wait {
+                return Err(ArmError::Busy(format!(
+                    "another deadline of `{service}` is being armed and one is waiting"
+                )));
+            }
+            slot.waiting = true;
+            i_wait = true;
+            let left = wait.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                Self::leave_wait(&mut map, service);
+                return Err(ArmError::Failed(format!(
+                    "the deadline of `{service}` waited {} s for an arming of the unit that did \
+                     not end",
+                    wait.as_secs().max(1)
+                )));
+            }
+            map = UNIT_FREED
+                .wait_timeout(map, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    fn leave_wait(map: &mut BTreeMap<String, Slot>, service: &str) {
+        if let Some(slot) = map.get_mut(service) {
+            slot.waiting = false;
+            if !slot.held {
+                map.remove(service);
+            }
+        }
+    }
+}
+
+impl Drop for UnitLock {
+    fn drop(&mut self) {
+        let mut map = UNIT_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = map.get_mut(&self.0) {
+            slot.held = false;
+            if !slot.waiting {
+                map.remove(&self.0);
+            }
+        }
+        UNIT_FREED.notify_all();
+    }
+}
+
+/// Whether a request waits for the unit's lock now. For tests.
+pub fn unit_waiting(service: &str) -> bool {
+    UNIT_SLOTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(service)
+        .is_some_and(|slot| slot.waiting)
+}
+
+/// How many units whose name starts with `prefix` have an arming at work
+/// or waiting now. For tests.
+pub fn unit_locks_kept(prefix: &str) -> usize {
+    UNIT_SLOTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .filter(|name| name.starts_with(prefix))
+        .count()
 }
 
 /// The longest any command of the arming may take. The timers are
@@ -227,8 +394,13 @@ pub fn unit_locks_kept() -> usize {
 /// not answer ends the request with an error, and the earlier timer stands.
 pub const COMMAND_LIMIT: Duration = Duration::from_secs(20);
 
+/// The longest the best-effort stop of a timer of a failed arming may take.
+const CLEANUP_LIMIT: Duration = Duration::from_secs(5);
+
 /// Runs `command` and returns its status and standard output. After
-/// `limit` the child is killed and an error is returned.
+/// `limit` the child is killed and an error is returned. Its output is
+/// read without a thread of its own, so that nothing can stay blocked on
+/// a pipe that a grandchild holds.
 pub fn run_limited(
     command: &mut Command,
     limit: Duration,
@@ -246,54 +418,57 @@ pub fn run_limited(
             )
         })?;
     let mut out = child.stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut text = Vec::new();
-        if let Some(out) = out.as_mut() {
-            let _ = out.read_to_end(&mut text);
+    if let Some(out) = &out {
+        let _ = rustix::fs::fcntl_setfl(out, rustix::fs::OFlags::NONBLOCK);
+    }
+    let mut text = Vec::new();
+    let mut drain = |out: &mut Option<std::process::ChildStdout>| {
+        let mut buffer = [0u8; 4096];
+        while let Some(pipe) = out.as_mut() {
+            match pipe.read(&mut buffer) {
+                Ok(0) => *out = None,
+                Ok(n) => text.extend_from_slice(&buffer[..n]),
+                Err(_) => break,
+            }
         }
-        text
-    });
+    };
     let started = std::time::Instant::now();
-    let status = loop {
+    loop {
+        drain(&mut out);
         match child.try_wait() {
-            Ok(Some(status)) => break status,
+            Ok(Some(status)) => {
+                drain(&mut out);
+                return Ok((status, text));
+            }
             Ok(None) if started.elapsed() < limit => {
                 std::thread::sleep(Duration::from_millis(10));
             }
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                // The reader ends with the pipe's last writer; not waited
-                // for, in case a grandchild keeps it.
                 return Err(format!(
                     "`{}` did not answer within {} s",
                     command.get_program().to_string_lossy(),
                     limit.as_secs().max(1)
                 ));
             }
-            Err(e) => return Err(format!("cannot wait for a command: {e}")),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("cannot wait for a command: {e}"));
+            }
         }
-    };
-    let text = reader.join().unwrap_or_default();
-    Ok((status, text))
+    }
 }
 
 /// The service manager on this host: `systemd-run`, then `systemctl`.
 pub struct SystemdTimers;
 
-impl TimerHost for SystemdTimers {
-    fn timer_now(&self) -> Duration {
-        monotonic_now()
-    }
-
-    fn generation(&self, _service: &str) -> u64 {
-        next_generation(monotonic_now(), &LAST_GENERATION)
-    }
-
-    fn start_timer(&self, plan: &TimerPlan) -> Result<(), String> {
+impl SystemdTimers {
+    fn start_and_check(&self, plan: &TimerPlan, budget: &Budget) -> Result<(), String> {
         let (status, _) = run_limited(
             Command::new("systemd-run").args(systemd_run_args(plan)),
-            COMMAND_LIMIT,
+            budget.cap(COMMAND_LIMIT)?,
         )?;
         if !status.success() {
             return Err(format!("systemd-run did not arm the timer `{}`", plan.unit));
@@ -305,7 +480,7 @@ impl TimerHost for SystemdTimers {
                 "--value",
                 &plan.unit,
             ]),
-            COMMAND_LIMIT,
+            budget.cap(COMMAND_LIMIT)?,
         )?;
         let state = String::from_utf8_lossy(&shown);
         if state.trim() == "active" {
@@ -318,8 +493,32 @@ impl TimerHost for SystemdTimers {
             ))
         }
     }
+}
 
-    fn stop_earlier(&self, service: &str, keep: &str) -> Result<(), String> {
+impl TimerHost for SystemdTimers {
+    fn timer_now(&self) -> Duration {
+        monotonic_now()
+    }
+
+    fn generation(&self, _service: &str) -> u64 {
+        next_generation(monotonic_now(), &LAST_GENERATION)
+    }
+
+    fn start_timer(&self, plan: &TimerPlan, budget: &Budget) -> Result<(), String> {
+        let started = self.start_and_check(plan, budget);
+        if started.is_err() {
+            // A command that was killed may have left the timer behind,
+            // and a newer timer than the one that stands would fire in its
+            // place: stop it, as far as it can be done in a moment.
+            let _ = run_limited(
+                Command::new("systemctl").args(["stop", &plan.unit]),
+                CLEANUP_LIMIT,
+            );
+        }
+        started
+    }
+
+    fn stop_earlier(&self, service: &str, keep: &str, budget: &Budget) -> Result<(), String> {
         let stem = service.strip_suffix(".service").unwrap_or(service);
         let prefix = format!("dl-{stem}-");
         let (status, listed) = run_limited(
@@ -331,7 +530,7 @@ impl TimerHost for SystemdTimers {
                 "--plain",
                 &format!("{prefix}*"),
             ]),
-            COMMAND_LIMIT,
+            budget.cap(COMMAND_LIMIT)?,
         )?;
         if !status.success() {
             return Err("systemd did not list the deadline timers".to_owned());
@@ -346,7 +545,7 @@ impl TimerHost for SystemdTimers {
             }
             let (stopped, _) = run_limited(
                 Command::new("systemctl").args(["stop", name]),
-                COMMAND_LIMIT,
+                budget.cap(COMMAND_LIMIT)?,
             )?;
             if !stopped.success() {
                 return Err(format!("systemd did not stop the timer `{name}`"));
@@ -420,14 +619,17 @@ mod tests {
         fn timer_now(&self) -> Duration {
             self.now
         }
+        fn boot_now(&self) -> Duration {
+            self.now
+        }
         fn generation(&self, _service: &str) -> u64 {
             7
         }
-        fn start_timer(&self, plan: &TimerPlan) -> Result<(), String> {
+        fn start_timer(&self, plan: &TimerPlan, _budget: &Budget) -> Result<(), String> {
             self.started.lock().unwrap().push(plan.unit.clone());
             Ok(())
         }
-        fn stop_earlier(&self, _service: &str, keep: &str) -> Result<(), String> {
+        fn stop_earlier(&self, _service: &str, keep: &str, _budget: &Budget) -> Result<(), String> {
             self.stopped.lock().unwrap().push(keep.to_owned());
             Ok(())
         }
@@ -493,7 +695,7 @@ mod tests {
         arm_deadline(
             &host,
             "openseat-i-1.service",
-            Duration::from_secs(5),
+            15_000,
             deadline_program("/h", "openseat-i-1.service", None),
         )
         .unwrap();
@@ -527,8 +729,6 @@ mod tests {
         }
     }
 
-    /// L1: two armings of one unit in the same instant get two names; the
-    /// second timer is not refused for the name of the first.
     #[test]
     fn a_command_that_does_not_answer_is_killed_and_the_arming_fails() {
         let started = std::time::Instant::now();
@@ -545,6 +745,49 @@ mod tests {
         assert_eq!(text, b"active\n");
     }
 
+    /// [C154(4)] A grandchild that keeps the pipe open does not hold the
+    /// call after its child has ended: the output is read without a thread
+    /// that waits for the pipe's end.
+    #[test]
+    fn a_grandchild_holding_the_pipe_does_not_hold_the_call() {
+        let started = std::time::Instant::now();
+        let (status, text) = run_limited(
+            Command::new("sh").args(["-c", "sleep 30 & echo $!; exit 0"]),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let took = started.elapsed();
+        // Not left behind.
+        let pid = String::from_utf8_lossy(&text).trim().to_owned();
+        let _ = Command::new("kill").arg(&pid).status();
+        assert!(status.success());
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert!(pid.parse::<u32>().is_ok(), "{pid:?}");
+    }
+
+    /// [C154(3)] The sum of the clock and what is left is rounded up as
+    /// one: a deadline 30.5 s on a clock at 10.9 s is armed for second 31.
+    #[test]
+    fn the_timer_is_armed_for_the_second_after_the_deadline_never_before() {
+        let now = Duration::from_millis(10_900);
+        let left = time_left(30_500, 10_900);
+        assert_eq!(on_timer_clock(now, left), 31);
+        assert_eq!(
+            on_timer_clock(Duration::from_secs(10), Duration::from_secs(20)),
+            30
+        );
+    }
+
+    /// A request has one budget: what the wait and each command use comes
+    /// out of it, and when it is spent the request fails.
+    #[test]
+    fn a_request_that_spent_its_budget_fails_and_each_command_gets_what_is_left() {
+        let budget = Budget::new(Duration::from_millis(200));
+        assert!(budget.cap(Duration::from_secs(20)).unwrap() <= Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(budget.cap(Duration::from_secs(20)).is_err());
+    }
+
     #[test]
     fn the_locks_of_units_are_not_kept_after_their_armings() {
         let host = Fake {
@@ -553,17 +796,11 @@ mod tests {
             stopped: Default::default(),
         };
         for n in 0..50 {
-            arm_deadline(
-                &host,
-                &format!("openseat-r-9-{n}.service"),
-                Duration::from_secs(5),
-                vec![],
-            )
-            .unwrap();
+            arm_deadline(&host, &format!("openseat-r-9-{n}.service"), 0, vec![]).unwrap();
         }
         // Other tests may arm at the same time: only those of this test's
         // names are looked for.
-        let kept = UNIT_LOCKS
+        let kept = UNIT_SLOTS
             .lock()
             .unwrap()
             .keys()
@@ -586,6 +823,8 @@ mod tests {
         assert!(!is_older_timer(prefix, "dl-openseat-r-1-8-1.timer", keep));
     }
 
+    /// L1: two armings of one unit in the same instant get two names; the
+    /// second timer is not refused for the name of the first.
     #[test]
     fn two_armings_in_the_same_instant_get_two_timer_names() {
         use std::sync::atomic::{AtomicU64, Ordering};

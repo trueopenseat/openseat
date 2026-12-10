@@ -782,15 +782,8 @@ impl Helper {
             unit,
             result_dir.as_deref().and_then(|dir| dir.to_str()),
         );
-        let left = crate::deadline::time_left(deadline_ms, now_ms);
-        crate::deadline::arm_deadline(self.timers.as_ref(), unit, left, program).map_err(
-            |message| {
-                Refusal::new(
-                    HelperErrorCode::Failed,
-                    format!("the deadline of `{unit}` was not armed: {message}"),
-                )
-            },
-        )?;
+        crate::deadline::arm_deadline(self.timers.as_ref(), unit, deadline_ms, program)
+            .map_err(|error| arm_refusal(unit, error))?;
         Ok(Reply::Done)
     }
 
@@ -2705,5 +2698,33 @@ impl Helper {
             files::remove_own_file(&home, OsStr::new(TAKING))?;
         }
         Ok(reply)
+    }
+}
+
+/// The refusal for an arming that did not happen: a unit that is busy is
+/// asked again in the Hub's next round (C154(2)).
+fn arm_refusal(unit: &str, error: crate::deadline::ArmError) -> Refusal {
+    match error {
+        crate::deadline::ArmError::Busy(message) => Refusal::new(HelperErrorCode::Busy, message),
+        crate::deadline::ArmError::Failed(message) => Refusal::new(
+            HelperErrorCode::Failed,
+            format!("the deadline of `{unit}` was not armed: {message}"),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod arm_refusal_tests {
+    use super::*;
+    use crate::deadline::ArmError;
+
+    #[test]
+    fn a_busy_unit_is_answered_busy_and_a_failed_arming_failed() {
+        let busy = arm_refusal("openseat-r-1.service", ArmError::Busy("later".into()));
+        assert_eq!(busy.code, HelperErrorCode::Busy);
+        assert_eq!(busy.message, "later");
+        let failed = arm_refusal("openseat-r-1.service", ArmError::Failed("no".into()));
+        assert_eq!(failed.code, HelperErrorCode::Failed);
+        assert!(failed.message.contains("openseat-r-1.service") && failed.message.contains("no"));
     }
 }

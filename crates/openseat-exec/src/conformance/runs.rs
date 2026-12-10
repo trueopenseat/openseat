@@ -424,7 +424,7 @@ pub async fn ends_a_run_at_its_moving_deadline<B: Backend>(backend: &B, harness:
         .await
         .unwrap();
     backend
-        .move_run_deadline(&run, ahead(300), DEADLINE_GRACE)
+        .move_run_deadline(&run, ahead(100), DEADLINE_GRACE)
         .await
         .unwrap();
     let status = wait_ended(backend, &run, LIMIT).await;
