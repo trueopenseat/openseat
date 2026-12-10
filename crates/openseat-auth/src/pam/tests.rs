@@ -756,6 +756,50 @@ async fn a_valid_token_of_the_account_makes_the_password_exchange_known() {
 }
 
 #[tokio::test]
+async fn the_dashboard_s_token_is_no_known_browser_for_the_password_exchange() {
+    let fake = FakePam::start(Mode::Normal);
+    let hub = host_hub(&fake, json!({})).await;
+    // Alice's session and the dashboard's token made from it.
+    let signed = hub
+        .host("alice", SECRET, "198.51.100.7", None)
+        .await
+        .unwrap()
+        .sign_in;
+    let secret = format!("{:0>43}", "secret-1");
+    let code = match hub
+        .auth
+        .authorize_dashboard(
+            Some(&signed.value),
+            &crate::dashboard::challenge_of(&secret),
+        )
+        .await
+        .unwrap()
+    {
+        crate::dashboard::DashboardAuthorized::Code(code) => code,
+        other => panic!("{other:?}"),
+    };
+    let dashboard = hub
+        .auth
+        .exchange_dashboard_code(&code, &secret)
+        .await
+        .unwrap()
+        .value;
+    for n in 0..11 {
+        let _ = hub
+            .host("alice", "guess", &format!("203.0.113.{}", n + 1), None)
+            .await;
+    }
+    let e = hub.exchange("alice", SECRET, None).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::AuthThrottled);
+    // The token of the dashboard does not stand for her known browser.
+    let e = hub
+        .exchange("alice", SECRET, Some(&dashboard))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::AuthThrottled);
+}
+
+#[tokio::test]
 async fn an_alias_is_held_back_by_the_counters_of_the_account_it_names() {
     let fake = FakePam::start(Mode::Normal);
     // The program accepts `davey` for the account `dave`.

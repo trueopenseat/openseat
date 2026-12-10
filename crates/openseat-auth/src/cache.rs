@@ -486,6 +486,22 @@ impl<D: AccessSource> AccessCache<D> {
     /// shape of `form` is not looked up, and a stored token of another form
     /// is not found: each form is good only where it is taken.
     pub async fn token_lookup_of(&self, value: &str, form: TokenForm) -> TokenLookup {
+        self.token_lookup_inner(value, form, false).await
+    }
+
+    /// The dashboard's token as a followed stream asks again (DB-25 (1)):
+    /// good past its expiry as long as its row is, and its user is enabled.
+    pub async fn token_lookup_dashboard_again(&self, value: &str) -> TokenLookup {
+        self.token_lookup_inner(value, TokenForm::Dashboard, true)
+            .await
+    }
+
+    async fn token_lookup_inner(
+        &self,
+        value: &str,
+        form: TokenForm,
+        allow_expired: bool,
+    ) -> TokenLookup {
         let shaped = match form {
             TokenForm::Hub => value.starts_with(TOKEN_PREFIX) && value.len() <= 128,
             TokenForm::Connect => is_connect_token_shape(value),
@@ -506,7 +522,7 @@ impl<D: AccessSource> AccessCache<D> {
         }
         self.remember_token(entry.token.id, &hash);
         let now = self.clock.now();
-        if entry.token.expires_at <= now {
+        if entry.token.expires_at <= now && !allow_expired {
             return TokenLookup::Expired;
         }
         let user = match self.enabled_user(entry.token.user_id).await {

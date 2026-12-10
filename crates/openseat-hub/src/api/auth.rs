@@ -101,6 +101,10 @@ pub async fn dashboard_token(
     ctx: Ctx,
     body: Bytes,
 ) -> ApiResult<Response> {
+    // With the dashboard off no token is made (DB-25 (4)).
+    if crate::dashboard::origin(&app.config).is_none() {
+        return Err(super::not_found("dashboard"));
+    }
     let mut request: DashboardTokenRequest = parse_json(&body)?;
     let issued = app
         .auth
@@ -122,6 +126,9 @@ pub async fn dashboard_renew(
     ctx: Ctx,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
+    if crate::dashboard::origin(&app.config).is_none() {
+        return Err(super::not_found("dashboard"));
+    }
     let Some(token) = bearer(&headers) else {
         return Err(Error::new(
             ErrorCode::AuthInvalidCredentials,

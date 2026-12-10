@@ -47,6 +47,13 @@ pub const CODE_LIFE: Millis = DASHBOARD_CODE_SECS as Millis * SECOND;
 /// The longest a secret may be; the shortest is a digest's length.
 const SECRET_MAX: usize = 128;
 /// An administrator's reads need a sign-in this recent (design, C7).
+/// How long after its replacement a token is still accepted (DB-25 (1)):
+/// the calls the dashboard had in flight when it renewed.
+pub const REPLACED_GRACE: Millis = 30 * 1000;
+
+/// The most codes a session holds unused; the oldest goes (DB-25 (6)).
+pub const MAX_UNUSED_CODES: i64 = openseat_store::repo::MAX_UNUSED_DASHBOARD_CODES;
+
 pub const FRESH_SIGN_IN: Millis = 15 * MINUTE;
 
 /// What the Hub's step of the exchange decided.
@@ -133,7 +140,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let Some(value) = session_value else {
             return Ok(DashboardAuthorized::SignInRequired);
         };
-        let Some((session, user)) = self.live_session(value).await? else {
+        // Asking for a code is no use of the session (DB-25 (5)): it does not
+        // keep the session alive.
+        let Some((session, user)) = self.live_session_touching(value, false).await? else {
             return Ok(DashboardAuthorized::SignInRequired);
         };
         if user.must_change_password {
@@ -202,8 +211,16 @@ impl<S: Store + Clone + 'static> Auth<S> {
         presented: &str,
         source_addr: Option<IpAddr>,
     ) -> Result<IssuedDashboard> {
-        let found = self.dashboard_lookup(presented, source_addr).await?;
+        let found = self
+            .dashboard_lookup(presented, source_addr, Lookup::Request)
+            .await?;
         let now = self.now();
+        // A token that was replaced is accepted for a short while (so that
+        // the calls in flight succeed), but it makes no successor: the
+        // dashboard holds the one it was given.
+        if found.replaced {
+            return Err(invalid_credentials());
+        }
         let (session, user) = self
             .bound_session(found.session_id)
             .await?
@@ -213,8 +230,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .await?
         {
             Some(issued) => Ok(issued),
-            // Another request replaced it between the look-up and now.
-            None => Err(self.token_reused(&user, session.id, source_addr).await),
+            // Another renewal replaced it between the look-up and now: it
+            // was replaced a moment ago, which is no sign of a copy.
+            None => Err(invalid_credentials()),
         }
     }
 
@@ -227,7 +245,30 @@ impl<S: Store + Clone + 'static> Auth<S> {
         value: &str,
         source_addr: Option<IpAddr>,
     ) -> Result<Principal> {
-        let found = self.dashboard_lookup(value, source_addr).await?;
+        self.authenticate_dashboard_as(value, source_addr, Lookup::Request)
+            .await
+    }
+
+    /// The principal of the dashboard's token for a followed stream that
+    /// checks its caller again (DB-25 (1)): the token it was opened with,
+    /// replaced or not, expired or not, is good as long as its session and
+    /// its user are.
+    pub(crate) async fn authenticate_dashboard_again(
+        &self,
+        value: &str,
+        source_addr: Option<IpAddr>,
+    ) -> Result<Principal> {
+        self.authenticate_dashboard_as(value, source_addr, Lookup::Stream)
+            .await
+    }
+
+    async fn authenticate_dashboard_as(
+        &self,
+        value: &str,
+        source_addr: Option<IpAddr>,
+        mode: Lookup,
+    ) -> Result<Principal> {
+        let found = self.dashboard_lookup(value, source_addr, mode).await?;
         let (session, _) = self
             .bound_session(found.session_id)
             .await?
@@ -250,13 +291,22 @@ impl<S: Store + Clone + 'static> Auth<S> {
         })
     }
 
-    async fn dashboard_lookup(&self, value: &str, source_addr: Option<IpAddr>) -> Result<Found> {
-        let found = match self
-            .inner
-            .cache
-            .token_lookup_of(value, TokenForm::Dashboard)
-            .await
-        {
+    async fn dashboard_lookup(
+        &self,
+        value: &str,
+        source_addr: Option<IpAddr>,
+        mode: Lookup,
+    ) -> Result<Found> {
+        let looked = match mode {
+            Lookup::Request => {
+                self.inner
+                    .cache
+                    .token_lookup_of(value, TokenForm::Dashboard)
+                    .await
+            }
+            Lookup::Stream => self.inner.cache.token_lookup_dashboard_again(value).await,
+        };
+        let found = match looked {
             TokenLookup::Found(found) => found,
             TokenLookup::Unknown => return Err(invalid_credentials()),
             TokenLookup::Expired => {
@@ -280,12 +330,23 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .await
             .map_err(db)?
             .ok_or_else(invalid_credentials)?;
-        if binding.replaced_at.is_some() {
-            return Err(self
-                .token_reused(&found.user, binding.session_id, source_addr)
-                .await);
+        let mut replaced = false;
+        if let Some(at) = binding.replaced_at {
+            match mode {
+                // A stream keeps the token it was opened with.
+                Lookup::Stream => replaced = true,
+                // A call in flight at the renewal.
+                Lookup::Request if self.now() - at <= REPLACED_GRACE => replaced = true,
+                // Long after: a copy of it may be in use.
+                Lookup::Request => {
+                    return Err(self
+                        .token_reused(&found.user, binding.session_id, source_addr)
+                        .await);
+                }
+            }
         }
         Ok(Found {
+            replaced,
             token: found.token.id,
             session_id: binding.session_id,
             user: found.user,
@@ -374,7 +435,18 @@ impl<S: Store + Clone + 'static> Auth<S> {
     }
 }
 
+/// Who asks for the token's principal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lookup {
+    /// A request of the API.
+    Request,
+    /// A followed stream that checks its caller again.
+    Stream,
+}
+
 struct Found {
+    /// Whether the token was replaced (a renewal made a successor).
+    replaced: bool,
     token: TokenId,
     session_id: SessionId,
     user: User,

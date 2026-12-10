@@ -2,7 +2,7 @@
 
 use super::{SqliteStore, execute, fetch_opt, get, map_error, parsed};
 use crate::model::{DashboardBinding, DashboardCode, DashboardIssue, Millis, Token};
-use crate::repo::{DashboardRepo, StoreResult};
+use crate::repo::{DashboardRepo, MAX_UNUSED_DASHBOARD_CODES, StoreResult};
 use openseat_types::id::{SessionId, TokenId};
 use sqlx::sqlite::SqliteRow;
 
@@ -30,6 +30,7 @@ fn binding_from(row: &SqliteRow) -> StoreResult<DashboardBinding> {
 
 impl DashboardRepo for SqliteStore {
     async fn insert_dashboard_code(&self, code: &DashboardCode) -> StoreResult<()> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
         execute(
             sqlx::query(
                 "INSERT INTO dashboard_codes (id, created_at, updated_at, revision, code_hash,
@@ -46,9 +47,23 @@ impl DashboardRepo for SqliteStore {
             .bind(code.session_id.to_string())
             .bind(code.expires_at)
             .bind(code.used_at),
-            &self.writer,
+            &mut *tx,
         )
         .await?;
+        // The session keeps the newest few unused codes; the oldest go.
+        execute(
+            sqlx::query(
+                "DELETE FROM dashboard_codes
+                 WHERE session_id = ?1 AND used_at IS NULL AND id NOT IN
+                   (SELECT id FROM dashboard_codes WHERE session_id = ?1 AND used_at IS NULL
+                    ORDER BY created_at DESC, id DESC LIMIT ?2)",
+            )
+            .bind(code.session_id.to_string())
+            .bind(MAX_UNUSED_DASHBOARD_CODES),
+            &mut *tx,
+        )
+        .await?;
+        tx.commit().await.map_err(map_error)?;
         Ok(())
     }
 

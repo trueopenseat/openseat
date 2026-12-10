@@ -485,6 +485,21 @@ impl<S: Store + Clone + 'static> Auth<S> {
         &self.inner.cache
     }
 
+    /// The principal of the token a followed stream was opened with, when
+    /// the stream checks its caller again. As [`Auth::authenticate_bearer`],
+    /// but the dashboard's token is good although it was replaced since
+    /// (DB-25 (1)).
+    pub async fn authenticate_bearer_again(
+        &self,
+        value: &str,
+        source_addr: Option<IpAddr>,
+    ) -> Result<Principal> {
+        if dashboard::is_dashboard_token_shape(value) {
+            return self.authenticate_dashboard_again(value, source_addr).await;
+        }
+        self.authenticate_bearer(value, source_addr).await
+    }
+
     /// The principal of a sign-in session, from the value of its cookie.
     /// Fails with `auth.invalid_credentials` when the session is unknown or
     /// over: the caller sends the browser to the sign-in page.

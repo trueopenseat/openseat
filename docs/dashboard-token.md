@@ -57,12 +57,32 @@ through the Hub again, which sends the person to sign in.
 
 ### A copy of a token
 
-A token that a renewal replaced is good no more. Its use again means that a
-copy of it exists, so the Hub ends **every** dashboard token of that session,
-records the event `dashboard.token_reused` (with the user, the address of the
-request and how many tokens ended, never a token), and answers `401`. The
-page must go through the Hub again. A client must therefore not use a token
-after it asked for its successor: it queues its calls while it renews.
+A token that a renewal replaced goes on working for 30 seconds, so that a
+second tab or a call in flight is not taken for a theft. It cannot renew
+again (`401`, and nothing ends). After the 30 seconds its use means that a
+copy exists: the Hub ends **every** dashboard token of that session, records
+the event `dashboard.token_reused` (with the user, the address of the request
+and how many tokens ended, never a token), and answers `401`. The page must
+go through the Hub again.
+
+A followed stream (logs, events) keeps the token it was opened with, replaced
+or not, for as long as the session lives and the user is enabled; the end of
+the token's row after it expires ends the stream.
+
+### Other rules
+
+*   With `[dashboard]` off, no token is made, renewed or accepted.
+*   A session keeps at most ten unused codes; asking for an eleventh drops the
+    oldest.
+*   The exchange is exempt from the origin rule only when the request carries
+    no cookie.
+*   An administrator reaches a space only by the role (not as owner or by a
+    grant) after a sign-in by proof within fifteen minutes, for reads and for
+    changes.
+*   `GET /auth/dashboard` writes a row but is not a use of the session: it does
+    not keep it alive.
+*   The password exchange (PAM) does not take a dashboard token as the browser
+    it knows.
 
 ## What it may do
 

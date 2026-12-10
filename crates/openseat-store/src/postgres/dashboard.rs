@@ -3,7 +3,7 @@
 use super::tx::End;
 use super::{PgStore, get, parsed, sql};
 use crate::model::{DashboardBinding, DashboardCode, DashboardIssue, Millis, Token};
-use crate::repo::{DashboardRepo, StoreResult};
+use crate::repo::{DashboardRepo, MAX_UNUSED_DASHBOARD_CODES, StoreResult};
 use openseat_types::id::{SessionId, TokenId};
 use sqlx::postgres::PgRow;
 
@@ -68,6 +68,16 @@ impl DashboardRepo for PgStore {
                 .bind(code.used_at),
             )
             .await?;
+            // The session keeps the newest few unused codes; the oldest go.
+            tx.execute(
+                sql("DELETE FROM dashboard_codes
+                     WHERE session_id = $1 AND used_at IS NULL AND id NOT IN
+                       (SELECT id FROM dashboard_codes WHERE session_id = $1 AND used_at IS NULL
+                        ORDER BY created_at DESC, id DESC LIMIT $2)")
+                .bind(code.session_id.to_string())
+                .bind(MAX_UNUSED_DASHBOARD_CODES),
+            )
+            .await?;
             Ok(End::Commit(()))
         })
     }
@@ -94,6 +104,14 @@ impl DashboardRepo for PgStore {
     ) -> StoreResult<DashboardIssue> {
         let scopes = serde_json::to_string(&token.scopes).expect("scopes serialise to JSON");
         with_retry!(self, "issue_dashboard_token", |tx| {
+            // The session's row first, as ending its tokens takes it: a
+            // token is made before the ending or not at all (DB-25 (2)).
+            let locked = tx
+                .guard_ids(sql(super::sessions::LOCK_SESSION).bind(session.to_string()))
+                .await?;
+            if locked.is_some_and(|ids| ids.is_empty()) {
+                return Ok(End::Rollback(DashboardIssue::NotCurrent));
+            }
             if let Some(old) = replaces {
                 let replaced = tx
                     .execute(
@@ -153,6 +171,11 @@ impl DashboardRepo for PgStore {
     async fn end_dashboard_tokens(&self, session: SessionId) -> StoreResult<u64> {
         let ids = vec![session.to_string()];
         with_retry!(self, "end_dashboard_tokens", |tx| {
+            // The session's row first (DB-25 (2)): a token being made for
+            // it finishes before this, or finds the session locked and
+            // waits, and is not made if the session is gone.
+            tx.guard_ids(sql(super::sessions::LOCK_SESSION).bind(session.to_string()))
+                .await?;
             let ended = tx
                 .execute(sql(DELETE_DASHBOARD_TOKENS_OF).bind(&ids))
                 .await?;

@@ -126,8 +126,16 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Kind::R,
         Guard::First(dashboard::USE_DASHBOARD_CODE),
     ),
-    ("issue_dashboard_token", Kind::R, Guard::None),
-    ("end_dashboard_tokens", Kind::N, Guard::None),
+    (
+        "issue_dashboard_token",
+        Kind::O,
+        Guard::First(sessions::LOCK_SESSION),
+    ),
+    (
+        "end_dashboard_tokens",
+        Kind::O,
+        Guard::First(sessions::LOCK_SESSION),
+    ),
     ("delete_expired_dashboard", Kind::R, Guard::None),
     // reviews.rs
     ("insert_review", Kind::R, Guard::None),

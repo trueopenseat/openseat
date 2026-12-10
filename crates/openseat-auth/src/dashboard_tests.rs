@@ -1,7 +1,7 @@
 //! The dashboard's token: the exchange, the renewal, and its end with the
 //! session (design `dashboard.md`, §4).
 
-use crate::dashboard::{DashboardAuthorized, TOKEN_LIFE, challenge_of};
+use crate::dashboard::{DashboardAuthorized, REPLACED_GRACE, TOKEN_LIFE, challenge_of};
 use crate::session::{CODE_LIFE, SESSION_IDLE};
 use crate::testing::*;
 use crate::{MINUTE, Principal};
@@ -146,7 +146,7 @@ async fn a_code_works_once_with_its_secret_and_for_a_minute() {
 }
 
 #[tokio::test]
-async fn a_renewal_replaces_the_token_and_a_second_use_of_the_old_one_ends_them_all() {
+async fn a_renewal_replaces_the_token_and_a_use_of_the_old_one_after_the_grace_ends_them_all() {
     let hub = hub().await;
     hub.user("alice", ServerRole::Publisher).await;
     let (_, first) = token_for(&hub, "alice").await;
@@ -160,7 +160,24 @@ async fn a_renewal_replaces_the_token_and_a_second_use_of_the_old_one_ends_them_
     assert_eq!(second.expires_at - hub.now(), TOKEN_LIFE);
     who(&hub, &second.value).await.unwrap();
 
-    // The replaced token is good no more, and its use says a copy exists.
+    // The calls in flight at the renewal go through, for 30 seconds: that
+    // is no sign of a copy (DB-25 (1)).
+    hub.clock.advance(REPLACED_GRACE);
+    who(&hub, &first.value).await.unwrap();
+    who(&hub, &second.value).await.unwrap();
+    assert_eq!(hub.events.count("dashboard.token_reused"), 0);
+    // It makes no successor, and that does not end anything either.
+    let e = hub
+        .auth
+        .renew_dashboard_token(&first.value, Some(addr(A)))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::AuthInvalidCredentials);
+    who(&hub, &second.value).await.unwrap();
+    assert_eq!(hub.events.count("dashboard.token_reused"), 0);
+
+    // After it, the use of the old one says a copy exists.
+    hub.clock.advance(1000);
     let e = who(&hub, &first.value).await.unwrap_err();
     assert_eq!(e.code, ErrorCode::AuthInvalidCredentials);
     assert_eq!(hub.events.count("dashboard.token_reused"), 1);
@@ -180,7 +197,53 @@ async fn a_renewal_replaces_the_token_and_a_second_use_of_the_old_one_ends_them_
 }
 
 #[tokio::test]
-async fn two_renewals_of_one_token_make_one_successor_and_end_the_session_s_tokens() {
+async fn a_followed_stream_keeps_the_token_it_was_opened_with_across_renewals() {
+    let hub = hub().await;
+    hub.user("alice", ServerRole::Publisher).await;
+    let (session, first) = token_for(&hub, "alice").await;
+    // The tab renews every nine minutes; the stream checks again with the
+    // token it was opened with, long after the grace and the token's life.
+    let mut current = first.value.clone();
+    let mut token = None;
+    for _ in 0..3 {
+        hub.clock.advance(9 * MINUTE);
+        let renewed = hub
+            .auth
+            .renew_dashboard_token(&current, Some(addr(A)))
+            .await
+            .unwrap();
+        current = renewed.value.clone();
+        token = Some(renewed);
+        assert!(
+            hub.auth
+                .authenticate_bearer_again(&first.value, Some(addr(A)))
+                .await
+                .is_ok()
+        );
+    }
+    assert_eq!(hub.events.count("dashboard.token_reused"), 0);
+    who(&hub, &token.unwrap().value).await.unwrap();
+    // It is no pass for a request any more (it expired long ago).
+    assert!(who(&hub, &first.value).await.is_err());
+    // And with the session gone the stream goes.
+    let id = hub
+        .store
+        .session_by_hash(&openseat_secrets::token_hash(&session))
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    hub.auth.sign_out(id).await.unwrap();
+    assert!(
+        hub.auth
+            .authenticate_bearer_again(&first.value, Some(addr(A)))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn two_renewals_of_one_token_make_one_successor_and_end_nothing() {
     let hub = hub().await;
     hub.user("alice", ServerRole::Publisher).await;
     let (_, first) = token_for(&hub, "alice").await;
@@ -194,8 +257,32 @@ async fn two_renewals_of_one_token_make_one_successor_and_end_the_session_s_toke
         .renew_dashboard_token(&first.value, Some(addr(A)))
         .await;
     assert!(two.is_err());
-    assert!(who(&hub, &one.value).await.is_err());
-    assert_eq!(hub.events.count("dashboard.token_reused"), 1);
+    // Two tabs renewing together: one wins, and the winner's token lives.
+    who(&hub, &one.value).await.unwrap();
+    assert_eq!(hub.events.count("dashboard.token_reused"), 0);
+}
+
+#[tokio::test]
+async fn a_code_that_the_session_asked_for_is_no_use_of_the_session() {
+    let hub = hub().await;
+    hub.user("alice", ServerRole::Publisher).await;
+    let session = hub.sign_in("alice").await;
+    let before = hub
+        .store
+        .session_by_hash(&openseat_secrets::token_hash(&session.value))
+        .await
+        .unwrap()
+        .unwrap();
+    hub.clock.advance(10 * MINUTE);
+    code(&hub, &session.value, &secret(1)).await;
+    let after = hub
+        .store
+        .session_by_hash(&openseat_secrets::token_hash(&session.value))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.last_seen_at, before.last_seen_at);
+    assert_eq!(after.expires_at, before.expires_at);
 }
 
 #[tokio::test]
