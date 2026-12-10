@@ -2,32 +2,62 @@
 //! to it (design `dashboard.md`, §5, steps 3 to 6).
 //!
 //! The page states each change in the words the Hub wrote from what it
-//! stored when the review was prepared, with no script. The button asks for
-//! nothing more than the deliberate act: this strength is *Confirm* only
-//! (the stronger kind is D3a4). Pressing it uses the review (once, by the
-//! session that prepared it, in its five minutes) and makes the changes as
-//! the person, by their session (DB-5: nothing here makes the session or a
-//! token "recently signed in"). The page is the Hub's own and answers a
-//! `POST` only to a request from the Hub's own origin, as the other pages
-//! that change something do.
+//! stored when the review was prepared, with no script.
+//!
+//! A review of the first strength (*Confirm*) is agreed to by one button.
+//! A **strong** review (D3a4) asks for the proof of who the person is, for
+//! this review alone, and for the deliberate act of typing the name of the
+//! space (DB-26 (9)): the password again, or a sign-in again at a provider
+//! that asks again (DB-24); an account that can do neither is told the
+//! command that makes the change (W-9). The proof is checked **before** the
+//! review is used, so a wrong password burns nothing. Pressing the button
+//! uses the review (once, by the session that prepared it, in its five
+//! minutes) and makes the changes as the person, by their session (DB-5:
+//! nothing here makes the session or a token "recently signed in"). The
+//! page is the Hub's own and answers a `POST` only to a request from the
+//! Hub's own origin, as the other pages that change something do.
 
 use super::account::signed_in;
-use super::{Note, SIGNIN_PATH, escape, page_with_targets, redirect, status_of};
-use crate::api::Ctx;
+use super::{Note, SIGNIN_PATH, add_cookie, escape, page_with_targets, redirect, status_of};
 use crate::api::reviews::{self, failure, page_path, stored_of, visible, words};
+use crate::api::{Ctx, HostTransport};
 use crate::state::App;
-use axum::extract::{Path, State};
+use axum::extract::{Form, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use openseat_auth::Principal;
+use openseat_auth::proof::{FreshWay, ReviewProof};
 use openseat_store::model::Review;
 use openseat_store::repo::{ReviewRepo, SpaceRepo};
-use openseat_types::Error;
 use openseat_types::api::encode_segment;
+use openseat_types::api::reviews::Strength;
+use openseat_types::{Error, ErrorCode};
+use serde::Deserialize;
 use std::sync::Arc;
+use zeroize::Zeroize;
 
 /// The route of the page, for the router.
 pub const REVIEW_ROUTE: &str = "/auth/review/{id}";
+
+/// The route that starts the sign-in again at the provider, for a strong
+/// review.
+pub const PROVE_ROUTE: &str = "/auth/review/{id}/prove";
+
+/// What the page of a strong review sends.
+#[derive(Deserialize, Default)]
+pub struct DecideForm {
+    #[serde(default)]
+    password: String,
+    /// The name of the space, typed.
+    #[serde(default)]
+    confirm: String,
+}
+
+impl Drop for DecideForm {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
+}
 
 fn to_sign_in(id: &str) -> Response {
     redirect(
@@ -163,10 +193,30 @@ pub async fn show(
         Ok(html) => html,
         Err(e) => return plain(&app, &ctx, status_of(e.code), Note::Error(&e.message), ""),
     };
+    let strength = match stored_of(&row) {
+        Ok(stored) => reviews::strength_of(&stored),
+        Err(e) => return plain(&app, &ctx, status_of(e.code), Note::Error(&e.message), ""),
+    };
+    let asks = match strength {
+        Strength::Confirm => {
+            String::from("<button type=\"submit\">Make these changes</button></form>")
+        }
+        Strength::Strong => match strong_asks(&app, &p, &row).await {
+            Ok(html) => html,
+            Err(e) => {
+                return plain(
+                    &app,
+                    &ctx,
+                    status_of(e.code),
+                    Note::Error(&e.message),
+                    &back_link(&app, &row, "Back to the dashboard"),
+                );
+            }
+        },
+    };
     let body = format!(
         "{words}<p>Prepared {} from the address {}. It waits until {}.</p>\
-         <form method=\"post\" action=\"{}\">\
-         <button type=\"submit\">Make these changes</button></form>{}",
+         <form method=\"post\" action=\"{}\">{asks}{}",
         escape(&shown_time(row.created_at)),
         escape(&visible(&row.from_addr)),
         escape(&shown_time(row.expires_at)),
@@ -176,11 +226,114 @@ pub async fn show(
     plain(&app, &ctx, StatusCode::OK, Note::None, &body)
 }
 
-pub async fn decide(
+/// What a strong review asks of the person, as form fields and the button:
+/// the proof by the way the account has, and the name of the space.
+async fn strong_asks(app: &App, p: &Principal, row: &Review) -> Result<String, Error> {
+    let name_field = format!(
+        "<p>This is a strong change. To agree, type the name of the space, <strong>{}</strong>, \
+         here:</p><p><input name=\"confirm\" autocomplete=\"off\" required></p>",
+        escape(&visible(&row.space_name))
+    );
+    let button = "<button type=\"submit\">Make these changes</button></form>";
+    Ok(match app.auth.fresh_way(&p.user).await? {
+        FreshWay::Password => format!(
+            "<p>Type your password again:</p><p><input type=\"password\" name=\"password\" \
+             autocomplete=\"current-password\" required></p>{name_field}{button}"
+        ),
+        FreshWay::HostPassword(_) => format!(
+            "<p>Type the password of your host account again:</p><p><input type=\"password\" \
+             name=\"password\" autocomplete=\"current-password\" required></p>{name_field}{button}"
+        ),
+        FreshWay::Provider(_) => {
+            if app.auth.has_review_proof(p, &row.id).await {
+                format!(
+                    "<p>You signed in again at your provider for this change.</p>\
+                     {name_field}{button}"
+                )
+            } else {
+                // The proof is made at the provider, then the page is shown
+                // again with the name field.
+                format!(
+                    "</form><form method=\"post\" action=\"{}/prove\"><p>This is a strong \
+                     change: sign in again at your provider first. You come back to this page, \
+                     and can agree to it for five minutes after that.</p>\
+                     <button type=\"submit\">Sign in again at my provider</button></form><form>",
+                    escape(&page_path(&row.id))
+                )
+            }
+        }
+        FreshWay::Cannot => {
+            let e = openseat_auth::proof::cannot_prove_words();
+            format!("<p>{}</p></form><form>", escape(&e.message))
+        }
+    })
+}
+
+/// `POST /auth/review/{id}/prove`: sends the person to their provider to
+/// sign in again for this review.
+pub async fn prove(
     State(app): State<Arc<App>>,
     ctx: Ctx,
     headers: HeaderMap,
     Path(id): Path<String>,
+) -> Response {
+    if crate::dashboard::origin(&app.config).is_none() {
+        return gone(&app, &ctx);
+    }
+    let Some(p) = signed_in(&app, &ctx, &headers).await else {
+        return to_sign_in(&id);
+    };
+    let Some(session) = p.session else {
+        return to_sign_in(&id);
+    };
+    let row = match app.store.review(&id).await {
+        Ok(Some(row))
+            if row.session_id == session
+                && row.user_id == p.user.id
+                && row.used_at.is_none()
+                && row.expires_at > app.now() =>
+        {
+            row
+        }
+        Ok(_) => return gone(&app, &ctx),
+        Err(e) => {
+            let e = Error::from(e);
+            return plain(&app, &ctx, status_of(e.code), Note::Error(&e.message), "");
+        }
+    };
+    let start = match app
+        .auth
+        .begin_review_reauthentication(&p.user, &row.id, &page_path(&row.id), ctx.client)
+        .await
+    {
+        Ok(start) => start,
+        Err(e) => return plain(&app, &ctx, status_of(e.code), Note::Error(&e.message), ""),
+    };
+    let Some(cookie) = app.auth.cookies().start(&start, ctx.https) else {
+        let e = Error::new(
+            ErrorCode::RequestInvalid,
+            "This Hub was reached over plain HTTP, where it sets no cookies. Use its https \
+             address.",
+        );
+        return plain(&app, &ctx, status_of(e.code), Note::Error(&e.message), "");
+    };
+    let body = format!(
+        "<p>Sign in again at your provider; you come back to this review.</p>\
+         <a class=\"choice\" href=\"{}\">Continue to sign in again</a>",
+        escape(&start.redirect)
+    );
+    let mut response = plain(&app, &ctx, StatusCode::OK, Note::None, &body);
+    add_cookie(&mut response, Some(cookie));
+    response
+}
+
+pub async fn decide(
+    State(app): State<Arc<App>>,
+    ctx: Ctx,
+    headers: HeaderMap,
+    HostTransport(transport): HostTransport,
+    Path(id): Path<String>,
+    Form(form): Form<DecideForm>,
 ) -> Response {
     // With the dashboard off no review is confirmed (DB-26 (7)).
     if crate::dashboard::origin(&app.config).is_none() {
@@ -191,6 +344,12 @@ pub async fn decide(
     };
     let Some(session) = p.session else {
         return to_sign_in(&id);
+    };
+    // A strong review: the proof and the name come first, and a refusal
+    // leaves the review as it was, so that a mistyped password burns nothing.
+    let proof = match strong_proof(&app, &ctx, &p, &id, &form, transport).await {
+        Ok(proof) => proof,
+        Err(response) => return response,
     };
     let used = match app.store.use_review(&id, session, app.now()).await {
         Ok(used) => used,
@@ -217,7 +376,7 @@ pub async fn decide(
         };
         return plain(&app, &ctx, status, Note::Error(note), "");
     };
-    let result = make(&app, p, ctx.clone(), &row).await;
+    let result = make(&app, p, ctx.clone(), &row, proof.as_ref()).await;
     let outcome = match &result {
         Ok(()) => "done".to_owned(),
         Err(failed) => failed.outcome(),
@@ -255,6 +414,61 @@ async fn make(
     person: Principal,
     ctx: Ctx,
     row: &Review,
+    proof: Option<&ReviewProof>,
 ) -> Result<(), reviews::Failed> {
-    reviews::perform(app, person, ctx, row).await
+    reviews::perform(app, person, ctx, row, proof).await
+}
+
+/// For a strong review, the proof of the person and the name of the space as
+/// the form gave them; `None` for a review of the first strength. A review
+/// that is not the person's, or is gone, is for `decide` to say.
+async fn strong_proof(
+    app: &Arc<App>,
+    ctx: &Ctx,
+    p: &Principal,
+    id: &str,
+    form: &DecideForm,
+    transport: openseat_auth::pam::Transport,
+) -> Result<Option<ReviewProof>, Response> {
+    let refuse = |e: Error| {
+        plain(
+            app,
+            ctx,
+            status_of(e.code),
+            Note::Error(&e.message),
+            &format!(
+                "<p><a class=\"choice\" href=\"{}\">Back to the review</a></p>",
+                escape(&page_path(id))
+            ),
+        )
+    };
+    let Ok(Some(row)) = app.store.review(id).await else {
+        return Ok(None);
+    };
+    if Some(row.session_id) != p.session || row.used_at.is_some() {
+        return Ok(None);
+    }
+    let strength = match stored_of(&row) {
+        Ok(stored) => reviews::strength_of(&stored),
+        Err(e) => return Err(refuse(e)),
+    };
+    if strength == Strength::Confirm {
+        return Ok(None);
+    }
+    // The deliberate act: the name of the space, as it is, typed.
+    if form.confirm.trim() != row.space_name {
+        return Err(refuse(Error::new(
+            ErrorCode::RequestInvalid,
+            "The name typed is not the name of the space. Type it as the page shows it.",
+        )));
+    }
+    let password = (!form.password.is_empty()).then_some(form.password.as_str());
+    match app
+        .auth
+        .prove_for_review(p, id, password, ctx.client, transport)
+        .await
+    {
+        Ok(proof) => Ok(Some(proof)),
+        Err(e) => Err(refuse(e)),
+    }
 }

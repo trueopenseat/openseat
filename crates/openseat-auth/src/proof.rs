@@ -17,6 +17,25 @@ use openseat_types::id::{SessionId, UserId};
 use openseat_types::{Error, ErrorCode, Result};
 use std::net::IpAddr;
 
+/// The value that [`Auth::prove_for_review`] alone makes: the person has
+/// proved who they are for one review. It is spent by
+/// [`Principal::with_review_proof`] while that review is performed. It is
+/// not stored and changes no session or token (DB-5).
+#[derive(Debug)]
+pub struct ReviewProof(());
+
+impl Principal {
+    /// A copy of this principal for the one performance of a strong review:
+    /// its sign-in counts as recent for the handlers that ask for a recent
+    /// sign-in. Nothing is written: the session and the tokens keep their
+    /// own "signed in at" (DB-5).
+    pub fn with_review_proof(&self, _proof: &ReviewProof, now: Millis) -> Principal {
+        let mut copy = self.clone();
+        copy.signed_in_at = Some(now);
+        copy
+    }
+}
+
 /// What `device` of a [`crate::flow::Reauthentication`] begins with when
 /// the sign-in again is for a review, which follows it (D3a4).
 pub const REVIEW_PREFIX: &str = "review:";
@@ -282,7 +301,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         password: Option<&str>,
         client_addr: IpAddr,
         transport: Transport,
-    ) -> Result<()> {
+    ) -> Result<ReviewProof> {
         let Some(session) = actor.session else {
             return Err(Error::new(
                 ErrorCode::AuthForbidden,
@@ -336,7 +355,23 @@ impl<S: Store + Clone + 'static> Auth<S> {
             }
             FreshWay::Cannot => return Err(cannot_prove_words()),
         }
-        Ok(())
+        Ok(ReviewProof(()))
+    }
+
+    /// Whether the actor's user signed in again at the provider for this
+    /// review in the last five minutes, in this session.
+    pub async fn has_review_proof(&self, actor: &Principal, review_id: &str) -> bool {
+        let Some(session) = actor.session else {
+            return false;
+        };
+        let now = self.now();
+        matches!(
+            self.inner
+                .store
+                .review_proof(review_id, session, actor.user.id)
+                .await,
+            Ok(Some(at)) if at <= now + crate::MINUTE && now - at <= FRESH_PROOF
+        )
     }
 
     /// Ends every session of the actor's user but the one the request came

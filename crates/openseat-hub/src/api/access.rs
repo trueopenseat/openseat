@@ -28,7 +28,7 @@ fn role_in(role: SpaceRole) -> StoredRole {
     }
 }
 
-async fn access_out(
+pub(super) async fn access_out(
     app: &App,
     space: &model::Space,
     rules: Vec<model::AccessRule>,

@@ -693,9 +693,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .auth_time
             .map(|seconds| seconds.saturating_mul(SECOND).min(now));
         let Some(user) = signed_in.filter(|u| !u.disabled) else {
-            return Err(refused(
-                "You are not signed in. Sign in and try again.",
-            ));
+            return Err(refused("You are not signed in. Sign in and try again."));
         };
         let linked = self.linked_account(provider, identity).await?;
         if user.id.to_string() != reauth.user || linked.map(|u| u.id) != Some(user.id) {

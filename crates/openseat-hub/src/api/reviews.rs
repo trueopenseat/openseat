@@ -21,17 +21,24 @@ use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_auth::Principal;
+use openseat_auth::proof::{FreshWay, ReviewProof, cannot_prove_words};
 use openseat_store::model::Review as Row;
-use openseat_store::repo::{AccessRepo, ReviewRepo, SpaceRepo};
+use openseat_store::repo::{AccessRepo, IntegrationRepo, ReviewRepo, SpaceRepo};
+use openseat_types::api::PrincipalKind;
 use openseat_types::api::Timestamp;
+use openseat_types::api::access::AccessRule;
+use openseat_types::api::access::PutAccess;
+use openseat_types::api::addresses::{AddAddress, AddressKind};
+use openseat_types::api::hub_socket::{Approve, Attach, AttachedAs};
 use openseat_types::api::reviews::{
     MAX_CHANGES, MAX_WAITING, PrepareReview, REVIEW_SECS, Review, ReviewChange, ReviewState,
-    is_simple_return,
+    Strength, is_simple_return,
 };
 use openseat_types::api::secrets::{DeleteSecretQuery, PutSecret};
 use openseat_types::api::spaces::UpdateSpace;
 use openseat_types::api::tokens::Needed;
 use openseat_types::id::SpaceName;
+use openseat_types::project::Visibility;
 use openseat_types::settings::SpaceSettings;
 use openseat_types::{Error, ErrorCode};
 use serde::{Deserialize, Serialize};
@@ -56,7 +63,42 @@ pub enum Stored {
         unset: Vec<String>,
         /// Each setting that changes, from what the space held.
         shown: Vec<Shown>,
+        /// The space's access to its own state, switched in the same
+        /// update (strong); the value it has now is `self_access_was`.
+        #[serde(default)]
+        self_access: Option<bool>,
+        #[serde(default)]
+        self_access_was: bool,
     },
+    /// The space's access: who may open it, and the whole rule list, made
+    /// on the revision the review noted. `shown` is what changes.
+    Access {
+        visibility: Visibility,
+        rules: Vec<AccessRule>,
+        shown: Vec<String>,
+    },
+    AddressAdd {
+        value: String,
+        domain: bool,
+    },
+    AddressRemove {
+        value: String,
+    },
+    AddressPrimary {
+        value: String,
+    },
+    IntegrationAttach {
+        integration: String,
+        attached_as: AttachedAs,
+        state: Option<String>,
+    },
+    IntegrationDetach {
+        integration: String,
+    },
+    OwnerApprove {
+        state: String,
+    },
+    DeleteSpace,
     SecretSet {
         name: String,
         sealed: String,
@@ -116,10 +158,14 @@ fn review_required(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::AuthReviewRequired, message)
 }
 
-/// The keys of settings of the first strength: nothing in them gives lasting
-/// access, runs code of someone's choosing, or reaches beyond the Hub.
-fn is_confirm_key(key: &str) -> bool {
-    key.starts_with("capacity.")
+/// How strong the review of a setting is (design §5): the first strength
+/// for what gives no lasting access, runs no code of someone's choosing and
+/// reaches nothing beyond the Hub; the strong kind for the launch command,
+/// its environment, the network, the identity the space is given and what
+/// it passes on. Every other key is refused, by name: a schedule has its own
+/// route, and a variant's settings have no words.
+pub fn key_strength(key: &str) -> Result<Strength, Error> {
+    if key.starts_with("capacity.")
         || key.starts_with("retention.")
         || matches!(
             key,
@@ -133,6 +179,26 @@ fn is_confirm_key(key: &str) -> bool {
                 | "job.concurrency"
                 | "job.retries"
         )
+    {
+        return Ok(Strength::Confirm);
+    }
+    if key.starts_with("launch.env.")
+        || matches!(
+            key,
+            "launch.command"
+                | "resources.network"
+                | "session.identity"
+                | "session.pass_authorization"
+                | "compat.connect_identity"
+        )
+    {
+        return Ok(Strength::Strong);
+    }
+    Err(review_required(format!(
+        "The Hub has no review for a change of `{}`; make it with the `openseat` client or on \
+         the Hub's own pages.",
+        visible(key)
+    )))
 }
 
 fn flatten(prefix: &str, value: &serde_json::Value, out: &mut BTreeMap<String, serde_json::Value>) {
@@ -193,13 +259,7 @@ fn settings_diff(current: &SpaceSettings, update: &UpdateSpace) -> Result<Vec<Di
         if (is_unset(old) && is_unset(new)) || old == new {
             continue;
         }
-        if !is_confirm_key(key) {
-            return Err(review_required(format!(
-                "The Hub has no review for a change of `{}`; make it with the `openseat` client \
-                 or on the Hub's own pages.",
-                visible(key)
-            )));
-        }
+        key_strength(key)?;
         changes.push(Diff {
             key: key.clone(),
             old: old.cloned(),
@@ -284,6 +344,8 @@ fn settings_stored(current: &SpaceSettings, updates: &[UpdateSpace]) -> Result<S
     Ok(Stored::Settings {
         settings: update.settings,
         unset: update.unset,
+        self_access: None,
+        self_access_was: false,
         shown: diffs
             .iter()
             .map(|d| Shown {
@@ -295,14 +357,17 @@ fn settings_stored(current: &SpaceSettings, updates: &[UpdateSpace]) -> Result<S
     })
 }
 
-fn refuse_twice<'a>(named: &mut Vec<&'a str>, name: &'a str) -> Result<(), Error> {
-    if named.contains(&name) {
+/// A thing of one kind (`secret`, `address`, `integration`) is named once in
+/// a review (DB-26 (4)).
+fn refuse_twice(named: &mut Vec<String>, what: &str, name: &str) -> Result<(), Error> {
+    let key = format!("{what} {name}");
+    if named.contains(&key) {
         return Err(bad(format!(
-            "two changes of this review name the secret `{}`; a review changes a secret once",
+            "two changes of this review name the {what} `{}`; a review changes a {what} once",
             visible(name)
         )));
     }
-    named.push(name);
+    named.push(key);
     Ok(())
 }
 
@@ -321,6 +386,113 @@ fn check_secret_name(name: &str) -> Result<(), Error> {
             "a secret's name is letters, digits and underscores, and does not begin with a digit",
         ))
     }
+}
+
+/// The strength of a review: the strongest of its changes.
+pub fn strength_of(stored: &[Stored]) -> Strength {
+    stored
+        .iter()
+        .map(|change| match change {
+            Stored::Settings {
+                shown, self_access, ..
+            } => {
+                if self_access.is_some()
+                    || shown
+                        .iter()
+                        .any(|s| key_strength(&s.key) != Ok(Strength::Confirm))
+                {
+                    Strength::Strong
+                } else {
+                    Strength::Confirm
+                }
+            }
+            Stored::SecretSet { .. } | Stored::SecretDelete { .. } => Strength::Confirm,
+            _ => Strength::Strong,
+        })
+        .max()
+        .unwrap_or(Strength::Confirm)
+}
+
+fn role_text(rule: &AccessRule) -> String {
+    format!(
+        "{} {} as {}",
+        match rule.principal_kind {
+            PrincipalKind::User => "the user",
+            PrincipalKind::Group => "the group",
+        },
+        visible(&rule.principal),
+        serde_json::to_value(rule.role)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default()
+    )
+}
+
+fn visibility_text(visibility: Visibility) -> String {
+    serde_json::to_value(visibility)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// The access change as words, from the access the space has: what the
+/// review shows is what it makes (DB-26 (1)).
+async fn access_stored(
+    app: &App,
+    space: &openseat_store::model::Space,
+    rules: Vec<openseat_store::model::AccessRule>,
+    visibility: Visibility,
+    target: &[AccessRule],
+) -> Result<Stored, super::ApiError> {
+    let current = super::access::access_out(app, space, rules).await?;
+    for (i, rule) in target.iter().enumerate() {
+        if target[..i].iter().any(|seen| {
+            seen.principal_kind == rule.principal_kind && seen.principal == rule.principal
+        }) {
+            return Err(bad(format!(
+                "two rules of this review name {}; a principal has one rule",
+                visible(&rule.principal)
+            ))
+            .into());
+        }
+    }
+    let mut shown = Vec::new();
+    if current.visibility != visibility {
+        shown.push(format!(
+            "The space is opened to {} instead of {}.",
+            visibility_text(visibility),
+            visibility_text(current.visibility)
+        ));
+    }
+    for rule in target {
+        let was = current
+            .rules
+            .iter()
+            .find(|r| r.principal_kind == rule.principal_kind && r.principal == rule.principal);
+        match was {
+            None => shown.push(format!("{} is given the role.", role_text(rule))),
+            Some(was) if was.role != rule.role => {
+                shown.push(format!("{} replaces the role it had.", role_text(rule)));
+            }
+            Some(_) => {}
+        }
+    }
+    for was in &current.rules {
+        if !target
+            .iter()
+            .any(|r| r.principal_kind == was.principal_kind && r.principal == was.principal)
+        {
+            shown.push(format!("{} loses its role.", role_text(was)));
+        }
+    }
+    if shown.is_empty() {
+        return Err(bad("the access in this change is the access the space has").into());
+    }
+    Ok(Stored::Access {
+        visibility,
+        rules: target.to_vec(),
+        shown,
+    })
 }
 
 fn state_of(row: &Row, now: i64) -> ReviewState {
@@ -362,6 +534,7 @@ pub fn to_api(row: &Row, now: i64) -> Result<Review, Error> {
         error: failure(row).map(|(code, _, _)| code),
         changes_made: failure(row).and_then(|(_, made, _)| made),
         changes_total: failure(row).and_then(|(_, _, total)| total),
+        strength: strength_of(&stored_of(row)?),
     })
 }
 
@@ -387,16 +560,42 @@ pub async fn create(
              and `-._~/`, with no `..` and no `//`",
         ));
     }
+    // The changes of the owner alone (access, addresses, the owner's
+    // approval, deletion) need the owner; the rest, a collaborator.
+    let owner_only = body.changes.iter().any(|c| {
+        matches!(
+            c,
+            ReviewChange::Access { .. }
+                | ReviewChange::SelfAccess { .. }
+                | ReviewChange::AddressAdd { .. }
+                | ReviewChange::AddressRemove { .. }
+                | ReviewChange::AddressPrimary { .. }
+                | ReviewChange::OwnerApprove { .. }
+                | ReviewChange::DeleteSpace {}
+        )
+    });
     // The person could make each change.
     let granted = space_for(
         &app,
         &caller.p,
         body.space.as_str(),
-        Role::Collaborator,
+        if owner_only {
+            Role::Owner
+        } else {
+            Role::Collaborator
+        },
         Needed::Deploy,
     )
     .await?;
     let space = granted.space;
+    if body
+        .changes
+        .iter()
+        .any(|c| matches!(c, ReviewChange::DeleteSpace {}))
+        && body.changes.len() != 1
+    {
+        return Err(bad("the deletion of a space is the only change of its review").into());
+    }
     let id = app.auth.new_review_id()?;
     let existing: Vec<String> = app
         .store
@@ -406,10 +605,16 @@ pub async fn create(
         .map(|s| s.name)
         .collect();
     // The settings of all the changes are one change, shown first and made
-    // first, as one update (DB-26 (2)); a secret is named once (DB-26 (4)).
+    // first, as one update (DB-26 (2)); a thing is named once (DB-26 (4)).
     let mut updates = Vec::new();
+    let mut self_access: Option<bool> = None;
+    let mut access: Option<Stored> = None;
+    let mut addresses = Vec::new();
+    let mut integrations = Vec::new();
+    let mut approvals = Vec::new();
     let mut secrets = Vec::new();
-    let mut named: Vec<&str> = Vec::new();
+    let mut delete = false;
+    let mut named: Vec<String> = Vec::new();
     for change in &body.changes {
         match change {
             ReviewChange::Settings { settings, unset } => updates.push(UpdateSpace {
@@ -417,9 +622,69 @@ pub async fn create(
                 unset: unset.clone(),
                 ..UpdateSpace::default()
             }),
+            ReviewChange::SelfAccess { enabled } => {
+                if self_access.replace(*enabled).is_some() {
+                    return Err(bad(
+                        "two changes of this review switch the space's access to its own state",
+                    )
+                    .into());
+                }
+            }
+            ReviewChange::Access { visibility, rules } => {
+                if access.is_some() {
+                    return Err(bad("a review changes the access of a space once").into());
+                }
+                access = Some(
+                    access_stored(&app, &space, granted.rules.clone(), *visibility, rules).await?,
+                );
+            }
+            ReviewChange::AddressAdd { value, domain } => {
+                refuse_twice(&mut named, "address", value)?;
+                addresses.push(Stored::AddressAdd {
+                    value: value.clone(),
+                    domain: *domain,
+                });
+            }
+            ReviewChange::AddressRemove { value } => {
+                refuse_twice(&mut named, "address", value)?;
+                addresses.push(Stored::AddressRemove {
+                    value: value.clone(),
+                });
+            }
+            ReviewChange::AddressPrimary { value } => {
+                refuse_twice(&mut named, "address", value)?;
+                addresses.push(Stored::AddressPrimary {
+                    value: value.clone(),
+                });
+            }
+            ReviewChange::IntegrationAttach {
+                integration,
+                attached_as,
+                state,
+            } => {
+                refuse_twice(&mut named, "integration", integration)?;
+                integrations.push(Stored::IntegrationAttach {
+                    integration: integration.clone(),
+                    attached_as: *attached_as,
+                    state: state.clone(),
+                });
+            }
+            ReviewChange::IntegrationDetach { integration } => {
+                refuse_twice(&mut named, "integration", integration)?;
+                integrations.push(Stored::IntegrationDetach {
+                    integration: integration.clone(),
+                });
+            }
+            ReviewChange::OwnerApprove { state } => {
+                refuse_twice(&mut named, "approval", "of the owner")?;
+                approvals.push(Stored::OwnerApprove {
+                    state: state.clone(),
+                });
+            }
+            ReviewChange::DeleteSpace {} => delete = true,
             ReviewChange::SecretSet { name, value, force } => {
                 check_secret_name(name)?;
-                refuse_twice(&mut named, name)?;
+                refuse_twice(&mut named, "secret", name)?;
                 app.refuse_unprotected(Some(&space), Asked::Secret)?;
                 secrets.push(Stored::SecretSet {
                     name: name.clone(),
@@ -430,7 +695,7 @@ pub async fn create(
             }
             ReviewChange::SecretDelete { name, force } => {
                 check_secret_name(name)?;
-                refuse_twice(&mut named, name)?;
+                refuse_twice(&mut named, "secret", name)?;
                 secrets.push(Stored::SecretDelete {
                     name: name.clone(),
                     force: *force,
@@ -439,11 +704,56 @@ pub async fn create(
             }
         }
     }
+    // The settings and the access of a space each go with the revision the
+    // review noted: they are not made by one review together.
+    if access.is_some() && (!updates.is_empty() || self_access.is_some()) {
+        return Err(bad(
+            "the access of a space and its settings are two reviews: each is made on the \
+             revision the space had when the review was prepared",
+        )
+        .into());
+    }
     let mut stored = Vec::new();
     if !updates.is_empty() {
-        stored.push(settings_stored(&space.settings, &updates)?);
+        let mut one = settings_stored(&space.settings, &updates)?;
+        if let (
+            Stored::Settings {
+                self_access: slot,
+                self_access_was,
+                ..
+            },
+            Some(on),
+        ) = (&mut one, self_access)
+        {
+            *slot = Some(on);
+            *self_access_was = app.store.space_hub(space.id).await?.self_access;
+        }
+        stored.push(one);
+    } else if let Some(on) = self_access {
+        stored.push(Stored::Settings {
+            settings: None,
+            unset: Vec::new(),
+            shown: Vec::new(),
+            self_access: Some(on),
+            self_access_was: app.store.space_hub(space.id).await?.self_access,
+        });
     }
+    stored.extend(access);
+    stored.extend(addresses);
+    stored.extend(integrations);
+    stored.extend(approvals);
     stored.extend(secrets);
+    if delete {
+        stored.push(Stored::DeleteSpace);
+    }
+    // A strong review is agreed to with a proof: an account that cannot
+    // give one is told so now, with the command that makes the change
+    // (W-9), not after the person has read the review.
+    if strength_of(&stored) == Strength::Strong
+        && matches!(app.auth.fresh_way(&caller.p.user).await?, FreshWay::Cannot)
+    {
+        return Err(cannot_prove_words().into());
+    }
     let now = app.now();
     let row = Row {
         id,
@@ -522,14 +832,77 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
     let mut lines = Vec::new();
     for change in stored {
         match change {
-            Stored::Settings { shown, .. } => {
+            Stored::Settings {
+                shown,
+                self_access,
+                self_access_was,
+                ..
+            } => {
                 for s in shown {
                     lines.push(format!(
                         "The setting {} changes from {} to {}.",
                         s.key, s.old, s.new
                     ));
                 }
+                if let Some(on) = self_access {
+                    let word = |on: &bool| if *on { "on" } else { "off" };
+                    lines.push(format!(
+                        "The space's access to its own state over its Hub socket is switched {} \
+                         (it is {} now).",
+                        word(on),
+                        word(self_access_was)
+                    ));
+                }
             }
+            Stored::Access { shown, .. } => lines.extend(shown.iter().cloned()),
+            Stored::AddressAdd { value, domain } => lines.push(format!(
+                "{} {} is added to the space.",
+                if *domain {
+                    "The custom domain"
+                } else {
+                    "The alias"
+                },
+                visible(value)
+            )),
+            Stored::AddressRemove { value } => lines.push(format!(
+                "The address {} is taken off the space.",
+                visible(value)
+            )),
+            Stored::AddressPrimary { value } => lines.push(format!(
+                "The address {} becomes the one that names the space.",
+                visible(value)
+            )),
+            Stored::IntegrationAttach {
+                integration,
+                attached_as,
+                state,
+            } => lines.push(format!(
+                "The integration {} is attached to the space {}{}.",
+                visible(integration),
+                match attached_as {
+                    AttachedAs::Viewer => "for its viewers: each viewer connects their own account",
+                    AttachedAs::Service => "as a service: the space acts with its own account",
+                    AttachedAs::Owner => "for its owner: the space acts as its owner",
+                },
+                match state {
+                    Some(state) => format!(", with the state {}", visible(state)),
+                    None => String::new(),
+                }
+            )),
+            Stored::IntegrationDetach { integration } => lines.push(format!(
+                "The integration {} is detached from the space.",
+                visible(integration)
+            )),
+            Stored::OwnerApprove { state } => lines.push(format!(
+                "The owner approves the state {} of the integrations that the space's jobs use \
+                 their token for.",
+                visible(state)
+            )),
+            Stored::DeleteSpace => lines.push(
+                "The space is deleted, with its versions, its secrets, its data and its \
+                 addresses. It cannot be brought back."
+                    .to_owned(),
+            ),
             Stored::SecretSet {
                 name,
                 force,
@@ -626,7 +999,13 @@ impl Failed {
 ///    the space;
 /// 3. then each secret, in order, by the handler of its ordinary route; the
 ///    first refusal ends the review, and the answer says what was made.
-pub async fn perform(app: &Arc<App>, person: Principal, ctx: Ctx, row: &Row) -> Result<(), Failed> {
+pub async fn perform(
+    app: &Arc<App>,
+    person: Principal,
+    ctx: Ctx,
+    row: &Row,
+    proof: Option<&ReviewProof>,
+) -> Result<(), Failed> {
     let stored = stored_of(row).map_err(|error| Failed {
         error,
         made: Vec::new(),
@@ -636,6 +1015,24 @@ pub async fn perform(app: &Arc<App>, person: Principal, ctx: Ctx, row: &Row) -> 
         .iter()
         .map(|change| words(std::slice::from_ref(change)).join(" "))
         .collect();
+    // A strong review is made only with a proof, for this review: its
+    // handlers ask for a sign-in in person that the review stands for, and
+    // nothing is written to the session or the token (DB-5).
+    let strong = strength_of(&stored) == Strength::Strong;
+    let person = match (strong, proof) {
+        (false, _) => person,
+        (true, Some(proof)) => person.with_review_proof(proof, app.now()),
+        (true, None) => {
+            return Err(Failed {
+                error: Error::new(
+                    ErrorCode::AuthRecentSigninRequired,
+                    "this review needs the proof of who you are, which was not given",
+                ),
+                made: Vec::new(),
+                left: lines,
+            });
+        }
+    };
     let stopped = |error: Error, made: usize| Failed {
         error,
         made: lines[..made].to_vec(),
@@ -675,7 +1072,7 @@ pub async fn perform(app: &Arc<App>, person: Principal, ctx: Ctx, row: &Row) -> 
         let moved = match change {
             Stored::SecretSet { name, replaces, .. } => names.contains(name) != *replaces,
             Stored::SecretDelete { name, exists, .. } => names.contains(name) != *exists,
-            Stored::Settings { .. } => false,
+            _ => false,
         };
         if moved {
             return Err(stopped(
@@ -687,11 +1084,22 @@ pub async fn perform(app: &Arc<App>, person: Principal, ctx: Ctx, row: &Row) -> 
             ));
         }
     }
+    // A strong review is made on the space as it was shown: the access, the
+    // addresses and the integrations it names are those of that revision.
+    if strong && space.revision != row.space_revision {
+        return Err(stopped(
+            changed(&format!("The space {}", visible(&row.space_name))),
+            0,
+        ));
+    }
     for (made, change) in stored.into_iter().enumerate() {
         let caller = || Caller::of_person(person.clone(), ctx.clone());
         let done = match change {
             Stored::Settings {
-                settings, unset, ..
+                settings,
+                unset,
+                self_access,
+                ..
             } => super::spaces::update(
                 State(app.clone()),
                 caller(),
@@ -700,6 +1108,7 @@ pub async fn perform(app: &Arc<App>, person: Principal, ctx: Ctx, row: &Row) -> 
                 Json(UpdateSpace {
                     settings,
                     unset,
+                    self_access,
                     ..UpdateSpace::default()
                 }),
             )
@@ -712,6 +1121,81 @@ pub async fn perform(app: &Arc<App>, person: Principal, ctx: Ctx, row: &Row) -> 
                     error
                 }
             }),
+            Stored::Access {
+                visibility, rules, ..
+            } => super::access::put(
+                State(app.clone()),
+                caller(),
+                Path(row.space_name.clone()),
+                IfMatch(row.space_revision),
+                Json(PutAccess { visibility, rules }),
+            )
+            .await
+            .map_err(|error| {
+                let error = error_of(error);
+                if error.code == ErrorCode::ConflictRevision {
+                    changed(&format!("The space {}", visible(&row.space_name)))
+                } else {
+                    error
+                }
+            }),
+            Stored::AddressAdd { value, domain } => super::addresses::add(
+                State(app.clone()),
+                caller(),
+                Path(row.space_name.clone()),
+                Json(AddAddress {
+                    value,
+                    kind: domain.then_some(AddressKind::Domain),
+                }),
+            )
+            .await
+            .map_err(error_of),
+            Stored::AddressRemove { value } => super::addresses::remove(
+                State(app.clone()),
+                caller(),
+                Path((row.space_name.clone(), value)),
+            )
+            .await
+            .map_err(error_of),
+            Stored::AddressPrimary { value } => super::addresses::set_primary(
+                State(app.clone()),
+                caller(),
+                Path((row.space_name.clone(), value)),
+            )
+            .await
+            .map_err(error_of),
+            Stored::IntegrationAttach {
+                integration,
+                attached_as,
+                state,
+            } => super::attachments::attach(
+                State(app.clone()),
+                caller(),
+                Path((row.space_name.clone(), integration)),
+                Json(Attach { attached_as, state }),
+            )
+            .await
+            .map_err(error_of),
+            Stored::IntegrationDetach { integration } => super::attachments::detach(
+                State(app.clone()),
+                caller(),
+                Path((row.space_name.clone(), integration)),
+            )
+            .await
+            .map_err(error_of),
+            Stored::OwnerApprove { state } => super::attachments::approve(
+                State(app.clone()),
+                caller(),
+                Path(row.space_name.clone()),
+                Json(Approve { state }),
+            )
+            .await
+            .map_err(error_of),
+            Stored::DeleteSpace => {
+                super::spaces::delete(State(app.clone()), caller(), Path(row.space_name.clone()))
+                    .await
+                    .map_err(error_of)
+            }
             Stored::SecretSet {
                 name: secret,
                 sealed,
@@ -763,84 +1247,435 @@ pub async fn perform(app: &Arc<App>, person: Principal, ctx: Ctx, row: &Row) -> 
 mod tests {
     use super::*;
     use crate::api::dashboard_table::{Rule, table};
-    use openseat_types::api::{secrets as t_secrets, spaces as t_spaces};
 
-    /// The routes whose changes a review can make, by what `perform` calls.
-    const REVIEWED: [(&str, &str); 3] = [
-        ("PATCH", "/api/v1/spaces/{name}"),
-        ("PUT", "/api/v1/spaces/{name}/secrets/{secret}"),
-        ("DELETE", "/api/v1/spaces/{name}/secrets/{secret}"),
+    /// What a review does with the change a refused route makes.
+    enum Words {
+        /// A review of this strength, made of these kinds of `ReviewChange`.
+        Of(Strength, &'static [&'static str]),
+        /// No words: the route has none, and the reason says why.
+        None(&'static str),
+    }
+
+    /// The name of a kind of change, matched without a wildcard so that a
+    /// kind added to `ReviewChange` stops this test compiling until the
+    /// table below says which route it is for.
+    fn kind(change: &ReviewChange) -> &'static str {
+        match change {
+            ReviewChange::Settings { .. } => "settings",
+            ReviewChange::SecretSet { .. } => "secret_set",
+            ReviewChange::SecretDelete { .. } => "secret_delete",
+            ReviewChange::Access { .. } => "access",
+            ReviewChange::SelfAccess { .. } => "self_access",
+            ReviewChange::AddressAdd { .. } => "address_add",
+            ReviewChange::AddressRemove { .. } => "address_remove",
+            ReviewChange::AddressPrimary { .. } => "address_primary",
+            ReviewChange::IntegrationAttach { .. } => "integration_attach",
+            ReviewChange::IntegrationDetach { .. } => "integration_detach",
+            ReviewChange::OwnerApprove { .. } => "owner_approve",
+            ReviewChange::DeleteSpace {} => "delete_space",
+        }
+    }
+
+    const ALL_KINDS: [&str; 12] = [
+        "settings",
+        "secret_set",
+        "secret_delete",
+        "access",
+        "self_access",
+        "address_add",
+        "address_remove",
+        "address_primary",
+        "integration_attach",
+        "integration_detach",
+        "owner_approve",
+        "delete_space",
     ];
 
-    #[test]
-    fn a_review_reaches_three_routes_and_the_token_still_may_not_use_them() {
-        assert_eq!(
-            [
-                (t_spaces::UPDATE.method.as_str(), t_spaces::UPDATE.path),
-                (t_secrets::PUT.method.as_str(), t_secrets::PUT.path),
-                (t_secrets::DELETE.method.as_str(), t_secrets::DELETE.path),
-            ],
-            REVIEWED
-        );
-        // Each is refused to the token itself.
-        for (method, path) in REVIEWED {
-            let row = table()
-                .iter()
-                .find(|e| e.route.method.as_str() == method && e.route.path == path)
-                .expect("a row");
-            assert_eq!(row.rule, Rule::Refuse, "{method} {path}");
-        }
-        // Every other refused route stays without a review: the kinds of
-        // change a review holds are these three, and `ReviewChange` has no
-        // fourth (a match that names them all stops compiling if it does).
-        let kinds = |c: &ReviewChange| match c {
-            ReviewChange::Settings { .. } => 0,
-            ReviewChange::SecretSet { .. } => 1,
-            ReviewChange::SecretDelete { .. } => 2,
-        };
-        assert_eq!(
-            kinds(&ReviewChange::SecretDelete {
-                name: String::new(),
-                force: false
-            }),
-            2
-        );
-        // The batch of secrets is not reviewed (it is one change of many
-        // in the API; a review holds up to twenty).
-        let batch = table()
-            .iter()
-            .find(|e| {
-                e.route.path == t_secrets::BATCH.path && e.route.method == t_secrets::BATCH.method
-            })
-            .expect("a row");
-        assert_eq!(batch.rule, Rule::Refuse);
+    /// Every route the dashboard's token may not use, as the table of
+    /// `dashboard_table` names it, with what a review has for it: words and
+    /// a strength, or the refusal and why (D3a4: "every key and change of
+    /// the API has words and a strength, or is refused by name").
+    fn changes() -> Vec<(&'static str, Words)> {
+        use Strength::{Confirm, Strong};
+        let none = |why| Words::None(why);
+        vec![
+            (
+                "t_spaces::CREATE",
+                none("a space is made with `openseat deploy` or the CLI; it uploads code"),
+            ),
+            ("t_spaces::UPDATE", Words::Of(Confirm, &["settings"])),
+            ("t_spaces::DELETE", Words::Of(Strong, &["delete_space"])),
+            (
+                "t_bundles::UPLOAD",
+                none("code that runs is uploaded with the client"),
+            ),
+            (
+                "t_deployments::CREATE",
+                none("a deployment runs code of someone's choosing"),
+            ),
+            (
+                "t_versions::ACTIVATE",
+                none("a version is activated with the client"),
+            ),
+            (
+                "t_schedules::PUT",
+                none("a schedule has its own route and no words yet"),
+            ),
+            (
+                "t_schedules::DELETE",
+                none("a schedule has its own route and no words yet"),
+            ),
+            (
+                "t_instances::RESTART",
+                none("a restart is not a change of the space's data"),
+            ),
+            ("t_access::PUT", Words::Of(Strong, &["access"])),
+            ("t_addresses::ADD", Words::Of(Strong, &["address_add"])),
+            (
+                "t_addresses::REMOVE",
+                Words::Of(Strong, &["address_remove"]),
+            ),
+            (
+                "t_addresses::SET_PRIMARY",
+                Words::Of(Strong, &["address_primary"]),
+            ),
+            (
+                "t_sources::PUT",
+                none("a Git source is set with the client"),
+            ),
+            (
+                "t_sources::DELETE",
+                none("a Git source is set with the client"),
+            ),
+            (
+                "t_sources::UNFOLLOW",
+                none("a Git source is set with the client"),
+            ),
+            ("t_secrets::PUT", Words::Of(Confirm, &["secret_set"])),
+            ("t_secrets::DELETE", Words::Of(Confirm, &["secret_delete"])),
+            (
+                "t_secrets::BATCH",
+                none("a review holds up to twenty single changes instead"),
+            ),
+            (
+                "t_foreign::UPLOAD",
+                none("code that runs is uploaded with the client"),
+            ),
+            (
+                "t_types::DETECT",
+                none("an administrator's change of the Hub"),
+            ),
+            (
+                "t_types::CHECK",
+                none("an administrator's change of the Hub"),
+            ),
+            (
+                "t_types::RELOAD",
+                none("an administrator's change of the Hub"),
+            ),
+            (
+                "t_users::CREATE",
+                none("users, groups and roles are the administrator's, with the client"),
+            ),
+            (
+                "t_users::UPDATE",
+                none("users, groups and roles are the administrator's, with the client"),
+            ),
+            (
+                "t_users::DELETE",
+                none("users, groups and roles are the administrator's, with the client"),
+            ),
+            (
+                "t_identities::CREATE",
+                none("users, groups and roles are the administrator's, with the client"),
+            ),
+            (
+                "t_identities::DELETE",
+                none("users, groups and roles are the administrator's, with the client"),
+            ),
+            (
+                "t_groups::CREATE",
+                none("users, groups and roles are the administrator's, with the client"),
+            ),
+            (
+                "t_groups::PUT",
+                none("users, groups and roles are the administrator's, with the client"),
+            ),
+            (
+                "t_groups::DELETE",
+                none("users, groups and roles are the administrator's, with the client"),
+            ),
+            (
+                "t_tokens::CREATE",
+                none("a token is made on the Hub's token page"),
+            ),
+            (
+                "t_tokens::DELETE",
+                none("a token is deleted on the Hub's token page"),
+            ),
+            (
+                "t_integrations::CREATE",
+                none("an integration is the administrator's, with the client"),
+            ),
+            (
+                "t_integrations::UPDATE",
+                none("an integration is the administrator's, with the client"),
+            ),
+            (
+                "t_integrations::DELETE",
+                none("an integration is the administrator's, with the client"),
+            ),
+            (
+                "t_integrations::DISCONNECT_MINE",
+                none("an account is disconnected on the Hub's own page"),
+            ),
+            (
+                "t_integrations::DISCONNECT_USER",
+                none("an account is disconnected on the Hub's own page"),
+            ),
+            ("t_hub::ATTACH", Words::Of(Strong, &["integration_attach"])),
+            ("t_hub::DETACH", Words::Of(Strong, &["integration_detach"])),
+            ("t_hub::APPROVE", Words::Of(Strong, &["owner_approve"])),
+            (
+                "t_hub::WITHDRAW_GRANT",
+                none("a grant is withdrawn on the Hub's own page"),
+            ),
+            (
+                "types::backends::SET_STATE",
+                none("an administrator's change of the Hub"),
+            ),
+            (
+                "types::rebuilds::CREATE",
+                none("an administrator's change of the Hub"),
+            ),
+            (
+                "types::rebuilds::CANCEL",
+                none("an administrator's change of the Hub"),
+            ),
+            ("t_mail::PUT", none("an administrator's change of the Hub")),
+            (
+                "t_mail::ME",
+                none("an address for mail is set on the Hub's own page"),
+            ),
+            ("t_mail::TEST", none("an administrator's change of the Hub")),
+        ]
     }
 
     #[test]
-    fn the_keys_of_the_first_strength_are_the_ones_with_no_lasting_access() {
+    fn every_route_the_token_may_not_use_has_words_with_a_strength_or_is_refused_by_name() {
+        let changes = changes();
+        let refused: Vec<&str> = table()
+            .iter()
+            .filter(|e| e.rule == Rule::Refuse)
+            .map(|e| e.name)
+            .collect();
+        for name in &refused {
+            assert_eq!(
+                changes.iter().filter(|(n, _)| n == name).count(),
+                1,
+                "{name} has one row in the table of changes"
+            );
+        }
+        for (name, _) in &changes {
+            assert!(refused.contains(name), "{name} is a refused route");
+        }
+        // The kinds of change a review holds are those the table names
+        // with words, and each is the words of one route.
+        let mut named: Vec<&str> = changes
+            .iter()
+            .filter_map(|(_, w)| match w {
+                Words::Of(_, kinds) => Some(kinds.iter().copied()),
+                Words::None(_) => None,
+            })
+            .flatten()
+            .collect();
+        named.sort_unstable();
+        // `self_access` rides on the update of the space's settings.
+        named.push("self_access");
+        let mut all: Vec<&str> = ALL_KINDS.to_vec();
+        all.sort_unstable();
+        named.sort_unstable();
+        assert_eq!(named, all);
+        let mut kinds: Vec<&str> = ALL_KINDS.to_vec();
+        kinds.dedup();
+        assert_eq!(kinds.len(), ALL_KINDS.len());
+        // A refused route with words is refused to the token itself.
+        for (name, w) in &changes {
+            let row = table().iter().find(|e| e.name == *name).expect("a row");
+            assert_eq!(row.rule, Rule::Refuse, "{name}");
+            if let Words::None(why) = w {
+                assert!(!why.is_empty(), "{name} says why it has no review");
+            }
+        }
+    }
+
+    #[test]
+    fn the_strength_of_each_kind_is_the_one_the_table_names() {
+        let stored = |kinds: &[&str], strength: Strength| {
+            for name in kinds {
+                let change = match *name {
+                    "secret_set" => Stored::SecretSet {
+                        name: "A".into(),
+                        sealed: String::new(),
+                        force: false,
+                        replaces: false,
+                    },
+                    "secret_delete" => Stored::SecretDelete {
+                        name: "A".into(),
+                        force: false,
+                        exists: true,
+                    },
+                    "delete_space" => Stored::DeleteSpace,
+                    "access" => Stored::Access {
+                        visibility: Visibility::Private,
+                        rules: Vec::new(),
+                        shown: Vec::new(),
+                    },
+                    "address_add" => Stored::AddressAdd {
+                        value: "a".into(),
+                        domain: false,
+                    },
+                    "address_remove" => Stored::AddressRemove { value: "a".into() },
+                    "address_primary" => Stored::AddressPrimary { value: "a".into() },
+                    "integration_attach" => Stored::IntegrationAttach {
+                        integration: "i".into(),
+                        attached_as: AttachedAs::Viewer,
+                        state: None,
+                    },
+                    "integration_detach" => Stored::IntegrationDetach {
+                        integration: "i".into(),
+                    },
+                    "owner_approve" => Stored::OwnerApprove { state: "s".into() },
+                    _ => continue,
+                };
+                assert_eq!(strength_of(&[change]), strength, "{name}");
+            }
+        };
+        for (_, w) in changes() {
+            if let Words::Of(strength, kinds) = w {
+                stored(kinds, strength);
+            }
+        }
+        let on = |self_access| Stored::Settings {
+            settings: None,
+            unset: Vec::new(),
+            shown: Vec::new(),
+            self_access,
+            self_access_was: false,
+        };
+        assert_eq!(strength_of(&[on(None)]), Strength::Confirm);
+        assert_eq!(strength_of(&[on(Some(true))]), Strength::Strong);
+        // The strongest change sets the strength of the review.
+        assert_eq!(
+            strength_of(&[
+                Stored::SecretDelete {
+                    name: "A".into(),
+                    force: false,
+                    exists: true
+                },
+                Stored::DeleteSpace
+            ]),
+            Strength::Strong
+        );
+        // Every `Stored` has words: none is empty.
+        for line in words(&[
+            Stored::DeleteSpace,
+            Stored::AddressPrimary { value: "x".into() },
+        ]) {
+            assert!(!line.is_empty());
+        }
+        assert_eq!(
+            kind(&ReviewChange::SelfAccess { enabled: true }),
+            "self_access"
+        );
+    }
+
+    /// The keys of one table of settings, from the error a deserialiser
+    /// gives for a key it does not know.
+    fn keys_of(section: &str) -> Vec<String> {
+        let json = serde_json::json!({ section: { "zz": 1 } });
+        let error = serde_json::from_value::<SpaceSettings>(json)
+            .expect_err("`zz` is no setting")
+            .to_string();
+        let list = error.split("expected").nth(1).expect("the keys are listed");
+        let list = list.split(" at line").next().unwrap_or(list);
+        list.split('`')
+            .skip(1)
+            .step_by(2)
+            .map(|k| format!("{section}.{k}"))
+            .collect()
+    }
+
+    #[test]
+    fn every_setting_has_a_strength_or_is_refused_by_name() {
+        let mut keys = Vec::new();
+        for section in [
+            "capacity",
+            "session",
+            "launch",
+            "resources",
+            "retention",
+            "job",
+            "compat",
+        ] {
+            keys.extend(keys_of(section));
+        }
+        assert!(keys.len() > 15, "{keys:?}");
+        // `launch.env` is a table of variables: each is a key of its own.
+        let mut confirm = Vec::new();
+        let mut strong = Vec::new();
+        let mut refused = Vec::new();
+        for key in keys {
+            let key = if key == "launch.env" {
+                "launch.env.NAME".to_owned()
+            } else {
+                key
+            };
+            match key_strength(&key) {
+                Ok(Strength::Confirm) => confirm.push(key),
+                Ok(Strength::Strong) => strong.push(key),
+                Err(e) => {
+                    assert_eq!(e.code, ErrorCode::AuthReviewRequired, "{key}");
+                    assert!(e.message.contains(&key), "the refusal names {key}");
+                    refused.push(key);
+                }
+            }
+        }
+        // The first strength gives no lasting access, runs no code of
+        // someone's choosing and reaches nothing beyond the Hub.
         for key in [
             "capacity.max_instances",
-            "capacity.idle_timeout",
             "retention.versions_kept",
-            "session.max_sessions_per_user",
             "resources.memory",
             "job.retries",
         ] {
-            assert!(is_confirm_key(key), "{key}");
+            assert!(confirm.iter().any(|k| k == key), "{key} is first-strength");
         }
+        // The launch command, the environment, the network, the identity
+        // the space is given and what it passes on are strong.
         for key in [
             "launch.command",
-            "launch.env.A",
+            "launch.env.NAME",
             "resources.network",
             "session.identity",
             "session.pass_authorization",
             "compat.connect_identity",
-            "job.schedule",
-            "variants.x.params",
-            "capacity",
-            "",
         ] {
-            assert!(!is_confirm_key(key), "{key}");
+            assert!(strong.iter().any(|k| k == key), "{key} is strong");
+        }
+        // What has no words is exactly what this list names.
+        refused.sort();
+        assert_eq!(
+            refused,
+            ["job.missed", "job.schedule", "job.timezone"]
+                .iter()
+                .map(|k| k.to_string())
+                .collect::<Vec<_>>(),
+            "{refused:?}"
+        );
+        // A key that is no leaf, no key, and a variant's are refused.
+        for key in ["capacity", "variants.x.params", "", "launch"] {
+            assert!(key_strength(key).is_err(), "{key}");
         }
     }
 }
