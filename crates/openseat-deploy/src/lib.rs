@@ -177,6 +177,9 @@ pub(crate) struct Inner<S> {
     /// Deployments this process is taking a space's lock for, until they
     /// run: the housekeeping leaves them alone (C56(7)).
     pub locking: Mutex<std::collections::HashSet<DeploymentId>>,
+    /// Spaces of this node that are owed their spec anew, because a build
+    /// made a new tree and they were busy or refused it (C147(2)).
+    pub owed_specs: Mutex<std::collections::HashSet<SpaceId>>,
     pub changes: Mutex<BTreeMap<ChangeId, KnownChange>>,
     /// The members this process was before it rejoined (stage 5, C92):
     /// what they left unfinished is this process's to end (C116(1)).
@@ -409,6 +412,7 @@ impl<S: Store + 'static> Deployer<S> {
                 gates: Mutex::new(HashMap::new()),
                 running: Mutex::new(HashMap::new()),
                 locking: Mutex::new(std::collections::HashSet::new()),
+                owed_specs: Mutex::new(std::collections::HashSet::new()),
                 changes: Mutex::new(BTreeMap::new()),
                 earlier: Mutex::new(Vec::new()),
                 jobs: runner::Jobs::new(),

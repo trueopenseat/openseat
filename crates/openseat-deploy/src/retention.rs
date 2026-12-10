@@ -564,11 +564,40 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(removed)
     }
 
-    /// Gives the spec anew to each space of this node whose spec names a
-    /// tree of the environment `id` other than `tree`: a rebuild replaced
-    /// the tree, and what a space holds must not be the old one (C147(2)).
-    pub(crate) async fn respec_users_of(&self, id: openseat_types::id::EnvironmentId, tree: &str) {
+    /// Gives the spec anew to each space of this node, other than
+    /// `except`, whose spec names a tree of the environment of version
+    /// `version` other than the environment's current one: a rebuild made
+    /// a new tree, and the deployment that made it has activated it, so it
+    /// is shown to work (C147(2)). Not called when that deployment fails:
+    /// the other spaces keep the old tree, which stays held. A space with
+    /// a deployment of its own under way is not touched, since a new spec
+    /// would cancel that deployment; it is owed the spec, and the pass of
+    /// the clean-up gives it later ([`Deployer::give_owed_specs`]).
+    pub(crate) async fn respec_users_after(
+        &self,
+        version: openseat_types::id::VersionId,
+        except: SpaceId,
+    ) {
+        let environment = match self.inner.store.version(version).await {
+            Ok(Some(version)) => version.environment_id,
+            _ => None,
+        };
+        let Some(environment) = environment else {
+            return;
+        };
+        let stale = self.spaces_on_old_tree_of(Some(environment)).await;
+        self.give_spec_anew(stale.into_iter().filter(|s| *s != except).collect())
+            .await;
+    }
+
+    /// The spaces of this node whose spec names a tree that is not the
+    /// current one of its environment: of `environment`, or of any.
+    async fn spaces_on_old_tree_of(
+        &self,
+        environment: Option<openseat_types::id::EnvironmentId>,
+    ) -> Vec<SpaceId> {
         let inner = &self.inner;
+        let mut stale = Vec::new();
         for space in inner.dispatcher.spaces() {
             let Some(status) = inner.dispatcher.status(space) else {
                 continue;
@@ -576,17 +605,91 @@ impl<S: Store + 'static> Deployer<S> {
             let (Some(version), Some(named)) = (status.version_id, status.environment_tree) else {
                 continue;
             };
-            if named == tree {
+            let Ok(Some(version)) = inner.store.version(version).await else {
+                continue;
+            };
+            let Some(id) = version.environment_id else {
+                continue;
+            };
+            if environment.is_some_and(|wanted| wanted != id) {
                 continue;
             }
-            let uses = matches!(
-                inner.store.version(version).await,
-                Ok(Some(version)) if version.environment_id == Some(id)
-            );
-            if uses {
-                self.respec(space).await;
+            let Ok(Some(row)) = inner.store.environment(id).await else {
+                continue;
+            };
+            if self
+                .tree_of(&row)
+                .await
+                .is_ok_and(|current| current != named)
+            {
+                stale.push(space);
             }
         }
+        stale
+    }
+
+    /// Gives each of `spaces` its spec anew, each in a task of its own
+    /// (a change waits for its candidate). One that has a deployment under
+    /// way is owed the spec; so is one whose change did not end well (its
+    /// candidate was refused, for capacity or otherwise): the clean-up
+    /// tries again.
+    async fn give_spec_anew(&self, spaces: Vec<SpaceId>) {
+        if spaces.is_empty() {
+            return;
+        }
+        let busy: HashSet<SpaceId> = match self.inner.store.list_unfinished_deployments().await {
+            Ok(rows) => rows.into_iter().map(|row| row.space_id).collect(),
+            // Not read: none is touched, all are owed.
+            Err(_) => spaces.iter().copied().collect(),
+        };
+        for space in spaces {
+            if busy.contains(&space) {
+                locked(&self.inner.owed_specs).insert(space);
+                continue;
+            }
+            let deployer = self.clone();
+            tokio::spawn(async move {
+                let ended = match deployer.wanted_spec(space).await {
+                    Ok(Some(spec)) => deployer
+                        .inner
+                        .dispatcher
+                        .set_spec(space, spec, openseat_dispatch::Gate::ReadyFirst)
+                        .wait()
+                        .await
+                        .is_ok(),
+                    // Nothing to give: nothing is owed.
+                    Ok(None) => true,
+                    Err(_) => false,
+                };
+                if ended {
+                    locked(&deployer.inner.owed_specs).remove(&space);
+                } else {
+                    locked(&deployer.inner.owed_specs).insert(space);
+                }
+            });
+        }
+    }
+
+    /// Gives the spec anew to the spaces that are owed it and whose spec
+    /// still names a tree that is not the current one: by the clean-up, on
+    /// every node (it needs no lease). A space that is not owed is left on
+    /// the tree its spec names.
+    pub(crate) async fn give_owed_specs(&self) {
+        let owed: Vec<SpaceId> = locked(&self.inner.owed_specs).iter().copied().collect();
+        if owed.is_empty() {
+            return;
+        }
+        let stale: HashSet<SpaceId> = self.spaces_on_old_tree_of(None).await.into_iter().collect();
+        {
+            let mut set = locked(&self.inner.owed_specs);
+            for space in &owed {
+                if !stale.contains(space) {
+                    set.remove(space);
+                }
+            }
+        }
+        let again: Vec<SpaceId> = owed.into_iter().filter(|s| stale.contains(s)).collect();
+        self.give_spec_anew(again).await;
     }
 
     /// The trees this node holds, and the environments of the instances
@@ -738,6 +841,8 @@ impl<S: Store + 'static> Deployer<S> {
     pub async fn run_once(&self, now: Millis) -> RetentionReport {
         let inner = &self.inner;
         let mut report = RetentionReport::default();
+        // On every node, with no lease: the spaces that are owed a spec.
+        self.give_owed_specs().await;
         inner.bundles.forget_uploads_before(
             now.saturating_sub(millis(inner.config.retention.unused_bundle)),
         );

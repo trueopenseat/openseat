@@ -117,12 +117,10 @@ async fn what_the_earlier_member_left_is_ended_once_the_process_is_another_membe
     assert_eq!(state_of(&hub, first.id).await, DeploymentState::Activating);
 }
 
-/// [C116(2), C147(3)] What a start puts right. Among several members: the
-/// work stored with its own id and with an ended member of its own name;
-/// not that of an ended member of another name (the janitor's), nor that
-/// of a member that is not ended, nor that of an id the snapshot of the
-/// members does not show ended (a member that joined after it, or none):
-/// a start takes over only the members it saw ended. A build
+/// [C116(2)] What a start puts right. Among several members: the work
+/// stored with its own id, with an ended member of its own name, and
+/// with no member at all; not that of an ended member of another name
+/// (the janitor's), nor that of a member that is not ended. A build
 /// directory is removed unless its deployment is left unfinished for
 /// another. In a build that admits one member, the start takes the
 /// work of every ended member, as before the members.
@@ -204,29 +202,28 @@ async fn a_start_among_several_members_puts_right_its_own_nodes_work_only() {
     let report = several.deployer.recover().await.unwrap();
     let mut ended = report.deployments.clone();
     ended.sort();
-    assert_eq!(ended, vec![rows[0].1], "its own only");
+    let mut wanted = vec![rows[0].1, rows[3].1];
+    wanted.sort();
+    assert_eq!(ended, wanted, "its own and the one of no member");
     assert_eq!(state(0).await, DeploymentState::Failed);
-    assert_eq!(
-        state(3).await,
-        DeploymentState::Restoring,
-        "the snapshot does not show it ended"
-    );
+    assert_eq!(state(3).await, DeploymentState::Failed);
     assert_eq!(state(1).await, DeploymentState::Restoring, "the janitor's");
     assert_eq!(
         state(2).await,
         DeploymentState::Restoring,
         "its member lives"
     );
-    // A build directory goes with its deployment: that of the deployment
-    // this start ended is removed, the three others are kept, and what no
-    // deployment names is not judged.
-    for index in [1, 2, 3] {
-        assert!(rows[index].2.exists(), "{}", rows[index].0);
-    }
+    // A build directory goes with its deployment: those of the two
+    // deployments this start ended are removed, the two others are kept,
+    // and what no deployment names is not judged.
+    assert!(rows[1].2.exists());
+    assert!(rows[2].2.exists());
     assert!(stray.exists());
     assert!(environment.exists(), "a build that no deployment names");
-    assert!(!rows[0].2.exists(), "{}", rows[0].0);
-    assert_eq!(report.temp_dirs, 1);
+    for index in [0, 3] {
+        assert!(!rows[index].2.exists(), "{}", rows[index].0);
+    }
+    assert_eq!(report.temp_dirs, 2);
 
     // A start of a build that admits one member: every ended member's
     // work is its own; a living member's is still left.
@@ -235,10 +232,8 @@ async fn a_start_among_several_members_puts_right_its_own_nodes_work_only() {
     assert_eq!(report.deployments, vec![rows[1].1]);
     assert_eq!(state(1).await, DeploymentState::Failed);
     assert_eq!(state(2).await, DeploymentState::Restoring);
-    assert_eq!(state(3).await, DeploymentState::Restoring);
     assert!(!rows[1].2.exists());
     assert!(rows[2].2.exists());
-    assert!(rows[3].2.exists());
 }
 
 /// [C122(3)] The deployment of a member that lives gets no end from
@@ -312,4 +307,51 @@ async fn the_deployment_of_a_living_member_gets_no_end_from_another_start() {
     let report = one.deployer.recover().await.unwrap();
     assert_eq!(report.ends, vec![done.id]);
     assert_eq!(failed(&one), 1);
+}
+
+/// [C147(3), upgrade] A row of a release before the members names the
+/// member `local`, and no row of the members has that id. A deployment
+/// that a stop or a kill cut off is ended at the first start of the new
+/// Hub, also among several nodes: an id in no row is never a member that
+/// lives. Otherwise its space would stay `deploy.in_progress` for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_left_by_a_release_before_the_members_is_ended_at_the_first_start() {
+    let hub = Hub::new().await;
+    let as_local = Hub::on(
+        hub.host.clone(),
+        openseat_deploy::DeployConfig {
+            node_id: "local".into(),
+            ..config()
+        },
+    );
+    let project = project("sales", "");
+    let space = as_local.space("sales").await;
+    let done = as_local
+        .deploy(space.id, &fastapi_files(&project, MAIN_PY))
+        .await;
+    assert_eq!(done.node_id, "local");
+    let mut row = hub.store.deployment(done.id).await.unwrap().unwrap();
+    row.state = DeploymentState::Restoring;
+    row.finished_at = None;
+    row.version_id = None;
+    hub.store
+        .update_deployment(&row, DeploymentState::Succeeded)
+        .await
+        .unwrap();
+
+    for one_member in [false, true] {
+        let next = Hub::on(
+            hub.host.clone(),
+            openseat_deploy::DeployConfig {
+                one_member,
+                ..config()
+            },
+        );
+        let report = next.deployer.recover().await.unwrap();
+        if !one_member {
+            assert_eq!(report.deployments, vec![done.id]);
+            let ended = hub.store.deployment(done.id).await.unwrap().unwrap();
+            assert_eq!(ended.state, DeploymentState::Failed);
+        }
+    }
 }

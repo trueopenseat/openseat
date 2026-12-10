@@ -1135,6 +1135,11 @@ impl<S: Store + 'static> Deployer<S> {
         if state == DeploymentState::Succeeded {
             // Versions beyond `versions_kept` go now, not an hour later.
             let _ = self.prune_versions(run.row.space_id).await;
+            // The tree this deployment built is shown to work: the other
+            // spaces of the node that use the environment follow it (C147(2)).
+            if let Some(version) = run.row.version_id {
+                self.respec_users_after(version, run.row.space_id).await;
+            }
         }
         false
     }
@@ -2461,14 +2466,7 @@ impl<S: Store + 'static> Deployer<S> {
                     held.disarm();
                 }
                 match finished {
-                    Ok(_) => {
-                        // The spaces of this node that use the environment
-                        // are given their spec anew, so that none names the
-                        // tree that is old now, and instances start from
-                        // the new one. Another node does it by the number
-                        // the store raised (C147(2)).
-                        self.respec_users_of(row.id, &tree).await;
-                    }
+                    Ok(_) => {}
                     // The claim is not this member's any more: the member
                     // was declared gone and cleaned (a member that was
                     // declared gone is refused by the fence earlier, so
@@ -3924,11 +3922,15 @@ impl<S: Store + 'static> Deployer<S> {
     /// so nothing is being built. The tree such a build was making,
     /// `<key>.<number>`, is removed on its backend; a row that has a tree
     /// is `ready` again, one without is `failed`. How many were let go.
-    async fn release_earlier_builds(&self, earlier: &Earlier) -> Result<usize> {
+    async fn release_earlier_builds(
+        &self,
+        earlier: &Earlier,
+        held: Vec<(EnvironmentId, NodeId, i64)>,
+    ) -> Result<usize> {
         let inner = &self.inner;
         let mut released = 0;
         let me = NodeId(self.node_id());
-        for (id, by, number) in inner.store.held_builds().await? {
+        for (id, by, number) in held {
             if !earlier.takes(by.as_str()) {
                 continue;
             }
@@ -4050,8 +4052,13 @@ impl<S: Store + 'static> Deployer<S> {
     pub async fn recover(&self) -> Result<RecoveryReport> {
         let inner = &self.inner;
         let mut report = RecoveryReport::default();
-        let earlier = self.earlier_work().await?;
-        for row in inner.store.list_unfinished_deployments().await? {
+        // The work is read before the members (C129(2)): a member that
+        // joins between the two readings has none of it.
+        let unfinished = inner.store.list_unfinished_deployments().await?;
+        let held_builds = inner.store.held_builds().await?;
+        let mut earlier = self.earlier_work().await?;
+        earlier.seen = unfinished.iter().map(|row| row.id).collect();
+        for row in unfinished {
             if locked(&inner.running).contains_key(&row.id) || !earlier.takes(&row.node_id) {
                 continue;
             }
@@ -4079,7 +4086,7 @@ impl<S: Store + 'static> Deployer<S> {
         report.ends = self.write_owed_ends(&earlier).await;
         // The builds that members of this start's work were making are not
         // being made (C97).
-        report.environments += self.release_earlier_builds(&earlier).await?;
+        report.environments += self.release_earlier_builds(&earlier, held_builds).await?;
         // What a build in place of an earlier release left under a bare
         // name (no claim number), once: no member builds under such a name
         // any more, so it is no other member's build, also on a shared
@@ -4258,7 +4265,10 @@ impl<S: Store + 'static> Deployer<S> {
             }
             match inner.store.deployment(id).await {
                 // A finished deployment's, or one this start takes.
-                Ok(Some(row)) if row.state.is_terminal() || earlier.takes(&row.node_id) => {
+                Ok(Some(row))
+                    if row.state.is_terminal()
+                        || (earlier.seen.contains(&id) && earlier.takes(&row.node_id)) =>
+                {
                     undriven.push(entry);
                 }
                 // A living member's deployment; or no deployment at all:
@@ -4287,7 +4297,6 @@ impl<S: Store + 'static> Deployer<S> {
             .map(|(member, _)| member.name.clone());
         let mut earlier = Earlier {
             one_member: self.inner.config.one_member,
-            me: me.to_owned(),
             ..Earlier::default()
         };
         for (member, _) in members {
@@ -4299,7 +4308,6 @@ impl<S: Store + 'static> Deployer<S> {
                 earlier.others.insert(id);
                 continue;
             }
-            earlier.ended.insert(id.clone());
             if name.as_ref().is_some_and(|name| *name != member.name) {
                 earlier.of_other_nodes.insert(id);
             }
@@ -4668,24 +4676,25 @@ pub(crate) struct Earlier {
     pub others: std::collections::HashSet<String>,
     /// The ended members of other names than this node's.
     pub of_other_nodes: std::collections::HashSet<String>,
-    /// The members the snapshot showed ended, other than this process's
-    /// own. A member that joined after the snapshot is in none of the
-    /// sets, and its work is never taken (C147(3)).
-    pub ended: std::collections::HashSet<String>,
-    /// This process's own member: its work is this start's.
-    pub me: String,
+    /// The unfinished deployments read BEFORE the members were: a member
+    /// that joined after that reading cannot have one of them, and a
+    /// deployment that is not here is not judged by this snapshot
+    /// (C147(3)).
+    pub seen: std::collections::HashSet<DeploymentId>,
 }
 
 impl Earlier {
-    /// Whether work stored with the member `node` is this start's: only
-    /// that of this process's own member and of the members seen ended in
-    /// the snapshot; never that of a member that is not ended or that
-    /// joined later, and among several nodes never that of an ended
-    /// member of another name.
+    /// Whether work stored with the member `node` is this start's: never
+    /// that of a member that is not ended, and among several nodes never
+    /// that of an ended member of another name. An id that is in no row of
+    /// the members (a row of a release before the members, `local`, or of
+    /// a member whose row was deleted) is never a member that lives: ended
+    /// rows are deleted only after cleaning and only when nothing
+    /// unfinished names them. The work to judge is read before the members
+    /// are (C129(2)), so that a member that joins between the two readings
+    /// has none of it.
     pub fn takes(&self, node: &str) -> bool {
-        (node == self.me || self.ended.contains(node))
-            && !self.others.contains(node)
-            && (self.one_member || !self.of_other_nodes.contains(node))
+        !self.others.contains(node) && (self.one_member || !self.of_other_nodes.contains(node))
     }
 }
 
@@ -4730,27 +4739,21 @@ impl Drop for Locking<'_> {
 mod tests {
     use super::Earlier;
 
-    /// A start takes over the work of its own member and of the members its
-    /// snapshot showed ended, and of no other: a member that joined after
-    /// the snapshot, or that lives, is no one's to take over (C147(3)).
+    /// A start takes the work of every id that is not a member that lives:
+    /// ended members, and ids that are in no row (`local` of a release
+    /// before the members); not that of a member that lives, nor, among
+    /// several nodes, that of an ended member of another name.
     #[test]
-    fn a_start_takes_over_only_the_members_it_saw_ended() {
-        let mut earlier = Earlier {
-            me: "now".into(),
-            ..Earlier::default()
-        };
-        earlier.ended.insert("old".into());
+    fn a_start_takes_the_work_of_every_id_that_is_not_a_living_member() {
+        let mut earlier = Earlier::default();
         earlier.others.insert("living".into());
-        assert!(earlier.takes("now"));
-        assert!(earlier.takes("old"));
         assert!(!earlier.takes("living"));
-        assert!(!earlier.takes("joined-after-the-snapshot"));
-        // An ended member of another node's name is taken only where the
-        // build admits one member.
-        earlier.ended.insert("elsewhere".into());
+        assert!(earlier.takes("old"));
+        assert!(earlier.takes("local"));
         earlier.of_other_nodes.insert("elsewhere".into());
         assert!(!earlier.takes("elsewhere"));
         earlier.one_member = true;
         assert!(earlier.takes("elsewhere"));
+        assert!(!earlier.takes("living"));
     }
 }

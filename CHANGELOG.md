@@ -19,8 +19,8 @@ See the status and the known limitations in the [README](./README.md).
   `cache_claims`; `db copy` copies the first and third and leaves out the
   others.
 - A start removes no tree except those of the claims of the members whose
-  work it takes: the member it succeeds and the members its snapshot
-  showed ended; the store lets a claim go only for its holder or when its
+  work it takes: the member it succeeds, the ended members, and work that
+  names no member row; the store lets a claim go only for its holder or when its
   holder is ended. Rows that are `building` are judged by the tree they
   record and by their claim. The heal of every key at a start is
   replaced by one heal of what an earlier release left under a bare name
@@ -35,11 +35,19 @@ See the status and the known limitations in the [README](./README.md).
 - A deployment that is cancelled while its environment is built lets go
   of its claim at once; before, the claim stayed held by the living member
   and every other deployment of the environment waited for it.
+- A start takes the work that names no member row (the `local` of a
+  release before the members), as before; it reads the unfinished work
+  before the members, so a member that joins between the readings has
+  none of it.
+- The spaces that share a rebuilt environment are given their spec anew
+  only after the deployment that built it has activated its version, never
+  while they have a deployment of their own under way; those that were
+  busy or refused the new spec are given it by the clean-up.
 - An old tree is held by every spec of the node that names it and by
   every instance of the node that runs from it, also where the Hub keeps
   no placement entries (SQLite); a space with no instance keeps the tree
   it would start from. When a build replaces a tree, the spaces of the
-  node that use the environment are given their spec anew. The clean-up
+  node that use the environment are given their spec anew (see above). The clean-up
   asks again under the tree's lock before it removes one. Old trees and unrecorded trees have a
   day of their own, not the grace of an unused bundle.
 

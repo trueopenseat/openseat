@@ -583,7 +583,10 @@ a restarted Hub adopts those that outlived it, and nothing guarantees that
 they do.
 
 If a deployment was in progress when the Hub stopped, it is marked failed
-with `deploy.interrupted`. Deploy again.
+with `deploy.interrupted`. Deploy again. This holds also for one that a
+release before the nodes left in progress (its row names the node
+`local`, which has no row of members): the first start of the new Hub
+ends it.
 
 **An upgrade of the host's system.** An environment is built for the
 platform it was built on: the distribution, its version and the

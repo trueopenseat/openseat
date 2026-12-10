@@ -9,6 +9,7 @@ use openseat_deploy::DeployConfig;
 use openseat_dispatch::{Gate, InstanceState, WantedSpec};
 use openseat_exec::EnvKind;
 use openseat_exec::env::{EnvRecord, Platform, RECORD_FILE};
+use openseat_exec::fake::Behaviour;
 use openseat_store::model::{
     ClaimReason, DeploymentState, Environment, EnvironmentClaimed, EnvironmentKind,
     EnvironmentState, NodeId, PlaceClaim, PlaceLimits,
@@ -673,4 +674,178 @@ async fn a_cancelled_deployment_lets_go_of_its_claim_on_the_build() {
         .unwrap();
     assert_eq!(claim.last_number, 2, "a new claim for the next build");
     assert!(claim.held_by.is_none());
+}
+
+/// Two spaces on one environment, deployed, and the tree marked as built
+/// for another platform: the next deployment of the first builds a new
+/// tree. The old tree's name and directory, and the two spaces.
+async fn sharing_pair(
+    hub: &Hub,
+) -> (
+    String,
+    PathBuf,
+    openseat_store::model::Space,
+    openseat_store::model::Space,
+) {
+    let (project_a, project_b) = (project("a", ""), project("b", ""));
+    let a = hub.space("a").await;
+    let b = hub.space("b").await;
+    hub.deploy(a.id, &fastapi_files(&project_a, MAIN_PY)).await;
+    hub.deploy(b.id, &fastapi_files(&project_b, MAIN_PY)).await;
+    let environment = hub.active_version(a.id).await.environment_id.unwrap();
+    let row = hub.store.environment(environment).await.unwrap().unwrap();
+    let old = hub.tree(&row).await;
+    let dir = built_for_another_platform(hub, &old);
+    (old, dir, a, b)
+}
+
+/// [C147(2)] The other users of a rebuilt environment follow the new tree
+/// only when the deployment that built it has activated it: a rebuild
+/// whose new tree does not start leaves an idle sharer on the old tree,
+/// which stays held, and the sharer's next start works from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_whose_new_tree_does_not_start_leaves_an_idle_sharer_on_the_old_tree() {
+    let hub = Hub::new().await;
+    let (old, dir, a, b) = sharing_pair(&hub).await;
+    // `b` is idle.
+    for instance in hub.instances(b.id, InstanceState::Ready) {
+        hub.dispatcher.stop_instance(b.id, &instance).unwrap();
+    }
+    hub.until("no instance of `b`", || async {
+        hub.dispatcher
+            .status(b.id)
+            .unwrap()
+            .instances
+            .iter()
+            .all(|i| i.state.is_terminal())
+    })
+    .await;
+    // The new tree of `a` is built, and its instance exits at once.
+    hub.fake.push_behaviour(Behaviour::ExitsAtStart { code: 1 });
+    let project_a = project("a", "");
+    let begun = hub.begin(a.id, &fastapi_files(&project_a, MAIN_PY)).await;
+    let done = hub.finish(begun.id).await;
+    assert_eq!(done.state, DeploymentState::Failed);
+    let row = hub
+        .store
+        .environment(hub.active_version(a.id).await.environment_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(hub.tree(&row).await, old, "the row records a new tree");
+    // Give anything that was going to happen the time it needs.
+    for _ in 0..40 {
+        hub.breathe().await;
+    }
+    assert_eq!(
+        hub.dispatcher
+            .status(b.id)
+            .unwrap()
+            .environment_tree
+            .as_deref(),
+        Some(old.as_str()),
+        "the idle sharer keeps the old tree"
+    );
+    for days in [2, 6] {
+        let report = hub.deployer.run_once(hub.now() + days * DAY).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(dir.join(RECORD_FILE).exists(), "kept at day {days}");
+    }
+    hub.served_by(b.id).await;
+    let ready = hub.instances(b.id, InstanceState::Ready);
+    assert_eq!(ready.len(), 1);
+    assert_eq!(hub.spec_of(&ready[0]).env_path, dir);
+}
+
+/// [C147(2)] A space with a deployment of its own under way is not given
+/// its spec anew by another space's rebuild: that would cancel the change
+/// of its deployment. The deployment ends as it would (here it fails, for
+/// its instance is never ready, and is not cancelled), and the space names
+/// the new tree once the clean-up gives it its spec.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_does_not_cancel_the_deployment_of_a_space_that_shares_the_environment() {
+    let hub = Hub::new().await;
+    let (old, _dir, a, b) = sharing_pair(&hub).await;
+    let project_a = project("a", "");
+    let project_b = project("b", "");
+    // The instance of the rebuilding space becomes ready only as time
+    // passes; the one of `b`, started meanwhile, never does.
+    let started = hub.fake.specs().len();
+    hub.fake.push_behaviour(Behaviour::ReadyAfterProbes(3));
+    let rebuild = hub.begin(a.id, &fastapi_files(&project_a, MAIN_PY)).await;
+    hub.until("the candidate of the rebuild", || async {
+        hub.fake.specs().len() > started
+    })
+    .await;
+    hub.fake.push_behaviour(Behaviour::NeverReady);
+    let other = hub.begin(b.id, &fastapi_files(&project_b, MAIN_PY)).await;
+    hub.until("the candidate of `b`", || async {
+        hub.fake.specs().len() > started + 1
+    })
+    .await;
+    // The rebuild ends while `b` is in its start phase.
+    let first = hub.finish_as_time_passes(rebuild.id).await;
+    assert_eq!(first.state, DeploymentState::Succeeded);
+    assert!(
+        !hub.deployment(other.id).await.state.is_terminal(),
+        "the deployment of `b` is still under way"
+    );
+    let second = hub.finish_as_time_passes(other.id).await;
+    assert_ne!(
+        second.state,
+        DeploymentState::Cancelled,
+        "not cancelled by the rebuild of another space"
+    );
+    let row = hub
+        .store
+        .environment(hub.active_version(b.id).await.environment_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let new = hub.tree(&row).await;
+    assert_ne!(new, old);
+    hub.until("`b` names the new tree", || async {
+        hub.deployer.run_once(hub.now()).await;
+        hub.dispatcher
+            .status(b.id)
+            .unwrap()
+            .environment_tree
+            .as_deref()
+            == Some(new.as_str())
+    })
+    .await;
+}
+
+/// A space whose spec was given anew and whose candidate was refused is
+/// owed the spec: the clean-up gives it again, also on a Hub that keeps
+/// no placement entries (SQLite).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_whose_new_spec_was_refused_is_given_it_again_by_the_clean_up() {
+    let hub = Hub::new().await;
+    let (old, _dir, a, b) = sharing_pair(&hub).await;
+    // The candidate of `a` is ready, that of `b` after it is refused.
+    hub.fake.push_behaviour(Behaviour::ReadyAfterProbes(0));
+    hub.fake.push_behaviour(Behaviour::ExitsAtStart { code: 1 });
+    let project_a = project("a", "");
+    let done = hub.deploy(a.id, &fastapi_files(&project_a, MAIN_PY)).await;
+    assert_eq!(done.state, DeploymentState::Succeeded);
+    let row = hub
+        .store
+        .environment(hub.active_version(a.id).await.environment_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let new = hub.tree(&row).await;
+    assert_ne!(new, old);
+    hub.until("`b` names the new tree after the clean-up", || async {
+        hub.deployer.run_once(hub.now()).await;
+        hub.dispatcher
+            .status(b.id)
+            .unwrap()
+            .environment_tree
+            .as_deref()
+            == Some(new.as_str())
+            && hub.instances(b.id, InstanceState::Ready).len() == 1
+    })
+    .await;
 }

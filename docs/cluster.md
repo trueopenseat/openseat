@@ -559,9 +559,14 @@ holder names it. A tree is held by every spec the node's dispatcher has
 that names it, also for a space that has no instance (the default), and by
 every instance of the node that runs from it. That is what holds the tree
 where the Hub keeps no entries (SQLite). When a build replaces the tree of
-an environment, the spaces of the node that use it are given their spec
+an environment and the deployment that made it has activated its version,
+the spaces of the node that use the environment are given their spec
 anew, so that the old tree is named by none of them once their instances
-have gone on to the new one. An instance of a spec that its space no
+have gone on to the new one. If that deployment fails, the other spaces
+keep the old tree, which stays held. A space with a deployment of its own
+under way is not touched (a new spec would cancel it); a space whose new
+spec was refused is the same: both are owed the spec, and the clean-up,
+on every node and with no lease, gives it again once nothing is under way. An instance of a spec that its space no
 longer wants, found again at a start, names no tree and holds every old
 tree of its environment. The holder asks again, under the lock of the
 tree's key, right before it removes a tree. The same holder removes a tree
@@ -572,12 +577,13 @@ an unused bundle.
 
 **What a start touches.** A start removes no tree under the
 environments' directory except the trees of the claims it lets go: those
-of the members whose work it takes. It takes over the member it succeeds
-and the members its snapshot of the members showed ended (the ended
-members of its own name, and every ended member where the build admits
-one member); a member that joined after the snapshot is not taken, and
-the store lets a claim go only for its holder or when its holder's row is
-ended. A build of a member that lives, and the build of an
+of the members whose work it takes. It takes over the member it succeeds,
+the ended members of its own name, every ended member where the build
+admits one member, and work that names no member row at all (rows of a
+release before the members name `local`). It reads the unfinished work
+before it reads the members, so a member that joins in between has none
+of it, and the store lets a claim go only for its holder or when its
+holder's row is ended. A build of a member that lives, and the build of an
 ended member of another name, are left as they are; the first is its
 builder's, the second is the janitor's, and a tree no one owns is removed
 by the pass above. The one note a start puts right is one an earlier

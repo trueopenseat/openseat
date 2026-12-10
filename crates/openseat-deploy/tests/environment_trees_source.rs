@@ -9,20 +9,57 @@
 
 use std::path::{Path, PathBuf};
 
-/// The text of a source file up to its tests module: the first
-/// `#[cfg(test)]` that stands before a `mod` item, not the first test
-/// attribute of the file, which can be a single function.
-fn without_tests(text: &str) -> &str {
-    let mut from = 0;
-    while let Some(at) = text[from..].find("#[cfg(test)]") {
-        let at = from + at;
-        let after = text[at + "#[cfg(test)]".len()..].trim_start();
-        if after.starts_with("mod ") || after.starts_with("pub mod ") {
-            return &text[..at];
+/// The text of a source file without its test modules: each
+/// `#[cfg(test)] mod ... { ... }`, wherever it stands, with its body
+/// matched by braces (a brace in a string or a comment counts as one, which
+/// only makes a module longer in the reading; a body whose braces do not
+/// match is cut to the end of the file). A `#[cfg(test)]` before an item
+/// that is not a module (a function, a `use`) is left in the text: it is
+/// code that the rules read.
+fn without_tests(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("#[cfg(test)]") {
+        let after = rest[at + "#[cfg(test)]".len()..].trim_start();
+        let is_module = after.starts_with("mod ") || after.starts_with("pub mod ");
+        let end_of_mark = at + "#[cfg(test)]".len();
+        if !is_module {
+            out.push_str(&rest[..end_of_mark]);
+            rest = &rest[end_of_mark..];
+            continue;
         }
-        from = at + 1;
+        out.push_str(&rest[..at]);
+        let body_from = rest.len() - after.len();
+        let tail = &rest[body_from..];
+        let semicolon = tail.find(';');
+        let open = tail.find('{');
+        match (open, semicolon) {
+            // `mod tests;` names a file, which is skipped as a whole.
+            (Some(o), Some(sc)) if sc < o => rest = &tail[sc + 1..],
+            (None, Some(sc)) => rest = &tail[sc + 1..],
+            (Some(o), _) => {
+                let mut depth = 0usize;
+                let mut end = tail.len();
+                for (k, c) in tail[o..].char_indices() {
+                    match c {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = o + k + 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                rest = &tail[end..];
+            }
+            (None, None) => rest = "",
+        }
     }
-    text
+    out.push_str(rest);
+    out
 }
 
 /// Every source file of the workspace's crates, without the tests
@@ -65,7 +102,7 @@ fn sources() -> Vec<(String, String)> {
                 .expect("under the crates directory")
                 .to_string_lossy()
                 .replace('\\', "/");
-            (name, without_tests(&text).to_owned())
+            (name, without_tests(&text))
         })
         .collect()
 }
@@ -83,6 +120,29 @@ fn may_remove(file: &str) -> bool {
         "openseat-exec/src/systemd/mod.rs",
     ]
     .contains(&file)
+}
+
+/// The files that name a heal: the executor, which defines and routes it,
+/// the hub's socket backend that forwards it, the deployer's start
+/// (`heal_bare` once, in `deployment.rs`) and the remains' housekeeping.
+fn may_heal(file: &str) -> bool {
+    file.starts_with("openseat-exec/src/")
+        || file == "openseat-hub/src/hub_socket/backend.rs"
+        || file == "openseat-deploy/src/deployment.rs"
+        || file == "openseat-deploy/src/remains.rs"
+        || file == "openseat-deploy/src/retention.rs"
+        || file == "openseat-deploy/src/lib.rs"
+}
+
+/// Whether `line` calls `word` as a function or a method: `word(`, not
+/// the tail of a longer name.
+fn has_call(line: &str, word: &str) -> bool {
+    line.match_indices(&format!("{word}(")).any(|(at, _)| {
+        !line[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    })
 }
 
 /// The functions that may call the two wrappers of retention that remove
@@ -157,6 +217,17 @@ fn violations(files: &[(String, String)]) -> Vec<String> {
                 found.push(format!("{file}: `{word}` is gone (C145)"));
             }
         }
+        // A heal puts a tree right or removes it: only the builder, the
+        // backends' sets and the start's one call of `heal_bare` name it.
+        if !may_heal(file) {
+            for word in ["heal", "heal_key", "heal_bare", "heal_environment"] {
+                if lines.iter().any(|line| has_call(line, word)) {
+                    found.push(format!(
+                        "{file}: `{word}(` outside the builder and the start"
+                    ));
+                }
+            }
+        }
         if !may_remove(file) {
             for call in ["remove_environment(", "remove_environment_on("] {
                 if text.contains(call) {
@@ -168,8 +239,9 @@ fn violations(files: &[(String, String)]) -> Vec<String> {
         }
         // The two wrappers of retention: called by two functions only.
         for (at, line) in lines.iter().enumerate() {
-            for call in ["discard_released_tree(", "discard_tree_on("] {
-                if !line.contains(call) || line.contains(&format!("fn {call}")) {
+            for call in ["discard_released_tree", "discard_tree_on"] {
+                // Named, called or not: also as a value, `.map(Self::wrapper)`.
+                if !has_word(line, call) || line.contains(&format!("fn {call}")) {
                     continue;
                 }
                 let name = function_at(&lines, at);
@@ -335,14 +407,41 @@ fn the_reading_finds_a_call_of_a_wrapper_in_a_function_that_may_not_remove() {
     assert_eq!(violations(&elsewhere).len(), 1);
 }
 
-/// A file is read up to its tests module, not up to its first test
-/// attribute: a single test function early in a file does not hide the
-/// rest of it.
+/// A file is read without its test modules, each matched by braces,
+/// wherever it stands: a test module in the middle of a file does not hide
+/// the code after it, and a single test function early in a file does not
+/// hide the rest of it.
 #[test]
-fn a_file_is_cut_at_its_tests_module() {
+fn a_file_is_read_without_its_test_modules_wherever_they_stand() {
     let text = "fn a() {}\n#[cfg(test)]\nfn helper() {}\nfn b() { remove_environment(x); }\n\
-                #[cfg(test)]\nmod tests {\n    fn t() { remove_environment(y); }\n}\n";
+                #[cfg(test)]\nmod early {\n    fn t() { remove_environment(y); {} }\n}\n\
+                fn after() { keep(); }\n\
+                #[cfg(test)]\nmod tests;\nfn last() { last_one(); }\n";
     let cut = without_tests(text);
-    assert!(cut.contains("fn b()"));
-    assert!(!cut.contains("fn t()"));
+    assert!(cut.contains("fn b()"), "{cut}");
+    assert!(cut.contains("fn after()"), "{cut}");
+    assert!(cut.contains("fn last()"), "{cut}");
+    assert!(!cut.contains("fn t()"), "{cut}");
+}
+
+/// A heal outside the files that route it is found, and a wrapper of
+/// retention named without a call (as a value) is too.
+#[test]
+fn the_reading_finds_a_heal_and_a_wrapper_named_as_a_value() {
+    let file = |name: &str, text: &str| vec![(name.to_owned(), text.to_owned())];
+    let heal = file(
+        "openseat-hub/src/startup.rs",
+        "let _ = backends.heal_bare().await;",
+    );
+    assert_eq!(violations(&heal).len(), 1);
+    let ok = file(
+        "openseat-deploy/src/deployment.rs",
+        "inner.backends.heal_bare_environments().await;",
+    );
+    assert!(violations(&ok).is_empty());
+    let value = file(
+        "openseat-deploy/src/other.rs",
+        "let each = trees.iter().map(Deployer::discard_released_tree);",
+    );
+    assert_eq!(violations(&value).len(), 1);
 }
