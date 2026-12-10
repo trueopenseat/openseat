@@ -105,6 +105,12 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("xtask", &[]),
 ];
 
+/// Workspace crates a crate may depend on for its tests alone
+/// (dev-dependencies), beside what [`ALLOWED`] gives it. The dispatcher's
+/// tests check its in-memory places against the store's own rules
+/// (`tests/rules_agree.rs`); the dispatcher itself never reaches the store.
+const ALLOWED_IN_TESTS: &[(&str, &[&str])] = &[("openseat-dispatch", &["openseat-store"])];
+
 /// Outside crates that only the listed workspace crates may depend on.
 const RESTRICTED: &[(&str, &[&str])] = &[
     // SAML (S3C-9): an alpha, pinned; the Hub reaches it through
@@ -682,7 +688,13 @@ fn check_deps() -> Result<(), Vec<String>> {
                 default_features: d["uses_default_features"].as_bool().unwrap_or(true),
             })
             .collect();
-        deps.insert(name.clone(), list.iter().map(|d| d.name.clone()).collect());
+        deps.insert(
+            name.clone(),
+            list.iter()
+                .filter(|d| !allowed_in_tests(&name, d))
+                .map(|d| d.name.clone())
+                .collect(),
+        );
         detailed.insert(name, list);
     }
     let mut problems = violations(&deps);
@@ -693,6 +705,15 @@ fn check_deps() -> Result<(), Vec<String>> {
     } else {
         Err(problems)
     }
+}
+
+/// Whether `dep` is a dev-dependency of `name` that [`ALLOWED_IN_TESTS`]
+/// names. Such a dependency is left out of the rule of [`ALLOWED`].
+fn allowed_in_tests(name: &str, dep: &Dep) -> bool {
+    dep.kind.as_deref() == Some("dev")
+        && ALLOWED_IN_TESTS
+            .iter()
+            .any(|(n, on)| *n == name && on.contains(&dep.name.as_str()))
 }
 
 /// Returns one message per breach of the rule. `deps` maps each workspace
@@ -809,6 +830,20 @@ mod tests {
             ("openseat-dispatch", &["openseat-types", "openseat-exec"]),
         ]);
         assert!(violations(&g).is_empty());
+    }
+
+    #[test]
+    fn a_dependency_for_tests_alone_passes_only_where_it_is_named_and_only_as_dev() {
+        let dep = |kind: Option<&str>| Dep {
+            name: "openseat-store".to_owned(),
+            kind: kind.map(str::to_owned),
+            features: BTreeSet::new(),
+            default_features: false,
+        };
+        assert!(allowed_in_tests("openseat-dispatch", &dep(Some("dev"))));
+        assert!(!allowed_in_tests("openseat-dispatch", &dep(None)));
+        assert!(!allowed_in_tests("openseat-dispatch", &dep(Some("build"))));
+        assert!(!allowed_in_tests("openseat-proxy", &dep(Some("dev"))));
     }
 
     #[test]
