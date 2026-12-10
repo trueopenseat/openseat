@@ -489,10 +489,12 @@ impl Backend for SystemdBackend {
     /// The helper's probe. A probe that could not be run leaves every
     /// protection pending, and is the error.
     async fn establish(&self) -> Result<Capabilities> {
-        // Whether the helper can arm a deadline is asked whatever the
-        // probe finds: the two are separate answers.
+        // Whether the helper can arm a deadline is asked after the probe,
+        // and whatever the probe finds: the two are separate answers, and
+        // the probe is the first thing the helper is asked.
+        let probed = SystemdBackend::establish(self).await;
         self.learn_deadline().await;
-        SystemdBackend::establish(self).await?;
+        probed?;
         Ok(Backend::capabilities(self))
     }
 
