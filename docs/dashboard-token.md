@@ -57,23 +57,30 @@ through the Hub again, which sends the person to sign in.
 
 ### A copy of a token
 
-A token that a renewal replaced goes on working for 30 seconds, so that a
-second tab or a call in flight is not taken for a theft. It cannot renew
-again (`401`, and nothing ends). After the 30 seconds its use means that a
-copy exists: the Hub ends **every** dashboard token of that session, records
-the event `dashboard.token_reused` (with the user, the address of the request
-and how many tokens ended, never a token), and answers `401`. The page must
-go through the Hub again.
+A token that a renewal replaced goes on working for 30 seconds for an
+ordinary call, so that a second tab or a call in flight is not taken for a
+theft. A **second renewal** of one token (DB-27 (3)) is use of a replaced
+token at once, whether it came within the 30 seconds or lost a race with the
+first: the Hub ends **every** dashboard token of that session, records the
+event `dashboard.token_reused` (with the user, the address of the request and
+how many tokens ended, never a token), and answers `401`. After the 30
+seconds, any use of the replaced token means the same. The page must go
+through the Hub again; each tab makes its own token by its own exchange.
 
 A followed stream (logs, events) keeps the token it was opened with, replaced
-or not, for as long as the session lives and the user is enabled; the end of
-the token's row after it expires ends the stream.
+or not, for as long as the session lives and the user is enabled. The sweep
+leaves the row of a dashboard token alone while its session lives (the row
+goes with the session), so a stream does not end when the token's ten minutes
+pass (DB-27 (1)). A stream opened with a token that was **already replaced**
+ends when that token's 30 seconds end, and ends nothing else (DB-27 (2)): a
+replaced token cannot be kept alive by opening streams with it.
 
 ### Other rules
 
 *   With `[dashboard]` off, no token is made, renewed or accepted.
 *   A session keeps at most ten unused codes; asking for an eleventh drops the
-    oldest.
+    oldest. Making a code takes the session's row first, as making and ending
+    tokens do, so the limit holds when many are made at once (DB-27 (4)).
 *   The exchange is exempt from the origin rule only when the request carries
     no cookie.
 *   An administrator reaches a space only by the role (not as owner or by a
@@ -108,7 +115,7 @@ There is nothing to set. The token needs the dashboard on (`dashboard.enabled`).
 The codes and the tokens are in the database: two tables, `dashboard_codes` and
 `dashboard_tokens` (migration 25; see [upgrade.md](upgrade.md)). The sweep the
 Hub runs now and then removes expired codes and the rows of tokens that are
-gone.
+gone; it does not remove a dashboard token's own row while the session lives.
 
 Two things the Hub does not do: it does not limit how many codes a browser
 asks for (a code is a row that lives a minute; a page of the Hub that anyone

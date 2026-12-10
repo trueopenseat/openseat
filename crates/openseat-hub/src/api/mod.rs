@@ -232,9 +232,24 @@ pub struct Again {
     token: String,
     inner: bool,
     client: IpAddr,
+    /// When the dashboard's token the request came with had been replaced
+    /// already, if it had (DB-27 (2)).
+    opened_replaced: Option<openseat_store::model::Millis>,
 }
 
 impl Again {
+    /// The check of a stream that was opened with the bearer `token`, for
+    /// a test of the Hub (a stream is not opened by hand).
+    #[doc(hidden)]
+    pub fn for_token(token: &str) -> Again {
+        Again {
+            token: token.to_owned(),
+            inner: false,
+            client: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            opened_replaced: None,
+        }
+    }
+
     pub async fn run(&self, app: &App) -> openseat_types::Result<Principal> {
         if self.inner {
             app.auth
@@ -243,7 +258,7 @@ impl Again {
         } else {
             let p = app
                 .auth
-                .authenticate_bearer_again(&self.token, Some(self.client))
+                .authenticate_bearer_again(&self.token, Some(self.client), self.opened_replaced)
                 .await?;
             if p.is_dashboard() {
                 refuse_with_dashboard_off(app)
@@ -271,6 +286,7 @@ impl Caller {
             token: self.token.clone(),
             inner: self.inner,
             client: self.ctx.client,
+            opened_replaced: self.p.dashboard.and_then(|d| d.replaced_at),
         }
     }
 
@@ -635,7 +651,8 @@ async fn grant(
         if !by_own_access {
             return Err(Error::new(
                 ErrorCode::AuthFreshSigninRequired,
-                "An administrator reaches a space that is not their own, or shared with them,                  only after a sign-in within the last 15 minutes, with the password or the \
+                "An administrator reaches a space that is not their own, or shared with them, \
+                 only after a sign-in within the last 15 minutes, with the password or the \
                  provider asked again. Sign in again, and the dashboard goes on.",
             )
             .into());

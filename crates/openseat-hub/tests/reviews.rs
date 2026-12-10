@@ -172,6 +172,34 @@ impl World {
         reply.json()
     }
 
+    /// Alice changes the space with her own token, as another person
+    /// could while a review waits.
+    fn patch(&self, body: &Value) -> Reply {
+        let revision = self.space()["revision"].as_i64().unwrap().to_string();
+        let reply = common::http(
+            self.hub.port,
+            "PATCH",
+            &self.hub.host(),
+            "/api/v1/spaces/report",
+            &[
+                ("Authorization", &format!("Bearer {}", self.alice.token)),
+                ("Content-Type", "application/json"),
+                ("If-Match", &revision),
+            ],
+            Some(body.to_string().as_bytes()),
+        );
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        reply
+    }
+
+    fn row(&self, id: &str) -> openseat_store::model::Review {
+        self.hub
+            .runtime
+            .block_on(self.hub.app.store.review(id))
+            .unwrap()
+            .unwrap()
+    }
+
     fn secrets(&self) -> Vec<String> {
         let reply = self.hub.api(
             "GET",
@@ -669,4 +697,281 @@ fn only_the_dashboards_token_prepares_a_review() {
     );
     assert_eq!(reply.status, 403);
     assert_eq!(code_of(&reply), "auth.review_required");
+}
+
+#[test]
+fn a_key_at_its_current_value_is_not_stored_and_puts_nothing_back() {
+    // DB-26 (1): a review stores and makes what its page shows. The strong
+    // key `launch.command` is at its current value in the patch, so it is
+    // not shown and not stored.
+    let w = world();
+    w.patch(&json!({ "settings": { "launch": { "command": ["serve", "a"] } } }));
+    let id = w.prepared(json!([{
+        "kind": "settings",
+        "settings": {
+            "launch": { "command": ["serve", "a"] },
+            "capacity": { "max_instances": 3 }
+        }
+    }]));
+    let row = w.row(&id);
+    assert!(!row.changes.contains("command"), "{}", row.changes);
+    assert!(!row.changes.contains("serve"), "{}", row.changes);
+    let page = w.page(&id).text();
+    assert!(page.contains("capacity.max_instances"), "{page}");
+    assert!(!page.contains("launch.command"), "{page}");
+
+    // Another person changes the command meanwhile: the review makes
+    // nothing, and the command stays theirs.
+    w.patch(&json!({ "settings": { "launch": { "command": ["serve", "b"] } } }));
+    let done = agree(&w.hub, &w.alice.cookie, &id);
+    assert_eq!(done.status, 409, "{}", done.text());
+    assert_eq!(
+        w.space()["settings"]["launch"]["command"],
+        json!(["serve", "b"])
+    );
+    assert_eq!(
+        w.space()["settings"]["capacity"]["max_instances"],
+        Value::Null
+    );
+    assert_eq!(w.review(&id).json()["error"], "review.object_changed");
+}
+
+#[test]
+fn a_review_without_a_change_in_between_leaves_the_strong_keys_alone() {
+    let w = world();
+    w.patch(&json!({ "settings": { "launch": { "command": ["serve", "a"] } } }));
+    let id = w.prepared(json!([{
+        "kind": "settings",
+        "settings": {
+            "launch": { "command": ["serve", "a"] },
+            "capacity": { "max_instances": 3 }
+        }
+    }]));
+    assert_eq!(agree(&w.hub, &w.alice.cookie, &id).status, 303);
+    let space = w.space();
+    assert_eq!(space["settings"]["capacity"]["max_instances"], 3);
+    assert_eq!(
+        space["settings"]["launch"]["command"],
+        json!(["serve", "a"])
+    );
+}
+
+#[test]
+fn the_settings_of_a_review_are_one_update() {
+    // DB-26 (2): one update, so one new revision, whatever the number of
+    // changes of settings.
+    let w = world();
+    let before = w.space()["revision"].as_i64().unwrap();
+    let id = w.prepared(json!([
+        { "kind": "settings", "settings": { "capacity": { "max_instances": 3 } } },
+        { "kind": "settings", "settings": { "retention": { "versions_kept": 5 } } }
+    ]));
+    let page = w.page(&id).text();
+    assert!(page.contains("capacity.max_instances"), "{page}");
+    assert!(page.contains("retention.versions_kept"), "{page}");
+    assert_eq!(agree(&w.hub, &w.alice.cookie, &id).status, 303);
+    let space = w.space();
+    assert_eq!(space["settings"]["capacity"]["max_instances"], 3);
+    assert_eq!(space["settings"]["retention"]["versions_kept"], 5);
+    assert_eq!(space["revision"].as_i64().unwrap(), before + 1);
+}
+
+#[test]
+fn a_key_or_a_secret_named_twice_is_refused_when_the_review_is_prepared() {
+    // DB-26 (4).
+    let w = world();
+    let twice = w.prepare(json!([
+        { "kind": "settings", "settings": { "capacity": { "max_instances": 3 } } },
+        { "kind": "settings", "settings": { "capacity": { "max_instances": 4 } } }
+    ]));
+    assert_eq!(twice.status, 400, "{}", twice.text());
+    let set_and_unset = w.prepare(json!([
+        { "kind": "settings", "settings": { "capacity": { "max_instances": 3 } } },
+        { "kind": "settings", "unset": ["capacity.max_instances"] }
+    ]));
+    assert_eq!(set_and_unset.status, 400, "{}", set_and_unset.text());
+    let secrets = w.prepare(json!([
+        { "kind": "secret_set", "name": "K", "value": "1" },
+        { "kind": "secret_delete", "name": "K" }
+    ]));
+    assert_eq!(secrets.status, 400, "{}", secrets.text());
+}
+
+#[test]
+fn a_secret_that_appeared_since_the_review_refuses_it_and_nothing_is_made() {
+    // DB-26 (3): the review noted the names the space had.
+    let w = world();
+    let id = w.prepared(json!([
+        { "kind": "settings", "settings": { "capacity": { "max_instances": 3 } } },
+        { "kind": "secret_set", "name": "KEY", "value": "from-the-review" }
+    ]));
+    let put = w.hub.api(
+        "PUT",
+        "/api/v1/spaces/report/secrets/KEY",
+        Some(&w.alice.token),
+        Some(&json!({ "value": "from-someone-else" }).to_string()),
+    );
+    assert!(put.status < 300, "{}", put.text());
+    let done = agree(&w.hub, &w.alice.cookie, &id);
+    assert_eq!(done.status, 409, "{}", done.text());
+    assert_eq!(
+        w.space()["settings"]["capacity"]["max_instances"],
+        Value::Null
+    );
+    let review = w.review(&id).json();
+    assert_eq!(review["state"], "failed");
+    assert_eq!(review["error"], "review.object_changed");
+    assert_eq!(review["changes_made"], 0);
+    assert_eq!(review["changes_total"], 2);
+}
+
+#[test]
+fn a_review_that_stopped_part_way_says_what_was_made() {
+    // DB-26 (5): the settings are made, then the deletion of a secret the
+    // space has not is refused; the page and the answer say so.
+    let w = world();
+    let id = w.prepared(json!([
+        { "kind": "settings", "settings": { "capacity": { "max_instances": 3 } } },
+        { "kind": "secret_delete", "name": "NOT_THERE" }
+    ]));
+    let done = agree(&w.hub, &w.alice.cookie, &id);
+    assert!(done.status >= 400, "{}", done.text());
+    let text = done.text();
+    assert!(text.contains("Made before it stopped"), "{text}");
+    assert!(text.contains("capacity.max_instances"), "{text}");
+    assert!(text.contains("Not made"), "{text}");
+    assert_eq!(w.space()["settings"]["capacity"]["max_instances"], 3);
+    let review = w.review(&id).json();
+    assert_eq!(review["state"], "failed");
+    assert_eq!(review["changes_made"], 1);
+    assert_eq!(review["changes_total"], 2);
+    // The page of a used review says it too.
+    let page = w.page(&id);
+    assert!(
+        page.text().contains("1 of 2 changes were made"),
+        "{}",
+        page.text()
+    );
+}
+
+/// The same review, as another row, with times of its own.
+fn clone_row(w: &World, id: &str, new_id: &str, created: i64, expires: i64) {
+    let mut row = w.row(id);
+    row.id = new_id.to_owned();
+    row.created_at = created;
+    row.expires_at = expires;
+    let now = w.hub.app.now();
+    assert!(
+        w.hub
+            .runtime
+            .block_on(w.hub.app.store.insert_review(&row, 50, now))
+            .unwrap()
+    );
+}
+
+#[test]
+fn a_sealed_value_is_emptied_when_the_review_runs_out() {
+    // DB-26 (6): not at a later sweep. Whoever looks at the review after
+    // its time empties it, and so does the sweep of the store.
+    let w = world();
+    let id = w.prepared(json!([{ "kind": "secret_set", "name": "K", "value": "sealed-text" }]));
+    assert!(w.row(&id).changes.contains("sealed"));
+    let now = w.hub.app.now();
+    clone_row(&w, &id, "ran-out-a", now - 400_000, now - 100_000);
+    clone_row(&w, &id, "ran-out-b", now - 400_000, now - 100_000);
+    assert_ne!(w.row("ran-out-a").changes, "[]");
+    // The page of one, and the answer of the API for the other.
+    let page = w.hub.page(Some(&w.alice.cookie), "/auth/review/ran-out-a");
+    assert_eq!(page.status, 410, "{}", page.text());
+    assert_eq!(w.row("ran-out-a").changes, "[]");
+    assert_eq!(w.review("ran-out-b").json()["state"], "expired");
+    assert_eq!(w.row("ran-out-b").changes, "[]");
+    // The review that waits keeps its changes.
+    assert_ne!(w.row(&id).changes, "[]");
+}
+
+#[test]
+fn a_review_that_was_used_and_not_finished_is_running() {
+    // DB-26 (6): a state of its own, not "waiting".
+    let w = world();
+    let id = w.prepared(SET_SIZE(2));
+    let session = w.row(&id).session_id;
+    let used = w
+        .hub
+        .runtime
+        .block_on(w.hub.app.store.use_review(&id, session, w.hub.app.now()))
+        .unwrap();
+    assert!(used.is_some());
+    assert_eq!(w.review(&id).json()["state"], "running");
+    let page = w.page(&id);
+    assert_eq!(page.status, 409);
+    assert!(page.text().contains("being made"), "{}", page.text());
+}
+
+#[test]
+fn the_page_names_the_space_by_name_kind_and_id() {
+    // DB-26 (8).
+    let w = world();
+    let id = w.prepared(SET_SIZE(2));
+    let text = w.page(&id).text();
+    let space_id = w.row(&id).space_id.to_string();
+    assert!(text.contains("report"), "{text}");
+    assert!(text.contains(&space_id), "{text}");
+    assert!(text.contains("kind:"), "{text}");
+}
+
+#[test]
+fn with_the_dashboard_off_no_review_is_shown_confirmed_or_read() {
+    // DB-26 (7): a review left from before is as good as none. The row is
+    // made for a session of a Hub that has the dashboard off.
+    let on = world();
+    let id = on.prepared(SET_SIZE(2));
+    let row = on.row(&id);
+    drop(on);
+
+    let hub = PlainHub::start("");
+    hub.person("alice", "publisher");
+    hub.add_space(
+        "report",
+        "alice",
+        Visibility::Private,
+        None,
+        "fastapi",
+        T0 + 1,
+    );
+    let (cookie, session) = hub.sign_in_of("alice");
+    let space = hub
+        .runtime
+        .block_on(openseat_store::repo::SpaceRepo::space_by_name(
+            &hub.app.store,
+            "report",
+        ))
+        .unwrap()
+        .unwrap();
+    let mut mine = row;
+    mine.id = "left-over".to_owned();
+    mine.space_id = space.id;
+    mine.space_revision = space.revision;
+    mine.session_id = session;
+    mine.user_id = space.owner_id;
+    let now = hub.app.now();
+    mine.created_at = now;
+    mine.expires_at = now + 300_000;
+    assert!(
+        hub.runtime
+            .block_on(hub.app.store.insert_review(&mine, 5, now))
+            .unwrap()
+    );
+    let page = hub.page(Some(&cookie), "/auth/review/left-over");
+    assert_eq!(page.status, 404, "{}", page.text());
+    let done = agree(&hub, &cookie, "left-over");
+    assert_eq!(done.status, 404, "{}", done.text());
+    assert_eq!(
+        hub.runtime
+            .block_on(hub.app.store.review("left-over"))
+            .unwrap()
+            .unwrap()
+            .used_at,
+        None
+    );
 }

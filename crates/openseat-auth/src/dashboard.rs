@@ -215,11 +215,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .dashboard_lookup(presented, source_addr, Lookup::Request)
             .await?;
         let now = self.now();
-        // A token that was replaced is accepted for a short while (so that
-        // the calls in flight succeed), but it makes no successor: the
-        // dashboard holds the one it was given.
-        if found.replaced {
-            return Err(invalid_credentials());
+        // A second renewal of one token is use of a replaced token at once,
+        // within the grace or not (DB-27 (3)): each tab has a token of its
+        // own, so the dashboard never renews one twice, and whoever does
+        // holds a copy.
+        if found.replaced_at.is_some() {
+            return Err(self
+                .token_reused(&found.user, found.session_id, source_addr)
+                .await);
         }
         let (session, user) = self
             .bound_session(found.session_id)
@@ -230,9 +233,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .await?
         {
             Some(issued) => Ok(issued),
-            // Another renewal replaced it between the look-up and now: it
-            // was replaced a moment ago, which is no sign of a copy.
-            None => Err(invalid_credentials()),
+            // Another renewal replaced it between the look-up and now: two
+            // renewals of one token, and one of them is a copy (DB-27 (3)).
+            None => Err(self.token_reused(&user, session.id, source_addr).await),
         }
     }
 
@@ -252,13 +255,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// The principal of the dashboard's token for a followed stream that
     /// checks its caller again (DB-25 (1)): the token it was opened with,
     /// replaced or not, expired or not, is good as long as its session and
-    /// its user are.
+    /// its user are. A stream opened with a token that was already replaced
+    /// (`opened_replaced` is when) ends with the grace after that (DB-27 (2)).
     pub(crate) async fn authenticate_dashboard_again(
         &self,
         value: &str,
         source_addr: Option<IpAddr>,
+        opened_replaced: Option<Millis>,
     ) -> Result<Principal> {
-        self.authenticate_dashboard_as(value, source_addr, Lookup::Stream)
+        self.authenticate_dashboard_as(value, source_addr, Lookup::Stream { opened_replaced })
             .await
     }
 
@@ -286,6 +291,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             dashboard: Some(DashboardSession {
                 session: session.id,
                 signed_in_at: session.signed_in_at,
+                replaced_at: found.replaced_at,
             }),
             source_addr,
         })
@@ -304,7 +310,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     .token_lookup_of(value, TokenForm::Dashboard)
                     .await
             }
-            Lookup::Stream => self.inner.cache.token_lookup_dashboard_again(value).await,
+            Lookup::Stream { .. } => self.inner.cache.token_lookup_dashboard_again(value).await,
         };
         let found = match looked {
             TokenLookup::Found(found) => found,
@@ -330,13 +336,22 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .await
             .map_err(db)?
             .ok_or_else(invalid_credentials)?;
-        let mut replaced = false;
+        let mut replaced_at = None;
         if let Some(at) = binding.replaced_at {
+            let within_grace = self.now() - at <= REPLACED_GRACE;
             match mode {
-                // A stream keeps the token it was opened with.
-                Lookup::Stream => replaced = true,
+                // A stream keeps the token it was opened with, unless it was
+                // opened with one already replaced: that ends with the grace,
+                // and is no theft (the stream was opened within it).
+                Lookup::Stream {
+                    opened_replaced: None,
+                } => replaced_at = Some(at),
+                Lookup::Stream {
+                    opened_replaced: Some(_),
+                } if within_grace => replaced_at = Some(at),
+                Lookup::Stream { .. } => return Err(invalid_credentials()),
                 // A call in flight at the renewal.
-                Lookup::Request if self.now() - at <= REPLACED_GRACE => replaced = true,
+                Lookup::Request if within_grace => replaced_at = Some(at),
                 // Long after: a copy of it may be in use.
                 Lookup::Request => {
                     return Err(self
@@ -346,7 +361,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             }
         }
         Ok(Found {
-            replaced,
+            replaced_at,
             token: found.token.id,
             session_id: binding.session_id,
             user: found.user,
@@ -440,13 +455,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
 enum Lookup {
     /// A request of the API.
     Request,
-    /// A followed stream that checks its caller again.
-    Stream,
+    /// A followed stream that checks its caller again; `opened_replaced` is
+    /// when the token it was opened with was replaced, if it already was.
+    Stream { opened_replaced: Option<Millis> },
 }
 
 struct Found {
-    /// Whether the token was replaced (a renewal made a successor).
-    replaced: bool,
+    /// When the token was replaced (a renewal made a successor), if it was.
+    replaced_at: Option<Millis>,
     token: TokenId,
     session_id: SessionId,
     user: User,

@@ -11167,3 +11167,25 @@ The round answers decision C142 of the specification (the review
   page's policy started from the page. Firefox and WebKit have not run.
 - Docs: `docs/dashboard-build.md`.
 
+
+### Dashboard, D3a2 and D3a3: changed after their review (DB-26, DB-27)
+
+- The sweep no longer deletes the row of a dashboard token while its
+  session lives, so a followed stream does not end ten minutes after it
+  was opened. A stream opened with an already replaced token ends with that
+  token's 30 seconds. A second renewal of one token, within the 30 seconds
+  or as the loser of a race, ends every dashboard token of the session and
+  records `dashboard.token_reused`. Making a code takes the session's row
+  (PostgreSQL), so the limit of ten holds under load.
+- A review stores and makes what its page shows: only the settings that
+  change, with their new values, as one update on the revision it noted (a
+  strong key at its current value is no longer stored). It notes the secret
+  names the space had and refuses at Confirm if they differ; two changes of
+  one key or secret are refused; a review that stopped part way says how
+  many changes were made (`changes_made`, `changes_total`); a review used
+  and not finished is `running`; a sealed value is emptied when the review
+  runs out; with the dashboard off no review is shown, confirmed or read;
+  the page names the space by name, kind and id.
+- Store: `empty_expired_reviews`. Tests: `reviews.rs` (22),
+  `dashboard_token.rs` (20), the store's conformance on both databases and
+  two races on PostgreSQL.

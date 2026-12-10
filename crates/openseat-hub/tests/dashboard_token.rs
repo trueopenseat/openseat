@@ -464,6 +464,12 @@ fn an_administrator_s_reads_need_a_sign_in_by_proof_within_fifteen_minutes() {
 /// The cookie of a session of `name` that holds no proof of a sign-in: as
 /// after an ordinary sign-in through a provider.
 fn unproven_cookie(hub: &PlainHub, name: &str) -> String {
+    session_cookie(hub, name, None)
+}
+
+/// The cookie of a session of `name` that signed in by proof at `proved`
+/// (milliseconds), or never.
+fn session_cookie(hub: &PlainHub, name: &str, proved: Option<i64>) -> String {
     use openseat_auth::session::CookieKind;
     use openseat_store::repo::UserRepo;
     let value = "u".repeat(43);
@@ -482,7 +488,7 @@ fn unproven_cookie(hub: &PlainHub, name: &str) -> String {
             value_hash: openseat_secrets::token_hash(&value),
             expires_at: now + 3_600_000,
             last_seen_at: now,
-            signed_in_at: None,
+            signed_in_at: proved,
             not_after: None,
         };
         hub.app.store.insert_session(&session).await.unwrap();
@@ -501,8 +507,7 @@ fn a_renewal_makes_a_successor_and_the_old_token_goes_on_working_for_the_grace()
     // DB-25 (1): within the thirty seconds after a renewal the replaced
     // token is accepted as before, so a copy in another tab or a request
     // in flight is not taken for a theft. A second renewal with it is
-    // refused and ends nothing. What follows the grace (the end of every
-    // token, and the event) is covered by the clock test of the auth crate.
+    // refused and ends every token (DB-27 (3)).
     let hub = PlainHub::start(ON);
     let alice = hub.person("alice", "publisher");
     let first = token_of(&hub, &alice.cookie);
@@ -527,18 +532,23 @@ fn a_renewal_makes_a_successor_and_the_old_token_goes_on_working_for_the_grace()
     assert_ne!(first, second);
     assert_eq!(call(&hub, "GET", "/api/v1/users/me", &second).status, 200);
     assert_eq!(call(&hub, "GET", "/api/v1/users/me", &first).status, 200);
-    // The replaced token does not renew again, and that ends nothing.
+    // DB-27 (3): a second renewal of one token, even inside the grace, is
+    // use of a replaced token: it is refused and ends every token of the
+    // session, and the event is recorded once.
     assert_eq!(renew(&first).status, 401);
-    assert_eq!(call(&hub, "GET", "/api/v1/users/me", &second).status, 200);
-    assert_eq!(call(&hub, "GET", "/api/v1/users/me", &first).status, 200);
-    // The successor renews.
-    assert_eq!(renew(&second).status, 200);
+    assert_eq!(call(&hub, "GET", "/api/v1/users/me", &second).status, 401);
+    assert_eq!(call(&hub, "GET", "/api/v1/users/me", &first).status, 401);
+    assert_eq!(renew(&second).status, 401);
     let events = hub.runtime.block_on(async {
         use openseat_store::repo::EventRepo;
         hub.app.events.flush().await;
         hub.app.store.list_events(None, None, 500).await.unwrap()
     });
-    assert!(events.iter().all(|e| e.kind != "dashboard.token_reused"));
+    let reused = events
+        .iter()
+        .filter(|e| e.kind == "dashboard.token_reused")
+        .count();
+    assert_eq!(reused, 1, "{events:?}");
     let text = serde_json::to_string(&events).unwrap();
     assert!(!text.contains(&first) && !text.contains(&second), "{text}");
 }
@@ -810,4 +820,229 @@ fn a_disabled_user_and_a_changed_password_end_the_token() {
         call(&hub, "GET", "/api/v1/users/me", &alice_token).status,
         401
     );
+}
+
+/// A stream of the events of a space, opened with `token`.
+fn open_stream(hub: &PlainHub, token: &str, space: &str) -> std::net::TcpStream {
+    use std::io::Write;
+    let mut stream = std::net::TcpStream::connect(("localhost", hub.port)).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_millis(300)))
+        .unwrap();
+    let request = format!(
+        "GET /api/v1/spaces/{space}/events?follow=true HTTP/1.1\r\nHost: {}\r\n\
+         Authorization: Bearer {token}\r\nOrigin: {}\r\nSec-Fetch-Site: same-site\r\n\r\n",
+        hub.host(),
+        dash_origin(hub)
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    stream
+}
+
+fn user_id(hub: &PlainHub, name: &str) -> openseat_types::id::UserId {
+    hub.runtime.block_on(async {
+        use openseat_store::repo::UserRepo;
+        hub.app.store.user_by_name(name).await.unwrap().unwrap().id
+    })
+}
+
+fn wait_for_follows(hub: &PlainHub, user: openseat_types::id::UserId, want: usize, secs: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while hub.app.follows.count(user) != want {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the follows are not {want}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+#[test]
+fn the_sweep_leaves_the_token_of_a_live_session_and_its_stream_goes_on() {
+    // DB-27 (1): the sweep deleted the row of an expired dashboard token,
+    // and the stream, which checks again with it, ended ten minutes after
+    // it was opened, though the session lived.
+    use openseat_types::project::Visibility;
+    use std::io::Read;
+    let hub = PlainHub::start(&format!("{ON}\n[access]\ncache_ttl = \"1s\"\n"));
+    let alice = hub.person("alice", "publisher");
+    hub.add_space("alice-app", "alice", Visibility::Private, None, "", 1);
+    let token = token_of(&hub, &alice.cookie);
+    let user = user_id(&hub, "alice");
+    let mut stream = open_stream(&hub, &token, "alice-app");
+    wait_for_follows(&hub, user, 1, 10);
+    // The sweep, as it is hours later: the token is long expired.
+    let later = hub.app.now() + 2 * 3_600_000;
+    let hash = openseat_secrets::token_hash(&token);
+    hub.runtime.block_on(async {
+        use openseat_store::repo::{DashboardRepo, TokenRepo};
+        hub.app.store.delete_expired_tokens(later).await.unwrap();
+        hub.app.store.delete_expired_dashboard(later).await.unwrap();
+        assert!(
+            hub.app.store.token_by_hash(&hash).await.unwrap().is_some(),
+            "the sweep deleted the token of a live session"
+        );
+    });
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    assert_eq!(hub.app.follows.count(user), 1);
+    let mut buffer = [0u8; 1024];
+    assert!(
+        !matches!(stream.read(&mut buffer), Ok(0)),
+        "the stream was closed"
+    );
+    // The token itself is no pass any more (it expired), and ends nothing.
+    drop(stream);
+    wait_for_follows(&hub, user, 0, 10);
+}
+
+#[test]
+fn two_renewals_at_once_end_every_token_and_are_recorded_once() {
+    // DB-27 (3), over HTTP.
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    let first = token_of(&hub, &alice.cookie);
+    let origin = dash_origin(&hub);
+    let renew = || {
+        common::http(
+            hub.port,
+            "POST",
+            &hub.host(),
+            "/api/v1/auth/dashboard-token/renew",
+            &[
+                ("Authorization", &format!("Bearer {first}")),
+                ("Origin", &origin),
+                ("Sec-Fetch-Site", "same-site"),
+            ],
+            None,
+        )
+    };
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(renew);
+        let b = scope.spawn(renew);
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    let mut statuses = [a.status, b.status];
+    statuses.sort_unstable();
+    // Whichever came second, it was use of a replaced token.
+    assert_eq!(statuses, [200, 401], "{} / {}", a.text(), b.text());
+    let winner = if a.status == 200 { &a } else { &b };
+    let successor = winner.json()["token"].as_str().unwrap().to_owned();
+    assert_eq!(
+        call(&hub, "GET", "/api/v1/users/me", &successor).status,
+        401
+    );
+    assert_eq!(call(&hub, "GET", "/api/v1/users/me", &first).status, 401);
+    let events = hub.runtime.block_on(async {
+        use openseat_store::repo::EventRepo;
+        hub.app.events.flush().await;
+        hub.app.store.list_events(None, None, 500).await.unwrap()
+    });
+    let reused = events
+        .iter()
+        .filter(|e| e.kind == "dashboard.token_reused")
+        .count();
+    assert_eq!(reused, 1, "{events:?}");
+    // Another tab makes its own token by its own exchange.
+    let other = hub.cookie_of("alice");
+    let own = token_of(&hub, &other);
+    assert_eq!(call(&hub, "GET", "/api/v1/users/me", &own).status, 200);
+}
+
+#[test]
+fn with_the_dashboard_off_a_token_that_was_made_is_no_pass_and_no_stream_goes_on() {
+    // DB-27 (4) of the order: a Hub with the dashboard off, and a token and
+    // a session that came from before. The token is refused for a request
+    // and for the check of a stream alike.
+    use openseat_auth::dashboard::DashboardAuthorized;
+    let hub = PlainHub::start("");
+    hub.person("alice", "publisher");
+    let (cookie, _) = hub.sign_in_of("alice");
+    let value = cookie.split_once('=').unwrap().1.to_owned();
+    let s = secret(1);
+    let token = hub.runtime.block_on(async {
+        let code = match hub
+            .app
+            .auth
+            .authorize_dashboard(Some(&value), &challenge_of(&s))
+            .await
+            .unwrap()
+        {
+            DashboardAuthorized::Code(code) => code,
+            other => panic!("no code: {other:?}"),
+        };
+        hub.app
+            .auth
+            .exchange_dashboard_code(&code, &s)
+            .await
+            .unwrap()
+            .value
+    });
+    let reply = call(&hub, "GET", "/api/v1/users/me", &token);
+    assert_eq!(reply.status, 401, "{}", reply.text());
+    let again = openseat_hub::api::Again::for_token(&token);
+    let rechecked = hub.runtime.block_on(again.run(&hub.app));
+    assert!(rechecked.is_err(), "a stream of a dashboard token went on");
+}
+
+#[test]
+fn an_administrator_with_no_fresh_sign_in_reaches_no_run_deployment_or_change_by_the_role_alone() {
+    // The rule of DB-25 (3) holds on the routes keyed by an id too.
+    use openseat_store::conformance::{bundle, change, deployment, runs, version};
+    use openseat_store::model::ChangeKind;
+    use openseat_store::repo::{DeploymentRepo, RunRepo, SpaceRepo, UserRepo};
+    use openseat_types::project::Visibility;
+    let hub = PlainHub::start(ON);
+    hub.person("alice", "publisher");
+    let id = hub.add_space("alice-private", "alice", Visibility::Private, None, "", 1);
+    let (deployment_id, run_id, change_id) = hub.runtime.block_on(async {
+        let space = hub.app.store.space(id).await.unwrap().unwrap();
+        let owner = hub.app.store.user_by_name("alice").await.unwrap().unwrap();
+        let bundle = bundle(&space, &"a".repeat(64));
+        hub.app.store.insert_bundle(&bundle).await.unwrap();
+        let made = version(&bundle);
+        hub.app.store.insert_version(&made).await.unwrap();
+        let deployment = deployment(&bundle, &owner);
+        hub.app.store.lock_space(&deployment).await.unwrap();
+        let run = runs::run(&made, &owner);
+        hub.app.store.insert_run(&run).await.unwrap();
+        let change = change(&space, &owner, ChangeKind::Settings);
+        hub.app.store.insert_change(&change).await.unwrap();
+        (deployment.id, run.id, change.id)
+    });
+    let stale = token_of(&hub, &unproven_cookie(&hub, "admin"));
+    let fresh = token_of(&hub, &hub.admin_person().cookie);
+    for path in [
+        format!("/api/v1/deployments/{deployment_id}"),
+        format!("/api/v1/runs/{run_id}"),
+        format!("/api/v1/changes/{change_id}"),
+    ] {
+        let reply = call(&hub, "GET", &path, &stale);
+        assert_eq!(reply.status, 403, "{path}: {}", reply.text());
+        assert_eq!(error_code(&reply), "auth.fresh_signin_required", "{path}");
+        let reply = call(&hub, "GET", &path, &fresh);
+        assert_eq!(reply.status, 200, "{path}: {}", reply.text());
+    }
+}
+
+#[test]
+fn a_stream_of_an_administrator_ends_when_fifteen_minutes_have_passed_since_the_proof() {
+    use openseat_types::project::Visibility;
+    let hub = PlainHub::start(&format!("{ON}\n[access]\ncache_ttl = \"1s\"\n"));
+    hub.person("alice", "publisher");
+    hub.add_space("alice-private", "alice", Visibility::Private, None, "", 1);
+    // The administrator proved a sign-in a little less than fifteen
+    // minutes ago: the stream opens, and ends at a recheck soon after.
+    let cookie = session_cookie(&hub, "admin", Some(now_millis() - 15 * 60_000 + 5_000));
+    let token = token_of(&hub, &cookie);
+    let admin = user_id(&hub, "admin");
+    let _stream = open_stream(&hub, &token, "alice-private");
+    wait_for_follows(&hub, admin, 1, 10);
+    wait_for_follows(&hub, admin, 0, 20);
 }

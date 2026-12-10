@@ -3633,6 +3633,26 @@ pub async fn reviews<S: Store>(store: &S) {
     assert!(store.review("rv-2").await.unwrap().is_none());
     assert!(store.review("rv-5").await.unwrap().is_some());
 
+    // What ran out unused is emptied at once, what waits keeps its changes
+    // (DB-26 (6)), and a second call finds nothing more.
+    let mut sealed = review("rv-sealed", &phone);
+    sealed.changes = r#"[{"kind":"secret_set","sealed":"x"}]"#.to_owned();
+    sealed.expires_at = T0 + 1_000;
+    let mut waiting = review("rv-waiting", &phone);
+    waiting.changes = sealed.changes.clone();
+    assert!(store.insert_review(&sealed, 5, T0).await.unwrap());
+    assert!(store.insert_review(&waiting, 5, T0).await.unwrap());
+    assert_eq!(store.empty_expired_reviews(T0 + 2_000).await.unwrap(), 1);
+    assert_eq!(
+        store.review("rv-sealed").await.unwrap().unwrap().changes,
+        "[]"
+    );
+    assert_eq!(
+        store.review("rv-waiting").await.unwrap().unwrap().changes,
+        waiting.changes
+    );
+    assert_eq!(store.empty_expired_reviews(T0 + 2_000).await.unwrap(), 0);
+
     // A review ends with its session.
     store.delete_session(phone.id).await.unwrap();
     assert!(store.review("rv-4").await.unwrap().is_none());

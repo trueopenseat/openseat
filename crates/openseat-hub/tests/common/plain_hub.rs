@@ -174,6 +174,11 @@ impl PlainHub {
 
     /// The session cookie of a new sign-in of the user.
     pub fn cookie_of(&self, name: &str) -> String {
+        self.sign_in_of(name).0
+    }
+
+    /// The session cookie of a new sign-in of the user, and the session.
+    pub fn sign_in_of(&self, name: &str) -> (String, openseat_types::id::SessionId) {
         let client = IpAddr::V4(Ipv4Addr::LOCALHOST);
         self.runtime.block_on(async {
             let signed_in = self.app.auth.sign_in(name, PASSWORD, client).await.unwrap();
@@ -183,7 +188,14 @@ impl PlainHub {
                 .cookies()
                 .set(CookieKind::Session, &signed_in.value, false)
                 .unwrap();
-            cookie.split(';').next().unwrap().to_owned()
+            let session = openseat_store::repo::SessionRepo::session_by_hash(
+                &self.app.store,
+                &openseat_secrets::token_hash(&signed_in.value),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            (cookie.split(';').next().unwrap().to_owned(), session.id)
         })
     }
 

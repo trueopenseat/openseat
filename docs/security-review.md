@@ -942,10 +942,16 @@ second person. The document that says what the token is and does:
     it.
 *   **A copy.** A replaced token stays in the database, marked, until it
     expires, and is accepted for 30 seconds after its replacement (a second
-    tab, a call in flight). A renewal with it is refused and ends nothing.
-    After the 30 seconds its use ends every dashboard token of the session
-    and records `dashboard.token_reused` (the user, the address, a count;
-    never a value). The replacement is one statement that decides, so two
+    tab, a call in flight). A second renewal of one token, within the 30
+    seconds or as the loser of a race, is use of a replaced token (DB-27
+    (3)); so is any use after the 30 seconds. It ends every dashboard token
+    of the session and records `dashboard.token_reused` (the user, the
+    address, a count; never a value). The sweep leaves a dashboard token's
+    row while its session lives (DB-27 (1)), and a stream opened with a
+    token already replaced ends with that token's 30 seconds and ends
+    nothing else (DB-27 (2)). Making a code takes the session's row too (DB-27
+    (4)), after the lock order of `delete_user`: a deadlock there is retried
+    (`40P01`). The replacement is one statement that decides, so two
     renewals of one token make one successor. On PostgreSQL making a token
     and ending the tokens take the session's row first (kind O), so a
     renewal cannot leave a live successor of an ended session. A followed
@@ -1138,15 +1144,34 @@ page the dashboard does not write; the Hub then makes it as the person.
     `review.used`.
 *   **A short life.** Five minutes to agree; the row is kept an hour more
     and the sweep removes it. A press after the five minutes makes nothing.
-*   **The revision.** The review notes the space's revision; before the
-    first change the Hub checks that the space still has it and has the same
-    identity, else none is made (`review.object_changed`). The changes then
-    follow in order, each on the revision the earlier one left; if one
-    fails the review is `failed` with the error, and the ones before it
-    stay made: each is an ordinary change with its own event.
-*   **Secrets.** A secret's value is sealed in the row with the Hub's key
-    at prepare time (the Hub's key for sealed values) and the row's
-    changes are emptied when the review ends, with whatever outcome. `Debug` of a change shows no value; no
+*   **What is stored is what is shown (DB-26 (1)).** A review stores only the
+    keys that change, with their new values: a key sent at its current
+    value (a strong one too, such as `launch.command`) is neither shown nor
+    stored, so it cannot put a value back over another person's change.
+*   **The revision (DB-26 (2)).** All the settings of a review are **one**
+    update, made on the revision the review noted; the update's own
+    transaction is the check, so a space that another person changed meanwhile
+    refuses the review (`review.object_changed`) and nothing of the settings
+    is made. Two changes of one setting or one secret in a review are
+    refused when it is prepared (DB-26 (4)).
+*   **Secrets (DB-26 (3)).** A review notes whether the space had each
+    secret it touches; at Confirm a difference refuses the whole review
+    before any change. The secrets are then made in order, each as an
+    ordinary change with its own event. `done` means the Hub holds the
+    change; an instance takes a secret as the deployer replaces it.
+*   **Part way (DB-26 (5)).** If a change is refused after others were made,
+    the review is `failed`, and the page and the answer say how many of how
+    many were made (`changes_made`, `changes_total`) and which.
+*   **Secrets sealed (DB-26 (6)).** A secret's value is sealed in the row with
+    the Hub's key at prepare time. The row's changes are emptied when the
+    review ends with whatever outcome, and when it runs out unused: a timer
+    at its end, every read of it after its time, and the sweep. A review
+    that was used and not finished is `running`, a state of its own.
+*   **Dashboard off (DB-26 (7)).** No review is shown, confirmed or read. The
+    page names the space by name, kind and id (DB-26 (8)). That a
+    double-click can move the window under the pointer is a standing risk
+    (DB-26 (9)).
+*   **Sealed values.** `Debug` of a change shows no value; no
     event, log line or answer has it.
 *   **No sign-in.** A review reads the session and writes nothing to it, and
     makes no token: no `signed_in_at` is set, so a change that needs a

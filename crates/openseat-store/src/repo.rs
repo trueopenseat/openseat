@@ -496,7 +496,9 @@ pub trait TokenRepo: Send + Sync {
     /// is stored, in any state, or was: revoked, purged after its expiry,
     /// or deleted with its user.
     fn connect_key_known(&self, hash: &str) -> impl Future<Output = StoreResult<bool>> + Send;
-    /// Deletes tokens that expired at or before `now`. Returns how many.
+    /// Deletes tokens that expired at or before `now`, except those of the
+    /// dashboard, whose rows go with their session (DB-27 (1)): a followed
+    /// stream holds a token past its expiry. Returns how many.
     fn delete_expired_tokens(&self, now: Millis) -> impl Future<Output = StoreResult<u64>> + Send;
 
     fn login_attempt(
@@ -701,6 +703,10 @@ pub trait ReviewRepo: Send + Sync {
         outcome: &str,
         now: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Empties the changes of reviews that ran out unused at or before
+    /// `now`, so a sealed value does not outlive its review (DB-26 (6)).
+    /// Returns how many.
+    fn empty_expired_reviews(&self, now: Millis) -> impl Future<Output = StoreResult<u64>> + Send;
     /// Deletes reviews that expired at or before `before`. Returns how many.
     fn delete_expired_reviews(
         &self,

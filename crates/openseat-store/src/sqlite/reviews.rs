@@ -112,6 +112,18 @@ impl ReviewRepo for SqliteStore {
         Ok(())
     }
 
+    async fn empty_expired_reviews(&self, now: Millis) -> StoreResult<u64> {
+        execute(
+            sqlx::query(
+                "UPDATE reviews SET changes = '[]'
+                 WHERE used_at IS NULL AND expires_at <= ? AND changes <> '[]'",
+            )
+            .bind(now),
+            &self.writer,
+        )
+        .await
+    }
+
     async fn delete_expired_reviews(&self, before: Millis) -> StoreResult<u64> {
         execute(
             sqlx::query("DELETE FROM reviews WHERE expires_at <= ?").bind(before),

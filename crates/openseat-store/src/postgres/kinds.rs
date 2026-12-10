@@ -119,8 +119,16 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Guard::First(sessions::USE_AUTH_CODE),
     ),
     ("delete_expired_auth_codes", Kind::R, Guard::None),
-    // dashboard.rs
-    ("insert_dashboard_code", Kind::R, Guard::None),
+    // dashboard.rs. Making a code, making a token and ending the tokens lock
+    // the session's row first. The user's row is locked before the session's
+    // by `delete_user`, and a token's insert takes a share of the user's
+    // row after it: the two orders can meet, and the database ends one of
+    // them with 40P01, which `with_retry` runs again.
+    (
+        "insert_dashboard_code",
+        Kind::O,
+        Guard::First(sessions::LOCK_SESSION),
+    ),
     (
         "use_dashboard_code",
         Kind::R,
@@ -141,6 +149,7 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("insert_review", Kind::R, Guard::None),
     ("use_review", Kind::R, Guard::First(reviews::USE_REVIEW)),
     ("finish_review", Kind::R, Guard::None),
+    ("empty_expired_reviews", Kind::R, Guard::None),
     ("delete_expired_reviews", Kind::R, Guard::None),
     // providers.rs
     (
