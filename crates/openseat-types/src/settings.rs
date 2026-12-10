@@ -1703,10 +1703,28 @@ day = { type = "date", default = 2026-01-01 }
 ///
 /// A key is a path of names (a variable of `launch.env` is one name, so a
 /// name with a dot is whole). An entry with a value sets the key; one
-/// without removes it, which returns it to its default.
+/// without removes it, which returns it to its default. The value of a
+/// variant's parameter is one key whatever its shape (null, `{}`, a
+/// table), and a variant's table is a key of its own, so one with nothing
+/// in it is kept and a variant that is gone is removed whole.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SettingsPatch {
     entries: Vec<(Vec<String>, Option<serde_json::Value>)>,
+}
+
+/// Whether `path` names the value of one parameter of a variant
+/// (`variants.<name>.params.<parameter>`): a value of any shape, kept whole
+/// as one key, so that a null, an empty table and a value that becomes a
+/// table or a scalar are each a plain set of that key.
+fn is_param_value(path: &[String]) -> bool {
+    matches!(path, [first, _, third, _] if first == "variants" && third == "params")
+}
+
+/// Whether `path` names a variant's table itself (`variants.<name>`): kept
+/// as a key of its own so that a table with nothing in it is still there,
+/// and a variant that is gone is gone whole.
+fn is_variant_table(path: &[String]) -> bool {
+    matches!(path, [first, _] if first == "variants")
 }
 
 fn leaves_of(
@@ -1714,8 +1732,15 @@ fn leaves_of(
     value: &serde_json::Value,
     out: &mut BTreeMap<Vec<String>, serde_json::Value>,
 ) {
+    if is_param_value(path) {
+        out.insert(path.clone(), value.clone());
+        return;
+    }
     match value {
         serde_json::Value::Object(map) => {
+            if is_variant_table(path) {
+                out.insert(path.clone(), serde_json::Value::Object(Default::default()));
+            }
             for (key, inner) in map {
                 path.push(key.clone());
                 leaves_of(path, inner, out);
@@ -1788,7 +1813,10 @@ impl SettingsPatch {
         self.entries.is_empty()
     }
 
-    /// The keys, for the names of what changes (never a value).
+    /// The keys, for the names of what changes (never a value). Joined
+    /// with "." for **display only**: a name that holds a dot (a variable
+    /// of `launch.env`, a variant's parameter) makes two keys look alike,
+    /// so never compare or look anything up by these strings.
     pub fn keys(&self) -> Vec<String> {
         self.entries.iter().map(|(key, _)| key.join(".")).collect()
     }
@@ -1804,6 +1832,17 @@ impl SettingsPatch {
         };
         let mut tree = serde_json::to_value(current).map_err(broken)?;
         for (path, value) in &self.entries {
+            // A variant's table is made if it is not there; what another
+            // writer put in it stays.
+            if is_variant_table(path)
+                && value.is_some()
+                && tree
+                    .get("variants")
+                    .and_then(|variants| variants.get(&path[1]))
+                    .is_some()
+            {
+                continue;
+            }
             lay(&mut tree, path, value.as_ref());
         }
         serde_json::from_value(tree).map_err(broken)
@@ -1841,5 +1880,72 @@ mod patch_tests {
         assert!(back.launch.env.is_empty());
         assert_eq!(back.launch.command, Some(vec!["serve".to_owned()]));
         assert!(SettingsPatch::between(&new, &new).is_empty());
+    }
+
+    fn parsed(value: serde_json::Value) -> SpaceSettings {
+        serde_json::from_value(value).expect("settings")
+    }
+
+    #[test]
+    fn laying_the_patch_between_two_settings_on_the_first_gives_the_second() {
+        use serde_json::json;
+        let table = [
+            json!({}),
+            json!({ "capacity": { "max_instances": 3 } }),
+            json!({ "capacity": { "min_instances": 1, "max_instances": 4 } }),
+            json!({ "launch": { "command": ["serve", "--x"], "env": { "A.B": "1", "C": "2" } } }),
+            json!({ "launch": { "env": { "A": "1.B" } } }),
+            json!({ "variants": { "x": {} } }),
+            json!({ "variants": { "x": { "params": { "p": null } } } }),
+            json!({ "variants": { "x": { "params": { "p": {} } } } }),
+            json!({ "variants": { "x": { "params": { "p": 5 } } } }),
+            json!({ "variants": { "x": { "params": { "p": "text" } } } }),
+            json!({ "variants": { "x": { "params": { "p": [1, { "a": null }] } } } }),
+            json!({ "variants": { "x": { "params": { "p": { "a": 1, "b": { "c": null } } } } } }),
+            json!({ "variants": { "x": { "params": { "p": { "a": 2 } } } } }),
+            json!({ "variants": { "x": { "params": { "p": 1, "q": {} } }, "y": {} } }),
+            json!({ "variants": { "y": {} } }),
+            json!({ "variants": { "x": { "params": { "p": 1 } }, "y": { "params": { "z": null } } } }),
+            json!({
+                "capacity": { "max_instances": 2 },
+                "variants": { "x": { "params": { "p": { "a": 1 } } } }
+            }),
+        ];
+        for old in &table {
+            for new in &table {
+                let (old, new) = (parsed(old.clone()), parsed(new.clone()));
+                let patch = SettingsPatch::between(&old, &new);
+                assert_eq!(patch.apply(&old).unwrap(), new, "{old:?} -> {new:?}");
+                assert_eq!(patch.is_empty(), old == new, "{old:?} -> {new:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_patch_of_a_variants_parameter_keeps_what_another_person_put_beside_it() {
+        use serde_json::json;
+        let old = parsed(json!({ "variants": { "x": { "params": { "p": 1 } } } }));
+        let new = parsed(json!({ "variants": { "x": { "params": { "p": { "a": 1 } } } } }));
+        // Someone else added a parameter and a variant meanwhile.
+        let other = parsed(json!({ "variants": {
+            "x": { "params": { "p": 1, "q": 2 } },
+            "z": {}
+        } }));
+        let laid = SettingsPatch::between(&old, &new).apply(&other).unwrap();
+        assert_eq!(
+            laid,
+            parsed(json!({ "variants": {
+                "x": { "params": { "p": { "a": 1 }, "q": 2 } },
+                "z": {}
+            } }))
+        );
+        // An empty table that is asked for is made, and one that is there
+        // keeps what it holds.
+        let empty = parsed(json!({ "variants": { "x": {} } }));
+        let none = SpaceSettings::default();
+        assert_eq!(
+            SettingsPatch::between(&none, &empty).apply(&other).unwrap(),
+            other
+        );
     }
 }
