@@ -122,6 +122,41 @@ pub struct NodeStatus {
     /// node's file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// The items in which the node differs from the active node that has
+    /// been a member longest (stage 5, §6). Absent for that node, for a
+    /// node that is alike, and for an ended member.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub differences: Vec<NodeDifference>,
+    /// How the node's likeness to the cluster stands. Absent for an
+    /// ended member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub likeness: Option<NodeLikeness>,
+}
+
+/// How a node's likeness to the cluster stands (stage 5, §6, C136(2)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeLikeness {
+    /// The node's values are the cluster's: of the active members that
+    /// record fingerprints, the one that has been one longest.
+    Reference,
+    /// Compared with the reference; `differences` lists what differs.
+    Compared,
+    /// Not compared: the node records no fingerprints, which a release
+    /// before the piece did not.
+    NotRecorded,
+    /// Not compared: no member records fingerprints yet.
+    NoReference,
+}
+
+/// One item in which a node differs from the cluster.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeDifference {
+    /// For example `data_dir` or `shown.interpreters`.
+    pub item: String,
+    /// True for an item that must be equal: a node that differs in it
+    /// stays `joining`. False for an item that is only shown.
+    pub enforced: bool,
 }
 
 /// The answer of [`LIST`].

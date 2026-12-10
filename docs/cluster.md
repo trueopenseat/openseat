@@ -348,6 +348,67 @@ the trial as root (the check `root is root` below) and prints whether
 it passed; without one, or with a helper that cannot be asked, it says
 that the trial is not tried, and why.
 
+## Nodes must be alike
+
+Each member records a fingerprint of each item below: for a key a
+hash of the key with a fixed label, and for any other value a keyed
+hash of the value under the cluster's secret key, so that a secret
+written inline in the configuration cannot be guessed from the
+members' rows. A fingerprint shows nothing of a key or of a value. The
+keys are read after the join, so a start whose keys cannot be read
+joins, ends what the earlier member left, and is refused by the start
+itself; such a node records no fingerprints. A write of the
+fingerprints that the database does not take is tried again for as long
+as a join waits for a database that does not answer; then the start is
+refused with
+[`storage.database_unavailable`](./troubleshooting.md#storagedatabase_unavailable)
+and the cause. A joining node compares its fingerprints with those of
+the active member that has been a member longest among those that
+record fingerprints. That member is the reference; when it ends, the
+next oldest active member that records fingerprints becomes the
+reference, without a line in the log, and a node that was compared may
+then be the reference. A member of a release before this piece recorded
+none: it is not compared, and the log and `openseat admin nodes` say
+so. The first node has none to compare with, and its values become the
+cluster's; two nodes that join while no member is active are both
+first, and a difference between them is only shown. These items must
+be equal:
+
+*   the signing key, and the key that seals new secrets;
+*   the platform (for example `ubuntu 24.04 x86_64`);
+*   the path of the data directory;
+*   the content mode, and the content domain and host;
+*   `cluster.node_timeout` and `cluster.run_grace`;
+*   for each backend, its name, its kind and the id range that owns a
+    space's files (`isolation.uid_range`, or `space_uids` and
+    `build_uids` of a `podman` backend);
+*   the kind of the shared file system and, for NFS, its major version.
+
+A joining node runs the checks of its own data directory first (see
+below) and is compared with the cluster after them. A node that differs in one of them stays `joining` and is refused with
+[`node.mismatch`](./troubleshooting.md#nodemismatch), which names the
+items. A node that rejoins is compared again. These are only shown:
+the interpreters, the tools, the mount's options, the images of the
+backends that run content in images, whether each backend can set a
+deadline for a run, and a fingerprint of the rest of the configuration
+(`server.hub_host` is part of it). `openseat admin nodes` prints a
+line under the table for each item in which a node differs from the
+cluster, and `GET /api/v1/admin/nodes` lists them in `differences`. A
+node with an extra R version still joins. `openseat check` shows the
+same: which node's values are the cluster's, what each other member
+differs in, and what this host's own configuration differs in. It
+reads the keys of this host and makes none; a Hub that starts makes
+them where they are absent.
+
+The key that seals new secrets is compared by its id and its value. A
+node whose newest key differs from the cluster's missed a key rotation
+or reads another keys directory, and it is refused. `rotate-keys` runs
+only while every member is ended, and the keys directory is shared, so
+no node should be ahead of the others.
+
+Not compared yet: `cluster.balancer_cookie`, which comes with the
+setting itself.
+
 ## The data directory of a member
 
 With PostgreSQL, every Hub checks its data directory before it becomes
@@ -453,9 +514,18 @@ and one writer for each log puts them in the file. While a write of a
 log is not answered, the lines that follow are not written to that
 file; whoever follows the deployment still gets them. The result of
 the deployment waits up to 5 s for such a write. If it still cannot
-be written, the log has no result. The task notes that end. The next
-start of the Hub writes the result into the log and writes no second
-event, whichever way the deployment ended. An end is never written to
+be written, the log has no result. The task notes that end in a file
+in the node's runtime directory, not in the directory of the logs,
+which may be the directory that refused the result. The next start of
+the Hub writes the result into the log and writes no second event,
+whichever way the deployment ended. The runtime directory does not
+outlive a reboot of the host: a note is lost with it. The next start
+still writes the result of that deployment from its stored record. What
+is lost is only what the task noted: its message and its phase. The
+note is in the runtime directory of the node whose task wrote it, even
+when the data directory is shared. Only that node can read it. If
+another node takes the work, it writes the result from the stored
+record, and the note stays unread. An end is never written to
 a log whose end could not be read, because that log may hold its
 result already.
 
@@ -516,6 +586,42 @@ when the mount keeps locks on each machine alone (`nolock`, or
 `local_lock` other than `none`), and warns at each start on any other
 network mount. `openseat-hub check` reports both as a problem.
 
+## Where instances run
+
+On PostgreSQL a space's limits hold for the cluster as a whole. Before a
+node starts an instance it asks the database for a place, and gives the
+place back when the instance ends. The database decides with the space's
+`max_instances` and `min_instances`; a node that is refused starts
+nothing, as a host without room, and visitors are served by the
+instances there are. On SQLite the Hub is alone and decides by itself.
+
+*   **The maximum.** At most `max_instances` of the space's current
+    version run among the members. While a change replaces the version,
+    the new version's first instance may bring the total up to twice the
+    maximum.
+*   **The minimum.** A node does not keep a minimum of its own: the
+    minimum is the cluster's. Every few seconds each node looks for the
+    spaces that have fewer instances than their minimum, waits half a
+    second for each instance of the space it has (at most ten seconds)
+    and up to half a second more, at random, and then asks for a place.
+    After a node is lost, the other nodes make up the number within
+    about a minute. A member that is `draining` does not count towards
+    the minimum, so that others start before it stops.
+*   **An instance that is not busy** is stopped to scale down only after
+    the database has said yes, and never below the minimum. It goes on
+    taking work while the question is open.
+*   **After a start or a rejoin** a node compares the places it holds
+    with what it runs, and then every minute. An instance it runs
+    without a place is given one if there is room; otherwise the newest
+    are stopped, and the event `space.over_limit` names them. An
+    instance of an earlier version of a space, found at a start, has no
+    place and drains.
+*   **Two nodes with different settings** of one space write the
+    minimum in turn, until a change of the settings writes it once for
+    the cluster. Keep the settings alike on every node.
+*   A node that cannot reach the database starts no instance, counts
+    no crash, and serves the sessions it has.
+
 ## `[cluster]`
 
 Three keys set how nodes watch each other. They are used only with
@@ -552,7 +658,7 @@ These parts of stage 5.2 are not built yet:
     [jobs.md](./jobs.md#the-operators-limits)), a node that comes back
     takes its runs back, and a run of a node that stays away is
     recorded `lost` and left for an administrator to start again;
-*   placing instances among nodes, and a browser's session on another
+*   a user's own instance on one node, and a browser's session on another
     node ([`node.session_elsewhere`](./troubleshooting.md#nodesession_elsewhere));
 *   the trees of builds, runs and instances through the guarded calls
     of [The data directory of a

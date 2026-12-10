@@ -1102,7 +1102,7 @@ impl<S: Store + 'static> Deployer<S> {
                 Ok(None) => return Ended::Own,
                 Err(_) if unreadable < crate::util::REREADS => {
                     unreadable += 1;
-                    tokio::time::sleep(crate::util::AFTER_UNAVAILABLE).await;
+                    tokio::time::sleep(crate::util::end_reread_wait()).await;
                 }
                 Err(_) => return Ended::Unknown,
             }
@@ -1456,9 +1456,17 @@ impl<S: Store + 'static> Deployer<S> {
         let bytes = shared_files::read(&project_path, PROJECT_FILE_BYTES)
             .await
             .map_err(|e| {
+                // The text of an error that the guarded read made names the
+                // file's path; the user is told the file, not the path
+                // (C135(5)).
+                let why = if e.kind() == std::io::ErrorKind::InvalidData {
+                    format!("is longer than {PROJECT_FILE_BYTES} bytes")
+                } else {
+                    format!("cannot be read as text: {e}")
+                };
                 Error::new(
                     ErrorCode::PlanInvalidProjectFile,
-                    format!("{} cannot be read as text: {e}", project::FILE_NAME),
+                    format!("{} {why}", project::FILE_NAME),
                 )
             })?;
         let text = String::from_utf8(bytes).map_err(|e| {
@@ -2969,8 +2977,8 @@ impl<S: Store + 'static> Deployer<S> {
             && !late
         {
             log.hub(
-                "the version of this deployment is active; its end was written late, after \
-                 the database was out of reach",
+                "the version of this deployment is active; its end was written late, from \
+                 the stored record",
             );
             if !stored && !log.end_begun().await {
                 inner.logs.close(row.id);
@@ -2999,6 +3007,78 @@ impl<S: Store + 'static> Deployer<S> {
         }
         let written = match log {
             Some(log) => log.result(ApiState::Succeeded, None).await,
+            None => true,
+        };
+        inner.logs.close(row.id);
+        inner.jobs.wake.notify_one();
+        written
+    }
+
+    /// What follows the row of a deployment that its task ended as
+    /// `failed` with its own error or as `cancelled`, when the task did
+    /// not write the end (C137(1)). The row has the code, not the
+    /// message: the event and the log's result say that the end was
+    /// written late, with the code the row has and the phase the log
+    /// shows as failed. Order and arguments are those of
+    /// [`Deployer::write_succeeded_late`].
+    async fn write_ended_late(
+        &self,
+        row: &Deployment,
+        cut: Option<(Phase, bool)>,
+        log: Option<&DeployLog>,
+        late: bool,
+        stored: bool,
+    ) -> bool {
+        let inner = &self.inner;
+        let (state, kind) = match row.state {
+            DeploymentState::Cancelled => (ApiState::Cancelled, "deployment.cancelled"),
+            _ => (ApiState::Failed, "deployment.failed"),
+        };
+        let code = row.error_code.unwrap_or(ErrorCode::DeployInterrupted);
+        let error = Error::new(
+            code,
+            "the end of this deployment was written late; the message of its error was not kept",
+        );
+        let mut body = ErrorBody::from(error);
+        if row.state == DeploymentState::Failed
+            && let Some((phase, true)) = cut
+        {
+            body = body.phase(phase);
+        }
+        if let Some(log) = log
+            && !late
+        {
+            log.hub("the end of this deployment was written late, from the stored record");
+            if !stored && !log.end_begun().await {
+                inner.logs.close(row.id);
+                return false;
+            }
+        }
+        if !stored
+            && let Err(e) = self
+                .store_end_event(
+                    row,
+                    kind,
+                    Some(row.user_id),
+                    row.error_code,
+                    json!({ "deployment": row.id.to_string(), "written_late": true }),
+                )
+                .await
+        {
+            tracing::warn!(
+                deployment = %row.id,
+                "the event of a deployment's end could not be stored; the end is written \
+                 again later: {}",
+                e.message
+            );
+            inner.logs.close(row.id);
+            return false;
+        }
+        let written = match log {
+            Some(log) => {
+                let error = (row.state == DeploymentState::Failed).then_some(body);
+                log.result(state, error).await
+            }
             None => true,
         };
         inner.logs.close(row.id);
@@ -3198,29 +3278,31 @@ impl<S: Store + 'static> Deployer<S> {
     async fn write_owed_ends(&self, earlier: &Earlier) -> Vec<DeploymentId> {
         let inner = &self.inner;
         let dir = inner.layout.deployment_logs();
+        let notes = inner.logs.notes_dir();
         let open = tokio::task::spawn_blocking(move || {
             let mut open = Vec::new();
             for path in read_dir(&dir) {
-                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                    continue;
-                };
-                let noted = name.ends_with(".owed");
-                let id = name
-                    .strip_suffix(".owed")
-                    .or_else(|| name.strip_suffix(".log"))
+                let id = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_suffix(".log"))
                     .and_then(|name| name.parse::<DeploymentId>().ok());
                 if let Some(id) = id
-                    && (noted || !crate::deploy_log::ends_with_result(&path))
+                    && !crate::deploy_log::ends_with_result(&path)
                 {
                     open.push(id);
                 }
             }
-            open.sort();
-            open.dedup();
             open
         })
         .await
         .unwrap_or_default();
+        // The notes of results the log did not take are in the node's
+        // runtime directory (C135(1)).
+        let mut open = open;
+        open.extend(crate::deploy_log::noted_in(notes).await);
+        open.sort();
+        open.dedup();
         let mut written = Vec::new();
         for id in open {
             match self.write_end(id, None, Some(earlier), false).await {
@@ -3363,6 +3445,18 @@ impl<S: Store + 'static> Deployer<S> {
         let owed = match self.inner.logs.owed_result(row.id).await {
             Ok(Some(result)) => result,
             Ok(None) => return Ok(None),
+            // A note that is not a note (a cut that left it short, or a
+            // file that is none of ours) must not stop the end of its
+            // deployment at every start: it is set aside, and the end is
+            // written as for a deployment that has none (C135(2)).
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                tracing::warn!(
+                    deployment = %row.id,
+                    "the note of a result the log did not take is not readable and is removed: {e}"
+                );
+                self.inner.logs.clear_owed_result(row.id).await;
+                return Ok(None);
+            }
             Err(e) => {
                 return Err(crate::util::io_error(
                     "cannot read the note of a result the log did not take",
@@ -3395,6 +3489,27 @@ impl<S: Store + 'static> Deployer<S> {
             self.inner.logs.close(id);
             self.inner.logs.clear_owed_result(id).await;
             return Ok(Some(false));
+        }
+        // What the task's own end would have written before its result
+        // (C135(3)): the phase that failed, if the log does not have it,
+        // and the mark. Both were refused with the result, or never tried.
+        let cut = tokio::task::spawn_blocking({
+            let path = self.inner.logs.path(id);
+            move || crate::deploy_log::phase_cut(&path)
+        })
+        .await
+        .unwrap_or_default();
+        if let Some(phase) = owed.error.as_ref().and_then(|body| body.phase)
+            && !cut.is_some_and(|(name, failed)| failed && name == phase)
+        {
+            log.phase(phase, PhaseStatus::Failed, None);
+        }
+        if !log.end_begun().await {
+            release(Some(lock)).await;
+            self.inner.logs.close(id);
+            return Err(internal(
+                "the log did not take the mark of the end of a deployment that was noted",
+            ));
         }
         let written = log.result(owed.state, owed.error).await;
         release(Some(lock)).await;
@@ -3436,6 +3551,9 @@ impl<S: Store + 'static> Deployer<S> {
                 return Ok(written);
             }
         }
+        // Nothing was written; the same process does not ask again at
+        // its next start, a later one does (C137(3)).
+        self.inner.logs.note_unended(row.id);
         Err(internal(
             "the deployment log went away while its end was written; a later try asks again",
         ))
@@ -3455,7 +3573,13 @@ impl<S: Store + 'static> Deployer<S> {
         let interrupted_row = match row.state {
             DeploymentState::Succeeded => false,
             DeploymentState::Failed if row.error_code == Some(ErrorCode::DeployInterrupted) => true,
-            // Not ended, or ended otherwise: what ends it writes its end.
+            // A row the task ended with its own failure or a cancel: the
+            // task writes that end. Where it did not (it left the end
+            // owed after an unreadable row, C134(1), or was cut between
+            // the row and the event), a later writer writes it late, from
+            // what the row says (C137(1)).
+            DeploymentState::Failed | DeploymentState::Cancelled => false,
+            // Not ended: what ends it writes its end.
             _ => return Ok(Some(false)),
         };
         let mut end = inner.logs.end(id).await;
@@ -3499,10 +3623,11 @@ impl<S: Store + 'static> Deployer<S> {
             }
             if here || log.is_some() {
                 lock = self.lock_end(id).await?;
-                if lock.is_none() && here {
-                    // The file went away between the look and the lock
-                    // (C134(2)). Nothing is appended to a file that no
-                    // lock holds: the look is made again.
+                if lock.is_none() {
+                    // The file went away between the look (or the making
+                    // of it) and the lock (C134(2), C137(2)). Nothing is
+                    // appended to a file that no lock holds: the look is
+                    // made again.
                     inner.logs.close(id);
                     return Ok(None);
                 }
@@ -3569,8 +3694,11 @@ impl<S: Store + 'static> Deployer<S> {
                 stored,
             )
             .await
-        } else {
+        } else if row.state == DeploymentState::Succeeded {
             self.write_succeeded_late(row, log.as_ref(), late, stored)
+                .await
+        } else {
+            self.write_ended_late(row, cut, log.as_ref(), late, stored)
                 .await
         };
         release(lock).await;

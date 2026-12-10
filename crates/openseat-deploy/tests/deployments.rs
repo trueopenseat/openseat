@@ -1638,6 +1638,94 @@ async fn faults_of_the_bundle_fail_the_plan_phase_with_their_code() {
     assert_eq!(hub.reload(space.id).await.settings, first.settings);
 }
 
+/// [C135(5)] A project file that is longer than the limit fails the plan with
+/// the code of an invalid project file, and the error names the file and the
+/// limit, not a path of the node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_file_over_the_limit_fails_the_plan_without_naming_a_path() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    let long = project("sales", &format!("# {}\n", "x".repeat(1024 * 1024 + 10)));
+    let begun = hub.begin(space.id, &fastapi_files(&long, MAIN_PY)).await;
+    let ended = hub.finish(begun.id).await;
+    let error = hub
+        .assert_failed(&ended, ErrorCode::PlanInvalidProjectFile, Phase::Plan)
+        .await;
+    assert!(error.message.contains("openseat.toml"), "{}", error.message);
+    assert!(error.message.contains("1048576"), "{}", error.message);
+    let data = hub.layout.data_dir().to_string_lossy().into_owned();
+    assert!(!error.message.contains(&data), "{}", error.message);
+    assert!(!error.message.contains('/'), "{}", error.message);
+}
+
+/// [C135, L2] A note that an earlier version left beside its log is read
+/// at the next start, and removed with the end it gave. A failed
+/// deployment: the noted message and phase are in the result, and the row
+/// alone would give neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_left_beside_its_log_by_an_earlier_version_gives_its_message_and_phase() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    hub.fake.push_behaviour(Behaviour::ExitsAtStart { code: 1 });
+    hub.backend.hold_prepare(true);
+    let project = project("sales", "[access]\nvisibility = \"public\"\n");
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_PY)).await;
+    hub.until("the build to be held", || async {
+        hub.backend.prepares_begun() > 0
+    })
+    .await;
+    hub.deployer
+        .logs()
+        .open(begun.id)
+        .await
+        .unwrap()
+        .refuse_after(0);
+    hub.backend.hold_prepare(false);
+    let ended = hub.finish(begun.id).await;
+    assert_eq!(ended.state, DeploymentState::Failed, "{ended:?}");
+    let note = hub.deployer.logs().note_path(begun.id);
+    assert!(note.is_file(), "the task noted the end");
+    // The note as the earlier version would have left it: another message
+    // and another phase than the row has.
+    let mut text: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&note).unwrap()).unwrap();
+    let phase = if text["error"]["phase"] == "plan" {
+        "restore"
+    } else {
+        "plan"
+    };
+    text["error"]["phase"] = phase.into();
+    text["error"]["message"] = "the message that the task noted".into();
+    let old = hub.deployer.logs().old_note_path(begun.id);
+    assert_eq!(old.parent(), hub.deployer.logs().path(begun.id).parent());
+    std::fs::write(&old, serde_json::to_vec(&text).unwrap()).unwrap();
+    std::fs::remove_file(&note).unwrap();
+
+    let next = Hub::on(hub.host.clone(), config());
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![begun.id]);
+    let records = next.deployer.logs().read(begun.id, 0);
+    let Some(DeploymentLogEvent::Result(result)) = records.last().map(|record| &record.event)
+    else {
+        panic!("the log has no result: {records:?}");
+    };
+    let error = result.error.as_ref().expect("a failed result has an error");
+    assert_eq!(error.message, "the message that the task noted");
+    assert_eq!(
+        serde_json::to_value(error.phase).unwrap(),
+        serde_json::Value::from(phase)
+    );
+    let log = std::fs::read_to_string(next.deployer.logs().path(begun.id)).unwrap();
+    assert!(
+        log.lines().any(|line| line.contains("\"event\":\"phase\"")
+            && line.contains("\"failed\"")
+            && line.contains(phase)),
+        "the noted phase is written as failed: {log}"
+    );
+    assert!(!old.exists(), "the old note is removed");
+    assert!(!note.exists());
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![]);
+}
+
 /// [C132(1)] The task stored the end and the log did not take the result.
 /// The next start writes the result and no second event. A failure and a
 /// success are both that case; a deployment cut off before its task stored
@@ -1676,8 +1764,16 @@ async fn a_result_the_task_s_log_did_not_take_is_written_at_the_next_start_witho
             !log_ends_with_result(&hub, begun.id),
             "the result was refused"
         );
-        let note = hub.deployer.logs().path(begun.id).with_extension("owed");
+        let note = hub.deployer.logs().note_path(begun.id);
         assert!(note.is_file(), "the task noted the end");
+        // C135(1): the note is not in the directory of the logs, which may be
+        // the directory that refused the result.
+        assert_ne!(
+            note.parent(),
+            hub.deployer.logs().path(begun.id).parent(),
+            "the note is beside the log"
+        );
+        assert!(note.starts_with(hub.layout.run_dir()), "{note:?}");
         let before = hub
             .events
             .all()
@@ -1691,6 +1787,21 @@ async fn a_result_the_task_s_log_did_not_take_is_written_at_the_next_start_witho
         let next = Hub::on(hub.host.clone(), config());
         assert_eq!(next.deployer.recover().await.unwrap().ends, vec![begun.id]);
         assert!(log_ends_with_result(&next, begun.id));
+        // C135(3): the failed phase and the mark are written before the
+        // result, as the task's own end would have written them.
+        let text = std::fs::read_to_string(next.deployer.logs().path(begun.id)).unwrap();
+        assert_eq!(
+            text.matches(openseat_deploy::deploy_log::END_BEGUN).count(),
+            1,
+            "{text}"
+        );
+        let failed_phases = text
+            .lines()
+            .filter(|line| line.contains("\"event\":\"phase\"") && line.contains("\"failed\""))
+            .count();
+        assert_eq!(failed_phases, usize::from(exit_at_start), "{text}");
+        let mark = text.find(openseat_deploy::deploy_log::END_BEGUN).unwrap();
+        assert!(mark < text.rfind("\"event\":\"result\"").unwrap(), "{text}");
         assert!(
             !note.is_file(),
             "the note is removed once the result is written"
@@ -1759,6 +1870,40 @@ async fn a_result_the_task_s_log_did_not_take_is_written_at_the_next_start_witho
     assert_eq!(
         stored_kind_of(&next, "deployment.cancelled", begun.id).await,
         0
+    );
+}
+
+/// [C135(4)] The note of a result the log did not take is removed with its
+/// log, and a write of a note that fails leaves no temporary file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_goes_with_its_log_and_a_failed_note_write_leaves_no_temporary_file() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    let project = project("sales", "");
+    let first = hub
+        .deploy(space.id, &fastapi_files(&project, MAIN_PY))
+        .await;
+    let logs = hub.deployer.logs();
+    let note = logs.note_path(first.id);
+    std::fs::create_dir_all(note.parent().unwrap()).unwrap();
+    std::fs::write(&note, b"{}").unwrap();
+    assert!(logs.path(first.id).is_file());
+    hub.deployer.delete_space(space.id, None).await.unwrap();
+    assert!(!logs.path(first.id).exists(), "the log is removed");
+    assert!(!note.exists(), "the note stays after its log");
+
+    // The name of the note is taken by a directory, so the rename fails.
+    let other = openseat_types::id::DeploymentId::new();
+    let target = logs.note_path(other);
+    std::fs::create_dir_all(&target).unwrap();
+    let result = openseat_types::api::deployments::ResultEvent {
+        state: openseat_types::api::deployments::DeploymentState::Failed,
+        error: None,
+    };
+    assert!(!logs.note_owed_result(other, &result).await);
+    assert!(
+        !target.with_extension("tmp").exists(),
+        "a temporary file is left"
     );
 }
 
@@ -1857,6 +2002,104 @@ async fn a_failed_read_after_a_conflict_does_not_let_the_losing_worker_publish_i
         hub.deployment(id).await.error_code,
         Some(ErrorCode::DeployInterrupted)
     );
+}
+
+/// Held by a test while it shortens the wait between rereads.
+static SHORT_REREAD_WAIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Puts the usual wait between rereads back when it is dropped.
+struct UsualRereadWait;
+
+impl Drop for UsualRereadWait {
+    fn drop(&mut self) {
+        openseat_deploy::set_end_reread_wait(None);
+    }
+}
+
+/// The worker of a deployment loses a conflict, and the row stays
+/// unreadable for every reread: the outcome is unknown, and the worker
+/// writes no end of its own. Another member had ended the row in `state`
+/// with `code`; the end the process writes is what the row says,
+/// late, once (C137(1)).
+async fn unknown_outcome_then_a_start(state: DeploymentState, code: ErrorCode, phase_failed: bool) {
+    // The short wait is the process's: the tests that set it take turns,
+    // and the usual wait is put back also when one of them fails.
+    let _turn = SHORT_REREAD_WAIT.lock().await;
+    let _usual = UsualRereadWait;
+    openseat_deploy::set_end_reread_wait(Some(std::time::Duration::from_millis(1)));
+    let hub = Hub::new().await;
+    let (space, _first) = deployed(&hub, "sales").await;
+    hub.backend.hold_prepare(true);
+    let builds = hub.backend.prepares_begun();
+    let project = project("sales", "");
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_V2)).await;
+    let id = begun.id;
+    hub.until_state(id, DeploymentState::Restoring).await;
+    hub.until("the build to begin", || async {
+        hub.backend.prepares_begun() > builds
+    })
+    .await;
+    let mut row = hub.deployment(id).await;
+    row.state = state;
+    row.error_code = Some(code);
+    row.fault = Some(Fault::Bundle);
+    row.finished_at = Some(row.updated_at + 1);
+    hub.store
+        .update_deployment(&row, DeploymentState::Restoring)
+        .await
+        .unwrap();
+    // The worker's write conflicts, and the thirteen reads that follow
+    // fail: the first and twelve rereads.
+    let fired = hub.store.fired("deployment");
+    hub.store.arm("deployment", 13);
+    hub.backend.hold_prepare(false);
+    hub.deployer.wait_deployment(id).await.unwrap();
+    drop(_usual);
+    assert_eq!(hub.store.fired("deployment"), fired + 13);
+    // The worker's own end is not published; what its process writes is
+    // the end the row has, late, once.
+    let ends = stored_ends_of(&hub, id).await;
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(ends[0].kind, format!("deployment.{}", state.as_str()));
+    assert_eq!(ends[0].reason, Some(code));
+    assert_eq!(ends[0].detail["written_late"], true, "{ends:?}");
+    let result = hub
+        .deployer
+        .logs()
+        .result(id)
+        .expect("the log has no result");
+    if phase_failed {
+        assert_eq!(result.error.unwrap().code, code);
+    } else {
+        assert!(result.error.is_none(), "{result:?}");
+    }
+    // Nothing is left owed at the next start.
+    let next = Hub::on(hub.host.clone(), config());
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![]);
+    assert_eq!(stored_ends_of(&next, id).await.len(), 1);
+}
+
+/// [C137(1), C137(3)] An unknown outcome, the row `cancelled`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_row_that_is_cancelled_has_its_end_written_from_the_row() {
+    unknown_outcome_then_a_start(
+        DeploymentState::Cancelled,
+        ErrorCode::DeployCancelled,
+        false,
+    )
+    .await;
+}
+
+/// [C137(1), C137(3)] An unknown outcome, the row `failed` with an error
+/// of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_row_that_is_failed_has_its_end_written_from_the_row() {
+    unknown_outcome_then_a_start(
+        DeploymentState::Failed,
+        ErrorCode::DeployBundleRejected,
+        true,
+    )
+    .await;
 }
 
 /// A deployment read the moment it is stored as failed, before its log
@@ -2248,4 +2491,39 @@ async fn a_streamlit_deployment_finds_its_launch_script_in_the_environment() {
         std::fs::read_to_string(script).unwrap(),
         openseat_content::RUN_STREAMLIT.text
     );
+}
+
+/// [C139(1)] A deployment reads the placement row of a space and makes
+/// one only when there is none: it never writes a minimum. A space with
+/// a minimum of 3, deployed twice, still has it, and `below_minimum`
+/// still reports it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deploying_a_space_twice_leaves_its_minimum_as_it_was() {
+    use openseat_store::repo::PlacementRepo;
+    let hub = Hub::new().await;
+    if hub.postgres_only("deploying_a_space_twice_leaves_its_minimum_as_it_was") {
+        return;
+    }
+    hub.deployer.number_specs();
+    let (space, first) = deployed(&hub, "sales").await;
+    let _ = first;
+    // The row exists since the first spec, with the number it has; the
+    // minimum is written as 5.2c2 will write it.
+    let wanted = hub.store.wanted_of(&[space.id]).await.unwrap()[0].1;
+    assert_eq!(
+        hub.store.declare_place(space.id, wanted, 3).await.unwrap(),
+        wanted
+    );
+    let row = hub.store.placement_of(space.id).await.unwrap().unwrap();
+    assert_eq!(row.minimum, 3);
+
+    let project = project("sales", "");
+    hub.deploy(space.id, &fastapi_files(&project, MAIN_V2))
+        .await;
+    hub.deployer.wanted_spec(space.id).await.unwrap().unwrap();
+    let again = hub.store.placement_of(space.id).await.unwrap().unwrap();
+    assert_eq!(again.minimum, 3, "a deployment wrote the minimum");
+    assert_eq!(again.wanted, row.wanted);
+    let below = hub.store.below_minimum().await.unwrap();
+    assert!(below.iter().any(|b| b.space == space.id), "{below:?}");
 }

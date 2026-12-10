@@ -288,9 +288,50 @@ impl Live {
     }
 }
 
+/// The deployments that have a note in `dir`, in the order of their ids.
+/// The listing is one guarded call. A directory that is not there has
+/// none. A listing that fails or stands still finds none too, and is
+/// logged, so that it is seen (L6 of the review of C135).
+pub(crate) async fn noted_in(dir: PathBuf) -> Vec<DeploymentId> {
+    let listed = dir.clone();
+    let mut found: Vec<DeploymentId> = match shared_files::call(move || {
+        let entries = match std::fs::read_dir(&listed) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        Ok(entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                name.to_str()?.strip_suffix(".owed")?.parse().ok()
+            })
+            .collect())
+    })
+    .await
+    {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::warn!(
+                "the notes of results the log did not take could not be listed in {}; none are \
+                 read at this start: {e}",
+                dir.display()
+            );
+            Vec::new()
+        }
+    };
+    found.sort();
+    found
+}
+
 /// The logs of all deployments.
 pub struct DeployLogs {
     dir: PathBuf,
+    /// Where the notes of results the log did not take are kept: in the
+    /// node's runtime directory, which is the node's own and not the
+    /// directory of the logs, so that a note can be written where the log
+    /// could not (stage 5, C135(1)).
+    notes: PathBuf,
     live: Arc<Lives>,
     /// The deployments whose end this process tried to write and whose
     /// log did not take the result (stage 5, C122(2)).
@@ -308,6 +349,7 @@ impl DeployLogs {
     pub fn new(layout: &Layout) -> Self {
         Self {
             dir: layout.deployment_logs(),
+            notes: layout.run_dir().join("owed-results"),
             live: Arc::new(Mutex::new(HashMap::new())),
             unended: Mutex::new(HashSet::new()),
             unread: Mutex::new(HashSet::new()),
@@ -406,19 +448,29 @@ impl DeployLogs {
     }
 
     /// The note that the task's own end was stored and the log did not
-    /// take the result (stage 5, C132(1)). The next start reads it and
-    /// writes the result alone.
+    /// take the result (stage 5, C132(1), C135(1)). The next start of
+    /// this node reads it and writes the result alone. It is in the
+    /// node's runtime directory: a directory of the logs that is stuck or
+    /// full takes no note either.
     fn owed_path(&self, deployment: DeploymentId) -> PathBuf {
-        self.dir.join(format!("{deployment}.owed"))
+        self.notes.join(format!("{deployment}.owed"))
+    }
+
+    /// Where the note of a deployment is. For tests.
+    #[doc(hidden)]
+    pub fn note_path(&self, deployment: DeploymentId) -> PathBuf {
+        self.owed_path(deployment)
+    }
+
+    /// The directory of the notes.
+    pub(crate) fn notes_dir(&self) -> PathBuf {
+        self.notes.clone()
     }
 
     /// Writes the note of a result the log did not take. The new text is
     /// renamed into place. Whether the note is on the disk.
-    pub(crate) async fn note_owed_result(
-        &self,
-        deployment: DeploymentId,
-        result: &ResultEvent,
-    ) -> bool {
+    #[doc(hidden)]
+    pub async fn note_owed_result(&self, deployment: DeploymentId, result: &ResultEvent) -> bool {
         let path = self.owed_path(deployment);
         let Ok(text) = serde_json::to_vec(result) else {
             return false;
@@ -427,41 +479,94 @@ impl DeployLogs {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
+            // The text is on the disk before the name is: a cut must not
+            // leave a note that is a part of one (C135(2)).
             let temporary = path.with_extension("tmp");
-            std::fs::write(&temporary, &text)?;
-            std::fs::rename(&temporary, &path)?;
-            Ok(())
+            let made = (|| {
+                let mut file = std::fs::File::create(&temporary)?;
+                std::io::Write::write_all(&mut file, &text)?;
+                file.sync_all()?;
+                drop(file);
+                std::fs::rename(&temporary, &path)
+            })();
+            if made.is_err() {
+                // A write that fails leaves no temporary file (C135(4)).
+                let _ = std::fs::remove_file(&temporary);
+            }
+            made
         })
         .await
         .is_ok()
     }
 
+    /// The place where an earlier version kept the note: beside the log.
+    fn old_owed_path(&self, deployment: DeploymentId) -> PathBuf {
+        self.dir.join(format!("{deployment}.owed"))
+    }
+
+    /// Where an earlier version kept the note of a deployment. For tests.
+    #[doc(hidden)]
+    pub fn old_note_path(&self, deployment: DeploymentId) -> PathBuf {
+        self.old_owed_path(deployment)
+    }
+
     /// The noted result, if the task left one. `Ok(None)` when there is
     /// no note. An error when the note is there and cannot be read.
+    /// When there is none at its place, the place of the earlier version
+    /// is read: one read of one known path, no listing (L2 of the review
+    /// of C135). A file there that is not a note is logged and left; it
+    /// is no note.
     pub(crate) async fn owed_result(
         &self,
         deployment: DeploymentId,
     ) -> std::io::Result<Option<ResultEvent>> {
         let path = self.owed_path(deployment);
         match shared_files::read(&path, 1024 * 1024).await {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())),
+            Ok(bytes) => {
+                return serde_json::from_slice(&bytes).map(Some).map_err(|e| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let old = self.old_owed_path(deployment);
+        match shared_files::read(&old, 1024 * 1024).await {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(result) => Ok(Some(result)),
+                Err(e) => {
+                    tracing::warn!(
+                        deployment = %deployment,
+                        "the old note of a result the log did not take is not a note and is \
+                         left: {e}"
+                    );
+                    Ok(None)
+                }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+            Err(e) => {
+                tracing::warn!(
+                    deployment = %deployment,
+                    "the old note of a result the log did not take could not be read and is \
+                     left: {e}"
+                );
+                Ok(None)
+            }
         }
     }
 
-    /// Removes the note. A note that is already gone is nothing.
+    /// Removes the note, and the one an earlier version may have left
+    /// beside the log. A note that is already gone is nothing.
     pub(crate) async fn clear_owed_result(&self, deployment: DeploymentId) {
-        let path = self.owed_path(deployment);
-        match shared_files::remove_file(&path).await {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => tracing::warn!(
-                deployment = %deployment,
-                "the note of a result the log did not take could not be removed: {e}"
-            ),
+        for path in [self.owed_path(deployment), self.old_owed_path(deployment)] {
+            match shared_files::remove_file(&path).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!(
+                    deployment = %deployment,
+                    "the note of a result the log did not take could not be removed: {e}"
+                ),
+            }
         }
     }
 
@@ -2233,5 +2338,68 @@ mod tests {
             first.release().await;
         });
         drop(second.unwrap().expect("the file is there"));
+    }
+
+    /// Keeps the level and the text of each event that it sees.
+    struct Seen(Arc<Mutex<Vec<(tracing::Level, String)>>>);
+
+    struct Text(String);
+
+    impl tracing::field::Visit for Text {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    impl tracing::Subscriber for Seen {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut text = Text(String::new());
+            event.record(&mut text);
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), text.0));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// L6: a listing that fails is logged; a directory that is not there is
+    /// not, and neither finds a note.
+    #[test]
+    fn a_listing_of_notes_that_fails_is_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a-file");
+        std::fs::write(&file, b"x").unwrap();
+        let missing = dir.path().join("not-there");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (failed, absent) = tracing::subscriber::with_default(Seen(seen.clone()), || {
+            runtime.block_on(async {
+                let failed = noted_in(file.clone()).await;
+                let logged = seen.lock().unwrap().len();
+                assert_eq!(logged, 1, "{:?}", seen.lock().unwrap());
+                let absent = noted_in(missing.clone()).await;
+                (failed, absent)
+            })
+        });
+        assert!(failed.is_empty() && absent.is_empty());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "a missing directory is not logged: {seen:?}");
+        assert_eq!(seen[0].0, tracing::Level::WARN);
+        assert!(seen[0].1.contains("could not be listed"), "{seen:?}");
     }
 }

@@ -424,3 +424,200 @@ fn a_slow_database_declares_nobody_and_a_slow_node_alone_is_declared_and_rejoins
     assert_eq!(events(&cluster, "node.gone"), 1);
     eprintln!("{test}: took {:?}", started.elapsed());
 }
+
+/// The state of the row of the node `name`.
+fn state_of_name(cluster: &Cluster, name: &str) -> String {
+    let found = cluster
+        .database()
+        .sql(&format!("SELECT state FROM nodes WHERE name = '{name}'"));
+    assert_eq!(found.len(), 1, "{name}: {:?}", rows(cluster));
+    found[0]["state"].as_str().unwrap().to_owned()
+}
+
+/// The mode of a file or a directory.
+fn set_mode(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(path).unwrap().permissions();
+    permissions.set_mode(mode);
+    std::fs::set_permissions(path, permissions).unwrap();
+}
+
+/// The configuration of the node `index`: the `[cluster]` table the
+/// harness wrote is taken out, the name of the node is `name`, the text
+/// is changed by `changes`, and `extra` is added at the end. The text
+/// is always the one the harness wrote, not the one of an earlier call.
+fn config_with(
+    cluster: &Cluster,
+    index: usize,
+    name: &str,
+    extra: &str,
+    changes: &[(&str, &str)],
+) -> String {
+    // The first call keeps the configuration the harness wrote, and every
+    // call starts from that copy: a node that was refused at the start has
+    // the changed file of the call before.
+    let path = cluster.node(index).config_path();
+    let original = path.with_extension("toml.original");
+    if !original.exists() {
+        std::fs::copy(&path, &original).unwrap();
+    }
+    let mut text = std::fs::read_to_string(&original).unwrap();
+    text = text.replace(CLUSTER, "");
+    text = text.replace(
+        &format!("name = \"n{index}\""),
+        &format!("name = \"{name}\""),
+    );
+    for (from, to) in changes {
+        text = text.replace(from, to);
+    }
+    format!("{text}{extra}")
+}
+
+/// Starts the node `index` with the configuration `config`, waits for
+/// its Hub to end, and gives its log. The Hub of a node that does not
+/// match the cluster is refused at the start.
+fn refused_at_start(cluster: &Cluster, index: usize, config: &str) -> String {
+    std::fs::write(cluster.node(index).config_path(), config).unwrap();
+    cluster.node(index).launch();
+    let ended = cluster
+        .node(index)
+        .ended_within(Duration::from_secs(120))
+        .expect("the node's Hub ends at the start");
+    assert!(!ended.success(), "the node's Hub ended with {ended}");
+    cluster.node(index).log()
+}
+
+/// [5.2b3] A node with another signing key, another `cluster.run_grace`,
+/// another id range of a backend, another data directory path or another
+/// NFS major version stays `joining` with `node.mismatch` naming the
+/// item. A node with an extra R version joins, and `admin nodes` shows
+/// the difference.
+///
+/// The platform of a node is the platform of its host, and every node of
+/// the harness is on this machine: the line about another platform is
+/// proved by the unit test of the fingerprints in `likeness.rs`, not
+/// here. The images, the deadlines and the rest of the configuration are
+/// shown items, and the unit test names them too.
+#[test]
+fn a_node_that_differs_from_the_cluster_stays_joining_and_the_difference_is_shown() {
+    let test = "a_node_that_differs_from_the_cluster";
+    let Some(cluster) = three_nodes(test) else {
+        return;
+    };
+    let token = cluster.first_admin(0);
+    assert!(!token.is_empty());
+    eventually("the first node active", Duration::from_secs(90), || {
+        state_of_name(&cluster, "n0") == "active"
+    });
+
+    // Another signing key: the node has the keys of the cluster, with
+    // another signing key of its own.
+    use base64::Engine;
+    let own = cluster.dir().join("n1-keys");
+    std::fs::create_dir_all(&own).unwrap();
+    set_mode(&own, 0o700);
+    for name in ["secret-1.key", "signing.key"] {
+        std::fs::copy(cluster.dir().join("keys").join(name), own.join(name)).unwrap();
+    }
+    std::fs::write(
+        own.join("signing.key"),
+        format!(
+            "{}\n",
+            base64::engine::general_purpose::STANDARD.encode([0x5a_u8; 32])
+        ),
+    )
+    .unwrap();
+    let config = config_with(
+        &cluster,
+        1,
+        "n1-keys",
+        CLUSTER,
+        &[(
+            &format!("keys_dir = \"{}\"", cluster.dir().join("keys").display()),
+            &format!("keys_dir = \"{}\"", own.display()),
+        )],
+    );
+    let log = refused_at_start(&cluster, 1, &config);
+    assert!(log.contains("node.mismatch"), "{log}");
+    assert!(log.contains("signing_key"), "{log}");
+    assert_eq!(state_of_name(&cluster, "n1-keys"), "joining");
+
+    // Another `cluster.run_grace`: the janitor of one node counts the
+    // wait for what another node gave a deadline.
+    let config = config_with(
+        &cluster,
+        1,
+        "n1-grace",
+        "\n[cluster]\nnode_timeout = \"25s\"\nrun_grace = \"3m\"\n",
+        &[],
+    );
+    let log = refused_at_start(&cluster, 1, &config);
+    assert!(log.contains("node.mismatch"), "{log}");
+    assert!(log.contains("cluster.run_grace"), "{log}");
+    assert_eq!(state_of_name(&cluster, "n1-grace"), "joining");
+
+    // Another id range is not tried here: the backend of the harness is
+    // of kind `process`, which has no id range. The range is part of the
+    // item of a `systemd` or a `podman` backend, and the unit tests in
+    // `src/likeness.rs` show it.
+
+    // Another data directory path: the environments hold absolute
+    // paths. The node's own checks of its directory come first (C146),
+    // so the node is on the cluster's real directory and the stand-in
+    // layer says that it is mounted at another path, as a shared
+    // directory may be on another host.
+    let config = config_with(&cluster, 1, "n1-data", CLUSTER, &[]);
+    cluster.node(1).storage_layer(&[&format!(
+        "data_dir_as={}",
+        cluster.dir().join("data-other").display()
+    )]);
+    let log = refused_at_start(&cluster, 1, &config);
+    cluster.node(1).storage_layer(&[]);
+    assert!(log.contains("node.mismatch"), "{log}");
+    assert!(log.contains("data_dir"), "{log}");
+    assert_eq!(state_of_name(&cluster, "n1-data"), "joining");
+
+    // Another NFS major version: the shared file system is the same
+    // everywhere.
+    let line = cluster::Node::mount_line(
+        &cluster.data_dir(),
+        "nfs4",
+        "rw,vers=4.2,hard,proto=tcp,timeo=600,retrans=2,sec=sys,local_lock=none",
+    );
+    // The runtime directory is on the machine's own file system, as on a
+    // node of a real cluster; the node's own checks come first (C146).
+    let line = format!(
+        "{line}{}",
+        cluster::Node::mount_line(&cluster.data_dir().join("run"), "tmpfs", "rw")
+    );
+    cluster.node(1).mount_table(&line);
+    let config = config_with(&cluster, 1, "n1-nfs", CLUSTER, &[]);
+    let log = refused_at_start(&cluster, 1, &config);
+    assert!(log.contains("node.mismatch"), "{log}");
+    assert!(log.contains("filesystem."), "{log}");
+    assert_eq!(state_of_name(&cluster, "n1-nfs"), "joining");
+
+    // An extra R version: the interpreters may differ between the
+    // nodes, and the difference is shown.
+    let config = config_with(
+        &cluster,
+        2,
+        "n2-r",
+        &format!("{CLUSTER}[[interpreters.r]]\nversion = \"4.3\"\npath = \"/opt/R/4.3/bin/R\"\n"),
+        &[],
+    );
+    std::fs::write(cluster.node(2).config_path(), &config).unwrap();
+    cluster.node(2).start();
+    eventually("the third node active", Duration::from_secs(90), || {
+        state_of_name(&cluster, "n2-r") == "active"
+    });
+    // The difference is shown by `admin nodes`.
+    let listed = cluster
+        .node(0)
+        .api()
+        .get("/api/v1/admin/nodes", Some(&token));
+    assert_eq!(listed.status, 200, "{}", listed.text());
+    let body = listed.text();
+    assert!(body.contains("shown.interpreters"), "{body}");
+    assert!(body.contains("n2-r"), "{body}");
+}

@@ -354,6 +354,7 @@ pub fn tls_config(
         return Ok(None);
     };
     let hub = certified(cert, key)?;
+    let hub_key = Arc::clone(&hub);
     let names = match config.content.mode {
         ContentMode::Subdomain => config.content.domain.clone().map(ContentNames::Under),
         ContentMode::Host => config.content.host.clone().map(ContentNames::Exactly),
@@ -373,11 +374,15 @@ pub fn tls_config(
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("TLS cannot be set up: {e}"))?
         .with_no_client_auth()
-        .with_cert_resolver(Arc::new(ByServerName {
-            hub,
-            content,
-            domains,
-        }));
+        .with_cert_resolver(crate::dashboard::resolver(
+            config,
+            hub_key,
+            Arc::new(ByServerName {
+                hub,
+                content,
+                domains,
+            }),
+        ));
     // HTTP/1.1 only: the framing guard of the proxy reads HTTP/1.
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Some(Arc::new(tls)))
@@ -536,6 +541,9 @@ impl Server {
             }
             return self.hub(request, &conn, client, https, &raw_host).await;
         }
+        if self.app.dashboard.is_host(host.as_deref()) {
+            return crate::dashboard::handle(&self.app, request, https).await;
+        }
         if self.app.config.content.mode != ContentMode::SameOrigin
             && self.proxy.is_space_host(&raw_host)
         {
@@ -581,6 +589,10 @@ fn misdirected() -> Response<Body> {
         Some(StatusCode::MISDIRECTED_REQUEST),
     );
     finish(&mut response, &id);
+    // Marked like the health answers: no guessing of the type, no keeping.
+    let headers = response.headers_mut();
+    set(headers, header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    set(headers, header::CACHE_CONTROL, "no-store");
     response
 }
 

@@ -106,6 +106,15 @@ tls_terminated_upstream = false
 # First labels an owner may not attach under a suffix.
 reserved_labels = ["www", "mail", "login", "auth", "sso", "api", "admin", "hub"]
 
+[dashboard]
+# The dashboard is a web application the Hub serves on a host name of its
+# own: beside the Hub's host, never the Hub's host and never the content
+# domain or a name under it. Its certificate is the Hub's (server.tls_cert),
+# which must cover the name. Off unless enabled is true and host is set.
+# See docs/configuration.md.
+enabled = false
+# host = "dashboard.example.com"
+
 [isolation]
 # User ids the helper may give to spaces and builds: first and last.
 uid_range = [61184, 65519]
@@ -337,6 +346,8 @@ token_max_lifetime = "365d"
 #   groups_claim = "groups"
 #   create_accounts = "never"        # or "always", or ["data-team"]
 #   default_role = "viewer"          # or "publisher"
+#   fresh_sign_in = false            # true once tested: the account pages may ask this
+#                                    # provider to sign a person in again (docs/account-pages.md)
 #   [auth.providers.group_map]
 #   "data-team" = "data"             # provider group = Hub group
 #

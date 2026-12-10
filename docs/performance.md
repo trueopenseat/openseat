@@ -150,6 +150,51 @@ question comes before the application listens. A cold start therefore costs
 at least one interval. The specification sets no target for it. The number
 is recorded as it is; nothing was changed to improve it.
 
+## The list of spaces
+
+The front page and `GET /api/v1/spaces` list the spaces a caller may open.
+Measured on 2026-12-09 with 4,000 spaces, to see that it does not grow
+with the number of rules.
+
+**How it was measured.** The test `a_list_of_4000_spaces_answers_in_well_under_a_second`
+in `crates/openseat-hub/tests/dashboard_list.rs` starts a Hub in the test
+process, behind its real listener, on SQLite, with plain HTTP on the
+loopback address. It puts 4,000 spaces straight into the store: 400 owned
+by the caller, 600 private with a rule for a group the caller is in, 200
+private with a rule for the caller, 1,000 for all users, 800 public, and
+1,000 private with no rule for the caller. The caller may open 3,000. Each
+figure below is the median of 7 requests of one client, over a new
+connection each time, on the same machine as above, run as an ordinary
+user. Run it with `--nocapture` to see the figures:
+
+```bash
+cargo test -p openseat-hub --test dashboard_list a_list_of_4000 -- --nocapture
+```
+
+**Read the numbers with these limits in mind.** The build is the unoptimized
+test build, not a release build, so a Hub built for use is faster. Plain
+HTTP, no TLS. Each figure is from one run. The first two columns are on
+SQLite. The last is the same test on a Postgres server on the same machine;
+"before" was not run on Postgres.
+
+| Request | Before (SQLite) | Now (SQLite) | Now (Postgres) |
+| --- | --- | --- | --- |
+| `GET /api/v1/spaces?limit=50`, caller with 3,000 spaces open | 643 ms | 250 ms | 93 ms |
+| The same, as an administrator | 897 ms | 141 ms | 92 ms |
+| `GET /api/v1/spaces?limit=50&sort=-updated` | not possible | 204 ms | 96 ms |
+| `GET /` (the front page, 50 spaces) | not possible | 182 ms | 90 ms |
+| All 15 pages of 200, one after the other | 11.4 s | 4.1 s | 3.2 s |
+
+"Before" is the code of the commit before the change, run by the same test
+with its `sort` left out. It asked the database for the rules of every
+space the caller did not own, one space at a time: up to 3,600 queries for
+one page of fifty. Now the rules are asked for once for the caller and their
+groups, and one more query reads the spaces. The rest was not profiled. It is
+reading the 4,000 space records for every page and building the fifty rows
+that are shown, so it grows with the number of spaces, not with the number
+of rules. A list of 4,000 spaces is well under a second for a
+person; a program that walks all of it should use pages of 200.
+
 ## What was not measured
 
 *   Anything with the `systemd` backend, or on the reference host.
@@ -158,6 +203,8 @@ is recorded as it is; nothing was changed to improve it.
     memory than this machine has.
 *   TLS, and a reverse proxy in front of the Hub.
 *   Streamlit and the R types.
+*   The list of spaces with a release build, or with more than 4,000
+    spaces.
 *   The 24-hour run the specification asks for before a release. What was
     run instead, and how to run it, is in [The long run](#the-long-run).
 

@@ -1594,6 +1594,7 @@ fn lists_follow_every_page_and_print_the_api_types() {
                     owner_id: None,
                     created_at: None,
                     revision: s.revision,
+                    my_role: None,
                 }]),
             );
         }

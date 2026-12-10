@@ -23,6 +23,29 @@ pub(crate) fn io_error(what: &str, err: &io::Error) -> Error {
 /// answer was lost (`Unavailable`) may have committed (C41).
 pub(crate) const AFTER_UNAVAILABLE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The wait of the reread of a row after a lost conflict, in
+/// milliseconds ([`AFTER_UNAVAILABLE`] unless a test shortened it).
+static END_REREAD_WAIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The wait between the rereads of the row of an end that lost a
+/// conflict (C134(1)).
+pub(crate) fn end_reread_wait() -> std::time::Duration {
+    match END_REREAD_WAIT_MS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => AFTER_UNAVAILABLE,
+        ms => std::time::Duration::from_millis(ms),
+    }
+}
+
+/// For tests: shortens the wait between those rereads, so that the
+/// unknown outcome (twelve failed rereads) can be reached. `None` puts
+/// the usual wait back. It is process-wide: tests that call it must take
+/// turns.
+#[doc(hidden)]
+pub fn set_end_reread_wait(wait: Option<std::time::Duration>) {
+    let ms = wait.map_or(0, |wait| wait.as_millis().max(1) as u64);
+    END_REREAD_WAIT_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// How many times a caller reads again after `Unavailable` before it
 /// gives the error back: a minute, for callers that are not a run's end.
 pub(crate) const REREADS: usize = 12;

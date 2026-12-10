@@ -127,6 +127,13 @@ async fn add_domain(
 ) -> ApiResult<Response> {
     let is_admin = caller.require_admin().is_ok();
     let domain = policy(app).check(text, is_admin)?;
+    // The dashboard's host is reserved: a Hub that holds it as an address
+    // refuses to start.
+    if app.config.dashboard.served_host() == Some(domain.as_str()) {
+        return Err(invalid(format!(
+            "`{domain}` is the dashboard's host (`dashboard.host`) and cannot be attached to a space."
+        )));
+    }
     let before = app.deployer.addresses(space.id).await?;
     let first_in_host_mode = app.config.content.mode == ContentMode::Host
         && !before.iter().any(|a| a.kind == AddressKind::Domain);

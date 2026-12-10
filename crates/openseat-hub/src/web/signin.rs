@@ -5,7 +5,7 @@
 //! refuses every `POST` whose `Origin` is not the Hub's own, and the
 //! session cookie is `SameSite=Lax`.
 
-use super::{CHANGE_PATH, Note, SIGNIN_PATH, SIGNOUT_PATH, add_cookie, escape, redirect};
+use super::{CHANGE_PATH, Note, SIGNIN_PATH, add_cookie, escape, redirect};
 use crate::api::{Ctx, cookie_value, session_cookie};
 use crate::state::App;
 use axum::extract::{Form, Query, State};
@@ -112,36 +112,6 @@ pub(super) fn signin_body(app: &App, username: &str, return_to: &str) -> String 
         ));
     }
     body
-}
-
-/// The front page: who is signed in, or the way to the sign-in page.
-pub async fn home(State(app): State<Arc<App>>, ctx: Ctx, headers: HeaderMap) -> Response {
-    let signed_in = match session_cookie(&app, &headers, ctx.https) {
-        Some(value) => app
-            .auth
-            .authenticate_session(value, Some(ctx.client))
-            .await
-            .ok(),
-        None => None,
-    };
-    let Some(principal) = signed_in else {
-        return redirect(StatusCode::SEE_OTHER, SIGNIN_PATH);
-    };
-    let body = format!(
-        "<p>You are signed in as <strong>{}</strong>. Spaces are deployed and managed with the \
-         <code>openseat</code> command.</p>\
-         <form method=\"post\" action=\"{SIGNOUT_PATH}\"><button type=\"submit\">Sign out</button>\
-         </form>",
-        escape(&principal.user.name)
-    );
-    super::page(
-        &app,
-        &ctx,
-        StatusCode::OK,
-        "Open Seat Hub",
-        Note::None,
-        &body,
-    )
 }
 
 pub async fn show(
@@ -282,7 +252,12 @@ pub async fn change(
     }
 }
 
-pub async fn sign_out(State(app): State<Arc<App>>, ctx: Ctx, headers: HeaderMap) -> Response {
+pub async fn sign_out(
+    State(app): State<Arc<App>>,
+    ctx: Ctx,
+    headers: HeaderMap,
+    Query(query): Query<PageQuery>,
+) -> Response {
     let mut known = None;
     if let Some(value) = session_cookie(&app, &headers, ctx.https)
         && let Ok(principal) = app.auth.authenticate_session(value, Some(ctx.client)).await
@@ -298,7 +273,15 @@ pub async fn sign_out(State(app): State<Arc<App>>, ctx: Ctx, headers: HeaderMap)
                 .ok();
         }
     }
-    let mut response = redirect(StatusCode::SEE_OTHER, SIGNIN_PATH);
+    // `?return=` brings the person back to a page after signing in again.
+    let to = match query.return_to.as_deref() {
+        Some(path) => format!(
+            "{SIGNIN_PATH}?return={}",
+            encode_segment(&safe_return(path))
+        ),
+        None => SIGNIN_PATH.to_owned(),
+    };
+    let mut response = redirect(StatusCode::SEE_OTHER, &to);
     if let Some(cookie) = app
         .auth
         .cookies()

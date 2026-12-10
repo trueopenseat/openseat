@@ -55,6 +55,9 @@ pub struct App {
     pub signer: Arc<dyn Signer>,
     /// The Hub's own origin, as browsers see it.
     pub hub_origin: String,
+    /// The dashboard's page and files, when it is on, and the count of
+    /// the violations of its policy that browsers reported.
+    pub dashboard: crate::dashboard::Dashboard,
     /// The certificates of `content.certificates` that could be read at
     /// start. They decide which custom domains can be served.
     pub certificates: Arc<crate::certs::Certificates>,
@@ -86,6 +89,10 @@ pub struct App {
     /// What makes the database this Hub's: the `hub` lease on PostgreSQL,
     /// renewed in the background, or the lock on the SQLite file (C44).
     pub holding: Arc<crate::database::Holding>,
+    /// What the poll for spaces below their minimum and the comparison of
+    /// places use; set where places are asked for among the nodes of a
+    /// cluster.
+    pub placing: Option<(HubStore, crate::placement::Respec)>,
     /// Set at start when the Hub's user can change the configuration file
     /// on a Hub whose content runs as that user
     /// ([`crate::check::writable_config_warning`]).

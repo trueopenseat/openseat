@@ -364,6 +364,21 @@ impl<S: Store + 'static> Deployer<S> {
                     .deployments
                     .iter()
                     .map(|id| inner.logs.path(*id))
+                    // The note of a result the log did not take goes with
+                    // its log (C135(4)).
+                    .chain(
+                        row.logs
+                            .deployments
+                            .iter()
+                            .map(|id| inner.logs.note_path(*id)),
+                    )
+                    // And the note an earlier version left beside it.
+                    .chain(
+                        row.logs
+                            .deployments
+                            .iter()
+                            .map(|id| inner.logs.old_note_path(*id)),
+                    )
                     .chain(
                         row.logs
                             .runs

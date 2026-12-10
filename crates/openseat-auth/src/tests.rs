@@ -1244,8 +1244,8 @@ async fn a_token_is_shown_once_stored_as_a_hash_and_revoked_at_once() {
 #[tokio::test]
 async fn an_expired_token_is_refused_as_expired() {
     let hub = hub().await;
-    let alice = hub.user("alice", ServerRole::Publisher).await;
-    let alice = hub.principal(&alice).await;
+    let alice_user = hub.user("alice", ServerRole::Publisher).await;
+    let alice = hub.principal(&alice_user).await;
     let new = |expires_at| NewToken {
         label: "ci".into(),
         scopes: vec![TokenScope::Read],
@@ -1277,6 +1277,9 @@ async fn an_expired_token_is_refused_as_expired() {
             .is_none()
     );
 
+    // The session of the start is an hour old: a token is made with a
+    // session that signed in just now (DB-17).
+    let alice = hub.principal(&alice_user).await;
     let err = hub
         .auth
         .create_token(&alice, new(Some(hub.now())))
@@ -3018,26 +3021,12 @@ async fn a_device_token_is_recent_only_when_its_approval_proved_a_recent_sign_in
     );
 
     // The same session, now 15 minutes old: say, a cookie taken from the
-    // browser. Approve needs no password, and the token has no sign-in.
-    let p = device_token_of(&hub, &session, &ordinary, None)
-        .await
-        .unwrap();
-    assert_eq!(p.signed_in_at, None);
-    let err = p.require_recent_sign_in(hub.now()).unwrap_err();
-    assert_eq!(err.code, ErrorCode::AuthRecentSigninRequired);
-    assert!(
-        err.message.contains("openseat login --fresh"),
-        "{}",
-        err.message
-    );
-    assert!(err.message.contains("not recent"), "{}", err.message);
-    // So it cannot make a Connect-form token either.
-    let made = hub
-        .auth
-        .create_connect_token(&p, connect_new(vec![], None), recent)
+    // browser. Approving needs the password typed again (DB-23); without
+    // it nothing is approved.
+    let err = device_token_of(&hub, &session, &ordinary, None)
         .await
         .unwrap_err();
-    assert_eq!(made.code, ErrorCode::AuthRecentSigninRequired);
+    assert_eq!(err.code, ErrorCode::AuthInvalidCredentials);
 
     // A session that records no sign-in, as one from a provider's own
     // session: the same.
@@ -3050,6 +3039,7 @@ async fn a_device_token_is_recent_only_when_its_approval_proved_a_recent_sign_in
     stored.id = openseat_types::id::SessionId::new();
     stored.value_hash = openseat_secrets::token_hash(&"n".repeat(43));
     stored.signed_in_at = None;
+    stored.created_at = hub.now();
     stored.last_seen_at = hub.now();
     hub.store.insert_session(&stored).await.unwrap();
     let unproved = hub
@@ -3061,6 +3051,21 @@ async fn a_device_token_is_recent_only_when_its_approval_proved_a_recent_sign_in
         .await
         .unwrap();
     assert_eq!(p.signed_in_at, None);
+    // So the token is not recent, and cannot make a Connect-form token.
+    let err = p.require_recent_sign_in(hub.now()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthRecentSigninRequired);
+    assert!(
+        err.message.contains("openseat login --fresh"),
+        "{}",
+        err.message
+    );
+    assert!(err.message.contains("not recent"), "{}", err.message);
+    let made = hub
+        .auth
+        .create_connect_token(&p, connect_new(vec![], None), recent)
+        .await
+        .unwrap_err();
+    assert_eq!(made.code, ErrorCode::AuthRecentSigninRequired);
 
     // `openseat login --fresh`: the page asks for the password, and then
     // the token is recent, whatever the session.
@@ -3093,14 +3098,15 @@ async fn a_device_token_is_recent_only_when_its_approval_proved_a_recent_sign_in
         .create_connect_token(&p, connect_new(vec![], None), recent)
         .await
         .unwrap();
-    // An ordinary request is still approved without a password.
+    // An ordinary request is approved without a password by a session that
+    // began at most five minutes ago.
     let started = hub.auth.device_start(&ordinary, addr(B)).await.unwrap();
     let view = hub
         .auth
         .device_request(&unproved, &started.user_code, addr(A))
         .await
         .unwrap();
-    assert_eq!(view.admin, crate::device::AdminGrant::NotAsked);
+    assert_eq!(view.admin, crate::device::AdminGrant::SessionRecent);
 }
 
 #[tokio::test]
@@ -4284,4 +4290,264 @@ async fn a_connect_key_is_known_while_stored_and_after_it_is_revoked() {
         .await
         .unwrap();
     assert_eq!(decider.connect_key_known(&issued.value).await, Some(true));
+}
+
+#[tokio::test]
+async fn a_session_makes_a_token_only_within_five_minutes_of_its_sign_in_and_a_token_is_not_asked()
+{
+    let hub = hub().await;
+    let user = hub.user("alice", ServerRole::Admin).await;
+    let session = hub.principal(&user).await;
+    let new = |scope| NewToken {
+        label: "ci".into(),
+        scopes: vec![scope],
+        expires_at: None,
+        user: None,
+    };
+    hub.clock.advance(5 * MINUTE);
+    hub.auth
+        .create_token(&session, new(TokenScope::Admin))
+        .await
+        .unwrap();
+    hub.clock.advance(1);
+    for scope in [TokenScope::Read, TokenScope::DEPLOY, TokenScope::Admin] {
+        let err = hub
+            .auth
+            .create_token(&session, new(scope))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::AuthRecentSigninRequired);
+    }
+    // A caller that is a token has no session to be old.
+    let by_token = logged_in(&hub, "alice").await;
+    hub.auth
+        .create_token(&by_token, new(TokenScope::Read))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_page_proof_is_the_password_typed_again_and_is_for_one_user() {
+    use crate::pam::Transport;
+    use crate::proof::FreshWay;
+    let hub = hub().await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let bob = hub.user("bob", ServerRole::Publisher).await;
+    let alice_session = hub.principal(&alice).await;
+    let bob_session = hub.principal(&bob).await;
+    assert_eq!(
+        hub.auth.fresh_way(&alice).await.unwrap(),
+        FreshWay::Password
+    );
+    // A session an hour old, with the password typed again.
+    hub.clock.advance(HOUR);
+    for typed in [None, Some(""), Some("a wrong password")] {
+        let err = hub
+            .auth
+            .prove_fresh(&alice_session, typed, addr(A), Transport::Plain)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::AuthInvalidCredentials, "{typed:?}");
+    }
+    // One proof makes one token: it is taken by value, so each call below
+    // has a proof of its own.
+    let prove = || {
+        hub.auth
+            .prove_fresh(&alice_session, Some(PASSWORD), addr(A), Transport::Plain)
+    };
+    let new = || NewToken {
+        label: "ci".into(),
+        scopes: vec![TokenScope::Read],
+        expires_at: None,
+        user: None,
+    };
+    hub.auth
+        .create_token_proved(&alice_session, new(), prove().await.unwrap())
+        .await
+        .unwrap();
+    // Alice's proof is not Bob's, and no proof makes a token for another
+    // user.
+    let err = hub
+        .auth
+        .create_token_proved(&bob_session, new(), prove().await.unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthForbidden);
+    let for_bob = NewToken {
+        user: Some(bob.id),
+        ..new()
+    };
+    let err = hub
+        .auth
+        .create_token_proved(&alice_session, for_bob, prove().await.unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthForbidden);
+
+    // An account with no password and no provider cannot prove it.
+    let mut stored = hub.store.user(bob.id).await.unwrap().unwrap();
+    stored.password_hash = None;
+    hub.store.update_user(&stored).await.unwrap();
+    let mut bob_session = bob_session;
+    bob_session.user = stored.clone();
+    assert_eq!(hub.auth.fresh_way(&stored).await.unwrap(), FreshWay::Cannot);
+    let err = hub
+        .auth
+        .prove_fresh(&bob_session, Some(PASSWORD), addr(A), Transport::Plain)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthRecentSigninRequired);
+    assert!(err.message.contains("openseat login"), "{}", err.message);
+    // A token is no session: it proves nothing on a page.
+    let by_token = logged_in(&hub, "alice").await;
+    let err = hub
+        .auth
+        .prove_fresh(&by_token, Some(PASSWORD), addr(A), Transport::Plain)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthForbidden);
+}
+
+#[tokio::test]
+async fn signing_out_the_other_sessions_keeps_the_session_and_the_tokens() {
+    let hub = hub().await;
+    let user = hub.user("alice", ServerRole::Publisher).await;
+    let here = hub.principal(&user).await;
+    let there = hub.sign_in("alice").await;
+    let token = logged_in(&hub, "alice").await;
+    hub.auth.sign_out_other_sessions(&here).await.unwrap();
+    hub.auth
+        .authenticate_session(&hub.sign_in("alice").await.value, None)
+        .await
+        .unwrap();
+    assert!(
+        hub.auth
+            .authenticate_session(&there.value, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        hub.store
+            .session(here.session.unwrap())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        hub.store
+            .token(token.token.unwrap())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(hub.events.count("sign_out.others"), 1);
+    let err = hub.auth.sign_out_other_sessions(&token).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthForbidden);
+}
+
+#[tokio::test]
+async fn approving_a_sign_in_needs_the_password_or_a_session_of_five_minutes() {
+    use crate::device::{AdminGrant, DeviceDecision};
+    use openseat_types::api::device::DeviceRequest;
+    let hub = hub().await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let session = hub.principal(&alice).await;
+    let request = DeviceRequest {
+        label: "laptop".into(),
+        scopes: None,
+        fresh: false,
+    };
+    let view = |actor: &crate::Principal| {
+        let hub = &hub;
+        let request = request.clone();
+        let actor = actor.clone();
+        async move {
+            let started = hub.auth.device_start(&request, addr(B)).await.unwrap();
+            let view = hub
+                .auth
+                .device_request(&actor, &started.user_code, addr(A))
+                .await
+                .unwrap();
+            (started, view.admin)
+        }
+    };
+    // Five minutes: nothing more is asked. One millisecond more: the
+    // password.
+    hub.clock.advance(5 * MINUTE);
+    assert_eq!(view(&session).await.1, AdminGrant::SessionRecent);
+    hub.clock.advance(1);
+    let (started, grant) = view(&session).await;
+    assert_eq!(grant, AdminGrant::Password);
+    for wrong in [None, Some("not the password")] {
+        let err = hub
+            .auth
+            .device_decide(&session, &started.user_code, true, wrong, addr(A))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::AuthInvalidCredentials, "{wrong:?}");
+    }
+    let decided = hub
+        .auth
+        .device_decide(&session, &started.user_code, true, Some(PASSWORD), addr(A))
+        .await
+        .unwrap();
+    assert!(matches!(decided, DeviceDecision::Approved(_)));
+
+    // An old session of an account with no password the Hub may check
+    // (here: none): told to sign in again, and no token is made.
+    let mut newer = hub.principal(&alice).await;
+    let mut stored = hub.store.user(alice.id).await.unwrap().unwrap();
+    stored.password_hash = None;
+    hub.store.update_user(&stored).await.unwrap();
+    let mut old = session.clone();
+    old.user = stored.clone();
+    let (started, grant) = view(&old).await;
+    assert_eq!(grant, AdminGrant::SignInAgain);
+    let err = hub
+        .auth
+        .device_decide(&old, &started.user_code, true, None, addr(A))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthRecentSigninRequired);
+    assert!(
+        err.message.contains("Sign out and sign in"),
+        "{}",
+        err.message
+    );
+    // A session of that account that began just now approves.
+    newer.user = stored;
+    assert_eq!(view(&newer).await.1, AdminGrant::SessionRecent);
+}
+
+#[tokio::test]
+async fn an_account_whose_local_password_is_not_allowed_has_no_password_to_prove_with() {
+    use crate::proof::FreshWay;
+    let mut config = config();
+    config.local = openseat_types::config::LocalSignIn::AdminOnly;
+    let hub = hub_with(config).await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let admin = hub.user("root", ServerRole::Admin).await;
+    assert!(!hub.auth.local_password_usable(&alice));
+    assert!(hub.auth.local_password_usable(&admin));
+    assert_eq!(hub.auth.fresh_way(&alice).await.unwrap(), FreshWay::Cannot);
+    assert_eq!(
+        hub.auth.fresh_way(&admin).await.unwrap(),
+        FreshWay::Password
+    );
+    // No failed sign-in is counted for a password that cannot succeed.
+    // (Alice cannot sign in with a password here: take the session of the
+    // administrator and give it her account.)
+    let mut session = hub.principal(&admin).await;
+    session.user = alice.clone();
+    let err = hub
+        .auth
+        .prove_fresh(
+            &session,
+            Some(PASSWORD),
+            addr(A),
+            crate::pam::Transport::Plain,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthRecentSigninRequired);
 }

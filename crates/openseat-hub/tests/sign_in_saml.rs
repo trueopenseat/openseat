@@ -97,7 +97,7 @@ fn provider_entry(metadata: &Path, subject: Subject) -> String {
         Subject::Oid => "oid",
     };
     format!(
-        "[[auth.providers]]\nid = \"{PROVIDER}\"\nname = \"Example Corp\"\ntype = \"saml\"\n\
+        "[[auth.providers]]\nid = \"{PROVIDER}\"\nname = \"Example Corp\"\ntype = \"saml\"\nfresh_sign_in = true\n\
          idp_metadata_file = \"{}\"\nsubject = \"{subject}\"\n\
          username_attribute = \"username\"\nemail_attribute = \"email\"\n\
          display_name_attribute = \"displayName\"\ngroups_attribute = \"groups\"\n\

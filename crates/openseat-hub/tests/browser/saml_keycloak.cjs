@@ -312,19 +312,26 @@ const parts = {
   },
 
   // The form that creates a token of Posit Connect's form, which needs a
-  // recent sign-in: the page that sends the person to sign in again, if
-  // the Hub shows it, Keycloak, and the form.
+  // fresh proof: the page with the button "Sign in again at ...", the page
+  // with the link that the button's post answers with, Keycloak, and the
+  // form.
   async token_form(context, page, out, step) {
     const form = `${input.hub}/auth/account/connect-tokens/new`;
     const visited = watchNavigations(page);
     await page.goto(form);
     out.first_text = await page.evaluate(() => document.body.innerText);
-    const again = page.getByRole('link', { name: 'Continue to sign in again' });
-    if (!(await again.isVisible())) {
+    const button = page.getByRole('button', { name: /^Sign in again at / });
+    if (!(await button.isVisible())) {
       step('the form opened at once');
       return;
     }
     step('asked to sign in again');
+    // The button posts, and the answer is a page with a link: no redirect
+    // from a form.
+    await button.click();
+    const again = page.getByRole('link', { name: 'Continue to sign in again' });
+    await again.waitFor();
+    out.link_text = await page.evaluate(() => document.body.innerText);
     out.acs = await (async () => {
       const posted = later(page.waitForResponse((r) => r.url() === ACS && r.request().method() === 'POST'));
       await again.click();

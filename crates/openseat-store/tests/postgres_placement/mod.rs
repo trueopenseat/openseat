@@ -626,3 +626,54 @@ async fn a_comparison_that_changes_nothing_keeps_no_row() {
     );
     assert_eq!(store.placement_of(nowhere[0].space).await.unwrap(), None);
 }
+
+/// [C131 round b] A handle that writes as a member writes that member's
+/// places only: a claim, a release, a scaling down and a restamp that name
+/// another node are refused, and nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_s_handle_writes_the_places_of_that_member_only() {
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    let (mine, other) = (a_member(&store).await, a_member(&store).await);
+    let handle = store.as_member(&mine.id);
+    let space = a_space(&store).await;
+    let version = VersionId::new();
+    let refused = |answer: Result<(), StoreError>| {
+        assert!(
+            matches!(answer, Err(StoreError::Invalid(_))),
+            "expected Invalid, got {answer:?}"
+        );
+    };
+    refused(
+        handle
+            .claim_place(&asked(&other.id, space, version, 4))
+            .await
+            .map(|_| ()),
+    );
+    refused(
+        handle
+            .release_place(&other.id, space, version, 0, None)
+            .await,
+    );
+    refused(
+        handle
+            .shrink_place(&other.id, space, version, 0, 0)
+            .await
+            .map(|_| ()),
+    );
+    refused(
+        handle
+            .restamp_place(&other.id, space, version, 0, 1)
+            .await
+            .map(|_| ()),
+    );
+    assert!(store.entries_of(space).await.unwrap().is_empty());
+    // Its own member's are written as before.
+    assert_eq!(
+        handle
+            .claim_place(&asked(&mine.id, space, version, 4))
+            .await
+            .unwrap(),
+        Claimed::Yes
+    );
+}

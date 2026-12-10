@@ -55,6 +55,10 @@ jobs:
       # Only the code of a backend kind names that kind (C37, C53).
       - name: Kind-neutral code
         run: cargo xtask check-kinds
+      # Every test program of the cluster is built and run by the job
+      # `cluster` (C136(1)).
+      - name: The cluster's tests are in the workflow
+        run: cargo xtask check-cluster-tests
       # The system-call filter of the `podman` kind is made from Podman's
       # own, pinned by version and checksum (C101).
       - name: The system-call filter is what scripts/seccomp.sh makes
@@ -565,7 +569,7 @@ jobs:
       - name: Build the tests
         run: |
           cargo build --locked -p openseat-cli
-          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_harness --test e2e_postgres --test members --test cluster_storage --test cluster_members --test cluster_runs --no-run
+          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_harness --test e2e_postgres --test members --test cluster_storage --test cluster_members --test cluster_likeness --test cluster_runs --test cluster_limits --no-run
       - name: Wait for the server
         run: |
           for _ in $(seq 60); do
@@ -654,6 +658,13 @@ jobs:
         run: >-
           cargo test --locked -p openseat-hub --features cluster-preview --test e2e_postgres --test members
           --test cluster_members -- --test-threads=1
+      # The likeness of the nodes (piece 5.2b3): a node that differs in
+      # what must be equal stays joining, and a difference that is only
+      # shown joins.
+      - name: Test the likeness of the nodes
+        run: >-
+          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_likeness
+          -- --test-threads=1
       # The shared data directory (piece 5.2b1a): the checks before a
       # member is active, the node seen by another, and a directory that
       # stands still behind the stand-in layer of a preview build. Timed
@@ -669,6 +680,12 @@ jobs:
       - name: Test the runs of a cluster
         run: >-
           cargo test --locked -p openseat-hub --features cluster-preview --test cluster_runs
+          -- --test-threads=1
+      # The places of a space's minimum across three nodes (piece 5.2c1):
+      # a node that is stopped, and one that rejoins.
+      - name: Test the places of a space
+        run: >-
+          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_limits
           -- --test-threads=1
       - name: The server's log
         if: failure()

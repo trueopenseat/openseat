@@ -1,5 +1,5 @@
-//! The pages of the Hub host: sign-in, and the authorize step of the
-//! content-session flow. Self-contained HTML: no script, no external
+//! The pages of the Hub host: sign-in, the front page with the list of
+//! spaces, and the authorize step of the content-session flow. Self-contained HTML: no script, no external
 //! resource, and a policy that forbids both.
 
 pub mod account;
@@ -7,11 +7,14 @@ pub mod authorize;
 pub mod connect_tokens;
 pub mod consent;
 pub mod device;
+pub mod home;
 pub mod host;
+pub mod password;
 pub mod provider;
 pub mod saml;
 pub mod signin;
 pub mod space;
+pub mod tokens;
 
 use crate::api::Ctx;
 use crate::state::App;
@@ -41,7 +44,7 @@ pub const DEVICE_PATH: &str = openseat_types::api::device::VERIFICATION_PATH;
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
-        .route("/", get(signin::home))
+        .route("/", get(home::show))
         .route(SIGNIN_PATH, get(signin::show).post(signin::submit))
         .route(CHANGE_PATH, post(signin::change))
         .route(SIGNOUT_PATH, post(signin::sign_out))
@@ -68,6 +71,17 @@ pub fn routes() -> Router<Arc<App>> {
         .route(connect_tokens::NEW_ROUTE, get(connect_tokens::new))
         .route(connect_tokens::CREATE_ROUTE, post(connect_tokens::create))
         .route(connect_tokens::REVOKE_ROUTE, post(connect_tokens::revoke))
+        .route(
+            password::PASSWORD_ROUTE,
+            get(password::show).post(password::change),
+        )
+        .route(
+            password::SIGN_OUT_OTHERS_ROUTE,
+            post(password::sign_out_others),
+        )
+        .route(tokens::TOKENS_ROUTE, get(tokens::show).post(tokens::create))
+        .route(tokens::REVOKE_ROUTE, post(tokens::revoke))
+        .route(tokens::SIGN_IN_AGAIN_ROUTE, post(tokens::sign_in_again))
         .route(consent::CONNECT_ROUTE, get(consent::show))
         .route(consent::CONSENT_ROUTE, post(consent::decide))
         .route(consent::WITHDRAW_ROUTE, post(consent::withdraw))

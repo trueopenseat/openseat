@@ -124,6 +124,19 @@ impl FakeClock {
         inner.wall_origin = inner.wall_origin.saturating_add(by);
     }
 
+    /// How long until the nearest sleep that somebody still waits for is
+    /// over, or `None`: a test sees from it that a space asks to be woken
+    /// every few milliseconds (C131(3)).
+    pub fn soonest(&self) -> Option<Duration> {
+        let inner = self.lock();
+        inner
+            .sleepers
+            .iter()
+            .filter(|(_, tx)| !tx.is_closed())
+            .map(|(at, _)| Duration::from_millis(at.saturating_sub(inner.now)))
+            .min()
+    }
+
     /// The number of sleeps still waiting, for tests of the clock itself.
     pub fn sleepers(&self) -> usize {
         self.lock()

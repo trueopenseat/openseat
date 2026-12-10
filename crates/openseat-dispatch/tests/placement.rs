@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{Answers, App, Asked, Hub, Places, secs};
+use common::{Answers, App, Asked, Claims, Hub, NodePlaces, Places, secs};
 use openseat_dispatch::{
     Acquired, DispatchOptions, Gate, InstanceState, Noted, Request, SpaceState,
 };
@@ -88,6 +88,10 @@ async fn without_a_placement_no_place_is_asked_for() {
     assert_eq!(h.d.compare_places().await.unwrap().stopped, Vec::new());
     assert_eq!(h.d.below_minimum(app.space, 0, 1), Noted::Waits);
     h.run(secs(3)).await;
+    // The Hub's own places: no instance holds or asks for one. (The
+    // store's double is joined to no Hub here, so it could not have been
+    // asked either way.)
+    assert_eq!(h.d.places_held(app.space), 0);
     assert_eq!(places.asked(), Vec::new());
     assert_eq!(h.starts(), 1);
 }
@@ -513,8 +517,8 @@ async fn a_space_below_its_minimum_gets_an_instance_after_the_wait() {
     assert_eq!(h.d.below_minimum(app.space, 7, 1), Noted::Stale);
     assert_eq!(h.d.below_minimum(app.space, 0, 1), Noted::Waits);
     h.settle().await;
-    // Half a second for the instance it has, and up to as much more.
-    h.advance(Duration::from_millis(450)).await;
+    // The instance it has is of another space and costs no wait (C131(4));
+    // there is up to half a second of random wait.
     assert_eq!(minimum(&places), Vec::new(), "asked before the wait");
     // Told again meanwhile: the wait is not begun anew.
     assert_eq!(h.d.below_minimum(app.space, 0, 1), Noted::Waits);
@@ -738,4 +742,229 @@ async fn while_the_places_do_not_answer_nothing_starts_and_sessions_are_served()
         assert_eq!(h.starts(), 2, "{silence:?}");
         assert_eq!(places.of(&node.id, app.space), 2);
     }
+}
+
+/// [C131(3)] A space that was told it is short, whose wait is over, and
+/// that cannot start (here the gate of starts is shut, as it is when the
+/// database is out of reach) does not ask to be woken every few
+/// milliseconds: over ten seconds of the fake clock it makes few passes
+/// and the nearest sleep it holds is not a few milliseconds off.
+#[tokio::test]
+async fn a_space_that_is_told_it_is_short_and_cannot_start_does_not_wake_every_few_milliseconds() {
+    let places = Places::default();
+    let app = service(4).tune(|s| s.capacity.min_instances = Some(1));
+    let h = Hub::new();
+    h.join(&places, None);
+    wanted(&h, &app, "h1").await;
+    h.d.gate_starts(std::sync::Arc::new(|| false));
+    assert_eq!(h.d.below_minimum(app.space, 0, 1), Noted::Waits);
+    // The wait before the start is over after a second at most.
+    h.advance(Duration::from_millis(1_100)).await;
+    let before = h.d.passes_of(app.space);
+    // Time as a running Hub sees it: the clock moves a few milliseconds at
+    // a time, and each sleep that is over wakes its space.
+    for _ in 0..1_000 {
+        h.clock.advance(Duration::from_millis(10));
+        tokio::task::yield_now().await;
+    }
+    h.settle().await;
+    let passes = h.d.passes_of(app.space) - before;
+    assert!(
+        passes <= 20,
+        "{passes} passes in ten seconds of a space that can do nothing"
+    );
+}
+
+/// [C131(1)] An idle instance whose scaling down is being asked about
+/// goes on taking work. A visitor who arrives while the question is open is
+/// served by it; when the answer comes it says yes, the instance is no
+/// longer idle, so it is kept and its place, which the store freed, is
+/// asked for again. It is not drained under the visitor.
+#[tokio::test]
+async fn an_idle_instance_takes_work_while_its_scaling_down_is_asked_about() {
+    let places = Places::default();
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    let app = service(4).tune(|s| {
+        s.capacity.min_instances = Some(1);
+        s.capacity.idle_timeout = Some(units::Duration::from_secs(10));
+    });
+    let instance = deployed(&h, &app, "h1").await;
+    // Another node has an instance of the space, so the answer will be
+    // yes: this one may go.
+    let other = places.node(std::sync::Arc::new(|| 0));
+    assert_eq!(
+        other
+            .claim(
+                app.space,
+                app.version,
+                0,
+                limits(4, 1),
+                ClaimReason::Demand,
+                None
+            )
+            .await
+            .unwrap(),
+        Claimed::Yes
+    );
+    h.run(secs(9)).await;
+    // The question that comes at ten seconds is held. While it is open
+    // nothing settles, so time is moved by hand.
+    places.answer(Answers::Held);
+    let tick = |h: &Hub| {
+        h.clock.advance(secs(1));
+        h.d.poke_all();
+    };
+    let spin = || async {
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+    };
+    for _ in 0..2 {
+        tick(&h);
+        spin().await;
+    }
+    assert!(!h.d.is_quiet(), "the question was not asked");
+    let waiting = asking(&h, &app);
+    spin().await;
+    assert!(
+        waiting.is_finished(),
+        "the visitor was not served by the idle instance"
+    );
+    let lease = match waiting.await.unwrap() {
+        Acquired::Granted(lease) => lease,
+        _ => panic!("the visitor was not granted"),
+    };
+    // The answer comes: yes. The visitor holds the instance.
+    places.release();
+    spin().await;
+    tick(&h);
+    spin().await;
+    assert_eq!(
+        h.events.count("instance.draining"),
+        0,
+        "drained under a visitor"
+    );
+    assert_eq!(h.in_state(app.space, InstanceState::Ready), vec![instance]);
+    assert_eq!(h.starts(), 1);
+    assert_eq!(
+        places.of(&node.id, app.space),
+        1,
+        "its place was not asked for again"
+    );
+    drop(lease);
+}
+
+/// The set-up of the tests of a place that is asked for again: the idle
+/// instance is asked about while a visitor takes it, and its question is
+/// answered yes while `claims` say what happens to the claim that follows.
+async fn kept_by_a_visitor_then(claims: Claims) -> (Places, Hub, NodePlaces, App, InstanceId) {
+    let places = Places::default();
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    let app = service(4).tune(|s| {
+        s.capacity.min_instances = Some(1);
+        s.capacity.idle_timeout = Some(units::Duration::from_secs(10));
+    });
+    let instance = deployed(&h, &app, "h1").await;
+    let other = places.node(std::sync::Arc::new(|| 0));
+    other
+        .claim(
+            app.space,
+            app.version,
+            0,
+            limits(4, 1),
+            ClaimReason::Demand,
+            None,
+        )
+        .await
+        .unwrap();
+    h.run(secs(9)).await;
+    places.answer(Answers::Held);
+    places.claims(claims);
+    let spin = || async {
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+    };
+    for _ in 0..2 {
+        h.clock.advance(secs(1));
+        h.d.poke_all();
+        spin().await;
+    }
+    let waiting = asking(&h, &app);
+    spin().await;
+    let Acquired::Granted(lease) = waiting.await.unwrap() else {
+        panic!("the visitor was not granted");
+    };
+    std::mem::forget(lease);
+    places.release();
+    spin().await;
+    h.clock.advance(secs(1));
+    h.d.poke_all();
+    spin().await;
+    (places, h, node, app, instance)
+}
+
+/// [C139(2)] The claim that asks again for the place of an instance that
+/// took work is refused: the maximum is the cluster's, so the instance is
+/// stopped, with the cause `over_limit` and the event `space.over_limit`.
+#[tokio::test]
+async fn an_instance_whose_place_is_refused_again_is_stopped() {
+    let (places, h, node, app, instance) = kept_by_a_visitor_then(Claims::Full).await;
+    h.settle().await;
+    let over = h.events.of("space.over_limit");
+    assert_eq!(over.len(), 1, "{:?}", h.events.of("instance.stopping"));
+    assert_eq!(over[0].detail["instances"][0], instance.as_str());
+    assert_eq!(
+        h.events.last_cause("instance.stopping").as_deref(),
+        Some("over_limit")
+    );
+    assert_eq!(places.of(&node.id, app.space), 0, "it holds no place");
+}
+
+/// [C139(2)] The claim gets no answer: the instance runs on without a
+/// place, and the next comparison asks for one again.
+#[tokio::test]
+async fn an_instance_whose_claim_got_no_answer_asks_again_at_the_next_comparison() {
+    let (places, h, node, app, instance) = kept_by_a_visitor_then(Claims::Fail).await;
+    assert_eq!(
+        h.in_state(app.space, InstanceState::Ready),
+        vec![instance.clone()]
+    );
+    assert_eq!(places.of(&node.id, app.space), 0);
+    places.claims(Claims::ByTheRules);
+    let compared = h.d.compare_places().await.unwrap();
+    assert_eq!(compared.claimed, vec![instance]);
+    assert_eq!(places.of(&node.id, app.space), 1);
+    assert_eq!(h.events.count("space.over_limit"), 0);
+}
+
+/// [C131(2)] The place of an instance that ended counts as given up and
+/// not yet given back from the moment it is queued until the store has
+/// answered, so that a comparison in between counts it as running and does
+/// not take it off a second time.
+#[tokio::test]
+async fn a_place_given_up_and_not_yet_given_back_is_counted_until_the_store_answers() {
+    let places = Places::default();
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    let app = service(4);
+    let instance = deployed(&h, &app, "h1").await;
+    assert_eq!(places.of(&node.id, app.space), 1);
+    assert_eq!(h.d.backs_owed(app.space), 0);
+    // The store does not answer the give-back for a while.
+    places.answer(Answers::Held);
+    h.d.stop_instance(app.space, &instance).unwrap();
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(h.d.backs_owed(app.space), 1, "the give-back is not counted");
+    places.release();
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+    h.run(secs(2)).await;
+    assert_eq!(places.of(&node.id, app.space), 0);
+    assert_eq!(h.d.backs_owed(app.space), 0, "it counts after the answer");
 }
