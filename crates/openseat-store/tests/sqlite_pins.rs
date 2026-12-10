@@ -259,8 +259,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/reviews.rs",
-        9,
-        "6ad52a5ef4a430c5498f92aaf8f1554259dc7a335bcb2439ecdddd3e0cd8a65c",
+        10,
+        "9825cb29c3f635c116d3daff1c6cb250381d9b580b423457e3f8391ba878af99",
     ),
     (
         "src/sqlite/runs.rs",
@@ -294,8 +294,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/spaces.rs",
-        79,
-        "3776af8234ec4304e3050c6ca5152fda8cd19fb9ccebaf527981b68339ca9cee",
+        80,
+        "201538e267195e1928626342d2f7e521d362de6317873bc291abd93147d3bf16",
     ),
     (
         "src/sqlite/variants.rs",

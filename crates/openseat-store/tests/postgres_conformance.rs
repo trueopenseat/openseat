@@ -1658,6 +1658,7 @@ const WRITE_METHODS: &[&str] = &[
     "review_proof",
     "finish_review",
     "empty_expired_reviews",
+    "empty_running_reviews",
     "delete_expired_reviews",
     "record_provider",
     "insert_device_code",
@@ -1707,6 +1708,7 @@ const WRITE_METHODS: &[&str] = &[
     "delete_access_rule",
     "replace_access_rules",
     "change_secret",
+    "change_secret_if",
     "change_secrets",
     "insert_address",
     "delete_address",
@@ -2009,6 +2011,7 @@ async fn call(store: &PgStore, method: &str) {
             .await
             .unwrap(),
         "empty_expired_reviews" => ignore(store.empty_expired_reviews(NOW).await.unwrap()),
+        "empty_running_reviews" => ignore(store.empty_running_reviews().await.unwrap()),
         "delete_expired_reviews" => ignore(store.delete_expired_reviews(NOW).await.unwrap()),
         "record_provider" => ignore(
             store
@@ -2552,7 +2555,7 @@ async fn a_renewal_does_not_outlive_the_end_of_the_session_s_tokens() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_end_of_the_tokens_sees_the_successor_of_a_renewal_that_began_before_it() {
-    // DB-27 (4): the renewal has replaced the old token (and holds its
+    // DB-25 (2): the renewal has replaced the old token (and holds its
     // row) when the ending starts. Without the session's row taken first
     // the ending waits for the old token's row, then goes on with the
     // tokens it saw, and the successor, made meanwhile, stays. With it the

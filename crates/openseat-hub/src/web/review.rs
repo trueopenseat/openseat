@@ -157,6 +157,11 @@ pub async fn show(
             .map(|(made, total)| format!(" {made} of {total} changes were made before it stopped."))
             .unwrap_or_default();
         let note = match &row.outcome {
+            Some(begun) if begun == "begun" => {
+                "This review was agreed to. The Hub took its changes and is making them: one \
+                 that replaces the instances can still fail. The space's page shows how it ends."
+                    .to_owned()
+            }
             Some(done) if done == "done" => {
                 "This review was agreed to and its changes were made in the Hub. A secret's new \
                  value reaches an instance as the deployer replaces it."
@@ -378,14 +383,15 @@ pub async fn decide(
     };
     let result = make(&app, p, ctx.clone(), &row, proof.as_ref()).await;
     let outcome = match &result {
-        Ok(()) => "done".to_owned(),
+        Ok(reviews::Done::Made) => "done".to_owned(),
+        Ok(reviews::Done::Begun) => "begun".to_owned(),
         Err(failed) => failed.outcome(),
     };
     if let Err(e) = app.store.finish_review(&row.id, &outcome, app.now()).await {
         tracing::warn!(error = %e, "a review's outcome could not be recorded");
     }
     match result {
-        Ok(()) => match return_target(&app, &row) {
+        Ok(_) => match return_target(&app, &row) {
             Some(target) => redirect(StatusCode::SEE_OTHER, &target),
             None => plain(
                 &app,
@@ -415,7 +421,7 @@ async fn make(
     ctx: Ctx,
     row: &Review,
     proof: Option<&ReviewProof>,
-) -> Result<(), reviews::Failed> {
+) -> Result<reviews::Done, reviews::Failed> {
     reviews::perform(app, person, ctx, row, proof).await
 }
 

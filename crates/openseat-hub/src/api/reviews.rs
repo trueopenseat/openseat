@@ -15,7 +15,7 @@
 //! secrets. Every other change has no words and so no review: the token
 //! gets `auth.review_required` as before (D3a4 adds the rest).
 
-use super::{ApiResult, Caller, Ctx, IfMatch, Json, Query, Role, created, invalid, ok, space_for};
+use super::{ApiResult, Caller, Ctx, IfMatch, Json, Role, created, invalid, ok, space_for};
 use crate::safeguards::Asked;
 use crate::state::App;
 use axum::extract::{Path, State};
@@ -34,7 +34,7 @@ use openseat_types::api::reviews::{
     MAX_CHANGES, MAX_WAITING, PrepareReview, REVIEW_SECS, Review, ReviewChange, ReviewState,
     Strength, is_simple_return,
 };
-use openseat_types::api::secrets::{DeleteSecretQuery, PutSecret};
+use openseat_types::api::secrets::PutSecret;
 use openseat_types::api::spaces::UpdateSpace;
 use openseat_types::api::tokens::Needed;
 use openseat_types::id::SpaceName;
@@ -498,6 +498,7 @@ async fn access_stored(
 fn state_of(row: &Row, now: i64) -> ReviewState {
     match (&row.outcome, row.used_at) {
         (Some(done), _) if done == "done" => ReviewState::Done,
+        (Some(begun), _) if begun == "begun" => ReviewState::Begun,
         (Some(_), _) => ReviewState::Failed,
         (None, Some(_)) => ReviewState::Running,
         (None, None) if row.expires_at <= now => ReviewState::Expired,
@@ -508,7 +509,10 @@ fn state_of(row: &Row, now: i64) -> ReviewState {
 /// The code and the counts of a review that stopped: its outcome is the
 /// code, then `made/total`.
 pub fn failure(row: &Row) -> Option<(String, Option<u32>, Option<u32>)> {
-    let outcome = row.outcome.as_deref().filter(|o| *o != "done")?;
+    let outcome = row
+        .outcome
+        .as_deref()
+        .filter(|o| *o != "done" && *o != "begun")?;
     let (code, counts) = outcome.split_once(' ').unwrap_or((outcome, ""));
     let (made, total) = counts
         .split_once('/')
@@ -787,13 +791,20 @@ pub async fn create(
         .into());
     }
     // A sealed value is emptied when the review runs out, not at the next
-    // sweep (DB-26 (6)); the reads of a review and the sweep do it as well.
-    let (store, wait) = (app.store.clone(), REVIEW_SECS as u64 + 1);
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-        let _ = store.empty_expired_reviews(i64::MAX).await;
-    });
+    // sweep (DB-26 (6)): this review's end is the time, and only the
+    // reviews that have run out by then are emptied (DB-28 (3)).
+    tokio::spawn(empty_when_over(
+        app.clone(),
+        std::time::Duration::from_secs(REVIEW_SECS as u64 + 1),
+    ));
     Ok(created(&to_api(&row, now)?))
+}
+
+/// After `wait`, empties the reviews that have run out by then: those, and
+/// no other (DB-28 (3)); a review that still waits keeps its changes.
+pub async fn empty_when_over(app: Arc<App>, wait: std::time::Duration) {
+    tokio::time::sleep(wait).await;
+    let _ = app.store.empty_expired_reviews(app.now()).await;
 }
 
 /// `GET /reviews/{id}`: only for the session that prepared it.
@@ -952,20 +963,23 @@ fn instances(force: bool) -> &'static str {
 #[derive(Debug)]
 pub struct Failed {
     pub error: Error,
-    /// The changes made, in words.
+    /// The lines of the changes made, in words.
     pub made: Vec<String>,
-    /// The changes not made, in words.
+    /// The lines of the changes the deployer took and has not yet made.
+    pub begun: Vec<String>,
+    /// The lines of the changes not made, in words.
     pub left: Vec<String>,
 }
 
 impl Failed {
-    /// What is recorded: the code, then how many of how many were made.
+    /// What is recorded: the code, then how many of how many lines were made
+    /// (a change only begun is not made).
     pub fn outcome(&self) -> String {
         format!(
             "{} {}/{}",
             self.error.code.as_str(),
             self.made.len(),
-            self.made.len() + self.left.len()
+            self.made.len() + self.begun.len() + self.left.len()
         )
     }
 
@@ -978,8 +992,16 @@ impl Failed {
                 list.join(" ")
             }
         };
+        let begun = if self.begun.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ". Taken by the Hub and being made, not yet made: {}",
+                say(&self.begun)
+            )
+        };
         format!(
-            "Made before it stopped: {}. Not made: {}",
+            "Made before it stopped: {}{begun}. Not made: {}",
             say(&self.made),
             say(&self.left)
         )
@@ -1005,16 +1027,50 @@ pub async fn perform(
     ctx: Ctx,
     row: &Row,
     proof: Option<&ReviewProof>,
-) -> Result<(), Failed> {
+) -> Result<Done, Failed> {
     let stored = stored_of(row).map_err(|error| Failed {
         error,
         made: Vec::new(),
+        begun: Vec::new(),
         left: Vec::new(),
     })?;
-    let lines: Vec<String> = stored
+    // The lines the person was shown, by change: the counts are of lines
+    // (DB-28 (4)).
+    let lines: Vec<Vec<String>> = stored
         .iter()
-        .map(|change| words(std::slice::from_ref(change)).join(" "))
+        .map(|change| words(std::slice::from_ref(change)))
         .collect();
+    if stored.is_empty() {
+        // A review whose changes were emptied (it ran out, or the Hub
+        // stopped) makes nothing, and does not say it did.
+        return Err(Failed {
+            error: Error::new(
+                ErrorCode::ReviewExpired,
+                "This review holds no changes any more: it ran out. Nothing was changed.",
+            ),
+            made: Vec::new(),
+            begun: Vec::new(),
+            left: Vec::new(),
+        });
+    }
+    // What came of each change so far: made, only begun (the deployer took
+    // it and is making it), or not yet taken.
+    let stopped_with = |error: Error, taken: &[Taken]| {
+        let of = |wanted: Taken| -> Vec<String> {
+            lines
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| taken.get(*i).copied().unwrap_or(Taken::No) == wanted)
+                .flat_map(|(_, l)| l.iter().cloned())
+                .collect()
+        };
+        Failed {
+            error,
+            made: of(Taken::Made),
+            begun: of(Taken::Begun),
+            left: of(Taken::No),
+        }
+    };
     // A strong review is made only with a proof, for this review: its
     // handlers ask for a sign-in in person that the review stands for, and
     // nothing is written to the session or the token (DB-5).
@@ -1029,15 +1085,12 @@ pub async fn perform(
                     "this review needs the proof of who you are, which was not given",
                 ),
                 made: Vec::new(),
-                left: lines,
+                begun: Vec::new(),
+                left: lines.concat(),
             });
         }
     };
-    let stopped = |error: Error, made: usize| Failed {
-        error,
-        made: lines[..made].to_vec(),
-        left: lines[made..].to_vec(),
-    };
+    let stopped = |error: Error, _made: usize| stopped_with(error, &[]);
     let changed = |what: &str| {
         Error::new(
             ErrorCode::ReviewObjectChanged,
@@ -1092,7 +1145,8 @@ pub async fn perform(
             0,
         ));
     }
-    for (made, change) in stored.into_iter().enumerate() {
+    let mut taken: Vec<Taken> = Vec::new();
+    for change in stored {
         let caller = || Caller::of_person(person.clone(), ctx.clone());
         let done = match change {
             Stored::Settings {
@@ -1200,25 +1254,29 @@ pub async fn perform(
                 name: secret,
                 sealed,
                 force,
-                ..
+                replaces,
             } => {
                 let Some(value) = app.auth.open_review_value(&row.id, &sealed) else {
-                    return Err(stopped(
+                    return Err(stopped_with(
                         Error::new(
                             ErrorCode::StorageDatabaseUnavailable,
                             "a secret of this review cannot be opened",
                         ),
-                        made,
+                        &taken,
                     ));
                 };
-                super::secrets::put(
-                    State(app.clone()),
-                    caller(),
-                    Path((row.space_name.clone(), secret)),
-                    Json(PutSecret {
+                // The secret is as the review shows it, checked where it
+                // is stored (DB-28 (2)).
+                super::secrets::put_expecting(
+                    app,
+                    &caller(),
+                    &row.space_name,
+                    &secret,
+                    &PutSecret {
                         value: value.to_string(),
                         force,
-                    }),
+                    },
+                    Some(replaces),
                 )
                 .await
                 .map_err(error_of)
@@ -1226,21 +1284,52 @@ pub async fn perform(
             Stored::SecretDelete {
                 name: secret,
                 force,
-                ..
-            } => super::secrets::delete(
-                State(app.clone()),
-                caller(),
-                Path((row.space_name.clone(), secret)),
-                Query(DeleteSecretQuery { force: Some(force) }),
+                exists,
+            } => super::secrets::delete_expecting(
+                app,
+                &caller(),
+                &row.space_name,
+                &secret,
+                force,
+                Some(exists),
             )
             .await
             .map_err(error_of),
         };
-        if let Err(error) = done {
-            return Err(stopped(error, made));
+        match done {
+            Ok(response) if response.status() == axum::http::StatusCode::ACCEPTED => {
+                taken.push(Taken::Begun);
+            }
+            Ok(_) => taken.push(Taken::Made),
+            Err(error) => return Err(stopped_with(error, &taken)),
         }
     }
-    Ok(())
+    Ok(if taken.contains(&Taken::Begun) {
+        Done::Begun
+    } else {
+        Done::Made
+    })
+}
+
+/// What came of one change of a review.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Taken {
+    /// Not taken yet.
+    No,
+    /// Made: the Hub holds it.
+    Made,
+    /// The deployer took it and is making it: it can still fail.
+    Begun,
+}
+
+/// How a review that was not refused ended (DB-28 (4)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Done {
+    /// Every change was made.
+    Made,
+    /// A change was begun and is being made by the deployer, the replacement
+    /// of instances included; the space's page shows how it ends.
+    Begun,
 }
 
 #[cfg(test)]

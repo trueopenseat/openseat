@@ -77,10 +77,13 @@ Hub's key, and the row's changes are emptied once the review ends.
    the ordinary route, as the person.
 4. The Hub redirects to the dashboard (`303`). The dashboard reads
    `GET /api/v1/reviews/{id}` with its token: `state` is `waiting`, `running`
-   (used and not finished), `done`, `failed` or `expired`, with the error and,
-   for a failed review, `changes_made` of `changes_total`. `done` means the
-   Hub holds the changes; an instance takes a new secret as the deployer
-   replaces it.
+   (used and not finished), `done`, `begun`, `failed` or `expired`, with the
+   error and, for a failed review, `changes_made` of `changes_total` (counted
+   in the lines the page showed). `done` means the Hub holds every change.
+   `begun` means the deployer took a change that it makes as it replaces the
+   instances (a secret, or a setting that restarts): nothing was refused, it
+   can still fail, and the space's page shows how it ends. A change that was
+   only begun is not counted as made.
 
 ## The strong kind
 
@@ -126,6 +129,21 @@ checking the proof alone gives.
   and not shown, so it cannot overwrite another person's change. Two changes
   of one setting, or of one secret, in a review are refused when it is
   prepared (400).
+- **Keys, not the whole settings (DB-28 (1)).** A change of settings goes to
+  the deployer as the keys that change and their new values. Where they are
+  stored, at once or after the instances were replaced (minutes), they are
+  laid on the settings **as they then stand**, so a key that another person
+  set meanwhile stays. This holds for the same change made through the API
+  (`PATCH /spaces/{name}`).
+- **A secret as noted (DB-28 (2)).** What the review noted of a secret, that
+  it was there or was not, is checked again in the transaction that stores it,
+  so a secret made between the check and the write stops the change
+  (`conflict.revision` on the change).
+- **One timer per review (DB-28 (3)).** A review that ran out is emptied at its
+  end, and only the reviews that have run out; one that waits keeps its
+  changes. A review whose changes were emptied cannot be confirmed: the page
+  says it ran out. A review that was used and never ended (the Hub stopped)
+  is emptied when a Hub starts.
 - **The revision.** The review notes the space's revision, and all its
   settings are one update on it: if the space has changed since, the Hub
   makes none of the settings (`review.object_changed`, 409): prepare the

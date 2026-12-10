@@ -1225,3 +1225,19 @@ this section against the code.
     stand-in does); Firefox and WebKit have not run the page; an integration
     attached through a review was tried by its words and its table row, not
     against a running integration.
+### Fixes of the reading of order 038 (DB-28)
+
+*   **Settings by keys.** `SettingsPatch` (types) is the set of keys that
+    differ and their new values; the deployer's `Work::Settings` carries it,
+    and `store_patch` lays it on the space as read in the write's
+    transaction, repeating on a conflict. A test changes other keys during
+    the rollout of a launch setting on the path with an active version.
+*   **Secrets.** `change_secret_if` checks, after the space's row is locked,
+    that the secret is there or not as noted; a mismatch is `Conflict` and the
+    transaction (revisions included) is undone. Both databases; a conformance
+    test.
+*   **The timer.** `empty_when_over` empties the reviews that have run out at
+    that time, none other. `empty_running_reviews` at start empties a used,
+    unended review; a Hub that is making one holds its changes in memory.
+*   **Begun.** A change the deployer accepted (`202`) is `begun`, not made; the
+    review ends `begun` and the page says so.

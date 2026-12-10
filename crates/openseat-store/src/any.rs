@@ -844,6 +844,7 @@ forward! {
         fn secret(space: SpaceId, name: &str) -> StoreResult<Option<Secret>>;
         fn list_secrets(space: SpaceId) -> StoreResult<Vec<Secret>>;
         fn change_secret(space: SpaceId, change: &SecretChange, now: Millis) -> StoreResult<i64>;
+        fn change_secret_if(space: SpaceId, change: &SecretChange, present: bool, now: Millis) -> StoreResult<i64>;
         fn change_secrets(space: SpaceId, changes: &[SecretChange], now: Millis) -> StoreResult<i64>;
     }
     DeploymentRepo {
@@ -1105,6 +1106,7 @@ forward! {
         fn prove_review(id: &str, session: SessionId, user: UserId, now: Millis) -> StoreResult<bool>;
         fn review_proof(id: &str, session: SessionId, user: UserId) -> StoreResult<Option<Millis>>;
         fn empty_expired_reviews(now: Millis) -> StoreResult<u64>;
+        fn empty_running_reviews() -> StoreResult<u64>;
         fn delete_expired_reviews(before: Millis) -> StoreResult<u64>;
     }
     RemainsRepo {
