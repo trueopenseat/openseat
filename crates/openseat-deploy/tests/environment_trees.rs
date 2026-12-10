@@ -14,7 +14,9 @@ use openseat_store::model::{
     ChangeState, ClaimReason, Deployment, DeploymentState, Environment, EnvironmentClaimed,
     EnvironmentKind, EnvironmentState, NodeId, PlaceClaim, PlaceLimits,
 };
-use openseat_store::repo::{DeploymentRepo, EnvironmentRepo, LeaseRepo, MemberRepo, PlacementRepo};
+use openseat_store::repo::{
+    DeploymentRepo, EnvironmentRepo, LeaseRepo, MemberRepo, PlacementRepo, SpaceRepo,
+};
 use openseat_store::testing_postgres::StoreAt;
 use openseat_types::error::ErrorCode;
 use openseat_types::id::{BuildId, DeploymentId, EnvironmentId};
@@ -415,6 +417,16 @@ async fn busy_with_a_deployment(hub: &Hub, space: &openseat_store::model::Space)
 
 /// As [`busy_with_a_deployment`], of the node `node`.
 async fn busy_on_node(hub: &Hub, space: &openseat_store::model::Space, node: &str) -> Deployment {
+    busy_on_node_with(hub, space, node, None).await
+}
+
+/// As [`busy_on_node`]; `made` is the version the row names, if any.
+async fn busy_on_node_with(
+    hub: &Hub,
+    space: &openseat_store::model::Space,
+    node: &str,
+    made: Option<openseat_types::id::VersionId>,
+) -> Deployment {
     let version = hub.active_version(space.id).await;
     let row = Deployment {
         id: DeploymentId::new(),
@@ -429,7 +441,7 @@ async fn busy_on_node(hub: &Hub, space: &openseat_store::model::Space, node: &st
         state: DeploymentState::Starting,
         error_code: None,
         fault: None,
-        version_id: None,
+        version_id: made,
         finished_at: None,
         node_id: node.to_owned(),
         run_id: None,
@@ -1092,6 +1104,93 @@ async fn a_deployment_that_ends_after_a_newer_tree_was_proved_does_not_move_the_
     .await;
 }
 
+/// What a late end of a deployment of `b` did after `a`'s rebuild failed:
+/// the environment's current tree is the unproved one of the rebuild and the
+/// proved one is the old tree.
+struct LateEnd {
+    old: String,
+    current: String,
+    proved_before: Option<String>,
+    proved_after: Option<String>,
+    wanted_of_a_before: i64,
+    wanted_of_a_after: i64,
+}
+
+/// `version_after`: the version the unfinished row names was made after the
+/// rebuild; else it is the one `b` had before it.
+async fn late_end_of_b(hub: &Hub, version_after: bool) -> LateEnd {
+    let (old, _dir, a, b) = failed_rebuild(hub).await;
+    let environment = hub.active_version(a.id).await.environment_id.unwrap();
+    let row = hub.store.environment(environment).await.unwrap().unwrap();
+    let current = hub.tree(&row).await;
+    assert_ne!(current, old);
+    let proved = || async {
+        hub.store
+            .environment_claim(environment)
+            .await
+            .unwrap()
+            .unwrap()
+            .proved
+    };
+    let proved_before = proved().await;
+    let wanted_of_a_before = hub.store.declare_place(a.id, 0, 1).await.unwrap();
+    let made = if version_after {
+        let mut version = hub.active_version(b.id).await;
+        version.id = openseat_types::id::VersionId::new();
+        version.created_at = row.updated_at + 1000;
+        let version = hub.store.insert_version(&version).await.unwrap();
+        let mut space = hub.reload(b.id).await;
+        space.active_version_id = Some(version.id);
+        hub.store.update_space(&space).await.unwrap();
+        version.id
+    } else {
+        let version = hub.active_version(b.id).await;
+        assert!(
+            version.created_at <= row.updated_at,
+            "made before the rebuild"
+        );
+        version.id
+    };
+    let unfinished = busy_on_node_with(hub, &b, "local", Some(made)).await;
+    hub.deployer.recover().await.unwrap();
+    assert_eq!(
+        hub.deployment(unfinished.id).await.state,
+        DeploymentState::Succeeded,
+        "the end was written late"
+    );
+    LateEnd {
+        old,
+        current,
+        proved_before,
+        proved_after: proved().await,
+        wanted_of_a_before,
+        wanted_of_a_after: hub.store.wanted_of(&[a.id]).await.unwrap()[0].1,
+    }
+}
+
+/// [C152] A succeeded end written late proves the environment's current
+/// tree when the environment was not built again after the version was made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_end_proves_the_current_tree_when_no_rebuild_came_after_its_version() {
+    let hub = Hub::new().await;
+    let end = late_end_of_b(&hub, true).await;
+    assert_eq!(end.proved_before.as_deref(), Some(end.old.as_str()));
+    assert_eq!(end.proved_after.as_deref(), Some(end.current.as_str()));
+    assert_eq!(end.wanted_of_a_after, end.wanted_of_a_before + 1);
+}
+
+/// [C152] A rebuild by another space after the version was made made a tree
+/// that the deployment never ran from: its late end is written without a
+/// proof, and nobody is raised.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_end_proves_nothing_when_another_space_rebuilt_after_its_version() {
+    let hub = Hub::new().await;
+    let end = late_end_of_b(&hub, false).await;
+    assert_eq!(end.proved_before.as_deref(), Some(end.old.as_str()));
+    assert_eq!(end.proved_after.as_deref(), Some(end.old.as_str()));
+    assert_eq!(end.wanted_of_a_after, end.wanted_of_a_before);
+}
+
 /// Two spaces on one environment with `b` idle, and a rebuild by `a` whose
 /// new tree does not start: the deployment fails. The old tree and its
 /// directory, and the two spaces.
@@ -1116,6 +1215,8 @@ async fn failed_rebuild(
             .all(|i| i.state.is_terminal())
     })
     .await;
+    // The rebuild comes later than the versions that exist.
+    hub.clock.advance(Duration::from_secs(1));
     hub.fake.push_behaviour(Behaviour::ExitsAtStart { code: 1 });
     let project_a = project("a", "");
     let begun = hub.begin(a.id, &fastapi_files(&project_a, MAIN_PY)).await;

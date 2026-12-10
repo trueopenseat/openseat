@@ -579,7 +579,10 @@ A proof never goes back. The end of a deployment proves its tree only when
 that is the current tree of the environment or has a greater claim number
 than the proved one; the end of a deployment that ran from an older tree and
 comes after a newer proof is written alone and raises nothing. A succeeded
-end that is written late, after a crash, follows the same rule. The tree that
+end that is written late, after a crash, follows the same rule, and proves the
+current tree only when the environment was not built again after the
+version was made (a rebuild since then made a tree the deployment never ran
+from); otherwise it is written without a proof. The tree that
 stops being the proved one counts its day before removal from the moment of
 the proof, not from the rebuild that made it old; that day is longer than
 the period of the clean-up pass, because specs on other nodes may name the

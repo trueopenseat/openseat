@@ -496,8 +496,8 @@ pub async fn a_proof_never_goes_back<S: Store>(store: &S) {
             .unwrap()
             .proved
     };
-    // Each deployment is of a space of its own, so that none waits for
-    // another's end.
+    // Each end is of a deployment of `site`; the one before it is over, so
+    // none waits for another's end.
     let mut at = NOW + 10;
     let mut end = async |tree: &str| {
         at += 1;

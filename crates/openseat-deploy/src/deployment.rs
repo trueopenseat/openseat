@@ -3149,22 +3149,25 @@ impl<S: Store + 'static> Deployer<S> {
         last.updated_at = self.now();
         last.finished_at = Some(last.updated_at);
         // The end proves the tree as the end of a live deployment does,
-        // under the same rule: the store proves it only when it is the
-        // current one or newer than the proved one (C150(6)). What the
-        // deployment ran from is not known after the crash; the tree its
-        // environment records now is the best answer, and the store does
-        // not let it go back.
-        let environment = match row.version_id {
+        // under the same rule (C150(6)). What the deployment ran from is not
+        // known after the crash. The environment's current tree is taken
+        // only when the environment was not built again after the version
+        // was made: a rebuild by another space since then made a tree that
+        // this deployment never ran from, and the end is written without a
+        // proof (C152). A space's own rebuild finishes before its version
+        // is made, so it still proves.
+        let proves = match row.version_id {
             Some(version) => match inner.store.version(version).await? {
-                Some(version) if version.plan.service().is_some() => version.environment_id,
+                Some(version) if version.plan.service().is_some() => match version.environment_id {
+                    Some(id) => match inner.store.environment(id).await? {
+                        Some(environment) if environment.updated_at <= version.created_at => {
+                            Some((id, self.tree_of(&environment).await?))
+                        }
+                        _ => None,
+                    },
+                    None => None,
+                },
                 _ => None,
-            },
-            None => None,
-        };
-        let proves = match environment {
-            Some(id) => match inner.store.environment(id).await? {
-                Some(environment) => Some((id, self.tree_of(&environment).await?)),
-                None => None,
             },
             None => None,
         };

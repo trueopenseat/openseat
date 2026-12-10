@@ -384,9 +384,13 @@ impl DeploymentRepo for PgStore {
     ) -> StoreResult<Deployment> {
         with_retry!(self, "update_deployment_proving", |tx| {
             // The environment's lock first, as the claims' methods take it:
-            // this call reads the claims row and decides on it. No other
-            // method holds a row of a deployment or a space and waits for
-            // this lock, so the order cannot meet another.
+            // this call reads the claims row and decides on it. There is no
+            // cycle with `insert_version`, which holds a space row and needs
+            // a key-share lock on the environment: this call takes no space
+            // row, so nothing it holds is waited for by a holder of a space
+            // row. Two proofs that overlap can meet on the `space_placement`
+            // rows they raise; the database then ends one with 40P01 and the
+            // call is tried again.
             tx.guard_row(sql(LOCK_ENVIRONMENT).bind(proves.environment.to_string()))
                 .await?;
             let written = tx

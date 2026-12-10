@@ -53,7 +53,9 @@ See the status and the known limitations in the [README](./README.md).
   that is the environment's current tree or has a greater claim number than
   the proved one, so two deployments that end out of order no longer move
   every space to the older tree. A deployment whose succeeded end is written
-  late, after a crash, proves under the same rule. The tree that stops being
+  late, after a crash, proves under the same rule, and only when its
+  environment was not built again after its version was made; otherwise its
+  end is written without a proof. The tree that stops being
   the proved one counts its day before removal from the proof, a day that is
   longer than the period of the clean-up pass, since specs on other nodes
   may name it until that pass. The proof raises no space that has a
