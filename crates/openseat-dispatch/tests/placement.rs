@@ -340,7 +340,8 @@ async fn a_stale_number_is_asked_again_and_a_new_number_restarts_nothing() {
             == Asked::Restamp {
                 from: 1,
                 to: 2,
-                answer: true
+                answer: true,
+                left: 0
             }),
         1
     );
@@ -1030,18 +1031,6 @@ fn given_back_for(places: &Places) -> Vec<Option<UserId>> {
         .collect()
 }
 
-/// The users whose row the node asked to delete, in order.
-fn unbound(places: &Places) -> Vec<UserId> {
-    places
-        .asked()
-        .into_iter()
-        .filter_map(|asked| match asked {
-            Asked::Unbind { user, .. } => Some(user),
-            _ => None,
-        })
-        .collect()
-}
-
 /// The users the claims were made for, in order.
 fn claimed_for(places: &Places) -> Vec<Option<UserId>> {
     places
@@ -1117,10 +1106,6 @@ async fn a_user_whose_row_names_another_node_is_told_so_and_nobody_else_waits() 
         places.bound_of(app.space, anna.user),
         Some(other.id.clone())
     );
-    assert!(
-        unbound(&places).is_empty(),
-        "the row of the other node was asked to be deleted"
-    );
 
     // Nobody else is held up: Ben is served at once.
     let waiting = asking_for(&h, &app, &ben);
@@ -1191,9 +1176,10 @@ async fn a_rejoin_that_finds_the_row_on_another_node_stops_its_own_instance() {
     drop(lease);
 }
 
-/// [5.2c2] An instance stopped for the limit, whose place the store took
-/// off, leaves no row of its user on the node: the user may start again
-/// on any node.
+/// [5.2c2, C131(6)] An instance stopped for the limit, whose place the
+/// store took off, leaves no row of its user on the node: the next
+/// comparison puts the row's count right, and the user may start again on
+/// any node.
 #[tokio::test]
 async fn an_instance_stopped_for_the_limit_leaves_no_row_of_its_user() {
     let places = Places::default();
@@ -1221,7 +1207,9 @@ async fn an_instance_stopped_for_the_limit_leaves_no_row_of_its_user() {
     assert_eq!(h.live(app.space), Vec::new());
     assert_eq!(places.of(&node.id, app.space), 0);
     assert_eq!(given_back_for(&places), Vec::new());
-    assert_eq!(unbound(&places), vec![anna.user]);
+    // The comparison after it lowers the row's count to what runs.
+    places.claims(Claims::ByTheRules);
+    h.d.compare_places().await.unwrap();
     assert_eq!(places.bound_of(app.space, anna.user), None);
     drop(lease);
 }
@@ -1322,4 +1310,138 @@ async fn a_reclaim_refused_as_stale_leaves_the_instance_running() {
     let compared = h.d.compare_places().await.unwrap();
     assert_eq!(compared.claimed, vec![instance]);
     assert_eq!(places.of(&node.id, app.space), 1);
+}
+
+/// [C144(1)] A change under way for the stored number is not stale: the
+/// space is numbered by what it works to, the Hub's poll does not ask for
+/// the change again, and a claim of the spec in use that is refused for
+/// the number the change is for does not call for it either. A candidate
+/// that needs longer than a poll takes over, and the command that made
+/// the change is answered done, not replaced.
+#[tokio::test]
+async fn a_change_under_way_for_the_stored_number_is_left_alone() {
+    let places = Places::default();
+    let h = Hub::new();
+    let app = service(4);
+    let node = h.join(&places, Some((&app, "h2")));
+    let first = deployed(&h, &app, "h1").await;
+    assert_eq!(h.d.numbered_spaces(), vec![(app.space, 0)]);
+    // The space's spec changes, and its number with it. The candidate
+    // needs several probes.
+    assert_eq!(places.raise(app.space), 1);
+    h.fake.push_behaviour(Behaviour::ReadyAfterProbes(8));
+    let mut spec = app.spec("h2");
+    spec.wanted = 1;
+    let change = h.d.set_spec(app.space, spec, Gate::ReadyFirst);
+    h.run(secs(3)).await;
+    assert_eq!(h.in_state(app.space, InstanceState::Starting).len(), 1);
+    // What the poll asks: the number is the one the change is for.
+    assert_eq!(h.d.numbered_spaces(), vec![(app.space, 1)]);
+    assert_eq!(h.d.below_minimum(app.space, 1, 1), Noted::Waits);
+    assert_eq!(h.d.below_minimum(app.space, 2, 1), Noted::Stale);
+    // Demand for a second instance of the spec in use is refused as stale
+    // by the store, which has the new number; that does not build the spec
+    // again.
+    let busy = h.lease(app.space, Request::held()).await;
+    let waiting = asking(&h, &app);
+    h.run(secs(3)).await;
+    assert!(
+        claims(&places)
+            .iter()
+            .any(|(reason, answer)| *reason == ClaimReason::Demand
+                && *answer == Claimed::Stale { wanted: 1 }),
+        "{:?}",
+        claims(&places)
+    );
+    assert_eq!(
+        h.in_state(app.space, InstanceState::Starting).len(),
+        1,
+        "the change was replaced"
+    );
+    drop(busy);
+    h.run(secs(10)).await;
+    change.wait().await.expect("the change took over");
+    assert_eq!(h.d.numbered_spaces(), vec![(app.space, 1)]);
+    let ready = h.in_state(app.space, InstanceState::Ready);
+    assert!(!ready.is_empty() && !ready.contains(&first), "{ready:?}");
+    assert_eq!(places.current(app.space), places.of(&node.id, app.space));
+    drop(waiting);
+}
+
+/// [C131(5), C144(3)] A place stamped anew stays under the maximum: of
+/// the places a node has at the old number, no more than fit are moved,
+/// counting what the other nodes have at the new one; the instances that
+/// did not fit are stopped, the busy ones kept.
+#[tokio::test]
+async fn a_place_stamped_anew_stays_under_the_maximum() {
+    let places = Places::default();
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    let app = service(2);
+    wanted(&h, &app, "h1").await;
+    let first = asking(&h, &app);
+    h.run(secs(1)).await;
+    let Acquired::Granted(busy) = first.await.unwrap() else {
+        panic!("the first instance was not started");
+    };
+    let second = asking(&h, &app);
+    h.run(secs(1)).await;
+    let Acquired::Granted(idle) = second.await.unwrap() else {
+        panic!("the second instance was not started");
+    };
+    let (kept, left) = (busy.instance_id().clone(), idle.instance_id().clone());
+    drop(idle);
+    assert_eq!(places.of(&node.id, app.space), 2);
+
+    // A change that restarts nothing: the number moves on, and another
+    // node has an instance at the new one before this node stamps its own.
+    assert_eq!(places.raise(app.space), 1);
+    let other = places.node(std::sync::Arc::new(|| 0));
+    assert_eq!(
+        other
+            .claim(
+                app.space,
+                app.version,
+                1,
+                limits(2, 0),
+                ClaimReason::Demand,
+                None
+            )
+            .await
+            .unwrap(),
+        Claimed::Yes
+    );
+    let mut spec = app.spec("h1");
+    spec.wanted = 1;
+    h.d.set_spec(app.space, spec, Gate::ReadyFirst)
+        .wait()
+        .await
+        .unwrap();
+    h.run(secs(4)).await;
+    assert_eq!(
+        count(&places, |asked| *asked
+            == Asked::Restamp {
+                from: 0,
+                to: 1,
+                answer: true,
+                left: 1
+            }),
+        1
+    );
+    assert_eq!(
+        places.current(app.space),
+        2,
+        "no more than the maximum at the new number"
+    );
+    assert_eq!(places.all(app.space), 2);
+    assert_eq!(places.of(&node.id, app.space), 1);
+    let over = h.events.of("space.over_limit");
+    assert_eq!(over.len(), 1);
+    assert_eq!(over[0].detail["instances"][0], left.as_str());
+    assert_eq!(
+        h.in_state(app.space, InstanceState::Ready),
+        vec![kept],
+        "the busy instance was kept"
+    );
+    drop(busy);
 }

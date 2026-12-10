@@ -1433,28 +1433,18 @@ impl openseat_types::ports::Placement for StorePort {
         })
     }
 
-    fn unbind<'a>(
-        &'a self,
-        space: openseat_types::id::SpaceId,
-        user: openseat_types::id::UserId,
-    ) -> openseat_types::ports::PortFuture<'a, openseat_types::error::Result<()>> {
-        Box::pin(async move {
-            self.store.unbind_user(&self.node, space, user).await?;
-            Ok(())
-        })
-    }
-
     fn shrink<'a>(
         &'a self,
         space: openseat_types::id::SpaceId,
         version: openseat_types::id::VersionId,
         wanted: i64,
         min: u32,
+        user: Option<openseat_types::id::UserId>,
     ) -> openseat_types::ports::PortFuture<'a, openseat_types::error::Result<bool>> {
         Box::pin(async move {
             Ok(self
                 .store
-                .shrink_place(&self.node, space, version, wanted, min)
+                .shrink_place(&self.node, space, version, wanted, min, user)
                 .await?)
         })
     }
@@ -1465,11 +1455,15 @@ impl openseat_types::ports::Placement for StorePort {
         version: openseat_types::id::VersionId,
         from: i64,
         to: i64,
-    ) -> openseat_types::ports::PortFuture<'a, openseat_types::error::Result<bool>> {
+        max: u32,
+    ) -> openseat_types::ports::PortFuture<
+        'a,
+        openseat_types::error::Result<openseat_types::ports::Restamped>,
+    > {
         Box::pin(async move {
             Ok(self
                 .store
-                .restamp_place(&self.node, space, version, from, to)
+                .restamp_place(&self.node, space, version, from, to, max)
                 .await?)
         })
     }

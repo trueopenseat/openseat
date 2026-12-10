@@ -607,7 +607,7 @@ async fn own(app: &App, context: &UnitContext, what: Own) -> Result<Answer, Refu
             json_answer(
                 StatusCode::OK,
                 // The space's own socket is not an administrator's.
-                &crate::api::spaces::space_out(app, space, owner, false)
+                &crate::api::spaces::space_out(app, space, owner, false, false)
                     .await
                     .map_err(api)?,
             )

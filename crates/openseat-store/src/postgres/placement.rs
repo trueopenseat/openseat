@@ -19,9 +19,9 @@ use super::tx::{COUNTER_GONE, End, Tx, TxError, TxResult};
 use super::{PgStore, get, parsed, sql, word};
 use crate::model::{
     BelowMinimum, Claimed, Dropped, Entry, MemberState, NodeId, PlaceClaim, PlacementRow,
-    RunningPlaces,
+    Restamped, RunningPlaces,
 };
-use crate::placement::{self as rules, Facts, Held, Row, Shrunk};
+use crate::placement::{self as rules, Facts, Held, Row, Shrunk, Stamped};
 use crate::repo::{PlacementRepo, StoreError, StoreResult};
 use openseat_types::id::{SpaceId, UserId, VersionId};
 use sqlx::postgres::PgRow;
@@ -59,12 +59,31 @@ const BOUND_COUNTED: &str = "SELECT b.node_id FROM bound_instances b
 const BOUND: &str = "SELECT node_id FROM bound_instances
     WHERE space_id = $1 AND user_id = $2";
 
-const BIND: &str = "INSERT INTO bound_instances (space_id, user_id, node_id)
-    VALUES ($1, $2, $3)
-    ON CONFLICT (space_id, user_id) DO UPDATE SET node_id = excluded.node_id";
+/// A claim for the user's own instance adds one to the row's count when
+/// the row is the node's, and replaces a row that names another member
+/// (one that is not counted, or ended) with a count of one (C131(6)).
+const BIND: &str = "INSERT INTO bound_instances (space_id, user_id, node_id, count)
+    VALUES ($1, $2, $3, 1)
+    ON CONFLICT (space_id, user_id) DO UPDATE SET
+        count = CASE WHEN bound_instances.node_id = excluded.node_id
+                     THEN bound_instances.count + 1 ELSE 1 END,
+        node_id = excluded.node_id";
 
-const UNBIND: &str = "DELETE FROM bound_instances
+/// Takes one from the count of the node's row of the user.
+const UNBIND_ONE: &str = "UPDATE bound_instances SET count = count - 1
     WHERE space_id = $1 AND user_id = $2 AND node_id = $3";
+
+/// Sets the count of the node's row of the user.
+const SET_BOUND_COUNT: &str = "UPDATE bound_instances SET count = $4
+    WHERE space_id = $1 AND user_id = $2 AND node_id = $3";
+
+/// Removes the node's row of the user once it has no count left.
+const UNBIND_EMPTY: &str = "DELETE FROM bound_instances
+    WHERE space_id = $1 AND user_id = $2 AND node_id = $3 AND count <= 0";
+
+/// The rows of the node's users in the space `$1`, with their counts.
+const BOUND_OF_NODE_IN_SPACE: &str = "SELECT user_id, count FROM bound_instances
+    WHERE space_id = $1 AND node_id = $2 ORDER BY user_id";
 
 const SET_MINIMUM: &str = "UPDATE space_placement SET minimum = $2 WHERE space_id = $1";
 
@@ -107,8 +126,11 @@ const OWN_OF_SPACE: &str = "SELECT space_id, owner_id, version_id, wanted, count
     WHERE space_id = $1 AND owner_kind = 'node' AND owner_id = $2
     ORDER BY version_id, wanted";
 
-const SPACES_OF_OWNER: &str = "SELECT DISTINCT space_id FROM placement_entries
-    WHERE owner_kind = 'node' AND owner_id = $1 ORDER BY space_id";
+/// The spaces in which the member has places or a user's row.
+const SPACES_OF_OWNER: &str = "SELECT space_id FROM placement_entries
+    WHERE owner_kind = 'node' AND owner_id = $1
+    UNION SELECT space_id FROM bound_instances WHERE node_id = $1
+    ORDER BY space_id";
 
 const ENTRIES_OF: &str = "SELECT space_id, owner_id, version_id, wanted, count
     FROM placement_entries WHERE space_id = $1
@@ -464,10 +486,7 @@ async fn release_in(
         set_count(tx, key, have - 1).await?;
     }
     if let Some(user) = user {
-        changed |= tx
-            .execute(sql(UNBIND).bind(space).bind(user).bind(node))
-            .await?
-            > 0;
+        changed |= unbind_one(tx, node, space, user).await?;
     }
     if !changed {
         return Ok(End::Rollback(()));
@@ -476,17 +495,18 @@ async fn release_in(
     Ok(End::Commit(()))
 }
 
-async fn unbind_in(tx: &mut Tx<'_>, node: &str, space: &str, user: &str) -> TxResult<End<bool>> {
-    tx.guard_placement(space).await?;
-    let removed = tx
-        .execute(sql(UNBIND).bind(space).bind(user).bind(node))
+/// Takes one from the count of the node's row of the user, and removes
+/// the row at zero. Whether the node had the row.
+async fn unbind_one(tx: &mut Tx<'_>, node: &str, space: &str, user: &str) -> TxResult<bool> {
+    let had = tx
+        .execute(sql(UNBIND_ONE).bind(space).bind(user).bind(node))
         .await?
         > 0;
-    if !removed {
-        return Ok(End::Rollback(false));
+    if had {
+        tx.execute(sql(UNBIND_EMPTY).bind(space).bind(user).bind(node))
+            .await?;
     }
-    tx.execute(sql(BUMP).bind(space)).await?;
-    Ok(End::Commit(true))
+    Ok(had)
 }
 
 async fn shrink_in(
@@ -496,6 +516,7 @@ async fn shrink_in(
     version: &str,
     wanted: i64,
     min: u32,
+    user: Option<&str>,
 ) -> TxResult<End<bool>> {
     tx.guard_placement(space).await?;
     let facts = facts_in(tx, space, node, None).await?;
@@ -511,6 +532,9 @@ async fn shrink_in(
     if verdict.answer == Shrunk::Subtract {
         let have = facts.own(node, version, wanted);
         set_count(tx, (space, node, version, wanted), have - 1).await?;
+        if let Some(user) = user {
+            unbind_one(tx, node, space, user).await?;
+        }
     }
     tx.execute(sql(BUMP).bind(space)).await?;
     Ok(End::Commit(shrunk))
@@ -523,29 +547,30 @@ async fn restamp_in(
     version: &str,
     from: i64,
     to: i64,
-) -> TxResult<End<bool>> {
+    max: u32,
+) -> TxResult<End<Restamped>> {
     tx.guard_placement(space).await?;
     let facts = facts_in(tx, space, node, None).await?;
-    if facts.row.is_none_or(|row| row.wanted != to) {
-        return Ok(End::Rollback(false));
+    let (moved, left) = match rules::restamp(&facts, node, version, from, to, max) {
+        Stamped::Stale => return Ok(End::Rollback(Restamped::Stale)),
+        Stamped::Moved { moved, left } => (moved, left),
+    };
+    let answer = Restamped::Moved { left: limit(left) };
+    if moved < 1 {
+        return Ok(End::Rollback(answer));
     }
-    let key = (space, node, version, from);
-    let have = own_count(tx, key).await?;
-    if from == to || have < 1 {
-        return Ok(End::Rollback(true));
-    }
-    set_count(tx, key, 0).await?;
+    set_count(tx, (space, node, version, from), left).await?;
     tx.execute(
         sql(ADD)
             .bind(space)
             .bind(node)
             .bind(version)
             .bind(to)
-            .bind(have),
+            .bind(moved),
     )
     .await?;
     tx.execute(sql(BUMP).bind(space)).await?;
-    Ok(End::Commit(true))
+    Ok(End::Commit(answer))
 }
 
 /// The comparison for one space: `runs` is what the member runs of it.
@@ -554,6 +579,7 @@ async fn compare_in(
     node: &str,
     space: SpaceId,
     runs: &BTreeMap<(VersionId, i64), i64>,
+    users: &BTreeMap<UserId, i64>,
 ) -> TxResult<End<Vec<Dropped>>> {
     let text = space.to_string();
     tx.guard_placement(&text).await?;
@@ -573,6 +599,34 @@ async fn compare_in(
         }
         have.insert(key, count.min(runs_now));
     }
+    // The rows of the node's users are put right with the entries
+    // (C131(6)): a count above what the node runs of the user's own
+    // instances is lowered to it, and the row goes at zero.
+    let bound = tx
+        .all(sql(BOUND_OF_NODE_IN_SPACE).bind(&text).bind(node), |row| {
+            Ok((
+                parsed::<UserId>(row, "user_id")?,
+                get::<i64, _>(row, "count")?,
+            ))
+        })
+        .await?;
+    for (user, count) in bound {
+        let runs_now = users.get(&user).copied().unwrap_or(0);
+        if count > runs_now {
+            let user = user.to_string();
+            tx.execute(
+                sql(SET_BOUND_COUNT)
+                    .bind(&text)
+                    .bind(&user)
+                    .bind(node)
+                    .bind(runs_now),
+            )
+            .await?;
+            tx.execute(sql(UNBIND_EMPTY).bind(&text).bind(&user).bind(node))
+                .await?;
+            changed = true;
+        }
+    }
     let mut dropped = Vec::new();
     for ((version, wanted), runs_now) in runs {
         let lacking = runs_now - have.get(&(*version, *wanted)).copied().unwrap_or(0);
@@ -591,6 +645,14 @@ async fn compare_in(
     }
     tx.execute(sql(BUMP).bind(&text)).await?;
     Ok(End::Commit(dropped))
+}
+
+/// What a member runs of one space: its places by version and number,
+/// and its users' own instances by user.
+#[derive(Default)]
+struct Running {
+    places: BTreeMap<(VersionId, i64), i64>,
+    users: BTreeMap<UserId, i64>,
 }
 
 impl PgStore {
@@ -629,14 +691,6 @@ impl PlacementRepo for PgStore {
         })
     }
 
-    async fn unbind_user(&self, node: &NodeId, space: SpaceId, user: UserId) -> StoreResult<bool> {
-        self.writes_for(node)?;
-        let (space, user) = (space.to_string(), user.to_string());
-        with_retry!(self, "unbind_user", |tx| {
-            unbind_in(tx, node.as_str(), &space, &user).await
-        })
-    }
-
     async fn shrink_place(
         &self,
         node: &NodeId,
@@ -644,11 +698,22 @@ impl PlacementRepo for PgStore {
         version: VersionId,
         wanted: i64,
         min: u32,
+        user: Option<UserId>,
     ) -> StoreResult<bool> {
         self.writes_for(node)?;
         let (space, version) = (space.to_string(), version.to_string());
+        let user = user.map(|user| user.to_string());
         with_retry!(self, "shrink_place", |tx| {
-            shrink_in(tx, node.as_str(), &space, &version, wanted, min).await
+            shrink_in(
+                tx,
+                node.as_str(),
+                &space,
+                &version,
+                wanted,
+                min,
+                user.as_deref(),
+            )
+            .await
         })
     }
 
@@ -659,11 +724,12 @@ impl PlacementRepo for PgStore {
         version: VersionId,
         from: i64,
         to: i64,
-    ) -> StoreResult<bool> {
+        max: u32,
+    ) -> StoreResult<Restamped> {
         self.writes_for(node)?;
         let (space, version) = (space.to_string(), version.to_string());
         with_retry!(self, "restamp_place", |tx| {
-            restamp_in(tx, node.as_str(), &space, &version, from, to).await
+            restamp_in(tx, node.as_str(), &space, &version, from, to, max).await
         })
     }
 
@@ -721,13 +787,16 @@ impl PlacementRepo for PgStore {
         node: &NodeId,
         running: &[RunningPlaces],
     ) -> StoreResult<Vec<Dropped>> {
-        let mut by_space: BTreeMap<SpaceId, BTreeMap<(VersionId, i64), i64>> = BTreeMap::new();
+        let mut by_space: BTreeMap<SpaceId, Running> = BTreeMap::new();
         for places in running {
-            *by_space
-                .entry(places.space)
-                .or_default()
+            let space = by_space.entry(places.space).or_default();
+            *space
+                .places
                 .entry((places.version, places.wanted))
                 .or_default() += i64::from(places.count);
+            if let Some(user) = places.user {
+                *space.users.entry(user).or_default() += i64::from(places.count);
+            }
         }
         let held: Vec<SpaceId> = self
             .fetch_list(sql(SPACES_OF_OWNER).bind(node.as_str()), |row| {
@@ -740,7 +809,7 @@ impl PlacementRepo for PgStore {
         let mut dropped = Vec::new();
         for (space, runs) in &by_space {
             let found = with_retry!(self, "set_own_entries", |tx| {
-                compare_in(tx, node.as_str(), *space, runs).await
+                compare_in(tx, node.as_str(), *space, &runs.places, &runs.users).await
             })?;
             dropped.extend(found);
         }

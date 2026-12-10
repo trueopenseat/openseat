@@ -501,11 +501,6 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Guard::First(members::PLACE_PLACEMENT),
     ),
     (
-        "unbind_user",
-        Kind::C,
-        Guard::First(members::PLACE_PLACEMENT),
-    ),
-    (
         "shrink_place",
         Kind::C,
         Guard::First(members::PLACE_PLACEMENT),

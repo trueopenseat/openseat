@@ -133,12 +133,16 @@ async fn job_of(app: &App, space: &model::Space) -> ApiResult<Option<openseat_de
 /// The space as `viewer` sees it: its owner also sees whether its state
 /// is approved (B13). Everyone who sees it sees the protections its
 /// backend was established to lack (C42). Only an administrator (`admin`)
-/// sees its container-side id, an internal identifier (C125(8)).
+/// sees its container-side id, an internal identifier (C125(8)). The
+/// status of each node (`nodes`) is for collaborators and above, as the web
+/// page shows it (5.2c2 review, Low 2): `with_nodes` says whether the
+/// viewer is one.
 pub async fn space_out(
     app: &App,
     space: model::Space,
     viewer: UserId,
     admin: bool,
+    with_nodes: bool,
 ) -> ApiResult<Space> {
     let unprotected = app.unprotected(&space);
     let container_uid = if admin {
@@ -146,7 +150,7 @@ pub async fn space_out(
     } else {
         None
     };
-    let mut out = space_fields(app, space, viewer).await?;
+    let mut out = space_fields(app, space, viewer, with_nodes).await?;
     out.unprotected = unprotected;
     out.container_uid = container_uid;
     Ok(out)
@@ -210,7 +214,12 @@ pub(crate) async fn space_nodes(
 }
 
 /// The fields of [`space_out`] that do not come from the safeguards.
-async fn space_fields(app: &App, space: model::Space, viewer: UserId) -> ApiResult<Space> {
+async fn space_fields(
+    app: &App,
+    space: model::Space,
+    viewer: UserId,
+    with_nodes: bool,
+) -> ApiResult<Space> {
     let hub = app.store.space_hub(space.id).await?;
     let owner_approval = if viewer == space.owner_id {
         Some(super::attachments::approval_out(app, &hub.approved, &space).await?)
@@ -238,7 +247,11 @@ async fn space_fields(app: &App, space: model::Space, viewer: UserId) -> ApiResu
             reason: run.reason,
         });
     let state_detail = backend_detail(app, &space).await;
-    let nodes = space_nodes(app, space.id, space.active_version_id).await;
+    let nodes = if with_nodes {
+        space_nodes(app, space.id, space.active_version_id).await
+    } else {
+        Vec::new()
+    };
     Ok(Space {
         id: space.id,
         // A space without a type misses nothing.
@@ -562,7 +575,7 @@ pub async fn create(
     }
     app.space_changed(&space);
     Ok(created(
-        &space_out(&app, space, caller.user_id(), caller.is_admin()).await?,
+        &space_out(&app, space, caller.user_id(), caller.is_admin(), true).await?,
     ))
 }
 
@@ -572,11 +585,16 @@ pub async fn get(
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Viewer, Needed::Read).await?;
+    let with_nodes = access::may_deploy(
+        &caller.p.subject(),
+        &SpaceAccess::of(&granted.space, &granted.rules),
+    );
     Ok(ok(&space_out(
         &app,
         granted.space,
         caller.user_id(),
         caller.is_admin(),
+        with_nodes,
     )
     .await?))
 }
@@ -682,6 +700,7 @@ pub async fn update(
             space,
             caller.user_id(),
             caller.is_admin(),
+            true,
         )
         .await?)),
     }

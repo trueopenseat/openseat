@@ -341,6 +341,11 @@ What happens, and what the test checks:
     `openseat db copy` leaves them out, and deleting a space removes its
     rows. The way back is the backup taken before the upgrade: a Hub of
     an earlier release refuses a schema with the twenty-third migration.
+    The twenty-fifth migration, `0025_bound_count.sql` (stage 5), adds
+    the column `count` to `bound_instances`: how many instances of the
+    user's own the node runs. Every existing row gets 1. The way back is
+    the backup taken before the upgrade: a Hub of an earlier release
+    refuses a schema with the twenty-fifth migration.
 *   **The Hub is a member of its database (stage 5).** A configuration
     of the release before needs no change. What is different:
     *   *The member's lock.* A Hub holds a lock on the file `member.lock`

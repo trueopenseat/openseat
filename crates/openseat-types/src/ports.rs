@@ -579,13 +579,26 @@ pub enum Claimed {
     UserElsewhere(NodeId),
 }
 
+/// What a place stamped anew came to (C131(5)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restamped {
+    /// The new number is not the space's present one: nothing was moved.
+    Stale,
+    /// What fits under the maximum was moved. `left` places did not fit
+    /// and stay at the old number; `0` when all were moved.
+    Moved { left: u32 },
+}
+
 /// The instances a node runs of one version of a space, started for one
-/// `wanted` number: what a comparison is given.
+/// `wanted` number: what a comparison is given. With `user`, they are
+/// that user's own instances: the comparison also puts the count of the
+/// user's row right (C131(6)).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunningPlaces {
     pub space: SpaceId,
     pub version: VersionId,
     pub wanted: i64,
+    pub user: Option<UserId>,
     pub count: u32,
 }
 
@@ -629,34 +642,33 @@ pub trait Placement: Send + Sync {
         user: Option<UserId>,
     ) -> PortFuture<'a, Result<()>>;
 
-    /// Deletes the row of a user's own instance in `space`, when it names
-    /// this node: the instance has stopped or did not start, and its
-    /// place was not given back with the user. A row of another node is
-    /// left alone.
-    fn unbind<'a>(&'a self, space: SpaceId, user: UserId) -> PortFuture<'a, Result<()>>;
-
     /// Gives a place back before an idle instance is stopped to scale
     /// down. `false`, and the place is kept, when the space would then
-    /// have fewer instances than `min`: the instance must stay.
+    /// have fewer instances than `min`: the instance must stay. With
+    /// `user` the instance is that user's own, and the count of the
+    /// user's row goes down with the place.
     fn shrink<'a>(
         &'a self,
         space: SpaceId,
         version: VersionId,
         wanted: i64,
         min: u32,
+        user: Option<UserId>,
     ) -> PortFuture<'a, Result<bool>>;
 
     /// Moves the node's places of `version` from one number to another:
     /// the node's spec did not change with the number, so nothing
-    /// restarts (C99). `false` when `to` is not the space's present
-    /// number.
+    /// restarts (C99). [`Restamped::Stale`] when `to` is not the space's
+    /// present number. The places that would take the cluster over the
+    /// maximum `max` are not moved (C131(5)).
     fn restamp<'a>(
         &'a self,
         space: SpaceId,
         version: VersionId,
         from: i64,
         to: i64,
-    ) -> PortFuture<'a, Result<bool>>;
+        max: u32,
+    ) -> PortFuture<'a, Result<Restamped>>;
 
     /// Says that the node was given a spec of the space built from the
     /// number `wanted`, with the minimum `min`: a space with a minimum

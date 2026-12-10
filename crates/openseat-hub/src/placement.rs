@@ -16,7 +16,7 @@ use openseat_store::{DatabaseKind, HubStore, model::PlaceClaim};
 use openseat_types::error::Result;
 use openseat_types::id::{NodeId, SpaceId, UserId, VersionId};
 use openseat_types::ports::{
-    ClaimReason, Claimed, Dropped, PlaceLimits, Placement, PortFuture, RunningPlaces,
+    ClaimReason, Claimed, Dropped, PlaceLimits, Placement, PortFuture, Restamped, RunningPlaces,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -87,26 +87,19 @@ impl Placement for StorePlacement {
         })
     }
 
-    fn unbind<'a>(&'a self, space: SpaceId, user: UserId) -> PortFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let node = (self.node)();
-            self.store.unbind_user(&node, space, user).await?;
-            Ok(())
-        })
-    }
-
     fn shrink<'a>(
         &'a self,
         space: SpaceId,
         version: VersionId,
         wanted: i64,
         min: u32,
+        user: Option<UserId>,
     ) -> PortFuture<'a, Result<bool>> {
         Box::pin(async move {
             let node = (self.node)();
             Ok(self
                 .store
-                .shrink_place(&node, space, version, wanted, min)
+                .shrink_place(&node, space, version, wanted, min, user)
                 .await?)
         })
     }
@@ -117,12 +110,13 @@ impl Placement for StorePlacement {
         version: VersionId,
         from: i64,
         to: i64,
-    ) -> PortFuture<'a, Result<bool>> {
+        max: u32,
+    ) -> PortFuture<'a, Result<Restamped>> {
         Box::pin(async move {
             let node = (self.node)();
             Ok(self
                 .store
-                .restamp_place(&node, space, version, from, to)
+                .restamp_place(&node, space, version, from, to, max)
                 .await?)
         })
     }

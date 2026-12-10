@@ -752,6 +752,7 @@ instances there are. On SQLite the Hub is alone and decides by itself.
     the nodes", and in the `nodes` field of the space in the API: per
     node, the instances of each version, the free slots, whether the node
     can start more, and whether it cannot start the active version.
+    Only collaborators and owners of the space see it.
     `openseat admin nodes` shows, per node, the number of instances it
     published.
 *   **A user's own instance** (`identity = "start"`) runs on one node.

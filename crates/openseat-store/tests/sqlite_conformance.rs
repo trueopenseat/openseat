@@ -597,7 +597,8 @@ const UNDO_17: [&str; 12] = [
 /// goes. Then the twenty-first (5.2a1), which every database has after
 /// the twentieth: the members' tables go. Then the twentieth
 /// (5.1-C2): the installation's id goes.
-const UNDO_20: [&str; 18] = [
+const UNDO_20: [&str; 19] = [
+    "DELETE FROM schema_migrations WHERE number = 25",
     "DROP TABLE cache_claims",
     "DROP TABLE old_trees",
     "DROP TABLE environment_builds",

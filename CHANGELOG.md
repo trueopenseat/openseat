@@ -11192,3 +11192,32 @@ instance on one node.
   sealing of secrets, connections, grants, sources,
   `insert_version`, `delete_version` and `insert_address` do not raise
   the number. L6 and L7 have no test of their own.
+
+### Stage 5, piece 5.2c2, fix round (C144, C126, C131, C148 to C152)
+
+- **A change under way is left alone.** The poll of the Hub no longer
+  restarts the convergence of a space whose change under way already has
+  the stored number, and a stale callback is not sent for it. A candidate
+  that needs longer than the poll interval takes over, and the command
+  that made the change is answered done, not replaced.
+- **The deployer reads the number before the settings** (C126(1)): a
+  write between the two reads leaves a specification whose number is
+  older than its contents, never the other way.
+- **A place stamped anew checks the maximum** (C131(5)), in both
+  databases: only what fits moves to the new number; the instances that
+  do not fit are stopped as `over_limit`, those in use last. A change
+  that restarts nothing on two nodes leaves no more than the maximum.
+- **A user's own instance is counted per claim in the store**
+  (C131(6)). Migration `0025_bound_count.sql` adds the column `count` to
+  `bound_instances`. A claim adds one, a release or shrink takes one
+  away, the row goes at zero, and `set_own_entries` puts the rows right.
+  The dispatcher's list of releases owed is gone, and with it
+  `Placement::unbind` and the store call `unbind_user`; `shrink` takes
+  the user, `restamp` takes the maximum and answers `Restamped`.
+- **What `lacks()` reads of the shared directory goes through the
+  guarded calls**, as does the platform check of the set of
+  instances.
+- **The status per node of a space is for collaborators and above**
+  (the `nodes` field of the space in the API), as the web page shows it.
+- A version that is no longer active loses its entry of unavailable
+  versions when a space converges.

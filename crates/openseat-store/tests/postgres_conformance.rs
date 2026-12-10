@@ -976,7 +976,8 @@ fn migration_18_is_sqlite_s_translated() {
 /// placement of 5.2c1 first, then the deadline column and the table of
 /// the spaces' rows, then the members' tables of 5.2a1, then the
 /// installation's id.
-const UNDO_20: &str = "DROP TABLE cache_claims;
+const UNDO_20: &str = "DELETE FROM schema_migrations WHERE number = 25;
+    DROP TABLE cache_claims;
     DROP TABLE old_trees;
     DROP TABLE environment_builds;
     DROP TABLE environment_claims;
@@ -996,7 +997,8 @@ const UNDO_20: &str = "DROP TABLE cache_claims;
 /// Undoes migrations 24, 23, 22, 21, 20, 19 and 18 on Postgres, as `UNDO_20`,
 /// `UNDO_19` and `UNDO_18` of the SQLite tests do there: what the
 /// baseline at 17 had is left.
-const UNDO_18: &str = "DROP TABLE cache_claims;
+const UNDO_18: &str = "DELETE FROM schema_migrations WHERE number = 25;
+    DROP TABLE cache_claims;
     DROP TABLE old_trees;
     DROP TABLE environment_builds;
     DROP TABLE environment_claims;
@@ -1744,7 +1746,6 @@ const WRITE_METHODS: &[&str] = &[
     "restamp_place",
     "declare_place",
     "make_place",
-    "unbind_user",
     "raise_wanted",
     "set_own_entries",
 ];

@@ -331,10 +331,14 @@ pub(crate) struct SpaceCore {
     pub shrunk_gone: bool,
     /// The places given up and not yet given back to the store, by version
     /// and number: the comparison counts them as running (C131(2)).
-    pub backs_owed: BTreeMap<(openseat_types::id::VersionId, i64), u32>,
-    /// The users whose row among the nodes is to be deleted, with the
-    /// time it is asked for again while no answer comes (piece 5.2c2).
-    pub unbinds_owed: BTreeMap<openseat_types::id::UserId, u64>,
+    pub backs_owed: BTreeMap<
+        (
+            openseat_types::id::VersionId,
+            i64,
+            Option<openseat_types::id::UserId>,
+        ),
+        u32,
+    >,
     /// A scaling down is not asked about again before this.
     pub shrink_again: u64,
     /// The number and the minimum last declared.
@@ -386,7 +390,6 @@ impl SpaceCore {
             shrinking: None,
             shrunk_gone: false,
             backs_owed: BTreeMap::new(),
-            unbinds_owed: BTreeMap::new(),
             shrink_again: 0,
             declared: None,
             declare_again: None,
@@ -865,7 +868,7 @@ async fn run_effect(flying: InFlight, effect: Effect) {
         }
         Effect::Place(call) => match ctx.placement.get() {
             Some(placed) => {
-                let (answer, guard) = crate::place::call(&ctx, shared.id, placed, call).await;
+                let (answer, guard) = crate::place::call(&ctx, &shared, placed, call).await;
                 place_guard = guard;
                 Outcome::Placed(answer)
             }

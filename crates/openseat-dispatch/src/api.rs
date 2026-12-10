@@ -908,15 +908,16 @@ impl Dispatcher {
     }
 
     /// The spaces this node has instances of, with the `wanted` number
-    /// of the spec each runs under (stage 5, piece 5.2c2). An instance
-    /// that has ended is not one.
+    /// of the spec each works to (stage 5, piece 5.2c2): the number of the
+    /// change under way when there is one, and else of the spec in use
+    /// (C144(1)). An instance that has ended is not one.
     pub fn numbered_spaces(&self) -> Vec<(SpaceId, i64)> {
         let mut found: Vec<(SpaceId, i64)> = self
             .registry()
             .values()
             .filter_map(|shared| {
                 let core = shared.lock();
-                let wanted = core.current.as_ref()?.wanted;
+                let wanted = core.number_in_hand()?;
                 let has = core.instances.values().any(|i| !i.state.is_terminal());
                 has.then_some((shared.id, wanted))
             })

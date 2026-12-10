@@ -471,6 +471,11 @@ where
         &open().await,
     )
     .await;
+    boxed(
+        placement::a_place_stamped_anew_stays_under_the_maximum_of_one_member,
+        &open().await,
+    )
+    .await;
     boxed(placement::the_minimum, &open().await).await;
     boxed(
         placement::the_comparison_subtracts_and_adds_nothing,
@@ -577,6 +582,11 @@ where
     boxed(claims::the_succession_moves_the_claims, &open().await).await;
     if expect.several_members {
         boxed(placement::one_of_two_scales_down, &open().await).await;
+        boxed(
+            placement::two_members_stamping_places_anew_stay_under_the_maximum,
+            &open().await,
+        )
+        .await;
         boxed(placement::the_members_share_one_maximum, &open().await).await;
         boxed(
             placement::a_draining_member_counts_for_no_minimum,

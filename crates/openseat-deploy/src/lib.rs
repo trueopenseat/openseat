@@ -609,6 +609,31 @@ impl<S: Store + 'static> Deployer<S> {
             .await
     }
 
+    /// As [`Deployer::spec_for`], with the space's `wanted` number read by
+    /// the caller before it read the settings (C126(1), C144(2)).
+    async fn spec_for_numbered(
+        &self,
+        space: &Space,
+        version: &Version,
+        settings: &SpaceSettings,
+        secrets: BTreeMap<String, String>,
+        secrets_revision: i64,
+        wanted: Option<i64>,
+    ) -> Result<WantedSpec> {
+        let address = self.primary_address(space).await?;
+        self.spec_with(
+            space,
+            version,
+            settings,
+            secrets,
+            secrets_revision,
+            address,
+            true,
+            wanted,
+        )
+        .await
+    }
+
     /// As [`Deployer::spec_for`], naming the environment's current tree
     /// and not the proved one: for the deployment that builds it (C149(2)).
     pub(crate) async fn spec_for_current(
@@ -628,6 +653,7 @@ impl<S: Store + 'static> Deployer<S> {
             secrets_revision,
             address,
             false,
+            None,
         )
         .await
     }
@@ -651,12 +677,14 @@ impl<S: Store + 'static> Deployer<S> {
             secrets_revision,
             address,
             true,
+            None,
         )
         .await
     }
 
     /// `served`: the tree is the one the environment serves, the proved
-    /// one; else the current one.
+    /// one; else the current one. `wanted`: the space's number as the
+    /// caller read it, before it read the settings; `None` reads it here.
     #[allow(clippy::too_many_arguments)]
     async fn spec_with(
         &self,
@@ -667,6 +695,7 @@ impl<S: Store + 'static> Deployer<S> {
         secrets_revision: i64,
         address: PrimaryAddress,
         served: bool,
+        number: Option<i64>,
     ) -> Result<WantedSpec> {
         let inner = &self.inner;
         let gone = || {
@@ -698,10 +727,12 @@ impl<S: Store + 'static> Deployer<S> {
         // tree, which the next poll finds stale and gives again. The other
         // order leaves an old tree with the new minimum, which no poll
         // moves (C150(2)).
-        let wanted = if inner.numbering.load(std::sync::atomic::Ordering::SeqCst) {
-            Some(self.wanted_number(space.id).await?)
-        } else {
-            None
+        let wanted = match number {
+            Some(number) => Some(number),
+            None if inner.numbering.load(std::sync::atomic::Ordering::SeqCst) => {
+                Some(self.wanted_number(space.id).await?)
+            }
+            None => None,
         };
         let tree = if served {
             self.served_tree_of(&environment).await?
@@ -754,6 +785,20 @@ impl<S: Store + 'static> Deployer<S> {
     /// with its stored settings and secrets. `None` for a space that was
     /// never deployed.
     pub async fn wanted_spec(&self, space: SpaceId) -> Result<Option<WantedSpec>> {
+        // The number is read before the settings (C126(1), C144(2)): a
+        // write of another node between the two reads then leaves new
+        // settings with the old number, which the next poll finds stale,
+        // and never old settings with the new number, which nothing
+        // would move.
+        let wanted = if self
+            .inner
+            .numbering
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            Some(self.wanted_number(space).await?)
+        } else {
+            None
+        };
         let space = self.space(space).await?;
         let Some(version_id) = space.active_version_id else {
             return Ok(None);
@@ -766,12 +811,13 @@ impl<S: Store + 'static> Deployer<S> {
             return Ok(None);
         }
         let secrets = self.open_secrets(space.id).await?;
-        self.spec_for(
+        self.spec_for_numbered(
             &space,
             &version,
             &space.settings,
             secrets,
             space.secrets_revision,
+            wanted,
         )
         .await
         .map(Some)
@@ -808,6 +854,9 @@ impl<S: Store + 'static> Deployer<S> {
         if version.plan.is_job() {
             return;
         }
+        // A version that is not the active one any more is not published
+        // as one this node cannot start (Low 3 of the review of 5.2c2).
+        locked(&self.inner.unavailable).retain(|other, of| *of != space || *other == version.id);
         match self.lacks(&version).await {
             Ok(None) => {
                 locked(&self.inner.unavailable).remove(&version.id);
@@ -868,8 +917,16 @@ impl<S: Store + 'static> Deployer<S> {
         let Some(environment) = inner.store.environment(environment_id).await? else {
             return Ok(Some("environment"));
         };
+        // What is read of the shared data directory is read through the
+        // guarded calls, awaited, so that no thread of the runtime waits
+        // on a directory that does not answer (C74, C103, C144(5)). A
+        // directory that does not answer is an error, not "lacks": the
+        // next poll asks again.
+        let look = |what: &str, e: std::io::Error| crate::util::io_error(what, &e);
         if inner.backends.platform_changed(&environment.key).await? == Some(true)
-            || !inner.layout.environment(&environment.key).is_dir()
+            || !openseat_types::shared::files::is_dir(&inner.layout.environment(&environment.key))
+                .await
+                .map_err(|e| look("cannot look at the environment", e))?
         {
             return Ok(Some("environment"));
         }
@@ -877,9 +934,14 @@ impl<S: Store + 'static> Deployer<S> {
             .interpreter_path
             .as_deref()
             .filter(|path| !path.is_empty())
-            && !std::path::Path::new(path).exists()
         {
-            return Ok(Some("interpreter"));
+            match openseat_types::shared::files::metadata(std::path::Path::new(path)).await {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Some("interpreter"));
+                }
+                Err(e) => return Err(look("cannot look at the interpreter", e)),
+            }
         }
         Ok(None)
     }

@@ -11,8 +11,8 @@ use super::runs::job_plan;
 use super::{T0, alias, bundle, space, user, version};
 use crate::model::{
     Beaten, BelowMinimum, ClaimReason, Claimed, Dropped, Entry, Integration, JoinRule, Joined,
-    LeaseHeld, Leased, Member, MemberActivated, NodeId, PlaceClaim, PlaceLimits, RunningPlaces,
-    SecretChange, Space, SpaceKind, User, Version,
+    LeaseHeld, Leased, Member, MemberActivated, NodeId, PlaceClaim, PlaceLimits, Restamped,
+    RunningPlaces, SecretChange, Space, SpaceKind, User, Version,
 };
 use crate::repo::{Store, StoreError};
 use openseat_types::api::hub_socket::AttachedAs;
@@ -327,38 +327,43 @@ pub async fn a_new_number_for_the_same_instances<S: Store>(store: &S) {
         );
     }
     // Not the row's number: nothing moves.
-    assert!(
-        !store
-            .restamp_place(&alpha.id, site, one, 0, 1)
+    assert_eq!(
+        store
+            .restamp_place(&alpha.id, site, one, 0, 1, 4)
             .await
-            .unwrap()
+            .unwrap(),
+        Restamped::Stale
     );
     assert_eq!(store.raise_wanted(site, 0).await.unwrap(), 1);
     let before = revision(store, site).await;
-    assert!(
+    assert_eq!(
         store
-            .restamp_place(&alpha.id, site, one, 0, 1)
+            .restamp_place(&alpha.id, site, one, 0, 1, 4)
             .await
-            .unwrap()
+            .unwrap(),
+        Restamped::Moved { left: 0 }
     );
     assert_eq!(
         store.entries_of(site).await.unwrap(),
         vec![entry(site, &alpha.id, one, 1, 2)]
     );
     assert!(revision(store, site).await > before);
-    // Sent again, and for an entry that is not there: true, no change.
+    // Sent again, and for an entry that is not there: nothing left, no
+    // change.
     let before = revision(store, site).await;
-    assert!(
+    assert_eq!(
         store
-            .restamp_place(&alpha.id, site, one, 0, 1)
+            .restamp_place(&alpha.id, site, one, 0, 1, 4)
             .await
-            .unwrap()
+            .unwrap(),
+        Restamped::Moved { left: 0 }
     );
-    assert!(
+    assert_eq!(
         store
-            .restamp_place(&alpha.id, site, VersionId::new(), 0, 1)
+            .restamp_place(&alpha.id, site, VersionId::new(), 0, 1, 4)
             .await
-            .unwrap()
+            .unwrap(),
+        Restamped::Moved { left: 0 }
     );
     assert_eq!(
         store.entries_of(site).await.unwrap(),
@@ -371,11 +376,12 @@ pub async fn a_new_number_for_the_same_instances<S: Store>(store: &S) {
         claim(store, &alpha, site, one, 2, (4, 0), ClaimReason::Demand).await,
         Claimed::Yes
     );
-    assert!(
+    assert_eq!(
         store
-            .restamp_place(&alpha.id, site, one, 1, 2)
+            .restamp_place(&alpha.id, site, one, 1, 2, 4)
             .await
-            .unwrap()
+            .unwrap(),
+        Restamped::Moved { left: 0 }
     );
     assert_eq!(
         store.entries_of(site).await.unwrap(),
@@ -399,6 +405,77 @@ pub async fn a_new_number_for_the_same_instances<S: Store>(store: &S) {
         store.wanted_of(&[quiet, nowhere, site]).await.unwrap(),
         vec![(quiet, 0), (nowhere, 0), (site, 2)]
     );
+}
+
+/// [C131(5), C144(3)] A place stamped anew checks the maximum as a claim
+/// does: of the places a member has at the old number, no more than fit
+/// under it are moved, counting what is at the new number already; the
+/// others stay at the old number, and the answer says how many. One
+/// member.
+pub async fn a_place_stamped_anew_stays_under_the_maximum_of_one_member<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let site = a_space(store, "site").await;
+    let one = VersionId::new();
+    for _ in 0..3 {
+        assert_eq!(
+            claim(store, &alpha, site, one, 0, (4, 0), ClaimReason::Demand).await,
+            Claimed::Yes
+        );
+    }
+    // A change that restarts nothing: the number moves on, and two
+    // instances are started at the new one before the old ones are
+    // stamped.
+    assert_eq!(store.raise_wanted(site, 0).await.unwrap(), 1);
+    for _ in 0..2 {
+        assert_eq!(
+            claim(store, &alpha, site, one, 1, (4, 0), ClaimReason::Demand).await,
+            Claimed::Yes
+        );
+    }
+    let before = revision(store, site).await;
+    assert_eq!(
+        store
+            .restamp_place(&alpha.id, site, one, 0, 1, 4)
+            .await
+            .unwrap(),
+        Restamped::Moved { left: 1 }
+    );
+    assert!(revision(store, site).await > before);
+    assert_eq!(counts_at(store, site, 1).await, 4);
+    assert_eq!(counts_at(store, site, 0).await, 1);
+    // Nothing more fits: nothing moves, and nothing is written.
+    let before = revision(store, site).await;
+    assert_eq!(
+        store
+            .restamp_place(&alpha.id, site, one, 0, 1, 4)
+            .await
+            .unwrap(),
+        Restamped::Moved { left: 1 }
+    );
+    assert_eq!(revision(store, site).await, before);
+    assert_eq!(counts_at(store, site, 1).await, 4);
+    // With the maximum raised it fits.
+    assert_eq!(
+        store
+            .restamp_place(&alpha.id, site, one, 0, 1, 5)
+            .await
+            .unwrap(),
+        Restamped::Moved { left: 0 }
+    );
+    assert_eq!(counts_at(store, site, 1).await, 5);
+    assert_eq!(counts_at(store, site, 0).await, 0);
+}
+
+/// What the members have of `space` at the number `wanted`, together.
+async fn counts_at<S: Store>(store: &S, space: SpaceId, wanted: i64) -> u32 {
+    store
+        .entries_of(space)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.wanted == wanted)
+        .map(|entry| entry.count)
+        .sum()
 }
 
 /// `shrink_place` refuses below the minimum, and `below_minimum` lists
@@ -437,7 +514,7 @@ pub async fn the_minimum<S: Store>(store: &S) {
     let before = revision(store, site).await;
     assert!(
         !store
-            .shrink_place(&alpha.id, site, one, 0, 2)
+            .shrink_place(&alpha.id, site, one, 0, 2, None)
             .await
             .unwrap()
     );
@@ -448,7 +525,7 @@ pub async fn the_minimum<S: Store>(store: &S) {
     );
     assert!(
         store
-            .shrink_place(&alpha.id, site, one, 0, 2)
+            .shrink_place(&alpha.id, site, one, 0, 2, None)
             .await
             .unwrap()
     );
@@ -458,27 +535,27 @@ pub async fn the_minimum<S: Store>(store: &S) {
     );
     assert!(
         !store
-            .shrink_place(&alpha.id, site, one, 0, 2)
+            .shrink_place(&alpha.id, site, one, 0, 2, None)
             .await
             .unwrap()
     );
     // An entry that is not there keeps no instance.
     assert!(
         store
-            .shrink_place(&alpha.id, site, VersionId::new(), 0, 2)
+            .shrink_place(&alpha.id, site, VersionId::new(), 0, 2, None)
             .await
             .unwrap()
     );
     // The call writes the minimum it brings: with none, both go.
     assert!(
         store
-            .shrink_place(&alpha.id, site, one, 0, 0)
+            .shrink_place(&alpha.id, site, one, 0, 0, None)
             .await
             .unwrap()
     );
     assert!(
         store
-            .shrink_place(&alpha.id, site, one, 0, 0)
+            .shrink_place(&alpha.id, site, one, 0, 0, None)
             .await
             .unwrap()
     );
@@ -502,7 +579,7 @@ pub async fn the_minimum<S: Store>(store: &S) {
     );
     assert!(
         store
-            .shrink_place(&alpha.id, site, one, 0, 1)
+            .shrink_place(&alpha.id, site, one, 0, 1, None)
             .await
             .unwrap()
     );
@@ -529,6 +606,7 @@ pub async fn the_comparison_subtracts_and_adds_nothing<S: Store>(store: &S) {
         space,
         version,
         wanted: 0,
+        user: None,
         count,
     };
     // As the entries say: no change.
@@ -605,34 +683,88 @@ pub async fn a_user_s_own_instance<S: Store>(store: &S) {
         store.bound_instance(site, ada).await.unwrap(),
         Some(alpha.id.clone())
     );
-    // Asked again by the member that has it: given.
+    // Asked again by the member that has it: given. The binding is
+    // counted per claim (C131(6)): the user has two instances on the
+    // member, and the row stays until the second is given back.
     assert_eq!(store.claim_place(&own).await.unwrap(), Claimed::Yes);
     store
         .release_place(&alpha.id, site, one, 0, Some(ada))
         .await
         .unwrap();
-    assert_eq!(store.bound_instance(site, ada).await.unwrap(), None);
+    assert_eq!(
+        store.bound_instance(site, ada).await.unwrap(),
+        Some(alpha.id.clone()),
+        "the user's other instance still has the row"
+    );
     assert_eq!(
         store.entries_of(site).await.unwrap(),
         vec![entry(site, &alpha.id, one, 0, 1)]
     );
-
-    // The row goes without a place being given back, when the instance
-    // has stopped and its place was subtracted otherwise (piece 5.2c2):
-    // the entry is not changed, and the row's revision moves.
-    assert_eq!(store.claim_place(&own).await.unwrap(), Claimed::Yes);
-    let before = revision(store, site).await;
-    assert!(store.unbind_user(&alpha.id, site, ada).await.unwrap());
+    store
+        .release_place(&alpha.id, site, one, 0, Some(ada))
+        .await
+        .unwrap();
     assert_eq!(store.bound_instance(site, ada).await.unwrap(), None);
-    assert_eq!(
-        store.entries_of(site).await.unwrap(),
-        vec![entry(site, &alpha.id, one, 0, 2)]
-    );
-    assert!(revision(store, site).await > before);
-    // Nothing to remove the second time, and nothing written.
+    assert_eq!(store.entries_of(site).await.unwrap(), Vec::new());
+    // A release of more than was claimed changes nothing.
     let before = revision(store, site).await;
-    assert!(!store.unbind_user(&alpha.id, site, ada).await.unwrap());
+    store
+        .release_place(&alpha.id, site, one, 0, Some(ada))
+        .await
+        .unwrap();
     assert_eq!(revision(store, site).await, before);
+
+    // The comparison of the member's places with what it runs puts the
+    // count right, as it does the entries (C131(6)): of two claims one
+    // instance runs, so one release ends the row.
+    for _ in 0..2 {
+        assert_eq!(store.claim_place(&own).await.unwrap(), Claimed::Yes);
+    }
+    let runs = |count| RunningPlaces {
+        space: site,
+        version: one,
+        wanted: 0,
+        user: Some(ada),
+        count,
+    };
+    assert_eq!(
+        store.set_own_entries(&alpha.id, &[runs(1)]).await.unwrap(),
+        Vec::new()
+    );
+    store
+        .release_place(&alpha.id, site, one, 0, Some(ada))
+        .await
+        .unwrap();
+    assert_eq!(store.bound_instance(site, ada).await.unwrap(), None);
+    assert_eq!(store.entries_of(site).await.unwrap(), Vec::new());
+    // A row whose user runs nothing here goes, though its entry went
+    // another way (an instance stopped for a scaling down is subtracted
+    // by the question, and its release is not asked again).
+    assert_eq!(store.claim_place(&own).await.unwrap(), Claimed::Yes);
+    store
+        .release_place(&alpha.id, site, one, 0, None)
+        .await
+        .unwrap();
+    assert_eq!(store.entries_of(site).await.unwrap(), Vec::new());
+    assert_eq!(
+        store.bound_instance(site, ada).await.unwrap(),
+        Some(alpha.id.clone())
+    );
+    assert_eq!(
+        store.set_own_entries(&alpha.id, &[]).await.unwrap(),
+        Vec::new()
+    );
+    assert_eq!(store.bound_instance(site, ada).await.unwrap(), None);
+    // A scaling down takes the user's count with the place.
+    assert_eq!(store.claim_place(&own).await.unwrap(), Claimed::Yes);
+    assert!(
+        store
+            .shrink_place(&alpha.id, site, one, 0, 0, Some(ada))
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.bound_instance(site, ada).await.unwrap(), None);
+    assert_eq!(store.entries_of(site).await.unwrap(), Vec::new());
     // A member may start an instance for the user again.
     assert_eq!(store.claim_place(&own).await.unwrap(), Claimed::Yes);
     assert_eq!(
@@ -820,6 +952,60 @@ pub async fn the_succession_moves_the_places<S: Store>(store: &S) {
 // ---------------------------------------------------------------------
 // Several members.
 
+/// [C131(5), C144(3)] A change that restarts nothing, two members: one
+/// claims four at the new number, and the other stamps its own four
+/// anew. No more than the maximum of four is at the new number afterwards,
+/// whichever of them is first; what did not fit stays at the old number.
+pub async fn two_members_stamping_places_anew_stay_under_the_maximum<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let beta = further(store, "beta", &alpha).await;
+    let site = a_space(store, "site").await;
+    let one = VersionId::new();
+    for member in [&alpha, &beta] {
+        for _ in 0..2 {
+            assert_eq!(
+                claim(store, member, site, one, 0, (4, 0), ClaimReason::Demand).await,
+                Claimed::Yes
+            );
+        }
+    }
+    assert_eq!(store.raise_wanted(site, 0).await.unwrap(), 1);
+    // Beta starts three at the new number.
+    for _ in 0..3 {
+        assert_eq!(
+            claim(store, &beta, site, one, 1, (4, 0), ClaimReason::Demand).await,
+            Claimed::Yes
+        );
+    }
+    // Both stamp what they have at the old number, at once: one place
+    // fits in all.
+    let (alpha_left, beta_left) = tokio::join!(
+        store.restamp_place(&alpha.id, site, one, 0, 1, 4),
+        store.restamp_place(&beta.id, site, one, 0, 1, 4),
+    );
+    let (alpha_left, beta_left) = (alpha_left.unwrap(), beta_left.unwrap());
+    assert_eq!(
+        counts_at(store, site, 1).await,
+        4,
+        "{alpha_left:?} {beta_left:?}"
+    );
+    assert_eq!(counts_at(store, site, 0).await, 3);
+    let left = |answer| match answer {
+        Restamped::Moved { left } => left,
+        Restamped::Stale => panic!("the number is the row's"),
+    };
+    assert_eq!(left(alpha_left) + left(beta_left), 3);
+    // Nothing is over twice the maximum, and the entries add up.
+    let all: u32 = store
+        .entries_of(site)
+        .await
+        .unwrap()
+        .iter()
+        .map(|entry| entry.count)
+        .sum();
+    assert_eq!(all, 7);
+}
+
 /// Two members with one instance each and a minimum of one: one of the
 /// two gives its instance up, the other keeps it.
 pub async fn one_of_two_scales_down<S: Store>(store: &S) {
@@ -834,8 +1020,8 @@ pub async fn one_of_two_scales_down<S: Store>(store: &S) {
         );
     }
     let (first_answer, second_answer) = tokio::join!(
-        store.shrink_place(&alpha.id, site, one, 0, 1),
-        store.shrink_place(&beta.id, site, one, 0, 1),
+        store.shrink_place(&alpha.id, site, one, 0, 1, None),
+        store.shrink_place(&beta.id, site, one, 0, 1, None),
     );
     let answers = [first_answer.unwrap(), second_answer.unwrap()];
     assert_eq!(answers.iter().filter(|yes| **yes).count(), 1, "{answers:?}");
@@ -911,19 +1097,21 @@ pub async fn the_members_share_one_maximum<S: Store>(store: &S) {
         store.bound_instance(own, ada).await.unwrap(),
         Some(beta.id.clone())
     );
-    // The row of one member is not deleted by another (piece 5.2c2), and
-    // its deletion changes no entry.
-    assert!(!store.unbind_user(&alpha.id, own, ada).await.unwrap());
+    // The row of one member is not changed by the release of another.
+    store
+        .release_place(&alpha.id, own, one, 0, Some(ada))
+        .await
+        .unwrap();
     assert_eq!(
         store.bound_instance(own, ada).await.unwrap(),
         Some(beta.id.clone())
     );
-    assert!(store.unbind_user(&beta.id, own, ada).await.unwrap());
+    store
+        .release_place(&beta.id, own, one, 0, Some(ada))
+        .await
+        .unwrap();
     assert_eq!(store.bound_instance(own, ada).await.unwrap(), None);
-    assert_eq!(
-        store.entries_of(own).await.unwrap(),
-        vec![entry(own, &beta.id, one, 0, 1)]
-    );
+    assert_eq!(store.entries_of(own).await.unwrap(), Vec::new());
 }
 
 /// The entries of a `draining` member count for the maximum and not for
@@ -968,7 +1156,12 @@ pub async fn a_draining_member_counts_for_no_minimum<S: Store>(store: &S) {
         Claimed::Full
     );
     // The other member's one instance is all the minimum has.
-    assert!(!store.shrink_place(&beta.id, site, one, 0, 1).await.unwrap());
+    assert!(
+        !store
+            .shrink_place(&beta.id, site, one, 0, 1, None)
+            .await
+            .unwrap()
+    );
     // The draining member's instance still counts for the maximum.
     assert_eq!(
         claim(store, &alpha, site, one, 0, limits, demand).await,
@@ -981,13 +1174,13 @@ pub async fn a_draining_member_counts_for_no_minimum<S: Store>(store: &S) {
     // And it gives its own up whatever the minimum.
     assert!(
         store
-            .shrink_place(&alpha.id, site, one, 0, 1)
+            .shrink_place(&alpha.id, site, one, 0, 1, None)
             .await
             .unwrap()
     );
     assert!(
         store
-            .shrink_place(&alpha.id, site, one, 0, 1)
+            .shrink_place(&alpha.id, site, one, 0, 1, None)
             .await
             .unwrap()
     );

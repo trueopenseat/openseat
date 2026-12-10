@@ -2096,7 +2096,9 @@ pub const RESERVED_LEASES: [&str; 2] = ["hub", "database-left"];
 // Placement: where the instances of a space run among the members
 // (stage 5, piece 5.2c1).
 
-pub use openseat_types::ports::{ClaimReason, Claimed, Dropped, PlaceLimits, RunningPlaces};
+pub use openseat_types::ports::{
+    ClaimReason, Claimed, Dropped, PlaceLimits, Restamped, RunningPlaces,
+};
 
 /// A claim of a place for one more instance, by the member `node`.
 #[derive(Clone, Debug, PartialEq, Eq)]

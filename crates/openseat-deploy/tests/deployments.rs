@@ -2530,3 +2530,62 @@ async fn deploying_a_space_twice_leaves_its_minimum_as_it_was() {
     let below = hub.store.below_minimum().await.unwrap();
     assert!(below.iter().any(|b| b.space == space.id), "{below:?}");
 }
+
+/// [C126(1), C144(2)] The deployer reads the `wanted` number before the
+/// settings. A write between the two reads leaves the spec with the old
+/// number and the new settings, never the new number with the old
+/// settings, which nothing would move. The test lets the first read go,
+/// writes a change of settings while the second is held, and checks that
+/// a spec with the stored number has the settings the store holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_between_the_number_and_the_settings_never_leaves_old_settings_with_the_new_number()
+ {
+    use openseat_store::repo::PlacementRepo;
+    let hub = Hub::new().await;
+    if hub.postgres_only("a_write_between_the_number_and_the_settings") {
+        return;
+    }
+    hub.deployer.number_specs();
+    let (space, _first) = deployed(&hub, "sales").await;
+    let before = hub.deployer.wanted_spec(space.id).await.unwrap().unwrap();
+    hub.store.hold("make_place", 1);
+    hub.store.hold("space", 1);
+    let reader = {
+        let deployer = hub.deployer.clone();
+        let id = space.id;
+        tokio::spawn(async move { deployer.wanted_spec(id).await })
+    };
+    // Whichever read comes first is let go; the other is held after it.
+    let (first, second) = loop {
+        if hub.store.held("make_place") > 0 {
+            break ("make_place", "space");
+        }
+        if hub.store.held("space") > 0 {
+            break ("space", "make_place");
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    hub.store.let_go(first);
+    while hub.store.held(second) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The write that another node makes in between.
+    let mut next = hub.store.space(space.id).await.unwrap().unwrap();
+    next.settings.capacity.max_instances = Some(7);
+    hub.store
+        .update_title_settings_and_self_access(&next, None)
+        .await
+        .unwrap();
+    hub.store.let_go(second);
+    let spec = reader.await.unwrap().unwrap().unwrap();
+    let stored = hub.store.wanted_of(&[space.id]).await.unwrap()[0].1;
+    assert!(stored > before.wanted, "the write raised the number");
+    let current = hub.deployer.wanted_spec(space.id).await.unwrap().unwrap();
+    if spec.wanted == stored {
+        assert_eq!(
+            spec.spec_hash, current.spec_hash,
+            "a spec with the stored number has the stored settings"
+        );
+    }
+    assert_eq!(first, "make_place", "the number is read first");
+}
