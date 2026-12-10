@@ -91,7 +91,7 @@ jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bun
 # Mail (stage 3a): SMTP only, over rustls with `ring` and the platform's
 # verifier, and the message builder. No OpenSSL, no pool, no copy of root
 # certificates.
-lettre = { version = "0.11.25", default-features = false, features = ["smtp-transport", "tokio1", "tokio1-rustls", "ring", "rustls-platform-verifier", "builder"] }
+lettre = { version = "0.11.26", default-features = false, features = ["smtp-transport", "tokio1", "tokio1-rustls", "ring", "rustls-platform-verifier", "builder"] }
 # SAML sign-in (S3C-9): pure Rust, an alpha pinned exactly. Only what the
 # design's profile needs: no HTTP client, no XML encryption, no single
 # logout, no SHA-1. Only `openseat-auth` may depend on it (xtask).
