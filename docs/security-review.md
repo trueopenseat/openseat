@@ -1124,7 +1124,7 @@ page the dashboard does not write; the Hub then makes it as the person.
     (names and values), and is checked as the ordinary route checks it
     when it is prepared and again when it is made.
 *   **What has words.** Settings of the first strength (a fixed list in
-    `is_confirm_key`) and secrets. A setting of the higher strengths, and
+    `key_strength`) and secrets. A setting of the higher strengths, and
     any other kind of change, gets `auth.review_required` and no review: a
     test walks the table. A new setting is not on the list until someone
     puts it there.
@@ -1185,3 +1185,43 @@ page the dashboard does not write; the Hub then makes it as the person.
     store's conformance (`crud::reviews`), `hub_marking`, `dashboard_serving`
     and `dashboard_token`.
 
+## Reviews, the strong kind (dashboard, piece D3a4, 2026-12-10)
+
+Written by the author of the code, not reviewed: the reviewer of D3a4 reads
+this section against the code.
+
+*   **What has words (DB-26).** `key_strength` and the table test of
+    `api/reviews.rs`: every route of the dashboard's token that the table
+    refuses has a row (words and strength, or the reason it has none), and
+    every key of the settings is first-strength, strong, or refused by name.
+    A kind added to `ReviewChange` stops the test compiling.
+*   **The proof.** `Auth::prove_for_review` gives a `ReviewProof` and
+    nothing else gives one. `perform` takes `Option<&ReviewProof>` and makes
+    a strong review only with it; the handlers that ask for a sign-in in
+    person (`require_recent_sign_in`) are called with a copy of the
+    principal (`with_review_proof`) whose sign-in counts as now. The session
+    row and the tokens are never written (DB-5); a test reads the session
+    before and after, and asks for a change that needs a sign-in in person
+    with the person's own token afterwards.
+*   **Password.** Checked on the page with the same checks as the other
+    pages (rate limit, host password only over a safe transport). The proof
+    is checked before the review is used.
+*   **Provider.** The sign-in again reuses `Reauthentication`: its `device`
+    string is `review:<id>`, so a waiting SAML row needs no new column. At
+    the callback the Hub requires the same checks as the device approval
+    (the provider asks again, signed in just now, the same account, the same
+    person in the browser), and then writes one row of `review_proofs`
+    (migration 27: review, session, user, time) if the review is the
+    session's own, unused and unexpired. The page reads it within five
+    minutes. Rows go with the review, the session and the sweep.
+*   **The deliberate act.** The person types the space's name; compared
+    exactly with the review's. It stops a press the person did not mean; it
+    is not a defence against a person who is being deceived about the words,
+    which are the Hub's own.
+*   **The space as shown.** A strong review is made only if the space's
+    revision is the one noted; settings and access are made with `If-Match` on
+    it, and a review holds only one of the two.
+*   **Not tested here.** A provider that really asks again was not run (a
+    stand-in does); Firefox and WebKit have not run the page; an integration
+    attached through a review was tried by its words and its table row, not
+    against a running integration.

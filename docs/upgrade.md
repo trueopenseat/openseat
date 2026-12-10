@@ -700,6 +700,16 @@ migration is not reversible by the Hub itself; to go back, restore the
 backup taken before the upgrade. Nothing else changes for a Hub with the
 dashboard off.
 
+### Strong reviews (dashboard D3a4)
+
+One migration (the twenty-seventh, `review_proofs`), applied by the Hub at
+start. It holds the sign-ins again that a person made at a provider for one
+review, for five minutes; rows go with their review. It adds a table and
+changes none. Like the others it is not reversible by the Hub itself:
+restore the backup taken before the upgrade to go back. Another piece may
+also take number 27 until the pieces are merged; the one merged second
+takes the next number.
+
 ## Moving to PostgreSQL
 
 An installation on SQLite moves to PostgreSQL with `openseat-hub db copy`

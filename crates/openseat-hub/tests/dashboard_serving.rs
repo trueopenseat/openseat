@@ -528,6 +528,7 @@ fn changing_pages() -> Vec<String> {
         web::consent::CONSENT_ROUTE,
         web::consent::WITHDRAW_ROUTE,
         web::review::REVIEW_ROUTE,
+        web::review::PROVE_ROUTE,
     ]
     .iter()
     .map(|template| {

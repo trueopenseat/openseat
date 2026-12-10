@@ -75,6 +75,7 @@ const WEB_ROUTES: &[&str] = &[
     openseat_auth::session::AUTHORIZE_PATH,
     openseat_hub::web::dashboard::DASHBOARD_PATH,
     openseat_hub::web::review::REVIEW_ROUTE,
+    openseat_hub::web::review::PROVE_ROUTE,
     openseat_hub::web::PROVIDER_SIGNIN_ROUTE,
     openseat_hub::web::PROVIDER_CALLBACK_ROUTE,
     openseat_hub::web::saml::ACS_ROUTE,

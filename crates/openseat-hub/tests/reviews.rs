@@ -525,31 +525,31 @@ fn unproven_cookie(hub: &PlainHub, name: &str) -> String {
 }
 
 #[test]
-fn only_settings_of_the_first_strength_and_secrets_have_words() {
+fn what_has_no_words_is_refused_by_name_and_no_review_is_made() {
     let w = world();
-    // What has no words is refused as the token's own call is, and no
-    // review is made: every setting of the other strength, by key.
-    let strong = [
-        json!({ "launch": { "command": ["sh", "-c", "id"] } }),
-        json!({ "launch": { "env": { "A": "b" } } }),
-        json!({ "resources": { "network": "deny" } }),
-        json!({ "session": { "pass_authorization": true } }),
-        json!({ "compat": { "connect_identity": true } }),
-    ];
-    for settings in strong {
+    // A schedule has its own route, and a variant's settings have no words:
+    // the update of a space refuses them, by name, as the ordinary route
+    // does.
+    for (settings, named) in [
+        (
+            json!({ "job": { "schedule": "0 * * * *" } }),
+            "job.schedule",
+        ),
+        (json!({ "job": { "timezone": "UTC" } }), "job.timezone"),
+        (json!({ "variants": { "x": { "params": {} } } }), "variants"),
+    ] {
         let reply = w.prepare(json!([{ "kind": "settings", "settings": settings }]));
-        assert_eq!(reply.status, 403, "{settings}: {}", reply.text());
-        assert_eq!(code_of(&reply), "auth.review_required", "{settings}");
+        assert_eq!(reply.status, 400, "{settings}: {}", reply.text());
+        assert_eq!(code_of(&reply), "settings.invalid", "{settings}");
+        assert!(reply.text().contains(named), "{}", reply.text());
     }
-    // Unsetting one is a change of it as well.
-    let reply = w.prepare(json!([{ "kind": "settings", "unset": ["launch.command"] }]));
+    // Unsetting a key with no words is a change of it as well.
+    let reply = w.prepare(json!([{ "kind": "settings", "unset": ["job.schedule"] }]));
     assert_ne!(reply.status, 201, "{}", reply.text());
     // A kind with no words at all cannot even be named.
     for kind in [
-        "access",
         "owner",
         "visibility",
-        "delete_space",
         "custom_domain",
         "user",
         "integration",
@@ -564,9 +564,9 @@ fn only_settings_of_the_first_strength_and_secrets_have_words() {
     // A mixed review with one change that has no words has none at all.
     let reply = w.prepare(json!([
         { "kind": "secret_set", "name": "OK", "value": "v" },
-        { "kind": "settings", "settings": { "launch": { "command": ["x"] } } }
+        { "kind": "settings", "settings": { "job": { "schedule": "0 * * * *" } } }
     ]));
-    assert_eq!(reply.status, 403, "{}", reply.text());
+    assert_eq!(reply.status, 400, "{}", reply.text());
     // None was stored.
     assert!(
         w.hub
@@ -974,4 +974,270 @@ fn with_the_dashboard_off_no_review_is_shown_confirmed_or_read() {
             .used_at,
         None
     );
+}
+
+// ---- D3a4: the strong kind of review ------------------------------------
+
+/// The browser presses the button of a strong review's page, with what the
+/// page's form sends.
+fn agree_strong(hub: &PlainHub, cookie: &str, id: &str, password: &str, confirm: &str) -> Reply {
+    let origin = hub.origin();
+    let body = format!(
+        "password={}&confirm={}",
+        password.replace(' ', "+"),
+        confirm
+    );
+    common::http(
+        hub.port,
+        "POST",
+        &hub.host(),
+        &format!("/auth/review/{id}"),
+        &[
+            ("Cookie", cookie),
+            ("Origin", &origin),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("Content-Type", "application/x-www-form-urlencoded"),
+        ],
+        Some(body.as_bytes()),
+    )
+}
+
+const PASSWORD: &str = plain_hub::PASSWORD;
+
+fn strong_launch() -> Value {
+    json!([{ "kind": "settings", "settings": { "launch": { "command": ["sh", "-c", "id"] } } }])
+}
+
+#[test]
+fn a_strong_review_asks_for_the_password_and_the_name_and_a_mistake_burns_nothing() {
+    let w = world();
+    let id = w.prepared(strong_launch());
+    assert_eq!(w.review(&id).json()["strength"], "strong");
+    let page = w.page(&id).text();
+    assert!(page.contains("name=\"password\""), "{page}");
+    assert!(page.contains("name=\"confirm\""), "{page}");
+    assert!(
+        page.contains("The setting launch.command changes"),
+        "{page}"
+    );
+    assert!(!page.contains("<script"), "{page}");
+
+    // The button alone, as a review of the first strength has it, does
+    // nothing.
+    let bare = agree(&w.hub, &w.alice.cookie, &id);
+    assert_eq!(bare.status, 400, "{}", bare.text());
+    // The wrong name, the wrong password: each is refused and the review
+    // is as it was.
+    let name = agree_strong(&w.hub, &w.alice.cookie, &id, PASSWORD, "other");
+    assert_eq!(name.status, 400, "{}", name.text());
+    let wrong = agree_strong(&w.hub, &w.alice.cookie, &id, "not it", "report");
+    assert!(
+        wrong.status == 401 || wrong.status == 403,
+        "{}",
+        wrong.text()
+    );
+    assert_eq!(w.review(&id).json()["state"], "waiting");
+    assert!(w.space()["settings"]["launch"]["command"].is_null());
+
+    // Both right: made.
+    let done = agree_strong(&w.hub, &w.alice.cookie, &id, PASSWORD, "report");
+    assert_eq!(done.status, 303, "{}", done.text());
+    assert_eq!(
+        w.space()["settings"]["launch"]["command"],
+        json!(["sh", "-c", "id"])
+    );
+    assert_eq!(w.review(&id).json()["state"], "done");
+}
+
+#[test]
+fn a_strong_review_makes_neither_the_session_nor_a_token_recently_signed_in() {
+    let w = world();
+    // A session that did not sign in by proof (as one through a provider
+    // that does not ask again): it has no "signed in at".
+    let cookie = unproven_cookie(&w.hub, "alice");
+    let value = "u".repeat(43);
+    let read = || {
+        w.hub.runtime.block_on(async {
+            w.hub
+                .app
+                .store
+                .session_by_hash(&openseat_secrets::token_hash(&value))
+                .await
+                .unwrap()
+                .unwrap()
+        })
+    };
+    assert_eq!(read().signed_in_at, None);
+    let token = token_of(&w.hub, &cookie);
+    let body = json!({ "space": "report", "changes": strong_launch(), "return_to": "/" });
+    let made = call(&w.hub, "POST", "/api/v1/reviews", &token, Some(&body));
+    assert_eq!(made.status, 201, "{}", made.text());
+    let id = made.json()["id"].as_str().unwrap().to_owned();
+    let done = agree_strong(&w.hub, &cookie, &id, PASSWORD, "report");
+    assert_eq!(done.status, 303, "{}", done.text());
+    assert_eq!(
+        w.space()["settings"]["launch"]["command"],
+        json!(["sh", "-c", "id"])
+    );
+    // The proof left the session as it was, so a change that asks for a
+    // sign-in in person is still refused to the dashboard's token and to
+    // a later review of the first strength.
+    assert_eq!(read().signed_in_at, None);
+    let again = json!({ "space": "report", "return_to": "/", "changes": SET_SIZE(4) });
+    let made = call(&w.hub, "POST", "/api/v1/reviews", &token, Some(&again));
+    assert_eq!(made.status, 201, "{}", made.text());
+    assert_eq!(read().signed_in_at, None);
+}
+
+#[test]
+fn a_strong_review_of_access_is_shown_and_made_on_the_revision_it_noted() {
+    let w = world();
+    w.hub.person("bob", "publisher");
+    let rules = json!([{ "principal_kind": "user", "principal": "bob", "role": "viewer" }]);
+    let change = json!([{ "kind": "access", "visibility": "all_users", "rules": rules }]);
+    let id = w.prepared(change.clone());
+    let page = w.page(&id).text();
+    assert!(
+        page.contains("opened to all_users instead of private"),
+        "{page}"
+    );
+    assert!(
+        page.contains("the user bob as viewer is given the role"),
+        "{page}"
+    );
+
+    // Another change of the space comes first: the review makes nothing.
+    w.patch(&json!({ "settings": { "capacity": { "max_instances": 2 } } }));
+    let done = agree_strong(&w.hub, &w.alice.cookie, &id, PASSWORD, "report");
+    assert_eq!(done.status, 409, "{}", done.text());
+    let access = w.hub.api(
+        "GET",
+        "/api/v1/spaces/report/access",
+        Some(&w.alice.token),
+        None,
+    );
+    assert_eq!(access.json()["visibility"], "private");
+    assert_eq!(w.review(&id).json()["error"], "review.object_changed");
+
+    // Prepared again, it is made, and only what it showed.
+    let id = w.prepared(change);
+    let done = agree_strong(&w.hub, &w.alice.cookie, &id, PASSWORD, "report");
+    assert_eq!(done.status, 303, "{}", done.text());
+    let access = w.hub.api(
+        "GET",
+        "/api/v1/spaces/report/access",
+        Some(&w.alice.token),
+        None,
+    );
+    assert_eq!(access.json()["visibility"], "all_users");
+    assert_eq!(access.json()["rules"], rules);
+    assert_eq!(w.space()["settings"]["capacity"]["max_instances"], 2);
+
+    // The same access is no review.
+    let reply = w.prepare(json!([{ "kind": "access", "visibility": "all_users", "rules": rules }]));
+    assert_eq!(reply.status, 400, "{}", reply.text());
+    // Settings and access are two reviews.
+    let reply = w.prepare(json!([
+        { "kind": "access", "visibility": "public", "rules": [] },
+        { "kind": "settings", "settings": { "capacity": { "max_instances": 3 } } }
+    ]));
+    assert_eq!(reply.status, 400, "{}", reply.text());
+}
+
+#[test]
+fn an_alias_and_the_primary_address_are_reviewed_in_words_and_made_once() {
+    let w = world();
+    let id = w.prepared(json!([{ "kind": "address_add", "value": "report-two" }]));
+    assert!(
+        w.page(&id)
+            .text()
+            .contains("The alias report-two is added to the space.")
+    );
+    // Named twice in one review: refused.
+    let twice = w.prepare(json!([
+        { "kind": "address_add", "value": "report-two" },
+        { "kind": "address_remove", "value": "report-two" }
+    ]));
+    assert_eq!(twice.status, 400, "{}", twice.text());
+    let done = agree_strong(&w.hub, &w.alice.cookie, &id, PASSWORD, "report");
+    assert_eq!(done.status, 303, "{}", done.text());
+    let list = w.hub.api(
+        "GET",
+        "/api/v1/spaces/report/addresses",
+        Some(&w.alice.token),
+        None,
+    );
+    assert!(list.text().contains("report-two"), "{}", list.text());
+    // A second press is refused: a review is used once.
+    let again = agree_strong(&w.hub, &w.alice.cookie, &id, PASSWORD, "report");
+    assert_eq!(again.status, 409, "{}", again.text());
+}
+
+#[test]
+fn the_deletion_of_a_space_is_a_review_by_itself_and_needs_its_name() {
+    let w = world();
+    let mixed = w.prepare(json!([
+        { "kind": "delete_space" },
+        { "kind": "secret_set", "name": "A", "value": "v" }
+    ]));
+    assert_eq!(mixed.status, 400, "{}", mixed.text());
+    let id = w.prepared(json!([{ "kind": "delete_space" }]));
+    let page = w.page(&id).text();
+    assert!(page.contains("It cannot be brought back."), "{page}");
+    let wrong = agree_strong(&w.hub, &w.alice.cookie, &id, PASSWORD, "wrong");
+    assert_eq!(wrong.status, 400, "{}", wrong.text());
+    assert_eq!(w.space()["name"], "report");
+    let done = agree_strong(&w.hub, &w.alice.cookie, &id, PASSWORD, "report");
+    assert_eq!(done.status, 303, "{}", done.text());
+    let gone = w
+        .hub
+        .api("GET", "/api/v1/spaces/report", Some(&w.alice.token), None);
+    assert_eq!(gone.status, 404, "{}", gone.text());
+}
+
+#[test]
+fn the_access_to_the_spaces_own_state_is_one_update_with_the_settings() {
+    let w = world();
+    let id = w.prepared(json!([
+        { "kind": "settings", "settings": { "launch": { "command": ["x"] } } },
+        { "kind": "self_access", "enabled": true }
+    ]));
+    let page = w.page(&id).text();
+    assert!(page.contains("switched on (it is off now)"), "{page}");
+    let done = agree_strong(&w.hub, &w.alice.cookie, &id, PASSWORD, "report");
+    assert_eq!(done.status, 303, "{}", done.text());
+    assert_eq!(w.space()["settings"]["launch"]["command"], json!(["x"]));
+}
+
+#[test]
+fn an_account_that_cannot_prove_itself_again_is_told_the_command_when_it_prepares() {
+    let hub = PlainHub::start(ON);
+    let _ = hub.person("carol", "publisher");
+    hub.add_space(
+        "lone",
+        "carol",
+        Visibility::Private,
+        None,
+        "fastapi",
+        T0 + 1,
+    );
+    // An account with no local password the Hub may check, and no provider:
+    // it cannot prove itself again.
+    hub.runtime.block_on(async {
+        use openseat_store::repo::UserRepo;
+        let mut user = hub.app.store.user_by_name("carol").await.unwrap().unwrap();
+        user.password_hash = None;
+        hub.app.store.update_user(&user).await.unwrap();
+    });
+    let cookie = unproven_cookie(&hub, "carol");
+    let token = token_of(&hub, &cookie);
+    let strong = json!({ "space": "lone", "return_to": "/", "changes": strong_launch() });
+    let reply = call(&hub, "POST", "/api/v1/reviews", &token, Some(&strong));
+    assert_eq!(reply.status, 403, "{}", reply.text());
+    assert_eq!(code_of(&reply), "auth.recent_signin_required");
+    assert!(reply.text().contains("openseat login"), "{}", reply.text());
+    // A review of the first strength is still made, with its button.
+    let weak = json!({ "space": "lone", "return_to": "/", "changes": SET_SIZE(2) });
+    let reply = call(&hub, "POST", "/api/v1/reviews", &token, Some(&weak));
+    assert_eq!(reply.status, 201, "{}", reply.text());
 }

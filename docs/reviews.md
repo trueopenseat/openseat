@@ -10,26 +10,53 @@ who use the dashboard need none of it. For the token, see
 
 ## What a review may hold
 
-Only two kinds of change have words yet. Every other change still gets
-`403 auth.review_required` from the dashboard's token, and no review can be
-made for it.
+Every change below has words, and a strength that says how much it asks of
+the person. Any other change still gets `403 auth.review_required` from the
+dashboard's token, and no review can be made for it.
 
-| Change | Words | Strength |
+| Change (`kind`) | The words say | Strength |
 | --- | --- | --- |
-| Settings of the first strength | "Change *name* from *old* to *new*" | Confirm |
-| Setting or deleting a secret | The name of the secret, and that its value is kept sealed and is never shown | Confirm |
+| `settings` of the first strength | "The setting *key* changes from *old* to *new*" | Confirm |
+| `secret_set`, `secret_delete` | The name of the secret, and that its value is sealed and never shown | Confirm |
+| `settings` of the launch command, its environment, the network, the identity a space is given, what it passes on, the connect identity | The same words | Strong |
+| `self_access` | "The space's access to its own state … is switched on (it is off now)" | Strong |
+| `access` | The visibility, and each rule given, replaced or lost | Strong |
+| `address_add`, `address_remove`, `address_primary` | An alias or custom domain added, taken off, or made the name of the space | Strong |
+| `integration_attach`, `integration_detach` | The integration, and as whom it acts (viewers, the service, the owner) | Strong |
+| `owner_approve` | The state the owner approves | Strong |
+| `delete_space` | That the space is deleted with its versions, secrets, data and addresses, and cannot be brought back | Strong |
 
 Settings of the first strength are `capacity.*`, `retention.*`,
 `session.session_idle_timeout`, `session.session_confirm_timeout`,
 `session.max_sessions_per_user`, `resources.cpu`, `resources.memory`,
 `resources.pids`, `job.run_timeout`, `job.concurrency` and `job.retries`.
-The others (launch, the network, the identity a space passes on, the
-compatibility settings, a job's schedule) are of a higher strength; their
-words and the strong kind of review come with a later piece.
+`launch.command`, `launch.env.*`, `resources.network`, `session.identity`,
+`session.pass_authorization` and `compat.connect_identity` are strong. A
+job's schedule has its own route and no words (`job.schedule`,
+`job.timezone`, `job.missed`), and a variant's settings have none: they are
+refused **by name**. A test lists every refused route of the dashboard's
+token and every key of the settings, and fails for one that has neither words
+and a strength nor a refusal.
+
+A review has the strength of its strongest change. The answer to the
+dashboard says it (`strength`: `confirm` or `strong`). There is no setting
+of "allowed origins" in the Hub, so no review has words for one yet.
 
 A secret's name is checked, and a name with odd characters is shown with them
 made visible. The value of a secret is sealed in the review's row with the
 Hub's key, and the row's changes are emptied once the review ends.
+
+### What a review of one kind may be made with
+
+- The deletion of a space is the only change of its review.
+- The access of a space, and its settings (with `self_access`), are two
+  reviews: each is made on the revision the review noted.
+- An address, an integration and the owner's approval are named once each.
+  Changes are made in this order: settings, access, addresses, integrations,
+  the owner's approval, secrets, deletion.
+- A strong review refuses at once, when it is prepared, an account that
+  cannot prove who it is again (below), with the command that makes the
+  change.
 
 ## The steps
 
@@ -42,7 +69,8 @@ Hub's key, and the row's changes are emptied once the review ends.
    Hub's host. The page says what changes, in the Hub's words, and who the
    person is. It is a page of the Hub: the person is signed in by the
    session cookie, and the dashboard has no say in what is written.
-3. The person presses "Confirm". The Hub checks the session, that the review
+3. The person presses the button. (A strong review asks for more first,
+   see "The strong kind".) The Hub checks the session, that the review
    is the session's own and still waiting, and that the secrets it touches
    are as it noted them. It then makes the settings as **one** update on the
    revision the review noted, and then each secret, through the handler of
@@ -53,6 +81,35 @@ Hub's key, and the row's changes are emptied once the review ends.
    for a failed review, `changes_made` of `changes_total`. `done` means the
    Hub holds the changes; an instance takes a new secret as the deployer
    replaces it.
+
+## The strong kind
+
+A review of the first strength is agreed to with one button. A strong review
+asks two things on its page, and the Hub checks both **before** the review is
+used, so a mistake burns nothing:
+
+1. **Who you are, for this review.** The password typed again on the page
+   (for an account on a host with PAM, the password of the host account); or,
+   for an account that signs in at a provider whose entry sets
+   `fresh_sign_in`, a sign-in at that provider again, started from the page
+   (`POST /auth/review/<id>/prove`), which the Hub records for **this review,
+   this session and this person** for five minutes. A proof for one review is
+   of no use for another. An account that can do neither is told when the
+   review is prepared (`auth.recent_signin_required`), with the command of
+   the CLI that makes the change: `openseat login`, then `openseat access`,
+   `addresses` or `integrations`.
+2. **The name of the space, typed.** The page's one button is not enough for
+   a strong change: the person types the space's name in a field, and the
+   Hub compares it with the review's own. This is the deliberate act of
+   DB-26 (9) for the strong kind. A review of the first strength keeps its one
+   button at a fixed place, and the risk that a double click moves the window
+   under the pointer stays recorded for it.
+
+Neither proof makes the session or a token "recently signed in" (DB-5): the
+handlers that ask for a sign-in in person are called with a copy of the
+person that stands for the proof, for that one review, and nothing is
+written. The Hub's code makes a strong review only with a value that
+checking the proof alone gives.
 
 ## The rules
 
@@ -86,6 +143,10 @@ Hub's key, and the row's changes are emptied once the review ends.
   not make the session, or any token, "recently signed in" (DB-5). A change
   that needs a fresh sign-in still needs one.
 - **Only the dashboard's token** prepares a review.
+- **A strong review needs the space as it was shown**: if the space's
+  revision is not the one the review noted when it is made, nothing is made
+  (`review.object_changed`), and the access and the settings are one update
+  on that revision.
 - The review's pages carry no script and no cross-origin permission, and
   are not cached.
 

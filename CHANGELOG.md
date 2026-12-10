@@ -8,6 +8,17 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### Piece D3a4: the strong kind of review
+
+- A review has a strength. Reviews of access, addresses, integrations, the
+  owner's approval, the deletion of a space, the launch command and its
+  environment, the network, the identity of a space and what it passes on are
+  **strong**: they are agreed to with the password again (or a sign-in again
+  at a provider that asks again, for that review), and the name of the space
+  typed. Neither makes a session or a token recently signed in. An account
+  that cannot prove itself again is told the CLI command. Migration 27
+  adds the table `review_proofs`.
+
 ### Piece 5.2b2 of stage 5: claims on environments
 
 - An environment's tree is named `<key>.<claim number>`. A deployment that
