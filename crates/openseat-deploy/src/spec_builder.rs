@@ -345,6 +345,7 @@ pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Resu
         // No place is asked for until the Hub of a cluster sets where
         // (stage 5, piece 5.2c1b); the number is the space's then.
         wanted: 0,
+        environment_tree: Some(inputs.environment_key.clone()),
         slot_unit: inputs.plan.slot_unit,
         readiness: inputs.plan.readiness.clone(),
         health: inputs.plan.health.clone(),

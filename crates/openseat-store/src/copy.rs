@@ -94,10 +94,12 @@ impl TableSpec {
 /// The tables that are not copied: the target's migrations make its own
 /// record of them, and a lease belongs to the database it was taken in
 /// (C50). So do the members of a cluster, their heartbeats and where the
-/// instances of a space are placed: the Hubs that start on the target
+/// instances of a space are placed, the builds and the caches they claim: the Hubs that start on the target
 /// join it anew.
-pub const NOT_COPIED: [&str; 7] = [
+pub const NOT_COPIED: [&str; 9] = [
     "bound_instances",
+    "cache_claims",
+    "environment_builds",
     "leases",
     "node_beats",
     "nodes",
@@ -348,6 +350,16 @@ pub const TABLES: &[TableSpec] = &[
         ],
     },
     TableSpec {
+        name: "environment_claims",
+        key: &["environment_id"],
+        columns: &[
+            col("environment_id", Text, true),
+            col("last_number", Integer, false),
+            col("tree", Text, false),
+            col("proved_tree", Text, false),
+        ],
+    },
+    TableSpec {
         name: "environments",
         key: &["id"],
         columns: &[
@@ -540,6 +552,15 @@ pub const TABLES: &[TableSpec] = &[
             col("given_up", Integer, false),
             col("commit_id", Text, false),
             col("variant", Text, false),
+        ],
+    },
+    TableSpec {
+        name: "old_trees",
+        key: &["name"],
+        columns: &[
+            col("name", Text, true),
+            col("environment_id", Text, false),
+            col("became_old_at", Integer, false),
         ],
     },
     TableSpec {

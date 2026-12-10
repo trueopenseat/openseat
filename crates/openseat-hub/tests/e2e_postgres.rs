@@ -527,17 +527,22 @@ fn schema_version(db: &TestDatabase) -> i64 {
     })
 }
 
-/// Undoes the migrations of stage 5.2, newest first: the tables of
-/// placement (23), the flag of a run's deadline (22) and the members'
-/// tables (21). The schema is as the release before left it, at
-/// migration 20.
+/// Undoes the migrations of stage 5.2, newest first: the claims and old
+/// trees (24), the tables of placement (23), the flag of a run's deadline
+/// (22) and the members' tables (21). The schema is as the release before
+/// left it, at migration 20.
 fn back_to_the_release_before(db: &TestDatabase) {
     as_administrator(
         db,
         "DROP TABLE reviews;
-         DELETE FROM schema_migrations WHERE number = 25;
+         DELETE FROM schema_migrations WHERE number = 26;
          DROP TABLE dashboard_tokens;
          DROP TABLE dashboard_codes;
+         DELETE FROM schema_migrations WHERE number = 25;
+         DROP TABLE cache_claims;
+         DROP TABLE old_trees;
+         DROP TABLE environment_builds;
+         DROP TABLE environment_claims;
          DELETE FROM schema_migrations WHERE number = 24;
          DROP TABLE bound_instances;
          DROP TABLE placement_entries;

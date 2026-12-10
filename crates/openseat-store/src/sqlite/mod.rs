@@ -142,11 +142,12 @@ const MIGRATIONS: &[(i64, &str)] = &[
         23,
         include_str!("../../migrations/sqlite/0023_placement.sql"),
     ),
+    (24, include_str!("../../migrations/sqlite/0024_claims.sql")),
     (
-        24,
-        include_str!("../../migrations/sqlite/0024_dashboard_token.sql"),
+        25,
+        include_str!("../../migrations/sqlite/0025_dashboard_token.sql"),
     ),
-    (25, include_str!("../../migrations/sqlite/0025_reviews.sql")),
+    (26, include_str!("../../migrations/sqlite/0026_reviews.sql")),
 ];
 
 /// A store over one SQLite file.

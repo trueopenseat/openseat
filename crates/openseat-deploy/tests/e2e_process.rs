@@ -258,7 +258,15 @@ async fn scenario(real: Arc<Real>) {
         .unwrap()
         .unwrap()
         .key;
-    record_another_platform(&real.layout.environment(&key));
+    let tree_of = async || {
+        real.store
+            .environment_claim(environment)
+            .await
+            .unwrap()
+            .map_or_else(|| key.clone(), |claim| claim.tree_name(&key))
+    };
+    let old_tree = tree_of().await;
+    record_another_platform(&real.layout.environment(&old_tree));
     assert!(real.deployer.platform_changed(space.id).await.unwrap());
     let rebuild = || async {
         let started = real
@@ -282,19 +290,10 @@ async fn scenario(real: Arc<Real>) {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     };
-    // The second version still serves from it: it is not built again
-    // under its instance.
-    let refused = rebuild().await;
-    assert_eq!(
-        refused.spaces[0].state,
-        RebuildSpaceState::Failed,
-        "{refused:?}"
-    );
-    assert_eq!(builder.builds_run(), 1);
+    // The second version still serves from the old tree. The rebuild
+    // builds a new tree beside it, under a new claim, and does not build
+    // under the instance (C97).
     assert_eq!(real.get(&real.ready(space.id)[0]).await["version"], "2");
-    // A Hub that starts does not start a space whose environment was
-    // built for another platform.
-    real.dispatcher.remove_space(space.id).await;
     let rebuilt = rebuild().await;
     assert_eq!(
         rebuilt.spaces[0].state,
@@ -303,7 +302,19 @@ async fn scenario(real: Arc<Real>) {
     );
     assert_eq!(builder.builds_run(), 2);
     assert!(!real.deployer.platform_changed(space.id).await.unwrap());
-    assert_eq!(&builder.record(&key).unwrap().platform, builder.platform());
+    let new_tree = tree_of().await;
+    assert_ne!(new_tree, old_tree, "a new tree");
+    assert!(
+        real.layout
+            .environment(&old_tree)
+            .join(openseat_exec::env::RECORD_FILE)
+            .exists(),
+        "the old tree is left for what runs from it"
+    );
+    assert_eq!(
+        &builder.record(&new_tree).unwrap().platform,
+        builder.platform()
+    );
     let ready = real.ready(space.id);
     assert_eq!(ready.len(), 1);
     let answer = real.get(&ready[0]).await;

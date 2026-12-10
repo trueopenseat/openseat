@@ -45,11 +45,15 @@ pub(crate) const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (
         24,
-        include_str!("../../migrations/postgres/0024_dashboard_token.sql"),
+        include_str!("../../migrations/postgres/0024_claims.sql"),
     ),
     (
         25,
-        include_str!("../../migrations/postgres/0025_reviews.sql"),
+        include_str!("../../migrations/postgres/0025_dashboard_token.sql"),
+    ),
+    (
+        26,
+        include_str!("../../migrations/postgres/0026_reviews.sql"),
     ),
 ];
 

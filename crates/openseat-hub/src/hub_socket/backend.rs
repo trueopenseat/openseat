@@ -404,8 +404,8 @@ impl Environments for SocketBackend {
         self.inner.heal(key)
     }
 
-    fn heal_all(&self) -> BoxFuture<'_, Vec<(String, Error)>> {
-        self.inner.heal_all()
+    fn heal_bare(&self) -> BoxFuture<'_, Vec<(String, Error)>> {
+        self.inner.heal_bare()
     }
 
     fn resolve(&self, request: ResolveRequest, log: LogSink) -> BoxFuture<'_, Result<Resolved>> {
@@ -451,12 +451,11 @@ mod tests {
         let backend = SocketBackend::new(Arc::new(fake.clone()), Arc::new(HubSockets::new()));
         let key = "c".repeat(64);
 
-        assert!(backend.heal_all().await.is_empty());
         backend.heal(&key).await.unwrap();
         Environments::remove(&backend, &key, None).await.unwrap();
         assert_eq!(
             fake.healed(),
-            [None, Some(key.clone()), Some(format!("removed {key}"))]
+            [Some(key.clone()), Some(format!("removed {key}"))]
         );
 
         assert!(backend.images().await.unwrap().is_empty());

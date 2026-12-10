@@ -452,6 +452,7 @@ impl Environments for Scripted {
     }
     fn platform_changed(&self, key: &str) -> Option<bool> {
         Environments::platform_changed(&*self.envs(), key)
+            .or_else(|| Environments::platform_changed(&self.fake, key))
     }
     fn remove(
         &self,
@@ -480,11 +481,11 @@ impl Environments for Scripted {
         let (envs, key) = (self.envs(), key.to_owned());
         Box::pin(async move { Environments::heal(&*envs, &key).await })
     }
-    fn heal_all(
+    fn heal_bare(
         &self,
     ) -> openseat_exec::backend::BoxFuture<'_, Vec<(String, openseat_types::error::Error)>> {
         let envs = self.envs();
-        Box::pin(async move { Environments::heal_all(&*envs).await })
+        Box::pin(async move { Environments::heal_bare(&*envs).await })
     }
 }
 
@@ -1136,6 +1137,20 @@ impl Hub {
             "SKIPPED on SQLite (no placement there): {test}"
         );
         true
+    }
+
+    /// The name of the tree the row of `environment` records (C97): the
+    /// key and the number of the claim that built it.
+    pub async fn tree(&self, environment: &openseat_store::model::Environment) -> String {
+        use openseat_store::repo::EnvironmentRepo;
+        self.store
+            .environment_claim(environment.id)
+            .await
+            .unwrap()
+            .map_or_else(
+                || environment.key.clone(),
+                |claim| claim.tree_name(&environment.key),
+            )
     }
 
     /// A new `fastapi` space owned by the test's user.

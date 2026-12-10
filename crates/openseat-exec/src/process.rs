@@ -1100,9 +1100,9 @@ impl ProcessBackend {
         self.builder.remove(key, still_unused, &LocalRunner).await
     }
 
-    /// [`crate::env::EnvBuilder::heal_all`] with this kind's runner.
-    pub async fn heal_environments(&self) -> Vec<(String, openseat_types::error::Error)> {
-        self.builder.heal_all(&LocalRunner).await
+    /// [`crate::env::EnvBuilder::heal_bare`] with this kind's runner.
+    pub async fn heal_bare_environments(&self) -> Vec<(String, openseat_types::error::Error)> {
+        self.builder.heal_bare(&LocalRunner).await
     }
 }
 

@@ -106,7 +106,7 @@ later and extend the table.
 
 There is nothing to set. The token needs the dashboard on (`dashboard.enabled`).
 The codes and the tokens are in the database: two tables, `dashboard_codes` and
-`dashboard_tokens` (migration 24; see [upgrade.md](upgrade.md)). The sweep the
+`dashboard_tokens` (migration 25; see [upgrade.md](upgrade.md)). The sweep the
 Hub runs now and then removes expired codes and the rows of tokens that are
 gone.
 

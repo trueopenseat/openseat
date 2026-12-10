@@ -342,8 +342,7 @@ What happens, and what the test checks:
     rows. The way back is the backup taken before the upgrade: a Hub of
     an earlier release refuses a schema with the twenty-third migration.
 
-    The dashboard's token (piece D3a2) adds a migration, `0024_dashboard_token.sql`
-    (the number is the next free one at merge time), with the tables
+    The dashboard's token (piece D3a2) adds a migration, `0025_dashboard_token.sql`, with the tables
     `dashboard_codes` and `dashboard_tokens`. They hold the one-time codes of
     the dashboard's exchange (a minute) and what binds each dashboard token to
     its sign-in session. It changes no row. `openseat db copy` carries
@@ -591,14 +590,29 @@ a restarted Hub adopts those that outlived it, and nothing guarantees that
 they do.
 
 If a deployment was in progress when the Hub stopped, it is marked failed
-with `deploy.interrupted`. Deploy again.
+with `deploy.interrupted`. Deploy again. This holds also for one that a
+release before the nodes left in progress (its row names the node
+`local`, which has no row of members): the first start of the new Hub
+ends it.
 
 **An upgrade of the host's system.** An environment is built for the
 platform it was built on: the distribution, its version and the
 architecture. After an upgrade of the host's system, a space whose
 environment was built for the platform before is in the state
 `platform_changed`, and none of its instances is started, until it is
-deployed again. An administrator deploys them all again, with their
+deployed again. The new build is a new tree beside the old one (the tree is
+never replaced in its place), so what still runs from the old one is not
+disturbed (the other spaces of the environment keep the last tree that a
+deployment proved until the new one is proved, and move to it then); the old tree is removed by the clean-up a day later, once nothing uses
+it: no entry, no run and no instance on the node of the clean-up that runs from
+the environment. The first start of the new Hub puts right, once, what
+a build of an earlier release left under the bare key of an environment
+(`.building-<key>`, `.replaced-<key>`, `.removing-<key>`, and the tree
+beside them): the earlier environment is put back and the half tree is
+removed. Nothing under a name with a claim number (`<key>.<number>`) is
+touched by a start. It is still best to stop the old Hub in good order and
+to let a build finish before the upgrade. An
+administrator deploys them all again, with their
 settings, with one command:
 
 ```bash
@@ -679,7 +693,7 @@ most five minutes old.
 
 ### Reviews (dashboard D3a3)
 
-One migration (the twenty-fifth, `reviews`), applied by the Hub at start. A
+One migration (the twenty-sixth, `reviews`), applied by the Hub at start. A
 review row holds the changes the dashboard prepared, with a secret's value
 sealed under the Hub's key. Rows are removed an hour after they end. The
 migration is not reversible by the Hub itself; to go back, restore the

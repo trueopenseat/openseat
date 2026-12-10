@@ -902,6 +902,109 @@ pub struct Environment {
     pub image_id: Option<String>,
 }
 
+/// The claim row of an environment (stage 5, piece 5.2b2, C97): who
+/// builds it, the number of the next tree's name, and the name of the
+/// tree that is finished. An environment never claimed has none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvironmentClaim {
+    pub environment_id: EnvironmentId,
+    /// The latest number given; the next claim is one more.
+    pub last_number: i64,
+    /// The member that holds the claim now, and the number of that claim.
+    pub held_by: Option<(NodeId, i64)>,
+    /// The recorded name of the finished tree. `None`: the name is the
+    /// key, as every environment built before this release has it.
+    pub tree: Option<String>,
+    /// The last tree a deployment that ran from it has succeeded with
+    /// (C149). `None`: no tree was proved after this was recorded.
+    pub proved: Option<String>,
+}
+
+impl EnvironmentClaim {
+    /// The name of the tree the spaces that are not building the
+    /// environment run from: the last proved tree, else the finished one,
+    /// else the key (C149).
+    pub fn served_name(&self, key: &str) -> String {
+        self.proved.clone().unwrap_or_else(|| self.tree_name(key))
+    }
+
+    /// The name of the tree for the environment with this `key`: the
+    /// recorded one, else the key.
+    pub fn tree_name(&self, key: &str) -> String {
+        self.tree.clone().unwrap_or_else(|| key.to_owned())
+    }
+}
+
+/// How [`crate::repo::EnvironmentRepo::claim_environment`] ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnvironmentClaimed {
+    /// The caller holds the claim, with this number: the tree is named
+    /// `<key>.<number>`.
+    Yes(i64),
+    /// A member holds it: its id and the number of its claim.
+    Held(NodeId, i64),
+}
+
+/// How a claim on a build ends with a finished tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClaimEnd<'a> {
+    /// The claim's number, and the member that holds it.
+    pub number: i64,
+    pub member: &'a NodeId,
+    /// The name of the finished tree.
+    pub tree: &'a str,
+    /// The name of the tree it replaces, if any.
+    pub replaced: Option<&'a str>,
+    pub size: Option<i64>,
+}
+
+/// The tree a succeeded deployment ran from, recorded with its end (C149).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Proves<'a> {
+    pub environment: EnvironmentId,
+    pub tree: &'a str,
+}
+
+impl Proves<'_> {
+    /// Whether the end of a deployment that ran from this tree proves it,
+    /// given the environment's current tree and its proved tree (C150(1)):
+    /// when it is the current tree, or its claim number is greater than
+    /// the proved one's. A proof never goes back, so a deployment that
+    /// ends late, out of order, writes its end alone. A name with no
+    /// claim number counts as 0.
+    pub fn proves_now(&self, current: Option<&str>, proved: Option<&str>) -> bool {
+        if proved == Some(self.tree) {
+            return false;
+        }
+        current.is_none_or(|current| current == self.tree)
+            || proved.is_none_or(|proved| claim_number_of(self.tree) > claim_number_of(proved))
+    }
+}
+
+/// The claim number in a tree's name (`<key>.<number>`); 0 for the bare
+/// key or a name that has none.
+pub fn claim_number_of(name: &str) -> i64 {
+    name.rsplit_once('.')
+        .and_then(|(_, number)| number.parse::<i64>().ok())
+        .unwrap_or(0)
+}
+
+/// A tree that a rebuild replaced (C97).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OldTree {
+    pub name: String,
+    pub environment_id: EnvironmentId,
+    pub became_old_at: Millis,
+}
+
+/// The claim of a writable cache (C97, C112(3)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheClaim {
+    pub cache: String,
+    pub claimed_by: NodeId,
+    pub claimed_at: Millis,
+}
+
 /// One run of a job-kind space.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Run {

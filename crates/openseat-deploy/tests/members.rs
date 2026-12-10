@@ -308,3 +308,59 @@ async fn the_deployment_of_a_living_member_gets_no_end_from_another_start() {
     assert_eq!(report.ends, vec![done.id]);
     assert_eq!(failed(&one), 1);
 }
+
+/// [C147(3), upgrade] A row of a release before the members names the
+/// member `local`, and no row of the members has that id. A deployment
+/// that a stop or a kill cut off is ended at the first start of the new
+/// Hub, also among several nodes: an id in no row is never a member that
+/// lives. Otherwise its space would stay `deploy.in_progress` for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_left_by_a_release_before_the_members_is_ended_at_the_first_start() {
+    let hub = Hub::new().await;
+    let as_local = Hub::on(
+        hub.host.clone(),
+        openseat_deploy::DeployConfig {
+            node_id: "local".into(),
+            ..config()
+        },
+    );
+    let project = project("sales", "");
+    let space = as_local.space("sales").await;
+    let done = as_local
+        .deploy(space.id, &fastapi_files(&project, MAIN_PY))
+        .await;
+    assert_eq!(done.node_id, "local");
+    // Each case starts from a row that a stop cut off.
+    let cut = async || {
+        let mut row = hub.store.deployment(done.id).await.unwrap().unwrap();
+        let expected = row.state;
+        row.state = DeploymentState::Restoring;
+        row.finished_at = None;
+        row.version_id = None;
+        hub.store.update_deployment(&row, expected).await.unwrap();
+    };
+    // A build that admits one member, a build among several nodes with no
+    // other member living, and one with another member that lives: in
+    // every case the row that names no member is this start's.
+    for (one_member, others_live) in [(true, false), (false, false), (false, true)] {
+        cut().await;
+        if others_live {
+            join_member_as(&hub.store.inner, "alpha", "alpha", false).await;
+        }
+        let next = Hub::on(
+            hub.host.clone(),
+            openseat_deploy::DeployConfig {
+                one_member,
+                ..config()
+            },
+        );
+        let report = next.deployer.recover().await.unwrap();
+        assert_eq!(
+            report.deployments,
+            vec![done.id],
+            "one_member {one_member}, others living {others_live}"
+        );
+        let ended = hub.store.deployment(done.id).await.unwrap().unwrap();
+        assert_eq!(ended.state, DeploymentState::Failed);
+    }
+}
