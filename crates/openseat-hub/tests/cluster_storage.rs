@@ -247,8 +247,12 @@ fn with_attribute_times_of_zero_the_node_joins_and_the_warning_is_shown() {
         return;
     }
     let cluster = cluster_of(2);
-    let token = cluster.first_admin(0);
     let (first, node) = (cluster.node(0), cluster.node(1));
+    // Both nodes see the same kind of file system, as the nodes of a
+    // cluster do (§6); only the attribute times differ. The first node's
+    // table comes before it starts.
+    first.mount_table(&nfs_table(&cluster.data_dir(), GOOD));
+    let token = cluster.first_admin(0);
     node.mount_table(&nfs_table(
         &cluster.data_dir(),
         &format!("{GOOD},acregmin=0,acregmax=0,acdirmin=0,acdirmax=0"),
@@ -283,7 +287,7 @@ fn with_attribute_times_of_zero_the_node_joins_and_the_warning_is_shown() {
         "{}",
         shown.all()
     );
-    // The first node has no such mount and no warning.
+    // The first node's mount has the default attribute times: no warning.
     assert!(
         !shown.stdout.contains("warning: node n0:"),
         "{}",
