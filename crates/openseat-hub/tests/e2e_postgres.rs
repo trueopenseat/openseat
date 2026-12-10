@@ -534,7 +534,10 @@ fn schema_version(db: &TestDatabase) -> i64 {
 fn back_to_the_release_before(db: &TestDatabase) {
     as_administrator(
         db,
-        "DROP TABLE bound_instances;
+        "DROP TABLE dashboard_tokens;
+         DROP TABLE dashboard_codes;
+         DELETE FROM schema_migrations WHERE number = 24;
+         DROP TABLE bound_instances;
          DROP TABLE placement_entries;
          DELETE FROM schema_migrations WHERE number = 23;
          ALTER TABLE runs DROP COLUMN has_deadline;
