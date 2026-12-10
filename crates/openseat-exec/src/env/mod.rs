@@ -27,7 +27,7 @@ use openseat_types::plan::PlanStep;
 use openseat_types::shared::files;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -182,29 +182,6 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 /// the claim that built it (C97).
 fn is_key(text: &str) -> bool {
     openseat_types::paths::parse_tree_name(text).is_some()
-}
-
-/// The keys a start should put right: each note of a build, a tree set
-/// aside, or a removal cut off. No directory is an empty list.
-fn keys_to_heal(envs: &std::path::Path) -> std::io::Result<BTreeSet<String>> {
-    let mut keys = BTreeSet::new();
-    let entries = match std::fs::read_dir(envs) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(keys),
-        Err(e) => return Err(e),
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let key = name
-            .strip_prefix(".building-")
-            .or_else(|| name.strip_prefix(".replaced-"))
-            .or_else(|| name.strip_prefix(".removing-"));
-        if let Some(key) = key.filter(|key| is_key(key)) {
-            keys.insert(key.to_owned());
-        }
-    }
-    Ok(keys)
 }
 
 /// What is stored with a finished environment.
@@ -1053,32 +1030,6 @@ impl EnvBuilder {
             |build| runner.discard(key, build),
         )
         .await
-    }
-
-    /// [`EnvBuilder::heal`] for every key that has a note of a build, an
-    /// earlier environment set aside or a removal cut off: at the Hub's start, for keys that
-    /// may never be deployed again. Returns the keys it could not put
-    /// right, each with its error.
-    pub async fn heal_all(&self, runner: &impl BuildRunner) -> Vec<(String, Error)> {
-        let envs = self.layout.data_dir().join("envs");
-        // A guarded call (C132(2)): listing the directory is on the
-        // caller's task.
-        let keys = match files::call(move || keys_to_heal(&envs)).await {
-            Ok(keys) => keys,
-            Err(e) => {
-                return vec![(
-                    "envs".to_owned(),
-                    io_error("cannot list the environments to put right", &e),
-                )];
-            }
-        };
-        let mut failed = Vec::new();
-        for key in keys {
-            if let Err(e) = self.heal(&key, runner).await {
-                failed.push((key, e));
-            }
-        }
-        failed
     }
 
     /// Builds the environment, or returns the finished one with this key.
@@ -4098,11 +4049,12 @@ mod tests {
 
     /// What a build in place left when the Hub stopped, under a key that
     /// is not built again: the removal alone cannot take a tree that is
-    /// still the build's, and loses nothing when it fails; at start the
-    /// runner discards it by the note's id and the earlier environment is
-    /// back, after which the key can be removed.
+    /// still the build's, and loses nothing when it fails; a heal of the
+    /// key makes the runner discard it by the note's id and the earlier
+    /// environment is back, after which the key can be removed. No start
+    /// heals every key (C145): only a heal of one key does it.
     #[tokio::test]
-    async fn what_a_stop_left_under_a_key_not_built_again_is_put_right_at_start() {
+    async fn what_a_stop_left_under_a_key_not_built_again_is_put_right_by_a_heal_of_the_key() {
         let dir = tempfile::tempdir().unwrap();
         let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
         let builder =
@@ -4138,7 +4090,9 @@ mod tests {
             "the earlier one is kept"
         );
 
-        assert!(builder.heal_all(&unit).await.is_empty());
+        for key in [&first, &second] {
+            builder.heal(key, &unit).await.unwrap();
+        }
         for (key, env, crashed) in [
             (&first, &env, crashed),
             (&second, &other_env, other_crashed),
@@ -4205,8 +4159,8 @@ mod tests {
         in_sealed(&doomed, || {
             std::fs::remove_file(doomed.join("owned-by-the-build"))
         });
-        assert!(builder.heal_all(&LocalRunner).await.is_empty());
-        assert!(!doomed.exists(), "what the removal left goes at start");
+        builder.heal(&key, &LocalRunner).await.unwrap();
+        assert!(!doomed.exists(), "what the removal left goes with a heal");
 
         // An earlier one set aside, once the new one was finished.
         let key = "3".repeat(64);
@@ -4777,9 +4731,9 @@ mod tests {
         }
         let small = body("\nasync fn small<");
         assert!(small.contains("files::call(work).await"), "{small}");
-        // The rename that sets an environment aside and the listing of
-        // `heal_all` are shown by calls that stand still, not by this
-        // reading of the source: `tests/env_stuck.rs` (C135(6)).
+        // The rename that sets an environment aside is shown by calls
+        // that stand still, not by this reading of the source:
+        // `tests/env_stuck.rs` (C135(6)).
         let prepare = body("\n    pub async fn prepare(");
         assert!(
             prepare.contains("finished_awaited("),

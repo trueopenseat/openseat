@@ -1365,11 +1365,6 @@ impl SystemdBackend {
             .remove(key, still_unused, &self.build_runner())
             .await
     }
-
-    /// [`crate::env::EnvBuilder::heal_all`] with the helper's runner.
-    pub async fn heal_environments(&self) -> Vec<(String, openseat_types::error::Error)> {
-        self.builder.heal_all(&self.build_runner()).await
-    }
 }
 
 crate::backend::environments_of_backend!(SystemdBackend);

@@ -1656,11 +1656,6 @@ pub trait Environments: Send + Sync + 'static {
     /// environment set aside is put back. Succeeds when there is nothing.
     fn heal(&self, key: &str) -> BoxFuture<'_, Result<()>>;
 
-    /// [`Environments::heal`] for every key a cut-off build left a note
-    /// or an earlier environment under: at the Hub's start. The keys that
-    /// could not be put right, each with its error.
-    fn heal_all(&self) -> BoxFuture<'_, Vec<(String, Error)>>;
-
     /// Chooses package versions for a Python package file in the sandbox
     /// of a build (stage 3b): the resolution of a converted bundle that
     /// came without a lockfile. One that cannot refuses
@@ -1767,10 +1762,6 @@ impl Environments for EnvBuilder {
         let key = key.to_owned();
         Box::pin(async move { EnvBuilder::heal(self, &key, &crate::env::LocalRunner).await })
     }
-
-    fn heal_all(&self) -> BoxFuture<'_, Vec<(String, Error)>> {
-        Box::pin(EnvBuilder::heal_all(self, &crate::env::LocalRunner))
-    }
 }
 
 /// `Environments` for a backend that owns an environment builder and
@@ -1832,12 +1823,6 @@ macro_rules! environments_of_backend {
             ) -> $crate::backend::BoxFuture<'_, openseat_types::error::Result<()>> {
                 let key = key.to_owned();
                 Box::pin(async move { <$backend>::heal_environment(self, &key).await })
-            }
-
-            fn heal_all(
-                &self,
-            ) -> $crate::backend::BoxFuture<'_, Vec<(String, openseat_types::error::Error)>> {
-                Box::pin(<$backend>::heal_environments(self))
             }
 
             fn resolve(

@@ -1791,30 +1791,6 @@ impl Backends {
         Ok(())
     }
 
-    /// Puts right, on every backend, what builds that were cut off left
-    /// ([`Environments::heal_all`]): at start, before anything is
-    /// deployed. Each backend with the keys it could not put right, or
-    /// with the refusal of a heal skipped while the Hub may not work.
-    pub async fn heal_environments(&self) -> Vec<(String, Result<Vec<(String, Error)>>)> {
-        let mut all = Vec::new();
-        for named in &self.named {
-            // Refused, it is said as skipped (C59(3)): never as a heal
-            // with nothing left to put right. It is done at the next start.
-            if let Err(e) = self.may_begin("a heal", &named.name) {
-                all.push((named.name.clone(), Err(e)));
-                continue;
-            }
-            let failed = named.backend.heal_all().await;
-            // Held as a failure at use is (C129(1)): a restart leads to
-            // the same held state, not to a key that is believed.
-            for (key, e) in &failed {
-                self.hold_failed(key, &named.name, e.clone());
-            }
-            all.push((named.name.clone(), Ok(failed)));
-        }
-        all
-    }
-
     /// Why the backend `name` refuses the runtime of every start until its
     /// check sees one ([`crate::Backend::runtime_refusal`]). Refused for a
     /// backend that is not configured.

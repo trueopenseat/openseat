@@ -284,12 +284,11 @@ struct Inner {
     queued_runs: VecDeque<RunBehaviour>,
     runs: BTreeMap<RunId, FakeRun>,
     removed_runs: Vec<RunId>,
-    /// `Environments::heal` with its key, and `heal_all` as `None`, in
-    /// order, interleaved with the removals of environments as
-    /// `Some("removed <key>")`.
+    /// `Environments::heal` with its key, in order, interleaved with the
+    /// removals of environments as `Some("removed <key>")`.
     healed: Vec<Option<String>>,
     /// The keys whose putting right fails, and with what: at a `heal` of
-    /// the key and in `heal_all`.
+    /// the key.
     failing_heals: HashMap<String, Error>,
     /// The operations a test can find no other trace of, by name, in
     /// order: `images` and `plan_on_image`.
@@ -1239,7 +1238,7 @@ impl FakeBackend {
     }
 
     /// Putting the key right fails with `error` from now on, at a `heal`
-    /// of it and in `heal_all`, as when the earlier environment cannot be
+    /// of it, as when the earlier environment cannot be
     /// put back; `None` ends it.
     pub fn fail_heals_of(&self, key: &str, error: Option<Error>) {
         let mut inner = self.lock();
@@ -1374,8 +1373,8 @@ impl FakeBackend {
     }
 
     /// What was put right of cut-off builds, in order: `Some(key)` for
-    /// `Environments::heal`, `None` for `heal_all`, and
-    /// `Some("removed <key>")` for each removal of an environment.
+    /// `Environments::heal`, and `Some("removed <key>")` for each removal
+    /// of an environment.
     pub fn healed(&self) -> Vec<Option<String>> {
         self.lock().healed.clone()
     }
@@ -2499,29 +2498,6 @@ impl Environments for FakeBackend {
                 Some(environments) => environments.heal(&key).await,
                 None => Ok(()),
             }
-        })
-    }
-
-    fn heal_all(&self) -> BoxFuture<'_, Vec<(String, Error)>> {
-        let failing: Vec<(String, Error)> = {
-            let mut inner = self.lock();
-            inner.healed.push(None);
-            let mut failing: Vec<_> = inner
-                .failing_heals
-                .iter()
-                .map(|(key, e)| (key.clone(), e.clone()))
-                .collect();
-            failing.sort_by(|a, b| a.0.cmp(&b.0));
-            failing
-        };
-        let environments = self.environments();
-        Box::pin(async move {
-            let mut all = match environments {
-                Some(environments) => environments.heal_all().await,
-                None => Vec::new(),
-            };
-            all.extend(failing);
-            all
         })
     }
 }

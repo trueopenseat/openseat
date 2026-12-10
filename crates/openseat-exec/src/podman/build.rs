@@ -924,20 +924,6 @@ impl PodmanBackend {
         self.heal_locked(key, &lease).await
     }
 
-    pub(super) async fn heal_every(&self) -> Vec<(String, Error)> {
-        let keys = match self.noted_keys() {
-            Ok(keys) => keys,
-            Err(e) => return vec![(String::new(), e)],
-        };
-        let mut failed = Vec::new();
-        for key in keys {
-            if let Err(e) = self.heal_key(&key).await {
-                failed.push((key, e));
-            }
-        }
-        failed
-    }
-
     /// The removal of an environment the Hub asks for (C133): unused, under
     /// the key's lock kept to the end. Asked of a backend that is not
     /// established, it is an error, never a success without looking

@@ -239,9 +239,6 @@ impl Environments for Scripted {
         let _ = key;
         Box::pin(async { Ok(()) })
     }
-    fn heal_all(&self) -> openseat_exec::BoxFuture<'_, Vec<(String, Error)>> {
-        Box::pin(async { Vec::new() })
-    }
     fn resolve(
         &self,
         request: openseat_exec::env::ResolveRequest,
