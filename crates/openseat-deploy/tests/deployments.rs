@@ -2539,12 +2539,9 @@ async fn deploying_a_space_twice_leaves_its_minimum_as_it_was() {
 /// a spec with the stored number has the settings the store holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_write_between_the_number_and_the_settings_never_leaves_old_settings_with_the_new_number()
- {
+{
     use openseat_store::repo::{IntegrationRepo, PlacementRepo};
     let hub = Hub::new().await;
-    if hub.postgres_only("a_write_between_the_number_and_the_settings") {
-        return;
-    }
     hub.deployer.number_specs();
     let (space, _first) = deployed(&hub, "sales").await;
     let before = hub.deployer.wanted_spec(space.id).await.unwrap().unwrap();

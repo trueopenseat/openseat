@@ -14,9 +14,7 @@ include!("common/safeguards_hub.rs");
 
 /// Undoes the twenty-fifth migration (the per-claim count of bound
 /// instances); then [`UNDO_24`].
-const UNDO_25: [&str; 1] = [
-    "DELETE FROM schema_migrations WHERE number = 25",
-];
+const UNDO_25: [&str; 1] = ["DELETE FROM schema_migrations WHERE number = 25"];
 
 /// Undoes the twenty-fourth migration (stage 5, 5.2b2): the claims, the old
 /// trees and the cache claims go; then [`UNDO_23`].

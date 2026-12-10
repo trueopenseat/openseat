@@ -1674,3 +1674,62 @@ async fn with_placement_a_proof_before_the_candidate_claims_its_place_does_not_f
         "the proof did not make the claim of the candidate stale"
     );
 }
+
+/// [C144(1)] A candidate that needs longer than the poll interval takes
+/// over: the poll finds the stored number in the change under way and does
+/// not ask for the change again, which would replace it. The command that
+/// made the change is answered done, and no second candidate is started.
+/// Runs on both databases: the poll and the change are the node's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_candidate_takes_over_while_the_poll_runs_and_the_change_is_not_replaced() {
+    let hub = Hub::new().await;
+    hub.deployer.number_specs();
+    let project = project("slow", "");
+    let space = hub.space("slow").await;
+    hub.deploy(space.id, &fastapi_files(&project, MAIN_PY))
+        .await;
+    hub.deployer.respec(space.id).await;
+    for _ in 0..20 {
+        hub.breathe().await;
+    }
+    let starts = hub.starts();
+    // The candidate needs many probes, so many polls pass before it is ready.
+    hub.fake.push_behaviour(Behaviour::ReadyAfterProbes(40));
+    let change = hub
+        .deployer
+        .set_secret(space.id, hub.user, "TOKEN", "t", false)
+        .await
+        .unwrap();
+    hub.until("the change to begin", || async {
+        hub.store.change(change.id).await.unwrap().unwrap().state == ChangeState::Applying
+    })
+    .await;
+    let mut polls_while_applying = 0;
+    for _ in 0..4000 {
+        let row = hub.store.change(change.id).await.unwrap().unwrap();
+        if row.state.is_terminal() {
+            break;
+        }
+        hub.clock.advance(Duration::from_secs(1));
+        hub.breathe().await;
+        hub.deployer.converge_once().await;
+        polls_while_applying += 1;
+    }
+    assert!(
+        polls_while_applying >= 3,
+        "the candidate outlasted the poll: {polls_while_applying}"
+    );
+    let ended = hub.deployer.wait_change(change.id).await.unwrap();
+    assert_eq!(
+        ended.state,
+        ChangeState::Succeeded,
+        "{:?}",
+        hub.deployer.change_error(&ended)
+    );
+    assert_ne!(ended.error_code, Some(ErrorCode::DeployCancelled));
+    assert_eq!(
+        hub.starts(),
+        starts + 1,
+        "one candidate, not asked for again by the poll"
+    );
+}
