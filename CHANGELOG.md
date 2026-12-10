@@ -8,6 +8,25 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### Order 042: fixes of the dashboard's browser side (DB-29 (6))
+
+- A dashboard token sent for renewal is never sent again, whatever became of
+  the answer: after any failure it is forgotten and the browser goes back
+  through the Hub once. A followed stream does the same. A token's life is
+  counted from the arrival of its answer on the page's own clock.
+- One trip through the Hub at a time; the guard against a loop is cleared by
+  the first call that works, not by the exchange. The secret kept for a trip
+  is in session storage for five minutes at most and is removed when the trip
+  ends or, if abandoned, on the next load.
+- A log is appended a text node per line and drawn once a frame; a screen that
+  waited while the person moved on no longer draws over the new one.
+- The build rule reads tokens, not substrings, and has a table of evasions.
+- Smaller: an address with invalid text is a "not found" screen; a body that
+  is not JSON fails the exchange; "Sign out at the Hub" links to the Hub's
+  front page; `http` links to local hosts only from a local page; the skip
+  link works; the words for `auth.fresh_signin_required` and
+  `auth.review_required`.
+
 ### Piece D3a4: the strong kind of review
 
 - A review has a strength. Reviews of access, addresses, integrations, the

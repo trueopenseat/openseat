@@ -43,16 +43,24 @@ Everything a publisher, an application, a user or an external service wrote
 commit messages, settings' values) reaches the page as **text only**
 (decision DB-20, design §6). Two barriers keep it so:
 
-1. **The build rule.** `crates/openseat-hub/tests/dashboard_build_rule.rs` reads
-   `dashboard/src/*.ts` and the served `app.js`, and fails on any call that
-   makes markup, an address, a style or an event handler from text:
-   `innerHTML` and its kin, `document.write`, `eval` and `new Function`,
-   timers, `.href =` and `.src =`, `.style`, handlers set by name, `window.open`,
-   `localStorage`, `document.cookie`, a worker, a socket, and more. It also
-   limits where a call may be made: only `dom.ts` makes elements and sets
-   attributes; only `api.ts` calls `fetch`; only `session.ts` moves the
-   browser or touches the session storage. The rule has tests of its own, and
-   `dom.ts`' lists of tags and attributes are fixed by it.
+1. **The build rule.**
+   `crates/openseat-hub/tests/dashboard_build_rule.rs` reads
+   `dashboard/src/*.ts` and the served `app.js`, cuts them into tokens (so that
+   spacing, line breaks and comments between the parts of a call change
+   nothing) and fails on: the bare words of the calls that make markup, code
+   or handlers (`eval`, `Function`, `Reflect`, `constructor`,
+   `setAttributeNS`, `defineProperty`, timers, `Worker`, sockets,
+   `localStorage`, and any word with `HTML` in it but the element types); the
+   forms `document.write`, `Object.assign`, `window.open`, `document.cookie`,
+   `.style`; the assignment of `.href`, `.src`, `.action`, `location` and a
+   handler by name; computed member access by a string, a template or a
+   concatenation (`x["in" + "ner"]`) outside `dom.ts`; and two literals joined
+   by `+` (a word cannot be built from parts). It also limits where a call may
+   be made: only `dom.ts` makes elements and sets attributes; only `api.ts`
+   calls `fetch`; only `session.ts` moves the browser or touches the session
+   storage. The rule has a table of evasions that each must be refused, and
+   the real sources must pass; `dom.ts`' lists of tags and attributes are fixed
+   by it. It needs no Node and no network.
 2. **The page's policy.** `require-trusted-types-for 'script'`,
    `script-src 'self'`, no inline script or style, `connect-src` the Hub
    alone (see `docs/security-review.md`). A browser test starts probes from the

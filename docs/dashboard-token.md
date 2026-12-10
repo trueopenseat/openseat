@@ -10,8 +10,10 @@ dashboard need none of it.
 
 ## Getting it
 
-1. The dashboard makes a random secret and keeps it in the memory of the
-   page. It sends the browser to the Hub:
+1. The dashboard makes a random secret and keeps it for the trip: in the
+   memory of the page and, since the page is left for the Hub's, in the tab's
+   **session storage**, with the `state`, for five minutes at most (see
+   below). It sends the browser to the Hub:
    `GET /auth/dashboard?challenge=<digest>&state=<text>`. The digest is the
    SHA-256 of the secret, in base64url without padding (43 characters). The
    `state` is the dashboard's own, up to 128 characters of letters, digits
@@ -29,11 +31,32 @@ dashboard need none of it.
    code up (whatever the outcome), and answers `{"token": "osd_...",
    "expires_at": ...}`.
 
-A code is useless without the secret, which never left the page. The call
+A code is useless without the secret, which never left the browser (only its
+digest went to the Hub). The call
 needs no cookie and takes none into account; with the dashboard on, a
 browser may make it only from the dashboard's origin.
 
 With the dashboard off, `/auth/dashboard` answers 404.
+
+### Why the secret is in session storage for a while
+
+The browser leaves the page for the Hub and comes back to a page that has lost
+its memory, so something must carry the secret and the `state` across the
+trip, and a reload of the Hub's sign-in page, or a slow sign-in with a second
+factor, must not break it. The tab's **session storage** does: it is not sent
+anywhere, not shared with other tabs, and gone when the tab closes. The record
+holds the time it was made. It is removed when the exchange reads it, when a
+call with the new token has worked, when the person signs out from the
+dashboard, and, if the trip was abandoned, when the page next loads and finds
+it older than five minutes. A record older than that is never used. The
+token itself is never stored; after a sign-in the session storage is empty
+(the browser test asserts it).
+
+A tab that is sent back by the Hub without a token that works makes at most
+three trips and then says so, so that a Hub that keeps sending it back cannot
+make a loop. The count of trips is kept in the session storage too, and is
+cleared only when the first authenticated call has worked, not when the
+exchange has. Calls the Hub refuses together start one trip, not one each.
 
 ## What the token is
 
@@ -42,9 +65,18 @@ With the dashboard off, `/auth/dashboard` answers 404.
 | Form | `dashboard`; the value begins with `osd_`. It is not in the list of a person's tokens, and no scope the person's role has comes with it. |
 | Bound to | The sign-in session the code was issued for. |
 | Lives | Ten minutes, and never past the end of its session. |
-| Renewal | `POST /api/v1/auth/dashboard-token/renew` with the current token as the bearer token gives a successor, which replaces it. Renewing is not activity of the session: a tab left open does not keep a session alive past its idle limit. |
+| Renewal | `POST /api/v1/auth/dashboard-token/renew` with the current token as the bearer token gives a successor, which replaces it. Renewing is not activity of the session: a tab left open does not keep a session alive past its idle limit. The dashboard renews a token once: it remembers which token it sent, and after any failure (a refusal, an answer lost on the way, an answer that is not a token) it forgets the token and goes back through the Hub, once, rather than send the same token again (a second renewal of one token is taken for a theft). Calls that come during a renewal wait for it. |
+| Its life | The dashboard counts it from the arrival of the answer, on the page's own clock, not against the browser's calendar: the answer's `expires_in` (seconds) if it has one, else `expires_at` less the time in the answer's `Date` header, else a fixed five minutes. It renews two minutes before the end. The Hub's `Date` header is not readable from the dashboard's origin unless the Hub exposes it (`Access-Control-Expose-Headers`), and the answer has no `expires_in` yet: both are owed to the Hub, and until then the dashboard renews on the fixed five minutes. |
 | Kept | By the dashboard, in the page's memory only. A reload goes through the exchange again, without the person noticing if they are still signed in. |
 | Never | Counts as a sign-in in person for the actions that need one; makes a token; changes a password; is accepted by an API extension (Posit Connect's routes). |
+
+### Signing out
+
+The dashboard cannot end the Hub's session itself: the Hub's sign-out is a
+form that posts to the Hub (`POST /auth/signout`), which the dashboard's policy
+does not allow it to send. It shows a link, **Sign out at the Hub**, to the
+Hub's front page, where the Hub's own Sign out button is; the token is
+forgotten when the link is followed, and ends with the session.
 
 ### When it ends
 

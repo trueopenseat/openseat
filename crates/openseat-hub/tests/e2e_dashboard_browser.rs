@@ -87,6 +87,9 @@ fn the_dashboard_signs_in_by_the_exchange_and_shows_a_space_with_foreign_text_as
         assert!(!text.contains("osd_"), "{key}: {text}");
     }
     assert_eq!(storage["local"], "{}");
+    // The secret and the state kept for the trip through the Hub are gone
+    // once the first call has worked: nothing is left in the session storage.
+    assert_eq!(storage["session"], "{}", "{storage}");
     assert_eq!(storage["cookie"], "");
 
     // The foreign text is text: no element made from it, no handler, no script
@@ -150,9 +153,9 @@ fn the_dashboard_signs_in_by_the_exchange_and_shows_a_space_with_foreign_text_as
             .contains("Nothing is deployed yet.")
     );
 
-    // The old token was renewed before the next call, and nothing at 320
-    // pixels runs off the page.
-    assert!(seen["renewals"].as_i64().unwrap() >= 1, "{seen}");
+    // The old token was renewed before the next call: exactly once for the one
+    // token, and nothing at 320 pixels runs off the page.
+    assert_eq!(seen["renewals_after_the_forced_one"], 1, "{seen}");
     assert!(seen["overflow_at_320"].as_i64().unwrap() <= 0, "{seen}");
 
     // Probes from the page itself: each is refused by the page's policy.
@@ -173,5 +176,52 @@ fn the_dashboard_signs_in_by_the_exchange_and_shows_a_space_with_foreign_text_as
             "{v:?}"
         );
     }
+    // Three calls that come while a renewal is under way wait for it, and the
+    // one token is renewed once.
+    let queued = &seen["queued"];
+    assert_eq!(
+        queued["statuses"],
+        json!(["fulfilled", "fulfilled", "fulfilled"]),
+        "{queued}"
+    );
+    assert_eq!(queued["renewals"], 1, "{queued}");
+    assert!(queued["ms"].as_f64().unwrap() >= 500.0, "{queued}");
+    // A renewal whose answer was lost is not sent again: one request, one
+    // trip through the Hub for the three calls that waited, a new token, and
+    // nothing left in the session storage.
+    let lost = &seen["lost"];
+    assert_eq!(lost["renewals"], 1, "{lost}");
+    assert_eq!(lost["trips"], 1, "{lost}");
+    assert_eq!(lost["has_token"], true, "{lost}");
+    assert_eq!(lost["session_storage"], "{}", "{lost}");
+    // A Hub that keeps refusing the token: three trips, then the page says so
+    // and leaves nothing in storage.
+    let looped = &seen["loop"];
+    assert_eq!(looped["trips"], 3, "{looped}");
+    assert_eq!(looped["again_button"], 1, "{looped}");
+    assert_eq!(looped["session_storage"], "{}", "{looped}");
+    // An address that is not valid text is no screen; the skip link keeps its
+    // target.
+    assert!(
+        seen["bad_route_text"]
+            .as_str()
+            .unwrap()
+            .contains("There is no such screen."),
+        "{seen}"
+    );
+    assert_eq!(seen["skip_href"], "#main", "{seen}");
+    // A log: one text node per line, the oldest dropped, drawn once a frame.
+    let log = &seen["log_view"];
+    assert_eq!(log["frames"], 1, "{log}");
+    assert_eq!(log["count"], 5, "{log}");
+    assert_eq!(
+        log["text"], "line 8\nline 9\nline 10\nline 11\nline 12\n",
+        "{log}"
+    );
+    assert_eq!(log["only_text_nodes"], true, "{log}");
+    assert_eq!(log["kept_nodes"], true, "{log}");
+    assert_eq!(log["last"], "line 13\n", "{log}");
+    assert_eq!(log["empty_at_start"], false, "{log}");
+    assert_eq!(log["empty_after"], true, "{log}");
     assert_eq!(seen["signed_out_url"], format!("{}/", hub.origin()));
 }
