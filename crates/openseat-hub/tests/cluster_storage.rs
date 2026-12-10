@@ -864,6 +864,9 @@ fn a_node_on_a_copy_of_the_data_directory_stays_joining_and_is_active_on_the_rea
         config.replace(&here, &format!("data_dir = \"{}\"", copy.display())),
     )
     .unwrap();
+    // On two hosts the copy would be at the same path; on one machine
+    // the layer says that the likeness is to take it as being there.
+    node.storage_layer(&[&format!("data_dir_as={}", data.display())]);
     node.launch();
     eventually(
         "the node to say that it was not seen",
