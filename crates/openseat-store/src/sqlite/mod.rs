@@ -22,6 +22,7 @@ mod placement;
 mod providers;
 mod rebuilds;
 mod remains;
+mod reviews;
 mod runs;
 mod safeguards;
 mod saml;
@@ -145,6 +146,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         24,
         include_str!("../../migrations/sqlite/0024_dashboard_token.sql"),
     ),
+    (25, include_str!("../../migrations/sqlite/0025_reviews.sql")),
 ];
 
 /// A store over one SQLite file.

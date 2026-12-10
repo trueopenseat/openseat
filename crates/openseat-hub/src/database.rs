@@ -2118,6 +2118,8 @@ mod tests {
             .await
             .unwrap();
         for undo in [
+            "DROP TABLE reviews",
+            "DELETE FROM schema_migrations WHERE number = 25",
             "DROP TABLE dashboard_tokens",
             "DROP TABLE dashboard_codes",
             "DELETE FROM schema_migrations WHERE number = 24",

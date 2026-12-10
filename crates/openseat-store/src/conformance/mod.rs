@@ -103,6 +103,7 @@ where
     boxed(crud::reserved_login_attempts, &open().await).await;
     boxed(crud::sessions, &open().await).await;
     boxed(crud::dashboard_tokens, &open().await).await;
+    boxed(crud::reviews, &open().await).await;
     boxed(crud::access_rules, &open().await).await;
     boxed(crud::secrets, &open().await).await;
     boxed(crud::bundles_and_deployments, &open().await).await;

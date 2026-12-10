@@ -29,6 +29,7 @@ pub mod meta;
 pub mod nodes;
 pub mod params;
 pub mod rebuilds;
+pub mod reviews;
 pub mod runs;
 pub mod schedules;
 pub mod secrets;
@@ -752,6 +753,8 @@ pub const ROUTES: &[Route] = &[
     auth::PASSWORD,
     auth::DASHBOARD_TOKEN,
     auth::DASHBOARD_RENEW,
+    reviews::CREATE,
+    reviews::GET,
     users::ME,
     spaces::LIST,
     spaces::CREATE,
@@ -906,7 +909,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 101);
+        assert_eq!(ROUTES.len(), 103);
     }
 
     #[test]

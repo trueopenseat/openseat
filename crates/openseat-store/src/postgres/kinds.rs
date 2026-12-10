@@ -7,7 +7,7 @@
 
 use super::{
     accounts, backends, dashboard, events, hub_socket, images, integrations, leases, members,
-    providers, rebuilds, remains, runs, saml, schedules, sessions, spaces,
+    providers, rebuilds, remains, reviews, runs, saml, schedules, sessions, spaces,
 };
 
 /// How a transaction keeps its decision at READ COMMITTED (§1, P8).
@@ -129,6 +129,11 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("issue_dashboard_token", Kind::R, Guard::None),
     ("end_dashboard_tokens", Kind::N, Guard::None),
     ("delete_expired_dashboard", Kind::R, Guard::None),
+    // reviews.rs
+    ("insert_review", Kind::R, Guard::None),
+    ("use_review", Kind::R, Guard::First(reviews::USE_REVIEW)),
+    ("finish_review", Kind::R, Guard::None),
+    ("delete_expired_reviews", Kind::R, Guard::None),
     // providers.rs
     (
         "record_provider",

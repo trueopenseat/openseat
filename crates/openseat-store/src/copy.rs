@@ -277,6 +277,27 @@ pub const TABLES: &[TableSpec] = &[
         ],
     },
     TableSpec {
+        name: "reviews",
+        key: &["id"],
+        columns: &[
+            col("id", Text, true),
+            col("created_at", Integer, false),
+            col("updated_at", Integer, false),
+            col("revision", Integer, false),
+            col("session_id", Text, true),
+            col("user_id", Text, false),
+            col("space_id", Text, false),
+            col("space_name", Text, false),
+            col("space_revision", Integer, false),
+            col("return_to", Text, false),
+            col("changes", Text, false),
+            col("from_addr", Text, false),
+            col("expires_at", Integer, false),
+            col("used_at", Integer, false),
+            col("outcome", Text, false),
+        ],
+    },
+    TableSpec {
         name: "deployments",
         key: &["id"],
         columns: &[

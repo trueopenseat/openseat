@@ -31,7 +31,7 @@ use crate::model::{
 use crate::model::{
     BelowMinimum, Claimed, Dropped, Entry, PlaceClaim, PlacementRow, RunningPlaces,
 };
-use crate::model::{DashboardBinding, DashboardCode, DashboardIssue};
+use crate::model::{DashboardBinding, DashboardCode, DashboardIssue, Review};
 #[cfg(feature = "postgres")]
 use crate::postgres::{HubLease, MembersRule, PgMemberHold, PgStore};
 use crate::repo::*;
@@ -1080,6 +1080,13 @@ forward! {
         fn dashboard_binding(token: TokenId) -> StoreResult<Option<DashboardBinding>>;
         fn end_dashboard_tokens(session: SessionId) -> StoreResult<u64>;
         fn delete_expired_dashboard(now: Millis) -> StoreResult<u64>;
+    }
+    ReviewRepo {
+        fn insert_review(review: &Review, max_waiting: i64, now: Millis) -> StoreResult<bool>;
+        fn review(id: &str) -> StoreResult<Option<Review>>;
+        fn use_review(id: &str, session: SessionId, now: Millis) -> StoreResult<Option<Review>>;
+        fn finish_review(id: &str, outcome: &str, now: Millis) -> StoreResult<()>;
+        fn delete_expired_reviews(before: Millis) -> StoreResult<u64>;
     }
     RemainsRepo {
         fn delete_space_leaving(id: SpaceId, revision: i64, remains: &[Remain], event: &Event) -> StoreResult<bool>;

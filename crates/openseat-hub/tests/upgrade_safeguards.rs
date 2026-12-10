@@ -12,6 +12,13 @@ mod types_dir;
 
 include!("common/safeguards_hub.rs");
 
+/// Undoes the twenty-fifth migration (D3a3): the table of reviews goes;
+/// then [`UNDO_24`].
+const UNDO_25: [&str; 2] = [
+    "DROP TABLE reviews",
+    "DELETE FROM schema_migrations WHERE number = 25",
+];
+
 /// Undoes the twenty-fourth migration (D3a2): the dashboard's tables go;
 /// then [`UNDO_23`].
 const UNDO_24: [&str; 3] = [
@@ -97,7 +104,9 @@ async fn at_migration_16(database: &Path) {
         .connect()
         .await
         .unwrap();
-    for sql in UNDO_24
+    for sql in UNDO_25
+        .into_iter()
+        .chain(UNDO_24)
         .into_iter()
         .chain(UNDO_23)
         .into_iter()

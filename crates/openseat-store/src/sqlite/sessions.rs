@@ -122,7 +122,12 @@ impl SqliteStore {
             let sql = sql.replace("{condition}", condition);
             execute(which.bind(sqlx::query(&sql)), &mut *tx).await?;
         }
-        for table in ["auth_codes", "content_sessions", "dashboard_codes"] {
+        for table in [
+            "auth_codes",
+            "content_sessions",
+            "dashboard_codes",
+            "reviews",
+        ] {
             let sql = format!(
                 "DELETE FROM {table}
                  WHERE session_id IN (SELECT id FROM sessions WHERE {condition})"

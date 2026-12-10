@@ -20,8 +20,9 @@ use crate::model::{
     DevicePoll, DeviceStart, DeviceStartLimit, EndWrites, EndedRun, Environment, EnvironmentState,
     Firing, ForeignBundle, Grant, Group, Identity, IdentityId, Integration, Lease, LoginAttempt,
     LoginReservation, LoginReservations, MailCount, Millis, OutboxRow, Output, Principal,
-    ProviderRecord, Run, SamlCaps, SamlFinish, SamlRequest, ScheduleRow, SealedTokens, Secret,
-    SecretChange, Session, Source, Space, SpaceHub, SpaceMail, StrayUnit, Token, User, Version,
+    ProviderRecord, Review, Run, SamlCaps, SamlFinish, SamlRequest, ScheduleRow, SealedTokens,
+    Secret, SecretChange, Session, Source, Space, SpaceHub, SpaceMail, StrayUnit, Token, User,
+    Version,
 };
 use crate::model::{Activated, GoneVariant, PurgedVariant, Remain};
 use crate::model::{Admitted, Ended, RunGate, TakeGate, Taken};
@@ -662,6 +663,42 @@ pub trait DashboardRepo: Send + Sync {
     fn delete_expired_dashboard(
         &self,
         now: Millis,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+}
+
+/// Reviews (design §5). Deleting a session deletes its reviews (see
+/// [`SessionRepo::delete_session`]).
+pub trait ReviewRepo: Send + Sync {
+    /// Stores the review, unless its session already has `max_waiting`
+    /// reviews that wait (unused and not expired at `now`). Returns whether
+    /// it was stored.
+    fn insert_review(
+        &self,
+        review: &Review,
+        max_waiting: i64,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    fn review(&self, id: &str) -> impl Future<Output = StoreResult<Option<Review>>> + Send;
+    /// Uses the review: marks it used at `now` if it exists, belongs to
+    /// `session`, is unused and has not expired, and returns it. Of several
+    /// callers exactly one gets it.
+    fn use_review(
+        &self,
+        id: &str,
+        session: SessionId,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Option<Review>>> + Send;
+    /// Records how a used review ended.
+    fn finish_review(
+        &self,
+        id: &str,
+        outcome: &str,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Deletes reviews that expired at or before `before`. Returns how many.
+    fn delete_expired_reviews(
+        &self,
+        before: Millis,
     ) -> impl Future<Output = StoreResult<u64>> + Send;
 }
 
@@ -2737,6 +2774,7 @@ pub trait Store:
     + TokenRepo
     + SessionRepo
     + DashboardRepo
+    + ReviewRepo
     + SpaceRepo
     + ForeignBundleRepo
     + AddressRepo
@@ -2768,6 +2806,7 @@ impl<T> Store for T where
         + TokenRepo
         + SessionRepo
         + DashboardRepo
+        + ReviewRepo
         + SpaceRepo
         + ForeignBundleRepo
         + AddressRepo

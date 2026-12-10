@@ -3502,3 +3502,108 @@ pub async fn dashboard_tokens<S: Store>(store: &S) {
         0
     );
 }
+
+/// Reviews (D3a3): at most so many wait for one session; a review is used
+/// once, by its own session, before it expires; it ends with its session.
+pub async fn reviews<S: Store>(store: &S) {
+    use crate::model::{Review, Session};
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let laptop = session(&ada, "r-laptop");
+    let phone = session(&ada, "r-phone");
+    store.insert_session(&laptop).await.unwrap();
+    store.insert_session(&phone).await.unwrap();
+    let space_id = SpaceId::new();
+    let review = |id: &str, of: &Session| Review {
+        id: id.to_owned(),
+        created_at: T0,
+        updated_at: T0,
+        revision: 1,
+        session_id: of.id,
+        user_id: ada.id,
+        space_id,
+        space_name: "report".to_owned(),
+        space_revision: 3,
+        return_to: "/spaces/report".to_owned(),
+        changes: "[]".to_owned(),
+        from_addr: "192.0.2.1".to_owned(),
+        expires_at: T0 + 300_000,
+        used_at: None,
+        outcome: None,
+    };
+
+    // Two wait at most; a third is not stored; another session has its own.
+    assert!(
+        store
+            .insert_review(&review("rv-1", &laptop), 2, T0)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .insert_review(&review("rv-2", &laptop), 2, T0)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .insert_review(&review("rv-3", &laptop), 2, T0)
+            .await
+            .unwrap()
+    );
+    assert!(store.review("rv-3").await.unwrap().is_none());
+    assert!(
+        store
+            .insert_review(&review("rv-4", &phone), 2, T0)
+            .await
+            .unwrap()
+    );
+    // One that expired, or was used, no longer counts as waiting.
+    let mut later = review("rv-5", &laptop);
+    later.expires_at = T0 + 600_000;
+    assert!(store.insert_review(&later, 2, T0 + 300_000).await.unwrap());
+
+    // Used once, by its own session only, and before it expires.
+    assert_eq!(
+        store.review("rv-1").await.unwrap(),
+        Some(review("rv-1", &laptop))
+    );
+    assert_eq!(
+        store.use_review("rv-1", phone.id, T0 + 1).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store.use_review("rv-0", laptop.id, T0 + 1).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .use_review("rv-2", laptop.id, T0 + 300_000)
+            .await
+            .unwrap(),
+        None
+    );
+    let used = store
+        .use_review("rv-1", laptop.id, T0 + 5)
+        .await
+        .unwrap()
+        .expect("an unused review is given out");
+    assert_eq!((used.used_at, used.revision), (Some(T0 + 5), 2));
+    assert_eq!(
+        store.use_review("rv-1", laptop.id, T0 + 6).await.unwrap(),
+        None
+    );
+    store.finish_review("rv-1", "done", T0 + 7).await.unwrap();
+    let done = store.review("rv-1").await.unwrap().unwrap();
+    assert_eq!((done.outcome.as_deref(), done.revision), (Some("done"), 3));
+
+    // Expired ones are deleted, and the others stay.
+    assert_eq!(store.delete_expired_reviews(T0 + 300_000).await.unwrap(), 3);
+    assert!(store.review("rv-2").await.unwrap().is_none());
+    assert!(store.review("rv-5").await.unwrap().is_some());
+
+    // A review ends with its session.
+    store.delete_session(phone.id).await.unwrap();
+    assert!(store.review("rv-4").await.unwrap().is_none());
+    assert!(store.review("rv-5").await.unwrap().is_some());
+}

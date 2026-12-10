@@ -721,6 +721,32 @@ pub enum DashboardIssue {
     NotCurrent,
 }
 
+/// A review (design §5): changes the dashboard's token may not make,
+/// prepared for the person of a session to read and agree to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Review {
+    pub id: String,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub session_id: SessionId,
+    pub user_id: UserId,
+    pub space_id: SpaceId,
+    pub space_name: String,
+    /// The revision the space had when the review was prepared.
+    pub space_revision: i64,
+    pub return_to: String,
+    /// The changes as JSON, with each secret's value sealed.
+    pub changes: String,
+    /// The address of the client that prepared it, as text.
+    pub from_addr: String,
+    pub expires_at: Millis,
+    pub used_at: Option<Millis>,
+    /// `done`, or the code of the error that ended the review; none while
+    /// it waits or is being made.
+    pub outcome: Option<String>,
+}
+
 /// Who an access rule names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Principal {

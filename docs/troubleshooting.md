@@ -170,6 +170,37 @@ back, and the session and its other tabs stay. An account whose provider
 cannot prove a fresh sign-in cannot use the administrators' pages of the
 dashboard. See [dashboard-token.md](dashboard-token.md).
 
+### `review.expired`
+
+HTTP 410. Fault: caller.
+
+A review waits five minutes for the person to read it and press the button,
+and those minutes have passed. Nothing was changed. Ask the dashboard to
+prepare the change again. See [reviews.md](reviews.md).
+
+### `review.used`
+
+HTTP 409. Fault: caller.
+
+The review was already agreed to once, and a review is used once. If the
+change did not take effect, read the review's outcome, and prepare a new one.
+See [reviews.md](reviews.md).
+
+### `review.object_changed`
+
+HTTP 409. Fault: caller.
+
+The space changed after the review was prepared (someone else changed it, or
+a deployment did), so the Hub made none of the review's changes. Look at the
+space as it is now, and prepare the change again. See [reviews.md](reviews.md).
+
+### `review.too_many`
+
+HTTP 429. Fault: caller.
+
+The session already has five reviews waiting. Agree to one, or wait for one
+to run out after five minutes. See [reviews.md](reviews.md).
+
 ### `auth.no_account`
 
 HTTP 403. Fault: caller.

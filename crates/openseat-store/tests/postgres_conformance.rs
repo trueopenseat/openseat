@@ -373,6 +373,7 @@ cases! {
     crud_reserved_login_attempts => conformance::crud::reserved_login_attempts,
     crud_sessions => conformance::crud::sessions,
     crud_dashboard_tokens => conformance::crud::dashboard_tokens,
+    crud_reviews => conformance::crud::reviews,
     crud_access_rules => conformance::crud::access_rules,
     crud_secrets => conformance::crud::secrets,
     crud_bundles_and_deployments => conformance::crud::bundles_and_deployments,
@@ -909,6 +910,17 @@ fn migration_22_is_sqlite_s_translated() {
 }
 
 #[test]
+fn migration_25_is_sqlite_s_translated() {
+    let sqlite = statements(include_str!("../migrations/sqlite/0025_reviews.sql"));
+    let postgres = statements(include_str!("../migrations/postgres/0025_reviews.sql"));
+    assert_eq!(sqlite.len(), 2, "{sqlite:#?}");
+    assert!(sqlite[0].ends_with(") STRICT"));
+    let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
+    assert_eq!(postgres, want);
+    assert!(postgres.iter().all(|s| !s.contains("STRICT")));
+}
+
+#[test]
 fn migration_24_is_sqlite_s_translated() {
     let sqlite = statements(include_str!(
         "../migrations/sqlite/0024_dashboard_token.sql"
@@ -960,7 +972,9 @@ fn migration_18_is_sqlite_s_translated() {
 /// dashboard's token first, then the tables of placement of 5.2c1, then the deadline column and the table of
 /// the spaces' rows, then the members' tables of 5.2a1, then the
 /// installation's id.
-const UNDO_20: &str = "DROP TABLE dashboard_tokens;
+const UNDO_20: &str = "DROP TABLE reviews;
+    DELETE FROM schema_migrations WHERE number = 25;
+    DROP TABLE dashboard_tokens;
     DROP TABLE dashboard_codes;
     DELETE FROM schema_migrations WHERE number = 24;
     DROP TABLE bound_instances;
@@ -978,7 +992,9 @@ const UNDO_20: &str = "DROP TABLE dashboard_tokens;
 /// Undoes migrations 24, 23, 22, 21, 20, 19 and 18 on Postgres, as `UNDO_20`,
 /// `UNDO_19` and `UNDO_18` of the SQLite tests do there: what the
 /// baseline at 17 had is left.
-const UNDO_18: &str = "DROP TABLE dashboard_tokens;
+const UNDO_18: &str = "DROP TABLE reviews;
+    DELETE FROM schema_migrations WHERE number = 25;
+    DROP TABLE dashboard_tokens;
     DROP TABLE dashboard_codes;
     DELETE FROM schema_migrations WHERE number = 24;
     DROP TABLE bound_instances;
@@ -1037,7 +1053,7 @@ async fn a_populated_database_at_17_takes_migration_18() {
             .fetch_all(&mut conn)
             .await
             .unwrap();
-    assert_eq!(applied, [17, 18, 19, 20, 21, 22, 23, 24]);
+    assert_eq!(applied, [17, 18, 19, 20, 21, 22, 23, 24, 25]);
     assert_eq!(
         store.space(space.id).await.unwrap().unwrap().name,
         space.name
@@ -1576,6 +1592,10 @@ const WRITE_METHODS: &[&str] = &[
     "issue_dashboard_token",
     "end_dashboard_tokens",
     "delete_expired_dashboard",
+    "insert_review",
+    "use_review",
+    "finish_review",
+    "delete_expired_reviews",
     "record_provider",
     "insert_device_code",
     "start_device_code",
@@ -1875,6 +1895,38 @@ async fn call(store: &PgStore, method: &str) {
         }
         "end_dashboard_tokens" => ignore(store.end_dashboard_tokens(s.id).await.unwrap()),
         "delete_expired_dashboard" => ignore(store.delete_expired_dashboard(NOW).await.unwrap()),
+        "insert_review" => ignore(
+            store
+                .insert_review(
+                    &openseat_store::model::Review {
+                        id: random_hex(),
+                        created_at: NOW,
+                        updated_at: NOW,
+                        revision: 1,
+                        session_id: s.id,
+                        user_id: owner.id,
+                        space_id: openseat_types::id::SpaceId::new(),
+                        space_name: "x".to_owned(),
+                        space_revision: 1,
+                        return_to: "/".to_owned(),
+                        changes: "[]".to_owned(),
+                        from_addr: "192.0.2.1".to_owned(),
+                        expires_at: NOW + 1,
+                        used_at: None,
+                        outcome: None,
+                    },
+                    5,
+                    NOW,
+                )
+                .await
+                .unwrap(),
+        ),
+        "use_review" => ignore(store.use_review(&random_hex(), s.id, NOW).await.unwrap()),
+        "finish_review" => store
+            .finish_review(&random_hex(), "done", NOW)
+            .await
+            .unwrap(),
+        "delete_expired_reviews" => ignore(store.delete_expired_reviews(NOW).await.unwrap()),
         "record_provider" => ignore(
             store
                 .record_provider(&random_hex(), "https://issuer.example", NOW)

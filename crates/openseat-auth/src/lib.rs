@@ -20,6 +20,7 @@ pub mod pam;
 pub mod proof;
 pub mod provider;
 pub mod recipients;
+pub mod review;
 pub mod saml;
 pub mod saml_flow;
 pub mod session;
@@ -623,6 +624,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let store = &self.inner.store;
         store.delete_expired_auth_codes(now).await.map_err(db)?;
         store.delete_expired_dashboard(now).await.map_err(db)?;
+        store
+            .delete_expired_reviews(now - review::KEPT_AFTER_MS)
+            .await
+            .map_err(db)?;
         store
             .delete_expired_content_sessions(now)
             .await
