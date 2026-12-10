@@ -252,7 +252,12 @@ pub async fn change(
     }
 }
 
-pub async fn sign_out(State(app): State<Arc<App>>, ctx: Ctx, headers: HeaderMap) -> Response {
+pub async fn sign_out(
+    State(app): State<Arc<App>>,
+    ctx: Ctx,
+    headers: HeaderMap,
+    Query(query): Query<PageQuery>,
+) -> Response {
     let mut known = None;
     if let Some(value) = session_cookie(&app, &headers, ctx.https)
         && let Ok(principal) = app.auth.authenticate_session(value, Some(ctx.client)).await
@@ -268,7 +273,15 @@ pub async fn sign_out(State(app): State<Arc<App>>, ctx: Ctx, headers: HeaderMap)
                 .ok();
         }
     }
-    let mut response = redirect(StatusCode::SEE_OTHER, SIGNIN_PATH);
+    // `?return=` brings the person back to a page after signing in again.
+    let to = match query.return_to.as_deref() {
+        Some(path) => format!(
+            "{SIGNIN_PATH}?return={}",
+            encode_segment(&safe_return(path))
+        ),
+        None => SIGNIN_PATH.to_owned(),
+    };
+    let mut response = redirect(StatusCode::SEE_OTHER, &to);
     if let Some(cookie) = app
         .auth
         .cookies()

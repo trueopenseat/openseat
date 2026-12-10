@@ -660,7 +660,8 @@ fn the_account_page_makes_a_token_after_a_recent_sign_in_and_revokes_it() {
         "{}",
         page.text()
     );
-    // Signed in 10 minutes ago: the form makes the token, shown once.
+    // Signed in 10 minutes ago: the form asks for the password, and then
+    // makes the token, shown once.
     w.advance(10 * MINUTE);
     let form = browse(
         &w,
@@ -675,9 +676,14 @@ fn the_account_page_makes_a_token_after_a_recent_sign_in_and_revokes_it() {
         &mut jar,
         "POST",
         "/auth/account/connect-tokens",
-        Some("label=laptop&expires=30&space="),
+        Some(&format!(
+            "label=laptop&expires=30&space=&password={}",
+            PASSWORD.replace(' ', "+")
+        )),
     );
     assert_eq!(made.status, 201, "{}", made.text());
+    // The page with the token in it is never kept by a cache.
+    assert_eq!(made.header("cache-control"), Some("no-store"));
     let text = made.text();
     let value = text
         .split("<code class=\"value\">")
@@ -705,34 +711,42 @@ fn the_account_page_makes_a_token_after_a_recent_sign_in_and_revokes_it() {
         Some(b"label=forged&expires=30&space="),
     );
     assert_eq!(forged.status, 403, "{}", forged.text());
-    // Signed in 20 minutes ago: the sign-in again, then back to the form,
-    // which makes it.
+    // No password typed: no token, and the form comes back with its reason.
     w.advance(10 * MINUTE);
-    let back = browse(
-        &w,
-        &mut jar,
-        "GET",
-        "/auth/account/connect-tokens/new",
-        None,
-    );
-    assert_eq!(back.status, 303);
-    let to = back.header("location").unwrap().to_owned();
-    assert!(to.starts_with("/auth/signin?return="), "{to}");
-    let posted = browse(
+    let without = browse(
         &w,
         &mut jar,
         "POST",
         "/auth/account/connect-tokens",
         Some("label=late&expires=90&space=demo"),
     );
-    assert_eq!(posted.status, 303, "{}", posted.text());
-    sign_in_again(&w, &mut jar, "/auth/account/connect-tokens/new");
+    assert_eq!(without.status, 401, "{}", without.text());
+    assert!(
+        without.text().contains("name=\"password\""),
+        "{}",
+        without.text()
+    );
+    // A wrong password makes none either.
+    let wrong = browse(
+        &w,
+        &mut jar,
+        "POST",
+        "/auth/account/connect-tokens",
+        Some("label=late&expires=90&space=demo&password=not+it"),
+    );
+    assert_eq!(wrong.status, 401, "{}", wrong.text());
+    // Neither made a token with that label.
+    let listed = w.api("GET", "/api/v1/tokens", &w.pat, "").text();
+    assert!(!listed.contains("\"late\""), "{listed}");
     let made = browse(
         &w,
         &mut jar,
         "POST",
         "/auth/account/connect-tokens",
-        Some("label=late&expires=90&space=demo"),
+        Some(&format!(
+            "label=late&expires=90&space=demo&password={}",
+            PASSWORD.replace(' ', "+")
+        )),
     );
     assert_eq!(made.status, 201, "{}", made.text());
     // A session still does not pass the API's check of a recent sign-in.
