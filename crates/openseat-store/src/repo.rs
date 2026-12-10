@@ -1562,12 +1562,16 @@ pub trait RunRepo: Send + Sync {
     /// this: the janitor reads the flag as proof that the run was
     /// stopped, so it is never written before the arming. It changes
     /// nothing else of the row, its revision included: the task that
-    /// carries the run goes on writing it. Returns whether the flag is
-    /// set: `false` when the row is not `running` under `node`.
+    /// carries the run goes on writing it. `has` is `false` for a run
+    /// whose backend can no longer arm a deadline, so that the row does
+    /// not claim a timer that the next one cannot keep (C151). Returns
+    /// whether the row was written: `false` when it is not `running`
+    /// under `node`.
     fn set_run_deadline(
         &self,
         run: RunId,
         node: &NodeId,
+        has: bool,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
 
     /// Moves a run from the member `from` to the member `to`, on the

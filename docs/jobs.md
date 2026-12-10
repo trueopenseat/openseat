@@ -451,8 +451,8 @@ A run ends in one of these ways, and its record says which.
     off from the database moves nothing, and the host stops the run at
     its deadline, not the Hub: on `systemd` a timer of the helper stops
     the unit, on `podman` the run's supervisor reads a file the Hub
-    writes. A run that ignores the stop signal is killed 10 seconds
-    later. The run's result says `deadline`, and its record says `lost`
+    writes. A run that ignores the stop signal is killed later: 10
+    seconds after on `systemd`, 5 seconds after on `podman`. The run's result says `deadline`, and its record says `lost`
     with the detail `deadline`; **such a run is started again by
     `retries`**, because it is known to be stopped.
 *   **No deadline.** A run that has none (the `process` backend, a
@@ -462,10 +462,19 @@ A run ends in one of these ways, and its record says which.
     SQLite the one Hub records the end of the run when it is back, and
     the run's unit has no timer.
 
-A build that writes a cache has a deadline like any other run. A run is
-recorded as having a deadline only once the backend has answered that
-the first one is armed: a Hub that dies before that leaves a run that is
-not started again, never one that runs twice.
+The Hub arms deadlines for runs only. A build or an instance has none
+from the Hub, although the helper would arm one for the unit of a build
+or an instance if it were asked. A run is recorded as having a deadline
+only once the backend has answered that a timer or a file holds it: an
+answer that the unit or the run's directory is not there (not started
+yet, or over) records nothing. A Hub that dies before the first answer
+leaves a run that is recorded as having none, which is not started again
+by itself. A run whose backend can no longer arm one, for instance
+after the helper was replaced by an older one, is recorded as having none
+again at the next round. A run with no timer or file that the Hub knows
+of is never retried; a timer that the helper armed and the Hub did not
+hear of leaves a run that is stopped and not retried, which is the safe
+side.
 
 ### Directories of runs that are left behind
 

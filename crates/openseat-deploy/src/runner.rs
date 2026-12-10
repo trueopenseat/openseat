@@ -3724,17 +3724,23 @@ impl<S: Store + 'static> Deployer<S> {
             run_id: run.id,
             instance_id,
         };
-        if let Err(error) = inner
+        match inner
             .backends
             .move_run_deadline(name, &target, deadline, source.grace)
             .await
         {
-            tracing::warn!(
-                run = %run.id,
-                "the first deadline of the run could not be set; the next round sets it: {}",
-                error.message
-            );
-            return;
+            Ok(openseat_exec::backend::DeadlineSet::Armed) => {}
+            // The unit is not going: nothing is armed, and the row must
+            // not say that it is (C151(1)). The next round tries again.
+            Ok(openseat_exec::backend::DeadlineSet::NotGoing) => return,
+            Err(error) => {
+                tracing::warn!(
+                    run = %run.id,
+                    "the first deadline of the run could not be set; the next round sets it: {}",
+                    error.message
+                );
+                return;
+            }
         }
         self.record_deadline_of(run.id, &run.node_id).await;
     }
@@ -3744,7 +3750,7 @@ impl<S: Store + 'static> Deployer<S> {
     /// at its next round.
     pub(crate) async fn record_deadline_of(&self, run: RunId, node: &str) {
         let holder = NodeId(node.to_owned());
-        if let Err(error) = self.inner.store.set_run_deadline(run, &holder).await {
+        if let Err(error) = self.inner.store.set_run_deadline(run, &holder, true).await {
             tracing::warn!(
                 run = %run,
                 "the run's deadline was armed but could not be recorded; the next round tries \

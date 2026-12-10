@@ -2018,7 +2018,8 @@ impl Backend for FakeBackend {
         run: &RunRef,
         deadline: Duration,
         grace: Duration,
-    ) -> Result<()> {
+    ) -> Result<crate::backend::DeadlineSet> {
+        use crate::backend::DeadlineSet;
         self.lock().calls.push(Call::MoveDeadline {
             run: run.run_id,
             deadline,
@@ -2027,10 +2028,21 @@ impl Backend for FakeBackend {
         while self.lock().held_deadlines {
             tokio::task::yield_now().await;
         }
-        match self.lock().failing_deadlines.clone() {
-            Some(error) => Err(error),
-            None => Ok(()),
+        if let Some(error) = self.lock().failing_deadlines.clone() {
+            return Err(error);
         }
+        // As a real backend: a run that is not started yet, or is over,
+        // has nothing to hold a deadline (C151(1)).
+        let going = self
+            .lock()
+            .runs
+            .get(&run.run_id)
+            .is_some_and(|held| held.status == RunStatus::Running);
+        Ok(if going {
+            DeadlineSet::Armed
+        } else {
+            DeadlineSet::NotGoing
+        })
     }
 
     async fn stop_run(&self, run: &RunRef, _grace: Duration) -> Result<()> {

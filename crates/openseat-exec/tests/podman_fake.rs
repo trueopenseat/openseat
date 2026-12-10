@@ -7141,10 +7141,11 @@ async fn the_moving_deadline_of_a_run_is_a_file_beside_its_socket_which_the_run_
     let file = place.trees.run_h.join(id.as_str()).join("deadline");
     assert!(!file.exists(), "no deadline is there before one is given");
     let grace = Duration::from_secs(120);
-    backend
+    let armed = backend
         .move_run_deadline(&run, Duration::from_secs(4242), grace)
         .await
         .unwrap();
+    assert_eq!(armed, openseat_exec::backend::DeadlineSet::Armed);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "boottime 4242\n");
     assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o7777, 0o644);
     // The next arming puts the new line in place and leaves no other file.
@@ -7179,10 +7180,15 @@ async fn the_moving_deadline_of_a_run_is_a_file_beside_its_socket_which_the_run_
     let _ = ended_status(&backend, &run).await;
     backend.remove_run(&run).await.unwrap();
     assert!(!place.trees.run_h.join(id.as_str()).exists());
-    backend
+    let answer = backend
         .move_run_deadline(&run, Duration::from_secs(6000), grace)
         .await
         .unwrap();
+    assert_eq!(
+        answer,
+        openseat_exec::backend::DeadlineSet::NotGoing,
+        "a run with no directory has nothing to read a deadline"
+    );
     assert!(!place.trees.run_h.join(id.as_str()).exists());
 }
 

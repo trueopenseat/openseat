@@ -677,6 +677,11 @@ records that member's runs as `lost`.
 These parts of stage 5.2 are not built yet:
 
 *   several nodes serving one database at one time;
+*   tests of the deadline of runs on several nodes on a real backend
+    (`systemd` or `podman`): the cluster's test harness runs nodes on the
+    `process` backend only, so a run stopped at its deadline and started
+    again on another node is tested on one node with the host's units,
+    and the whole line is not;
 *   a deadline on backends that cannot arm one: the `process` kind, and
     a helper older than this release. A run of such a backend on a node
     that stays away is recorded `lost` with `may_still_run` and left for

@@ -101,19 +101,35 @@ pub(crate) fn write_moving_deadline(
     deadline: std::time::Duration,
 ) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let temporary = dir.join(format!("{DEADLINE_FILE}.tmp"));
-    // Only the Hub's user can make a file here. One left by a Hub that
-    // stopped half-way is replaced; an exclusive create never follows a link.
-    let _ = std::fs::remove_file(&temporary);
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    // A name of its own for each write, so that two writers never share a
+    // file. Only the Hub's user can make a file here; an exclusive create
+    // never follows a link.
+    let temporary = dir.join(format!(
+        "{DEADLINE_FILE}.tmp.{}.{}",
+        std::process::id(),
+        WRITES.fetch_add(1, Ordering::Relaxed)
+    ));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o644)
         .open(&temporary)?;
-    file.write_all(format!("boottime {}\n", deadline.as_secs()).as_bytes())?;
-    drop(file);
-    std::fs::rename(&temporary, dir.join(DEADLINE_FILE))
+    let written = (|| {
+        // The mode is set after the create: the create's is cut by the
+        // Hub's file mask, which the packaged unit sets to 077, and the
+        // run's user must be able to read the file (C151(2)).
+        file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        file.write_all(format!("boottime {}\n", deadline.as_secs()).as_bytes())?;
+        drop(file);
+        std::fs::rename(&temporary, dir.join(DEADLINE_FILE))
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
 }
 
 /// The label of a run's container that holds its run id.
@@ -2349,6 +2365,70 @@ const SHIM_GRACE: Duration = Duration::from_secs(5);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [C151(2)] The packaged unit sets the Hub's file mask to 077. The
+    /// file the run's user reads is still made with mode 0644. The mask is
+    /// set in a child process, so that it does not reach other tests.
+    #[test]
+    fn the_deadline_file_is_readable_by_the_run_whatever_the_hub_s_file_mask() {
+        use std::os::unix::fs::PermissionsExt;
+        const NAME: &str = "podman::kind::runs::tests::the_deadline_file_is_readable_by_the_run_whatever_the_hub_s_file_mask";
+        if let Ok(dir) = std::env::var("OPENSEAT_TEST_MASK_DIR") {
+            rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+            let dir = Path::new(&dir);
+            write_moving_deadline(dir, std::time::Duration::from_secs(77)).unwrap();
+            let file = dir.join(DEADLINE_FILE);
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o644, "the mode of the file under a mask of 077");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "boottime 77\n");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env("OPENSEAT_TEST_MASK_DIR", dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            ran.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&ran.stdout),
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&ran.stdout).contains("1 passed"),
+            "the child ran the test"
+        );
+        assert!(dir.path().join(DEADLINE_FILE).exists());
+    }
+
+    /// [C151, L-a] Writers do not share a temporary file: many at once
+    /// leave one complete file and nothing else.
+    #[test]
+    fn writers_of_the_deadline_file_at_once_leave_one_file_and_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            for n in 0..8u64 {
+                let path = dir.path();
+                scope.spawn(move || {
+                    for k in 0..50u64 {
+                        write_moving_deadline(path, std::time::Duration::from_secs(n * 100 + k))
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![DEADLINE_FILE.to_owned()]);
+        let text = std::fs::read_to_string(dir.path().join(DEADLINE_FILE)).unwrap();
+        assert!(
+            text.starts_with("boottime ") && text.ends_with('\n'),
+            "{text:?}"
+        );
+    }
 
     #[test]
     fn podmans_times_are_read() {

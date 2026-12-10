@@ -348,7 +348,7 @@ impl Backend for Scripted {
         run: &RunRef,
         deadline: Duration,
         grace: Duration,
-    ) -> Result<()> {
+    ) -> Result<openseat_exec::backend::DeadlineSet> {
         Backend::move_run_deadline(&self.fake, run, deadline, grace).await
     }
     async fn finish_run(&self, run: &RunRef, keep_output: bool) -> Result<RunFinished> {

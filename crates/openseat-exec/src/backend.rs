@@ -1106,6 +1106,19 @@ pub struct HubSocketPlace {
     pub peer_uid: u32,
 }
 
+/// The answer to `move_run_deadline` (C151(1)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeadlineSet {
+    /// A timer or a file now holds the deadline: the host stops the run
+    /// at it.
+    Armed,
+    /// There is nothing to hold a deadline: the unit or the run's
+    /// directory is not there yet, or is gone, or the kind has no moving
+    /// deadline. Nothing was armed, and a run must not be recorded as
+    /// having a deadline for this answer.
+    NotGoing,
+}
+
 /// The execution backend of the core specification, section 8.
 ///
 /// Every method that names an instance the backend does not know fails with
@@ -1387,15 +1400,19 @@ pub trait Backend: Send + Sync + 'static {
     /// from boot (C91). `grace` is `cluster.run_grace`. Kinds with no
     /// moving deadline do nothing. Only runs have one for now: the design
     /// sketch names a call for any target, and builds and instances take
-    /// it up when they need it.
+    /// it up when they need it. The answer says whether a timer is armed
+    /// for the run: only [`DeadlineSet::Armed`] is proof that the host
+    /// will stop it (C151(1)). A unit or a run directory that is not
+    /// there, yet or any more, is [`DeadlineSet::NotGoing`], and so is a
+    /// kind that has no moving deadline.
     fn move_run_deadline(
         &self,
         run: &RunRef,
         deadline: Duration,
         grace: Duration,
-    ) -> impl Future<Output = Result<()>> + Send {
+    ) -> impl Future<Output = Result<DeadlineSet>> + Send {
         let _ = (run, deadline, grace);
-        async { Ok(()) }
+        async { Ok(DeadlineSet::NotGoing) }
     }
 }
 
@@ -1470,7 +1487,7 @@ pub trait DynBackend: Send + Sync + 'static {
         run: &'a RunRef,
         deadline: Duration,
         grace: Duration,
-    ) -> BoxFuture<'a, Result<()>>;
+    ) -> BoxFuture<'a, Result<DeadlineSet>>;
 }
 
 impl<T: Backend> DynBackend for T {
@@ -1614,7 +1631,7 @@ impl<T: Backend> DynBackend for T {
         run: &'a RunRef,
         deadline: Duration,
         grace: Duration,
-    ) -> BoxFuture<'a, Result<()>> {
+    ) -> BoxFuture<'a, Result<DeadlineSet>> {
         Box::pin(Backend::move_run_deadline(self, run, deadline, grace))
     }
 }

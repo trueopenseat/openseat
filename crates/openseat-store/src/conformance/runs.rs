@@ -1321,7 +1321,7 @@ pub async fn a_run_s_deadline_is_recorded_by_its_holder_only<S: Store>(store: &S
     // Another member does not record it.
     assert!(
         !store
-            .set_run_deadline(stored.id, &node("node-2"))
+            .set_run_deadline(stored.id, &node("node-2"), true)
             .await
             .unwrap()
     );
@@ -1329,7 +1329,7 @@ pub async fn a_run_s_deadline_is_recorded_by_its_holder_only<S: Store>(store: &S
     // The holder does, and nothing but the flag changes.
     assert!(
         store
-            .set_run_deadline(stored.id, &node("node-1"))
+            .set_run_deadline(stored.id, &node("node-1"), true)
             .await
             .unwrap()
     );
@@ -1345,11 +1345,33 @@ pub async fn a_run_s_deadline_is_recorded_by_its_holder_only<S: Store>(store: &S
     // Again: the same answer, the same row.
     assert!(
         store
-            .set_run_deadline(stored.id, &node("node-1"))
+            .set_run_deadline(stored.id, &node("node-1"), true)
             .await
             .unwrap()
     );
     assert_eq!(store.run(stored.id).await.unwrap().unwrap(), after);
+    // A holder whose backend can no longer arm takes it back; another
+    // member cannot.
+    assert!(
+        !store
+            .set_run_deadline(stored.id, &node("node-2"), false)
+            .await
+            .unwrap()
+    );
+    assert!(store.run(stored.id).await.unwrap().unwrap().has_deadline);
+    assert!(
+        store
+            .set_run_deadline(stored.id, &node("node-1"), false)
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.run(stored.id).await.unwrap().unwrap(), stored);
+    assert!(
+        store
+            .set_run_deadline(stored.id, &node("node-1"), true)
+            .await
+            .unwrap()
+    );
     // The run's task writes it by the revision it knows, and keeps the flag.
     let mut ended = stored.clone();
     ended.state = RunState::Succeeded;
@@ -1362,13 +1384,13 @@ pub async fn a_run_s_deadline_is_recorded_by_its_holder_only<S: Store>(store: &S
     // A run that is over, or one that is not there, has none recorded.
     assert!(
         !store
-            .set_run_deadline(stored.id, &node("node-1"))
+            .set_run_deadline(stored.id, &node("node-1"), true)
             .await
             .unwrap()
     );
     assert!(
         !store
-            .set_run_deadline(RunId::new(), &node("node-1"))
+            .set_run_deadline(RunId::new(), &node("node-1"), true)
             .await
             .unwrap()
     );

@@ -777,20 +777,22 @@ impl Backend for SystemdBackend {
         run: &RunRef,
         deadline: Duration,
         grace: Duration,
-    ) -> impl Future<Output = Result<()>> + Send {
+    ) -> impl Future<Output = Result<crate::backend::DeadlineSet>> + Send {
+        use crate::backend::DeadlineSet;
         let unit = run_unit(&run.instance_id);
         let client = Arc::clone(&self.client);
         let deadline_ms = u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX);
         let can_arm = &self.can_arm;
         async move {
             match client.set_deadline(unit, deadline_ms, grace).await {
-                Ok(_) => Ok(()),
-                // The unit is not going any more: it ended, or the host
-                // was restarted. It needs no deadline.
+                Ok(_) => Ok(DeadlineSet::Armed),
+                // The unit is not going: it is not started yet, it ended,
+                // or the host was restarted. Nothing was armed, and the
+                // caller must not take this for success (C151(1)).
                 Err(HelperError::Refused {
                     code: HelperErrorCode::NotFound,
                     ..
-                }) => Ok(()),
+                }) => Ok(DeadlineSet::NotGoing),
                 Err(error) => {
                     // A helper of the release before does not arm; from
                     // now on the backend says so.
@@ -1996,8 +1998,9 @@ mod tests {
         .await;
         assert!(answer.is_err());
         assert!(!behind.capabilities().moving_deadline);
-        // A unit that is not going any more needs no deadline: not an error.
-        Backend::move_run_deadline(
+        // A unit that is not going is not an error, and is not an arming:
+        // the answer says so (C151(1)).
+        let not_going = Backend::move_run_deadline(
             &backend,
             &run,
             Duration::from_secs(5),
@@ -2005,6 +2008,7 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(not_going, crate::backend::DeadlineSet::NotGoing);
         assert!(backend.capabilities().moving_deadline);
     }
 

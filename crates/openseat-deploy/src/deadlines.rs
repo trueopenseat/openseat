@@ -9,6 +9,8 @@
 
 use crate::Deployer;
 use openseat_exec::RunRef;
+use openseat_exec::backend::DeadlineSet;
+use openseat_store::model::NodeId;
 use openseat_store::model::Run;
 use openseat_store::repo::Store;
 use openseat_types::api::runs::RunState;
@@ -138,6 +140,25 @@ impl<S: Store> Deployer<S> {
         // said that it can, is given none: the run has none, and its row
         // says so (C141(1)).
         if !self.inner.backends.moves_deadline(&backend) {
+            // A run that was recorded as having a deadline, on a backend
+            // that can no longer arm one (a helper that was replaced by an
+            // older one), has none that will be kept: say so, so that the
+            // janitor does not take it for stopped (C151).
+            if run.has_deadline {
+                match self
+                    .inner
+                    .store
+                    .set_run_deadline(run.id, &NodeId(me.to_owned()), false)
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(error) => tracing::warn!(
+                        run = %run.id,
+                        "the run's deadline could not be taken back after its backend lost \
+                         the power to arm one: {error}"
+                    ),
+                }
+            }
             return Ok(None);
         }
         Ok(Some(HeldRun {
@@ -179,7 +200,7 @@ impl<S: Store> Deployer<S> {
                     .move_run_deadline(&name, &target, deadline, grace)
                     .await
                 {
-                    Ok(()) => {
+                    Ok(DeadlineSet::Armed) => {
                         // The first timer that was armed for the run is
                         // the moment its row may say that it has a
                         // deadline (C141(1)).
@@ -188,6 +209,10 @@ impl<S: Store> Deployer<S> {
                         }
                         Ok(())
                     }
+                    // Not started yet, or over: nothing holds a deadline,
+                    // so nothing is recorded (C151(1)). The next round
+                    // asks again.
+                    Ok(DeadlineSet::NotGoing) => Ok(()),
                     Err(error) => {
                         // Said each round, so that a node whose deadlines
                         // are refused is not silent (L2 of the review).

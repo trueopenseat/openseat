@@ -255,10 +255,15 @@ for every unit, for a transient timer bound to the run's unit; systemd
 starts the timer's program, `openseat-helper deadline <unit> <result>`,
 in a unit of its own as root, makes the mark beside the result and stops
 the unit. The path of that program is the helper's own, which must stay
-under `/usr` as for every unit. Nothing new is written or opened that the
-unit's file systems did not already allow. A host that cannot start the
-timer's program does not give a deadline, and the Hub then records runs
-without one.
+under `/usr` as for every unit. The timer's program runs in a transient
+unit that systemd makes, as root and without the settings of
+`openseat-helper.service`: the capability bound and the file system
+settings of the helper's own unit do not bound it. What it does is small
+and fixed: it makes one file by exclusive create beside the run's result
+and stops one unit. It takes the unit and the directory from its
+arguments, which only the helper writes. When the helper cannot arm the
+timer it answers with an error, the Hub records no deadline for the run,
+and a run without one is not started again by itself.
 
 ## Known limits
 

@@ -612,9 +612,9 @@ impl Backends {
         run: &RunRef,
         deadline: Duration,
         grace: Duration,
-    ) -> Result<()> {
+    ) -> Result<crate::backend::DeadlineSet> {
         let Some(named) = self.get(name) else {
-            return Ok(());
+            return Ok(crate::backend::DeadlineSet::NotGoing);
         };
         named.backend.move_run_deadline(run, deadline, grace).await
     }

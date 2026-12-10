@@ -356,7 +356,7 @@ impl DynBackend for SocketBackend {
         run: &'a RunRef,
         deadline: Duration,
         grace: Duration,
-    ) -> BoxFuture<'a, Result<()>> {
+    ) -> BoxFuture<'a, Result<openseat_exec::backend::DeadlineSet>> {
         self.inner.move_run_deadline(run, deadline, grace)
     }
 }

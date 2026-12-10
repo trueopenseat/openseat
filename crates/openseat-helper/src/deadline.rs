@@ -157,17 +157,26 @@ pub trait TimerHost: Send + Sync {
     fn generation(&self, service: &str) -> u64;
     /// Starts the timer and returns once it is active.
     fn start_timer(&self, plan: &TimerPlan) -> Result<(), String>;
-    /// Stops every earlier timer of `service`, leaving `keep`.
+    /// Stops every timer of `service` that is older than `keep` (its
+    /// generation is lower), leaving `keep` and any newer one.
     fn stop_earlier(&self, service: &str, keep: &str) -> Result<(), String>;
 }
 
 /// Arms the deadline. This is the one function the trial of C91 changes.
+///
+/// One deadline is armed at a time: the helper serves each connection on
+/// a thread of its own, and two armings of a unit that overlapped could
+/// each stop the other's timer and leave none (C151(3)).
 pub fn arm_deadline(
     host: &dyn TimerHost,
     service: &str,
     left: Duration,
     program: Vec<String>,
 ) -> Result<(), String> {
+    static ARMING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // A panic in an earlier arming leaves nothing half-done that the next
+    // one cannot see, so a poisoned lock is taken as it is.
+    let _one_at_a_time = ARMING.lock().unwrap_or_else(|e| e.into_inner());
     let plan = timer_plan(
         service,
         host.timer_now(),
@@ -238,7 +247,7 @@ impl TimerHost for SystemdTimers {
             let Some(name) = line.split_whitespace().next() else {
                 continue;
             };
-            if name == keep || !name.starts_with(&prefix) {
+            if !is_older_timer(&prefix, name, keep) {
                 continue;
             }
             let stopped = Command::new("systemctl")
@@ -250,6 +259,23 @@ impl TimerHost for SystemdTimers {
             }
         }
         Ok(())
+    }
+}
+
+/// Whether `name` is a timer of the service whose names start with
+/// `prefix`, with a generation lower than that of `keep`. A name whose
+/// generation cannot be read is left alone: it is not one this code made.
+pub fn is_older_timer(prefix: &str, name: &str, keep: &str) -> bool {
+    let generation = |timer: &str| -> Option<u64> {
+        timer
+            .strip_prefix(prefix)?
+            .strip_suffix(".timer")?
+            .parse()
+            .ok()
+    };
+    match (generation(name), generation(keep)) {
+        (Some(this), Some(kept)) => this < kept,
+        _ => false,
     }
 }
 
@@ -407,6 +433,17 @@ mod tests {
 
     /// L1: two armings of one unit in the same instant get two names; the
     /// second timer is not refused for the name of the first.
+    #[test]
+    fn only_a_timer_with_a_lower_generation_is_older() {
+        let prefix = "dl-openseat-r-1-7-";
+        let keep = "dl-openseat-r-1-7-50.timer";
+        assert!(is_older_timer(prefix, "dl-openseat-r-1-7-49.timer", keep));
+        assert!(!is_older_timer(prefix, "dl-openseat-r-1-7-50.timer", keep));
+        assert!(!is_older_timer(prefix, "dl-openseat-r-1-7-51.timer", keep));
+        assert!(!is_older_timer(prefix, "dl-openseat-r-1-7-x.timer", keep));
+        assert!(!is_older_timer(prefix, "dl-openseat-r-1-8-1.timer", keep));
+    }
+
     #[test]
     fn two_armings_in_the_same_instant_get_two_timer_names() {
         use std::sync::atomic::{AtomicU64, Ordering};

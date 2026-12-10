@@ -943,13 +943,27 @@ fn clock_secs(id: rustix::time::ClockId) -> u64 {
 /// at [`Options::deadline`]. A missing file or a line that is not yet
 /// the form is no deadline: the next read tries again.
 fn watch_deadline_file(file: &Path, hit: &AtomicBool, moved: &AtomicBool, to: &Arc<Group>) {
+    let mut refused_said = false;
     loop {
         std::thread::sleep(Duration::from_secs(1));
         if hit.load(Ordering::SeqCst) {
             return;
         }
-        let Ok(text) = std::fs::read_to_string(file) else {
-            continue;
+        let text = match std::fs::read_to_string(file) {
+            Ok(text) => text,
+            Err(error) => {
+                // A file that is not there yet is no deadline. One that is
+                // there and cannot be read is a fault of the host that the
+                // operator must see, once (C151(2)).
+                if error.kind() == std::io::ErrorKind::PermissionDenied && !refused_said {
+                    refused_said = true;
+                    eprintln!(
+                        "openseat-shim: the deadline file cannot be read ({error}); the run has \
+                         no moving deadline until it can"
+                    );
+                }
+                continue;
+            }
         };
         let Some((clock, at)) = parse_deadline_file(&text) else {
             continue;

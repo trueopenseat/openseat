@@ -1030,7 +1030,7 @@ run when this was written.
 ### What the request does as root
 
 *   It names a unit and a time on the boot clock. The helper refuses the
-    request unless the unit is a run or an instance of the Hub, by the
+    request unless the unit is a run, a build or an instance of the Hub, by the
     same rule the protocol uses for every unit (`is_hub_unit`), unless
     the unit is going now (active or activating, not ending), and unless
     the time is no further than the grace from the helper's own reading
@@ -1039,9 +1039,13 @@ run when this was written.
 *   It makes a transient timer of systemd bound to the unit, for what is
     left by the helper's own clock, and stops the timers it made for the
     unit before. The timer's name has a counter that never repeats, also
-    for two requests in one instant.
+    for two requests in one instant. One deadline is armed at a time, and
+    a request stops only the timers with a lower counter than its own, so
+    that two requests at once leave one timer.
 *   The timer starts the helper itself (the path of the helper's unit,
-    not the running binary) as `deadline <unit> <result>`. That program
+    not the running binary) as `deadline <unit> <result>`, in a transient
+    unit that systemd makes, as root and without the settings of the
+    helper's own unit. That program
     makes the file `deadline` beside the result by exclusive create, so
     that a mark is made once and a result that exists is not changed, and
     then stops the unit. The end is `deadline` only with the mark and a

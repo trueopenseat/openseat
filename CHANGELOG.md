@@ -11044,3 +11044,30 @@ The round answers decision C142 of the specification (the review
   deadline; the store's call; four tests of the first arming in the runner.
   Tests on a booted host are written and were not run on the machine of
   this round.
+
+### Stage 5, piece 5.2d2, the second fix round (C151)
+
+- **Only an armed timer records a deadline.** `move_run_deadline` now
+  answers `Armed` or `NotGoing`. A unit that is not started yet or is
+  over (`systemd`), or a run directory that is not there (`podman`), is
+  `NotGoing` and records nothing, in the first arming and in every round.
+  Before, a round between the take and the start of the unit took that
+  answer for an arming, and a Hub that died then left a run that said it
+  had a deadline and had no timer, which another node could start again
+  beside it.
+- **The Podman deadline file is readable by the run** whatever the Hub's
+  file mask: the mode is set after the file is made, since the packaged
+  unit's mask of 077 cut it to 0600. Each write has a temporary name of
+  its own. The shim says once in its log when it cannot read the file.
+- **One deadline of a unit is armed at a time** in the helper, and a new
+  timer stops only the timers with a lower counter, so that two requests
+  at once leave one timer. The helper no longer stops the timer of
+  another unit whose name starts with this unit's.
+- **A run whose backend can no longer arm** a deadline is recorded as
+  having none again (`set_run_deadline` takes the value to write).
+- Docs: sentences of `packaging/README.md`, `docs/security-review.md`
+  (the timer's program runs outside the helper unit's settings; builds
+  are accepted by the helper), `docs/jobs.md` (kill after 10 s on
+  `systemd`, 5 s on `podman`; the Hub arms runs only) say what the code
+  does. `docs/cluster.md` names the lines of the plan for several nodes on
+  a real backend as not tested.

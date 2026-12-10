@@ -7045,3 +7045,68 @@ fn a_deadline_is_refused_beyond_the_grace_for_a_foreign_unit_and_for_a_unit_not_
     }
     assert!(world.timers.armed.lock().unwrap().is_empty());
 }
+
+/// A service manager that keeps the timers that are live, and is slow
+/// between the start of a timer and the stop of the earlier ones, so that
+/// two armings overlap if nothing keeps them apart.
+#[derive(Default)]
+struct LiveTimers {
+    live: Mutex<Vec<String>>,
+    next: std::sync::atomic::AtomicU64,
+}
+
+impl TimerHost for LiveTimers {
+    fn timer_now(&self) -> Duration {
+        Duration::from_secs(1_000)
+    }
+    fn generation(&self, _service: &str) -> u64 {
+        self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+    }
+    fn start_timer(&self, plan: &TimerPlan) -> Result<(), String> {
+        std::thread::sleep(Duration::from_millis(30));
+        self.live.lock().unwrap().push(plan.unit.clone());
+        std::thread::sleep(Duration::from_millis(30));
+        Ok(())
+    }
+    fn stop_earlier(&self, service: &str, keep: &str) -> Result<(), String> {
+        std::thread::sleep(Duration::from_millis(30));
+        let prefix = format!(
+            "dl-{}-",
+            service.strip_suffix(".service").unwrap_or(service)
+        );
+        self.live
+            .lock()
+            .unwrap()
+            .retain(|name| !openseat_helper::deadline::is_older_timer(&prefix, name, keep));
+        Ok(())
+    }
+}
+
+/// [C151(3)] Two requests for the deadline of one unit at once leave one
+/// timer, the newer: neither stops the other's and leaves none.
+#[test]
+fn two_deadlines_of_one_unit_at_once_leave_exactly_one_timer_the_newer() {
+    let host = LiveTimers::default();
+    let unit = "openseat-r-1-7.service";
+    for _ in 0..5 {
+        host.live.lock().unwrap().clear();
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    openseat_helper::deadline::arm_deadline(
+                        &host,
+                        unit,
+                        Duration::from_secs(30),
+                        vec!["/bin/true".to_owned()],
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        let live = host.live.lock().unwrap().clone();
+        assert_eq!(live.len(), 1, "{live:?}");
+        let newest = host.next.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(live[0].ends_with(&format!("-{newest}.timer")), "{live:?}");
+        host.next.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
