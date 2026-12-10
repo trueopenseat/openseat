@@ -282,12 +282,16 @@ async fn held<T: Send + 'static>(
     .map_err(|e| format!("the task ended before its work: {e}"))
 }
 
-/// Whether `key` is an environment key: 64 lower-case hexadecimal digits.
+/// Whether `key` names an environment's tree: 64 lower-case hexadecimal
+/// digits, and the number of the claim that built it (C97).
+/// A tree name without a claim number: what an earlier release built
+/// under. No member builds under such a name any more.
+fn is_bare(key: &str) -> bool {
+    matches!(openseat_types::paths::parse_tree_name(key), Some((_, None)))
+}
+
 pub fn is_key(key: &str) -> bool {
-    key.len() == 64
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    openseat_types::paths::parse_tree_name(key).is_some()
 }
 
 /// The container's path of the environment `key`.
@@ -926,13 +930,17 @@ impl PodmanBackend {
         self.heal_locked(key, &lease).await
     }
 
-    pub(super) async fn heal_every(&self) -> Vec<(String, Error)> {
+    /// [`PodmanBackend::heal_key`] for each noted key under a bare name
+    /// (no claim number) that an earlier release left: at the Hub's
+    /// start, once. A claimed tree's note may be another member's build
+    /// and is never touched here.
+    pub(super) async fn heal_bare(&self) -> Vec<(String, Error)> {
         let keys = match self.noted_keys() {
             Ok(keys) => keys,
             Err(e) => return vec![(String::new(), e)],
         };
         let mut failed = Vec::new();
-        for key in keys {
+        for key in keys.into_iter().filter(|k| is_bare(k)) {
             if let Err(e) = self.heal_key(&key).await {
                 failed.push((key, e));
             }
@@ -1733,7 +1741,11 @@ impl PodmanBackend {
         match self.noted_keys() {
             Ok(keys) => {
                 for key in keys {
-                    if self.builds.key_busy(&key) {
+                    // A tree with a claim number may be the build of
+                    // another member on this shared directory: it is put
+                    // right only by the removal that retention or the
+                    // start's release asks for (C147(1)).
+                    if !is_bare(&key) || self.builds.key_busy(&key) {
                         continue;
                     }
                     if let Err(e) = self.heal_key(&key).await {

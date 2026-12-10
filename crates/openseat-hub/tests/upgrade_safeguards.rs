@@ -12,6 +12,16 @@ mod types_dir;
 
 include!("common/safeguards_hub.rs");
 
+/// Undoes the twenty-fourth migration (stage 5, 5.2b2): the claims, the old
+/// trees and the cache claims go; then [`UNDO_23`].
+const UNDO_24: [&str; 5] = [
+    "DROP TABLE cache_claims",
+    "DROP TABLE old_trees",
+    "DROP TABLE environment_builds",
+    "DROP TABLE environment_claims",
+    "DELETE FROM schema_migrations WHERE number = 24",
+];
+
 /// Undoes the twenty-third migration (stage 5, 5.2c1): the tables of
 /// placement go; then [`UNDO_22`].
 const UNDO_23: [&str; 3] = [
@@ -89,8 +99,9 @@ async fn at_migration_16(database: &Path) {
         .connect()
         .await
         .unwrap();
-    for sql in UNDO_23
+    for sql in UNDO_24
         .into_iter()
+        .chain(UNDO_23)
         .chain(UNDO_22)
         .chain(UNDO_21)
         .chain(UNDO_20)

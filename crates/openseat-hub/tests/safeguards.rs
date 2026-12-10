@@ -540,10 +540,6 @@ impl Environments for Planner {
         Box::pin(async { Ok(()) })
     }
 
-    fn heal_all(&self) -> BoxFuture<'_, Vec<(String, openseat_types::error::Error)>> {
-        Box::pin(async { Vec::new() })
-    }
-
     fn resolve(
         &self,
         _request: ResolveRequest,
