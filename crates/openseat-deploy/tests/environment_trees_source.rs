@@ -529,9 +529,12 @@ fn a_spec_reads_the_minimum_of_its_space_before_the_tree() {
         .find("served_tree_of(&environment)")
         .expect("the tree is read");
     assert!(wanted < tree, "the tree is read before the minimum");
+    let built = body
+        .find("spec_builder::build(")
+        .expect("the spec is built");
+    let end = body.find("Ok(spec)").expect("the spec is returned");
     assert!(
-        body[..wanted].matches("wanted_number(").count() == 1
-            && !body[wanted..].contains("spec.wanted = self.wanted_number"),
-        "the minimum is not read again after the spec is built"
+        !body[built..end].contains("wanted_number("),
+        "the minimum is read again after the spec is built"
     );
 }
