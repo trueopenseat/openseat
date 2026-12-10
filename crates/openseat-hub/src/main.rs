@@ -215,6 +215,16 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
         Command::Check { config, again } => {
             // A configuration that cannot be read is `check`'s to report.
             if let Ok(loaded) = config::load(&config.config)
+                && let Some(refusal) = check::root_refusal(
+                    &loaded,
+                    &config.config,
+                    rustix::process::geteuid().is_root(),
+                )
+            {
+                eprint!("{refusal}");
+                return Ok(ExitCode::FAILURE);
+            }
+            if let Ok(loaded) = config::load(&config.config)
                 && let Err(problem) = environment::before_opening(&loaded)
             {
                 print!("database: REFUSED\n  {problem}\n");

@@ -139,8 +139,12 @@ work again.
 sudo apt-get install -y ./openseat-hub_0.1.1_amd64.deb
 ```
 
-The package restarts the helper and the Hub if they were running, the
-helper first. A Hub that was stopped stays stopped: start it with
+The package stops the helper's service and starts its socket again, so
+that the next connection starts the new helper (a helper that kept running
+would still be the old program), and restarts the Hub if it was running,
+the helper first. Where systemd is not running (a container, a chroot) or a
+unit is not loaded, nothing of this is done or needed, and it is safe to
+repeat. A Hub that was stopped stays stopped: start it with
 `sudo systemctl start openseat-hub`.
 
 What happens, and what the test checks:
@@ -575,8 +579,13 @@ What happens, and what the test checks:
     (`a_file_with_a_builtin_name_is_told_what_became_of_the_spaces_of_that_name`),
     not with two packages.
 
-The socket of the helper, `openseat-helper.socket`, is not restarted by an
-upgrade. A release that changes that unit will say so in its notes.
+The socket of the helper, `openseat-helper.socket`, is restarted by an
+upgrade, after the helper's service is stopped; a connection made in that
+moment is refused and the Hub asks again. The instances are not touched:
+each is a transient unit started through systemd, not a process of the
+helper's control group, so stopping the helper's service (`KillMode=
+control-group`) ends only the helper's own processes. After the upgrade run
+`check` as the Hub's user: `sudo -u openseat openseat-hub check`.
 
 With the testing-only `process` backend, instances are children of the Hub;
 a restarted Hub adopts those that outlived it, and nothing guarantees that

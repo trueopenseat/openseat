@@ -29,10 +29,11 @@ must act, and the end of the log.
 Every response of the Hub has an `X-Openseat-Request-Id` header. An operator
 can find the request by that id in the Hub's log.
 
-For the operator:
+For the operator, as the Hub's user (as root `check` refuses to run when the
+backend is `systemd`, because the helper answers only the Hub's user):
 
 ```bash
-openseat-hub check --config /etc/openseat/hub.toml
+sudo -u openseat openseat-hub check --config /etc/openseat/hub.toml
 ```
 
 ```bash
