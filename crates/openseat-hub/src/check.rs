@@ -884,6 +884,25 @@ pub async fn report_with_backends(
     }
 }
 
+/// Why `check` is not run as root, or `None`. The helper answers only the
+/// Hub's user and refuses every other caller, root included, so a probe made
+/// as root decides nothing; the answer is to run `check` as the Hub's user.
+/// Only a configuration with a `systemd` backend, which asks the helper, is
+/// refused; one that does not parse is `check`'s to report.
+pub fn root_refusal(config: &HubConfig, config_path: &Path, is_root: bool) -> Option<String> {
+    if !is_root || !config.backends.iter().any(|b| b.kind.as_str() == "systemd") {
+        return None;
+    }
+    Some(format!(
+        "openseat-hub check must be run as the Hub's user, not as root: the helper answers \
+         only the Hub's user, so as root it cannot probe the host and every protection \
+         would be reported as not probed. Run it as the user that owns the data directory \
+         (`openseat` in the package), for example:\n  runuser -u openseat -- openseat-hub \
+         check --config {}\n",
+        config_path.display()
+    ))
+}
+
 /// The uid the Hub runs as, for the judgement of who may own a
 /// definition: the owner of the Hub's data directory, which only the
 /// Hub's user holds. `check` is often run by root, who is not the Hub.
@@ -2640,6 +2659,35 @@ mod tests {
         let unit = include_str!("../../../packaging/openseat-hub.service");
         assert!(unit.contains("\nRuntimeDirectoryPreserve=yes\n"), "{unit}");
     }
+    /// `check` as root is refused for a `systemd` backend, whose helper
+    /// answers only the Hub's user; as the Hub's user, or for a backend
+    /// that does not ask the helper, it runs.
+    #[test]
+    fn check_as_root_is_refused_where_the_helper_would_refuse_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let process = process_config(dir.path(), "/usr/bin/python3");
+        let systemd = HubConfig::parse(&format!(
+            "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8080\"\n\
+             data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
+             [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+             [[interpreters.python]]\nversion = \"3.1\"\npath = \"/usr/bin/python3\"\n\
+             [[backends]]\nname = \"main\"\nkind = \"systemd\"\ndefault = true\n",
+            dir.path().display()
+        ))
+        .unwrap();
+        let path = Path::new("/etc/openseat/hub.toml");
+        let said = root_refusal(&systemd, path, true).expect("root is refused");
+        assert!(
+            said.contains(
+                "runuser -u openseat -- openseat-hub check --config /etc/openseat/hub.toml"
+            ),
+            "{said}"
+        );
+        assert!(said.contains("not as root"), "{said}");
+        assert_eq!(root_refusal(&systemd, path, false), None);
+        assert_eq!(root_refusal(&process, path, true), None);
+    }
+
     use openseat_exec::set::KindBackend;
     use std::sync::Arc;
 

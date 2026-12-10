@@ -276,6 +276,16 @@ impl HelperClient {
         let response = tokio::time::timeout(limit, exchange).await.map_err(|_| {
             HelperError::Unavailable(format!("no answer to `{name}` within {limit:?}"))
         })??;
+        // A connection the helper refuses before it has read a request (a
+        // caller whose user id is not the Hub's, a request that is not
+        // complete) is answered in the helper's own version, with id 0, which
+        // no request has. That version can be newer than the request's; the
+        // refusal and its reason are what to report, not the version.
+        if response.id == 0
+            && let Outcome::Error { code, message } = response.outcome
+        {
+            return Err(HelperError::Refused { code, message });
+        }
         if response.version != version {
             // A helper that does not know the request's version, or its
             // operation, answers in its own version.
@@ -287,7 +297,8 @@ impl HelperClient {
                 )));
             }
             return Err(HelperError::Protocol(format!(
-                "it speaks protocol version {}, the Hub speaks {PROTOCOL_VERSION}",
+                "the `{name}` request was of protocol version {version} and the answer is of \
+                 version {}; the Hub speaks versions up to {PROTOCOL_VERSION}",
                 response.version
             )));
         }
@@ -753,6 +764,66 @@ mod tests {
         let client = HelperClient::new(raw_helper(&sub, vec![0, 0, 0, 50, b'{']));
         let err = client.list().await.unwrap_err();
         assert!(matches!(err, HelperError::Unavailable(_)), "{err}");
+    }
+
+    /// The helper refuses a caller that is not the Hub's user before it
+    /// reads the request, in its own version (the newest) with id 0. For
+    /// a request of an earlier version that was reported as "it speaks
+    /// protocol version 6, the Hub speaks 6".
+    #[tokio::test]
+    async fn a_refusal_before_the_request_is_read_is_reported_as_the_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let refusal = encode_frame(&Response {
+            version: PROTOCOL_VERSION,
+            id: 0,
+            outcome: Outcome::Error {
+                code: HelperErrorCode::Refused,
+                message: "user id 0 may not use the helper".to_owned(),
+            },
+        })
+        .unwrap();
+        let client = HelperClient::new(raw_helper(dir.path(), refusal));
+        // `List` is a request of an earlier version than the newest.
+        assert!(Operation::List.version() < PROTOCOL_VERSION);
+        let err = client.perform(Operation::List).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                HelperError::Refused {
+                    code: HelperErrorCode::Refused,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        let text = err.to_string();
+        assert!(text.contains("user id 0 may not use the helper"), "{text}");
+        assert!(!text.contains("protocol version"), "{text}");
+    }
+
+    /// An answer of a newer version than the request, with a request's id,
+    /// is still a protocol fault, and its text names both versions, not the
+    /// Hub's own twice.
+    #[tokio::test]
+    async fn an_answer_of_another_version_names_both_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let answer = encode_frame(&Response {
+            version: PROTOCOL_VERSION,
+            id: 1,
+            outcome: Outcome::Ok { reply: Reply::Done },
+        })
+        .unwrap();
+        let client = HelperClient::new(raw_helper(dir.path(), answer));
+        let err = client.perform(Operation::List).await.unwrap_err();
+        let text = err.to_string();
+        assert!(matches!(err, HelperError::Protocol(_)), "{text}");
+        let asked = Operation::List.version();
+        assert!(
+            text.contains(&format!(
+                "of protocol version {asked} and the answer is of version {PROTOCOL_VERSION}"
+            )),
+            "{text}"
+        );
     }
 
     #[tokio::test]

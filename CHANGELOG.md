@@ -8,6 +8,28 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### Upgrade of the package, and `check` as root
+
+- An upgrade of the package replaces the helper. Before, a helper that was
+  running stayed the old program and served the new Hub. The post-install
+  script now stops `openseat-helper.service` and starts
+  `openseat-helper.socket` again, then restarts the Hub, so that the next
+  connection starts the new helper. It does nothing where systemd is not
+  running, and is safe to repeat. Instances, their network units and builds
+  are units of their own and keep running.
+- The message "openseat-helper gave an answer the Hub cannot use: it
+  speaks protocol version 6, the Hub speaks 6" was the helper's refusal of
+  a caller that is not the Hub's user. The helper answers such a refusal,
+  made before it reads the request, in its own newest version, which a
+  request of an earlier version took for a mismatch. The refusal is now
+  reported with its reason. An answer of another version than the request
+  names both versions.
+- `openseat-hub check` run as root, with a `systemd` backend, refuses to
+  run and prints the command to use as the Hub's user
+  (`runuser -u openseat -- openseat-hub check --config ...`). The
+  helper's peer check is unchanged. The pages that tell operators to run
+  `check` say so.
+
 ### Piece 5.2b2 of stage 5: claims on environments
 
 - An environment's tree is named `<key>.<claim number>`. A deployment that

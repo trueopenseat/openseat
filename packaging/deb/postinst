@@ -40,8 +40,19 @@ configure)
         systemctl enable openseat-helper-accounts.service openseat-helper.socket openseat-hub.service
         systemctl start openseat-helper.socket
         if [ -n "$2" ]; then
-            # An upgrade. Instances are units of their own and keep running.
-            systemctl try-restart openseat-helper.service openseat-hub.service
+            # An upgrade. The helper is socket-activated, and a helper that
+            # is running is the old program: it would keep serving the new
+            # Hub. Its service is stopped, then its socket is restarted, so
+            # that the socket is the new unit's and the next connection
+            # starts the new program. Both are safe to repeat; where a unit
+            # is not loaded or not running, nothing happens. Instances,
+            # their network units and builds are units of their own
+            # (started by the helper through systemd, not in the helper's
+            # control group), and keep running.
+            systemctl stop openseat-helper.service || true
+            systemctl restart openseat-helper.socket ||
+                echo "openseat-hub: openseat-helper.socket did not start again; see 'systemctl status openseat-helper.socket'" >&2
+            systemctl try-restart openseat-hub.service
             # openseat-pam's socket is the operator's choice and is not
             # enabled here (host-account sign-in is optional). Where it is
             # active, it is started again so that a changed unit applies;
