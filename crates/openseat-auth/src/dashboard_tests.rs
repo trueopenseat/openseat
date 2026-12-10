@@ -166,34 +166,80 @@ async fn a_renewal_replaces_the_token_and_a_use_of_the_old_one_after_the_grace_e
     who(&hub, &first.value).await.unwrap();
     who(&hub, &second.value).await.unwrap();
     assert_eq!(hub.events.count("dashboard.token_reused"), 0);
-    // It makes no successor, and that does not end anything either.
+    // DB-27 (3): a second renewal with the replaced token, even inside the
+    // grace, is use of a replaced token: it ends every token of the
+    // session and is recorded once.
     let e = hub
         .auth
         .renew_dashboard_token(&first.value, Some(addr(A)))
         .await
         .unwrap_err();
     assert_eq!(e.code, ErrorCode::AuthInvalidCredentials);
-    who(&hub, &second.value).await.unwrap();
-    assert_eq!(hub.events.count("dashboard.token_reused"), 0);
-
-    // After it, the use of the old one says a copy exists.
-    hub.clock.advance(1000);
-    let e = who(&hub, &first.value).await.unwrap_err();
-    assert_eq!(e.code, ErrorCode::AuthInvalidCredentials);
     assert_eq!(hub.events.count("dashboard.token_reused"), 1);
-    // The successor ended with it.
-    let e = who(&hub, &second.value).await.unwrap_err();
-    assert_eq!(e.code, ErrorCode::AuthInvalidCredentials);
-    // And so a renewal with the old one gives nothing either.
+    assert!(who(&hub, &second.value).await.is_err());
+    assert!(who(&hub, &first.value).await.is_err());
+    // A later use of either gives nothing and records nothing more.
+    hub.clock.advance(1000);
+    assert!(who(&hub, &first.value).await.is_err());
+    assert_eq!(hub.events.count("dashboard.token_reused"), 1);
     let e = hub
         .auth
-        .renew_dashboard_token(&first.value, Some(addr(A)))
+        .renew_dashboard_token(&second.value, Some(addr(A)))
         .await
         .unwrap_err();
     assert_eq!(e.code, ErrorCode::AuthInvalidCredentials);
     // No value of a token is in what was recorded.
     let text = hub.events.text();
     assert!(!text.contains(&first.value) && !text.contains(&second.value));
+}
+
+#[tokio::test]
+async fn the_old_token_after_the_grace_is_a_sign_of_a_copy() {
+    let hub = hub().await;
+    hub.user("alice", ServerRole::Publisher).await;
+    let (_, first) = token_for(&hub, "alice").await;
+    let second = hub
+        .auth
+        .renew_dashboard_token(&first.value, Some(addr(A)))
+        .await
+        .unwrap();
+    hub.clock.advance(REPLACED_GRACE + 1000);
+    let e = who(&hub, &first.value).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::AuthInvalidCredentials);
+    assert_eq!(hub.events.count("dashboard.token_reused"), 1);
+    // The successor ended with it.
+    assert!(who(&hub, &second.value).await.is_err());
+}
+
+#[tokio::test]
+async fn a_stream_opened_with_a_replaced_token_ends_with_the_grace_and_ends_nothing() {
+    // DB-27 (2): no theft, no way to keep a replaced token alive.
+    let hub = hub().await;
+    hub.user("alice", ServerRole::Publisher).await;
+    let (_, first) = token_for(&hub, "alice").await;
+    let second = hub
+        .auth
+        .renew_dashboard_token(&first.value, Some(addr(A)))
+        .await
+        .unwrap();
+    let replaced_at = hub.now();
+    hub.clock.advance(10 * 1000);
+    assert!(
+        hub.auth
+            .authenticate_bearer_again(&first.value, Some(addr(A)), Some(replaced_at))
+            .await
+            .is_ok()
+    );
+    hub.clock.advance(REPLACED_GRACE);
+    let e = hub
+        .auth
+        .authenticate_bearer_again(&first.value, Some(addr(A)), Some(replaced_at))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::AuthInvalidCredentials);
+    assert_eq!(hub.events.count("dashboard.token_reused"), 0);
+    // The successor lives.
+    who(&hub, &second.value).await.unwrap();
 }
 
 #[tokio::test]
@@ -216,7 +262,7 @@ async fn a_followed_stream_keeps_the_token_it_was_opened_with_across_renewals() 
         token = Some(renewed);
         assert!(
             hub.auth
-                .authenticate_bearer_again(&first.value, Some(addr(A)))
+                .authenticate_bearer_again(&first.value, Some(addr(A)), None)
                 .await
                 .is_ok()
         );
@@ -236,14 +282,16 @@ async fn a_followed_stream_keeps_the_token_it_was_opened_with_across_renewals() 
     hub.auth.sign_out(id).await.unwrap();
     assert!(
         hub.auth
-            .authenticate_bearer_again(&first.value, Some(addr(A)))
+            .authenticate_bearer_again(&first.value, Some(addr(A)), None)
             .await
             .is_err()
     );
 }
 
 #[tokio::test]
-async fn two_renewals_of_one_token_make_one_successor_and_end_nothing() {
+async fn two_renewals_of_one_token_end_every_token_of_the_session() {
+    // DB-27 (3): the second one is use of a replaced token, a lost race
+    // as well as a late one.
     let hub = hub().await;
     hub.user("alice", ServerRole::Publisher).await;
     let (_, first) = token_for(&hub, "alice").await;
@@ -257,9 +305,8 @@ async fn two_renewals_of_one_token_make_one_successor_and_end_nothing() {
         .renew_dashboard_token(&first.value, Some(addr(A)))
         .await;
     assert!(two.is_err());
-    // Two tabs renewing together: one wins, and the winner's token lives.
-    who(&hub, &one.value).await.unwrap();
-    assert_eq!(hub.events.count("dashboard.token_reused"), 0);
+    assert!(who(&hub, &one.value).await.is_err());
+    assert_eq!(hub.events.count("dashboard.token_reused"), 1);
 }
 
 #[tokio::test]

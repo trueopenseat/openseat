@@ -1638,6 +1638,7 @@ const WRITE_METHODS: &[&str] = &[
     "insert_review",
     "use_review",
     "finish_review",
+    "empty_expired_reviews",
     "delete_expired_reviews",
     "record_provider",
     "insert_device_code",
@@ -1976,6 +1977,7 @@ async fn call(store: &PgStore, method: &str) {
             .finish_review(&random_hex(), "done", NOW)
             .await
             .unwrap(),
+        "empty_expired_reviews" => ignore(store.empty_expired_reviews(NOW).await.unwrap()),
         "delete_expired_reviews" => ignore(store.delete_expired_reviews(NOW).await.unwrap()),
         "record_provider" => ignore(
             store
@@ -2515,6 +2517,93 @@ async fn a_renewal_does_not_outlive_the_end_of_the_session_s_tokens() {
         }
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_end_of_the_tokens_sees_the_successor_of_a_renewal_that_began_before_it() {
+    // DB-27 (4): the renewal has replaced the old token (and holds its
+    // row) when the ending starts. Without the session's row taken first
+    // the ending waits for the old token's row, then goes on with the
+    // tokens it saw, and the successor, made meanwhile, stays. With it the
+    // ending comes after the renewal and ends the successor too.
+    both_ways(|store, guarded| async move {
+        let u = user("u");
+        store.insert_user(&u).await.unwrap();
+        let s = session(&u, "s");
+        store.insert_session(&s).await.unwrap();
+        let mut first = token(&u, "dt-1");
+        first.form = TokenForm::Dashboard;
+        store
+            .issue_dashboard_token(&first, s.id, None, NOW)
+            .await
+            .unwrap();
+        if !guarded {
+            store.without_guard("end_dashboard_tokens");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        let mut next = token(&u, "dt-2");
+        next.form = TokenForm::Dashboard;
+        let (renewed, ended, _) = race(
+            &store,
+            "issue_dashboard_token",
+            Point::AfterStatement(1),
+            async move {
+                a.issue_dashboard_token(&next, s.id, Some(first.id), NOW)
+                    .await
+            },
+            async move { b.end_dashboard_tokens(s.id).await },
+        )
+        .await;
+        renewed.unwrap();
+        ended.unwrap();
+        let live = store.token_by_hash("dt-2").await.unwrap().is_some();
+        assert_eq!(
+            live, !guarded,
+            "the successor of a renewal that began before the ending outlives it only without the lock"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_keeps_ten_unused_codes_under_many_callers_at_once() {
+    // DB-27 (4): making a code takes the session's row, so the limit of
+    // ten holds when many codes are made at once.
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    let u = user("u");
+    store.insert_user(&u).await.unwrap();
+    let s = session(&u, "s");
+    store.insert_session(&s).await.unwrap();
+    for round in 0..3 {
+        let mut tasks = Vec::new();
+        for n in 0..24 {
+            let (store, s) = (store.clone(), s.clone());
+            tasks.push(tokio::spawn(async move {
+                store
+                    .insert_dashboard_code(&dashboard_code_of(&s, &format!("dc-{round}-{n}")))
+                    .await
+                    .unwrap();
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let mut usable = 0;
+        for r in 0..=round {
+            for n in 0..24 {
+                if store
+                    .use_dashboard_code(&format!("dc-{r}-{n}"), NOW + 1)
+                    .await
+                    .unwrap()
+                    .is_some()
+                {
+                    usable += 1;
+                }
+            }
+        }
+        assert_eq!(usable, 10, "round {round}: ten codes, no more");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

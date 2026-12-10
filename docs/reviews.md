@@ -43,12 +43,16 @@ Hub's key, and the row's changes are emptied once the review ends.
    person is. It is a page of the Hub: the person is signed in by the
    session cookie, and the dashboard has no say in what is written.
 3. The person presses "Confirm". The Hub checks the session, that the review
-   is the session's own and still waiting, and that the space still has the
-   revision the review noted. It then makes each change through the handler
-   of the ordinary route, as the person.
+   is the session's own and still waiting, and that the secrets it touches
+   are as it noted them. It then makes the settings as **one** update on the
+   revision the review noted, and then each secret, through the handler of
+   the ordinary route, as the person.
 4. The Hub redirects to the dashboard (`303`). The dashboard reads
-   `GET /api/v1/reviews/{id}` with its token: `state` is `done`, `failed` or
-   `expired`, with the error, if any.
+   `GET /api/v1/reviews/{id}` with its token: `state` is `waiting`, `running`
+   (used and not finished), `done`, `failed` or `expired`, with the error and,
+   for a failed review, `changes_made` of `changes_total`. `done` means the
+   Hub holds the changes; an instance takes a new secret as the deployer
+   replaces it.
 
 ## The rules
 
@@ -60,11 +64,22 @@ Hub's key, and the row's changes are emptied once the review ends.
   prepared it. Another session cannot read or use it; a session that ends
   takes its reviews with it.
 - **At most five waiting** for a session (`review.too_many`, 429).
-- **The revision.** The review notes the space's revision. If the space has
-  changed since, the Hub makes none of the changes (`review.object_changed`,
-  409): prepare the change again. Once it starts, the changes follow in
-  order; if one fails, the ones before it stay made and the review is
-  `failed`.
+- **What is stored is what is shown.** Only the settings that change are
+  stored, with their new values. A key at its current value is not stored,
+  and not shown, so it cannot overwrite another person's change. Two changes
+  of one setting, or of one secret, in a review are refused when it is
+  prepared (400).
+- **The revision.** The review notes the space's revision, and all its
+  settings are one update on it: if the space has changed since, the Hub
+  makes none of the settings (`review.object_changed`, 409): prepare the
+  change again. It notes the secret names the space had too; a difference in
+  the names it touches refuses the review before any change. Then the
+  secrets follow in order; if one fails, the ones before it stay made, the
+  review is `failed`, and the page and `changes_made` say what was made.
+- **Sealed values.** A secret's sealed value is emptied when the review
+  ends, and when it runs out unused, not at a later sweep.
+- **Dashboard off.** With `dashboard.enabled` off no review is shown,
+  confirmed or read.
 - **As the person.** What the person may not do, the review does not do
   either; a person with no role in the space cannot prepare a review.
 - **Not a sign-in.** A review reads the session and never writes it: it does

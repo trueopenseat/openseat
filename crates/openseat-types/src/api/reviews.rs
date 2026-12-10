@@ -97,7 +97,12 @@ pub struct PrepareReview {
 pub enum ReviewState {
     /// Waiting for the person.
     Waiting,
-    /// The person agreed and every change was made.
+    /// The person agreed, and the changes are being made (or the Hub
+    /// stopped before it could say how they ended).
+    Running,
+    /// The person agreed and every change was made. For a secret that
+    /// means the Hub holds it; instances take it as the deployer replaces
+    /// them.
     Done,
     /// The person agreed and a change was refused; see `error`.
     Failed,
@@ -118,6 +123,12 @@ pub struct Review {
     /// The code of the error that ended a failed review.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// For a failed review: how many changes were made before it stopped,
+    /// and of how many (DB-26 (5)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes_made: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes_total: Option<u32>,
 }
 
 /// Whether `path` is an address the dashboard may be sent back to: simple

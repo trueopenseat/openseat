@@ -691,7 +691,10 @@ impl TokenRepo for PgStore {
     async fn delete_expired_tokens(&self, now: Millis) -> StoreResult<u64> {
         with_retry!(self, "delete_expired_tokens", |tx| {
             let n = tx
-                .execute(sql("DELETE FROM tokens WHERE expires_at <= $1").bind(now))
+                .execute(
+                    sql("DELETE FROM tokens WHERE expires_at <= $1 AND form <> 'dashboard'")
+                        .bind(now),
+                )
                 .await?;
             Ok(End::Commit(n))
         })

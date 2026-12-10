@@ -108,6 +108,10 @@ fn error_of(error: super::ApiError) -> Error {
     Error::new(error.0.code, error.0.message)
 }
 
+fn bad(message: impl Into<String>) -> Error {
+    Error::new(ErrorCode::RequestInvalid, message)
+}
+
 fn review_required(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::AuthReviewRequired, message)
 }
@@ -164,22 +168,29 @@ fn shown_value(value: Option<&serde_json::Value>) -> String {
     }
 }
 
+/// One setting that changes, with the values as the space holds them.
+struct Diff {
+    key: String,
+    old: Option<serde_json::Value>,
+    new: Option<serde_json::Value>,
+}
+
+fn is_unset(value: Option<&serde_json::Value>) -> bool {
+    matches!(value, None | Some(serde_json::Value::Null))
+}
+
 /// The settings that change when `update` is applied, if every one is of
 /// the first strength; otherwise the refusal.
-fn settings_words(current: &SpaceSettings, update: &UpdateSpace) -> Result<Vec<Shown>, Error> {
+fn settings_diff(current: &SpaceSettings, update: &UpdateSpace) -> Result<Vec<Diff>, Error> {
     let next = update.apply(current)?;
     let (before, after) = (leaves(current), leaves(&next));
     let mut keys: Vec<&String> = before.keys().chain(after.keys()).collect();
     keys.sort();
     keys.dedup();
-    let mut shown = Vec::new();
+    let mut changes = Vec::new();
     for key in keys {
         let (old, new) = (before.get(key), after.get(key));
-        let same = match (old, new) {
-            (None | Some(serde_json::Value::Null), None | Some(serde_json::Value::Null)) => true,
-            (a, b) => a == b,
-        };
-        if same {
+        if (is_unset(old) && is_unset(new)) || old == new {
             continue;
         }
         if !is_confirm_key(key) {
@@ -189,19 +200,110 @@ fn settings_words(current: &SpaceSettings, update: &UpdateSpace) -> Result<Vec<S
                 visible(key)
             )));
         }
-        shown.push(Shown {
+        changes.push(Diff {
             key: key.clone(),
-            old: shown_value(old),
-            new: shown_value(new),
+            old: old.cloned(),
+            new: new.cloned(),
         });
     }
-    if shown.is_empty() {
+    if changes.is_empty() {
         return Err(Error::new(
             ErrorCode::RequestInvalid,
             "The settings in this change are those the space has.",
         ));
     }
-    Ok(shown)
+    Ok(changes)
+}
+
+fn put_path(tree: &mut serde_json::Value, key: &str, value: serde_json::Value) {
+    let mut node = tree;
+    let parts: Vec<&str> = key.split('.').collect();
+    for (i, part) in parts.iter().enumerate() {
+        let serde_json::Value::Object(map) = node else {
+            return;
+        };
+        if i + 1 == parts.len() {
+            map.insert((*part).to_owned(), value);
+            return;
+        }
+        node = map
+            .entry((*part).to_owned())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    }
+}
+
+/// What the settings changes of one review do, as one change: only the
+/// keys that change, with their new values, and every one of them shown
+/// (DB-26 (1)). A key the review does not show is not in what is stored,
+/// so it cannot put a value back over another person's change. Two changes
+/// of one key are refused (DB-26 (4)).
+fn settings_stored(current: &SpaceSettings, updates: &[UpdateSpace]) -> Result<Stored, Error> {
+    let mut diffs: Vec<Diff> = Vec::new();
+    for update in updates {
+        for diff in settings_diff(current, update)? {
+            if diffs.iter().any(|seen| seen.key == diff.key) {
+                return Err(bad(format!(
+                    "two changes of this review name `{}`; a review changes a setting once",
+                    visible(&diff.key)
+                )));
+            }
+            diffs.push(diff);
+        }
+    }
+    let mut tree = serde_json::Value::Object(serde_json::Map::new());
+    let mut unset = Vec::new();
+    for diff in &diffs {
+        match &diff.new {
+            Some(value) if !value.is_null() => put_path(&mut tree, &diff.key, value.clone()),
+            _ => unset.push(diff.key.clone()),
+        }
+    }
+    let settings = match &tree {
+        serde_json::Value::Object(map) if map.is_empty() => None,
+        _ => Some(serde_json::from_value::<SpaceSettings>(tree).map_err(|_| {
+            bad("these settings cannot be shown exactly, so there is no review of them")
+        })?),
+    };
+    let update = UpdateSpace {
+        settings,
+        unset,
+        ..UpdateSpace::default()
+    };
+    // What is stored does what is shown, and nothing else.
+    let again = settings_diff(current, &update)?;
+    let flat = |list: &[Diff]| -> BTreeMap<String, Option<serde_json::Value>> {
+        list.iter()
+            .map(|d| (d.key.clone(), d.new.clone().filter(|v| !v.is_null())))
+            .collect()
+    };
+    if flat(&again) != flat(&diffs) {
+        return Err(bad(
+            "these settings cannot be shown exactly, so there is no review of them",
+        ));
+    }
+    Ok(Stored::Settings {
+        settings: update.settings,
+        unset: update.unset,
+        shown: diffs
+            .iter()
+            .map(|d| Shown {
+                key: d.key.clone(),
+                old: shown_value(d.old.as_ref()),
+                new: shown_value(d.new.as_ref()),
+            })
+            .collect(),
+    })
+}
+
+fn refuse_twice<'a>(named: &mut Vec<&'a str>, name: &'a str) -> Result<(), Error> {
+    if named.contains(&name) {
+        return Err(bad(format!(
+            "two changes of this review name the secret `{}`; a review changes a secret once",
+            visible(name)
+        )));
+    }
+    named.push(name);
+    Ok(())
 }
 
 fn check_secret_name(name: &str) -> Result<(), Error> {
@@ -225,10 +327,22 @@ fn state_of(row: &Row, now: i64) -> ReviewState {
     match (&row.outcome, row.used_at) {
         (Some(done), _) if done == "done" => ReviewState::Done,
         (Some(_), _) => ReviewState::Failed,
-        (None, Some(_)) => ReviewState::Waiting,
+        (None, Some(_)) => ReviewState::Running,
         (None, None) if row.expires_at <= now => ReviewState::Expired,
         (None, None) => ReviewState::Waiting,
     }
+}
+
+/// The code and the counts of a review that stopped: its outcome is the
+/// code, then `made/total`.
+pub fn failure(row: &Row) -> Option<(String, Option<u32>, Option<u32>)> {
+    let outcome = row.outcome.as_deref().filter(|o| *o != "done")?;
+    let (code, counts) = outcome.split_once(' ').unwrap_or((outcome, ""));
+    let (made, total) = counts
+        .split_once('/')
+        .map(|(m, t)| (m.parse().ok(), t.parse().ok()))
+        .unwrap_or((None, None));
+    Some((code.to_owned(), made, total))
 }
 
 pub fn to_api(row: &Row, now: i64) -> Result<Review, Error> {
@@ -245,7 +359,9 @@ pub fn to_api(row: &Row, now: i64) -> Result<Review, Error> {
         created_at: Timestamp::from_millis(row.created_at),
         expires_at: Timestamp::from_millis(row.expires_at),
         page: page_path(&row.id),
-        error: row.outcome.clone().filter(|outcome| outcome != "done"),
+        error: failure(row).map(|(code, _, _)| code),
+        changes_made: failure(row).and_then(|(_, made, _)| made),
+        changes_total: failure(row).and_then(|(_, _, total)| total),
     })
 }
 
@@ -289,42 +405,45 @@ pub async fn create(
         .into_iter()
         .map(|s| s.name)
         .collect();
-    let mut stored = Vec::new();
+    // The settings of all the changes are one change, shown first and made
+    // first, as one update (DB-26 (2)); a secret is named once (DB-26 (4)).
+    let mut updates = Vec::new();
+    let mut secrets = Vec::new();
+    let mut named: Vec<&str> = Vec::new();
     for change in &body.changes {
-        stored.push(match change {
-            ReviewChange::Settings { settings, unset } => {
-                let update = UpdateSpace {
-                    settings: settings.clone(),
-                    unset: unset.clone(),
-                    ..UpdateSpace::default()
-                };
-                let shown = settings_words(&space.settings, &update)?;
-                Stored::Settings {
-                    settings: settings.clone(),
-                    unset: unset.clone(),
-                    shown,
-                }
-            }
+        match change {
+            ReviewChange::Settings { settings, unset } => updates.push(UpdateSpace {
+                settings: settings.clone(),
+                unset: unset.clone(),
+                ..UpdateSpace::default()
+            }),
             ReviewChange::SecretSet { name, value, force } => {
                 check_secret_name(name)?;
+                refuse_twice(&mut named, name)?;
                 app.refuse_unprotected(Some(&space), Asked::Secret)?;
-                Stored::SecretSet {
+                secrets.push(Stored::SecretSet {
                     name: name.clone(),
                     sealed: app.auth.seal_review_value(&id, value)?,
                     force: *force,
                     replaces: existing.contains(name),
-                }
+                });
             }
             ReviewChange::SecretDelete { name, force } => {
                 check_secret_name(name)?;
-                Stored::SecretDelete {
+                refuse_twice(&mut named, name)?;
+                secrets.push(Stored::SecretDelete {
                     name: name.clone(),
                     force: *force,
                     exists: existing.contains(name),
-                }
+                });
             }
-        });
+        }
     }
+    let mut stored = Vec::new();
+    if !updates.is_empty() {
+        stored.push(settings_stored(&space.settings, &updates)?);
+    }
+    stored.extend(secrets);
     let now = app.now();
     let row = Row {
         id,
@@ -357,6 +476,13 @@ pub async fn create(
         )
         .into());
     }
+    // A sealed value is emptied when the review runs out, not at the next
+    // sweep (DB-26 (6)); the reads of a review and the sweep do it as well.
+    let (store, wait) = (app.store.clone(), REVIEW_SECS as u64 + 1);
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+        let _ = store.empty_expired_reviews(i64::MAX).await;
+    });
     Ok(created(&to_api(&row, now)?))
 }
 
@@ -369,6 +495,9 @@ pub async fn get(
     let Some(dashboard) = caller.p.dashboard else {
         return Err(review_required("only the dashboard's token reads a review").into());
     };
+    // With the dashboard off no review is read (DB-26 (7)).
+    super::refuse_with_dashboard_off(&app)?;
+    let _ = app.store.empty_expired_reviews(app.now()).await;
     let row = app
         .store
         .review(&id)
@@ -445,52 +574,144 @@ fn instances(force: bool) -> &'static str {
     }
 }
 
+/// Why a review stopped, and what it made before: the page and the answer
+/// say both (DB-26 (5)).
+#[derive(Debug)]
+pub struct Failed {
+    pub error: Error,
+    /// The changes made, in words.
+    pub made: Vec<String>,
+    /// The changes not made, in words.
+    pub left: Vec<String>,
+}
+
+impl Failed {
+    /// What is recorded: the code, then how many of how many were made.
+    pub fn outcome(&self) -> String {
+        format!(
+            "{} {}/{}",
+            self.error.code.as_str(),
+            self.made.len(),
+            self.made.len() + self.left.len()
+        )
+    }
+
+    /// The page's words on what was and was not made.
+    pub fn lines(&self) -> String {
+        let say = |list: &[String]| {
+            if list.is_empty() {
+                "nothing".to_owned()
+            } else {
+                list.join(" ")
+            }
+        };
+        format!(
+            "Made before it stopped: {}. Not made: {}",
+            say(&self.made),
+            say(&self.left)
+        )
+    }
+}
+
 /// Makes the changes of a review that was used, as `person`, by their
-/// session. First the space must still have the revision the review noted
-/// and be the same space; if not, nothing is done. Then each change is made
-/// by the handler of its ordinary route, in order, and the first refusal
-/// ends the review (the changes before it were made).
-pub async fn perform(app: &Arc<App>, person: Principal, ctx: Ctx, row: &Row) -> Result<(), Error> {
-    let stored = stored_of(row)?;
-    let current = app.store.space_by_name(&row.space_name).await?;
-    let current = current
-        .filter(|space| space.id == row.space_id && space.revision == row.space_revision)
+/// session (DB-26 (2), (3), (5)):
+///
+/// 1. the space must be the same one, and the names of its secrets that the
+///    review touches must be as the review noted them; if not, nothing is
+///    done;
+/// 2. the settings of the review are made as **one** update, conditional on
+///    the revision the space had when the review was prepared: the update's
+///    own transaction is the check, so no value of a setting the review did
+///    not show is written, and nothing is made if another person changed
+///    the space;
+/// 3. then each secret, in order, by the handler of its ordinary route; the
+///    first refusal ends the review, and the answer says what was made.
+pub async fn perform(app: &Arc<App>, person: Principal, ctx: Ctx, row: &Row) -> Result<(), Failed> {
+    let stored = stored_of(row).map_err(|error| Failed {
+        error,
+        made: Vec::new(),
+        left: Vec::new(),
+    })?;
+    let lines: Vec<String> = stored
+        .iter()
+        .map(|change| words(std::slice::from_ref(change)).join(" "))
+        .collect();
+    let stopped = |error: Error, made: usize| Failed {
+        error,
+        made: lines[..made].to_vec(),
+        left: lines[made..].to_vec(),
+    };
+    let changed = |what: &str| {
+        Error::new(
+            ErrorCode::ReviewObjectChanged,
+            format!(
+                "{what} changed after this review was prepared, so the review makes nothing of \
+                 what it shows. Prepare the change again.",
+            ),
+        )
+    };
+    let space = app
+        .store
+        .space_by_name(&row.space_name)
+        .await
+        .map_err(|e| stopped(e.into(), 0))?
+        .filter(|space| space.id == row.space_id)
         .ok_or_else(|| {
-            Error::new(
-                ErrorCode::ReviewObjectChanged,
-                format!(
-                    "The space {} changed after this review was prepared, so none of its \
-                     changes was made. Prepare the change again.",
-                    visible(&row.space_name)
-                ),
+            stopped(
+                changed(&format!("The space {}", visible(&row.space_name))),
+                0,
             )
         })?;
-    let _ = current;
-    for change in stored {
+    // The secrets it touches are as they were when the review was shown.
+    let names: Vec<String> = app
+        .store
+        .list_secrets(space.id)
+        .await
+        .map_err(|e| stopped(e.into(), 0))?
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    for change in &stored {
+        let moved = match change {
+            Stored::SecretSet { name, replaces, .. } => names.contains(name) != *replaces,
+            Stored::SecretDelete { name, exists, .. } => names.contains(name) != *exists,
+            Stored::Settings { .. } => false,
+        };
+        if moved {
+            return Err(stopped(
+                changed(&format!(
+                    "The secrets of the space {}",
+                    visible(&row.space_name)
+                )),
+                0,
+            ));
+        }
+    }
+    for (made, change) in stored.into_iter().enumerate() {
         let caller = || Caller::of_person(person.clone(), ctx.clone());
-        let name = || Path(row.space_name.clone());
         let done = match change {
             Stored::Settings {
                 settings, unset, ..
-            } => {
-                // Each on the revision the space has now: the first has the
-                // one noted, and a later one follows an earlier of this review.
-                let Some(now) = app.store.space_by_name(&row.space_name).await? else {
-                    return Err(error_of(super::not_found("space with this name")));
-                };
-                super::spaces::update(
-                    State(app.clone()),
-                    caller(),
-                    name(),
-                    IfMatch(now.revision),
-                    Json(UpdateSpace {
-                        settings,
-                        unset,
-                        ..UpdateSpace::default()
-                    }),
-                )
-                .await
-            }
+            } => super::spaces::update(
+                State(app.clone()),
+                caller(),
+                Path(row.space_name.clone()),
+                IfMatch(row.space_revision),
+                Json(UpdateSpace {
+                    settings,
+                    unset,
+                    ..UpdateSpace::default()
+                }),
+            )
+            .await
+            .map_err(|error| {
+                let error = error_of(error);
+                if error.code == ErrorCode::ConflictRevision {
+                    changed(&format!("The space {}", visible(&row.space_name)))
+                } else {
+                    error
+                }
+            }),
             Stored::SecretSet {
                 name: secret,
                 sealed,
@@ -498,9 +719,12 @@ pub async fn perform(app: &Arc<App>, person: Principal, ctx: Ctx, row: &Row) -> 
                 ..
             } => {
                 let Some(value) = app.auth.open_review_value(&row.id, &sealed) else {
-                    return Err(Error::new(
-                        ErrorCode::StorageDatabaseUnavailable,
-                        "a secret of this review cannot be opened",
+                    return Err(stopped(
+                        Error::new(
+                            ErrorCode::StorageDatabaseUnavailable,
+                            "a secret of this review cannot be opened",
+                        ),
+                        made,
                     ));
                 };
                 super::secrets::put(
@@ -513,23 +737,23 @@ pub async fn perform(app: &Arc<App>, person: Principal, ctx: Ctx, row: &Row) -> 
                     }),
                 )
                 .await
+                .map_err(error_of)
             }
             Stored::SecretDelete {
                 name: secret,
                 force,
                 ..
-            } => {
-                super::secrets::delete(
-                    State(app.clone()),
-                    caller(),
-                    Path((row.space_name.clone(), secret)),
-                    Query(DeleteSecretQuery { force: Some(force) }),
-                )
-                .await
-            }
+            } => super::secrets::delete(
+                State(app.clone()),
+                caller(),
+                Path((row.space_name.clone(), secret)),
+                Query(DeleteSecretQuery { force: Some(force) }),
+            )
+            .await
+            .map_err(error_of),
         };
         if let Err(error) = done {
-            return Err(error_of(error));
+            return Err(stopped(error, made));
         }
     }
     Ok(())

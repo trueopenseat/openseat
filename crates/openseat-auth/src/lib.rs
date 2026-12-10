@@ -243,6 +243,10 @@ pub struct DashboardSession {
     /// or a provider asked again); `None` for an ordinary sign-in through a
     /// provider. Read for the reads of administrators (design, C7).
     pub signed_in_at: Option<Millis>,
+    /// When the token was replaced by a renewal, if it was: the request came
+    /// within the grace after it (DB-27). A followed stream opened so ends
+    /// with that grace.
+    pub replaced_at: Option<Millis>,
 }
 
 impl Principal {
@@ -488,14 +492,19 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// The principal of the token a followed stream was opened with, when
     /// the stream checks its caller again. As [`Auth::authenticate_bearer`],
     /// but the dashboard's token is good although it was replaced since
-    /// (DB-25 (1)).
+    /// (DB-25 (1)), unless the stream was opened with a token that was
+    /// already replaced: `opened_replaced` is the time of that replacement,
+    /// and the stream ends with the grace after it (DB-27 (2)).
     pub async fn authenticate_bearer_again(
         &self,
         value: &str,
         source_addr: Option<IpAddr>,
+        opened_replaced: Option<Millis>,
     ) -> Result<Principal> {
         if dashboard::is_dashboard_token_shape(value) {
-            return self.authenticate_dashboard_again(value, source_addr).await;
+            return self
+                .authenticate_dashboard_again(value, source_addr, opened_replaced)
+                .await;
         }
         self.authenticate_bearer(value, source_addr).await
     }
@@ -639,6 +648,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let store = &self.inner.store;
         store.delete_expired_auth_codes(now).await.map_err(db)?;
         store.delete_expired_dashboard(now).await.map_err(db)?;
+        store.empty_expired_reviews(now).await.map_err(db)?;
         store
             .delete_expired_reviews(now - review::KEPT_AFTER_MS)
             .await

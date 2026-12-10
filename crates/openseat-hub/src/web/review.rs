@@ -14,14 +14,14 @@
 use super::account::signed_in;
 use super::{Note, SIGNIN_PATH, escape, page_with_targets, redirect, status_of};
 use crate::api::Ctx;
-use crate::api::reviews::{self, page_path, stored_of, visible, words};
+use crate::api::reviews::{self, failure, page_path, stored_of, visible, words};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use openseat_auth::Principal;
 use openseat_store::model::Review;
-use openseat_store::repo::ReviewRepo;
+use openseat_store::repo::{ReviewRepo, SpaceRepo};
 use openseat_types::Error;
 use openseat_types::api::encode_segment;
 use std::sync::Arc;
@@ -70,12 +70,20 @@ fn gone(app: &App, ctx: &Ctx) -> Response {
     )
 }
 
-/// The changes, in words, for the page.
-fn changes_html(row: &Review) -> Result<String, Error> {
+/// The changes, in words, for the page. The space is named by its name,
+/// its kind and its id, so that two spaces are not taken for one another
+/// (DB-26 (8)).
+async fn changes_html(app: &App, row: &Review) -> Result<String, Error> {
     let lines = words(&stored_of(row)?);
+    let kind = match app.store.space_by_name(&row.space_name).await? {
+        Some(space) if space.id == row.space_id => format!("{:?}", space.kind).to_lowercase(),
+        _ => "no longer existing".to_owned(),
+    };
     let mut out = format!(
-        "<p>The dashboard asks the Hub to change the space <strong>{}</strong>:</p><ul>",
-        escape(&visible(&row.space_name))
+        "<p>The dashboard asks the Hub to change the space <strong>{}</strong> (kind: {}; id: {}):</p><ul>",
+        escape(&visible(&row.space_name)),
+        escape(&visible(&kind)),
+        escape(&row.space_id.to_string())
     );
     for line in lines {
         out.push_str(&format!("<li>{}</li>", escape(&line)));
@@ -94,6 +102,10 @@ pub async fn show(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
+    // With the dashboard off no review is shown (DB-26 (7)).
+    if crate::dashboard::origin(&app.config).is_none() {
+        return gone(&app, &ctx);
+    }
     let Some(p) = signed_in(&app, &ctx, &headers).await else {
         return to_sign_in(&id);
     };
@@ -110,11 +122,24 @@ pub async fn show(
     };
     let now = app.now();
     if row.used_at.is_some() {
+        let counts = failure(&row)
+            .and_then(|(_, made, total)| Some((made?, total?)))
+            .map(|(made, total)| format!(" {made} of {total} changes were made before it stopped."))
+            .unwrap_or_default();
         let note = match &row.outcome {
-            Some(done) if done == "done" => "This review was agreed to and its changes were made.",
-            Some(_) => "This review was agreed to, and a change was refused. Nothing more is done.",
-            None => "This review was agreed to and its changes are being made.",
+            Some(done) if done == "done" => {
+                "This review was agreed to and its changes were made in the Hub. A secret's new \
+                 value reaches an instance as the deployer replaces it."
+                    .to_owned()
+            }
+            Some(_) => format!(
+                "This review was agreed to, and a change was refused. Nothing more is done.{counts}"
+            ),
+            None => "This review was agreed to and its changes are being made. If this stays, \
+                     the Hub stopped before it ended; prepare the change again."
+                .to_owned(),
         };
+        let note = note.as_str();
         return plain(
             &app,
             &ctx,
@@ -124,6 +149,8 @@ pub async fn show(
         );
     }
     if row.expires_at <= now {
+        // A sealed value does not wait for a sweep (DB-26 (6)).
+        let _ = app.store.empty_expired_reviews(now).await;
         return plain(
             &app,
             &ctx,
@@ -132,7 +159,7 @@ pub async fn show(
             &back_link(&app, &row, "Back to the dashboard"),
         );
     }
-    let words = match changes_html(&row) {
+    let words = match changes_html(&app, &row).await {
         Ok(html) => html,
         Err(e) => return plain(&app, &ctx, status_of(e.code), Note::Error(&e.message), ""),
     };
@@ -155,6 +182,10 @@ pub async fn decide(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
+    // With the dashboard off no review is confirmed (DB-26 (7)).
+    if crate::dashboard::origin(&app.config).is_none() {
+        return gone(&app, &ctx);
+    }
     let Some(p) = signed_in(&app, &ctx, &headers).await else {
         return to_sign_in(&id);
     };
@@ -175,10 +206,13 @@ pub async fn decide(
                 StatusCode::CONFLICT,
                 "This review was agreed to once already. A review is used once.",
             ),
-            Ok(Some(row)) if row.session_id == session => (
-                StatusCode::GONE,
-                "This review ran out before it was agreed to. Nothing was changed.",
-            ),
+            Ok(Some(row)) if row.session_id == session => {
+                let _ = app.store.empty_expired_reviews(app.now()).await;
+                (
+                    StatusCode::GONE,
+                    "This review ran out before it was agreed to. Nothing was changed.",
+                )
+            }
             _ => return gone(&app, &ctx),
         };
         return plain(&app, &ctx, status, Note::Error(note), "");
@@ -186,7 +220,7 @@ pub async fn decide(
     let result = make(&app, p, ctx.clone(), &row).await;
     let outcome = match &result {
         Ok(()) => "done".to_owned(),
-        Err(e) => e.code.as_str().to_owned(),
+        Err(failed) => failed.outcome(),
     };
     if let Err(e) = app.store.finish_review(&row.id, &outcome, app.now()).await {
         tracing::warn!(error = %e, "a review's outcome could not be recorded");
@@ -202,16 +236,25 @@ pub async fn decide(
                 "",
             ),
         },
-        Err(e) => plain(
+        Err(failed) => plain(
             &app,
             &ctx,
-            status_of(e.code),
-            Note::Error(&e.message),
-            &back_link(&app, &row, "Back to the dashboard"),
+            status_of(failed.error.code),
+            Note::Error(&failed.error.message),
+            &format!(
+                "<p>{}.</p>{}",
+                escape(&failed.lines()),
+                back_link(&app, &row, "Back to the dashboard")
+            ),
         ),
     }
 }
 
-async fn make(app: &Arc<App>, person: Principal, ctx: Ctx, row: &Review) -> Result<(), Error> {
+async fn make(
+    app: &Arc<App>,
+    person: Principal,
+    ctx: Ctx,
+    row: &Review,
+) -> Result<(), reviews::Failed> {
     reviews::perform(app, person, ctx, row).await
 }

@@ -125,6 +125,19 @@ impl ReviewRepo for PgStore {
         })
     }
 
+    async fn empty_expired_reviews(&self, now: Millis) -> StoreResult<u64> {
+        with_retry!(self, "empty_expired_reviews", |tx| {
+            let n = tx
+                .execute(
+                    sql("UPDATE reviews SET changes = '[]'
+                         WHERE used_at IS NULL AND expires_at <= $1 AND changes <> '[]'")
+                    .bind(now),
+                )
+                .await?;
+            Ok(End::Commit(n))
+        })
+    }
+
     async fn delete_expired_reviews(&self, before: Millis) -> StoreResult<u64> {
         with_retry!(self, "delete_expired_reviews", |tx| {
             let n = tx

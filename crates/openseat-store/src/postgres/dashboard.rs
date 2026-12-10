@@ -50,6 +50,15 @@ pub(super) const DELETE_DASHBOARD_CODES_OF: &str =
 impl DashboardRepo for PgStore {
     async fn insert_dashboard_code(&self, code: &DashboardCode) -> StoreResult<()> {
         with_retry!(self, "insert_dashboard_code", |tx| {
+            // The session's row first, as making and ending its tokens do
+            // (DB-27 (4)): two codes made at once count each other, so that
+            // the limit of unused codes holds under load.
+            let locked = tx
+                .guard_ids(sql(super::sessions::LOCK_SESSION).bind(code.session_id.to_string()))
+                .await?;
+            if locked.is_some_and(|ids| ids.is_empty()) {
+                return Ok(End::Rollback(()));
+            }
             tx.execute(
                 sql(
                     "INSERT INTO dashboard_codes (id, created_at, updated_at, revision,
