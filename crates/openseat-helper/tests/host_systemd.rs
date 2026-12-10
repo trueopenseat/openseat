@@ -3258,7 +3258,7 @@ fn after_a_helper_killed_between_a_timer_and_the_stop_of_the_earlier_one_one_tim
         let killed = openseat_helper::deadline::arm_deadline(
             &Killed,
             &unit,
-            Duration::from_secs(60),
+            boot_ms() + 60_000,
             program.clone(),
         );
         assert!(killed.is_err());

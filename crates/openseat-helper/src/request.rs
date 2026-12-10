@@ -782,13 +782,15 @@ impl Helper {
             unit,
             result_dir.as_deref().and_then(|dir| dir.to_str()),
         );
-        let left = crate::deadline::time_left(deadline_ms, now_ms);
-        crate::deadline::arm_deadline(self.timers.as_ref(), unit, left, program).map_err(
-            |message| {
-                Refusal::new(
+        crate::deadline::arm_deadline(self.timers.as_ref(), unit, deadline_ms, program).map_err(
+            |error| match error {
+                crate::deadline::ArmError::Busy(message) => {
+                    Refusal::new(HelperErrorCode::Busy, message)
+                }
+                crate::deadline::ArmError::Failed(message) => Refusal::new(
                     HelperErrorCode::Failed,
                     format!("the deadline of `{unit}` was not armed: {message}"),
-                )
+                ),
             },
         )?;
         Ok(Reply::Done)

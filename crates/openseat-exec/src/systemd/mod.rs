@@ -1969,6 +1969,18 @@ mod tests {
         assert!(!backend.capabilities().moving_deadline);
     }
 
+    /// The probe is the first thing the backend asks of the helper, and
+    /// the question about deadlines comes after it (C154(6)).
+    #[tokio::test]
+    async fn the_probe_is_asked_before_the_helper_is_asked_about_deadlines() {
+        let current = deadline_helper(u32::MAX);
+        let backend = backend_on(&current);
+        let _ = Backend::establish(&backend).await;
+        let asked = current.operations();
+        assert_eq!(asked.first(), Some(&"probe"), "{asked:?}");
+        assert!(asked.contains(&"set_deadline"), "{asked:?}");
+    }
+
     /// A helper that was upgraded and then put back, or whose answer
     /// changes, is believed at its next answer: a deadline it refuses as
     /// unknown makes the backend stop saying that it has one.
