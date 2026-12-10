@@ -1105,3 +1105,58 @@ token and "Sign out everywhere else" ask for none.
 *   The "someone else signed in" check is tested for `oidc` only.
 *   A provider that really honours `prompt=login`, `max_age=0` and
     `ForceAuthn` was not run; the tests use a stand-in provider.
+
+## Reviews (dashboard, piece D3a3, 2026-12-10)
+
+The dashboard's token cannot change a setting or a secret (the table of
+`dashboard_table.rs`). A review lets a person agree to such a change in a
+page the dashboard does not write; the Hub then makes it as the person.
+
+*   **Who prepares.** Only the dashboard's token, and only for a space
+    where the person has a role that may make the change; a person with no
+    role gets the refusal the ordinary route gives. The change is data
+    (names and values), and is checked as the ordinary route checks it
+    when it is prepared and again when it is made.
+*   **What has words.** Settings of the first strength (a fixed list in
+    `is_confirm_key`) and secrets. A setting of the higher strengths, and
+    any other kind of change, gets `auth.review_required` and no review: a
+    test walks the table. A new setting is not on the list until someone
+    puts it there.
+*   **The page.** `GET /auth/review/<id>` shows the Hub's words, never a
+    string of the dashboard's (the space name and a secret's name are
+    checked, and odd characters are made visible). `POST` decides. Both read
+    the session cookie; the page is of the Hub's own host, with the Hub's
+    policy, no script, `no-store`. It is a changing page: it is in
+    `WEB_ROUTES` and `changing_pages`, so the origin and marking tests run
+    over it. `return_to` is a short path under the dashboard's origin, which
+    the Hub puts after the configured origin and nothing else.
+*   **The session.** A review belongs to the session of the token that
+    prepared it, and another session's cookie gets `not_found`. It is
+    deleted with the session in the same transaction (both databases).
+*   **One use.** The use is one statement that decides who gets the review
+    and marks it, so two presses make the changes once; the other gets
+    `review.used`.
+*   **A short life.** Five minutes to agree; the row is kept an hour more
+    and the sweep removes it. A press after the five minutes makes nothing.
+*   **The revision.** The review notes the space's revision; the changes
+    are made on that revision (`If-Match` of the ordinary routes), so a
+    space that changed refuses all of them. The changes are made in order;
+    if one fails the review is `failed`, with the error, and the ones
+    before it stay made: each is an ordinary change with its own event.
+*   **Secrets.** A secret's value is sealed in the row with the Hub's key
+    at prepare time (the same key as the stored secrets) and removed from
+    the row when the review ends. `Debug` of a change shows no value; no
+    event, log line or answer has it.
+*   **No sign-in.** A review reads the session and writes nothing to it
+    (`live_session_touching(false)` is not needed: the page's cookie is the
+    ordinary one and the review makes no `signed_in_at`). A test shows that
+    after a review a change needing a fresh sign-in still needs one (DB-5).
+*   **At most five** reviews wait for a session, decided under an advisory
+    lock on PostgreSQL.
+*   **What is left.** The strong kind (D3a4), the words for other changes,
+    the dashboard's own pages (D3b). Firefox and WebKit have not run the
+    page. A review that is half made (one change failed) is not undone.
+*   **Tests.** `tests/reviews.rs`, the unit tests of `api/reviews.rs`, the
+    store's conformance (`crud::reviews`), `hub_marking`, `dashboard_serving`
+    and `dashboard_token`.
+

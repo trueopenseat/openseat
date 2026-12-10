@@ -677,6 +677,15 @@ provider that is set, in place of a sign-in at most 15 minutes old. A plain
 `openseat login` now asks for the password again, or a browser session at
 most five minutes old.
 
+### Reviews (dashboard D3a3)
+
+One migration (the twenty-fifth, `reviews`), applied by the Hub at start. A
+review row holds the changes the dashboard prepared, with a secret's value
+sealed under the Hub's key. Rows are removed an hour after they end. The
+migration is not reversible by the Hub itself; to go back, restore the
+backup taken before the upgrade. Nothing else changes for a Hub with the
+dashboard off.
+
 ## Moving to PostgreSQL
 
 An installation on SQLite moves to PostgreSQL with `openseat-hub db copy`

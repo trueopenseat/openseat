@@ -11046,3 +11046,28 @@ The round answers decision C142 of the specification (the review
   is made. `tests/cluster_storage.rs` uses it for a copy of the data
   directory, and gives the first node of the attribute-times test the
   same kind of file system as the second.
+
+### Dashboard, piece D3a3: reviews
+
+- New table `reviews` (migration 25; the number is provisional until it is
+  merged) on both databases, with its conformance test and copy spec. A
+  review is the person's agreement to a change that the dashboard's token
+  may not make by itself.
+- `POST /api/v1/reviews` (by the dashboard's token) prepares a review of
+  settings of the first strength (*Confirm*) and of secrets, as data;
+  `GET /api/v1/reviews/{id}` reads it. New error codes `review.expired`
+  (410), `review.used` (409), `review.object_changed` (409) and
+  `review.too_many` (429).
+- The page `/auth/review/<id>` on the Hub's host shows the change in the
+  Hub's words. Agreeing makes the changes as the person, by their session,
+  through the ordinary handlers, on the revision the review noted, and
+  redirects to the dashboard.
+- A review is used once, lives five minutes, belongs to its session, ends
+  with it (at most five wait), and never makes a session or a token
+  "recently signed in". The value of a secret is sealed in the row.
+- Every other change keeps `auth.review_required`; no review can be made for
+  it (the strong kind and the other words come in D3a4).
+- Docs: `docs/reviews.md`; the security review; the upgrade note.
+- Tests: `tests/reviews.rs` (12), unit tests of the words and the limits,
+  the store's conformance on both databases; the table of the dashboard's
+  token lists the two routes.
