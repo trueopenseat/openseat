@@ -564,9 +564,10 @@ fn the_dashboard_shows_runs_a_schedule_parameters_and_variants_and_changes_a_sch
     };
     let mut expected = vec![
         refused("400 (Bad Request)"),
-        refused("403 (Forbidden)"),
-        refused("403 (Forbidden)"),
-        refused("403 (Forbidden)"),
+        // The space seen only through its visibility: its Status tab asks for
+        // the instances, which the Hub shows to collaborators only (DB-36
+        // leaves that read alone); its Schedule and Parameters tabs are not
+        // shown, so they ask nothing.
         refused("403 (Forbidden)"),
         refused("404 (Not Found)"),
         refused("404 (Not Found)"),
@@ -1169,8 +1170,14 @@ fn the_dashboard_shows_a_space_the_tabs_of_its_kind_and_a_viewer_its_runs_and_lo
         !text("viewer_schedule_address").contains("Schedule"),
         "{seen}"
     );
+    // The viewer opens the Status tab twice (the space, and the address of a
+    // Schedule tab that is not shown, which falls back to Status); each asks
+    // for the instances, which the Hub shows to collaborators only. Nothing
+    // else is refused.
     let errors = seen["console_errors"].as_array().unwrap();
-    assert!(errors.is_empty(), "{seen}");
+    let forbidden = "Failed to load resource: the server responded with a status of 403 (Forbidden)";
+    assert_eq!(errors.len(), 2, "{seen}");
+    assert!(errors.iter().all(|e| e.as_str() == Some(forbidden)), "{seen}");
 }
 
 fn tabs_of(seen: &serde_json::Value, kind: &str) -> Vec<String> {
