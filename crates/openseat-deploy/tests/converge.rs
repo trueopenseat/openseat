@@ -67,3 +67,25 @@ async fn a_node_that_lacks_what_the_version_needs_keeps_its_instances() {
     assert_eq!(unavailable_events(&hub), 1);
     assert_eq!(hub.instances(space.id, InstanceState::Ready), ready);
 }
+
+/// [C144 L3] A version a node cannot start is forgotten when its space is
+/// deleted: the list a node publishes does not grow without end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_space_leaves_no_version_the_node_cannot_start() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    let project = project("sales", "");
+    hub.deploy(space.id, &fastapi_files(&project, MAIN_PY))
+        .await;
+    let version = hub.active_version(space.id).await;
+    let dir = environment_dir(&hub, &version).await;
+    std::fs::remove_dir_all(&dir).ok();
+    hub.deployer.converge(space.id).await;
+    assert_eq!(hub.deployer.unavailable_versions(), vec![version.id]);
+    hub.deployer.delete_space(space.id, None).await.unwrap();
+    hub.deployer.converge(space.id).await;
+    assert!(
+        hub.deployer.unavailable_versions().is_empty(),
+        "the version of a deleted space is still listed"
+    );
+}

@@ -963,7 +963,12 @@ impl Dispatcher {
                         continue;
                     }
                     *versions.entry(i.version_id).or_default() += 1;
-                    if i.state == InstanceState::Ready && core.takes_new_work(i) {
+                    // An instance that is starting is counted with its
+                    // slots: the others do not start one more for the
+                    // same missing slots in the meantime (C144 L9).
+                    if matches!(i.state, InstanceState::Ready | InstanceState::Starting)
+                        && core.takes_new_work(i)
+                    {
                         free_slots = free_slots.saturating_add(slots.saturating_sub(i.in_use));
                     }
                 }

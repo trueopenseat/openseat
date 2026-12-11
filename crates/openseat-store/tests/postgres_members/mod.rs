@@ -758,6 +758,34 @@ async fn of_two_first_members_that_activate_at_once_one_is_not_seen() {
     }
 }
 
+/// Two first members of an installation that is not confirmed that
+/// activate at once never pass the confirmation both: one is `Yes`, and the
+/// other, which finds the first active, is `Unconfirmed` (C98). The
+/// schema's lock puts the two activations in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_members_that_activate_at_once_do_not_both_pass_the_confirmation() {
+    for round in 0..8 {
+        let Some(case) = case().await else { return };
+        let one = case.open().await;
+        let two = case.open().await;
+        let a = joined(&one, "a").await;
+        let b = joined(&two, "b").await;
+        let (x, y) = if round % 2 == 0 {
+            tokio::join!(one.activate_member(&a.id), two.activate_member(&b.id))
+        } else {
+            let (y, x) = tokio::join!(two.activate_member(&b.id), one.activate_member(&a.id));
+            (x, y)
+        };
+        let mut answers = [x.unwrap(), y.unwrap()];
+        answers.sort_by_key(|answer| *answer == MemberActivated::Unconfirmed);
+        assert_eq!(
+            answers,
+            [MemberActivated::Yes, MemberActivated::Unconfirmed],
+            "round {round}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------
 // The hold (C96, C108).
 

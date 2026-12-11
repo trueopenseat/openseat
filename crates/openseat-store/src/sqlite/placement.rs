@@ -3,8 +3,12 @@
 //! piece 5.2c1; C84, C99, C126).
 //!
 //! A SQLite database is one process's at a time, and its Hub sets no
-//! placement: its dispatcher decides alone, and these tables stay empty.
-//! The methods are here all the same, with the rules of
+//! placement: its dispatcher decides alone, and no entry or bound row is
+//! made. A write that changes what a spec is built from still makes the
+//! space's placement row and raises its number, as on PostgreSQL, so that
+//! one database holds what the other does (C144 L5); the row is small and
+//! is removed with the space. The methods are here all the same, with the
+//! rules of
 //! [`crate::placement`], so that both databases keep one contract. SQLite
 //! has one writer: the transaction of a write is the lock under which a
 //! decision is made.

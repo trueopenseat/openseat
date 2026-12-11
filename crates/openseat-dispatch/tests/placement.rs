@@ -1615,6 +1615,29 @@ async fn a_queued_give_back_frees_a_place_that_stayed_at_the_old_number() {
     drop(busy);
 }
 
+/// [C144 L9] An instance that is starting counts for its slots in what the
+/// node publishes, so that the other nodes do not add one each for the
+/// same `spare_slots` while it starts.
+#[tokio::test]
+async fn a_starting_instance_counts_for_its_slots_in_what_the_node_publishes() {
+    let places = Places::default();
+    let h = Hub::new();
+    let _node = h.join(&places, None);
+    let app = service(4);
+    wanted(&h, &app, "h1").await;
+    h.fake.push_behaviour(Behaviour::ReadyAfterProbes(5));
+    let waiting = asking(&h, &app);
+    h.run(Duration::from_millis(300)).await;
+    assert_eq!(h.in_state(app.space, InstanceState::Starting).len(), 1);
+    let published = h.d.published_spaces();
+    assert_eq!(published.len(), 1);
+    assert_eq!(
+        published[0].free_slots, 1,
+        "the starting instance's slot is not counted"
+    );
+    waiting.abort();
+}
+
 /// [52c1b-fix L5] A reclaim refused for another reason than room is told
 /// from one refused as full: held by another member is `space_elsewhere`
 /// with the event `space.held_elsewhere`, and a user's row elsewhere is
