@@ -1,8 +1,8 @@
 -- Migration 26: reviews (D3a3; design `dashboard.md`, §5).
 --
--- It follows migration 25 of the dashboard's token (D3a2). The twin of the
+-- It follows migration 26 of the dashboard's token (D3a2). The twin of the
 -- SQLite file of the same number, translated (the test
--- `migration_26_is_sqlite_s_translated`).
+-- `migration_27_is_sqlite_s_translated`).
 --
 -- By the rules for migrations that run beside serving members (C105): only
 -- a new table and its indexes are made here.

@@ -351,6 +351,10 @@ impl SpaceRepo for SqliteStore {
     async fn update_space(&self, space: &Space) -> StoreResult<Space> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         let stored = self.update_space_on(&mut tx, space).await?;
+        // The row is written from what a spec is built: an activation, a
+        // change of settings, a new name or type. Its number moves with
+        // the write (stage 5, piece 5.2c2).
+        super::placement::raise_in(&mut tx, &space.id.to_string()).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(stored)
     }
@@ -897,6 +901,8 @@ impl SqliteStore {
                 }
             }
         }
+        // A secret set or deleted changes what a spec is built from.
+        super::placement::raise_in(&mut tx, &space).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(secrets_revision)
     }

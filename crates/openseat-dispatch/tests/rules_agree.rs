@@ -79,11 +79,11 @@ async fn agree(limits: PlaceLimits, seed: u64, steps: usize) {
             }
             6..=7 => {
                 let asked = store
-                    .shrink_place(&member.id, space.id, version, wanted, limits.min)
+                    .shrink_place(&member.id, space.id, version, wanted, limits.min, None)
                     .await
                     .unwrap();
                 let answered = node
-                    .shrink(space.id, version, wanted, limits.min)
+                    .shrink(space.id, version, wanted, limits.min, None)
                     .await
                     .unwrap();
                 assert_eq!(answered, asked, "{what}: scaling down");

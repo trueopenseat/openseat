@@ -440,6 +440,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             ));
         };
         self.end_sessions(actor.user.id, Some(keep)).await?;
+        self.end_unclaimed_approvals(actor.user.id).await?;
         let mut event =
             Event::new("sign_out.others", self.now()).actor(actor.user.id, actor.source_addr);
         event.detail = serde_json::json!({ "user": actor.user.name });

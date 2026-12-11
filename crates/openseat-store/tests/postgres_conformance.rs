@@ -584,6 +584,10 @@ cases! {
         conformance::placement::the_maximum_and_a_stale_number,
     placement_a_new_number_for_the_same_instances =>
         conformance::placement::a_new_number_for_the_same_instances,
+    placement_a_place_stamped_anew_stays_under_the_maximum_of_one_member =>
+        conformance::placement::a_place_stamped_anew_stays_under_the_maximum_of_one_member,
+    placement_two_members_stamping_places_anew_stay_under_the_maximum =>
+        conformance::placement::two_members_stamping_places_anew_stay_under_the_maximum,
     placement_the_minimum => conformance::placement::the_minimum,
     placement_the_comparison_subtracts_and_adds_nothing =>
         conformance::placement::the_comparison_subtracts_and_adds_nothing,
@@ -933,20 +937,31 @@ fn migration_22_is_sqlite_s_translated() {
 }
 
 #[test]
-fn migration_28_is_sqlite_s_translated() {
-    let sqlite = statements(include_str!("../migrations/sqlite/0028_change_note.sql"));
-    let postgres = statements(include_str!("../migrations/postgres/0028_change_note.sql"));
+fn migration_29_is_sqlite_s_translated() {
+    let sqlite = statements(include_str!("../migrations/sqlite/0029_change_note.sql"));
+    let postgres = statements(include_str!("../migrations/postgres/0029_change_note.sql"));
     assert_eq!(sqlite.len(), 1, "{sqlite:#?}");
     let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
     assert_eq!(postgres, want);
 }
 
 #[test]
-fn migration_27_is_sqlite_s_translated() {
-    let sqlite = statements(include_str!("../migrations/sqlite/0027_review_proofs.sql"));
+fn migration_28_is_sqlite_s_translated() {
+    let sqlite = statements(include_str!("../migrations/sqlite/0028_review_proofs.sql"));
     let postgres = statements(include_str!(
-        "../migrations/postgres/0027_review_proofs.sql"
+        "../migrations/postgres/0028_review_proofs.sql"
     ));
+    assert_eq!(sqlite.len(), 2, "{sqlite:#?}");
+    assert!(sqlite[0].ends_with(") STRICT"));
+    let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
+    assert_eq!(postgres, want);
+    assert!(postgres.iter().all(|s| !s.contains("STRICT")));
+}
+
+#[test]
+fn migration_27_is_sqlite_s_translated() {
+    let sqlite = statements(include_str!("../migrations/sqlite/0027_reviews.sql"));
+    let postgres = statements(include_str!("../migrations/postgres/0027_reviews.sql"));
     assert_eq!(sqlite.len(), 2, "{sqlite:#?}");
     assert!(sqlite[0].ends_with(") STRICT"));
     let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
@@ -956,22 +971,11 @@ fn migration_27_is_sqlite_s_translated() {
 
 #[test]
 fn migration_26_is_sqlite_s_translated() {
-    let sqlite = statements(include_str!("../migrations/sqlite/0026_reviews.sql"));
-    let postgres = statements(include_str!("../migrations/postgres/0026_reviews.sql"));
-    assert_eq!(sqlite.len(), 2, "{sqlite:#?}");
-    assert!(sqlite[0].ends_with(") STRICT"));
-    let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
-    assert_eq!(postgres, want);
-    assert!(postgres.iter().all(|s| !s.contains("STRICT")));
-}
-
-#[test]
-fn migration_25_is_sqlite_s_translated() {
     let sqlite = statements(include_str!(
-        "../migrations/sqlite/0025_dashboard_token.sql"
+        "../migrations/sqlite/0026_dashboard_token.sql"
     ));
     let postgres = statements(include_str!(
-        "../migrations/postgres/0025_dashboard_token.sql"
+        "../migrations/postgres/0026_dashboard_token.sql"
     ));
     assert_eq!(sqlite.len(), 4, "{sqlite:#?}");
     assert_eq!(sqlite.iter().filter(|s| s.ends_with(") STRICT")).count(), 2);
@@ -1024,19 +1028,21 @@ fn migration_18_is_sqlite_s_translated() {
     assert!(postgres.iter().all(|s| !s.contains("STRICT")));
 }
 
-/// Undoes migrations 26 to 20 on Postgres: the table of reviews, the
-/// tables of the dashboard's token, the claims of 5.2b2, then the tables of
-/// placement of 5.2c1, then the deadline column and the table of the
-/// spaces' rows, then the members' tables of 5.2a1, then the installation's
-/// id.
+/// Undoes migrations 29 to 20 on Postgres: the note of a change, the proofs
+/// of reviews, the table of reviews, the tables of the dashboard's token,
+/// the count of bound instances of 5.2c2, the claims of 5.2b2, then the
+/// tables of placement of 5.2c1, then the deadline column and the table of
+/// the spaces' rows, then the members' tables of 5.2a1, then the
+/// installation's id.
 const UNDO_20: &str = "ALTER TABLE changes DROP COLUMN note;
-    DELETE FROM schema_migrations WHERE number = 28;
+    DELETE FROM schema_migrations WHERE number = 29;
     DROP TABLE review_proofs;
-    DELETE FROM schema_migrations WHERE number = 27;
+    DELETE FROM schema_migrations WHERE number = 28;
     DROP TABLE reviews;
-    DELETE FROM schema_migrations WHERE number = 26;
+    DELETE FROM schema_migrations WHERE number = 27;
     DROP TABLE dashboard_tokens;
     DROP TABLE dashboard_codes;
+    DELETE FROM schema_migrations WHERE number = 26;
     DELETE FROM schema_migrations WHERE number = 25;
     DROP TABLE cache_claims;
     DROP TABLE old_trees;
@@ -1055,17 +1061,18 @@ const UNDO_20: &str = "ALTER TABLE changes DROP COLUMN note;
     DROP TABLE installation;
     DELETE FROM schema_migrations WHERE number = 20;";
 
-/// Undoes migrations 24, 23, 22, 21, 20, 19 and 18 on Postgres, as `UNDO_20`,
+/// Undoes migrations 25, 24, 23, 22, 21, 20, 19 and 18 on Postgres, as `UNDO_20`,
 /// `UNDO_19` and `UNDO_18` of the SQLite tests do there: what the
 /// baseline at 17 had is left.
 const UNDO_18: &str = "ALTER TABLE changes DROP COLUMN note;
-    DELETE FROM schema_migrations WHERE number = 28;
+    DELETE FROM schema_migrations WHERE number = 29;
     DROP TABLE review_proofs;
-    DELETE FROM schema_migrations WHERE number = 27;
+    DELETE FROM schema_migrations WHERE number = 28;
     DROP TABLE reviews;
-    DELETE FROM schema_migrations WHERE number = 26;
+    DELETE FROM schema_migrations WHERE number = 27;
     DROP TABLE dashboard_tokens;
     DROP TABLE dashboard_codes;
+    DELETE FROM schema_migrations WHERE number = 26;
     DELETE FROM schema_migrations WHERE number = 25;
     DROP TABLE cache_claims;
     DROP TABLE old_trees;
@@ -1128,7 +1135,10 @@ async fn a_populated_database_at_17_takes_migration_18() {
             .fetch_all(&mut conn)
             .await
             .unwrap();
-    assert_eq!(applied, [17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]);
+    assert_eq!(
+        applied,
+        [17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
+    );
     assert_eq!(
         store.space(space.id).await.unwrap().unwrap().name,
         space.name
@@ -1679,6 +1689,7 @@ const WRITE_METHODS: &[&str] = &[
     "start_device_code",
     "decide_device_code",
     "poll_device_code",
+    "delete_approved_device_codes_of_user",
     "delete_expired_device_codes",
     "insert_saml_request",
     "count_saml_refusal",
@@ -1828,6 +1839,7 @@ const WRITE_METHODS: &[&str] = &[
     "shrink_place",
     "restamp_place",
     "declare_place",
+    "make_place",
     "raise_wanted",
     "set_own_entries",
 ];
@@ -2047,6 +2059,12 @@ async fn call(store: &PgStore, method: &str) {
         "poll_device_code" => ignore(
             store
                 .poll_device_code(&code.device_code_hash, NOW, 0)
+                .await
+                .unwrap(),
+        ),
+        "delete_approved_device_codes_of_user" => ignore(
+            store
+                .delete_approved_device_codes_of_user(owner.id)
                 .await
                 .unwrap(),
         ),

@@ -29,10 +29,11 @@ must act, and the end of the log.
 Every response of the Hub has an `X-Openseat-Request-Id` header. An operator
 can find the request by that id in the Hub's log.
 
-For the operator:
+For the operator, as the Hub's user (as root `check` refuses to run when the
+backend is `systemd`, because the helper answers only the Hub's user):
 
 ```bash
-openseat-hub check --config /etc/openseat/hub.toml
+sudo -u openseat openseat-hub check --config /etc/openseat/hub.toml
 ```
 
 ```bash
@@ -1404,10 +1405,16 @@ checks without starting anything. See
 
 HTTP 503. Fault: operator.
 
-The code for a request whose session is with an instance on another
-node that cannot be reached. It belongs to serving one database from
-several nodes, which is not in this release: no Hub of this release
-answers it.
+The code for a request of a user whose own instance of the space runs
+on another node of the cluster. The nodes share, in the database, which
+node holds a user's own instance: a node that finds the row on another
+member starts nothing for that user and answers their requests with this
+code; other users are not affected. It happens when the same user
+arrives a second way, from another device, while a balancer keeps
+browsers on their node. It belongs to serving one database from several
+nodes, which is not in any release: a Hub built for one node never
+answers it. See "A user's own instance" in
+[cluster.md](./cluster.md#where-instances-run).
 
 ### `storage.database_moved`
 

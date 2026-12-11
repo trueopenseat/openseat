@@ -1439,11 +1439,12 @@ impl openseat_types::ports::Placement for StorePort {
         version: openseat_types::id::VersionId,
         wanted: i64,
         min: u32,
+        user: Option<openseat_types::id::UserId>,
     ) -> openseat_types::ports::PortFuture<'a, openseat_types::error::Result<bool>> {
         Box::pin(async move {
             Ok(self
                 .store
-                .shrink_place(&self.node, space, version, wanted, min)
+                .shrink_place(&self.node, space, version, wanted, min, user)
                 .await?)
         })
     }
@@ -1454,11 +1455,15 @@ impl openseat_types::ports::Placement for StorePort {
         version: openseat_types::id::VersionId,
         from: i64,
         to: i64,
-    ) -> openseat_types::ports::PortFuture<'a, openseat_types::error::Result<bool>> {
+        max: u32,
+    ) -> openseat_types::ports::PortFuture<
+        'a,
+        openseat_types::error::Result<openseat_types::ports::Restamped>,
+    > {
         Box::pin(async move {
             Ok(self
                 .store
-                .restamp_place(&self.node, space, version, from, to)
+                .restamp_place(&self.node, space, version, from, to, max)
                 .await?)
         })
     }
@@ -1668,4 +1673,102 @@ async fn with_placement_a_proof_before_the_candidate_claims_its_place_does_not_f
         DeploymentState::Succeeded,
         "the proof did not make the claim of the candidate stale"
     );
+}
+
+/// [C144(1)] A candidate that needs longer than the poll interval takes
+/// over: the poll finds the stored number in the change under way and does
+/// not ask for the change again, which would replace it. The command that
+/// made the change is answered done, and no second candidate is started.
+/// Runs on both databases. The space's gate and the mark of a giving in
+/// flight (C149(4)) also keep the poll's giving away from a change of this
+/// node; the rule of the dispatcher itself (`number_in_hand`) is tested in
+/// `a_change_under_way_for_the_stored_number_is_left_alone`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_candidate_takes_over_while_the_poll_runs_and_the_change_is_not_replaced() {
+    let hub = Hub::new().await;
+    hub.deployer.number_specs();
+    let project = project("slow", "");
+    let space = hub.space("slow").await;
+    hub.deploy(space.id, &fastapi_files(&project, MAIN_PY))
+        .await;
+    hub.deployer.respec(space.id).await;
+    for _ in 0..20 {
+        hub.breathe().await;
+    }
+    let starts = hub.starts();
+    // The candidate needs many probes, so many polls pass before it is ready.
+    hub.fake.push_behaviour(Behaviour::ReadyAfterProbes(40));
+    let change = hub
+        .deployer
+        .set_secret(space.id, hub.user, "TOKEN", "t", false)
+        .await
+        .unwrap();
+    hub.until("the change to begin", || async {
+        hub.store.change(change.id).await.unwrap().unwrap().state == ChangeState::Applying
+    })
+    .await;
+    let mut polls_while_applying = 0;
+    for _ in 0..4000 {
+        let row = hub.store.change(change.id).await.unwrap().unwrap();
+        if row.state.is_terminal() {
+            break;
+        }
+        hub.clock.advance(Duration::from_secs(1));
+        hub.breathe().await;
+        hub.deployer.converge_once().await;
+        polls_while_applying += 1;
+    }
+    assert!(
+        polls_while_applying >= 3,
+        "the candidate outlasted the poll: {polls_while_applying}"
+    );
+    let ended = hub.deployer.wait_change(change.id).await.unwrap();
+    assert_eq!(
+        ended.state,
+        ChangeState::Succeeded,
+        "{:?}",
+        hub.deployer.change_error(&ended)
+    );
+    assert_ne!(ended.error_code, Some(ErrorCode::DeployCancelled));
+    assert_eq!(
+        hub.starts(),
+        starts + 1,
+        "one candidate, not asked for again by the poll"
+    );
+}
+
+/// [C144(5), C97] A node that runs a space's version does not say that it
+/// lacks the version's environment: the tree it looks for is the one the
+/// environment serves, named by its claim, not the bare key. And a node
+/// whose served tree is gone from the data directory does lack it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_runs_a_version_does_not_lack_its_tree() {
+    let hub = Hub::new().await;
+    let a = hub.space("a").await;
+    hub.deploy(a.id, &fastapi_files(&project("a", ""), MAIN_PY))
+        .await;
+    let version = hub.active_version(a.id).await;
+    let row = hub
+        .store
+        .environment(version.environment_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    // The tree is named by its claim; the fake backend leaves no
+    // directory, so one is made where the node looks.
+    let tree = hub.tree(&row).await;
+    assert_ne!(tree, row.key, "the tree is named by a claim");
+    let dir = hub.layout.environment(&tree);
+    std::fs::create_dir_all(&dir).unwrap();
+    hub.deployer.converge(a.id).await;
+    assert!(
+        hub.deployer.unavailable_versions().is_empty(),
+        "{:?}",
+        hub.deployer.unavailable_versions()
+    );
+    // The served tree removed from the directory: the version is
+    // unavailable here.
+    std::fs::remove_dir_all(&dir).unwrap();
+    hub.deployer.converge(a.id).await;
+    assert_eq!(hub.deployer.unavailable_versions(), vec![version.id]);
 }

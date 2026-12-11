@@ -970,6 +970,60 @@ pub async fn device_codes<S: Store>(store: &S) {
     );
     assert_eq!(store.device_code(late.id).await.unwrap(), None);
 
+    // The approvals of one user that no poll has taken go; the user's
+    // pending, denied and used codes, and another user's approval, stay.
+    let bob = user("bob-d");
+    store.insert_user(&bob).await.unwrap();
+    let approved_ada = device_code("device-6", "user-6");
+    let approved_bob = device_code("device-7", "user-7");
+    let pending = device_code("device-8", "user-8");
+    let denied = device_code("device-9", "user-9");
+    let used = device_code("device-10", "user-10");
+    for code in [&approved_ada, &approved_bob, &pending, &denied, &used] {
+        store.insert_device_code(code).await.unwrap();
+    }
+    for (code, owner) in [(&approved_ada, &ada), (&approved_bob, &bob), (&used, &ada)] {
+        store
+            .decide_device_code(code.id, owner.id, Some(&granted), None, T0 + 1)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    store
+        .decide_device_code(denied.id, ada.id, None, None, T0 + 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        store
+            .poll_device_code("device-10", T0 + 2, 0)
+            .await
+            .unwrap(),
+        DevicePoll::Granted(_)
+    ));
+    assert_eq!(
+        store
+            .delete_approved_device_codes_of_user(ada.id)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(store.device_code(approved_ada.id).await.unwrap(), None);
+    assert_eq!(
+        store.poll_device_code("device-6", T0 + 3, 0).await.unwrap(),
+        DevicePoll::Unknown
+    );
+    for kept in [&approved_bob, &pending, &denied, &used] {
+        assert!(store.device_code(kept.id).await.unwrap().is_some());
+    }
+    assert_eq!(
+        store
+            .delete_approved_device_codes_of_user(ada.id)
+            .await
+            .unwrap(),
+        0
+    );
+
     // Deleting the user who decided deletes the code.
     let last = device_code("device-5", "user-5");
     store.insert_device_code(&last).await.unwrap();
@@ -1255,6 +1309,25 @@ pub async fn sessions<S: Store>(store: &S) {
         Some(phone.clone())
     );
     assert_eq!(store.session_by_hash("s-none").await.unwrap(), None);
+    // A user's sessions, newest first and by id within a moment; no one else's.
+    let mut want = [&laptop, &phone, &old].map(|s| s.id.to_string());
+    want.sort_by(|a, b| b.cmp(a));
+    let listed = store.sessions_of_user(ada.id).await.unwrap();
+    assert_eq!(
+        listed.iter().map(|s| s.id.to_string()).collect::<Vec<_>>(),
+        want
+    );
+    assert_eq!(
+        store.sessions_of_user(bob.id).await.unwrap(),
+        vec![bobs.clone()]
+    );
+    assert!(
+        store
+            .sessions_of_user(UserId::new())
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(store.session(SessionId::new()).await.unwrap(), None);
     assert_eq!(
         store.insert_session(&session(&bob, "s-laptop")).await,

@@ -537,14 +537,15 @@ fn back_to_the_release_before(db: &TestDatabase) {
     as_administrator(
         db,
         "ALTER TABLE changes DROP COLUMN note;
-         DELETE FROM schema_migrations WHERE number = 28;
+         DELETE FROM schema_migrations WHERE number = 29;
          DROP INDEX review_proofs_session_id;
          DROP TABLE review_proofs;
-         DELETE FROM schema_migrations WHERE number = 27;
+         DELETE FROM schema_migrations WHERE number = 28;
          DROP TABLE reviews;
-         DELETE FROM schema_migrations WHERE number = 26;
+         DELETE FROM schema_migrations WHERE number = 27;
          DROP TABLE dashboard_tokens;
          DROP TABLE dashboard_codes;
+         DELETE FROM schema_migrations WHERE number = 26;
          DELETE FROM schema_migrations WHERE number = 25;
          DROP TABLE cache_claims;
          DROP TABLE old_trees;

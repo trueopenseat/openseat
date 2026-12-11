@@ -2498,8 +2498,9 @@ async fn a_streamlit_deployment_finds_its_launch_script_in_the_environment() {
 
 /// [C139(1)] A deployment reads the placement row of a space and makes
 /// one only when there is none: it never writes a minimum. A space with
-/// a minimum of 3, deployed twice, still has it, and `below_minimum`
-/// still reports it.
+/// a minimum of 3, deployed twice, still has it (the number is raised by the
+/// activation, from 5.2c2 on, and the minimum is left as it was), and
+/// `below_minimum` still reports it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deploying_a_space_twice_leaves_its_minimum_as_it_was() {
     use openseat_store::repo::PlacementRepo;
@@ -2526,7 +2527,76 @@ async fn deploying_a_space_twice_leaves_its_minimum_as_it_was() {
     hub.deployer.wanted_spec(space.id).await.unwrap().unwrap();
     let again = hub.store.placement_of(space.id).await.unwrap().unwrap();
     assert_eq!(again.minimum, 3, "a deployment wrote the minimum");
-    assert_eq!(again.wanted, row.wanted);
+    // The activation of the new version raised the number, in its own
+    // transaction (5.2c2): the nodes converge to it. The minimum stays.
+    assert!(
+        again.wanted > row.wanted,
+        "the activation of a version raises the number"
+    );
     let below = hub.store.below_minimum().await.unwrap();
     assert!(below.iter().any(|b| b.space == space.id), "{below:?}");
+}
+
+/// [C126(1), C144(2)] The deployer reads the `wanted` number before the
+/// settings. A write between the two reads leaves the spec with the old
+/// number and the new settings, never the new number with the old
+/// settings, which nothing would move. The test lets the first read go,
+/// writes a change of settings while the second is held, and checks that
+/// a spec with the stored number has the settings the store holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_between_the_number_and_the_settings_never_leaves_old_settings_with_the_new_number()
+{
+    use openseat_store::repo::{IntegrationRepo, PlacementRepo};
+    let hub = Hub::new().await;
+    hub.deployer.number_specs();
+    let (space, _first) = deployed(&hub, "sales").await;
+    let before = hub.deployer.wanted_spec(space.id).await.unwrap().unwrap();
+    hub.store.hold("make_place", 1);
+    hub.store.hold("space", 1);
+    let reader = {
+        let deployer = hub.deployer.clone();
+        let id = space.id;
+        tokio::spawn(async move { deployer.wanted_spec(id).await })
+    };
+    // Whichever read comes first is let go; the other is held after it.
+    let (first, second) = loop {
+        if hub.store.held("make_place") > 0 {
+            break ("make_place", "space");
+        }
+        if hub.store.held("space") > 0 {
+            break ("space", "make_place");
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    hub.store.let_go(first);
+    while hub.store.held(second) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The write that another node makes in between.
+    let mut next = hub.store.space(space.id).await.unwrap().unwrap();
+    // A key that enters the hash of the spec (the launch environment).
+    next.settings
+        .launch
+        .env
+        .insert("BETWEEN".to_string(), "1".to_string());
+    hub.store
+        .update_title_settings_and_self_access(&next, None)
+        .await
+        .unwrap();
+    hub.store.let_go(second);
+    let spec = reader.await.unwrap().unwrap().unwrap();
+    let stored = hub.store.wanted_of(&[space.id]).await.unwrap()[0].1;
+    assert!(stored > before.wanted, "the write raised the number");
+    let current = hub.deployer.wanted_spec(space.id).await.unwrap().unwrap();
+    assert_ne!(
+        spec.spec_hash, before.spec_hash,
+        "the key written between the reads enters the hash"
+    );
+    if spec.wanted == stored {
+        assert_eq!(
+            spec.spec_hash, current.spec_hash,
+            "a spec with the stored number has the stored settings"
+        );
+    }
+    assert_eq!(first, "make_place", "the number is read first");
 }

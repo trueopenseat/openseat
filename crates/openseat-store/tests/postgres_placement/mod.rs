@@ -8,7 +8,7 @@ use openseat_store::conformance as fx;
 use openseat_store::conformance::members::{joined, new_member, rule};
 use openseat_store::model::{
     Beaten, ClaimReason, Claimed, Entry, JoinRule, Joined, LeaseHeld, Leased, Member, NodeId,
-    PlaceClaim, PlaceLimits, RunningPlaces,
+    PlaceClaim, PlaceLimits, Restamped, RunningPlaces,
 };
 use openseat_store::postgres::{LOCK_PLACEMENT, PgStore, Point};
 use openseat_store::repo::{LeaseRepo, MemberRepo, PlacementRepo, SpaceRepo, UserRepo};
@@ -108,12 +108,13 @@ fn total(entries: &[Entry]) -> u32 {
 /// Calls the write method `method` of placement once, on rows it makes
 /// first. False for a method that is not one of them.
 pub async fn call(store: &PgStore, method: &str) -> bool {
-    const METHODS: [&str; 7] = [
+    const METHODS: [&str; 8] = [
         "claim_place",
         "release_place",
         "shrink_place",
         "restamp_place",
         "declare_place",
+        "make_place",
         "raise_wanted",
         "set_own_entries",
     ];
@@ -139,9 +140,21 @@ pub async fn call(store: &PgStore, method: &str) -> bool {
             .release_place(id, space, version, 0, None)
             .await
             .unwrap(),
-        "shrink_place" => assert!(store.shrink_place(id, space, version, 0, 0).await.unwrap()),
-        "restamp_place" => assert!(store.restamp_place(id, space, version, 0, 1).await.unwrap()),
+        "shrink_place" => assert!(
+            store
+                .shrink_place(id, space, version, 0, 0, None)
+                .await
+                .unwrap()
+        ),
+        "restamp_place" => assert_eq!(
+            store
+                .restamp_place(id, space, version, 0, 1, 4)
+                .await
+                .unwrap(),
+            Restamped::Moved { left: 0 }
+        ),
         "declare_place" => assert_eq!(store.declare_place(space, 0, 1).await.unwrap(), 0),
+        "make_place" => assert_eq!(store.make_place(space).await.unwrap(), 0),
         "raise_wanted" => assert_eq!(store.raise_wanted(space, 0).await.unwrap(), 1),
         "set_own_entries" => assert_eq!(
             store.set_own_entries(id, &[]).await.unwrap(),
@@ -166,6 +179,7 @@ async fn the_placement_row_is_locked_first_and_after_the_space_s_own() {
         "shrink_place",
         "restamp_place",
         "declare_place",
+        "make_place",
         "raise_wanted",
         "set_own_entries",
     ] {
@@ -606,6 +620,7 @@ async fn a_comparison_that_changes_nothing_keeps_no_row() {
         space,
         version,
         wanted: 0,
+        user: None,
         count: 1,
     }];
     let dropped = store.set_own_entries(&member.id, &runs).await.unwrap();
@@ -657,13 +672,13 @@ async fn a_member_s_handle_writes_the_places_of_that_member_only() {
     );
     refused(
         handle
-            .shrink_place(&other.id, space, version, 0, 0)
+            .shrink_place(&other.id, space, version, 0, 0, None)
             .await
             .map(|_| ()),
     );
     refused(
         handle
-            .restamp_place(&other.id, space, version, 0, 1)
+            .restamp_place(&other.id, space, version, 0, 1, 4)
             .await
             .map(|_| ()),
     );

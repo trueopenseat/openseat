@@ -325,6 +325,107 @@ fn flow_refused() -> Error {
 }
 
 impl<S: Store + Clone + 'static> Auth<S> {
+    /// The live browser sessions owned by the signed-in person.
+    pub async fn own_sessions(&self, actor: &crate::Principal) -> Result<Vec<Session>> {
+        if actor.session.is_none() {
+            return Err(Error::new(
+                ErrorCode::AuthForbidden,
+                "Sign in with a browser to read your sessions.",
+            ));
+        }
+        let mut rows = self
+            .inner
+            .store
+            .sessions_of_user(actor.user.id)
+            .await
+            .map_err(db)?;
+        rows.retain(|row| row.expires_at > self.now());
+        Ok(rows)
+    }
+
+    /// A signed form value bound to this browser session and the sessions page.
+    pub fn sessions_form_token(&self, actor: &crate::Principal) -> Result<String> {
+        let session = actor.session.ok_or_else(|| {
+            Error::new(
+                ErrorCode::AuthForbidden,
+                "Sign in with a browser to change your sessions.",
+            )
+        })?;
+        let payload = format!("openseat.sessions.form.v1\n{session}\n{}", actor.user.id);
+        Ok(self
+            .inner
+            .signer
+            .sign(SignPurpose::State, payload.as_bytes()))
+    }
+
+    /// Checks the form before ending any session.
+    pub fn check_sessions_form(&self, actor: &crate::Principal, token: &str) -> Result<()> {
+        let session = actor.session.ok_or_else(|| {
+            Error::new(
+                ErrorCode::AuthForbidden,
+                "Sign in with a browser to change your sessions.",
+            )
+        })?;
+        let expected = format!("openseat.sessions.form.v1\n{session}\n{}", actor.user.id);
+        if self
+            .inner
+            .signer
+            .verify(SignPurpose::State, token)
+            .as_deref()
+            != Some(expected.as_bytes())
+        {
+            return Err(Error::new(
+                ErrorCode::AuthForbidden,
+                "The form has expired or is invalid. Reload your sessions page.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Ends one of the person's own sessions, and with it the approvals of
+    /// a command-line sign-in that the person made and no poll has taken
+    /// (DB-32). A session of another person, and one that does not
+    /// exist, are refused alike, as not found. Connect tokens and API
+    /// tokens are not touched: they are listed and ended on the tokens
+    /// page.
+    pub async fn sign_out_own_session(
+        &self,
+        actor: &crate::Principal,
+        id: SessionId,
+    ) -> Result<()> {
+        if actor.session.is_none() {
+            return Err(Error::new(
+                ErrorCode::AuthForbidden,
+                "Sign in with a browser to change your sessions.",
+            ));
+        }
+        let row = self.inner.store.session(id).await.map_err(db)?;
+        if !row.is_some_and(|row| row.user_id == actor.user.id) {
+            return Err(Error::new(
+                ErrorCode::RequestNotFound,
+                "That session was not found. Reload your sessions page.",
+            ));
+        }
+        self.sign_out(id).await?;
+        self.end_unclaimed_approvals(actor.user.id).await
+    }
+
+    /// Ends the approvals of a command-line sign-in that `user` made and
+    /// that no poll has turned into a token yet. The row of an approval
+    /// does not say which session made it, so every unclaimed approval of
+    /// the user goes; a command line that was waiting asks again.
+    pub(crate) async fn end_unclaimed_approvals(
+        &self,
+        user: openseat_types::id::UserId,
+    ) -> Result<()> {
+        self.inner
+            .store
+            .delete_approved_device_codes_of_user(user)
+            .await
+            .map_err(db)?;
+        Ok(())
+    }
+
     /// `auth.session_max` in milliseconds.
     pub(crate) fn session_max(&self) -> Millis {
         i64::try_from(self.inner.config.session_max.as_millis()).unwrap_or(SESSION_MAX)
@@ -828,5 +929,211 @@ impl<S: Store + Clone + 'static> Auth<S> {
             front,
             return_path,
         })
+    }
+}
+
+#[cfg(test)]
+mod sessions_page_tests {
+    use crate::testing::{T0, addr, hub};
+    use crate::{Principal, testing::Hub};
+    use openseat_store::model::DeviceCodeId;
+    use openseat_store::model::{DeviceCode, DeviceCodeState, ServerRole, Token, User};
+    use openseat_store::repo::{ProviderRepo, SessionRepo, TokenRepo};
+    use openseat_types::ErrorCode;
+    use openseat_types::api::tokens::TokenForm;
+    use openseat_types::id::{SessionId, TokenId};
+
+    #[tokio::test]
+    async fn session_forms_are_bound_to_the_browser_and_the_owner() {
+        let hub = hub().await;
+        let user = hub.user("reader", ServerRole::Publisher).await;
+        let other = hub.user("another", ServerRole::Publisher).await;
+        let first = hub.principal(&user).await;
+        let second = hub.principal(&user).await;
+        let outsider = hub.principal(&other).await;
+        let token = hub.auth.sessions_form_token(&first).unwrap();
+        assert!(hub.auth.check_sessions_form(&first, &token).is_ok());
+        assert!(hub.auth.check_sessions_form(&second, &token).is_err());
+        assert!(hub.auth.check_sessions_form(&outsider, &token).is_err());
+        assert!(hub.auth.check_sessions_form(&first, "forged").is_err());
+        assert_eq!(hub.auth.own_sessions(&first).await.unwrap().len(), 2);
+        let target = outsider.session.unwrap();
+        let refused = hub
+            .auth
+            .sign_out_own_session(&first, target)
+            .await
+            .unwrap_err();
+        let unknown = hub
+            .auth
+            .sign_out_own_session(&first, SessionId::new())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::RequestNotFound);
+        assert_eq!(
+            (refused.code, &refused.message),
+            (unknown.code, &unknown.message)
+        );
+        assert!(hub.store.session(target).await.unwrap().is_some());
+        let target = second.session.unwrap();
+        hub.auth.sign_out_own_session(&first, target).await.unwrap();
+        assert!(hub.store.session(target).await.unwrap().is_none());
+        assert!(
+            hub.store
+                .session(first.session.unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    async fn approval(hub: &Hub, user: &User, n: u32) -> DeviceCodeId {
+        let code = DeviceCode {
+            id: DeviceCodeId::new(),
+            created_at: T0,
+            updated_at: T0,
+            revision: 1,
+            device_code_hash: format!("device-{n}"),
+            user_code_hash: format!("user-{n}"),
+            label: "laptop".to_owned(),
+            client_addr: addr("192.0.2.9"),
+            client_net: "192.0.2.9".to_owned(),
+            client_prefix: "192.0.2.0/24".to_owned(),
+            scopes: vec!["read".to_owned()],
+            user_id: None,
+            state: DeviceCodeState::Pending,
+            last_polled_at: None,
+            decided_at: None,
+            fresh: false,
+            signed_in_at: None,
+            expires_at: T0 + 600_000,
+        };
+        hub.store.insert_device_code(&code).await.unwrap();
+        hub.store
+            .decide_device_code(code.id, user.id, Some(&code.scopes), None, T0 + 1)
+            .await
+            .unwrap()
+            .unwrap();
+        code.id
+    }
+
+    async fn connect_token(hub: &Hub, user: &User, n: u32) -> TokenId {
+        let token = Token {
+            id: TokenId::new(),
+            created_at: T0,
+            updated_at: T0,
+            revision: 1,
+            user_id: user.id,
+            hash: format!("connect-{n}"),
+            scopes: vec!["deploy".to_owned()],
+            expires_at: T0 + 86_400_000,
+            last_used_at: None,
+            label: "rstudio".to_owned(),
+            interactive: false,
+            signed_in_at: None,
+            form: TokenForm::Connect,
+        };
+        hub.store.insert_token(&token).await.unwrap();
+        token.id
+    }
+
+    async fn state_of(hub: &Hub, id: DeviceCodeId) -> Option<DeviceCodeState> {
+        hub.store.device_code(id).await.unwrap().map(|c| c.state)
+    }
+
+    async fn setup(hub: &Hub) -> (Principal, Principal, DeviceCodeId, DeviceCodeId, TokenId) {
+        let user = hub.user("owner", ServerRole::Publisher).await;
+        let other = hub.user("neighbour", ServerRole::Publisher).await;
+        let here = hub.principal(&user).await;
+        let there = hub.principal(&user).await;
+        let mine = approval(hub, &user, 1).await;
+        let theirs = approval(hub, &other, 2).await;
+        let connect = connect_token(hub, &user, 1).await;
+        (here, there, mine, theirs, connect)
+    }
+
+    #[tokio::test]
+    async fn ending_one_session_ends_the_unclaimed_approvals_and_keeps_connect_tokens() {
+        let hub = hub().await;
+        let (here, there, mine, theirs, connect) = setup(&hub).await;
+        hub.auth
+            .sign_out_own_session(&here, there.session.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(state_of(&hub, mine).await, None);
+        assert_eq!(
+            state_of(&hub, theirs).await,
+            Some(DeviceCodeState::Approved)
+        );
+        assert!(hub.store.token(connect).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn ending_all_the_others_ends_the_unclaimed_approvals_and_keeps_connect_tokens() {
+        let hub = hub().await;
+        let (here, there, mine, theirs, connect) = setup(&hub).await;
+        hub.auth.sign_out_other_sessions(&here).await.unwrap();
+        assert!(
+            hub.store
+                .session(there.session.unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            hub.store
+                .session(here.session.unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(state_of(&hub, mine).await, None);
+        assert_eq!(
+            state_of(&hub, theirs).await,
+            Some(DeviceCodeState::Approved)
+        );
+        assert!(hub.store.token(connect).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_password_change_ends_the_unclaimed_approvals() {
+        let hub = hub().await;
+        let (here, _there, mine, theirs, _connect) = setup(&hub).await;
+        hub.auth
+            .change_password(
+                here.user.id,
+                crate::testing::PASSWORD,
+                "another long password",
+                here.session,
+                addr("192.0.2.1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(state_of(&hub, mine).await, None);
+        assert!(matches!(
+            hub.store
+                .poll_device_code("device-1", T0 + 2, 0)
+                .await
+                .unwrap(),
+            openseat_store::model::DevicePoll::Unknown
+        ));
+        assert_eq!(
+            state_of(&hub, theirs).await,
+            Some(DeviceCodeState::Approved)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_end_changes_nothing() {
+        let hub = hub().await;
+        let (here, _there, mine, _theirs, _connect) = setup(&hub).await;
+        let stranger = hub.user("stranger", ServerRole::Publisher).await;
+        let stranger = hub.principal(&stranger).await;
+        assert!(
+            hub.auth
+                .sign_out_own_session(&here, stranger.session.unwrap())
+                .await
+                .is_err()
+        );
+        assert_eq!(state_of(&hub, mine).await, Some(DeviceCodeState::Approved));
     }
 }

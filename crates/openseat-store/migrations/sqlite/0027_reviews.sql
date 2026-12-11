@@ -1,9 +1,9 @@
 -- Migration 26: reviews (D3a3; design `dashboard.md`, §5).
 --
--- It follows migration 25 of the dashboard's token (D3a2), which follows
+-- It follows migration 26 of the dashboard's token (D3a2), which follows
 -- migration 24 of the claims (5.2b2). The Postgres twin of this file has the
 -- same number and is its translation (the test
--- `migration_26_is_sqlite_s_translated`).
+-- `migration_27_is_sqlite_s_translated`).
 --
 -- By the rules for migrations that run beside serving members (C105): only
 -- a new table and its indexes are made here.

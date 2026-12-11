@@ -456,6 +456,59 @@ async fn signing_out_the_others_ends_their_dashboard_tokens_and_keeps_this_sessi
     assert!(who(&hub, &other.value).await.is_err());
 }
 
+/// DB-32 (3): ending a session on the sessions page ends that session's
+/// dashboard tokens, and the tokens of the others stay; signing out the
+/// others ends theirs and keeps this session's.
+#[tokio::test]
+async fn ending_a_session_on_the_sessions_page_ends_its_dashboard_tokens() {
+    let hub = hub().await;
+    hub.user("alice", ServerRole::Publisher).await;
+    hub.user("bob", ServerRole::Publisher).await;
+    let (here_value, here) = token_for(&hub, "alice").await;
+    let (there_value, there) = token_for(&hub, "alice").await;
+    let (third_value, third) = token_for(&hub, "alice").await;
+    let (_, strangers) = token_for(&hub, "bob").await;
+    let session_of = |value: String| {
+        let hub = &hub;
+        async move {
+            hub.auth
+                .authenticate_session(&value, Some(addr(A)))
+                .await
+                .unwrap()
+        }
+    };
+    let here_session = session_of(here_value).await;
+    let there_session = session_of(there_value).await;
+    let third_session = session_of(third_value).await;
+
+    hub.auth
+        .sign_out_own_session(&here_session, there_session.session.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        who(&hub, &there.value).await.unwrap_err().code,
+        ErrorCode::AuthInvalidCredentials
+    );
+    assert!(
+        hub.auth
+            .renew_dashboard_token(&there.value, Some(addr(A)))
+            .await
+            .is_err()
+    );
+    who(&hub, &here.value).await.unwrap();
+    who(&hub, &third.value).await.unwrap();
+    who(&hub, &strangers.value).await.unwrap();
+
+    hub.auth
+        .sign_out_other_sessions(&here_session)
+        .await
+        .unwrap();
+    assert!(who(&hub, &third.value).await.is_err());
+    who(&hub, &here.value).await.unwrap();
+    who(&hub, &strangers.value).await.unwrap();
+    let _ = third_session;
+}
+
 #[tokio::test]
 async fn a_disabled_user_s_token_stops_within_the_cache_delay() {
     let hub = hub().await;

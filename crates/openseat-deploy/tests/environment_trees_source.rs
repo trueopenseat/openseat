@@ -544,3 +544,107 @@ fn a_spec_reads_the_minimum_of_its_space_before_the_tree() {
         "the minimum is read again after the spec is built"
     );
 }
+
+/// The text of the function that starts at `signature` in `text`, up to
+/// the brace that closes it (a brace in a string or a comment counts as
+/// one, which only makes the reading longer).
+fn body_of<'a>(text: &'a str, signature: &str) -> &'a str {
+    let at = text
+        .find(signature)
+        .unwrap_or_else(|| panic!("`{signature}` was not found"));
+    let tail = &text[at..];
+    let open = tail.find('{').expect("a body");
+    let mut depth = 0usize;
+    for (k, c) in tail[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &tail[..open + k + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    tail
+}
+
+fn source_of(name: &str) -> String {
+    sources()
+        .into_iter()
+        .find(|(file, _)| file == name)
+        .unwrap_or_else(|| panic!("{name} was not found"))
+        .1
+}
+
+/// The calls that read a path of the shared data directory on the thread
+/// that makes them.
+fn direct_reads(body: &str) -> Vec<&'static str> {
+    [
+        ".is_dir()",
+        ".exists()",
+        ".is_file()",
+        "std::fs::",
+        "fs::metadata",
+    ]
+    .into_iter()
+    .filter(|call| body.contains(call))
+    .collect()
+}
+
+/// [C144(5)] What `lacks` and `platform_changed` read of the shared data
+/// directory goes through the guarded calls, which the runtime awaits (C74,
+/// C103): no direct look at a path on a thread of the runtime.
+#[test]
+fn lacks_and_platform_changed_read_the_shared_directory_through_the_guarded_calls() {
+    let lib = source_of("openseat-deploy/src/lib.rs");
+    let lacks = body_of(&lib, "async fn lacks(");
+    assert!(
+        direct_reads(lacks).is_empty(),
+        "`lacks` looks at a path directly: {:?}",
+        direct_reads(lacks)
+    );
+    assert!(
+        lacks.contains("shared::files::"),
+        "`lacks` uses the guarded calls"
+    );
+    let set = source_of("openseat-exec/src/set.rs");
+    let changed = body_of(&set, "pub async fn platform_changed(");
+    assert!(
+        direct_reads(changed).is_empty(),
+        "`platform_changed` looks at a path directly: {:?}",
+        direct_reads(changed)
+    );
+    assert!(
+        changed.contains("shared::files::call"),
+        "`platform_changed` reads the record in a guarded call"
+    );
+    // The reading catches what it is there for.
+    assert_eq!(direct_reads("if !path.is_dir() { }"), vec![".is_dir()"]);
+}
+
+/// [C126(1), C144(2), C150(2)] The number of a space is read before its
+/// settings (`wanted_spec`), and before the tree it will name (`spec_with`):
+/// a write between the two reads then leaves a stale spec that the next poll
+/// gives again, never old settings with the new number.
+#[test]
+fn the_number_is_read_before_the_settings_and_the_tree() {
+    let lib = source_of("openseat-deploy/src/lib.rs");
+    let wanted = body_of(&lib, "pub async fn wanted_spec(");
+    let number = wanted
+        .find("self.wanted_number(")
+        .expect("the number is read");
+    let settings = wanted.find("self.space(").expect("the space is read");
+    assert!(number < settings, "the number is read before the space");
+    assert!(
+        number < wanted.find("self.open_secrets(").expect("secrets"),
+        "the number is read before the secrets"
+    );
+    let with = body_of(&lib, "async fn spec_with(");
+    let number = with
+        .find("self.wanted_number(")
+        .expect("the number is read");
+    let tree = with.find("self.served_tree_of(").expect("the tree is read");
+    assert!(number < tree, "the number is read before the tree");
+}

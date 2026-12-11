@@ -128,6 +128,13 @@ impl Budgets {
         self.host.instances()
     }
 
+    /// Whether the host's own budget has room for one more instance,
+    /// whatever its memory (stage 5, piece 5.2c2): what a node publishes
+    /// as `can_start`.
+    pub fn host_has_room(&self) -> bool {
+        self.host.has_room(0)
+    }
+
     pub fn hold(&mut self, backend: &str) {
         self.held.insert(backend.to_owned());
     }

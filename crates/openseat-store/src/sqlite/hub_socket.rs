@@ -134,6 +134,8 @@ impl SqliteStore {
             &mut *tx,
         )
         .await?;
+        // An attachment changed (stage 5, piece 5.2c2).
+        super::placement::raise_in(&mut tx, &a.space_id.to_string()).await?;
         tx.commit().await.map_err(map_error)
     }
 
@@ -157,22 +159,45 @@ impl SqliteStore {
             &mut *tx,
         )
         .await?;
+        if removed > 0 {
+            // An attachment changed (stage 5, piece 5.2c2).
+            super::placement::raise_in(&mut tx, &space.to_string()).await?;
+        }
         tx.commit().await.map_err(map_error)?;
         Ok(removed > 0)
     }
 
     pub(super) async fn hub_owner_changed(&self, space: SpaceId) -> StoreResult<()> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
-        for sql in [
-            "DELETE FROM grants WHERE space_id = ?",
-            "DELETE FROM space_integrations WHERE space_id = ? AND attached_as = 'owner'",
-            "UPDATE space_hub SET approved_version_id = NULL, approved_settings = NULL,
+        execute(
+            sqlx::query("DELETE FROM grants WHERE space_id = ?").bind(space.to_string()),
+            &mut *tx,
+        )
+        .await?;
+        let removed = execute(
+            sqlx::query(
+                "DELETE FROM space_integrations WHERE space_id = ? AND attached_as = 'owner'",
+            )
+            .bind(space.to_string()),
+            &mut *tx,
+        )
+        .await?;
+        execute(
+            sqlx::query(
+                "UPDATE space_hub SET approved_version_id = NULL, approved_settings = NULL,
                 approved_secrets_revision = NULL, approved_by = NULL, approved_version_at = NULL,
                 approved_settings_at = NULL, approved_secrets_at = NULL, approved_backend = NULL,
                 revision = revision + 1
              WHERE space_id = ?",
-        ] {
-            execute(sqlx::query(sql).bind(space.to_string()), &mut *tx).await?;
+            )
+            .bind(space.to_string()),
+            &mut *tx,
+        )
+        .await?;
+        if removed > 0 {
+            // The owner's attachments are gone: an attachment changed
+            // (stage 5, piece 5.2c2).
+            super::placement::raise_in(&mut tx, &space.to_string()).await?;
         }
         tx.commit().await.map_err(map_error)
     }
@@ -382,6 +407,9 @@ impl SqliteStore {
             .await?;
         }
         let kept = super::spaces::kept_columns(&mut tx, space.id).await?;
+        // The space's settings are written: its number moves with the
+        // write (stage 5, piece 5.2c2).
+        super::placement::raise_in(&mut tx, &space.id.to_string()).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(Space {
             revision: space.revision + 1,

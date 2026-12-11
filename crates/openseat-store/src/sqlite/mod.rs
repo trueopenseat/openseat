@@ -145,16 +145,20 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (24, include_str!("../../migrations/sqlite/0024_claims.sql")),
     (
         25,
-        include_str!("../../migrations/sqlite/0025_dashboard_token.sql"),
+        include_str!("../../migrations/sqlite/0025_bound_count.sql"),
     ),
-    (26, include_str!("../../migrations/sqlite/0026_reviews.sql")),
     (
-        27,
-        include_str!("../../migrations/sqlite/0027_review_proofs.sql"),
+        26,
+        include_str!("../../migrations/sqlite/0026_dashboard_token.sql"),
     ),
+    (27, include_str!("../../migrations/sqlite/0027_reviews.sql")),
     (
         28,
-        include_str!("../../migrations/sqlite/0028_change_note.sql"),
+        include_str!("../../migrations/sqlite/0028_review_proofs.sql"),
+    ),
+    (
+        29,
+        include_str!("../../migrations/sqlite/0029_change_note.sql"),
     ),
 ];
 

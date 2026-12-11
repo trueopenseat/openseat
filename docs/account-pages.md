@@ -1,13 +1,14 @@
-# The password and tokens pages
+# The password, tokens and sessions pages
 
-Two pages of the Hub, beside your account page (`/auth/account`), let you
-manage your own sign-in in a browser. Both are made by the Hub and have no
+Three pages of the Hub, beside your account page (`/auth/account`), let you
+manage your own sign-in in a browser. All are made by the Hub and have no
 script. Open them from the links on the account page.
 
 | Page | Address | What it does |
 | --- | --- | --- |
 | Password | `/auth/account/password` | Changes your password. Signs you out everywhere else. |
 | Tokens | `/auth/account/tokens` | Lists your API tokens, makes one, revokes one. |
+| Sessions | `/auth/account/sessions` | Lists where you are signed in in a browser; ends one, or all the others. |
 
 You must be signed in. If you are not, the page sends you to the sign-in
 page and you come back to it.
@@ -104,10 +105,44 @@ When it is changed:
 *   you stay signed in in this browser;
 *   every other browser sign-in of yours ends;
 *   **every API token of yours is revoked**, the one the command line uses
-    too. Run `openseat login` again where you used one.
+    too. Run `openseat login` again where you used one;
+*   the approvals of `openseat login` that were made in a browser and that
+    the command line has not yet collected end too, so a sign-in approved
+    with the old password gives no token afterwards.
 
 The page also has **Sign out everywhere else**. It ends every other browser
-sign-in of yours and keeps this one. It does not touch your tokens.
+sign-in of yours and keeps this one. It ends the approvals of
+`openseat login` that were made in a browser and not yet collected, as the
+sessions page does (below). It does not touch your tokens.
+
+## The sessions page
+
+It lists your own browser sign-ins, the newest first: when each began and
+when it was last used, with the one you are looking at marked **(this
+session)**. How a session signed in is shown only where the Hub recorded
+it: the time of a proof (a password the Hub checked, or a sign-in again at
+a provider), and, for a session made through SAML, the latest time it can
+last. A session made before that was recorded, or without a proof, has no
+such line; nothing is guessed.
+
+**End this session** ends one of them. **End all other sessions** ends
+every one but this one. If you end the session you are using, you are sent
+to the sign-in page. Neither asks for your password again: they need the
+signed-in browser and the form of the page, which the Hub signs for that
+browser session alone and refuses from another. A session of another person,
+or one that does not exist, is answered as not found.
+
+Ending sessions also ends:
+
+*   the content sessions of the ended browser sessions, as every sign-out
+    does;
+*   the approvals of `openseat login` that you made in a browser and that
+    the command line has not yet collected. The Hub does not record which
+    of your sessions made an approval, so all of yours that wait go, and
+    the command line asks again.
+
+Your API tokens and your tokens for Posit Connect's clients stay. They are
+credentials of their own: list and end them on the tokens pages.
 
 ## Forms from other sites
 

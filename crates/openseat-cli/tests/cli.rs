@@ -82,6 +82,7 @@ fn space(revision: i64, active_version: Option<u32>) -> Space {
         state_detail: None,
         container_uid: None,
         note: None,
+        nodes: Vec::new(),
     }
 }
 

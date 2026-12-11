@@ -1,9 +1,9 @@
 -- Migration 27: the proof of a strong review (D3a4; design `dashboard.md`, §5,
 -- DB-5, DB-24, DB-26).
 --
--- It follows migration 26 of the reviews (D3a3). The Postgres twin of this
+-- It follows migration 27 of the reviews (D3a3). The Postgres twin of this
 -- file has the same number and is its translation (the test
--- `migration_27_is_sqlite_s_translated`).
+-- `migration_28_is_sqlite_s_translated`).
 --
 -- By the rules for migrations that run beside serving members (C105): only
 -- a new table is made here; the table of reviews is not altered.

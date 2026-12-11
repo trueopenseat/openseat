@@ -59,14 +59,24 @@ async fn the_hub_s_placement_asks_the_store_for_its_member_s_places() {
 
     // Scaling down: one place goes back, and the node keeps one it is
     // asked to keep for the minimum of one.
-    assert!(port.shrink(space.id, version, wanted, 1).await.unwrap());
-    assert!(!port.shrink(space.id, version, wanted, 1).await.unwrap());
+    assert!(
+        port.shrink(space.id, version, wanted, 1, None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !port
+            .shrink(space.id, version, wanted, 1, None)
+            .await
+            .unwrap()
+    );
     // The comparison lowers an entry above what runs, and answers what
     // runs above its entry.
     let running = [RunningPlaces {
         space: space.id,
         version,
         wanted,
+        user: None,
         count: 3,
     }];
     let dropped = port.compare(&running).await.unwrap();

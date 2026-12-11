@@ -5,23 +5,28 @@ use super::{
     ApiResult, Caller, IfMatch, Json, Query, Role, accepted, created, forbidden, invalid,
     no_content, ok, space_for, user_name,
 };
+use crate::membership::BEAT_EVERY;
+use crate::shared::{PUBLISHED_FOR_BEATS, Published};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_auth::access::{self, SpaceAccess, Who};
 use openseat_deploy::change::mixed_with_a_change;
 use openseat_deploy::{SettingsOutcome, WithSettings};
-use openseat_store::model::{self, AccessRule, ServerRole, SpaceRole as StoredRole};
+use openseat_store::model::{
+    self, AccessRule, MemberState, Millis, ServerRole, SpaceRole as StoredRole,
+};
 use openseat_store::repo::{
-    AccessRepo, DeploymentRepo, IntegrationRepo, SpaceRepo, StoreError, UserRepo,
+    AccessRepo, DeploymentRepo, IntegrationRepo, MemberRepo, SpaceRepo, StoreError, UserRepo,
 };
 use openseat_types::api::spaces::{
     CreateSpace, CurrentOutput, External, LastRun, OWNER_ME, RoleFilter, Space, SpaceKind,
-    SpaceListQuery, SpaceSort, SpaceState, SpaceSummary, StateDetail, UpdateSpace,
+    SpaceListQuery, SpaceNode, SpaceNodeVersion, SpaceSort, SpaceState, SpaceSummary, StateDetail,
+    UpdateSpace,
 };
 use openseat_types::api::tokens::Needed;
 use openseat_types::api::{Page, SpaceRole, Timestamp};
-use openseat_types::id::{SpaceId, UserId};
+use openseat_types::id::{SpaceId, UserId, VersionId};
 use openseat_types::project::Visibility;
 use openseat_types::{Error, ErrorCode};
 use std::collections::HashMap;
@@ -128,12 +133,16 @@ async fn job_of(app: &App, space: &model::Space) -> ApiResult<Option<openseat_de
 /// The space as `viewer` sees it: its owner also sees whether its state
 /// is approved (B13). Everyone who sees it sees the protections its
 /// backend was established to lack (C42). Only an administrator (`admin`)
-/// sees its container-side id, an internal identifier (C125(8)).
+/// sees its container-side id, an internal identifier (C125(8)). The
+/// status of each node (`nodes`) is for collaborators and above, as the web
+/// page shows it (5.2c2 review, Low 2): `with_nodes` says whether the
+/// viewer is one.
 pub async fn space_out(
     app: &App,
     space: model::Space,
     viewer: UserId,
     admin: bool,
+    with_nodes: bool,
 ) -> ApiResult<Space> {
     let unprotected = app.unprotected(&space);
     let container_uid = if admin {
@@ -141,14 +150,76 @@ pub async fn space_out(
     } else {
         None
     };
-    let mut out = space_fields(app, space, viewer).await?;
+    let mut out = space_fields(app, space, viewer, with_nodes).await?;
     out.unprotected = unprotected;
     out.container_uid = container_uid;
     Ok(out)
 }
 
+/// What the nodes of the cluster publish of the space (stage 5, piece
+/// 5.2c2): per node, the instances it runs of each version, its free
+/// slots, whether it can start more, and whether it cannot start the
+/// space's active version. Only `active` members whose heartbeat is at
+/// most three heartbeats old count. It is empty for a Hub that is not a
+/// member of a cluster, and for a space no node says anything of.
+pub(crate) async fn space_nodes(
+    app: &App,
+    space: SpaceId,
+    active: Option<VersionId>,
+) -> Vec<SpaceNode> {
+    if app.holding.member().is_none() {
+        return Vec::new();
+    }
+    let (Ok(rows), Ok(now)) = (app.store.members().await, app.store.database_now().await) else {
+        return Vec::new();
+    };
+    let fresh = Millis::try_from((BEAT_EVERY * PUBLISHED_FOR_BEATS).as_millis()).unwrap_or(0);
+    rows.into_iter()
+        .filter(|(member, beat)| {
+            member.state == MemberState::Active
+                && beat
+                    .as_ref()
+                    .is_some_and(|beat| now.saturating_sub(beat.beat_at) <= fresh)
+        })
+        .filter_map(|(member, beat)| {
+            let published =
+                Published::read(beat.as_ref().and_then(|beat| beat.published.as_deref()));
+            let own = published.spaces.iter().find(|s| s.space == space);
+            let versions: Vec<SpaceNodeVersion> = own
+                .map(|own| {
+                    own.versions
+                        .iter()
+                        .map(|(version_id, instances)| SpaceNodeVersion {
+                            version_id: *version_id,
+                            instances: *instances,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let unavailable: Vec<VersionId> = published
+                .unavailable
+                .iter()
+                .copied()
+                .filter(|version| Some(*version) == active)
+                .collect();
+            (!versions.is_empty() || !unavailable.is_empty()).then(|| SpaceNode {
+                node: member.name,
+                versions,
+                free_slots: own.map_or(0, |own| own.free_slots),
+                can_start: published.can_start,
+                unavailable,
+            })
+        })
+        .collect()
+}
+
 /// The fields of [`space_out`] that do not come from the safeguards.
-async fn space_fields(app: &App, space: model::Space, viewer: UserId) -> ApiResult<Space> {
+async fn space_fields(
+    app: &App,
+    space: model::Space,
+    viewer: UserId,
+    with_nodes: bool,
+) -> ApiResult<Space> {
     let hub = app.store.space_hub(space.id).await?;
     let owner_approval = if viewer == space.owner_id {
         Some(super::attachments::approval_out(app, &hub.approved, &space).await?)
@@ -176,6 +247,11 @@ async fn space_fields(app: &App, space: model::Space, viewer: UserId) -> ApiResu
             reason: run.reason,
         });
     let state_detail = backend_detail(app, &space).await;
+    let nodes = if with_nodes {
+        space_nodes(app, space.id, space.active_version_id).await
+    } else {
+        Vec::new()
+    };
     Ok(Space {
         id: space.id,
         // A space without a type misses nothing.
@@ -204,6 +280,7 @@ async fn space_fields(app: &App, space: model::Space, viewer: UserId) -> ApiResu
         backend: space.backend,
         container_uid: None,
         note: None,
+        nodes,
     })
 }
 
@@ -509,7 +586,7 @@ pub async fn create(
     }
     app.space_changed(&space);
     Ok(created(
-        &space_out(&app, space, caller.user_id(), caller.is_admin()).await?,
+        &space_out(&app, space, caller.user_id(), caller.is_admin(), true).await?,
     ))
 }
 
@@ -519,11 +596,16 @@ pub async fn get(
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Viewer, Needed::Read).await?;
+    let with_nodes = access::may_deploy(
+        &caller.p.subject(),
+        &SpaceAccess::of(&granted.space, &granted.rules),
+    );
     Ok(ok(&space_out(
         &app,
         granted.space,
         caller.user_id(),
         caller.is_admin(),
+        with_nodes,
     )
     .await?))
 }
@@ -627,7 +709,7 @@ pub async fn update(
             Ok(accepted(&change_out(&app, change, &space.name)))
         }
         _ => {
-            let mut out = space_out(&app, space, caller.user_id(), caller.is_admin()).await?;
+            let mut out = space_out(&app, space, caller.user_id(), caller.is_admin(), true).await?;
             // Stored at once with a key another person set: the owner's
             // approval was not recorded, and the answer says so (DB-31 (3)).
             out.note = approval_note;

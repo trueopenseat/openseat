@@ -35,7 +35,7 @@ use crate::model::{
     NewMember, NodeId,
 };
 use crate::model::{
-    BelowMinimum, Claimed, Dropped, Entry, PlaceClaim, PlacementRow, RunningPlaces,
+    BelowMinimum, Claimed, Dropped, Entry, PlaceClaim, PlacementRow, Restamped, RunningPlaces,
 };
 use crate::model::{CacheClaim, ClaimEnd, EnvironmentClaim, EnvironmentClaimed, OldTree};
 use openseat_types::api::backends::BackendState;
@@ -465,6 +465,14 @@ pub trait ProviderRepo: Send + Sync {
         now: Millis,
         min_interval: Millis,
     ) -> impl Future<Output = StoreResult<DevicePoll>> + Send;
+    /// Deletes the codes of `user` that were approved and not yet taken by
+    /// a poll: an approval that has not become a token. Pending codes
+    /// have no user, and a used code has become a token already. Returns
+    /// how many.
+    fn delete_approved_device_codes_of_user(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
     /// Deletes device codes that expired at or before `now`. Returns how
     /// many.
     fn delete_expired_device_codes(
@@ -547,6 +555,11 @@ pub trait TokenRepo: Send + Sync {
 pub trait SessionRepo: Send + Sync {
     fn insert_session(&self, session: &Session) -> impl Future<Output = StoreResult<()>> + Send;
     fn session(&self, id: SessionId) -> impl Future<Output = StoreResult<Option<Session>>> + Send;
+    /// Lists this user's sessions, newest first, with a stable id tie-breaker.
+    fn sessions_of_user(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = StoreResult<Vec<Session>>> + Send;
     fn session_by_hash(
         &self,
         value_hash: &str,
@@ -1569,9 +1582,11 @@ pub trait PlacementRepo: Send + Sync {
     /// from its limits, whatever its answer (C126).
     fn claim_place(&self, claim: &PlaceClaim) -> impl Future<Output = StoreResult<Claimed>> + Send;
 
-    /// Subtracts one from the node's entry, and removes the row of
-    /// `user`'s own instance when the node has it. An entry that is not
-    /// there changes nothing.
+    /// Subtracts one from the node's entry, and one from the count of
+    /// `user`'s own instance when the node has it, removing the row of
+    /// the user at zero (C131(6)): the binding is counted per claim, and
+    /// the instance that ends gives back what its claim added. An entry
+    /// that is not there changes nothing.
     fn release_place(
         &self,
         node: &NodeId,
@@ -1586,7 +1601,9 @@ pub trait PlacementRepo: Send + Sync {
     /// current, the node is not `draining`, and the current entries of
     /// the members that are not `draining` would fall below `min`. A
     /// call whose number is the row's writes the row's minimum. `true`
-    /// when the node has no such entry.
+    /// when the node has no such entry. With `user`, the count of that
+    /// user's own instance goes down by one with the entry, as a release
+    /// does (C131(6)).
     fn shrink_place(
         &self,
         node: &NodeId,
@@ -1594,11 +1611,15 @@ pub trait PlacementRepo: Send + Sync {
         version: VersionId,
         wanted: i64,
         min: u32,
+        user: Option<UserId>,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
 
     /// Moves the node's entry of `version` from the number `from` to
-    /// `to`, and changes no count (C99). `false`, and nothing moved, when
-    /// `to` is not the row's number.
+    /// `to` (C99). Nothing is moved, and [`Restamped::Stale`] answered,
+    /// when `to` is not the row's number. A place stamped anew checks the
+    /// maximum `max` as a claim does (C131(5)): no more than fit under
+    /// it, counting the entries of every member that are at `to`, are
+    /// moved; the others stay at `from` and the answer names how many.
     fn restamp_place(
         &self,
         node: &NodeId,
@@ -1606,7 +1627,8 @@ pub trait PlacementRepo: Send + Sync {
         version: VersionId,
         from: i64,
         to: i64,
-    ) -> impl Future<Output = StoreResult<bool>> + Send;
+        max: u32,
+    ) -> impl Future<Output = StoreResult<Restamped>> + Send;
 
     /// Makes the space's row if it has none and, when `wanted` is the
     /// row's number, writes `min` as its minimum (C126). The row's
@@ -1618,11 +1640,20 @@ pub trait PlacementRepo: Send + Sync {
         min: u32,
     ) -> impl Future<Output = StoreResult<i64>> + Send;
 
+    /// Makes the space's row if it has none, with the number 0 and the
+    /// minimum 0, and leaves a row that is there as it is, whatever its
+    /// minimum (C143, L3). The row's number. `0`, and nothing made, for a
+    /// space that does not exist. A caller that writes no minimum of a
+    /// row another node may have made in the meantime calls this, and
+    /// not [`PlacementRepo::declare_place`].
+    fn make_place(&self, space: SpaceId) -> impl Future<Output = StoreResult<i64>> + Send;
+
     /// Adds one to the space's `wanted` number and writes `min` as its
     /// minimum: the space's spec changed. The new number.
-    /// [`StoreError::NotFound`] for a space that does not exist. The
-    /// writes that change a spec do the same in their own transaction
-    /// from piece 5.2c2 on; until then only tests call this.
+    /// [`StoreError::NotFound`] for a space that does not exist, or that
+    /// has no row. From piece 5.2c2 on the writes that change a spec
+    /// raise the number in their own transaction themselves, and write
+    /// the minimum the space's own settings set; tests call this.
     fn raise_wanted(
         &self,
         space: SpaceId,
@@ -1630,9 +1661,10 @@ pub trait PlacementRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<i64>> + Send;
 
     /// Compares the node's entries with `running`, which is everything
-    /// the node runs: an entry above what runs is lowered to it. Nothing
-    /// is added. What runs above its entry is answered. One transaction
-    /// for each space.
+    /// the node runs: an entry above what runs is lowered to it, and so
+    /// is the count of a user's own instance that the node has (a row
+    /// that is left at zero is removed, C131(6)). Nothing is added. What
+    /// runs above its entry is answered. One transaction for each space.
     fn set_own_entries(
         &self,
         node: &NodeId,

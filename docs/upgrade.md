@@ -139,8 +139,12 @@ work again.
 sudo apt-get install -y ./openseat-hub_0.1.1_amd64.deb
 ```
 
-The package restarts the helper and the Hub if they were running, the
-helper first. A Hub that was stopped stays stopped: start it with
+The package stops the helper's service and starts its socket again, so
+that the next connection starts the new helper (a helper that kept running
+would still be the old program), and restarts the Hub if it was running,
+the helper first. Where systemd is not running (a container, a chroot) or a
+unit is not loaded, nothing of this is done or needed, and it is safe to
+repeat. A Hub that was stopped stays stopped: start it with
 `sudo systemctl start openseat-hub`.
 
 What happens, and what the test checks:
@@ -342,12 +346,18 @@ What happens, and what the test checks:
     rows. The way back is the backup taken before the upgrade: a Hub of
     an earlier release refuses a schema with the twenty-third migration.
 
-    The dashboard's token (piece D3a2) adds a migration, `0025_dashboard_token.sql`, with the tables
+    The dashboard's token (piece D3a2) adds a migration, `0026_dashboard_token.sql`, with the tables
     `dashboard_codes` and `dashboard_tokens`. They hold the one-time codes of
     the dashboard's exchange (a minute) and what binds each dashboard token to
     its sign-in session. It changes no row. `openseat db copy` carries
     them like sessions. The way back is the backup
     taken before the upgrade: a Hub of an earlier release refuses the schema.
+
+    The twenty-fifth migration, `0025_bound_count.sql` (stage 5), adds
+    the column `count` to `bound_instances`: how many instances of the
+    user's own the node runs. Every existing row gets 1. The way back is
+    the backup taken before the upgrade: a Hub of an earlier release
+    refuses a schema with the twenty-fifth migration.
 *   **The Hub is a member of its database (stage 5).** A configuration
     of the release before needs no change. What is different:
     *   *The member's lock.* A Hub holds a lock on the file `member.lock`
@@ -582,8 +592,13 @@ What happens, and what the test checks:
     (`a_file_with_a_builtin_name_is_told_what_became_of_the_spaces_of_that_name`),
     not with two packages.
 
-The socket of the helper, `openseat-helper.socket`, is not restarted by an
-upgrade. A release that changes that unit will say so in its notes.
+The socket of the helper, `openseat-helper.socket`, is restarted by an
+upgrade, after the helper's service is stopped; a connection made in that
+moment is refused and the Hub asks again. The instances are not touched:
+each is a transient unit started through systemd, not a process of the
+helper's control group, so stopping the helper's service (`KillMode=
+control-group`) ends only the helper's own processes. After the upgrade run
+`check` as the Hub's user: `sudo -u openseat openseat-hub check`.
 
 With the testing-only `process` backend, instances are children of the Hub;
 a restarted Hub adopts those that outlived it, and nothing guarantees that
@@ -702,7 +717,7 @@ most five minutes old.
 
 ### Reviews (dashboard D3a3)
 
-One migration (the twenty-sixth, `reviews`), applied by the Hub at start. A
+One migration (the twenty-seventh, `reviews`), applied by the Hub at start. A
 review row holds the changes the dashboard prepared, with a secret's value
 sealed under the Hub's key. Rows are removed an hour after they end. The
 migration is not reversible by the Hub itself; to go back, restore the
@@ -711,17 +726,15 @@ dashboard off.
 
 ### Strong reviews (dashboard D3a4)
 
-One migration (the twenty-seventh, `review_proofs`), applied by the Hub at
+One migration (the twenty-eighth, `review_proofs`), applied by the Hub at
 start. It holds the sign-ins again that a person made at a provider for one
 review, for five minutes; rows go with their review. It adds a table and
 changes none. Like the others it is not reversible by the Hub itself:
-restore the backup taken before the upgrade to go back. Another piece may
-also take number 27 until the pieces are merged; the one merged second
-takes the next number.
+restore the backup taken before the upgrade to go back.
 
 ### The note of a change (DB-31)
 
-One migration (the twenty-eighth, `change_note`), applied by the Hub at
+One migration (the twenty-ninth, `change_note`), applied by the Hub at
 start. It adds the nullable column `changes.note`, the words a change says
 besides its error (that the owner's approval was not recorded); no row is
 rewritten, and a member of the release before, which does not know the

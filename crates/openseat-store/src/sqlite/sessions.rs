@@ -168,6 +168,17 @@ impl SessionRepo for SqliteStore {
         self.session_on(&self.readers, id).await
     }
 
+    async fn sessions_of_user(&self, user: UserId) -> StoreResult<Vec<Session>> {
+        let rows = sqlx::query(
+            "SELECT * FROM sessions WHERE user_id = ? ORDER BY created_at DESC, id DESC",
+        )
+        .bind(user.to_string())
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter().map(session_from).collect()
+    }
+
     async fn session_by_hash(&self, value_hash: &str) -> StoreResult<Option<Session>> {
         fetch_opt(
             sqlx::query("SELECT * FROM sessions WHERE value_hash = ?").bind(value_hash),

@@ -76,6 +76,17 @@ pub fn listed(
             (member, beat, published)
         })
         .map(|(member, beat, published)| {
+            // What the node published of its instances (piece 5.2c2).
+            let instances = beat
+                .as_ref()
+                .and_then(|beat| beat.published.as_deref())
+                .map(|text| {
+                    Published::read(Some(text))
+                        .spaces
+                        .iter()
+                        .flat_map(|space| space.versions.iter())
+                        .fold(0_u32, |sum, (_, count)| sum.saturating_add(*count))
+                });
             // How the node's likeness to the cluster stands (C136(2)).
             let likeness = if member.state.is_ended() {
                 None
@@ -103,12 +114,13 @@ pub fn listed(
                 }
                 _ => Vec::new(),
             };
-            (member, beat, published, likeness, differences)
+            (member, beat, published, likeness, differences, instances)
         })
         .map(
-            |(member, beat, published, likeness, differences)| NodeStatus {
+            |(member, beat, published, likeness, differences, instances)| NodeStatus {
                 likeness,
                 differences,
+                instances,
                 this: this == Some(member.id.as_str()),
                 heartbeat_age_ms: beat
                     .map(|beat| u64::try_from(now.saturating_sub(beat.beat_at)).unwrap_or(0)),

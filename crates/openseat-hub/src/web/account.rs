@@ -165,9 +165,9 @@ pub async fn show(State(app): State<Arc<App>>, ctx: Ctx, headers: HeaderMap) -> 
     body.push_str(&mail_section(&p.user));
     body.push_str(&super::connect_tokens::section(&app, &p).await);
     body.push_str(&format!(
-        "<section><h2>Password and tokens</h2>\
+        "<section><h2>Password, tokens and sessions</h2>\
          <p><a class=\"choice\" href=\"{}\">Change your password</a> \
-         <a class=\"choice\" href=\"{}\">Your API tokens</a></p></section>",
+         <a class=\"choice\" href=\"{}\">Your API tokens</a> <a class=\"choice\" href=\"/auth/account/sessions\">Your sessions</a></p></section>",
         super::password::PASSWORD_ROUTE,
         super::tokens::TOKENS_ROUTE,
     ));

@@ -1007,7 +1007,13 @@ There are five ways to get a token. Each is listed with what it asks for.
 | `POST /api/v1/tokens` (`openseat tokens create`) | A token with the scopes asked for, as before. A browser session is refused if its sign-in is more than five minutes old, for every scope; the API reads no cookie today, so a session cannot reach it. |
 
 The password page also asks for a proof: the current password. Revoking a
-token and "Sign out everywhere else" ask for none.
+token, "Sign out everywhere else" and the sessions page (`/auth/account/sessions`:
+end one session, end all the others; DB-32) ask for none. The sessions page
+needs the browser session and a form value signed for that session alone
+(`SignPurpose::State`, tag `openseat.sessions.form.v1`); a session of another
+person is answered as not found. Ending sessions also deletes the user's
+approved device codes that no poll has taken (the row does not say which
+session approved), and leaves every API and Connect token.
 
 ### The fresh proof
 
@@ -1230,7 +1236,7 @@ this section against the code.
     the callback the Hub requires the same checks as the device approval
     (the provider asks again, signed in just now, the same account, the same
     person in the browser), and then writes one row of `review_proofs`
-    (migration 27: review, session, user, time) if the review is the
+    (migration 28: review, session, user, time) if the review is the
     session's own, unused and unexpired. The page reads it within five
     minutes. Rows go with the review, the session and the sweep.
 *   **The deliberate act.** The person types the space's name; compared

@@ -732,3 +732,283 @@ fn sign_out_everywhere_else_ends_the_other_sessions_and_keeps_this_one_and_the_t
     );
     assert_eq!(out.status, 303);
 }
+
+/// The form token in a page.
+fn form_token(html: &str) -> String {
+    html.split("name=\"form_token\" value=\"")
+        .nth(1)
+        .expect("a form token")
+        .split('"')
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+/// The address that ends the session the page marks as this one.
+fn own_end_action(html: &str) -> String {
+    html.split("(this session)")
+        .nth(1)
+        .expect("a marked session")
+        .split("action=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn sessions_page_shows_when_each_began_and_was_last_used_and_marks_this_one() {
+    let w = World::start();
+    let mut here = w.sign_in("pat");
+    let _there = w.sign_in("pat");
+    let mut admin = w.sign_in("admin");
+    let mut nobody = Jar::default();
+    let out = w.browse(&mut nobody, "GET", "/auth/account/sessions", None);
+    assert_eq!(out.status, 303);
+    assert!(out.header("location").unwrap().starts_with("/auth/signin"));
+    let page = w.browse(&mut here, "GET", "/auth/account/sessions", None);
+    assert_eq!(page.status, 200, "{}", page.text());
+    let html = page.text();
+    assert_eq!(html.matches("(this session)").count(), 1);
+    assert_eq!(html.matches("<dt>Began</dt>").count(), 2);
+    assert_eq!(html.matches("<dt>Last used</dt>").count(), 2);
+    assert_eq!(html.matches("End this session").count(), 2);
+    assert!(!html.contains("<script"));
+    // The administrator's own session is on the administrator's page, and
+    // on no one else's.
+    let mine = w
+        .browse(&mut admin, "GET", "/auth/account/sessions", None)
+        .text();
+    assert_eq!(mine.matches("End this session").count(), 1);
+    let account = w.browse(&mut here, "GET", "/auth/account", None).text();
+    assert!(account.contains("href=\"/auth/account/sessions\""));
+}
+
+#[test]
+fn sessions_page_ends_one_and_all_the_others_under_the_form_token() {
+    let w = World::start();
+    let mut here = w.sign_in("pat");
+    let mut there = w.sign_in("pat");
+    let mut third = w.sign_in("pat");
+    let mut admin = w.sign_in("admin");
+    let page = w.browse(&mut here, "GET", "/auth/account/sessions", None);
+    let token = form_token(&page.text());
+    let form = format!("form_token={token}");
+    let stranger = w.runtime.block_on(session_of(&w, "admin"));
+    let path = format!("/auth/account/sessions/{}/end", stranger.session.unwrap());
+
+    // Another user's session, and one that does not exist: not found.
+    let refused = w.browse(&mut here, "POST", &path, Some(&form));
+    assert_eq!(refused.status, 404, "{}", refused.text());
+    let unknown = format!(
+        "/auth/account/sessions/{}/end",
+        openseat_types::id::SessionId::new()
+    );
+    assert_eq!(
+        w.browse(&mut here, "POST", &unknown, Some(&form)).status,
+        404
+    );
+    assert_eq!(
+        w.browse(&mut admin, "GET", "/auth/account/sessions", None)
+            .status,
+        200
+    );
+
+    // A forged token, the token of another browser session of the same
+    // person, and no token end nothing.
+    let there_page = w
+        .browse(&mut there, "GET", "/auth/account/sessions", None)
+        .text();
+    let other_token = form_token(&there_page);
+    let end_there = own_end_action(&there_page);
+    let alive = |jar: &mut Jar| w.browse(jar, "GET", "/auth/account/sessions", None).status;
+    for (bad, status) in [
+        ("form_token=forged".to_owned(), 403),
+        (format!("form_token={other_token}"), 403),
+        (String::new(), 422),
+    ] {
+        let out = w.browse(&mut here, "POST", &end_there, Some(&bad));
+        assert_eq!(out.status, status, "{}", out.text());
+        let out = w.browse(
+            &mut here,
+            "POST",
+            "/auth/account/sessions/end-others",
+            Some(&bad),
+        );
+        assert_eq!(out.status, status, "{}", out.text());
+    }
+    assert_eq!(alive(&mut there), 200);
+    assert_eq!(alive(&mut third), 200);
+
+    // End one other session.
+    let out = w.browse(&mut here, "POST", &end_there, Some(&form));
+    assert_eq!(out.status, 303, "{}", out.text());
+    assert_eq!(alive(&mut there), 303);
+    assert_eq!(alive(&mut third), 200);
+    assert_eq!(alive(&mut here), 200);
+
+    // End all the others: this one stays, and so do the API token and
+    // the other person's session.
+    let out = w.browse(
+        &mut here,
+        "POST",
+        "/auth/account/sessions/end-others",
+        Some(&form),
+    );
+    assert_eq!(out.status, 303, "{}", out.text());
+    assert_eq!(alive(&mut here), 200);
+    assert_eq!(alive(&mut third), 303);
+    assert_eq!(alive(&mut admin), 200);
+    assert_eq!(w.api("GET", "/api/v1/tokens", &w.pat, None).status, 200);
+
+    // Ending this very session signs the browser out.
+    let page = w
+        .browse(&mut here, "GET", "/auth/account/sessions", None)
+        .text();
+    let own = own_end_action(&page);
+    let out = w.browse(
+        &mut here,
+        "POST",
+        &own,
+        Some(&format!("form_token={}", form_token(&page))),
+    );
+    assert_eq!(out.status, 303);
+    assert_eq!(alive(&mut here), 303);
+
+    // It clears the cookies as the sign-out does: the session cookie is
+    // emptied and the known-browser cookie is dealt with alike.
+    let mut a = w.sign_in("pat");
+    let mut b = w.sign_in("pat");
+    let page = w
+        .browse(&mut a, "GET", "/auth/account/sessions", None)
+        .text();
+    let ended = w.browse(
+        &mut a,
+        "POST",
+        &own_end_action(&page),
+        Some(&format!("form_token={}", form_token(&page))),
+    );
+    let plain = w.browse(&mut b, "POST", "/auth/signout", Some(""));
+    let names = |r: &Reply| {
+        let mut n: Vec<(String, bool)> = r
+            .set_cookies()
+            .into_iter()
+            .map(|c| {
+                let (name, value) = c.split_once('=').unwrap();
+                (name.to_owned(), value.is_empty())
+            })
+            .collect();
+        n.sort();
+        n
+    };
+    assert_eq!(ended.status, 303);
+    assert!(
+        names(&ended)
+            .iter()
+            .any(|(n, empty)| n.contains("session") && *empty)
+    );
+    assert_eq!(names(&ended), names(&plain));
+}
+
+#[test]
+fn ending_sessions_on_the_page_ends_unclaimed_approvals_and_keeps_connect_tokens() {
+    use openseat_store::model::{DeviceCode, DeviceCodeId, DeviceCodeState, Token};
+    use openseat_store::repo::{ProviderRepo, TokenRepo};
+    use openseat_types::api::tokens::TokenForm;
+    use openseat_types::id::TokenId;
+    let w = World::start();
+    let mut here = w.sign_in("pat");
+    let _there = w.sign_in("pat");
+    let (pat, admin, connect) = w.runtime.block_on(async {
+        let pat = w
+            .app
+            .auth
+            .authenticate_bearer(&w.pat, None)
+            .await
+            .unwrap()
+            .user;
+        let admin = w
+            .app
+            .auth
+            .authenticate_bearer(&w.admin, None)
+            .await
+            .unwrap()
+            .user;
+        let now = w.clock.now();
+        let mut ids = Vec::new();
+        for (n, owner) in [(1, &pat), (2, &admin)] {
+            let code = DeviceCode {
+                id: DeviceCodeId::new(),
+                created_at: now,
+                updated_at: now,
+                revision: 1,
+                device_code_hash: format!("device-{n}"),
+                user_code_hash: format!("user-{n}"),
+                label: "laptop".to_owned(),
+                client_addr: [192, 0, 2, 9].into(),
+                client_net: "192.0.2.9".to_owned(),
+                client_prefix: "192.0.2.0/24".to_owned(),
+                scopes: vec!["read".to_owned()],
+                user_id: None,
+                state: DeviceCodeState::Pending,
+                last_polled_at: None,
+                decided_at: None,
+                fresh: false,
+                signed_in_at: None,
+                expires_at: now + 600_000,
+            };
+            w.app.store.insert_device_code(&code).await.unwrap();
+            w.app
+                .store
+                .decide_device_code(code.id, owner.id, Some(&code.scopes), None, now + 1)
+                .await
+                .unwrap()
+                .unwrap();
+            ids.push(code.id);
+        }
+        let connect = Token {
+            id: TokenId::new(),
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            user_id: pat.id,
+            hash: "connect-hash".to_owned(),
+            scopes: vec!["deploy".to_owned()],
+            expires_at: now + 86_400_000,
+            last_used_at: None,
+            label: "rstudio".to_owned(),
+            interactive: false,
+            signed_in_at: None,
+            form: TokenForm::Connect,
+        };
+        w.app.store.insert_token(&connect).await.unwrap();
+        (ids[0], ids[1], connect.id)
+    });
+    let state = |id: DeviceCodeId| {
+        w.runtime
+            .block_on(w.app.store.device_code(id))
+            .unwrap()
+            .map(|c| c.state)
+    };
+    let token = form_token(
+        &w.browse(&mut here, "GET", "/auth/account/sessions", None)
+            .text(),
+    );
+    let out = w.browse(
+        &mut here,
+        "POST",
+        "/auth/account/sessions/end-others",
+        Some(&format!("form_token={token}")),
+    );
+    assert_eq!(out.status, 303);
+    assert_eq!(state(pat), None);
+    assert_eq!(state(admin), Some(DeviceCodeState::Approved));
+    assert!(
+        w.runtime
+            .block_on(w.app.store.token(connect))
+            .unwrap()
+            .is_some()
+    );
+}

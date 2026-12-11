@@ -1,7 +1,7 @@
 -- Migration 28: what a change says besides its error (DB-31 (4)).
 --
--- It follows migration 27. The PostgreSQL twin of this file has the same
--- number and is its translation (the test `migration_28_is_sqlite_s_translated`).
+-- It follows migration 28. The PostgreSQL twin of this file has the same
+-- number and is its translation (the test `migration_29_is_sqlite_s_translated`).
 --
 -- The note says, for a change of settings, that the owner's approval was
 -- not recorded because what was stored held a key another person set. It

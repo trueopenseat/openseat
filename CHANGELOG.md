@@ -23,7 +23,7 @@ See the status and the known limitations in the [README](./README.md).
   answer with the same note, as `note` of the space in the answer of
   `PATCH /spaces/{name}`.
 - The note of a change is kept with the change's row, so it is read after a
-  restart and from another member. Migration 28 adds the nullable column
+  restart and from another member. Migration 29 adds the nullable column
   `changes.note`; a Hub of the release before ignores it.
 - A name of an access rule or an integration that a review noted by id is
   resolved once, and the id it resolves to is compared and written in the same
@@ -31,8 +31,11 @@ See the status and the known limitations in the [README](./README.md).
 - An error of the store while the proof of a host account is checked when a
   strong review is prepared keeps its own error, and is no longer reported as
   a missing sign-in.
+- Ending a session on the sessions page, or all the others, ends that
+  session's dashboard tokens (DB-32 (3)); a test goes through
+  `sign_out_own_session` and `sign_out_other_sessions`.
 - Two messages no longer hold a run of spaces. The tests of the release before
-  undo migrations 27 and 28.
+  undo migrations 28 and 29.
 
 ### Order 042: fixes of the dashboard's browser side (DB-29 (6))
 
@@ -61,7 +64,7 @@ See the status and the known limitations in the [README](./README.md).
   **strong**: they are agreed to with the password again (or a sign-in again
   at a provider that asks again, for that review), and the name of the space
   typed. Neither makes a session or a token recently signed in. An account
-  that cannot prove itself again is told the CLI command. Migration 27
+  that cannot prove itself again is told the CLI command. Migration 28
   adds the table `review_proofs`.
 ### Order 041: fixes after three reviews (DB-29, DB-30)
 
@@ -90,6 +93,45 @@ See the status and the known limitations in the [README](./README.md).
 - A review that ran out is emptied alone; one with no changes left cannot be
   confirmed; one left running is emptied when a Hub starts.
 - A review whose changes the deployer only began ends `begun`, not `done`.
+### Upgrade of the package, and `check` as root
+
+- An upgrade of the package replaces the helper. Before, a helper that was
+  running stayed the old program and served the new Hub. The post-install
+  script now stops `openseat-helper.service` and starts
+  `openseat-helper.socket` again, then restarts the Hub, so that the next
+  connection starts the new helper. It does nothing where systemd is not
+  running, and is safe to repeat. Instances, their network units and builds
+  are units of their own and keep running.
+- The message "openseat-helper gave an answer the Hub cannot use: it
+  speaks protocol version 6, the Hub speaks 6" was the helper's refusal of
+  a caller that is not the Hub's user. The helper answers such a refusal,
+  made before it reads the request, in its own newest version, which a
+  request of an earlier version took for a mismatch. The refusal is now
+  reported with its reason. An answer of another version than the request
+  names both versions.
+- `openseat-hub check` run as root, with a `systemd` backend, refuses to
+  run and prints the command to use as the Hub's user
+  (`runuser -u openseat -- openseat-hub check --config ...`). The
+  helper's peer check is unchanged. The pages that tell operators to run
+  `check` say so.
+
+### Dashboard D2b: the sessions page (order 034, DB-32)
+
+- `/auth/account/sessions` lists the user's own browser sessions: when each
+  began, when it was last used, this one marked; how it signed in only
+  where the row holds it (the time of a proof, a SAML session's latest
+  end). No migration. It is linked from the account page.
+- `POST /auth/account/sessions/{id}/end` and
+  `POST /auth/account/sessions/end-others` end one session or all the
+  others, with the browser session and a form value signed for it, and no
+  fresh sign-in. Another person's session is not found. Both are among
+  the changing pages that the same-origin guard tests (DB-22).
+- Ending sessions also deletes the user's approved device codes that were
+  not yet collected; API and Connect tokens stay. "Sign out everywhere
+  else" does the same, and so does a change or reset of the password
+  (an approval made with the old password gives no token after it).
+  New store methods `sessions_of_user` and
+  `delete_approved_device_codes_of_user`, on both databases.
 
 ### Piece 5.2b2 of stage 5: claims on environments
 
@@ -11207,9 +11249,110 @@ The round answers decision C142 of the specification (the review
   directory, and gives the first node of the attribute-times test the
   same kind of file system as the second.
 
+### Stage 5, piece 5.2c2: changes, what the nodes publish, and a user's own instance (C126, C131, C143)
+
+With round b of 5.2c1 a node asks the database for places. This piece
+makes a change of a space reach every node that has instances of it,
+lets the nodes tell each other what they run, and keeps a user's own
+instance on one node.
+
+- **The store.** Every write that changes what an instance's
+  specification is built from raises the space's `wanted` number in its
+  own transaction, and writes the space's minimum when the space's own
+  settings set one: a version made active, a change of settings, a
+  secret set or removed, an attachment or an integration changed, a
+  backend assigned, the primary address. A conformance case for each of
+  these fails when the number stays. `make_place` makes a row that is
+  absent and leaves one that is there as it is, whatever its minimum:
+  the deployer reads the number through it and writes no minimum
+  (C143, L3). `unbind_user` deletes the row of a user's own instance
+  when it names the node, and changes no entry.
+- **The deployer.** `converge` replaces `respec`. It builds the
+  specification again when the node can start the space's active
+  version. A node that lacks what the version needs keeps the instances
+  it runs, records the event `node.version_unavailable` once for the
+  version, and publishes the version among those it cannot start.
+  `converge_once` reads the numbers of the spaces the node has
+  instances of in one statement, every `cluster.poll_interval`, and
+  converges those that moved; `start_converging` starts that task.
+- **The dispatcher.** A start for a user claims its place with that
+  user. `Claimed::UserElsewhere` tells that user's waiters with
+  `node.session_elsewhere`, starts nothing, and leaves every other user
+  alone; in the comparison it is a refusal, and the instance is stopped
+  with `space.over_limit`. The row of a user goes when the instance has
+  stopped or did not start without its place being given back with the
+  user, and only when no other instance of that user is alive on the
+  node; a deletion that got no answer is asked for again after 10
+  seconds, unless the user has an instance on the node again. A place
+  asked for again after a scaling down that was answered is
+  `Place::Asked` until the answer comes, so the comparison asks for no
+  second place (C143, L4). A claim refused as stale is no refusal for
+  want of room: the instance keeps running without a place, and the
+  next comparison asks again (C143, L5). An instance stopped for want
+  of a specification is not named by `space.over_limit` (C143, L6), and
+  the comparison's second block records one event for each version it
+  stops instances of (C143, L7).
+- **What a node publishes.** `Published` has `spaces`, `can_start` and
+  `unavailable`. With every heartbeat a node publishes, for each space
+  it has instances of, the instances counted per version and the free
+  slots of its ready instances; whether it can still start an instance
+  within its host limits; and the versions it cannot start. A published
+  value is at most 256 KB: a node with more to say leaves its spaces
+  out. Readers ignore a value older than three heartbeats and a member
+  that is not `active`.
+- **The Hub.** `spare_once` adds the free slots the nodes publish for
+  each space the node has instances of; where they sum to less than the
+  space's `spare_slots`, the node may add an instance, as for a request
+  that waits. The answer of the space in the API has `nodes`, and the
+  space's page a section "On the nodes", with what each node publishes
+  of the space. `Publisher` adds to a published value before each
+  heartbeat, from memory only. `openseat admin nodes` shows, per node,
+  the number of instances it published (C126(8)).
+- **Tests.** The store's conformance cases of placement on both
+  databases: a row made and left alone, a raise that writes the
+  minimum, one case for each write that raises the number, and in
+  `a_user_s_own_instance` and `the_members_share_one_maximum` the
+  deletion of a user's row without a place given back. The dispatcher's
+  `tests/placement.rs`: a user's row is bound until the instance ends,
+  a user whose row names another node is told so, a rejoin that finds
+  the row on another node stops its own instance, an instance stopped
+  for the limit leaves no row, a comparison while a reclaim is queued
+  asks for no second place, a reclaim refused as stale leaves the
+  instance running. The Hub's `tests/cluster_changes.rs`, which the
+  `cluster` job of CI builds and runs: a change of version under load
+  never passes twice the maximum, a secret changed on one node is in
+  new instances on every node within ten seconds, a user's own instance
+  is on one node and a second node says where. The Hub's unit test of a
+  published value over 256 KB. `cluster_limits.rs`: the comment of the
+  rejoin test's last assertion says only what the assertion shows, and
+  it asserts that the three places are held (C143, L1, L2). The
+  deployer's `tests/converge.rs`: a node that lacks what the version
+  needs keeps the instance it runs, records the event once and
+  publishes the version among those it cannot start; when the need is
+  met the list empties and nothing restarts.
+- **Documents.** `docs/cluster.md`: a change, a node that lacks what
+  the version needs, a node that is cut off, what each node publishes,
+  spare slots, where the instances run, a user's own instance.
+  `docs/troubleshooting.md`: `node.session_elsewhere`. The help of
+  `--force` of `secrets set` and `secrets unset` says that a node cut
+  off keeps the old value in its instances.
+- **Not as the plan's lines say.** The plan's table of files does not
+  name `openseat-types/src/api/spaces.rs`, `openseat-store`,
+  `openseat-cli/src/cmd/space.rs`, `.github/workflows/ci.yml` or
+  `tests/cluster_changes.rs`, and `unbind_user` is a store method the
+  plan does not name. The count of instances in `admin nodes`, which
+  C126(8) leaves to this piece, is in `openseat-hub/src/api/nodes.rs`,
+  `openseat-types/src/api/nodes.rs` and `openseat-cli/src/cmd/admin.rs`. An owner changed is treated as an attachment
+  changed. The bulk assignments of a backend to spaces that have none
+  yet (`assign_unassigned`, `assign_before_first_start`) do not raise
+  the number: such a space has no instance. The
+  sealing of secrets, connections, grants, sources,
+  `insert_version`, `delete_version` and `insert_address` do not raise
+  the number. L6 and L7 have no test of their own.
+
 ### Dashboard, piece D3a3: reviews
 
-- New table `reviews` (migration 26) on both databases, with its conformance test and copy spec. A
+- New table `reviews` (migration 27) on both databases, with its conformance test and copy spec. A
   review is the person's agreement to a change that the dashboard's token
   may not make by itself.
 - `POST /api/v1/reviews` (by the dashboard's token) prepares a review of
@@ -11344,7 +11487,8 @@ The round answers decision C142 of the specification (the review
 - **The shim reads the deadline file once before it starts the
   command.** A run whose deadline passed while its container was made
   does no work; it says so in its log and ends with the record of a
-  deadline.
+  deadline. Where the Hub can read that record the run is retried;
+  elsewhere it ends as failed with status 143 and is not retried.
 - **The helper's arming lock is per unit**, kept only while in use, and
   every command of an arming has a limit of 20 seconds, after which the
   child is killed and the request fails with the earlier timer standing.
@@ -11353,3 +11497,64 @@ The round answers decision C142 of the specification (the review
   earlier release.
 - Tests: the first arming answered "not going" (`jobs.rs`), the note and
   the shim's start check, two units arming at once, a hung command.
+
+### Stage 5, piece 5.2d2, after the merge (C154)
+
+- **The helper counts the time left after it holds the unit's lock.**
+  `arm_deadline` takes the deadline itself and reads the boot clock when
+  the lock is held, just before the timer is made, so a request that
+  waited does not arm later than the deadline the Hub records. A deadline
+  that has passed by then arms a timer for this second, which stops the
+  unit at once, as before.
+- **The wait for a unit's lock has a limit** of 10 seconds, shorter than
+  the Hub's time for a request. A unit has one arming at work and one
+  waiting; a third request is refused at once as busy, which the Hub
+  treats as an error to try again in its next round.
+- The lock map is emptied by a guard, also after a panic. A command that
+  was killed leaves no newer timer behind where a stop can reach it, and
+  its output is read without a thread that a grandchild could block.
+- Docs: a run not started for a deadline that had passed is retried only
+  where the Hub can read the shim's record.
+- Tests: an arming behind another arms for the original deadline; the
+  busy and the limit; the slots after concurrent armings and a panic; the
+  probe comes first in `establish`.
+- **Last points of the review of C154.** A request that arrives while a
+  waiter has not yet taken a free unit is refused as busy, so the older
+  request goes first and its timer cannot stop a newer one. One request
+  has one budget of 24 seconds from its arrival, for the wait and every
+  command; the helper answers an error when it is spent, and with the
+  best-effort stop after a failure it has answered before the Hub's 30
+  seconds. A timer's second is the sum of the clock and what is left,
+  rounded up as one, so it never fires before the deadline. A command
+  whose wait failed is killed and reaped.
+
+### Stage 5, piece 5.2c2, fix round (C144, C126, C131, C148 to C152)
+
+- **A change under way is left alone.** The poll of the Hub no longer
+  restarts the convergence of a space whose change under way already has
+  the stored number, and a stale callback is not sent for it. A candidate
+  that needs longer than the poll interval takes over, and the command
+  that made the change is answered done, not replaced.
+- **The deployer reads the number before the settings** (C126(1)): a
+  write between the two reads leaves a specification whose number is
+  older than its contents, never the other way.
+- **A place stamped anew checks the maximum** (C131(5)), in both
+  databases: only what fits moves to the new number; the instances that
+  do not fit are stopped as `over_limit`, those in use last. A change
+  that restarts nothing on two nodes leaves no more than the maximum.
+- **A user's own instance is counted per claim in the store**
+  (C131(6)). Migration `0025_bound_count.sql` adds the column `count` to
+  `bound_instances`. A claim adds one, a release or shrink takes one
+  away, the row goes at zero, and `set_own_entries` puts the rows right.
+  The dispatcher's list of releases owed is gone, and with it
+  `Placement::unbind` and the store call `unbind_user`; `shrink` takes
+  the user, `restamp` takes the maximum and answers `Restamped`.
+- **What `lacks()` reads of the shared directory goes through the
+  guarded calls**, as does the platform check of the set of
+  instances. It looks for the tree the environment serves, named by its
+  claim, and not for the bare key: a node that ran a version had said
+  that it lacked it, and no node made up the minimum of the space.
+- **The status per node of a space is for collaborators and above**
+  (the `nodes` field of the space in the API), as the web page shows it.
+- A version that is no longer active loses its entry of unavailable
+  versions when a space converges.

@@ -152,6 +152,9 @@ impl AddressRepo for PgStore {
                     .bind(&space),
                 )
                 .await?;
+                // The space's primary address is part of what a spec is
+                // built from, and it changed (stage 5, piece 5.2c2).
+                super::placement::raise_in(tx, &space).await?;
             }
             Ok(End::Commit(Some(alias)))
         })
@@ -198,6 +201,9 @@ impl AddressRepo for PgStore {
                 .bind(address.id.to_string()),
             )
             .await?;
+            // The space's primary address is part of what a spec is built
+            // from, and it changed (stage 5, piece 5.2c2).
+            super::placement::raise_in(tx, &space).await?;
             Ok(End::Commit(Some(Address {
                 is_primary: true,
                 updated_at: now,

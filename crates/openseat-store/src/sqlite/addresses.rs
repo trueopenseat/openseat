@@ -198,6 +198,9 @@ impl AddressRepo for SqliteStore {
                 &mut *tx,
             )
             .await?;
+            // The space's primary address is part of what a spec is built
+            // from, and it changed (stage 5, piece 5.2c2).
+            super::placement::raise_in(&mut tx, &space.to_string()).await?;
         }
         tx.commit().await.map_err(map_error)?;
         Ok(Some(alias))
@@ -239,6 +242,9 @@ impl AddressRepo for SqliteStore {
         ] {
             execute(sqlx::query(sql).bind(now).bind(of), &mut *tx).await?;
         }
+        // The space's primary address is part of what a spec is built
+        // from, and it changed (stage 5, piece 5.2c2).
+        super::placement::raise_in(&mut tx, &space.to_string()).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(Some(Address {
             is_primary: true,

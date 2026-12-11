@@ -43,6 +43,8 @@ const FULL_MESSAGE: &str = "you have as many sessions open on this space as `slo
                             allows for one user; close one and try again";
 const NO_USER_MESSAGE: &str = "this space starts one instance for each signed-in user; sign in \
                                to open it";
+const ELSEWHERE_MESSAGE: &str = "your session of this space runs on another node of the cluster; \
+                                 open it there";
 
 fn ms(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
@@ -542,6 +544,35 @@ impl SpaceCore {
             self.arrivals.retain(|a| a.bound.user != user);
         }
         true
+    }
+
+    /// The user's own instance cannot start on this node: their row
+    /// among the nodes of the cluster names another one (stage 5, piece
+    /// 5.2c2). That user is told with `node.session_elsewhere`; nobody
+    /// else is affected. A browser on the starting page hears it at its
+    /// next request.
+    pub(crate) fn user_elsewhere(&mut self, user: UserId, now: u64) {
+        let refusal = self.refusal(ErrorCode::NodeSessionElsewhere, ELSEWHERE_MESSAGE);
+        let (theirs, kept): (Vec<Waiter>, Vec<Waiter>) = std::mem::take(&mut self.waiters)
+            .into_iter()
+            .partition(|w| w.request.user == Some(user));
+        self.waiters = kept.into();
+        let told = !theirs.is_empty();
+        for waiter in theirs {
+            let _ = waiter.tx.send(Err(refusal.clone()));
+        }
+        self.arrivals.retain(|a| a.bound.user != user);
+        if !told {
+            let until = now.saturating_add(ms(self.ctx.options.page_demand_ttl));
+            self.start_failures.insert(
+                user,
+                StartFailure {
+                    code: ErrorCode::NodeSessionElsewhere,
+                    message: ELSEWHERE_MESSAGE.to_owned(),
+                    until,
+                },
+            );
+        }
     }
 
     /// A user's instance became ready: a back-off of theirs is over. The
