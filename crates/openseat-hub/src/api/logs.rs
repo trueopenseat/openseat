@@ -171,6 +171,7 @@ pub async fn logs(
         &streaming,
         &caller,
         space,
+        Role::Collaborator,
         move |sender: Sender| async move {
             let mut followed: HashSet<InstanceId> = HashSet::new();
             let mut first = true;
@@ -369,6 +370,7 @@ pub async fn events(
         &streaming,
         &caller,
         space,
+        Role::Collaborator,
         move |sender: Sender| async move {
             loop {
                 let Ok(rows) = app

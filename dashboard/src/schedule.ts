@@ -251,6 +251,12 @@ async function paramsTab(mine: number, body: HTMLElement, space: SpaceRow, name:
     ),
   );
   const drawParams = async (): Promise<void> => {
+    // The declarations are read by collaborators and owners only (DB-36): a
+    // viewer is shown the variants, and the declarations are not asked for.
+    if (!mayRun(space)) {
+      mount(declared, h("p", null, "The parameters a space declares are shown to its collaborators and owners."));
+      return;
+    }
     try {
       const answer = await call<{ [name: string]: ParamDecl }>(base + "/params");
       if (stale(mine)) {

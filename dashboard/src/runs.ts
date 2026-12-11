@@ -108,7 +108,7 @@ async function runsTab(mine: number, body: HTMLElement, space: SpaceRow, name: s
   mount(body, h("h2", null, "Runs"), start, message, holder, more);
   mount(holder, h("p", { "aria-busy": "true" }, "Loading."));
   const starting = mayRun(space)
-    ? startPanel(mine, name, message).then((panel) => {
+    ? startPanel(mine, name, message, isDocument(space)).then((panel) => {
         if (!stale(mine)) {
           mount(start, panel);
         }
@@ -140,10 +140,15 @@ function cancelButton(run: RunRow, message: HTMLElement, redraw: () => void): HT
 // "Start a run": a button, and the values of the space's parameters, if it
 // declares any, for the run to use. A value left empty is the default; a
 // value is sent as the text typed, which the API reads in the type's form.
-async function startPanel(mine: number, name: string, message: HTMLElement): Promise<HTMLElement> {
+// A document takes no values for one run: it has the button only ("Render
+// now"), and its values are its variants'.
+async function startPanel(mine: number, name: string, message: HTMLElement, document: boolean): Promise<HTMLElement> {
   const holder = h("div", null);
   let declared: { [name: string]: ParamDecl } = {};
   try {
+    if (document) {
+      throw new Error("no values for a document");
+    }
     declared = await call<{ [name: string]: ParamDecl }>("/api/v1/spaces/" + encodeURIComponent(name) + "/params");
   } catch {
     declared = {};
@@ -182,7 +187,11 @@ async function startPanel(mine: number, name: string, message: HTMLElement): Pro
       "details",
       { open: true },
       h("summary", null, "Start a run"),
-      inputs.length === 0 ? h("p", null, "This space declares no parameters.") : h("p", null, "Leave a value empty to use its default."),
+      document
+        ? h("p", null, "A document takes no values for one run; its variants render with values. This renders the default.")
+        : inputs.length === 0
+          ? h("p", null, "This space declares no parameters.")
+          : h("p", null, "Leave a value empty to use its default."),
       ...inputs.map(([, field]) => field),
       h("p", null, start),
     ),
