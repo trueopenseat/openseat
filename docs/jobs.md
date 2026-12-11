@@ -102,6 +102,13 @@ directory. [cli.md](./cli.md#openseat-run) has the details.
 
 `--follow` and `--wait` exit with the program's exit code when the run
 failed with one, with 0 when it succeeded, and with 1 for every other end.
+Starting and cancelling a run are for the space's collaborators and owners.
+The space's viewers may read its runs and their logs (`openseat runs`,
+`openseat runs show`, `openseat runs log`, followed too, and the dashboard's
+Runs part), but not the values a run was given. A script that prints secrets
+to its log shows them to everyone who may view the space: keep secrets out of
+what a script prints.
+
 They report the run they started. A retry is another run; `openseat runs`
 shows it.
 
@@ -223,7 +230,7 @@ boolean); the CLI sends text. Parameters left out take their defaults.
     gives values: anyone else is refused with `params.owner_only`.
 *   The complete values, given and defaulted, are stored with the run and
     shown with it (`openseat runs show`, `GET /runs/{id}`) to the space's
-    collaborators. Events, the Hub's log, mail and addresses carry the
+    collaborators and owners; a viewer reads the run without them. Events, the Hub's log, mail and addresses carry the
     names of given parameters, never their values. Values are not
     secret: never pass a secret as a value.
 *   A retry of a run uses the same values, the same version and the same

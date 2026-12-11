@@ -12,6 +12,7 @@ interface SpaceRow {
   owner: string;
   visibility: string;
   type: string;
+  kind?: string;
   my_role?: string | null;
   active_version: number | null;
   created_at: string;
@@ -181,6 +182,35 @@ const TABS: [string, string][] = [
   ["mail", "Mail"],
 ];
 
+// The content types whose runs publish a document: a run of one takes no
+// values (the Hub refuses them with `params.use_variant`).
+const DOCUMENT_TYPES = ["quarto", "rmarkdown", "static"];
+
+function isDocument(space: SpaceRow): boolean {
+  return space.kind === "job" && DOCUMENT_TYPES.includes(space.type);
+}
+
+// The tabs a space shows (DB-36): those of its kind, for what its caller may
+// read. A service has no runs, schedule or parameters. A job has its runs,
+// which every viewer reads; its schedule and its parameters are read by
+// collaborators and owners only, so a viewer is not shown tabs that can only
+// lead to a refusal.
+function tabsOf(space: SpaceRow): [string, string][] {
+  const job = space.kind === "job";
+  const maker = mayRun(space);
+  return TABS.filter(([key]) => {
+    switch (key) {
+      case "runs":
+        return job;
+      case "schedule":
+      case "params":
+        return job && maker;
+      default:
+        return true;
+    }
+  });
+}
+
 // The caller's role in a space. The space's own answer does not carry it; the
 // list does (absent for a space opened only through its visibility), and it
 // can be asked for one space by its id. A role that cannot be learned is none,
@@ -215,13 +245,19 @@ async function spaceScreen(mine: number, name: string, tab: string, id: string |
     return;
   }
   const body = h("div", { id: "tab" });
+  const shown = tabsOf(space);
+  // A tab the space does not show is no screen of it: the status is.
+  if (!shown.some(([key]) => key === tab) && ["runs", "schedule", "params"].includes(tab)) {
+    tab = "status";
+    id = null;
+  }
   const tabs = h(
     "nav",
     { "aria-label": "Parts of the space" },
     h(
       "ul",
       { class: "tabs" },
-      ...TABS.map(([key, label]) =>
+      ...shown.map(([key, label]) =>
         h(
           "li",
           null,

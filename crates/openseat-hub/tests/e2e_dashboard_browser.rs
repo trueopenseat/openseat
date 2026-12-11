@@ -381,9 +381,16 @@ fn the_dashboard_shows_runs_a_schedule_parameters_and_variants_and_changes_a_sch
 
     // A space seen only through its visibility has no action button on any
     // of the three parts.
-    assert_eq!(
-        seen["open_space_buttons"],
-        json!({ "Runs": 0, "Schedule": 0, "Parameters": 0 }),
+    assert_eq!(seen["open_space_buttons"], json!({ "Runs": 0 }), "{seen}");
+    let shown: Vec<&str> = seen["open_space_tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tab| tab.as_str().unwrap())
+        .collect();
+    assert!(shown.contains(&"Runs"), "{seen}");
+    assert!(
+        !shown.contains(&"Schedule") && !shown.contains(&"Parameters"),
         "{seen}"
     );
 
@@ -993,4 +1000,184 @@ fn the_dashboard_changes_integrations_and_backends_by_reviews_and_reads_the_serv
             "{error}"
         );
     }
+}
+
+/// A space of the given kind and type, put straight into the store, with
+/// `alice` as its owner and `bob` as a viewer.
+async fn kind_space(
+    hub: &PlainHub,
+    name: &str,
+    content_type: &str,
+    kind: openseat_store::model::SpaceKind,
+) -> openseat_store::model::Space {
+    use openseat_store::model::{AccessRule, Principal, Space, SpaceRole};
+    use openseat_store::repo::{AccessRepo, SpaceRepo, UserRepo};
+    use openseat_types::id::SpaceId;
+    use openseat_types::settings::SpaceSettings;
+    let owner = hub.app.store.user_by_name("alice").await.unwrap().unwrap();
+    let viewer = hub.app.store.user_by_name("bob").await.unwrap().unwrap();
+    let space = Space {
+        id: SpaceId::new(),
+        created_at: plain_hub::T0,
+        updated_at: plain_hub::T0 + 1,
+        revision: 1,
+        name: name.parse().unwrap(),
+        content_type: content_type.to_owned(),
+        kind,
+        title: None,
+        external: None,
+        owner_id: owner.id,
+        visibility: Visibility::Private,
+        settings: SpaceSettings::default(),
+        active_version_id: None,
+        secrets_revision: 0,
+        node_id: "node-1".to_owned(),
+        backend: None,
+    };
+    hub.app.store.insert_space(&space).await.unwrap();
+    for (user, role) in [(owner.id, SpaceRole::Owner), (viewer.id, SpaceRole::Viewer)] {
+        hub.app
+            .store
+            .put_access_rule(&AccessRule {
+                created_at: plain_hub::T0,
+                space_id: space.id,
+                principal: Principal::User(user),
+                role,
+            })
+            .await
+            .unwrap();
+    }
+    space
+}
+
+/// DB-36: a space shows the tabs of its kind; a viewer reads the runs and the
+/// log of a script, with no button and no values.
+#[test]
+fn the_dashboard_shows_a_space_the_tabs_of_its_kind_and_a_viewer_its_runs_and_log() {
+    if skipped() {
+        return;
+    }
+    require_playwright();
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    let bob = hub.person("bob", "publisher");
+    hub.runtime.block_on(async {
+        use openseat_store::conformance::runs::run;
+        use openseat_store::conformance::{bundle, version};
+        use openseat_store::model::SpaceKind;
+        use openseat_store::repo::{DeploymentRepo, RunRepo};
+        use openseat_types::api::runs::RunState;
+        kind_space(&hub, "web", "python", SpaceKind::Service).await;
+        kind_space(&hub, "report", "quarto", SpaceKind::Job).await;
+        let script = kind_space(&hub, "tick", "script-bash", SpaceKind::Job).await;
+        let bundle = bundle(&script, &"c".repeat(64));
+        hub.app.store.insert_bundle(&bundle).await.unwrap();
+        let made = version(&bundle);
+        hub.app.store.insert_version(&made).await.unwrap();
+        let version = hub.app.store.version(made.id).await.unwrap().unwrap();
+        let owner = {
+            use openseat_store::repo::UserRepo;
+            hub.app.store.user_by_name("alice").await.unwrap().unwrap()
+        };
+        let mut done = run(&version, &owner);
+        done.state = RunState::Succeeded;
+        done.exit_code = Some(0);
+        done.started_at = Some(plain_hub::T0 + 10);
+        done.finished_at = Some(plain_hub::T0 + 20);
+        done.params = Some(
+            json!({ "key": "private-value" })
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+        done.params_given = true;
+        hub.app.store.insert_run(&done).await.unwrap();
+        let log = openseat_exec::runs::run_log(&hub.app.layout, done.id);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, "the first line\nthe last line\n").unwrap();
+    });
+    let seen = drive(
+        "dashboard_viewer.cjs",
+        &json!({
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "owner": alice.cookie,
+            "viewer": bob.cookie,
+            "service": "web",
+            "document": "report",
+            "script": "tick",
+        }),
+        String::new,
+    );
+    eprintln!("browser: Chromium {}", seen["browser"]);
+    assert_eq!(seen["ok"], true, "{seen:#}");
+    let text = |key: &str| seen[key].as_str().unwrap_or_default().to_owned();
+    let tabs = |key: &str| -> Vec<String> {
+        seen[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tab| tab.as_str().unwrap().to_owned())
+            .collect()
+    };
+    let job_tabs = ["Runs", "Schedule", "Parameters"];
+    // A service has none of the three, and no address leads to them.
+    let service = tabs_of(&seen, "service");
+    assert!(
+        job_tabs.iter().all(|t| !service.contains(&(*t).to_owned())),
+        "{seen}"
+    );
+    assert!(service.contains(&"Logs".to_owned()), "{seen}");
+    assert!(!text("service_runs_address").contains("Runs"), "{seen}");
+    // A document and a script have the three.
+    for kind in ["document", "script"] {
+        let shown = tabs_of(&seen, kind);
+        assert!(
+            job_tabs.iter().all(|t| shown.contains(&(*t).to_owned())),
+            "{kind}: {seen}"
+        );
+    }
+    // A document has the button and no field for a value.
+    assert_eq!(seen["document_fields"], 0, "{seen}");
+    assert!(text("document_runs").contains("takes no values"), "{seen}");
+    // The owner of a script sees the values of a run.
+    assert!(
+        text("owner_script_run").contains("key = private-value"),
+        "{seen}"
+    );
+    // A viewer of a script has the Runs tab and not the two others, sees the
+    // run and its log, and no button and no value.
+    let viewer = tabs("viewer_tabs");
+    assert!(viewer.contains(&"Runs".to_owned()), "{seen}");
+    assert!(
+        !viewer.contains(&"Schedule".to_owned()) && !viewer.contains(&"Parameters".to_owned()),
+        "{seen}"
+    );
+    assert!(text("viewer_runs").contains("succeeded"), "{seen}");
+    assert_eq!(seen["viewer_runs_buttons"], json!([]), "{seen}");
+    assert_eq!(seen["viewer_run_buttons"], json!([]), "{seen}");
+    let one = text("viewer_run");
+    assert!(
+        one.contains("the first line") && one.contains("the last line"),
+        "{one}"
+    );
+    assert!(
+        !one.contains("private-value") && !one.contains("Parameters"),
+        "{one}"
+    );
+    assert!(
+        !text("viewer_schedule_address").contains("Schedule"),
+        "{seen}"
+    );
+    let errors = seen["console_errors"].as_array().unwrap();
+    assert!(errors.is_empty(), "{seen}");
+}
+
+fn tabs_of(seen: &serde_json::Value, kind: &str) -> Vec<String> {
+    seen["tabs"][kind]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tab| tab.as_str().unwrap().to_owned())
+        .collect()
 }

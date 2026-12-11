@@ -766,6 +766,25 @@ const TABS = [
     ["source", "Source"],
     ["mail", "Mail"],
 ];
+const DOCUMENT_TYPES = ["quarto", "rmarkdown", "static"];
+function isDocument(space) {
+    return space.kind === "job" && DOCUMENT_TYPES.includes(space.type);
+}
+function tabsOf(space) {
+    const job = space.kind === "job";
+    const maker = mayRun(space);
+    return TABS.filter(([key]) => {
+        switch (key) {
+            case "runs":
+                return job;
+            case "schedule":
+            case "params":
+                return job && maker;
+            default:
+                return true;
+        }
+    });
+}
 async function roleIn(space) {
     if (space.id === undefined) {
         return null;
@@ -797,7 +816,12 @@ async function spaceScreen(mine, name, tab, id) {
         return;
     }
     const body = h("div", { id: "tab" });
-    const tabs = h("nav", { "aria-label": "Parts of the space" }, h("ul", { class: "tabs" }, ...TABS.map(([key, label]) => h("li", null, h("a", { href: route("spaces", name, key), "aria-current": key === tab ? "page" : false }, label)))));
+    const shown = tabsOf(space);
+    if (!shown.some(([key]) => key === tab) && ["runs", "schedule", "params"].includes(tab)) {
+        tab = "status";
+        id = null;
+    }
+    const tabs = h("nav", { "aria-label": "Parts of the space" }, h("ul", { class: "tabs" }, ...shown.map(([key, label]) => h("li", null, h("a", { href: route("spaces", name, key), "aria-current": key === tab ? "page" : false }, label)))));
     mount(view, link(route(), "All spaces"), h("h1", null, bdi(space.name)), h("p", null, stateMark(space.state), " ", spaceStateWords(space.state), " ", addressLink(space.url)), tabs, body);
     switch (tab) {
         case "versions":
@@ -1162,7 +1186,7 @@ async function runsTab(mine, body, space, name) {
     mount(body, h("h2", null, "Runs"), start, message, holder, more);
     mount(holder, h("p", { "aria-busy": "true" }, "Loading."));
     const starting = mayRun(space)
-        ? startPanel(mine, name, message).then((panel) => {
+        ? startPanel(mine, name, message, isDocument(space)).then((panel) => {
             if (!stale(mine)) {
                 mount(start, panel);
             }
@@ -1188,10 +1212,13 @@ function cancelButton(run, message, redraw) {
         },
     });
 }
-async function startPanel(mine, name, message) {
+async function startPanel(mine, name, message, document) {
     const holder = h("div", null);
     let declared = {};
     try {
+        if (document) {
+            throw new Error("no values for a document");
+        }
         declared = await call("/api/v1/spaces/" + encodeURIComponent(name) + "/params");
     }
     catch {
@@ -1225,7 +1252,11 @@ async function startPanel(mine, name, message) {
             void startRun(name, Object.keys(params).length === 0 ? null : { params }, message);
         },
     });
-    mount(holder, h("details", { open: true }, h("summary", null, "Start a run"), inputs.length === 0 ? h("p", null, "This space declares no parameters.") : h("p", null, "Leave a value empty to use its default."), ...inputs.map(([, field]) => field), h("p", null, start)));
+    mount(holder, h("details", { open: true }, h("summary", null, "Start a run"), document
+        ? h("p", null, "A document takes no values for one run; its variants render with values. This renders the default.")
+        : inputs.length === 0
+            ? h("p", null, "This space declares no parameters.")
+            : h("p", null, "Leave a value empty to use its default."), ...inputs.map(([, field]) => field), h("p", null, start)));
     return holder;
 }
 async function startRun(name, body, message) {

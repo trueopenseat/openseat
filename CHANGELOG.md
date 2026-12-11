@@ -8,6 +8,17 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### Dashboard D3d: viewers read runs and logs; tabs by kind (DB-36)
+
+- A space's viewers may read its runs and their logs: `GET /spaces/{name}/runs`,
+  `GET /runs/{id}` and `GET /runs/{id}/log`, followed too. They see a run
+  without its `params`; starting and cancelling a run stay with collaborators
+  and owners. A script that prints secrets to its log shows them to its
+  viewers.
+- The dashboard shows a space only the parts of its kind: a service has no
+  Runs, Schedule or Parameters; a document's Start a run has no value fields;
+  a viewer sees the Runs part, read only, and neither Schedule nor Parameters.
+
 ### Dashboard D4b: integrations, backends, the event log and the server's parts
 
 - The dashboard's **Administration** gains **Integrations**, **Backends**,

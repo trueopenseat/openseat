@@ -9,25 +9,33 @@ undone.
 ## A space's page
 
 A space's page has a part for each of: Status, Versions, Deployments, Logs,
-Runs, Schedule, Parameters, Addresses, Source and Mail. Every part has an address of its own
+Runs, Schedule, Parameters, Addresses, Source and Mail, of which it shows the
+parts of the space's kind: a service has no Runs, Schedule or Parameters; a
+script or a document has them. Every part has an address of its own
 (`#/spaces/<name>/runs`), so that it can be linked and reloaded. The page
 shows what the API answers for the signed-in person, and does nothing the API
 would refuse them: a button is shown only to a collaborator or an owner of the space (a
 space seen only through its visibility, or by an administrator with no role of
 its own, has none), and where the API
 refuses all the same, its code and message are shown. The server's list of
-features (`GET /meta`) is empty on this release, so no part is hidden by it:
-where the API refuses a part (a space of another kind, a role that may not),
-the part shows the refusal's message.
+features (`GET /meta`) is empty on this release, so no part is hidden by it.
+A viewer of a script or a document sees its Runs, which the Hub lets
+viewers read, and not its Schedule or Parameters, which only collaborators and
+owners read; where the API refuses a part all the same, the part shows the
+refusal's message.
 
 ### Runs
 
-For a script or a document. The list shows each run's state, what started it,
+For a script or a document; a service has no such part. Viewers read it too:
+the list, one run and its log, without the values a run was given and
+without any button. The list shows each run's state, what started it,
 its version, who asked, its variant and when it ended, newest first, fifty to
 a page. **Open** shows one run: its state, version, exit code, the reason it
 did not succeed, the values it ran with, and its log, followed until it ends.
 
-**Start a run** asks for a run now. If the active version declares
+**Start a run** asks for a run now. A document takes no values for one run,
+so its form has the button alone; its variants (Parameters) render with
+values. For a script, if the active version declares
 parameters, the form has a field for each, with its type and, where it has
 them, its choices; a field left empty takes the default, and a value is sent
 as the text typed, which the API reads in the parameter's type
