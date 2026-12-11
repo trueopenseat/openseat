@@ -1175,9 +1175,13 @@ fn the_dashboard_shows_a_space_the_tabs_of_its_kind_and_a_viewer_its_runs_and_lo
     // for the instances, which the Hub shows to collaborators only. Nothing
     // else is refused.
     let errors = seen["console_errors"].as_array().unwrap();
-    let forbidden = "Failed to load resource: the server responded with a status of 403 (Forbidden)";
+    let forbidden =
+        "Failed to load resource: the server responded with a status of 403 (Forbidden)";
     assert_eq!(errors.len(), 2, "{seen}");
-    assert!(errors.iter().all(|e| e.as_str() == Some(forbidden)), "{seen}");
+    assert!(
+        errors.iter().all(|e| e.as_str() == Some(forbidden)),
+        "{seen}"
+    );
 }
 
 fn tabs_of(seen: &serde_json::Value, kind: &str) -> Vec<String> {
