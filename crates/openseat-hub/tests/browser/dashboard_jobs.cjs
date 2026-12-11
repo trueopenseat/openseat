@@ -80,6 +80,8 @@ run([], async (browser, out, step) => {
   await page.getByRole('button', { name: 'Start a run', exact: true }).click();
   await page.waitForFunction(() => /runs\/[^/]+$/.test(window.location.hash)
     || /\S/.test((document.querySelector('#tab p[aria-live]') || {}).textContent || ''));
+  await page.locator('#tab').waitFor();
+  await idle();
   out.after_start = {
     url: page.url(),
     text: await page.evaluate(() => document.getElementById('tab').innerText),
@@ -128,7 +130,8 @@ run([], async (browser, out, step) => {
   await page.getByText('The change was made.').waitFor();
   await page.getByText('No schedule is set.').waitFor();
   step('a schedule is cleared by a review');
-  // A review the person leaves unmade changes nothing and says so.
+  // A schedule the route would refuse is refused at once, when the review
+  // is prepared, and the browser stays on the dashboard.
   await page.getByText('Set a schedule', { exact: true }).click();
   await page.locator('#schedule-fields').fill('every day');
   await page.getByRole('button', { name: 'Review the change' }).click();
@@ -152,11 +155,24 @@ run([], async (browser, out, step) => {
   await page.getByRole('button', { name: /^Render the variant apac/ }).click();
   await page.waitForFunction((was) => /runs\/[^/]+$/.test(window.location.hash)
     || document.querySelector('#tab p[aria-live]').textContent !== was, before);
+  await page.locator('#tab').waitFor();
+  await idle();
   out.after_render = {
     url: page.url(),
     text: await page.evaluate(() => document.getElementById('tab').innerText),
   };
   step('a variant is rendered');
+
+  // A space seen only through its visibility: no role, so no action button.
+  await page.goto(input.dashboard + '/');
+  await page.getByRole('link', { name: input.open_space, exact: true }).click();
+  await page.getByRole('heading', { name: input.open_space, level: 1 }).waitFor();
+  out.open_space_buttons = {};
+  for (const [name, heading] of [['Runs', 'Runs'], ['Schedule', 'Schedule'], ['Parameters', 'Parameters']]) {
+    await tab(name, heading);
+    out.open_space_buttons[name] = await page.evaluate(() => Array.from(document.querySelectorAll('#tab button')).filter((b) => !b.hidden).length);
+  }
+  step('a space seen only through its visibility has no buttons');
 
   // 320 pixels wide.
   await page.setViewportSize({ width: 320, height: 700 });

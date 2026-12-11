@@ -12,7 +12,9 @@ A space's page has a part for each of: Status, Versions, Deployments, Logs,
 Runs, Schedule and Parameters. Every part has an address of its own
 (`#/spaces/<name>/runs`), so that it can be linked and reloaded. The page
 shows what the API answers for the signed-in person, and does nothing the API
-would refuse them: a button is not shown to a viewer, and where the API
+would refuse them: a button is shown only to a collaborator or an owner of the space (a
+space seen only through its visibility, or by an administrator with no role of
+its own, has none), and where the API
 refuses all the same, its code and message are shown. The server's list of
 features (`GET /meta`) is empty on this release, so no part is hidden by it:
 where the API refuses a part (a space of another kind, a role that may not),

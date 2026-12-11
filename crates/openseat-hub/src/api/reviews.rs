@@ -680,17 +680,28 @@ fn schedule_set_stored(
 /// A schedule cleared: refused, as the route refuses it, when the space has
 /// none.
 fn schedule_clear_stored(space: &openseat_store::model::Space) -> Result<Stored, super::ApiError> {
-    match schedule_facts(&space.settings.job)? {
-        Some(was) => Ok(Stored::ScheduleClear { was }),
-        None => Err(Error::new(
+    let job = &space.settings.job;
+    let Some(raw) = job.schedule.as_deref() else {
+        return Err(Error::new(
             ErrorCode::ScheduleNotSet,
             format!(
                 "space `{}` has no schedule to clear",
                 visible(space.name.as_str())
             ),
         )
-        .into()),
-    }
+        .into());
+    };
+    // A stored schedule that no longer parses is cleared all the same, as
+    // the route clears it; the words then show what is stored, as it is.
+    let was = match schedule_facts(job) {
+        Ok(Some(facts)) => facts,
+        _ => ScheduleFacts {
+            schedule: raw.to_owned(),
+            timezone: job.timezone.clone().unwrap_or_default(),
+            missed: job.missed.unwrap_or_default(),
+        },
+    };
+    Ok(Stored::ScheduleClear { was })
 }
 
 /// A schedule as one phrase: the fields, the zone, and what becomes of the
