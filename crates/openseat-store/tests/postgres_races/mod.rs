@@ -10,8 +10,8 @@ use openseat_store::model::{
 };
 use openseat_store::postgres::{PgStore, Point};
 use openseat_store::repo::{
-    AddressRepo, BackendRepo, DeploymentRepo, ForeignBundleRepo, IntegrationRepo, MailRepo,
-    RunRepo, SessionRepo, SpaceRepo, UserRepo,
+    AddressRepo, BackendRepo, DeploymentRepo, ForeignBundleRepo, HookRepo, IntegrationRepo,
+    MailRepo, RunRepo, SessionRepo, SpaceRepo, UserRepo,
 };
 use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::id::ForeignBundleId;
@@ -377,12 +377,12 @@ async fn a_deleted_space_is_locked_before_its_rows_go() {
             expires_at: NOW + 60_000,
         };
         // Held once every child is deleted, before the space: statement
-        // 16, after the read of the revision, the two statements that keep
-        // the rebuilds' rows, and thirteen deletes.
+        // 19, after the read of the revision, the two statements that keep
+        // the rebuilds' rows, and sixteen deletes.
         let (deleted, added, waited) = race(
             &store,
             "delete_space",
-            Point::AfterStatement(16),
+            Point::AfterStatement(19),
             async move { a.delete_space(id, revision).await },
             async move { b.put_foreign_bundle(&late, &[], 5).await },
         )
@@ -707,6 +707,7 @@ async fn the_placement_row_guards_the_limit_of_a_space_s_runs() {
             store.without_guard("take_run");
         }
         let room = TakeGate {
+            one: false,
             per_space: Some(1),
             concurrency: Concurrency::Allow,
         };
@@ -824,6 +825,44 @@ async fn the_placement_row_guards_a_space_that_skips() {
         } else {
             assert_eq!(y.unwrap(), Admitted::Yes);
         }
+    })
+    .await;
+}
+
+/// The creator's row is locked `FOR KEY SHARE` by `insert_hook` (C21): while
+/// `delete_user` holds it `FOR UPDATE`, even after its own delete of the run
+/// hooks, a hook of that user waits, and finds the account gone. With a plain
+/// read of the row instead, the hook is written and outlives the account (the
+/// mutation check of this case: change the statement to a plain `SELECT`).
+/// The guard is not one a test can take out by name, so this case runs once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_run_hook_outlives_its_creator_s_account() {
+    both_ways(|store, guarded| async move {
+        if !guarded {
+            return;
+        }
+        let (_, space) = owner_and_space(&store).await;
+        let creator = user(&format!("c{}", &random_hex()[..10]));
+        store.insert_user(&creator).await.unwrap();
+        let hook = fx::hooks::run_hook(space.id, &creator, "run", &random_hex());
+        let (a, b) = (store.clone(), store.clone());
+        let (id, revision) = (creator.id, creator.revision);
+        let inserted = hook.clone();
+        // Held once the account's run hooks are deleted: statement 6, after
+        // the read of the revision and the deletes of the codes, content
+        // sessions, sessions, tokens and run hooks.
+        let (deleted, made, waited) = race(
+            &store,
+            "delete_user",
+            Point::AfterStatement(6),
+            async move { a.delete_user(id, revision).await },
+            async move { b.insert_hook(&inserted, 10).await },
+        )
+        .await;
+        assert!(waited, "the hook waited for the account's row");
+        deleted.unwrap();
+        assert_eq!(made, Err(StoreError::NotFound));
+        assert!(store.hooks_of_space(space.id).await.unwrap().is_empty());
     })
     .await;
 }

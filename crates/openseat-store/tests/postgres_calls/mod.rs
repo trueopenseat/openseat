@@ -2,17 +2,18 @@
 //! made first with recording off: the kinds table test (C37) records the
 //! first statement each sends.
 
-use openseat_store::conformance::{self as fx, backends, integrations, mail, runs};
+use openseat_store::conformance::{self as fx, backends, hooks, integrations, mail, notify, runs};
 use openseat_store::model::{
     AccessRule, Approved, BackendsAtStart, ChangeKind, DeploymentSource, EndWrites, Firing,
-    ForeignBundle, MailCount, NodeId, Principal, ProtectionCheck, RebuildSpaceRow, Remain,
-    RemainKind, RunGate, SecretChange, Source, Space, SpaceRole, StrayUnit, TakeGate, User,
+    ForeignBundle, HookRotation, MailCount, NodeId, NotifyCaps, NotifySealed, NotifyWait,
+    Principal, ProtectionCheck, RebuildSpaceRow, Remain, RemainKind, RunGate, SecretChange, Source,
+    Space, SpaceRole, StrayUnit, TakeGate, User,
 };
 use openseat_store::postgres::PgStore;
 use openseat_store::repo::{
-    AccessRepo, AddressRepo, BackendRepo, DeploymentRepo, ForeignBundleRepo, ImageRepo,
-    IntegrationRepo, MailRepo, RebuildRepo, RemainsRepo, RunRepo, ScheduleRepo, SpaceRepo,
-    VariantRepo,
+    AccessRepo, AddressRepo, BackendRepo, DeploymentRepo, ForeignBundleRepo, HookRepo, ImageRepo,
+    IntegrationRepo, MailRepo, NotifyRepo, RebuildRepo, RemainsRepo, RunRepo, ScheduleRepo,
+    SpaceRepo, VariantRepo,
 };
 use openseat_types::ErrorCode;
 use openseat_types::api::backends::BackendState;
@@ -28,6 +29,16 @@ use openseat_types::id::{
 use openseat_types::settings::Concurrency;
 
 /// Drops an answer the test does not look at.
+/// What a notification's body is made with.
+fn notify_facts() -> openseat_store::model::NotifyFacts {
+    openseat_store::model::NotifyFacts {
+        hub: "hub.example.com".to_owned(),
+        space_name: "report".to_owned(),
+        space_url: "https://report.apps.example.com/".to_owned(),
+        caps: NotifyCaps::STANDARD,
+    }
+}
+
 fn ignore<T>(_: T) {}
 
 const NOW: i64 = 1_800_000_000_000;
@@ -60,6 +71,8 @@ fn source_of(space: &Space, integration: IntegrationId, by: &User) -> Source {
         tries: 0,
         tried_given_up: false,
         stopped_reason: None,
+        poll_requested_at: None,
+        early_polled_at: None,
     }
 }
 
@@ -192,6 +205,56 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
                     .await
                     .unwrap(),
             );
+        }
+        "enqueue_deployment_notify" => {
+            store.record(false);
+            let d = fx::deployment(&files, owner);
+            store.lock_space(&d).await.unwrap();
+            store
+                .put_notify(&notify::notify_of(&sp, owner), 0, NotifyWait::Keep)
+                .await
+                .unwrap();
+            let mut done = d.clone();
+            done.state = openseat_store::model::DeploymentState::Failed;
+            store.update_deployment(&done, d.state).await.unwrap();
+            store.record(true);
+            ignore(
+                store
+                    .enqueue_deployment_notify(d.id, &notify_facts())
+                    .await
+                    .unwrap(),
+            );
+        }
+        "end_deployment" | "end_deployment_proving" => {
+            store.record(false);
+            let d = fx::deployment(&files, owner);
+            store.lock_space(&d).await.unwrap();
+            store
+                .put_notify(&notify::notify_of(&sp, owner), 0, NotifyWait::Keep)
+                .await
+                .unwrap();
+            store.record(true);
+            let mut done = d.clone();
+            done.state = openseat_store::model::DeploymentState::Failed;
+            let facts = notify_facts();
+            if method == "end_deployment" {
+                ignore(store.end_deployment(&done, d.state, &facts).await.unwrap());
+            } else {
+                ignore(
+                    store
+                        .end_deployment_proving(
+                            &done,
+                            d.state,
+                            &openseat_store::model::Proves {
+                                environment: openseat_types::id::EnvironmentId::new(),
+                                tree: "t.1",
+                            },
+                            &facts,
+                        )
+                        .await
+                        .unwrap(),
+                );
+            }
         }
         "insert_change" => store
             .insert_change(&fx::change(&sp, owner, ChangeKind::Settings))
@@ -367,6 +430,157 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
                 .await
                 .unwrap();
         }
+        "insert_hook" => ignore(
+            store
+                .insert_hook(&hooks::run_hook(sp.id, owner, "l", &hex()), 10)
+                .await
+                .unwrap(),
+        ),
+        "rotate_hook"
+        | "delete_hook"
+        | "count_hook_call"
+        | "record_hook_outcome"
+        | "tell_hook_expiring"
+        | "reseal_hook" => {
+            store.record(false);
+            let hook = hooks::git_hook(sp.id, owner, &format!("p{}", &hex()[..8]));
+            store.insert_hook(&hook, 10).await.unwrap();
+            store.record(true);
+            match method {
+                "rotate_hook" => ignore(
+                    store
+                        .rotate_hook(
+                            hook.id,
+                            &HookRotation {
+                                created_by: owner.id,
+                                secret_hash: None,
+                                secret_key_id: Some("k2".to_owned()),
+                                secret_ciphertext: Some(vec![1]),
+                                expires_at: None,
+                            },
+                        )
+                        .await
+                        .unwrap(),
+                ),
+                "delete_hook" => ignore(store.delete_hook(hook.id).await.unwrap()),
+                "count_hook_call" => {
+                    ignore(store.count_hook_call(hook.id, NOW, 5).await.unwrap());
+                }
+                "record_hook_outcome" => ignore(
+                    store
+                        .record_hook_outcome(hook.id, "started", NOW)
+                        .await
+                        .unwrap(),
+                ),
+                "tell_hook_expiring" => ignore(store.tell_hook_expiring(hook.id).await.unwrap()),
+                _ => ignore(store.reseal_hook(hook.id, "k1", "k2", &[1]).await.unwrap()),
+            }
+        }
+        "request_poll" | "claim_early_poll" => {
+            store.record(false);
+            store
+                .put_source(&source_of(&sp, integration.id, owner))
+                .await
+                .unwrap();
+            store.record(true);
+            if method == "request_poll" {
+                ignore(store.request_poll(sp.id, NOW).await.unwrap());
+            } else {
+                ignore(store.claim_early_poll(sp.id, NOW, 60_000).await.unwrap());
+            }
+        }
+        "put_notify" => ignore(
+            store
+                .put_notify(&notify::notify_of(&sp, owner), 0, NotifyWait::Keep)
+                .await
+                .unwrap(),
+        ),
+        "enqueue_notify_test" => {
+            store.record(false);
+            store
+                .put_notify(&notify::notify_of(&sp, owner), 0, NotifyWait::Keep)
+                .await
+                .unwrap();
+            store.record(true);
+            ignore(
+                store
+                    .enqueue_notify_test(sp.id, &notify_facts(), NOW)
+                    .await
+                    .unwrap(),
+            );
+        }
+        "tell_notify" => {
+            store.record(false);
+            store
+                .put_notify(&notify::notify_of(&sp, owner), 0, NotifyWait::Keep)
+                .await
+                .unwrap();
+            store.record(true);
+            ignore(
+                store
+                    .tell_notify(sp.id, openseat_store::model::NotifyTold::Failed, NOW)
+                    .await
+                    .unwrap(),
+            );
+        }
+        "clear_notify"
+        | "enqueue_notify"
+        | "notify_delivered"
+        | "notify_retry"
+        | "notify_give_up"
+        | "give_up_old_notify_rows"
+        | "reseal_notify" => {
+            store.record(false);
+            store
+                .put_notify(&notify::notify_of(&sp, owner), 0, NotifyWait::Keep)
+                .await
+                .unwrap();
+            store
+                .enqueue_notify(sp.id, "run.ended", "{}", NOW, &NotifyCaps::STANDARD)
+                .await
+                .unwrap();
+            let row = store.notify_rows(sp.id).await.unwrap()[0].id;
+            store.record(true);
+            match method {
+                "clear_notify" => ignore(store.clear_notify(sp.id, None).await.unwrap()),
+                "enqueue_notify" => ignore(
+                    store
+                        .enqueue_notify(sp.id, "run.ended", "{}", NOW, &NotifyCaps::STANDARD)
+                        .await
+                        .unwrap(),
+                ),
+                "notify_delivered" => ignore(
+                    store
+                        .notify_delivered(sp.id, 1, row, "200", NOW)
+                        .await
+                        .unwrap(),
+                ),
+                "notify_retry" => ignore(
+                    store
+                        .notify_retry(sp.id, 1, row, NOW, "timeout", NOW)
+                        .await
+                        .unwrap(),
+                ),
+                "notify_give_up" => ignore(
+                    store
+                        .notify_give_up(sp.id, 1, row, NOW, "gone", NOW)
+                        .await
+                        .unwrap(),
+                ),
+                "give_up_old_notify_rows" => ignore(
+                    store
+                        .give_up_old_notify_rows(NOW, "expired", NOW)
+                        .await
+                        .unwrap(),
+                ),
+                _ => ignore(
+                    store
+                        .reseal_notify(sp.id, NotifySealed::Address, "k1", "k2", &[1])
+                        .await
+                        .unwrap(),
+                ),
+            }
+        }
         "reseal_secret" => ignore(
             store
                 .reseal_secret(sp.id, "TOKEN", "k1", "k2", &[1])
@@ -441,6 +655,7 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
                     &run,
                     &NodeId("node-1".to_owned()),
                     TakeGate {
+                        one: false,
                         per_space: Some(1),
                         concurrency: Concurrency::Queue,
                     },

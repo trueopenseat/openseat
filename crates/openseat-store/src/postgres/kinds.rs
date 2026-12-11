@@ -91,7 +91,7 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("insert_token", Kind::R, Guard::None),
     ("touch_token", Kind::R, Guard::None),
     ("delete_token", Kind::R, Guard::None),
-    ("delete_tokens_of_user", Kind::R, Guard::None),
+    ("delete_credentials_of_user", Kind::N, Guard::None),
     ("delete_expired_tokens", Kind::R, Guard::None),
     ("put_login_attempt", Kind::R, Guard::None),
     (
@@ -340,6 +340,14 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("delete_bundle", Kind::R, Guard::None),
     ("lock_space", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     ("update_deployment", Kind::R, Guard::None),
+    // The end of a deployment and its notification row (webhooks, C14).
+    ("end_deployment", Kind::R, Guard::None),
+    ("enqueue_deployment_notify", Kind::R, Guard::None),
+    (
+        "end_deployment_proving",
+        Kind::O,
+        Guard::First(environments::LOCK_ENVIRONMENT),
+    ),
     (
         "update_deployment_proving",
         Kind::O,
@@ -380,9 +388,13 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("set_approved", Kind::R, Guard::None),
     // integrations.rs
     ("insert_integration", Kind::R, Guard::None),
-    ("update_integration", Kind::R, Guard::None),
     // The spaces that have it attached are locked first, in the order of
     // their ids, then the integration's own row (stage 5, piece 5.2c2).
+    (
+        "update_integration",
+        Kind::P,
+        Guard::First(integrations::LOCK_ATTACHED_SPACES),
+    ),
     (
         "delete_integration",
         Kind::P,
@@ -427,6 +439,35 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("add_mail_count", Kind::R, Guard::None),
     ("delete_mail_counts_before", Kind::R, Guard::None),
     ("set_mail_off", Kind::R, Guard::None),
+    // hooks.rs. A hook is made under its space's guard: the room is
+    // counted there. Everything else is a statement on the row it changes.
+    ("insert_hook", Kind::S, Guard::First(spaces::LOCK_SPACE)),
+    ("rotate_hook", Kind::R, Guard::None),
+    ("delete_hook", Kind::R, Guard::None),
+    ("count_hook_call", Kind::R, Guard::None),
+    ("record_hook_outcome", Kind::R, Guard::None),
+    ("tell_hook_expiring", Kind::R, Guard::None),
+    ("request_poll", Kind::R, Guard::None),
+    ("claim_early_poll", Kind::R, Guard::None),
+    ("reseal_hook", Kind::R, Guard::None),
+    // notify.rs. The settings, the clearing and a row's writing are
+    // decisions over rows of the space: under its guard. What the sender
+    // records is several rows with no decision read.
+    ("put_notify", Kind::S, Guard::First(spaces::LOCK_SPACE)),
+    ("clear_notify", Kind::S, Guard::First(spaces::LOCK_SPACE)),
+    ("enqueue_notify", Kind::S, Guard::First(spaces::LOCK_SPACE)),
+    (
+        "enqueue_notify_test",
+        Kind::S,
+        Guard::First(spaces::LOCK_SPACE),
+    ),
+    // One conditional statement on the row.
+    ("tell_notify", Kind::R, Guard::None),
+    ("notify_delivered", Kind::N, Guard::None),
+    ("notify_retry", Kind::N, Guard::None),
+    ("notify_give_up", Kind::N, Guard::None),
+    ("give_up_old_notify_rows", Kind::N, Guard::None),
+    ("reseal_notify", Kind::R, Guard::None),
     // runs.rs
     ("insert_run", Kind::R, Guard::None),
     ("update_run", Kind::R, Guard::First(runs::UPDATE_RUN)),
@@ -582,6 +623,21 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Kind::C,
         Guard::First(members::PLACE_PLACEMENT),
     ),
+    // The holder of a space is written under the placement row's lock
+    // (piece 5.2c3).
+    (
+        "hold_space",
+        Kind::C,
+        Guard::First(members::PLACE_PLACEMENT),
+    ),
+    (
+        "free_space",
+        Kind::C,
+        Guard::First(members::PLACE_PLACEMENT),
+    ),
+    // One statement, conditional on the row: the confirmation is recorded
+    // once (C98).
+    ("confirm_several_nodes", Kind::R, Guard::None),
 ];
 
 /// The kind and guard of a method; `None` for one the table leaves out.

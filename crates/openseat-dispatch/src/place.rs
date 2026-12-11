@@ -37,6 +37,65 @@ const COMPARE_LIMIT: Duration = Duration::from_secs(30);
 /// After a start that got no place, no further start for demand is
 /// tried for this long.
 const PAUSE_MS: u64 = 2_000;
+/// A claim that another node holds the space is believed for this long:
+/// requests are answered with the holder's name meanwhile, and not asked
+/// of the store each (C98).
+const HELD_MS: u64 = 2_000;
+/// Why a claim for an instance that runs was refused (C155, 52c1b-fix
+/// L5, 52c2 L6): only a full space is over its limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Why {
+    /// No room: the maximum is a promise of the cluster as a whole.
+    Full,
+    /// Another node holds the space (C75).
+    Held,
+    /// The user's own instance is on another node (C131(6)).
+    User,
+}
+
+impl Why {
+    /// What the refusal of a claim was for, if it was one.
+    pub(crate) fn of(claimed: &Claimed) -> Option<Self> {
+        match claimed {
+            Claimed::Full => Some(Self::Full),
+            Claimed::HeldBy(_) => Some(Self::Held),
+            Claimed::UserElsewhere(_) => Some(Self::User),
+            Claimed::Yes | Claimed::Stale { .. } => None,
+        }
+    }
+
+    /// The cause an instance is stopped with.
+    pub(crate) fn cause(self) -> &'static str {
+        match self {
+            Self::Full => "over_limit",
+            Self::Held => "space_elsewhere",
+            Self::User => "session_elsewhere",
+        }
+    }
+
+    /// The event that says instances were stopped for it, with its code.
+    fn event(self) -> (&'static str, ErrorCode) {
+        match self {
+            Self::Full => ("space.over_limit", ErrorCode::NodeAtCapacity),
+            Self::Held => ("space.held_elsewhere", ErrorCode::NodeSpaceElsewhere),
+            Self::User => ("space.user_elsewhere", ErrorCode::NodeSessionElsewhere),
+        }
+    }
+}
+
+/// Says that instances of `version` were stopped for `why`.
+pub(crate) fn stopped_event(core: &SpaceCore, why: Why, ids: &[InstanceId], version: VersionId) {
+    let (name, code) = why.event();
+    core.event(
+        name,
+        Some(code),
+        json!({
+            "instances": ids.iter().map(InstanceId::as_str).collect::<Vec<_>>(),
+            "version_id": version,
+        }),
+    );
+}
+
 /// A scaling down that was refused is not asked again before this, or
 /// the idle timeout if that is longer (C126(8)).
 const SHRINK_AGAIN_MS: u64 = 60_000;
@@ -134,6 +193,7 @@ fn limits_of(spec: &WantedSpec) -> PlaceLimits {
     PlaceLimits {
         max: spec.settings.max_instances,
         min: spec.settings.min_instances,
+        one: spec.settings.nodes == openseat_types::settings::Nodes::One,
     }
 }
 
@@ -160,6 +220,8 @@ pub(crate) enum StartPlace {
     /// node of the cluster (piece 5.2c2): that user is told, and nobody
     /// else is affected.
     Elsewhere,
+    /// Another node holds the space (C75): its name.
+    Held(String),
 }
 
 /// Asks for the place of an instance that is about to start. The place
@@ -220,7 +282,18 @@ pub(crate) async fn claim_for_start(
         }
         Ok(Claimed::UserElsewhere(_)) if user.is_some() => StartPlace::Elsewhere,
         Ok(Claimed::UserElsewhere(_)) => StartPlace::None,
-        Ok(Claimed::Full | Claimed::HeldBy(_)) | Err(_) => StartPlace::None,
+        Ok(Claimed::HeldBy(holder)) => {
+            drop(guard);
+            // The name the balancer's cookie carries; the member's id
+            // when the Hub knows none (C98).
+            let named = placed.placement.name_of(holder.clone());
+            let name = match timed(ctx, CALL_LIMIT, named).await {
+                Some(Ok(Some(name))) => name,
+                _ => holder.to_string(),
+            };
+            StartPlace::Held(name)
+        }
+        Ok(Claimed::Full) | Err(_) => StartPlace::None,
     }
 }
 
@@ -303,9 +376,9 @@ pub(crate) async fn call(
                         told_stale(shared, placed, wanted);
                         Answered::Stale
                     }
-                    Claimed::Full | Claimed::HeldBy(_) | Claimed::UserElsewhere(_) => {
-                        Answered::Refused
-                    }
+                    Claimed::Full => Answered::Refused,
+                    Claimed::HeldBy(_) => Answered::Elsewhere(Why::Held),
+                    Claimed::UserElsewhere(_) => Answered::Elsewhere(Why::User),
                 }),
             PlaceCall::Declare { wanted, min } => placed
                 .placement
@@ -385,6 +458,9 @@ pub(crate) enum Answered {
     /// A place stamped anew did not all fit under the maximum: this many
     /// stay at the old number (C131(5)).
     Over(u32),
+    /// A claim was refused for a reason that is not the limit: another
+    /// node holds the space, or the user's instance is on another node.
+    Elsewhere(Why),
     /// An error, or no answer in time.
     Nothing,
 }
@@ -512,34 +588,49 @@ impl Dispatcher {
         // No call is half applied while this is held.
         let _alone = Arc::clone(&ctx.place_ops).write_owned().await;
         let spaces: Vec<Arc<Shared>> = self.all_spaces();
-        let mut running: BTreeMap<(SpaceId, VersionId, i64, Option<UserId>), u32> = BTreeMap::new();
+        // Places held, and instances of users that run without one.
+        type Key = (SpaceId, VersionId, i64, Option<UserId>);
+        let mut running: BTreeMap<Key, (u32, u32)> = BTreeMap::new();
         for shared in &spaces {
             let core = shared.lock();
             for instance in core.instances.values() {
                 if let Place::Held(wanted) = instance.place {
-                    *running
+                    running
                         .entry((shared.id, instance.version_id, wanted, instance.user))
-                        .or_default() += 1;
+                        .or_default()
+                        .0 += 1;
+                } else if instance.user.is_some() && !instance.state.is_terminal() {
+                    // It runs without a place: its user's row stays
+                    // (C155(2)).
+                    let wanted = core.spec_of(instance).map_or(0, |spec| spec.wanted);
+                    running
+                        .entry((shared.id, instance.version_id, wanted, instance.user))
+                        .or_default()
+                        .1 += 1;
                 }
             }
             // A place that was given up and is not yet given back is
             // still in the store's entry: it counts as running, or the
             // comparison would take it off a second time (C131(2)).
             for ((version, wanted, user), owed) in &core.backs_owed {
-                *running
+                running
                     .entry((shared.id, *version, *wanted, *user))
-                    .or_default() += *owed;
+                    .or_default()
+                    .0 += *owed;
             }
         }
         let running: Vec<RunningPlaces> = running
             .into_iter()
-            .map(|((space, version, wanted, user), count)| RunningPlaces {
-                space,
-                version,
-                wanted,
-                user,
-                count,
-            })
+            .map(
+                |((space, version, wanted, user), (count, unplaced))| RunningPlaces {
+                    space,
+                    version,
+                    wanted,
+                    user,
+                    count,
+                    unplaced,
+                },
+            )
             .collect();
         let dropped = timed(ctx, COMPARE_LIMIT, placed.placement.compare(&running))
             .await
@@ -576,7 +667,7 @@ impl Dispatcher {
                     .map(|((_, id), limits, user)| (id, limits, user))
                     .collect()
             };
-            let mut stopped = Vec::new();
+            let mut stopped: BTreeMap<Why, Vec<InstanceId>> = BTreeMap::new();
             for (id, limits, user) in without {
                 let Some(limits) = limits else {
                     let mut core = shared.lock();
@@ -602,15 +693,18 @@ impl Dispatcher {
                 );
                 match timed(ctx, CALL_LIMIT, claim).await {
                     Some(Ok(Claimed::Yes)) => report.claimed.push(id),
-                    Some(Ok(Claimed::Full | Claimed::HeldBy(_) | Claimed::UserElsewhere(_))) => {
+                    Some(Ok(
+                        refused @ (Claimed::Full | Claimed::HeldBy(_) | Claimed::UserElsewhere(_)),
+                    )) => {
+                        let why = Why::of(&refused).unwrap_or(Why::Full);
                         let mut core = shared.lock();
                         let now = ctx.clock.now();
                         if let Some(instance) = core.instances.get_mut(&id) {
                             // It has no place to give back.
                             instance.place = Place::None;
                         }
-                        if core.stop(&id, "over_limit", now) {
-                            stopped.push(id);
+                        if core.stop(&id, why.cause(), now) {
+                            stopped.entry(why).or_default().push(id);
                         }
                     }
                     Some(Ok(Claimed::Stale { wanted })) => told_stale(&shared, placed, wanted),
@@ -621,16 +715,11 @@ impl Dispatcher {
             }
             if !stopped.is_empty() {
                 let core = shared.lock();
-                core.event(
-                    "space.over_limit",
-                    Some(ErrorCode::NodeAtCapacity),
-                    json!({
-                        "instances": stopped.iter().map(InstanceId::as_str).collect::<Vec<_>>(),
-                        "version_id": lack.version,
-                    }),
-                );
+                for (why, ids) in &stopped {
+                    stopped_event(&core, *why, ids, lack.version);
+                }
                 drop(core);
-                report.stopped.extend(stopped);
+                report.stopped.extend(stopped.into_values().flatten());
             }
             shared.poke();
         }
@@ -667,7 +756,7 @@ impl Dispatcher {
             };
             // The instances stopped for each version: one event for each
             // version (C143, L7).
-            let mut stopped: BTreeMap<VersionId, Vec<InstanceId>> = BTreeMap::new();
+            let mut stopped: BTreeMap<(Why, VersionId), Vec<InstanceId>> = BTreeMap::new();
             for (id, version, wanted, limits, user) in unplaced {
                 let claim = placed.placement.claim(
                     shared.id,
@@ -706,11 +795,14 @@ impl Dispatcher {
                                 .await;
                         }
                     }
-                    Some(Ok(Claimed::Full | Claimed::HeldBy(_) | Claimed::UserElsewhere(_))) => {
+                    Some(Ok(
+                        refused @ (Claimed::Full | Claimed::HeldBy(_) | Claimed::UserElsewhere(_)),
+                    )) => {
+                        let why = Why::of(&refused).unwrap_or(Why::Full);
                         let mut core = shared.lock();
                         let now = ctx.clock.now();
-                        if core.stop(&id, "over_limit", now) {
-                            stopped.entry(version).or_default().push(id);
+                        if core.stop(&id, why.cause(), now) {
+                            stopped.entry((why, version)).or_default().push(id);
                         }
                     }
                     Some(Ok(Claimed::Stale { wanted })) => told_stale(shared, placed, wanted),
@@ -720,15 +812,8 @@ impl Dispatcher {
             }
             if !stopped.is_empty() {
                 let core = shared.lock();
-                for (version, ids) in &stopped {
-                    core.event(
-                        "space.over_limit",
-                        Some(ErrorCode::NodeAtCapacity),
-                        json!({
-                            "instances": ids.iter().map(InstanceId::as_str).collect::<Vec<_>>(),
-                            "version_id": version,
-                        }),
-                    );
+                for ((why, version), ids) in &stopped {
+                    stopped_event(&core, *why, ids, *version);
                 }
                 drop(core);
                 report.stopped.extend(stopped.into_values().flatten());
@@ -841,6 +926,46 @@ impl SpaceCore {
             // without an answer is put right by the next comparison,
             // which also lowers the count of the user's row (C131(6)).
             self.forget(id);
+        }
+    }
+
+    /// A start got no place: another node holds the space (C75). The
+    /// instance never ran and nothing counts as a crash. The requests
+    /// that wait are told where the space is, and so is each request for
+    /// a moment; the space is not paused for what else it does, and a
+    /// start for another spec asks again at once.
+    pub(crate) fn on_held(&mut self, id: &InstanceId, holder: String, now: u64) {
+        let Some(instance) = self.instances.get(id) else {
+            return;
+        };
+        let role = instance.role;
+        self.detach(id);
+        match role {
+            Role::Candidate => self.candidate_unplaced(id),
+            Role::Probe => self.backoff.probe_refused(),
+            Role::Normal => {}
+        }
+        self.held_by = Some((holder, now.saturating_add(HELD_MS)));
+        self.refuse_held(now);
+        self.rollout_output(id, Vec::new());
+        self.forget(id);
+        // The space is another node's: what this node still runs of it
+        // is stopped, as for any change, and says why (C75). Its places
+        // are given back as each instance ends.
+        let others: Vec<(InstanceId, VersionId)> = self
+            .instances
+            .values()
+            .filter(|other| !other.state.is_terminal())
+            .map(|other| (other.id.clone(), other.version_id))
+            .collect();
+        let mut stopped: BTreeMap<VersionId, Vec<InstanceId>> = BTreeMap::new();
+        for (other, version) in others {
+            if self.stop(&other, Why::Held.cause(), now) {
+                stopped.entry(version).or_default().push(other);
+            }
+        }
+        for (version, ids) in stopped {
+            stopped_event(self, Why::Held, &ids, version);
         }
     }
 
@@ -986,6 +1111,13 @@ impl SpaceCore {
                         }),
                     );
                 }
+                // Refused for another reason than the limit: it is
+                // stopped, and the event says why (52c1b-fix L5).
+                Answered::Elsewhere(why) => {
+                    if self.stop(&instance, why.cause(), now) {
+                        stopped_event(self, why, std::slice::from_ref(&instance), version);
+                    }
+                }
                 Answered::Refused | Answered::Over(_) => {}
                 // The number moved on (C143, L5), or nothing was answered:
                 // the instance keeps running, it has no place, and the
@@ -1012,6 +1144,17 @@ impl SpaceCore {
                 // number, and the others, which stay at the old one, are
                 // stopped as for any place the cluster has no room for.
                 Answered::Over(left) => {
+                    // Give-backs still queued at the old number are
+                    // among the places that stay behind: they free
+                    // that many of them, and only the rest is stopped
+                    // (C155(1)).
+                    let owed: u32 = self
+                        .backs_owed
+                        .iter()
+                        .filter(|((v, w, _), _)| *v == version && *w == from)
+                        .map(|(_, n)| *n)
+                        .sum();
+                    let left = left.saturating_sub(owed);
                     let mut behind: Vec<(std::cmp::Reverse<u32>, i64, InstanceId)> = self
                         .instances
                         .values()

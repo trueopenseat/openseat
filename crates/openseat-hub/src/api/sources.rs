@@ -195,6 +195,8 @@ pub async fn put_noting(
         tries: 0,
         tried_given_up: false,
         stopped_reason: None,
+        poll_requested_at: None,
+        early_polled_at: None,
     };
     if body.follow
         && let Some(at) = caller.p.signed_in_at

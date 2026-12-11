@@ -25,6 +25,13 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
+/// How long a first page request waits for the claim's answer.
+const FIRST_PAGE_MS: u64 = 1_000;
+/// How long a first page waits for a start to begin its claim.
+const FIRST_PAGE_START_MS: u64 = 150;
+/// How often it looks.
+const FIRST_PAGE_STEP: Duration = Duration::from_millis(20);
+
 /// Makes the spec of one new instance of a space.
 ///
 /// The deployer knows everything about a version except what differs
@@ -359,19 +366,26 @@ pub struct Wait {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
     /// `space.at_capacity`; `node.at_capacity` when the host budget is
-    /// what stops the space from growing; `space.crash_loop` during the
+    /// what stops the space from growing; `node.space_elsewhere` when
+    /// another node holds the space (C75); `space.crash_loop` during the
     /// crash back-off; `space.not_deployed` when the space has nothing to
     /// run.
     pub code: ErrorCode,
     pub message: String,
     /// For the `Retry-After` header.
     pub retry_after: Duration,
+    /// With `node.space_elsewhere`: the name of the node that holds the
+    /// space (C98).
+    pub holder: Option<String>,
 }
 
 impl Refusal {
     pub fn into_error(self) -> Error {
-        Error::new(self.code, self.message)
-            .with_detail(serde_json::json!({ "retry_after_s": self.retry_after.as_secs() }))
+        let mut detail = serde_json::json!({ "retry_after_s": self.retry_after.as_secs() });
+        if let Some(holder) = self.holder {
+            detail["holder"] = serde_json::Value::String(holder);
+        }
+        Error::new(self.code, self.message).with_detail(detail)
     }
 }
 
@@ -776,12 +790,16 @@ impl Dispatcher {
                 code: ErrorCode::SpaceNotDeployed,
                 message: "the space has no active version; deploy it first".to_owned(),
                 retry_after: self.ctx.options.retry_after,
+                holder: None,
             });
         };
         let asked = self.ctx.clock.now();
         let attempt = shared.lock().acquire(&request, asked);
         shared.poke();
         let (mut rx, waiter, timeout) = match attempt {
+            crate::assign::Attempt::Done(Acquired::Wait(first)) => {
+                return self.hold_first_page(&shared, &request, first).await;
+            }
             crate::assign::Attempt::Done(answer) => {
                 if matches!(answer, Acquired::Granted(_)) {
                     self.record_wait(&shared, Duration::ZERO);
@@ -821,6 +839,55 @@ impl Dispatcher {
             Some(Err(refusal)) => Acquired::AtCapacity(refusal),
             None => Acquired::AtCapacity(shared.lock().capacity_refusal()),
         }
+    }
+
+    /// A page request that would get the starting page at a node that is
+    /// to ask for a place first (a one-node space, C158(2)) waits for the
+    /// claim's answer, at most `FIRST_PAGE_MS`: when another node holds
+    /// the space it is told so at once, and not on its next request. It
+    /// waits only for a claim that is in flight, or a start that is about
+    /// to claim (`FIRST_PAGE_START_MS`); the wait ends as soon as the place
+    /// is held. After the wait the space is asked once more.
+    async fn hold_first_page(&self, shared: &Shared, request: &Request, first: Wait) -> Acquired {
+        use crate::assign::ClaimWait;
+        let started = self.ctx.clock.now();
+        let mut answer = Acquired::Wait(first);
+        let mut waited = false;
+        loop {
+            let elapsed = self.ctx.clock.now().saturating_sub(started);
+            let wanted = match shared.lock().claim_wait() {
+                ClaimWait::No => false,
+                ClaimWait::Coming => elapsed < FIRST_PAGE_START_MS,
+                ClaimWait::Asked => elapsed < FIRST_PAGE_MS,
+            };
+            if !wanted {
+                break;
+            }
+            waited = true;
+            self.ctx.clock.sleep(FIRST_PAGE_STEP).await;
+            let now = self.ctx.clock.now();
+            let again = shared.lock().acquire(request, now);
+            shared.poke();
+            match again {
+                crate::assign::Attempt::Done(Acquired::Wait(wait)) => {
+                    answer = Acquired::Wait(wait);
+                }
+                crate::assign::Attempt::Done(other) => return other,
+                crate::assign::Attempt::Queued { .. } => return answer,
+            }
+        }
+        if waited {
+            // The answer may have come in the last step.
+            let now = self.ctx.clock.now();
+            let last = shared.lock().acquire(request, now);
+            shared.poke();
+            if let crate::assign::Attempt::Done(other) = last
+                && !matches!(other, Acquired::Wait(_))
+            {
+                return other;
+            }
+        }
+        answer
     }
 
     fn record_wait(&self, shared: &Shared, waited: Duration) {
@@ -955,7 +1022,12 @@ impl Dispatcher {
                         continue;
                     }
                     *versions.entry(i.version_id).or_default() += 1;
-                    if i.state == InstanceState::Ready && core.takes_new_work(i) {
+                    // An instance that is starting is counted with its
+                    // slots: the others do not start one more for the
+                    // same missing slots in the meantime (C144 L9).
+                    if matches!(i.state, InstanceState::Ready | InstanceState::Starting)
+                        && core.takes_new_work(i)
+                    {
                         free_slots = free_slots.saturating_add(slots.saturating_sub(i.in_use));
                     }
                 }

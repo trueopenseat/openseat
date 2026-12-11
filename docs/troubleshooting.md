@@ -2529,6 +2529,98 @@ overlap. The set-up need not be run again: it gives the runtime user
 accepts. Never narrow `space_uids` below an id a space holds: the Hub
 then refuses to start and names the space.
 
+## Webhooks
+
+### `hook.not_found`
+
+HTTP 404. Fault: caller.
+
+No hook answers to this address: the secret is wrong, the hook was removed, rotated or expired, or hooks are off on this Hub (`hooks.enabled = false`). The answer does not say which, so that it tells nothing about secrets that once were. Make a new hook, or ask the space's collaborators for the current address.
+
+### `hook.inactive`
+
+HTTP 403. Fault: caller.
+
+The hook exists, but the person who made it may not start runs of the space now: the account is disabled, must change its password, or is no longer a collaborator of the space. Nothing was deleted; the hook works again when the account's role is back. Rotate it as someone else to take it over.
+
+### `hook.rate_limited`
+
+HTTP 429. Fault: caller.
+
+The hook was called more often than `limits.hook_runs_per_hour` allows in this clock hour; calls that were refused count too. `Retry-After` names the end of the hour.
+
+### `hook.not_job`
+
+HTTP 409. Fault: caller.
+
+Run hooks are for scripts and documents. The space is a service, or a deployment turned it into one.
+
+### `hook.disabled`
+
+HTTP 409. Fault: operator.
+
+Hooks are off on this Hub (`hooks.enabled = false`); none can be made. The operator turns them on.
+
+### `hook.too_many`
+
+HTTP 409. Fault: caller.
+
+A space has at most ten run hooks and one push hook. Remove one first.
+
+### `hook.signature_invalid`
+
+HTTP 401. Fault: caller.
+
+A push hook's delivery did not carry the secret of the hook, in the form the Git service uses: GitHub's `X-Hub-Signature-256`, or GitLab's `X-Gitlab-Token`. Check the secret in the service's webhook settings, and that the content type is `application/json`.
+
+### `hook.not_json`
+
+HTTP 415. Fault: caller.
+
+A push hook takes a JSON body. Choose `application/json` as the content type in the Git service's webhook settings.
+
+### `hook.not_creator`
+
+HTTP 403. Fault: caller.
+
+Only the person who made a run hook, the space's owner or an administrator may rotate it. Anyone who may make hooks may delete one.
+
+### `notify.disabled`
+
+HTTP 409. Fault: operator.
+
+Notifications are off on this Hub (`notifications.enabled = false`). The operator turns them on.
+
+### `notify.not_set`
+
+HTTP 404. Fault: caller.
+
+The space has no notification. The space's owner sets one with `openseat notify`.
+
+### `notify.suspended`
+
+HTTP 409. Fault: caller.
+
+The space's notification is suspended because its owner changed. Rotating its secret or sending a test is refused; the new owner sets an address again with `openseat notify --url <address>`, which makes a new secret and lifts the suspension, or clears it.
+
+### `notify.address_invalid`
+
+HTTP 400. Fault: caller.
+
+The address of a notification must be an `https://` address with a host name, without a user name or password, of at most 2,000 characters.
+
+### `notify.address_refused`
+
+HTTP 400. Fault: caller.
+
+The address is, or its name resolves to, a private address, which the Hub does not call unless the operator lists the host in `notifications.allow_private_hosts`. Under split DNS a name that is public elsewhere may resolve to a private address here.
+
+### `notify.host_not_allowed`
+
+HTTP 400. Fault: caller.
+
+The operator limits notifications to the hosts of `notifications.allow_hosts`, and this host is not one of them.
+
 ## Problems without a code
 
 ### A space stays stopped after a move

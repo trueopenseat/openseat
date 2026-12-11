@@ -152,6 +152,7 @@ deploy a FastAPI application, on one Linux machine with Rust and uv.
 | [docs/jobs.md](./docs/jobs.md) | Scripts and documents: runs, their settings, published output, and the tools the operator installs. |
 | [docs/schedules.md](./docs/schedules.md) | Schedules of scripts and documents: the fields, time zones and clock changes, missed firings, pausing, and the API. |
 | [docs/reports.md](./docs/reports.md) | Variants of a document: declaring them, their addresses, refresh, schedules, mail and the owner's approval. |
+| [docs/notifications.md](./docs/notifications.md) | Notifications of a space: a signed call to an address when a run or a deployment ends, how it is checked, sent and tried again, and the operator's lists. |
 | [docs/addresses.md](./docs/addresses.md) | Aliases, the `host` mode that serves every space on one host, and one instance per user. |
 | [docs/custom-domains.md](./docs/custom-domains.md) | Custom domains: who may attach one, certificates by server name, a proxy that ends TLS, sessions, and the `host` mode. |
 | [docs/host-mode.md](./docs/host-mode.md) | The `host` mode in one paragraph, and where in addresses.md each part of it is described. |

@@ -3,8 +3,12 @@
 //! piece 5.2c1; C84, C99, C126).
 //!
 //! A SQLite database is one process's at a time, and its Hub sets no
-//! placement: its dispatcher decides alone, and these tables stay empty.
-//! The methods are here all the same, with the rules of
+//! placement: its dispatcher decides alone, and no entry or bound row is
+//! made. A write that changes what a spec is built from still makes the
+//! space's placement row and raises its number, as on PostgreSQL, so that
+//! one database holds what the other does (C144 L5); the row is small and
+//! is removed with the space. The methods are here all the same, with the
+//! rules of
 //! [`crate::placement`], so that both databases keep one contract. SQLite
 //! has one writer: the transaction of a write is the lock under which a
 //! decision is made.
@@ -14,9 +18,10 @@ use crate::model::{
     BelowMinimum, Claimed, Dropped, Entry, MemberState, NodeId, PlaceClaim, PlacementRow,
     Restamped, RunningPlaces,
 };
-use crate::placement::{self as rules, Facts, Held, Row, Shrunk, Stamped};
+use crate::placement::{self as rules, Facts, Held, HolderWrite, Row, Shrunk, Stamped};
 use crate::repo::{PlacementRepo, StoreError, StoreResult};
 use openseat_types::id::{SpaceId, UserId, VersionId};
+use openseat_types::settings::Nodes;
 use sqlx::SqliteConnection;
 use sqlx::sqlite::SqliteRow;
 use std::collections::BTreeMap;
@@ -31,6 +36,18 @@ const ROW: &str = "SELECT wanted, minimum FROM space_placement WHERE space_id = 
 
 const WHOLE_ROW: &str = "SELECT space_id, revision, wanted, minimum, holder
     FROM space_placement WHERE space_id = ?1";
+
+const HOLDER: &str = "SELECT holder FROM space_placement WHERE space_id = ?1";
+
+const SET_HOLDER: &str = "UPDATE space_placement SET holder = ?2 WHERE space_id = ?1";
+
+const FREE_HOLDER: &str =
+    "UPDATE space_placement SET holder = NULL WHERE space_id = ?1 AND holder = ?2";
+
+/// The spaces the earlier member held are the successor's (C83, C100).
+const MOVE_HELD: &str = "UPDATE space_placement SET holder = ?2 WHERE holder = ?1";
+
+const CLEAR_HOLDER: &str = "UPDATE space_placement SET holder = NULL WHERE space_id = ?1";
 
 const SPACE_EXISTS: &str = "SELECT 1 AS found FROM spaces WHERE id = ?1";
 
@@ -246,12 +263,29 @@ pub(super) async fn raise_in(conn: &mut SqliteConnection, space: &str) -> StoreR
     };
     let minimum = rules::own_minimum(&settings)?;
     execute(q(PLACE_PLACEMENT).bind(space.to_owned()), &mut *conn).await?;
-    fetch_opt(
+    let wanted = fetch_opt(
         q(RAISE).bind(space.to_owned()).bind(minimum),
         &mut *conn,
         |row| get::<i64>(row, "wanted"),
     )
-    .await
+    .await?;
+    // The change names the holder of a space that is kept on one member
+    // from the instances there are, and frees one that is not (C75).
+    match rules::own_nodes(&settings)? {
+        Some(Nodes::One) => {
+            let facts = facts(conn, space, "", None).await?;
+            if facts.holder.is_none()
+                && let Some(named) = rules::named_holder(&facts.held)
+            {
+                write_holder(conn, space, &HolderWrite::Set(named)).await?;
+            }
+        }
+        Some(Nodes::Any) => execute(q(CLEAR_HOLDER).bind(space.to_owned()), &mut *conn)
+            .await
+            .map(|_| ())?,
+        None => {}
+    }
+    Ok(wanted)
 }
 
 /// Removes the entries of an ended member and the rows of its users'
@@ -283,7 +317,7 @@ pub(super) async fn move_member(
     from: &str,
     to: &str,
 ) -> StoreResult<()> {
-    for text in [MOVE_ENTRIES, MOVE_BOUND] {
+    for text in [MOVE_ENTRIES, MOVE_BOUND, MOVE_HELD] {
         execute(
             q(text).bind(from.to_owned()).bind(to.to_owned()),
             &mut *conn,
@@ -343,12 +377,66 @@ async fn facts(
         }
         None => None,
     };
+    let holder = if row.is_some() {
+        fetch_opt(q(HOLDER).bind(space.to_owned()), &mut *conn, |row| {
+            get::<Option<String>>(row, "holder")
+        })
+        .await?
+        .flatten()
+    } else {
+        None
+    };
     Ok(Facts {
         row,
         standing,
         held,
         bound,
+        holder,
     })
+}
+
+/// Writes what a decision called for in the holder column.
+async fn write_holder(
+    conn: &mut SqliteConnection,
+    space: &str,
+    write: &HolderWrite,
+) -> StoreResult<()> {
+    match write {
+        HolderWrite::Set(node) => {
+            execute(
+                q(SET_HOLDER).bind(space.to_owned()).bind(node.clone()),
+                &mut *conn,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// The member that holds `space` for `node`'s call, in the caller's
+/// transaction (C75): the one the row names, else the one named by the
+/// instances there are, else `node`, written into the row. `None` for a
+/// space that does not exist, or when `node` may hold no places.
+pub(super) async fn hold_in(
+    conn: &mut SqliteConnection,
+    space: &str,
+    node: &str,
+) -> StoreResult<Option<String>> {
+    let facts = facts(conn, space, node, None).await?;
+    if facts.row.is_none() || !facts.may_hold() {
+        return Ok(None);
+    }
+    if let Some(holder) = facts.holder {
+        return Ok(Some(holder));
+    }
+    let holder = match rules::named_holder(&facts.held) {
+        Some(named) => named,
+        None if facts.may_be_named() => node.to_owned(),
+        None => return Ok(None),
+    };
+    write_holder(conn, space, &HolderWrite::Set(holder.clone())).await?;
+    bump(conn, space).await?;
+    Ok(Some(holder))
 }
 
 async fn bump(conn: &mut SqliteConnection, space: &str) -> StoreResult<()> {
@@ -428,11 +516,14 @@ impl PlacementRepo for SqliteStore {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         let facts = facts(&mut tx, &space, node, user.as_deref()).await?;
         let verdict = rules::claim(&facts, claim);
-        if verdict.minimum.is_none() && verdict.answer != Claimed::Yes {
+        if verdict.minimum.is_none() && verdict.holder.is_none() && verdict.answer != Claimed::Yes {
             return Ok(verdict.answer);
         }
         if let Some(minimum) = verdict.minimum {
             execute(q(SET_MINIMUM).bind(space.clone()).bind(minimum), &mut *tx).await?;
+        }
+        if let Some(write) = &verdict.holder {
+            write_holder(&mut tx, &space, write).await?;
         }
         if verdict.answer == Claimed::Yes {
             execute(
@@ -619,7 +710,8 @@ impl PlacementRepo for SqliteStore {
                 .entry((places.version, places.wanted))
                 .or_default() += i64::from(places.count);
             if let Some(user) = places.user {
-                *space.users.entry(user).or_default() += i64::from(places.count);
+                *space.users.entry(user).or_default() +=
+                    i64::from(places.count) + i64::from(places.unplaced);
             }
         }
         let held: Vec<SpaceId> = fetch_list(
@@ -761,6 +853,43 @@ impl PlacementRepo for SqliteStore {
             })
         })
         .await
+    }
+
+    async fn hold_space(&self, space: SpaceId, node: &NodeId) -> StoreResult<Option<NodeId>> {
+        let space = space.to_string();
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let holder = hold_in(&mut tx, &space, node.as_str()).await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(holder.map(NodeId))
+    }
+
+    async fn free_space(&self, space: SpaceId, node: &NodeId) -> StoreResult<bool> {
+        let space = space.to_string();
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let freed = execute(
+            q(FREE_HOLDER)
+                .bind(space.clone())
+                .bind(node.as_str().to_owned()),
+            &mut *tx,
+        )
+        .await?
+            > 0;
+        if freed {
+            bump(&mut tx, &space).await?;
+        }
+        tx.commit().await.map_err(map_error)?;
+        Ok(freed)
+    }
+
+    async fn holder_of(&self, space: SpaceId) -> StoreResult<Option<NodeId>> {
+        Ok(
+            fetch_opt(q(HOLDER).bind(space.to_string()), &self.readers, |row| {
+                get::<Option<String>>(row, "holder")
+            })
+            .await?
+            .flatten()
+            .map(NodeId),
+        )
     }
 
     async fn bound_instance(&self, space: SpaceId, user: UserId) -> StoreResult<Option<NodeId>> {

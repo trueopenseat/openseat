@@ -12,7 +12,6 @@
 //! * Rows that expire are expired at the moment `expires_at`: a row is valid
 //!   at `now` if `expires_at > now`.
 
-use crate::model::EndedDeployment;
 use crate::model::{
     AccessRule, Address, AddressAdded, Approved, Attachment, AttemptPolicy, AuthCode, Bundle,
     Change, ChangeState, Connection, ContentSession, DashboardBinding, DashboardCode,
@@ -38,14 +37,20 @@ use crate::model::{
     BelowMinimum, Claimed, Dropped, Entry, PlaceClaim, PlacementRow, Restamped, RunningPlaces,
 };
 use crate::model::{CacheClaim, ClaimEnd, EnvironmentClaim, EnvironmentClaimed, OldTree};
+use crate::model::{
+    DeletedCredentials, DueNotify, HookCounted, HookMade, HookRotation, NotifyCaps, NotifyEnqueued,
+    NotifyFacts, NotifyRow, NotifySealed, NotifyTold, NotifyWait, PollMarked, SpaceHook,
+    SpaceNotify,
+};
+use crate::model::{DeploymentEnd, EndedDeployment};
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
 use openseat_types::api::runs::RunState;
 use openseat_types::event::Event;
 use openseat_types::id::{
-    AddressId, BundleId, ChangeId, ConnectionId, DeploymentId, EnvironmentId, EventId,
-    ForeignBundleId, GrantId, GroupId, IntegrationId, MailId, OutputId, RebuildId, RunId,
+    AddressId, BundleId, ChangeId, ConnectionId, DeliveryId, DeploymentId, EnvironmentId, EventId,
+    ForeignBundleId, GrantId, GroupId, HookId, IntegrationId, MailId, OutputId, RebuildId, RunId,
     SessionId, SpaceId, TokenId, UserId, VersionId,
 };
 use openseat_types::{Error, ErrorCode};
@@ -316,7 +321,8 @@ pub trait UserRepo: Send + Sync {
         user: &User,
     ) -> impl Future<Output = StoreResult<User>> + Send;
     /// Deletes the account if `revision` is the stored one, with its
-    /// tokens, sessions, content sessions, group memberships, identities,
+    /// tokens, its run hooks (webhooks, C21: it does not succeed and leave
+    /// one behind), sessions, content sessions, group memberships, identities,
     /// the device codes it decided and the access rules that name it. Fails with
     /// [`StoreError::InUse`] while a space, deployment, change or run
     /// refers to the account. Deleting an account that does not exist succeeds.
@@ -524,9 +530,16 @@ pub trait TokenRepo: Send + Sync {
     -> impl Future<Output = StoreResult<()>> + Send;
     /// Does nothing if the token does not exist.
     fn delete_token(&self, id: TokenId) -> impl Future<Output = StoreResult<()>> + Send;
-    /// Deletes every token of the user, change tokens too. Returns how
-    /// many.
-    fn delete_tokens_of_user(&self, user: UserId) -> impl Future<Output = StoreResult<u64>> + Send;
+    /// Deletes every token of the user, change tokens too, and every run
+    /// hook the user made, in one transaction (webhooks, C21): a run hook
+    /// is a token of its creator, and ends wherever the person's tokens
+    /// are revoked. Answers how many tokens went and the hooks, as they
+    /// were, for their events and for `--reset-password`'s list. Push
+    /// hooks are not credentials of their creator and stay.
+    fn delete_credentials_of_user(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = StoreResult<DeletedCredentials>> + Send;
     /// Whether `hash` is the hash of a token of Posit Connect's form that
     /// is stored, in any state, or was: revoked, purged after its expiry,
     /// or deleted with its user.
@@ -1086,6 +1099,27 @@ pub trait DeploymentRepo: Send + Sync {
         expected: DeploymentState,
     ) -> impl Future<Output = StoreResult<Deployment>> + Send;
 
+    /// [`DeploymentRepo::update_deployment`], and, in the same transaction,
+    /// when the new state is `succeeded` or `failed`: one outbox row for the
+    /// space's notification, if it has one that is not suspended and wants
+    /// this end (webhooks, C14, C15). The body is made from the deployment
+    /// as stored and from `notify`. Answers the rows dropped to make room.
+    fn end_deployment(
+        &self,
+        deployment: &Deployment,
+        expected: DeploymentState,
+        notify: &NotifyFacts,
+    ) -> impl Future<Output = StoreResult<DeploymentEnd>> + Send;
+    /// [`DeploymentRepo::update_deployment_proving`] with the notification
+    /// of [`DeploymentRepo::end_deployment`], all in one transaction.
+    fn end_deployment_proving(
+        &self,
+        deployment: &Deployment,
+        expected: DeploymentState,
+        proves: &crate::model::Proves<'_>,
+        notify: &NotifyFacts,
+    ) -> impl Future<Output = StoreResult<DeploymentEnd>> + Send;
+
     fn insert_change(&self, change: &Change) -> impl Future<Output = StoreResult<()>> + Send;
     fn change(&self, id: ChangeId) -> impl Future<Output = StoreResult<Option<Change>>> + Send;
     /// Changes of a space, newest first, older than `before`, at most
@@ -1481,8 +1515,19 @@ pub trait MemberRepo: Send + Sync {
         fingerprints: &BTreeMap<String, String>,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
 
+    /// When an administrator confirmed that the installation's spaces
+    /// may run on several nodes (C98), if one did.
+    fn confirmation(&self) -> impl Future<Output = StoreResult<Option<Millis>>> + Send;
+
+    /// Records the confirmation of C98, by the user `by`. A confirmation
+    /// that is recorded is not replaced: asked again, the call changes
+    /// nothing. Whether this call recorded it.
+    fn confirm_several_nodes(&self, by: UserId) -> impl Future<Output = StoreResult<bool>> + Send;
+
     /// Makes a `joining` member `active`: when another member has seen
-    /// its file, or no other member is active.
+    /// its file, or no other member is active. When another member is
+    /// active and the confirmation of C98 is not recorded, the answer is
+    /// [`MemberActivated::Unconfirmed`] and the member stays `joining`.
     fn activate_member(
         &self,
         id: &NodeId,
@@ -1735,6 +1780,31 @@ pub trait PlacementRepo: Send + Sync {
         &self,
         space: SpaceId,
     ) -> impl Future<Output = StoreResult<Option<PlacementRow>>> + Send;
+
+    /// Makes `node` the holder of the space (C75) when it has none, and
+    /// answers the holder: `node` when it is, or the member that is. The
+    /// one the instances there are name is the holder, when members
+    /// have any (most instances, lowest id among equals); else `node`.
+    /// `None` for a space that does not exist and for a node that is not
+    /// a member that may hold places. A first claim and a first take of a
+    /// run write the holder in their own transaction; this is the call
+    /// for the rest.
+    fn hold_space(
+        &self,
+        space: SpaceId,
+        node: &NodeId,
+    ) -> impl Future<Output = StoreResult<Option<NodeId>>> + Send;
+
+    /// Clears the holder of the space when it is `node`. Whether it was.
+    fn free_space(
+        &self,
+        space: SpaceId,
+        node: &NodeId,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    /// The member that holds the space alone, if one does.
+    fn holder_of(&self, space: SpaceId)
+    -> impl Future<Output = StoreResult<Option<NodeId>>> + Send;
 
     /// The member that has the user's own instance of the space, counted
     /// or not.
@@ -2576,6 +2646,281 @@ pub trait MailRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<User>> + Send;
 }
 
+/// The hooks of a space (webhooks, §2, §3, §10): run hooks and push hooks,
+/// the hour's count of a run hook's calls, the poll mark of a push hook and
+/// the secrets that `rotate-keys` seals again. The store holds the hash of
+/// a run hook's secret and the sealed secret of a push hook; it never sees
+/// a secret.
+pub trait HookRepo: Send + Sync {
+    /// Stores a hook, if the space exists ([`StoreError::NotFound`]
+    /// otherwise) and has room: at most `max_run_hooks` run hooks (C18),
+    /// and at most one push hook; the check and the write are one step.
+    /// [`HookMade::TooMany`] writes nothing. A repeat of the id with the
+    /// same content is `Made`; with other content, [`StoreError::Conflict`].
+    fn insert_hook(
+        &self,
+        hook: &SpaceHook,
+        max_run_hooks: u32,
+    ) -> impl Future<Output = StoreResult<HookMade>> + Send;
+    fn hook(&self, id: HookId) -> impl Future<Output = StoreResult<Option<SpaceHook>>> + Send;
+    /// The run hook whose secret has this SHA-256, if any (C3).
+    fn hook_by_secret_hash(
+        &self,
+        hash: &str,
+    ) -> impl Future<Output = StoreResult<Option<SpaceHook>>> + Send;
+    /// The hooks of a space, oldest first.
+    fn hooks_of_space(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Vec<SpaceHook>>> + Send;
+    /// The run hooks a person made, by space and label: for the list
+    /// before a change of password (C21).
+    fn run_hooks_of_user(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = StoreResult<Vec<SpaceHook>>> + Send;
+    /// Gives a hook a new secret and a creator (C22), in one conditional
+    /// update. The hour's count, the last call and the creator's earlier
+    /// expiry warning are cleared as far as the new secret makes them
+    /// start again: `expiring_told` is 0. `None` when the hook is gone or
+    /// is not of the kind the rotation's secret fits (a run hook has a
+    /// hash, a push hook a sealed secret).
+    fn rotate_hook(
+        &self,
+        id: HookId,
+        rotation: &HookRotation,
+    ) -> impl Future<Output = StoreResult<Option<SpaceHook>>> + Send;
+    /// Deletes a hook; any hook, whoever made it. Returns it as it was, or
+    /// `None` when it was not there.
+    fn delete_hook(
+        &self,
+        id: HookId,
+    ) -> impl Future<Output = StoreResult<Option<SpaceHook>>> + Send;
+    /// Counts one authenticated call of a run hook in the clock hour that
+    /// starts at `hour`, in one conditional update (§2 step 2): a new
+    /// window when the hour changed, otherwise one more while the count is
+    /// below `limit`. Of any number of calls at once, no more are counted
+    /// than the limit allows, whichever node they reach.
+    fn count_hook_call(
+        &self,
+        id: HookId,
+        hour: Millis,
+        limit: u32,
+    ) -> impl Future<Output = StoreResult<HookCounted>> + Send;
+    /// Writes what a call came to on the hook, at most once a second per
+    /// hook (C10): nothing is written when the last write was less than
+    /// 1,000 ms before `now`. Returns whether it was written.
+    fn record_hook_outcome(
+        &self,
+        id: HookId,
+        outcome: &str,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// The run hooks that expire at or before `until` and have not been
+    /// told of it (C33), soonest first.
+    fn run_hooks_expiring(
+        &self,
+        until: Millis,
+    ) -> impl Future<Output = StoreResult<Vec<SpaceHook>>> + Send;
+    /// Marks a hook as told of its expiry, if it was not: one winner, whoever
+    /// looks (§9). Returns whether this call did.
+    fn tell_hook_expiring(&self, id: HookId) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    /// Asks for an early poll of the space's source (C7, C26): sets
+    /// `sources.poll_requested_at` to `now` in one update that changes it
+    /// only when it is empty. Never changes `sources.revision` (C23).
+    fn request_poll(
+        &self,
+        space: SpaceId,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<PollMarked>> + Send;
+    /// Takes the mark for the follower (C26): when the space's source has
+    /// a mark and `early_polled_at` is empty or at least `gap` before
+    /// `now`, clears the mark and writes `early_polled_at = now`, in one
+    /// update that never changes `sources.revision` (C23). Returns whether
+    /// it did.
+    fn claim_early_poll(
+        &self,
+        space: SpaceId,
+        now: Millis,
+        gap: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    /// Every push hook, for sealing their secrets again.
+    fn sealed_hooks(&self) -> impl Future<Output = StoreResult<Vec<SpaceHook>>> + Send;
+    /// Replaces a push hook's sealed secret if it is still sealed with
+    /// `old_key_id`. Nothing else of the row changes. Returns whether it
+    /// did.
+    fn reseal_hook(
+        &self,
+        id: HookId,
+        old_key_id: &str,
+        key_id: &str,
+        ciphertext: &[u8],
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+}
+
+/// A space's notification and its outbox (webhooks, §4, §10).
+pub trait NotifyRepo: Send + Sync {
+    fn notify(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Option<SpaceNotify>>> + Send;
+    /// Stores the settings of a space's notification: the address, the
+    /// signing secret, `on`, `set_by`, `owner_id` and `suspended`, as given.
+    /// `expected` is the revision the caller read, 0 for none; the stored
+    /// one being another is [`StoreError::Conflict`]. [`StoreError::NotFound`]
+    /// if the space is gone. The wait, the counts and the last outcome of
+    /// a row that exists stay unless `wait` is [`NotifyWait::Reset`], which
+    /// starts the wait over. Returns the row as stored.
+    fn put_notify(
+        &self,
+        notify: &SpaceNotify,
+        expected: i64,
+        wait: NotifyWait,
+    ) -> impl Future<Output = StoreResult<SpaceNotify>> + Send;
+    /// Removes the notification and the space's waiting rows, in one
+    /// transaction, if `expected` is the stored revision (`None`: any).
+    /// Returns whether there was one; [`StoreError::Conflict`] on another
+    /// revision.
+    fn clear_notify(
+        &self,
+        space: SpaceId,
+        expected: Option<i64>,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// Writes one outbox row for `space` and makes room for it by the caps
+    /// of C29, all in one transaction: nothing is written, and nothing
+    /// dropped, when the space has no notification or it is suspended.
+    /// Otherwise, while the space, its owner or the Hub holds `caps` rows,
+    /// the oldest row of the space (the space's own cap, or the dead
+    /// space's), or of the owner's or the Hub's space that holds the most,
+    /// is dropped and counted on that space's notification. The owner's cap
+    /// drops from the owner's fullest space, which is not always the space
+    /// written to: a busy space does not push out the rows of a quiet one of
+    /// the same owner only because it wrote last (a choice of W1 where the
+    /// design says "the oldest row"; ties go to the oldest row).
+    fn enqueue_notify(
+        &self,
+        space: SpaceId,
+        event: &str,
+        payload: &str,
+        now: Millis,
+        caps: &NotifyCaps,
+    ) -> impl Future<Output = StoreResult<NotifyEnqueued>> + Send;
+    /// Writes one outbox row of the event `test` for `space` (§4), in one
+    /// transaction, as [`NotifyRepo::enqueue_notify`] does: nothing is
+    /// written when the space has no notification or it is suspended. The
+    /// body is made here, from `facts`, with the row's own id as its
+    /// delivery id.
+    fn enqueue_notify_test(
+        &self,
+        space: SpaceId,
+        facts: &NotifyFacts,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<NotifyEnqueued>> + Send;
+    /// Writes the notification of the end of `deployment`, as stored, when
+    /// it succeeded or failed and the space's notification wants it, unless
+    /// a row waits for it already: for an end that a sweep of the database
+    /// wrote (a member declared gone, a succession at a join), which wrote
+    /// no row. Returns the rows dropped to make room.
+    fn enqueue_deployment_notify(
+        &self,
+        deployment: openseat_types::id::DeploymentId,
+        facts: &NotifyFacts,
+    ) -> impl Future<Output = StoreResult<Vec<(SpaceId, openseat_types::api::hooks::NotifyCap)>>> + Send;
+    /// Says that the event `told` is recorded for `space` in the clock hour
+    /// of `now`: one conditional update, so that of any number of callers,
+    /// on any node, one is told `true` per space, event and hour. `false`
+    /// too when the space has no notification.
+    fn tell_notify(
+        &self,
+        space: SpaceId,
+        told: NotifyTold,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// A space's waiting rows, oldest first.
+    fn notify_rows(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Vec<NotifyRow>>> + Send;
+    /// The spaces that have rows, are not suspended and whose
+    /// `next_attempt_at` is at or before `now`, the one whose oldest waiting
+    /// row is oldest first, at most `limit`; only the spaces of `lane`, or
+    /// of both when it is `None`.
+    fn due_notify_spaces(
+        &self,
+        now: Millis,
+        lane: Option<crate::model::NotifyLane>,
+        limit: u32,
+    ) -> impl Future<Output = StoreResult<Vec<DueNotify>>> + Send;
+    /// The three records of a send (`notify_delivered`, `notify_retry`,
+    /// `notify_give_up`) take the revision of the notification the sender read
+    /// and write nothing, answering `false`, when it is another one now: a late
+    /// record cannot mark a new receiver dead or proven.
+    ///
+    /// A delivered row (C15): deletes it by id, and sets the space's
+    /// `failures` and `dead` to 0, `delivered_once` to 1, the next try due
+    /// at once and the last outcome. The space's wait is written whether or
+    /// not the row was still there (it may have been dropped meanwhile).
+    /// Returns whether the row was there.
+    fn notify_delivered(
+        &self,
+        space: SpaceId,
+        revision: i64,
+        row: DeliveryId,
+        outcome: &str,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// A row that stays for another try: adds an attempt to it, one to the
+    /// space's `failures`, sets its `next_attempt_at` and the last outcome.
+    fn notify_retry(
+        &self,
+        space: SpaceId,
+        revision: i64,
+        row: DeliveryId,
+        next_attempt_at: Millis,
+        outcome: &str,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// A row given up: deletes it, and adds one to the space's `given_up`
+    /// and `failures`, marks it `dead`, sets `next_attempt_at` and the last
+    /// outcome. The space's wait is written whether or not the row was
+    /// still there. Returns whether it was.
+    fn notify_give_up(
+        &self,
+        space: SpaceId,
+        revision: i64,
+        row: DeliveryId,
+        next_attempt_at: Millis,
+        outcome: &str,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// Gives up every row written at or before `written_before`, whatever
+    /// the space's wait (C15, 24 hours): per space, the rows are deleted,
+    /// its `given_up` goes up by their number, and it is marked `dead` with
+    /// `outcome`. Returns the spaces and how many rows of each.
+    fn give_up_old_notify_rows(
+        &self,
+        written_before: Millis,
+        outcome: &str,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Vec<(SpaceId, i64)>>> + Send;
+    /// Every notification, for sealing its address and secret again.
+    fn sealed_notifications(&self) -> impl Future<Output = StoreResult<Vec<SpaceNotify>>> + Send;
+    /// Replaces a notification's sealed address (`which` = `Address`) or
+    /// signing secret (`Secret`) if it is still sealed with `old_key_id`.
+    /// Neither the revision nor anything else of the row changes. Returns
+    /// whether it did.
+    fn reseal_notify(
+        &self,
+        space: SpaceId,
+        which: NotifySealed,
+        old_key_id: &str,
+        key_id: &str,
+        ciphertext: &[u8],
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+}
+
 /// Sign-ins through SAML providers (stage 3c, §1.4, §1.6 check 11).
 pub trait SamlRepo: Send + Sync {
     /// Inserts a waiting sign-in. Where a cap of `caps` is reached by the
@@ -3048,6 +3393,8 @@ pub trait Store:
     + IntegrationRepo
     + ScheduleRepo
     + MailRepo
+    + HookRepo
+    + NotifyRepo
     + SamlRepo
     + HostAccountRepo
     + VariantRepo
@@ -3080,6 +3427,8 @@ impl<T> Store for T where
         + IntegrationRepo
         + ScheduleRepo
         + MailRepo
+        + HookRepo
+        + NotifyRepo
         + SamlRepo
         + HostAccountRepo
         + VariantRepo

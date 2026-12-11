@@ -118,7 +118,7 @@ fn sent(store: &PgStore) -> Vec<String> {
 /// Calls the member's write method `method` once, on rows it makes
 /// first. False for a method that is not one of them.
 pub async fn call(store: &PgStore, method: &str) -> bool {
-    const METHODS: [&str; 12] = [
+    const METHODS: [&str; 13] = [
         "join_member",
         "activate_member",
         "witness_member",
@@ -131,6 +131,7 @@ pub async fn call(store: &PgStore, method: &str) -> bool {
         "record_member_fingerprints",
         "hold_lease",
         "drop_lease",
+        "confirm_several_nodes",
     ];
     if !METHODS.contains(&method) {
         return false;
@@ -149,6 +150,12 @@ pub async fn call(store: &PgStore, method: &str) -> bool {
             ));
         }
         "activate_member" => drop(store.activate_member(&member.id).await.unwrap()),
+        "confirm_several_nodes" => drop(
+            store
+                .confirm_several_nodes(openseat_types::id::UserId::new())
+                .await
+                .unwrap(),
+        ),
         "witness_member" => drop(store.witness_member(&member.id, &janitor.id).await.unwrap()),
         "beat" => drop(store.beat(&member.id, None).await.unwrap()),
         "drain_member" => drop(store.drain_member(&member.id, None).await.unwrap()),
@@ -731,6 +738,11 @@ async fn of_two_first_members_that_activate_at_once_one_is_not_seen() {
     let Some(case) = case().await else { return };
     let one = case.open().await;
     let two = case.open().await;
+    // The installation's confirmation (C98) is in: the answers are about
+    // the witness.
+    one.confirm_several_nodes(openseat_types::id::UserId::new())
+        .await
+        .unwrap();
     for round in 0..300 {
         let a = joined(&one, &format!("a-{round}")).await;
         let b = joined(&two, &format!("b-{round}")).await;
@@ -750,6 +762,34 @@ async fn of_two_first_members_that_activate_at_once_one_is_not_seen() {
         // No member is left active for the next round.
         assert!(one.leave_member(&a.id, false).await.unwrap());
         assert!(one.leave_member(&b.id, false).await.unwrap());
+    }
+}
+
+/// Two first members of an installation that is not confirmed that
+/// activate at once never pass the confirmation both: one is `Yes`, and the
+/// other, which finds the first active, is `Unconfirmed` (C98). The
+/// schema's lock puts the two activations in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_members_that_activate_at_once_do_not_both_pass_the_confirmation() {
+    for round in 0..8 {
+        let Some(case) = case().await else { return };
+        let one = case.open().await;
+        let two = case.open().await;
+        let a = joined(&one, "a").await;
+        let b = joined(&two, "b").await;
+        let (x, y) = if round % 2 == 0 {
+            tokio::join!(one.activate_member(&a.id), two.activate_member(&b.id))
+        } else {
+            let (y, x) = tokio::join!(two.activate_member(&b.id), one.activate_member(&a.id));
+            (x, y)
+        };
+        let mut answers = [x.unwrap(), y.unwrap()];
+        answers.sort_by_key(|answer| *answer == MemberActivated::Unconfirmed);
+        assert_eq!(
+            answers,
+            [MemberActivated::Yes, MemberActivated::Unconfirmed],
+            "round {round}"
+        );
     }
 }
 
@@ -1610,7 +1650,10 @@ async fn without_members_a_take_is_as_before() {
     // A schema at 20: a Hub takes the lease before it migrates.
     let mut admin = case.admin().await;
     sqlx::raw_sql(
-        "ALTER TABLE changes DROP COLUMN note; DELETE FROM schema_migrations WHERE number = 29;
+        "ALTER TABLE deployments DROP COLUMN notify_written; DELETE FROM schema_migrations WHERE number = 32; DROP TABLE notify_outbox; DROP TABLE space_notify; ALTER TABLE sources DROP COLUMN early_polled_at; ALTER TABLE sources DROP COLUMN poll_requested_at; ALTER TABLE runs DROP COLUMN hook_id; DROP TABLE space_hooks; DELETE FROM schema_migrations WHERE number = 31;
+         ALTER TABLE installation DROP COLUMN confirmed_by; ALTER TABLE installation DROP COLUMN confirmed_at;
+         DELETE FROM schema_migrations WHERE number = 30;
+         ALTER TABLE changes DROP COLUMN note; DELETE FROM schema_migrations WHERE number = 29;
          DROP TABLE review_proofs; DELETE FROM schema_migrations WHERE number = 28;
          DROP TABLE reviews; DELETE FROM schema_migrations WHERE number = 27;
          DROP TABLE dashboard_tokens; DROP TABLE dashboard_codes;

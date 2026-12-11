@@ -35,6 +35,11 @@ use crate::model::{
     CacheClaim, ClaimEnd, DashboardBinding, DashboardCode, DashboardIssue, EnvironmentClaim,
     EnvironmentClaimed, OldTree, Review,
 };
+use crate::model::{
+    DeletedCredentials, DeploymentEnd, DueNotify, HookCounted, HookMade, HookRotation, NotifyCaps,
+    NotifyEnqueued, NotifyFacts, NotifyRow, NotifySealed, NotifyTold, NotifyWait, PollMarked,
+    SpaceHook, SpaceNotify,
+};
 #[cfg(feature = "postgres")]
 use crate::postgres::{HubLease, MembersRule, PgMemberHold, PgStore};
 use crate::repo::*;
@@ -46,8 +51,8 @@ use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
 use openseat_types::api::runs::RunState;
 use openseat_types::event::Event;
 use openseat_types::id::{
-    AddressId, BundleId, ChangeId, ConnectionId, DeploymentId, EnvironmentId, EventId,
-    ForeignBundleId, GrantId, GroupId, IntegrationId, MailId, OutputId, RebuildId, RunId,
+    AddressId, BundleId, ChangeId, ConnectionId, DeliveryId, DeploymentId, EnvironmentId, EventId,
+    ForeignBundleId, GrantId, GroupId, HookId, IntegrationId, MailId, OutputId, RebuildId, RunId,
     SessionId, SpaceId, TokenId, UserId, VersionId,
 };
 use std::collections::BTreeMap;
@@ -799,7 +804,7 @@ forward! {
         fn list_tokens(user: Option<UserId>) -> StoreResult<Vec<Token>>;
         fn touch_token(id: TokenId, now: Millis) -> StoreResult<()>;
         fn delete_token(id: TokenId) -> StoreResult<()>;
-        fn delete_tokens_of_user(user: UserId) -> StoreResult<u64>;
+        fn delete_credentials_of_user(user: UserId) -> StoreResult<DeletedCredentials>;
         fn connect_key_known(hash: &str) -> StoreResult<bool>;
         fn delete_expired_tokens(now: Millis) -> StoreResult<u64>;
         fn login_attempt(user_name: &str, client_addr: IpAddr) -> StoreResult<Option<LoginAttempt>>;
@@ -880,6 +885,8 @@ forward! {
         fn interrupted_deployments_of(node: &NodeId) -> StoreResult<Vec<Deployment>>;
         fn update_deployment(deployment: &Deployment, expected: DeploymentState) -> StoreResult<Deployment>;
         fn update_deployment_proving(deployment: &Deployment, expected: DeploymentState, proves: &crate::model::Proves<'_>) -> StoreResult<Deployment>;
+        fn end_deployment(deployment: &Deployment, expected: DeploymentState, notify: &NotifyFacts) -> StoreResult<DeploymentEnd>;
+        fn end_deployment_proving(deployment: &Deployment, expected: DeploymentState, proves: &crate::model::Proves<'_>, notify: &NotifyFacts) -> StoreResult<DeploymentEnd>;
         fn insert_change(change: &Change) -> StoreResult<()>;
         fn change(id: ChangeId) -> StoreResult<Option<Change>>;
         fn list_changes(space: SpaceId, before: Option<ChangeId>, limit: u32) -> StoreResult<Vec<Change>>;
@@ -925,6 +932,8 @@ forward! {
         fn join_member_ending(member: &NewMember, rule: &JoinRule) -> StoreResult<(Joined, Vec<EndedDeployment>)>;
         fn record_member_fingerprints(id: &NodeId, fingerprints: &BTreeMap<String, String>) -> StoreResult<bool>;
         fn activate_member(id: &NodeId) -> StoreResult<MemberActivated>;
+        fn confirmation() -> StoreResult<Option<Millis>>;
+        fn confirm_several_nodes(by: UserId) -> StoreResult<bool>;
         fn unseen_members() -> StoreResult<Vec<Member>>;
         fn witness_member(joining: &NodeId, by: &NodeId) -> StoreResult<bool>;
         fn beat(id: &NodeId, published: Option<&str>) -> StoreResult<Beaten>;
@@ -1054,6 +1063,40 @@ forward! {
         fn delete_mail_counts_before(hour: Millis) -> StoreResult<u64>;
         fn set_mail_off(user: UserId, off: bool, now: Millis) -> StoreResult<User>;
     }
+    HookRepo {
+        fn insert_hook(hook: &SpaceHook, max_run_hooks: u32) -> StoreResult<HookMade>;
+        fn hook(id: HookId) -> StoreResult<Option<SpaceHook>>;
+        fn hook_by_secret_hash(hash: &str) -> StoreResult<Option<SpaceHook>>;
+        fn hooks_of_space(space: SpaceId) -> StoreResult<Vec<SpaceHook>>;
+        fn run_hooks_of_user(user: UserId) -> StoreResult<Vec<SpaceHook>>;
+        fn rotate_hook(id: HookId, rotation: &HookRotation) -> StoreResult<Option<SpaceHook>>;
+        fn delete_hook(id: HookId) -> StoreResult<Option<SpaceHook>>;
+        fn count_hook_call(id: HookId, hour: Millis, limit: u32) -> StoreResult<HookCounted>;
+        fn record_hook_outcome(id: HookId, outcome: &str, now: Millis) -> StoreResult<bool>;
+        fn run_hooks_expiring(until: Millis) -> StoreResult<Vec<SpaceHook>>;
+        fn tell_hook_expiring(id: HookId) -> StoreResult<bool>;
+        fn request_poll(space: SpaceId, now: Millis) -> StoreResult<PollMarked>;
+        fn claim_early_poll(space: SpaceId, now: Millis, gap: Millis) -> StoreResult<bool>;
+        fn sealed_hooks() -> StoreResult<Vec<SpaceHook>>;
+        fn reseal_hook(id: HookId, old_key_id: &str, key_id: &str, ciphertext: &[u8]) -> StoreResult<bool>;
+    }
+    NotifyRepo {
+        fn notify(space: SpaceId) -> StoreResult<Option<SpaceNotify>>;
+        fn put_notify(notify: &SpaceNotify, expected: i64, wait: NotifyWait) -> StoreResult<SpaceNotify>;
+        fn clear_notify(space: SpaceId, expected: Option<i64>) -> StoreResult<bool>;
+        fn enqueue_notify(space: SpaceId, event: &str, payload: &str, now: Millis, caps: &NotifyCaps) -> StoreResult<NotifyEnqueued>;
+        fn enqueue_notify_test(space: SpaceId, facts: &NotifyFacts, now: Millis) -> StoreResult<NotifyEnqueued>;
+        fn enqueue_deployment_notify(deployment: DeploymentId, facts: &NotifyFacts) -> StoreResult<Vec<(SpaceId, openseat_types::api::hooks::NotifyCap)>>;
+        fn tell_notify(space: SpaceId, told: NotifyTold, now: Millis) -> StoreResult<bool>;
+        fn notify_rows(space: SpaceId) -> StoreResult<Vec<NotifyRow>>;
+        fn due_notify_spaces(now: Millis, lane: Option<crate::model::NotifyLane>, limit: u32) -> StoreResult<Vec<DueNotify>>;
+        fn notify_delivered(space: SpaceId, revision: i64, row: DeliveryId, outcome: &str, now: Millis) -> StoreResult<bool>;
+        fn notify_retry(space: SpaceId, revision: i64, row: DeliveryId, next_attempt_at: Millis, outcome: &str, now: Millis) -> StoreResult<bool>;
+        fn notify_give_up(space: SpaceId, revision: i64, row: DeliveryId, next_attempt_at: Millis, outcome: &str, now: Millis) -> StoreResult<bool>;
+        fn give_up_old_notify_rows(written_before: Millis, outcome: &str, now: Millis) -> StoreResult<Vec<(SpaceId, i64)>>;
+        fn sealed_notifications() -> StoreResult<Vec<SpaceNotify>>;
+        fn reseal_notify(space: SpaceId, which: NotifySealed, old_key_id: &str, key_id: &str, ciphertext: &[u8]) -> StoreResult<bool>;
+    }
     SamlRepo {
         fn insert_saml_request(request: &SamlRequest, caps: SamlCaps) -> StoreResult<u64>;
         fn saml_request(key: &str) -> StoreResult<Option<SamlRequest>>;
@@ -1154,5 +1197,8 @@ forward! {
         fn wanted_of(spaces: &[SpaceId]) -> StoreResult<Vec<(SpaceId, i64)>>;
         fn placement_of(space: SpaceId) -> StoreResult<Option<PlacementRow>>;
         fn bound_instance(space: SpaceId, user: UserId) -> StoreResult<Option<NodeId>>;
+        fn hold_space(space: SpaceId, node: &NodeId) -> StoreResult<Option<NodeId>>;
+        fn free_space(space: SpaceId, node: &NodeId) -> StoreResult<bool>;
+        fn holder_of(space: SpaceId) -> StoreResult<Option<NodeId>>;
     }
 }

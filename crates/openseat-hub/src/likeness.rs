@@ -57,10 +57,35 @@ pub fn fingerprints(
     put("content.mode", json(&config.content.mode));
     put("content.domain", json(&config.content.domain));
     put("content.host", json(&config.content.host));
+    // A notification sent by one holder of the lease and refused by the
+    // next, or set on one node and refused on another, would be a fault
+    // nobody could see (webhooks, C31).
+    put("notifications.enabled", json(&config.notifications.enabled));
+    put(
+        "notifications.allow_hosts",
+        json(&config.notifications.allow_hosts),
+    );
+    put(
+        "notifications.allow_private_hosts",
+        json(&config.notifications.allow_private_hosts),
+    );
     // `server.hub_host` is not named by §6: it is part of the rest of
     // the configuration, which is shown and never enforced.
     put("cluster.node_timeout", json(&config.cluster.node_timeout));
     put("cluster.run_grace", json(&config.cluster.run_grace));
+    // The name of the balancer's cookie (C110).
+    put(
+        "cluster.balancer_cookie",
+        json(&config.cluster.balancer_cookie),
+    );
+    // Whether a space is limited to one node is decided alike on every
+    // node (C157): the installation's default, and the operator's content
+    // type definitions as a whole (C158(1)).
+    put(
+        "defaults.capacity.nodes",
+        json(&config.defaults.capacity.nodes),
+    );
+    put(CONTENT_TYPES, content_type_files(config));
     // The kind of the shared file system, and for NFS its major version.
     let (kind, major) = match mount {
         Some(mount) => (mount_kind_text(mount.kind.clone()), mount.nfs_major),
@@ -101,6 +126,40 @@ pub fn fingerprints(
         rest_of_configuration(config),
     );
     found
+}
+
+/// The name of the item for the operator's content type definitions.
+pub const CONTENT_TYPES: &str = "content_types.files";
+
+/// The operator's content type definitions as the likeness sees them
+/// (C158(1)): each file's name and a digest of its whole text, so that
+/// whatever a definition sets, by a text or by an expression, is the
+/// same on every node. The definitions are not evaluated here (the
+/// Hub's own process is never the first to evaluate a text). A file that
+/// cannot be read counts by its name alone; a directory that cannot be
+/// read holds none.
+fn content_type_files(config: &HubConfig) -> String {
+    use sha2::{Digest, Sha256};
+    let mut found: BTreeMap<String, String> = BTreeMap::new();
+    if let Ok(files) = crate::content_dir::read(&config.content_types.dir) {
+        for file in files {
+            let digest = match &file.text {
+                Ok(text) => Sha256::digest(text.as_bytes())
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>(),
+                Err(_) => String::from("unreadable"),
+            };
+            found.insert(file.file_name, digest);
+        }
+    }
+    json(&found)
+}
+
+/// The fingerprint of this node's content type definitions, for the
+/// comparison at a reload.
+pub fn content_types_fingerprint(config: &HubConfig, keys: &Keys) -> Option<String> {
+    keys.likeness_of(CONTENT_TYPES, &content_type_files(config))
 }
 
 /// The items in which `own` differs from `cluster`, enforced first, each
@@ -240,7 +299,11 @@ fn rest_of_configuration(config: &HubConfig) -> String {
         ),
         part("sources", &config.sources, &[]),
         part("telemetry", &config.telemetry, &[]),
-        part("cluster", &config.cluster, &["node_timeout", "run_grace"]),
+        part(
+            "cluster",
+            &config.cluster,
+            &["node_timeout", "run_grace", "balancer_cookie"],
+        ),
     ];
     serde_json::to_string(&parts).unwrap_or_default()
 }
@@ -295,6 +358,39 @@ mod tests {
         );
         let shown_only = differences(&map(&[("shown.tools", "x")]), &map(&[("shown.tools", "y")]));
         assert_eq!(mismatch_text(&shown_only, "n1"), None);
+    }
+
+    /// Webhooks W4: a notification sent by one lease holder and not the
+    /// next would be a fault nobody could see, so a node that differs in a
+    /// `notifications.*` key stays joining, and the refusal names the key.
+    #[test]
+    fn nodes_that_differ_in_a_notifications_key_are_refused_naming_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::load_or_create(dir.path()).unwrap();
+        let plain = fingerprints(&config(), &keys, None, "p");
+        type Change = fn(&mut HubConfig);
+        let changes: [(&str, Change); 3] = [
+            ("notifications.enabled", |c| c.notifications.enabled = true),
+            ("notifications.allow_hosts", |c| {
+                c.notifications.allow_hosts = vec!["alerts.example.com".to_owned()];
+            }),
+            ("notifications.allow_private_hosts", |c| {
+                c.notifications.allow_private_hosts =
+                    vec!["alerts.internal.example.com".to_owned()];
+            }),
+        ];
+        for (item, change) in changes {
+            let mut other = config();
+            change(&mut other);
+            let other = fingerprints(&other, &keys, None, "p");
+            let found = differences(&other, &plain);
+            assert!(
+                found.iter().any(|d| d.item == item && d.enforced),
+                "{item}: {found:?}"
+            );
+            let text = mismatch_text(&found, "n1").unwrap();
+            assert!(text.contains(&format!("`{item}`")), "{text}");
+        }
     }
 
     #[test]

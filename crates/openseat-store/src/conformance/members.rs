@@ -15,6 +15,7 @@ use crate::model::{
 };
 use crate::repo::{Store, StoreError};
 use openseat_types::api::runs::RunState;
+use openseat_types::id::UserId;
 use openseat_types::{ErrorCode, Fault};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -63,6 +64,12 @@ pub async fn joined<S: Store>(store: &S, name: &str) -> Member {
         Joined::Member(member) => *member,
         Joined::Refused(why) => panic!("the join of `{name}` was refused: {why:?}"),
     }
+}
+
+/// Records the confirmation of C98, which the second member of an
+/// installation waits for.
+pub async fn confirmed<S: Store>(store: &S) {
+    store.confirm_several_nodes(UserId::new()).await.unwrap();
 }
 
 async fn stored<S: Store>(store: &S, id: &NodeId) -> Member {
@@ -755,7 +762,14 @@ pub async fn a_member_is_seen_declared_gone_and_cleaned<S: Store>(store: &S) {
         store.unseen_members().await.unwrap(),
         vec![beta.clone(), gamma.clone()]
     );
-    // While another member is active, a member must be seen by one.
+    // While another member is active, a second member waits for the
+    // confirmation of C98 (C112(7)), and then must be seen by one.
+    assert_eq!(
+        store.activate_member(&beta.id).await.unwrap(),
+        MemberActivated::Unconfirmed
+    );
+    assert_eq!(stored(store, &beta.id).await.state, MemberState::Joining);
+    confirmed(store).await;
     assert_eq!(
         store.activate_member(&beta.id).await.unwrap(),
         MemberActivated::NotSeen

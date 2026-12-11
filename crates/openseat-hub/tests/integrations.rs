@@ -457,6 +457,7 @@ async fn pending_connections_are_three_at_most_and_end_after_ten_minutes() {
 fn outbound(si: &StandIn, allow: &[&str]) -> Outbound {
     Outbound::new(&OutboundConfig {
         allow_private_hosts: allow.iter().map(|h| (*h).to_owned()).collect(),
+        private_hosts_key: None,
         proxy: None,
         extra_roots: Some(std::fs::read(&si.ca_file).unwrap()),
     })
@@ -1414,6 +1415,7 @@ async fn a_run_with_values_is_judged_against_the_owner_of_the_moment() {
         params_given: true,
         variant: String::new(),
         has_deadline: false,
+        hook_id: None,
     };
     f.app.store.insert_run(&run).await.unwrap();
     let ask = || on_socket(&socket, "/v1/integrations/o2/token", "{}");
@@ -1547,6 +1549,7 @@ async fn a_variant_run_whose_values_no_longer_hold_withholds_the_owners_token() 
         params_given: false,
         variant: "north".to_owned(),
         has_deadline: false,
+        hook_id: None,
     };
     // Its values are the variant's: the token.
     let holds = run_with("APAC");

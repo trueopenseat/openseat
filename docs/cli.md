@@ -301,6 +301,29 @@ openseat mail sales-report --on-success viewers,finance@example.com --on-failure
 Without options it shows both lists and who set them. A list not given
 keeps what it was.
 
+### `openseat notify`
+
+Show, set, rotate the secret of, test or clear the notification of a space:
+a call to an address of the owner's when a run or a deployment ends. Only the
+space's owner may change it. See [notifications.md](./notifications.md).
+
+```bash
+openseat notify -s nightly-load --url https://alerts.example.com/hooks/abc --on failure
+```
+
+| Option | Meaning |
+| --- | --- |
+| `-s`, `--space <NAME>` | The space; by default the one of `openseat.toml` in this directory. |
+| `--url <URL>` | The address to call: `https`, a host name. A new address makes a new signing secret, printed once. |
+| `--on <failure\|always>` | When to call. Default `failure`. Goes with `--url`. |
+| `--rotate-secret` | Make a new signing secret and print it once. |
+| `--test` | Queue one call of the kind `test`. |
+| `--clear` | Remove the notification and what waits to be sent. |
+
+Without options it shows the host (never the address), `on`, who set it, the
+last outcome and the counts of calls given up and dropped. With `--json` the
+secret is a field of the output.
+
 ### `openseat account`
 
 | Command | Meaning |
@@ -527,6 +550,17 @@ the Hub. Needs the `admin` role. Prints one line per file: `loaded`,
 `unchanged`, `skipped` with the reason, or `removed`. A skipped file leaves
 the definition loaded from it before in use. Ends with status 1 when a file
 was skipped. Running spaces are not touched.
+
+With several nodes the definition files are the same on every node, and a
+reload is refused with `node.mismatch` where no other active node has the
+same files. `--first` is for the first node of a rolling change (see
+[cluster.md](./cluster.md#nodes-must-be-alike)): it goes on although no other
+node has these files yet, and the Hub records the event
+`content_types.reload_first`.
+
+| Option | Meaning |
+| --- | --- |
+| `--first` | Reload on the first node of a rolling change of the definitions in a cluster. |
 
 ### `openseat tokens`
 

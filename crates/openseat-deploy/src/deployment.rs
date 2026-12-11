@@ -1020,22 +1020,18 @@ impl<S: Store + 'static> Deployer<S> {
         loop {
             // The end of a deployment that succeeded proves the tree it
             // ran from, in the same transaction (C149(1)).
-            let written = match (&run.proves, state) {
+            let proves = match (&run.proves, state) {
                 (Some((environment, tree)), DeploymentState::Succeeded) => {
-                    inner
-                        .store
-                        .update_deployment_proving(
-                            &last,
-                            expected,
-                            &openseat_store::model::Proves {
-                                environment: *environment,
-                                tree,
-                            },
-                        )
-                        .await
+                    Some(openseat_store::model::Proves {
+                        environment: *environment,
+                        tree,
+                    })
                 }
-                _ => inner.store.update_deployment(&last, expected).await,
+                _ => None,
             };
+            let written = self
+                .store_deployment_end(&last, expected, proves.as_ref())
+                .await;
             match written {
                 Ok(_) | Err(StoreError::NotFound) => break,
                 Err(StoreError::Conflict) => {
@@ -2842,35 +2838,53 @@ impl<S: Store + 'static> Deployer<S> {
     ) -> Result<Version> {
         let inner = &self.inner;
         let space_id = run.row.space_id;
-        let first = inner.store.list_versions(space_id).await?.is_empty();
+        // A version stored early, for the holder's run, is not an earlier one.
+        let first = inner
+            .store
+            .list_versions(space_id)
+            .await?
+            .iter()
+            .all(|v| v.id == started.version_id);
         let definition = inner
             .registry
             .get(&run.content_type)
             .map(|t| t.definition_version)
             .unwrap_or_default();
-        let version = inner
+        // A version that was stored for the holder's run of its render
+        // (C102) is the one that becomes active.
+        let early = inner
             .store
-            .insert_version(&Version {
-                id: started.version_id,
-                created_at: self.now(),
-                space_id,
-                bundle_id: run
-                    .row
-                    .bundle_id
-                    .ok_or_else(|| internal("the deployment has no bundle"))?,
-                number: started.number,
-                plan: planned.plan.clone(),
-                plan_version: PLAN_VERSION,
-                definition_version: definition,
-                environment_id: restored.environment_id,
-                interpreter_version: restored.interpreter_version(),
-                interpreter_path: restored.interpreter_path(),
-                settings: started.settings.clone(),
-                params: planned.params.clone(),
-                backend: Some(restored.backend.clone()),
-                image_id: planned.image.as_ref().map(|row| row.image_id.clone()),
-            })
-            .await?;
+            .version(started.version_id)
+            .await?
+            .filter(|stored| stored.space_id == space_id);
+        let version = match early {
+            Some(stored) => stored,
+            None => {
+                inner
+                    .store
+                    .insert_version(&Version {
+                        id: started.version_id,
+                        created_at: self.now(),
+                        space_id,
+                        bundle_id: run
+                            .row
+                            .bundle_id
+                            .ok_or_else(|| internal("the deployment has no bundle"))?,
+                        number: started.number,
+                        plan: planned.plan.clone(),
+                        plan_version: PLAN_VERSION,
+                        definition_version: definition,
+                        environment_id: restored.environment_id,
+                        interpreter_version: restored.interpreter_version(),
+                        interpreter_path: restored.interpreter_path(),
+                        settings: started.settings.clone(),
+                        params: planned.params.clone(),
+                        backend: Some(restored.backend.clone()),
+                        image_id: planned.image.as_ref().map(|row| row.image_id.clone()),
+                    })
+                    .await?
+            }
+        };
         if version.number != started.number {
             // The instances were told another number than was stored.
             let _ = inner.store.delete_version(version.id, self.now()).await;
@@ -2920,6 +2934,11 @@ impl<S: Store + 'static> Deployer<S> {
                         .is_none_or(|ends| now.backend.as_deref() == Some(&ends.to)))
         };
         for attempt in 0..CAS_ATTEMPTS {
+            if attempt > 0 {
+                // Another member may be writing the space's row: a
+                // moment, so that the tries are not all within it.
+                tokio::time::sleep(std::time::Duration::from_millis(50 * attempt as u64)).await;
+            }
             let mut space = self.space(space_id).await?;
             // An attempt before whose commit landed after it was read
             // again is found here, before another is tried: a commit
@@ -3171,22 +3190,19 @@ impl<S: Store + 'static> Deployer<S> {
             },
             None => None,
         };
-        let written = match &proves {
-            Some((environment, tree)) => {
-                inner
-                    .store
-                    .update_deployment_proving(
-                        &last,
-                        expected,
-                        &openseat_store::model::Proves {
-                            environment: *environment,
-                            tree,
-                        },
-                    )
-                    .await
-            }
-            None => inner.store.update_deployment(&last, expected).await,
-        };
+        let written = self
+            .store_deployment_end(
+                &last,
+                expected,
+                proves
+                    .as_ref()
+                    .map(|(environment, tree)| openseat_store::model::Proves {
+                        environment: *environment,
+                        tree,
+                    })
+                    .as_ref(),
+            )
+            .await;
         match written {
             Ok(_) => {}
             Err(StoreError::Conflict) => return Ok(false),
@@ -3370,7 +3386,6 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     async fn mark_interrupted(&self, row: Deployment) -> Result<bool> {
-        let inner = &self.inner;
         let error = interrupted();
         let expected = row.state;
         let mut last = row.clone();
@@ -3379,7 +3394,7 @@ impl<S: Store + 'static> Deployer<S> {
         last.fault = Some(error.fault);
         last.updated_at = self.now();
         last.finished_at = Some(last.updated_at);
-        match inner.store.update_deployment(&last, expected).await {
+        match self.store_deployment_end(&last, expected, None).await {
             Ok(_) => {}
             Err(StoreError::Conflict) => return Ok(false),
             Err(e) => return Err(e.into()),
@@ -3531,7 +3546,10 @@ impl<S: Store + 'static> Deployer<S> {
         let mut written = Vec::new();
         for end in ended {
             match self.write_end(end.id, Some(end.was), None, false).await {
-                Ok(true) => written.push(end.id),
+                Ok(true) => {
+                    written.push(end.id);
+                    self.notify_swept_end(end.id).await;
+                }
                 Ok(false) => {}
                 Err(e) => tracing::warn!(
                     deployment = %end.id,
@@ -3566,7 +3584,10 @@ impl<S: Store + 'static> Deployer<S> {
         let mut written = Vec::new();
         for id in open {
             match self.write_end(id, None, Some(earlier), false).await {
-                Ok(true) => written.push(id),
+                Ok(true) => {
+                    written.push(id);
+                    self.notify_swept_end(id).await;
+                }
                 Ok(false) => {}
                 Err(e) => tracing::warn!(
                     deployment = %id,
@@ -3638,7 +3659,10 @@ impl<S: Store + 'static> Deployer<S> {
         let mut all = true;
         for row in rows {
             match self.write_end(row.id, None, None, true).await {
-                Ok(true) => written.push(row.id),
+                Ok(true) => {
+                    written.push(row.id);
+                    self.notify_swept_end(row.id).await;
+                }
                 Ok(false) => {}
                 Err(e) => {
                     all = false;

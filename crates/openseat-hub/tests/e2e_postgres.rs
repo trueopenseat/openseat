@@ -125,6 +125,17 @@ fn admin(hub: &mut Hub) -> String {
     hub.token("admin")
 }
 
+/// The administrator's confirmation that a second node may join (C98).
+fn confirm_several_nodes(hub: &Hub, token: &str) {
+    let reply = hub.api(
+        "POST",
+        "/api/v1/admin/nodes/confirmation",
+        Some(token),
+        None,
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+}
+
 fn create_user(hub: &Hub, token: &str, name: &str) -> (Reply, Duration) {
     let started = Instant::now();
     let reply = hub.api(
@@ -323,9 +334,15 @@ fn a_second_hub_of_another_name_waits_then_refuses_and_a_clean_stop_lets_it_in_a
     };
     let db = fresh(server);
     let mut first = named(hub_on(&db, server.port, ""), "a");
-    first.start();
+    // The administrator is made before the Hub starts: `init-admin` is
+    // refused while one runs.
+    let token = cfg!(feature = "cluster-preview").then(|| admin(&mut first));
+    if token.is_none() {
+        first.start();
+    }
     let mut second = named(hub_on(&db, server.port, ""), "b");
-    if cfg!(feature = "cluster-preview") {
+    if let Some(token) = token {
+        confirm_several_nodes(&first, &token);
         let mut second = beside(second, &first);
         second.start();
         let live = live_members(&db);
@@ -527,8 +544,8 @@ fn schema_version(db: &TestDatabase) -> i64 {
     })
 }
 
-/// Undoes the migrations of stage 5.2, newest first: the note of a change
-/// (28), the proofs of reviews (27), the reviews (26), the dashboard's
+/// Undoes the migrations of stage 5.2, newest first: the confirmation
+/// (30), the note of a change (29), the proofs of reviews (27), the reviews (26), the dashboard's
 /// tokens (25), the claims and old
 /// trees (24), the tables of placement (23), the flag of a run's deadline
 /// (22) and the members' tables (21). The schema is as the release before
@@ -536,7 +553,19 @@ fn schema_version(db: &TestDatabase) -> i64 {
 fn back_to_the_release_before(db: &TestDatabase) {
     as_administrator(
         db,
-        "ALTER TABLE changes DROP COLUMN note;
+        "ALTER TABLE deployments DROP COLUMN notify_written;
+         DELETE FROM schema_migrations WHERE number = 32;
+         DROP TABLE notify_outbox;
+         DROP TABLE space_notify;
+         ALTER TABLE sources DROP COLUMN early_polled_at;
+         ALTER TABLE sources DROP COLUMN poll_requested_at;
+         ALTER TABLE runs DROP COLUMN hook_id;
+         DROP TABLE space_hooks;
+         DELETE FROM schema_migrations WHERE number = 31;
+         ALTER TABLE installation DROP COLUMN confirmed_by;
+         ALTER TABLE installation DROP COLUMN confirmed_at;
+         DELETE FROM schema_migrations WHERE number = 30;
+         ALTER TABLE changes DROP COLUMN note;
          DELETE FROM schema_migrations WHERE number = 29;
          DROP INDEX review_proofs_session_id;
          DROP TABLE review_proofs;
@@ -737,6 +766,7 @@ fn three_nodes_on_one_database_are_all_active_and_each_lists_the_three() {
     let mut a = named(hub_on(&db, server.port, ""), "a");
     own_runtime_dir(&a);
     let token = admin(&mut a);
+    confirm_several_nodes(&a, &token);
     let mut b = beside(named(hub_on(&db, server.port, ""), "b"), &a);
     let mut c = beside(named(hub_on(&db, server.port, ""), "c"), &a);
     b.start();

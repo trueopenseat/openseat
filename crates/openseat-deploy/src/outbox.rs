@@ -121,11 +121,12 @@ pub fn backoff(attempts: i64) -> Millis {
 /// be tried again writes no rows either: the store writes its retry
 /// instead.
 pub fn mail_kind(trigger: RunTrigger, state: RunState) -> Option<MailKind> {
-    if !matches!(
-        trigger,
-        RunTrigger::Api | RunTrigger::Retry | RunTrigger::SelfAccess | RunTrigger::Schedule
-    ) {
-        return None;
+    match trigger {
+        RunTrigger::Api | RunTrigger::Retry | RunTrigger::SelfAccess | RunTrigger::Schedule => {}
+        // `Unknown` is never stored.
+        RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Refresh | RunTrigger::Unknown => {
+            return None;
+        }
     }
     match state {
         RunState::Succeeded => Some(MailKind::Success),

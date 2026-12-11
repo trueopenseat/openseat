@@ -188,6 +188,62 @@ async fn a_node_that_differs_in_what_must_be_equal_stays_joining_and_a_shown_dif
     .await;
     assert!(refusal_of(&member).await.contains("`cluster.node_timeout`"));
 
+    // The name of the balancer's cookie (C110): another name is refused.
+    let mut renamed_cookie = first_config.clone();
+    renamed_cookie.cluster.balancer_cookie = Some("SERVERID".to_owned());
+    let member = join(
+        &at.open(0).await.unwrap(),
+        &renamed_cookie,
+        dir.path(),
+        "cookie",
+        "ubuntu 24.04 x86_64",
+    )
+    .await;
+    assert!(
+        refusal_of(&member)
+            .await
+            .contains("`cluster.balancer_cookie`")
+    );
+
+    // Whether a space is limited to one node is decided alike (C157):
+    // the installation's default is refused when it differs ...
+    let member = join(
+        &at.open(0).await.unwrap(),
+        &config(dir.path(), "keys", "[defaults.capacity]\nnodes = \"one\"\n"),
+        dir.path(),
+        "default-one",
+        "ubuntu 24.04 x86_64",
+    )
+    .await;
+    assert!(
+        refusal_of(&member)
+            .await
+            .contains("`defaults.capacity.nodes`")
+    );
+    // ... and so are the operator's content type definitions as a whole
+    // (C158(1)): one that sets `nodes` by an expression is no less
+    // different than one that sets it by a text.
+    let types = dir.path().join("types");
+    std::fs::create_dir(&types).unwrap();
+    std::fs::write(
+        types.join("alone.star"),
+        "def plan(ctx):\n    return service_plan(defaults = capacity(nodes = pick()))\n",
+    )
+    .unwrap();
+    let member = join(
+        &at.open(0).await.unwrap(),
+        &config(
+            dir.path(),
+            "keys",
+            &format!("[content_types]\ndir = \"{}\"\n", types.display()),
+        ),
+        dir.path(),
+        "type-one",
+        "ubuntu 24.04 x86_64",
+    )
+    .await;
+    assert!(refusal_of(&member).await.contains("`content_types.files`"));
+
     // The data directory's path: another path is refused.
     let mut moved = first_config.clone();
     moved.server.data_dir = dir.path().join("elsewhere");
@@ -216,4 +272,83 @@ async fn a_node_that_differs_in_what_must_be_equal_stays_joining_and_a_shown_dif
     )
     .await;
     shown.check_alike().await.unwrap();
+}
+
+/// [C158(1), C159] A `content-types reload` compares the definitions on
+/// disk with those of the other active members: refused where none has the
+/// same, unless `first`; allowed where one has the same, or none is another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_of_definitions_that_differ_from_the_cluster_s_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = StoreAt::new(&dir.path().join("hub.db")).await;
+    if matches!(at, StoreAt::Sqlite(_)) {
+        eprintln!("OPENSEAT_TEST_POSTGRES names no server: the likeness test did not run");
+        return;
+    }
+    let types = dir.path().join("types");
+    std::fs::create_dir(&types).unwrap();
+    std::fs::write(
+        types.join("alone.star"),
+        "def plan(ctx):\n    return None\n",
+    )
+    .unwrap();
+    let with_types = config(
+        dir.path(),
+        "keys",
+        &format!("[content_types]\ndir = \"{}\"\n", types.display()),
+    );
+    let first = join(
+        &at.open(0).await.unwrap(),
+        &with_types,
+        dir.path(),
+        "first",
+        "ubuntu 24.04 x86_64",
+    )
+    .await;
+    first.check_alike().await.unwrap();
+    first.activate().await.unwrap();
+    // Alone: whatever is on disk is the cluster's.
+    assert!(!first.content_types_alike(&with_types, false).await.unwrap());
+
+    let second = join(
+        &at.open(0).await.unwrap(),
+        &with_types,
+        dir.path(),
+        "second",
+        "ubuntu 24.04 x86_64",
+    )
+    .await;
+    second.check_alike().await.unwrap();
+    // Unchanged: alike with the active node.
+    assert!(
+        !second
+            .content_types_alike(&with_types, false)
+            .await
+            .unwrap()
+    );
+
+    // A file changed: refused, naming the item and the node; with `first`
+    // it goes on and says that `first` was needed.
+    std::fs::write(types.join("alone.star"), "def plan(ctx):\n    return 1\n").unwrap();
+    let refusal = second
+        .content_types_alike(&with_types, false)
+        .await
+        .expect_err("the reload was allowed");
+    assert_eq!(refusal.code, ErrorCode::NodeMismatch, "{refusal:?}");
+    assert!(
+        refusal.message.contains("`content_types.files`"),
+        "{refusal:?}"
+    );
+    assert!(refusal.message.contains("`first`"), "{refusal:?}");
+    assert!(second.content_types_alike(&with_types, true).await.unwrap());
+    // Nothing was recorded by the comparison.
+    assert!(
+        second
+            .content_types_alike(&with_types, false)
+            .await
+            .is_err()
+    );
+    // The first node is compared with the active nodes other than itself:
+    // there is none.
+    assert!(!first.content_types_alike(&with_types, false).await.unwrap());
 }

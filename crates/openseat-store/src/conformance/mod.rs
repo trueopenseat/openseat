@@ -9,11 +9,13 @@ pub mod backends;
 pub mod claims;
 pub mod concurrency;
 pub mod crud;
+pub mod hooks;
 pub mod host_accounts;
 pub mod images;
 pub mod integrations;
 pub mod mail;
 pub mod members;
+pub mod notify;
 pub mod placement;
 pub mod races;
 pub mod remains;
@@ -151,6 +153,11 @@ where
         &open().await,
     )
     .await;
+    boxed(
+        runs::a_lone_member_takes_the_run_of_a_one_node_space,
+        &open().await,
+    )
+    .await;
     boxed(schedules::a_firing_moves_the_mark_once, &open().await).await;
     boxed(schedules::a_firing_passes_the_gate, &open().await).await;
     boxed(
@@ -176,6 +183,85 @@ where
     .await;
     boxed(mail::hourly_counts_and_the_switch_of_a_user, &open().await).await;
     boxed(mail::a_variant_has_mail_settings_of_its_own, &open().await).await;
+    boxed(hooks::hooks_are_made_within_their_limits, &open().await).await;
+    boxed(hooks::a_hook_is_rotated_by_its_kind, &open().await).await;
+    boxed(hooks::calls_are_counted_by_the_hour, &open().await).await;
+    boxed(
+        hooks::the_poll_mark_is_outside_the_sources_revision,
+        &open().await,
+    )
+    .await;
+    boxed(hooks::credentials_of_a_user_go_together, &open().await).await;
+    boxed(hooks::a_run_keeps_the_hook_it_came_through, &open().await).await;
+    boxed(notify::a_notification_is_set_and_cleared, &open().await).await;
+    boxed(notify::the_outbox_keeps_its_caps, &open().await).await;
+    boxed(
+        notify::rows_are_delivered_retried_and_given_up,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::a_change_of_owner_suspends_the_notification,
+        &open().await,
+    )
+    .await;
+    boxed(notify::the_rows_of_a_space_go_with_it, &open().await).await;
+    boxed(notify::sealed_values_are_sealed_again, &open().await).await;
+    boxed(
+        notify::a_late_record_does_not_touch_a_new_receiver,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::a_notification_is_written_for_the_spaces_owner,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::an_activation_that_changes_the_owner_suspends_the_notification,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::a_run_s_end_writes_its_notification_row,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::an_end_that_is_not_written_writes_no_row,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::an_end_makes_room_by_dropping_the_oldest_row,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::a_deployment_s_end_writes_its_notification_row,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::an_end_written_by_a_sweep_is_told_once,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::a_test_row_is_written_for_a_notification_that_can_be_sent,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::an_event_is_told_once_per_space_kind_and_hour,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::an_event_is_told_once_under_many_callers,
+        &open().await,
+    )
+    .await;
     boxed(crud::environments, &open().await).await;
     boxed(integrations::integrations_and_connections, &open().await).await;
     boxed(integrations::sources_and_removal, &open().await).await;
@@ -338,6 +424,7 @@ where
         &open().await,
     )
     .await;
+    boxed(hooks::counting_calls_at_once, &open().await).await;
     boxed(
         concurrency::sign_in_failures_for_one_name_and_for_the_hub,
         &open().await,
@@ -482,6 +569,13 @@ where
         boxed(members::one_hub_on_its_database, &open().await).await;
     }
     boxed(placement::a_claim_adds_one, &open().await).await;
+    boxed(placement::the_first_claim_writes_the_holder, &open().await).await;
+    boxed(
+        placement::a_change_to_one_names_the_holder_and_a_change_to_any_frees_it,
+        &open().await,
+    )
+    .await;
+    boxed(placement::the_confirmation_is_recorded_once, &open().await).await;
     boxed(placement::the_maximum_and_a_stale_number, &open().await).await;
     boxed(
         placement::a_new_number_for_the_same_instances,
@@ -600,11 +694,56 @@ where
     if expect.several_members {
         boxed(placement::one_of_two_scales_down, &open().await).await;
         boxed(
+            placement::another_member_s_claim_is_refused_with_the_holder,
+            &open().await,
+        )
+        .await;
+        boxed(
+            placement::the_holder_named_by_a_change_has_the_most_instances,
+            &open().await,
+        )
+        .await;
+        boxed(
+            runs::the_first_take_of_a_space_kept_on_one_member_makes_its_holder,
+            &open().await,
+        )
+        .await;
+        boxed(
+            runs::a_draining_member_takes_no_run_of_a_space_without_a_holder,
+            &open().await,
+        )
+        .await;
+        boxed(
+            placement::the_second_member_waits_for_the_confirmation,
+            &open().await,
+        )
+        .await;
+        boxed(
+            placement::a_claim_that_does_not_ask_for_one_node_keeps_the_holder_and_a_draining_member_is_not_named,
+            &open().await,
+        )
+        .await;
+        boxed(
+            placement::the_confirmation_counts_a_draining_member_that_runs_instances,
+            &open().await,
+        )
+        .await;
+        boxed(
+            placement::the_confirmation_counts_a_draining_member_that_runs_a_user_s_own_instance,
+            &open().await,
+        )
+        .await;
+        boxed(
             placement::two_members_stamping_places_anew_stay_under_the_maximum,
             &open().await,
         )
         .await;
         boxed(placement::the_members_share_one_maximum, &open().await).await;
+        boxed(
+            placement::the_succession_moves_the_held_spaces,
+            &open().await,
+        )
+        .await;
         boxed(
             placement::a_draining_member_counts_for_no_minimum,
             &open().await,

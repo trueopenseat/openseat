@@ -6,6 +6,7 @@
 //! forward, and stream the answer.
 
 use crate::content_session::{self, CALLBACK_PATH, CookieKind, Cookies};
+use crate::elsewhere;
 use crate::forward::{self, BoxError, Finish, ProxyBody, Tracked};
 use crate::framing::FramingWatch;
 use crate::pages::{self, Page, PageText};
@@ -112,6 +113,11 @@ pub struct ProxyConfig {
     pub websocket: WebSocketOptions,
     /// The `Retry-After` of a `503` that is not the dispatcher's.
     pub retry_after: Duration,
+    /// `cluster.balancer_cookie`: the name of the cookie the balancer
+    /// routes by (C110). An application's cookie of that name is removed
+    /// from its answers, and a node that does not hold a space sends a
+    /// browser to the holder with it.
+    pub balancer_cookie: Option<String>,
 }
 
 impl ProxyConfig {
@@ -126,6 +132,7 @@ impl ProxyConfig {
             custom_domains: false,
             websocket: WebSocketOptions::default(),
             retry_after: Duration::from_secs(10),
+            balancer_cookie: None,
         }
     }
 
@@ -166,6 +173,7 @@ impl ProxyConfig {
             trusted_proxies: config.server.trusted_proxies.clone(),
             allow_insecure_cookies: config.server.allow_insecure_cookies,
             custom_domains: !config.content.custom_domains.is_off(),
+            balancer_cookie: config.cluster.balancer_cookie.clone(),
             ..base
         }
     }
@@ -387,6 +395,53 @@ impl ProxyService {
         }
     }
 
+    /// The answer of a node that does not hold the space (C75, C98).
+    fn held_elsewhere(
+        &self,
+        rq: &Rq,
+        refusal: openseat_dispatch::Refusal,
+        holder: &str,
+        answered: elsewhere::Answer,
+    ) -> Response<ProxyBody> {
+        match answered {
+            elsewhere::Answer::Redirect { location, cookies } => {
+                let mut response = Response::new(pages::empty_body());
+                *response.status_mut() = StatusCode::TEMPORARY_REDIRECT;
+                let headers = response.headers_mut();
+                if let Ok(value) = HeaderValue::from_str(&location) {
+                    headers.insert(LOCATION, value);
+                }
+                headers.insert(
+                    http::header::CACHE_CONTROL,
+                    HeaderValue::from_static("no-store"),
+                );
+                for cookie in cookies {
+                    if let Ok(value) = HeaderValue::from_str(&cookie) {
+                        headers.append(http::header::SET_COOKIE, value);
+                    }
+                }
+                response
+            }
+            elsewhere::Answer::Refuse => {
+                let error = Error::new(refusal.code, refusal.message);
+                let mut response = self.fail(
+                    rq,
+                    Page::Error,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    error,
+                    Some(refusal.retry_after),
+                );
+                if let Ok(value) = HeaderValue::from_str(holder) {
+                    response.headers_mut().insert(
+                        http::header::HeaderName::from_static(elsewhere::HOLDER_HEADER),
+                        value,
+                    );
+                }
+                response
+            }
+        }
+    }
+
     fn fail_code(
         &self,
         rq: &Rq,
@@ -468,6 +523,7 @@ impl ProxyService {
                     .into();
             }
         };
+        let host_of_request = host.clone();
         let forwarded = forward::forwarded(
             request.headers(),
             conn.peer.ip(),
@@ -820,6 +876,43 @@ impl ProxyService {
                     .into();
             }
             Grant::Refused(refusal) => {
+                if refusal.code == ErrorCode::NodeSpaceElsewhere
+                    && let Some(holder) = refusal.holder.clone()
+                {
+                    // Another node holds the space (C75, C98, C110). The
+                    // address is the space's own host, never a header.
+                    let mut host = if at_domain {
+                        label.clone()
+                    } else {
+                        format!("{label}.{}", inner.config.content_domain)
+                    };
+                    // The port the browser used, from the request's own
+                    // `Host`, and only when that names the same host.
+                    if let Some((_, port)) = host_of_request.rsplit_once(':')
+                        && !port.is_empty()
+                        && port.bytes().all(|b| b.is_ascii_digit())
+                        && resolve::normalize_host(&host_of_request)
+                            == resolve::normalize_host(&host)
+                    {
+                        host = format!("{host}:{port}");
+                    }
+                    let target = request
+                        .uri()
+                        .path_and_query()
+                        .map_or("/", |target| target.as_str())
+                        .to_owned();
+                    let answered = elsewhere::answer(&elsewhere::Arrival {
+                        balancer_cookie: inner.config.balancer_cookie.as_deref(),
+                        own_host: shared_host.is_none(),
+                        page: page_request,
+                        host: &host,
+                        target: &target,
+                        holder: &holder,
+                        looped: elsewhere::is_looped(request.headers()),
+                        secure: !inner.config.allow_insecure_cookies,
+                    });
+                    return self.held_elsewhere(rq, refusal, &holder, answered).into();
+                }
                 let page = match refusal.code {
                     ErrorCode::SpaceAtCapacity | ErrorCode::NodeAtCapacity => Page::Capacity,
                     _ => Page::Error,
@@ -939,7 +1032,13 @@ impl ProxyService {
                     },
                 );
             }
-            rewrite::response_headers(&mut parts.headers, &rq.id, &set_cookies, false);
+            rewrite::response_headers(
+                &mut parts.headers,
+                &rq.id,
+                &set_cookies,
+                false,
+                inner.config.balancer_cookie.as_deref(),
+            );
             let finish = Finish {
                 slot: Some(slot),
                 connection: Some(connection),
@@ -1023,7 +1122,13 @@ impl ProxyService {
         if !base.is_empty() {
             self.confine(&mut parts.headers, &base, &route);
         }
-        rewrite::response_headers(&mut parts.headers, &rq.id, &set_cookies, true);
+        rewrite::response_headers(
+            &mut parts.headers,
+            &rq.id,
+            &set_cookies,
+            true,
+            self.inner.config.balancer_cookie.as_deref(),
+        );
         Response::from_parts(parts, pages::empty_body()).into()
     }
 

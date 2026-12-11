@@ -21,9 +21,10 @@ use crate::model::{
     BelowMinimum, Claimed, Dropped, Entry, MemberState, NodeId, PlaceClaim, PlacementRow,
     Restamped, RunningPlaces,
 };
-use crate::placement::{self as rules, Facts, Held, Row, Shrunk, Stamped};
+use crate::placement::{self as rules, Facts, Held, HolderWrite, Row, Shrunk, Stamped};
 use crate::repo::{PlacementRepo, StoreError, StoreResult};
 use openseat_types::id::{SpaceId, UserId, VersionId};
+use openseat_types::settings::Nodes;
 use sqlx::postgres::PgRow;
 use std::collections::BTreeMap;
 
@@ -31,6 +32,15 @@ const ROW: &str = "SELECT wanted, minimum FROM space_placement WHERE space_id = 
 
 const WHOLE_ROW: &str = "SELECT space_id, revision, wanted, minimum, holder
     FROM space_placement WHERE space_id = $1";
+
+const HOLDER_OF: &str = "SELECT holder FROM space_placement WHERE space_id = $1";
+
+const SET_HOLDER: &str = "UPDATE space_placement SET holder = $2 WHERE space_id = $1";
+
+const CLEAR_HOLDER: &str = "UPDATE space_placement SET holder = NULL WHERE space_id = $1";
+
+const FREE_HOLDER: &str =
+    "UPDATE space_placement SET holder = NULL WHERE space_id = $1 AND holder = $2";
 
 const SPACE_EXISTS: &str = "SELECT 1 AS found FROM spaces WHERE id = $1";
 
@@ -174,6 +184,12 @@ const LOCK_ENTRIES_OF_OWNER: &str = "SELECT space_id FROM placement_entries
     WHERE owner_kind = 'node' AND owner_id = $1
     ORDER BY space_id, version_id, wanted FOR UPDATE";
 
+/// The placement rows of the spaces `$1` holds, in the order of their ids:
+/// a claim takes its space's row before its entry, so a succession takes
+/// the rows of the spaces it moves first (C157).
+const LOCK_HELD_OF_NODE: &str = "SELECT space_id FROM space_placement
+    WHERE holder = $1 ORDER BY space_id FOR UPDATE";
+
 /// As [`LOCK_ENTRIES_OF_OWNER`], the rows of its users' own instances.
 const LOCK_BOUND_OF_NODE: &str = "SELECT space_id FROM bound_instances
     WHERE node_id = $1 ORDER BY space_id, user_id FOR UPDATE";
@@ -181,6 +197,13 @@ const LOCK_BOUND_OF_NODE: &str = "SELECT space_id FROM bound_instances
 const MOVE_ENTRIES: &str = "UPDATE placement_entries SET owner_id = $2
     WHERE owner_kind = 'node' AND owner_id = $1";
 const MOVE_BOUND: &str = "UPDATE bound_instances SET node_id = $2 WHERE node_id = $1";
+
+/// The spaces the earlier member held are the successor's (C83, C100);
+/// the rows are locked in the order of their ids, as every writer of
+/// several placement rows does.
+const MOVE_HELD: &str = "UPDATE space_placement SET holder = $2
+    WHERE space_id IN (SELECT space_id FROM space_placement WHERE holder = $1
+                       ORDER BY space_id FOR UPDATE)";
 
 const PLACES_OF_OWNER: &str = "SELECT COALESCE(SUM(count), 0)::bigint AS places
     FROM placement_entries WHERE owner_kind = 'node' AND owner_id = $1";
@@ -319,15 +342,68 @@ pub(crate) async fn raise_in(tx: &mut Tx<'_>, space: &str) -> TxResult<Option<i6
     };
     let minimum = rules::own_minimum(&settings)?;
     tx.guard_placement(space).await?;
-    tx.optional(sql(RAISE).bind(space).bind(minimum), |row| {
-        get(row, "wanted")
-    })
-    .await
+    let wanted = tx
+        .optional(sql(RAISE).bind(space).bind(minimum), |row| {
+            get(row, "wanted")
+        })
+        .await?;
+    // The change names the holder of a space that is kept on one member
+    // from the instances there are, and frees one that is not (C75).
+    match rules::own_nodes(&settings)? {
+        Some(Nodes::One) => {
+            let facts = facts_in(tx, space, "", None).await?;
+            if facts.holder.is_none()
+                && let Some(named) = rules::named_holder(&facts.held)
+            {
+                write_holder(tx, space, &HolderWrite::Set(named)).await?;
+            }
+        }
+        Some(Nodes::Any) => {
+            tx.execute(sql(CLEAR_HOLDER).bind(space)).await?;
+        }
+        None => {}
+    }
+    Ok(wanted)
+}
+
+/// Writes what a decision called for in the holder column.
+async fn write_holder(tx: &mut Tx<'_>, space: &str, write: &HolderWrite) -> TxResult<()> {
+    match write {
+        HolderWrite::Set(node) => {
+            tx.execute(sql(SET_HOLDER).bind(space).bind(node.as_str()))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// The member that holds `space` for `node`'s call, in the caller's
+/// transaction, which has the placement row's lock (C75): the one the
+/// row names, else the one named by the instances there are, else
+/// `node`, written into the row. `None` for a space that does not
+/// exist, or when `node` may hold no places.
+pub(crate) async fn hold_in(tx: &mut Tx<'_>, space: &str, node: &str) -> TxResult<Option<String>> {
+    let facts = facts_in(tx, space, node, None).await?;
+    if facts.row.is_none() || !facts.may_hold() {
+        return Ok(None);
+    }
+    if let Some(holder) = facts.holder {
+        return Ok(Some(holder));
+    }
+    let holder = match rules::named_holder(&facts.held) {
+        Some(named) => named,
+        None if facts.may_be_named() => node.to_owned(),
+        None => return Ok(None),
+    };
+    write_holder(tx, space, &HolderWrite::Set(holder.clone())).await?;
+    tx.execute(sql(BUMP).bind(space)).await?;
+    Ok(Some(holder))
 }
 
 /// Locks what the member `node` holds, before a succession takes the
 /// member's lock alone (C115(2)).
 pub(crate) async fn lock_of_member_in(tx: &mut Tx<'_>, node: &str) -> TxResult<()> {
+    tx.all(sql(LOCK_HELD_OF_NODE).bind(node), found).await?;
     tx.all(sql(LOCK_ENTRIES_OF_OWNER).bind(node), found).await?;
     tx.all(sql(LOCK_BOUND_OF_NODE).bind(node), found).await?;
     Ok(())
@@ -338,6 +414,7 @@ pub(crate) async fn lock_of_member_in(tx: &mut Tx<'_>, node: &str) -> TxResult<(
 pub(crate) async fn move_member_in(tx: &mut Tx<'_>, from: &str, to: &str) -> TxResult<()> {
     tx.execute(sql(MOVE_ENTRIES).bind(from).bind(to)).await?;
     tx.execute(sql(MOVE_BOUND).bind(from).bind(to)).await?;
+    tx.execute(sql(MOVE_HELD).bind(from).bind(to)).await?;
     Ok(())
 }
 
@@ -392,11 +469,18 @@ async fn facts_in(tx: &mut Tx<'_>, space: &str, node: &str, user: Option<&str>) 
         }
         None => None,
     };
+    let holder = tx
+        .optional(sql(HOLDER_OF).bind(space), |row| {
+            get::<Option<String>, _>(row, "holder")
+        })
+        .await?
+        .flatten();
     Ok(Facts {
         row: exists.then_some(row),
         standing,
         held,
         bound,
+        holder,
     })
 }
 
@@ -444,12 +528,15 @@ async fn claim_in(tx: &mut Tx<'_>, claim: &PlaceClaim) -> TxResult<End<Claimed>>
     tx.guard_placement(&space).await?;
     let facts = facts_in(tx, &space, node, user.as_deref()).await?;
     let verdict = rules::claim(&facts, claim);
-    if verdict.minimum.is_none() && verdict.answer != Claimed::Yes {
+    if verdict.minimum.is_none() && verdict.holder.is_none() && verdict.answer != Claimed::Yes {
         return Ok(End::Rollback(verdict.answer));
     }
     if let Some(minimum) = verdict.minimum {
         tx.execute(sql(SET_MINIMUM).bind(&space).bind(minimum))
             .await?;
+    }
+    if let Some(write) = &verdict.holder {
+        write_holder(tx, &space, write).await?;
     }
     if verdict.answer == Claimed::Yes {
         tx.execute(
@@ -795,7 +882,8 @@ impl PlacementRepo for PgStore {
                 .entry((places.version, places.wanted))
                 .or_default() += i64::from(places.count);
             if let Some(user) = places.user {
-                *space.users.entry(user).or_default() += i64::from(places.count);
+                *space.users.entry(user).or_default() +=
+                    i64::from(places.count) + i64::from(places.unplaced);
             }
         }
         let held: Vec<SpaceId> = self
@@ -845,6 +933,42 @@ impl PlacementRepo for PgStore {
     async fn placement_of(&self, space: SpaceId) -> StoreResult<Option<PlacementRow>> {
         self.fetch_opt(sql(WHOLE_ROW).bind(space.to_string()), placement_from)
             .await
+    }
+
+    async fn hold_space(&self, space: SpaceId, node: &NodeId) -> StoreResult<Option<NodeId>> {
+        self.writes_for(node)?;
+        let space = space.to_string();
+        with_retry!(self, "hold_space", |tx| {
+            tx.guard_placement(&space).await?;
+            let holder = hold_in(tx, &space, node.as_str()).await?;
+            Ok(End::Commit(holder.map(NodeId)))
+        })
+    }
+
+    async fn free_space(&self, space: SpaceId, node: &NodeId) -> StoreResult<bool> {
+        self.writes_for(node)?;
+        let space = space.to_string();
+        with_retry!(self, "free_space", |tx| {
+            tx.guard_placement(&space).await?;
+            let freed = tx
+                .execute(sql(FREE_HOLDER).bind(&space).bind(node.as_str()))
+                .await?
+                > 0;
+            if freed {
+                tx.execute(sql(BUMP).bind(&space)).await?;
+            }
+            Ok(End::Commit(freed))
+        })
+    }
+
+    async fn holder_of(&self, space: SpaceId) -> StoreResult<Option<NodeId>> {
+        Ok(self
+            .fetch_opt(sql(HOLDER_OF).bind(space.to_string()), |row| {
+                get::<Option<String>, _>(row, "holder")
+            })
+            .await?
+            .flatten()
+            .map(NodeId))
     }
 
     async fn bound_instance(&self, space: SpaceId, user: UserId) -> StoreResult<Option<NodeId>> {

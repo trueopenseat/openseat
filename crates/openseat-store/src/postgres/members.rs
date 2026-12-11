@@ -26,7 +26,7 @@ use crate::model::{
 };
 use crate::model::{DeploymentState, EndedDeployment};
 use crate::repo::{MemberRepo, StoreError, StoreResult};
-use openseat_types::id::{DeploymentId, EventId};
+use openseat_types::id::{DeploymentId, EventId, UserId};
 use openseat_types::{ErrorCode, Fault};
 use sqlx::Connection;
 use sqlx::postgres::{PgConnection, PgRow};
@@ -213,8 +213,29 @@ const UNFINISHED_OF: &str = "SELECT 1 AS named
 
 const STATE_OF: &str = "SELECT state, seen_by FROM nodes WHERE id = $1";
 
+/// A member that is active, or that drains and still runs instances
+/// (C157, C158(4)): the confirmation of a second node counts both, and
+/// users' own instances are instances.
+/// The clause on `bound_instances` is defensive: a user's own instance
+/// has a placement entry too, and a row without one (an instance that runs
+/// without a place) is counted all the same.
 const OTHER_ACTIVE: &str = "SELECT 1 AS active FROM nodes
-    WHERE state = 'active' AND id <> $1 LIMIT 1";
+    WHERE id <> $1
+      AND (state = 'active'
+           OR (state = 'draining'
+               AND (EXISTS (SELECT 1 FROM placement_entries e
+                            WHERE e.owner_kind = 'node' AND e.owner_id = nodes.id
+                              AND e.count > 0)
+                    OR EXISTS (SELECT 1 FROM bound_instances b
+                               WHERE b.node_id = nodes.id))))
+    LIMIT 1";
+
+const CONFIRMED: &str = "SELECT confirmed_at FROM installation LIMIT 1";
+
+const CONFIRM: &str = "UPDATE installation
+    SET confirmed_at = (extract(epoch FROM clock_timestamp()) * 1000)::bigint,
+        confirmed_by = $1
+    WHERE confirmed_at IS NULL";
 
 const ACTIVATE: &str = "UPDATE nodes SET state = 'active' WHERE id = $1 AND state = 'joining'";
 
@@ -699,12 +720,24 @@ async fn activate_in(tx: &mut Tx<'_>, id: &str) -> TxResult<End<MemberActivated>
         }
         None => return Err(corrupt("state").into()),
     }
-    if seen_by.is_none()
+    let other_active = tx
+        .optional(sql(OTHER_ACTIVE).bind(id), |_| Ok(()))
+        .await?
+        .is_some();
+    // The second member of an installation waits for the one
+    // confirmation (C98).
+    if other_active
         && tx
-            .optional(sql(OTHER_ACTIVE).bind(id), |_| Ok(()))
+            .optional(sql(CONFIRMED), |row| {
+                get::<Option<i64>, _>(row, "confirmed_at")
+            })
             .await?
-            .is_some()
+            .flatten()
+            .is_none()
     {
+        return Ok(End::Rollback(MemberActivated::Unconfirmed));
+    }
+    if seen_by.is_none() && other_active {
         return Ok(End::Rollback(MemberActivated::NotSeen));
     }
     if tx.execute(sql(ACTIVATE).bind(id)).await? != 1 {
@@ -809,6 +842,23 @@ impl MemberRepo for PgStore {
     async fn activate_member(&self, id: &NodeId) -> StoreResult<MemberActivated> {
         with_retry!(self, "activate_member", |tx| {
             activate_in(tx, id.as_str()).await
+        })
+    }
+
+    async fn confirmation(&self) -> StoreResult<Option<Millis>> {
+        Ok(self
+            .fetch_opt(sql(CONFIRMED), |row| {
+                get::<Option<i64>, _>(row, "confirmed_at")
+            })
+            .await?
+            .flatten())
+    }
+
+    async fn confirm_several_nodes(&self, by: UserId) -> StoreResult<bool> {
+        let by = by.to_string();
+        with_retry!(self, "confirm_several_nodes", |tx| {
+            let changed = tx.execute(sql(CONFIRM).bind(&by)).await?;
+            Ok(End::Commit(changed > 0))
         })
     }
 

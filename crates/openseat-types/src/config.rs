@@ -4,7 +4,7 @@
 use crate::api::meta::ContentMode;
 use crate::dashboard::DashboardConfig;
 use crate::domain::{CustomDomains, DEFAULT_RESERVED_LABELS};
-use crate::settings::{Network, OperatorLimits, ServerDefaults, check_env_name};
+use crate::settings::{Network, Nodes, OperatorLimits, ServerDefaults, check_env_name};
 use crate::units::{ByteSize, Duration};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -376,11 +376,29 @@ impl Default for DefaultResources {
     }
 }
 
+/// The `[defaults.capacity]` table.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DefaultCapacity {
+    /// `capacity.nodes` of a space that sets none (stage 5, C75).
+    pub nodes: Nodes,
+}
+
+impl DefaultCapacity {
+    fn is_default(&self) -> bool {
+        *self == DefaultCapacity::default()
+    }
+}
+
 /// The `[defaults]` table.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DefaultsConfig {
     pub resources: DefaultResources,
+    /// Not written out at its default, so that a configuration of before
+    /// the key is written back as it was.
+    #[serde(skip_serializing_if = "DefaultCapacity::is_default")]
+    pub capacity: DefaultCapacity,
     /// Variables given to every instance, lowest precedence.
     pub env: BTreeMap<String, String>,
 }
@@ -1073,6 +1091,17 @@ pub fn name_from_host(host_name: &str) -> String {
         .collect()
 }
 
+/// Whether `name` can be the balancer's cookie: 1 to 64 letters, digits,
+/// `-` and `_`, the first a letter. The name goes into a header line, so
+/// nothing else is taken (C110).
+pub fn is_cookie_name(name: &str) -> bool {
+    name.len() <= 64
+        && name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// The `[cluster]` table (stage 5, milestone 5.2). Only with PostgreSQL;
 /// every key must be equal on every node.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1084,6 +1113,12 @@ pub struct ClusterConfig {
     pub run_grace: Duration,
     /// How often a node looks for changes and queued runs.
     pub poll_interval: Duration,
+    /// The name of the cookie that the balancer in front of the nodes
+    /// keeps a browser on its node by; its value is the node's name
+    /// (C98, C110). Without the key a space that another node holds is
+    /// answered with `503` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub balancer_cookie: Option<String>,
 }
 
 impl Default for ClusterConfig {
@@ -1092,6 +1127,7 @@ impl Default for ClusterConfig {
             node_timeout: Duration::from_secs(30),
             run_grace: Duration::from_secs(300),
             poll_interval: Duration::from_secs(2),
+            balancer_cookie: None,
         }
     }
 }
@@ -1855,6 +1891,30 @@ pub struct IntegrationsConfig {
     pub testing: IntegrationsTesting,
 }
 
+/// The `[notifications]` table (webhooks, C11): the Hub's calls to the
+/// address a space's owner sets, when a run or a deployment ends.
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotificationsConfig {
+    /// Whether notifications may be set and are sent. Off: nothing is
+    /// written to the outbox and nothing is sent; settings are kept.
+    pub enabled: bool,
+    /// When not empty, the only hosts a notification may be set to,
+    /// matched exactly. Empty: any public host.
+    pub allow_hosts: Vec<String>,
+    /// Hosts that a notification may reach although they are, or resolve
+    /// to, a loopback, link-local or private address. A list of its own:
+    /// `integrations.allow_private_hosts` is the operator's trust in a
+    /// service the Hub calls with tokens, and does not count here.
+    pub allow_private_hosts: Vec<String>,
+}
+
+impl NotificationsConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// `[integrations.testing]`: never for production.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -2023,6 +2083,10 @@ pub struct HubConfig {
     pub telemetry: TelemetryConfig,
     pub auth: AuthSection,
     pub integrations: IntegrationsConfig,
+    /// Off without the table (webhooks, C11). Not written out at its
+    /// defaults.
+    #[serde(skip_serializing_if = "NotificationsConfig::is_default")]
+    pub notifications: NotificationsConfig,
     pub email: EmailConfig,
     pub sources: SourcesConfig,
     pub extensions: ExtensionsConfig,
@@ -2073,6 +2137,7 @@ impl Default for HubConfig {
             telemetry: TelemetryConfig::default(),
             auth: AuthSection::default(),
             integrations: IntegrationsConfig::default(),
+            notifications: NotificationsConfig::default(),
             email: EmailConfig::default(),
             sources: SourcesConfig::default(),
             extensions: ExtensionsConfig::default(),
@@ -2333,6 +2398,7 @@ impl HubConfig {
         self.validate_rest()?;
         self.validate_auth()?;
         self.validate_integrations()?;
+        self.validate_notifications()?;
         self.validate_email()?;
         self.validate_sources()?;
         self.validate_backends()?;
@@ -2362,6 +2428,7 @@ impl HubConfig {
                 ("node_timeout", c.node_timeout != default.node_timeout),
                 ("run_grace", c.run_grace != default.run_grace),
                 ("poll_interval", c.poll_interval != default.poll_interval),
+                ("balancer_cookie", c.balancer_cookie.is_some()),
             ];
             if let Some((key, _)) = differs.iter().find(|(_, differs)| *differs) {
                 return Err(fail(
@@ -2388,7 +2455,15 @@ impl HubConfig {
             (500..=60_000).contains(&c.poll_interval.as_millis()),
             "cluster.poll_interval",
             "must be from 500ms to 1m",
-        )
+        )?;
+        if let Some(name) = &c.balancer_cookie {
+            ensure(
+                is_cookie_name(name),
+                "cluster.balancer_cookie",
+                "must be 1 to 64 letters, digits, `-` and `_`, and begin with a letter",
+            )?;
+        }
+        Ok(())
     }
 
     fn validate_sources(&self) -> Check {
@@ -2468,6 +2543,26 @@ impl HubConfig {
             "\"none\" is accepted only for a server on this machine (localhost or a loopback \
              address); use \"starttls\" or \"tls\"",
         )
+    }
+
+    fn validate_notifications(&self) -> Check {
+        let n = &self.notifications;
+        for (key, hosts) in [
+            ("notifications.allow_hosts", &n.allow_hosts),
+            ("notifications.allow_private_hosts", &n.allow_private_hosts),
+        ] {
+            for host in hosts {
+                ensure(
+                    is_host_name(host),
+                    key,
+                    &format!(
+                        "`{host}` must be a host name in lower case, without a scheme, port or \
+                         path"
+                    ),
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn validate_integrations(&self) -> Check {
@@ -4075,6 +4170,7 @@ impl HubConfig {
             memory: self.defaults.resources.memory,
             pids: self.defaults.resources.pids,
             network: self.defaults.resources.network,
+            nodes: self.defaults.capacity.nodes,
         }
     }
 }
@@ -4580,6 +4676,51 @@ path = "/usr/bin/python3.12"
         assert!(
             HubConfig::parse(&format!(
                 "{}\n[extensions.posit]\nenabled = true\n",
+                minimal()
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn notifications_are_off_and_their_hosts_are_host_names() {
+        let config = HubConfig::parse(minimal()).unwrap();
+        assert!(!config.notifications.enabled);
+        assert!(config.notifications.allow_hosts.is_empty());
+        assert!(config.notifications.allow_private_hosts.is_empty());
+        // Not written out at its defaults, written out when set.
+        assert!(
+            !toml::to_string(&config)
+                .unwrap()
+                .contains("[notifications]")
+        );
+        let on = HubConfig::parse(&format!(
+            "{}\n[notifications]\nenabled = true\nallow_hosts = [\"alerts.example.com\"]\n\
+             allow_private_hosts = [\"chat.internal\"]\n",
+            minimal()
+        ))
+        .unwrap();
+        assert!(on.notifications.enabled);
+        assert_eq!(on.notifications.allow_hosts, ["alerts.example.com"]);
+        assert_eq!(on.notifications.allow_private_hosts, ["chat.internal"]);
+        for key in ["allow_hosts", "allow_private_hosts"] {
+            for bad in [
+                "https://alerts.example.com",
+                "Alerts.example.com",
+                "a.example.com:8443",
+            ] {
+                let err = HubConfig::parse(&format!(
+                    "{}\n[notifications]\n{key} = [\"{bad}\"]\n",
+                    minimal()
+                ))
+                .unwrap_err()
+                .to_string();
+                assert!(err.contains(&format!("notifications.{key}")), "{err}");
+            }
+        }
+        assert!(
+            HubConfig::parse(&format!(
+                "{}\n[notifications]\nenabled = true\nverbose = 1\n",
                 minimal()
             ))
             .is_err()
@@ -6106,6 +6247,7 @@ path = "/usr/bin/python3.12"
                 memory: ByteSize::from_mib(512),
                 pids: 64,
                 network: Network::Deny,
+                nodes: Nodes::Any,
             }
         );
         // Untouched, the conversions give the defaults of the settings rules.

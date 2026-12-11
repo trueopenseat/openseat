@@ -172,6 +172,7 @@ node. Every key must be equal on every node.
 | `node_timeout` | `30s` | `25s` to `1h` | Silence after which a node may be declared gone. |
 | `run_grace` | `5m` | `2m` to `24h` | How long a run goes on without its Hub confirming it. |
 | `poll_interval` | `2s` | `500ms` to `1m` | How often a node looks for changes and queued runs. |
+| `balancer_cookie` | unset | 1 to 64 letters, digits, `-`, `_`; begins with a letter | The cookie the balancer in front of the nodes keeps a browser on a node by, whose value is the node's name. With `content.mode = "subdomain"` a node that does not hold a space sends a browser to the holder by it; see [A space on one node](./cluster.md#a-space-on-one-node). Compared between nodes. |
 
 With one node only `node_timeout` has an effect: a Hub that starts with a
 name whose row was written in another boot of the host waits until that
@@ -689,6 +690,21 @@ with bursts of 20 per socket, five times that per space) are fixed.
 `[integrations.testing]`, with `github_url` and `github_api_url`, replaces
 GitHub's addresses for the Hub's own tests. It is not for production, and
 `openseat-hub check` warns when it is set.
+
+## `[notifications]`
+
+The signed message the Hub posts to the address a space's owner sets, when a
+run or a deployment ends. See [notifications.md](./notifications.md).
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `enabled` | boolean | `false` | Whether notifications may be set and are sent. With `false`, setting one is refused with `notify.disabled`, nothing is written to the outbox and nothing is sent; settings that exist are kept and work again when it is `true`. |
+| `allow_hosts` | list of host names | `[]` | When not empty, the only hosts a notification may be set to, matched exactly. Empty: any public host. |
+| `allow_private_hosts` | list of host names | `[]` | Hosts that a notification may reach although they are, or resolve to, loopback, link-local or private addresses. A list of its own: `integrations.allow_private_hosts` does not count for notifications, because any space's owner chooses the address of a notification and only an administrator chooses an integration's. |
+
+A node of a cluster whose `notifications.enabled`, `notifications.allow_hosts`
+or `notifications.allow_private_hosts` differs from the cluster's stays
+`joining` with `node.mismatch` naming the key.
 
 ## `[sources]`
 

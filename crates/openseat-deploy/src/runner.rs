@@ -62,22 +62,29 @@ fn not_this_members(id: RunId) -> Error {
 /// The gate the store applies when a waiting run is taken (C84): the
 /// space's limit, and one run of each variant at a time unless runs
 /// overlap.
-fn take_gate(run: &Run, concurrency: Concurrency, per_space: u32) -> TakeGate {
+fn take_gate(run: &Run, settings: &EffectiveSettings, per_space: u32) -> TakeGate {
+    let concurrency = settings.concurrency;
+    // A space kept on one member is run by its holder, a deployment's
+    // render included (C75, C102).
+    let one = settings.nodes == openseat_types::settings::Nodes::One;
     match run.trigger {
         // It belongs to its deployment, not to `concurrency`.
         RunTrigger::Deploy | RunTrigger::Rollback => TakeGate {
+            one,
             per_space: None,
             concurrency: Concurrency::Allow,
         },
         // An activation's refresh is not held by `concurrency`, only by
         // the space's limit (C18).
         RunTrigger::Refresh => TakeGate {
+            one,
             per_space: Some(per_space),
             concurrency: Concurrency::Allow,
         },
         // `skip` and `queue`: one run of each variant at a time, and the
         // space's runs together within `limits.runs_per_space`.
         _ => TakeGate {
+            one,
             per_space: Some(per_space),
             concurrency,
         },
@@ -508,7 +515,11 @@ fn will_retry(run: &Run, ending: &Ending, retries: Option<u32>) -> bool {
         // A deployment's render fails the deployment; a refresh leaves the
         // variant's earlier output until the next firing or activation
         // (C34).
-        RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Refresh => false,
+        // `Unknown` is never stored; if it were met, nothing is repeated
+        // on a guess.
+        RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Refresh | RunTrigger::Unknown => {
+            false
+        }
     };
     let retried = match run.reason {
         Some(ErrorCode::RunFailed | ErrorCode::RunLost) => true,
@@ -845,6 +856,7 @@ impl<S: Store + 'static> Deployer<S> {
             params_given: false,
             variant: String::new(),
             has_deadline: false,
+            hook_id: None,
         }
     }
 
@@ -1775,6 +1787,12 @@ impl<S: Store + 'static> Deployer<S> {
         } else {
             None
         };
+        let notify = self
+            .notify_facts(
+                last.space_id,
+                crate::outbox::mail_kind(last.trigger, last.state).is_some(),
+            )
+            .await;
         let writes = EndWrites {
             mail: if self.mail_on() {
                 crate::outbox::mail_kind(last.trigger, last.state)
@@ -1782,6 +1800,7 @@ impl<S: Store + 'static> Deployer<S> {
                 None
             },
             retry,
+            notify,
         };
         // Built before the write so the stored event and the one handed
         // to the sink are the same event (C133(3)).
@@ -1843,6 +1862,8 @@ impl<S: Store + 'static> Deployer<S> {
                 }),
             );
         }
+        self.notify_dropped(stored.space_id, &ended.notify_dropped)
+            .await;
         if ended.unwritten > 0 {
             self.outbox_full(stored, ended.unwritten).await;
         }
@@ -1870,6 +1891,7 @@ impl<S: Store + 'static> Deployer<S> {
         let writes = EndWrites {
             mail: None,
             retry: None,
+            notify: None,
         };
         let ended = match self
             .inner
@@ -2465,12 +2487,32 @@ impl<S: Store + 'static> Deployer<S> {
         // its version is in that process's memory alone until it is
         // made active (stage 5, C102, C124(5)). One that another member
         // asked for is that member's to start or to end.
+        // Unless the version is stored: while another member holds the
+        // space, the builder stores the version, and the holder takes
+        // the run (C102).
         {
+            let mut stored: HashSet<RunId> = HashSet::new();
+            for run in waiting.iter().filter(|run| {
+                matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
+                    && run.node_id != me.0
+            }) {
+                // Only the holder of the space takes it: another node
+                // that finds the version in the database does not (a
+                // rollback's target always is there).
+                let holder_here = matches!(
+                    inner.store.holder_of(run.space_id).await,
+                    Ok(Some(holder)) if holder.as_str() == me.0.as_str()
+                );
+                if holder_here && let Ok(Some(_)) = inner.store.version(run.version_id).await {
+                    stored.insert(run.id);
+                }
+            }
             let versions = locked(&inner.jobs.versions);
             waiting.retain(|run| {
                 !matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
                     || run.node_id == me.0
                     || versions.contains_key(&run.id)
+                    || stored.contains(&run.id)
             });
         }
         // A run said held that no longer waits is forgotten, unless it
@@ -2631,7 +2673,7 @@ impl<S: Store + 'static> Deployer<S> {
                     // What this pass read chooses the run; the store
                     // decides again when the run is taken, under the
                     // lock of the space's placement row (C84).
-                    let gate = take_gate(run, context.settings.concurrency, limits.per_space);
+                    let gate = take_gate(run, &context.settings, limits.per_space);
                     let room = gate.per_space.is_none_or(|_| here < per_space)
                         && (gate.concurrency == Concurrency::Allow || of_variant == 0);
                     // A version recorded on no backend (a row of an upgraded
@@ -2735,7 +2777,7 @@ impl<S: Store + 'static> Deployer<S> {
                 next.started_at = Some(next.updated_at);
                 next.instance_id = Some(InstanceId::new());
                 next.time_limit = Some(millis(context.settings.run_timeout.as_std()));
-                let gate = take_gate(&run, context.settings.concurrency, limits.per_space);
+                let gate = take_gate(&run, &context.settings, limits.per_space);
                 // A run is taken with no deadline. The row says that it has
                 // one only after a timer was armed for it and the backend
                 // answered (C141(1)): the janitor reads the flag as proof
@@ -4409,6 +4451,12 @@ impl<S: Store + 'static> Deployer<S> {
             last.exit_code = ending.exit_code;
             last.updated_at = self.now();
             last.finished_at = Some(last.updated_at);
+            let notify = self
+                .notify_facts(
+                    last.space_id,
+                    crate::outbox::mail_kind(last.trigger, last.state).is_some(),
+                )
+                .await;
             let writes = EndWrites {
                 mail: if self.mail_on() {
                     // The store takes the lists of the run's variant, or
@@ -4419,6 +4467,7 @@ impl<S: Store + 'static> Deployer<S> {
                     None
                 },
                 retry: will_retry(&last, &ending, retries).then(|| self.retry_of(&last)),
+                notify,
             };
             // A run that is going is ended by the member its row names
             // and by no other (C83). A run that waits has no holder.
@@ -4487,6 +4536,8 @@ impl<S: Store + 'static> Deployer<S> {
                             }),
                         );
                     }
+                    self.notify_dropped(stored.space_id, &ended.notify_dropped)
+                        .await;
                     if ended.unwritten > 0 {
                         self.outbox_full(stored, ended.unwritten).await;
                     }
@@ -4564,6 +4615,7 @@ impl<S: Store + 'static> Deployer<S> {
             run: stored,
             retry,
             unwritten: 0,
+            notify_dropped: Vec::new(),
         }
     }
 
@@ -4619,14 +4671,16 @@ impl<S: Store + 'static> Deployer<S> {
     ) -> bool {
         let mut published = false;
         if let Some(output) = &output
-            && matches!(
-                run.trigger,
+            && match run.trigger {
                 RunTrigger::Api
-                    | RunTrigger::Retry
-                    | RunTrigger::SelfAccess
-                    | RunTrigger::Schedule
-                    | RunTrigger::Refresh
-            )
+                | RunTrigger::Retry
+                | RunTrigger::SelfAccess
+                | RunTrigger::Schedule
+                | RunTrigger::Refresh => true,
+                // A deployment's render is published by the deployment;
+                // `Unknown` is never stored.
+                RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Unknown => false,
+            }
         {
             // The store does not publish the output of a run whose row says
             // cancelled; `record_end_of` then ends it cancelled.
@@ -4703,10 +4757,23 @@ impl<S: Store + 'static> Deployer<S> {
         let inner = &self.inner;
         let run = self.new_run(space, version, trigger, Some(user));
         locked(&inner.jobs.versions).insert(run.id, version.clone());
+        // The holder of the space takes the run, and reads the version
+        // from the database: while another member holds the space, the
+        // version is stored before its run is queued, and removed again
+        // if the deployment does not succeed (C102, C124(6)).
+        let me = self.node_id();
+        let held_elsewhere = matches!(
+            inner.store.holder_of(space.id).await,
+            Ok(Some(holder)) if holder.as_str() != me.as_str()
+        );
+        let stored_early = held_elsewhere && inner.store.insert_version(version).await.is_ok();
         // Subscribed before the run can start, so that its end is seen.
         let mut done = self.track(run.id);
         if let Err(error) = inner.store.insert_run(&run).await {
             self.run_done(run.id);
+            if stored_early {
+                let _ = inner.store.delete_version(version.id, self.now()).await;
+            }
             return Err(error.into());
         }
         if let Some(deployment) = deployment {
@@ -4755,6 +4822,18 @@ impl<S: Store + 'static> Deployer<S> {
                     if let Some(log) = log {
                         pump.pump(log);
                     }
+                    // Another member that holds the space carries the
+                    // run: its end is in the row (C102).
+                    // The row is read whoever may take the run: one that
+                    // another member took is not ours to wait for on a
+                    // local channel.
+                    if matches!(
+                        inner.store.run(run.id).await,
+                        Ok(Some(row)) if row.node_id != me
+                            && !matches!(row.state, RunState::Queued | RunState::Running)
+                    ) {
+                        break;
+                    }
                 }
             }
         }
@@ -4763,6 +4842,9 @@ impl<S: Store + 'static> Deployer<S> {
         }
         locked(&inner.jobs.versions).remove(&run.id);
         let ended = self.run(run.id).await?;
+        if stored_early && (cancelled || ended.state != RunState::Succeeded) {
+            let _ = inner.store.delete_version(version.id, self.now()).await;
+        }
         if cancelled {
             return Err(Error::new(
                 ErrorCode::DeployCancelled,

@@ -398,6 +398,53 @@ pub trait OutputLocator: Send + Sync {
     fn current(&self, space: SpaceId, variant: &str) -> StaticContent;
 }
 
+/// A notification as it is posted (webhooks, §4): the address, the headers
+/// the Hub made (the event, the delivery id, the signature) and the exact
+/// bytes of the body, which the signature covers.
+#[derive(Clone)]
+pub struct NotifyPost {
+    pub url: String,
+    pub headers: Vec<(&'static str, String)>,
+    pub body: Vec<u8>,
+}
+
+// The address may hold a secret of the receiver's: `{:?}` shows none of it.
+impl std::fmt::Debug for NotifyPost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotifyPost")
+            .field("body_len", &self.body.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a post of a notification came to, as the sender needs it (§4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyAnswer {
+    /// The receiver answered: its status, and a `Retry-After` in seconds.
+    Status {
+        status: u16,
+        retry_after: Option<u64>,
+    },
+    /// The rule of private addresses refused the address, before the call or
+    /// at the connection.
+    AddressRefused,
+    /// No connection could be made, or it was cut.
+    Connect,
+    /// No answer within ten seconds.
+    Timeout,
+    /// The TLS handshake was refused.
+    Tls,
+}
+
+/// Posts a notification: the one call the Hub makes to the outside for it.
+/// Implemented by `openseat-hub` over the `Outbound` client of
+/// `openseat-integrations`, with its own list of private hosts, no redirect
+/// followed and ten seconds for the whole call; used by the sender of
+/// `openseat-deploy`.
+pub trait NotifyPoster: Send + Sync {
+    fn post<'a>(&'a self, post: &'a NotifyPost) -> PortFuture<'a, NotifyAnswer>;
+}
+
 /// Sends one mail through the operator's server. Implemented by
 /// `openseat-mail`, used by the outbox of `openseat-deploy` and by the
 /// test mail of `openseat-hub`.
@@ -543,6 +590,11 @@ pub struct PlaceLimits {
     pub max: u32,
     /// `min_instances`.
     pub min: u32,
+    /// `capacity.nodes = "one"`: the first claim of the space makes the
+    /// claimant its holder, and a claim of another member is refused with
+    /// [`Claimed::HeldBy`] (C75). A claim of a space that is not so kept,
+    /// at the space's present number, frees it.
+    pub one: bool,
 }
 
 /// Why a node asks for a place (C126).
@@ -572,8 +624,8 @@ pub enum Claimed {
     /// space's present one, which is given. It builds the spec again
     /// before it asks again.
     Stale { wanted: i64 },
-    /// Another node holds the space alone. Not answered before piece
-    /// 5.2c3.
+    /// Another node holds the space alone (C75), and is named. The node
+    /// starts nothing of the space and does not ask again soon.
     HeldBy(NodeId),
     /// The user's own instance of the space is on another node.
     UserElsewhere(NodeId),
@@ -600,6 +652,10 @@ pub struct RunningPlaces {
     pub wanted: i64,
     pub user: Option<UserId>,
     pub count: u32,
+    /// Instances of that user that run without a place: they are in no
+    /// entry, and count only towards the user's row, which is not
+    /// freed under them (C155(2)).
+    pub unplaced: u32,
 }
 
 /// What a comparison found running without a place: `lacking` instances
@@ -655,6 +711,14 @@ pub trait Placement: Send + Sync {
         min: u32,
         user: Option<UserId>,
     ) -> PortFuture<'a, Result<bool>>;
+
+    /// The name of the member `node`, as the balancer's cookie names it
+    /// (C98, C110): `None` for a member that is not known. A Hub with no
+    /// cluster knows none.
+    fn name_of<'a>(&'a self, node: NodeId) -> PortFuture<'a, Result<Option<String>>> {
+        let _ = node;
+        Box::pin(async { Ok(None) })
+    }
 
     /// Moves the node's places of `version` from one number to another:
     /// the node's spec did not change with the number, so nothing

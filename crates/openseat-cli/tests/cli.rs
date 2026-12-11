@@ -3146,6 +3146,38 @@ fn params_lists_the_declarations_and_runs_show_their_values() {
     assert!(ran.stdout.contains("param:     year=2026"), "{ran:#?}");
 }
 
+#[test]
+fn runs_lists_a_trigger_of_a_newer_hub_as_unknown() {
+    // W0b: a run that came in by a door this release does not know is
+    // read and shown, not refused (C25).
+    let mut newer = queued_run();
+    newer["trigger"] = serde_json::json!("webhook");
+    let known = queued_run();
+    let mock = Mock::start(move |r| {
+        (r.method == "GET" && r.path.starts_with("/api/v1/spaces/nightly/runs")).then(|| {
+            Reply::Json(
+                200,
+                serde_json::json!({"items": [newer.clone(), known.clone()], "next": null}),
+            )
+        })
+    });
+    let home = Home::new();
+    let ran = run(home.signed_in(&mock).args(["runs", "nightly"]), "").expect(0);
+    let rows: Vec<&str> = ran.stdout.lines().collect();
+    assert!(rows[0].contains("TRIGGER"), "{ran:#?}");
+    assert!(
+        rows[1].contains("unknown") && !rows[1].contains("webhook"),
+        "{ran:#?}"
+    );
+    assert!(rows[2].contains("api"), "{ran:#?}");
+    let ran = run(
+        home.signed_in(&mock).args(["runs", "nightly", "--json"]),
+        "",
+    )
+    .expect(0);
+    assert!(ran.stdout.contains("\"unknown\""), "{ran:#?}");
+}
+
 // ---- variants (stage 3d) ----
 
 #[test]

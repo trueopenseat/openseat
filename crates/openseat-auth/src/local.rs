@@ -463,7 +463,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
     ) -> Result<()> {
         self.inner
             .store
-            .delete_tokens_of_user(user)
+            .delete_credentials_of_user(user)
             .await
             .map_err(db)?;
         // An approval made with the old password is a credential not yet

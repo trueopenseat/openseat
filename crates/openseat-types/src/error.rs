@@ -172,6 +172,22 @@ codes! {
     MailRecipientNotAllowed => "mail.recipient_not_allowed", Some(400), Caller;
     MailNotConfigured => "mail.not_configured", Some(409), Operator;
     MailNotJob => "mail.not_job", Some(409), Caller;
+    // Webhooks: the hooks of a space and its notification.
+    HookNotFound => "hook.not_found", Some(404), Caller;
+    HookInactive => "hook.inactive", Some(403), Caller;
+    HookRateLimited => "hook.rate_limited", Some(429), Caller;
+    HookNotJob => "hook.not_job", Some(409), Caller;
+    HookDisabled => "hook.disabled", Some(409), Operator;
+    HookTooMany => "hook.too_many", Some(409), Caller;
+    HookSignatureInvalid => "hook.signature_invalid", Some(401), Caller;
+    HookNotJson => "hook.not_json", Some(415), Caller;
+    HookNotCreator => "hook.not_creator", Some(403), Caller;
+    NotifyDisabled => "notify.disabled", Some(409), Operator;
+    NotifyNotSet => "notify.not_set", Some(404), Caller;
+    NotifySuspended => "notify.suspended", Some(409), Caller;
+    NotifyAddressInvalid => "notify.address_invalid", Some(400), Caller;
+    NotifyAddressRefused => "notify.address_refused", Some(400), Caller;
+    NotifyHostNotAllowed => "notify.host_not_allowed", Some(400), Caller;
     // Stage 3b, the Hub API additions.
     SpaceNoType => "space.no_type", Some(409), Caller;
     SpaceExternalNameTaken => "space.external_name_taken", Some(409), Caller;
@@ -232,6 +248,12 @@ codes! {
     NodeMismatch => "node.mismatch", None, Operator;
     NodeFilesystem => "node.filesystem", None, Operator;
     NodeSessionElsewhere => "node.session_elsewhere", Some(503), Operator;
+    // A space that another node holds, where the browser cannot be moved
+    // there (stage 5, C98).
+    NodeSpaceElsewhere => "node.space_elsewhere", Some(503), Operator;
+    // A second node that waits for the one confirmation (C98): shown as
+    // the reason a member stays `joining`.
+    NodeUnconfirmed => "node.unconfirmed", None, Operator;
     // A Hub cannot make or lock the directory of its member's lock
     // (C116(3)): a refusal at start.
     NodeRuntimeDir => "node.runtime_dir", None, Operator;
@@ -371,7 +393,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 151);
+        assert_eq!(seen.len(), 166);
     }
 
     #[test]
@@ -416,12 +438,20 @@ mod tests {
             assert_eq!(code.http_status(), None);
             assert_eq!(code.fault(), Fault::Operator);
         }
-        for code in [NodeNameTaken, NodeMismatch, NodeFilesystem, NodeRuntimeDir] {
+        for code in [
+            NodeNameTaken,
+            NodeMismatch,
+            NodeFilesystem,
+            NodeRuntimeDir,
+            NodeUnconfirmed,
+        ] {
             assert_eq!(code.http_status(), None);
             assert_eq!(code.fault(), Fault::Operator);
         }
         assert_eq!(NodeSessionElsewhere.http_status(), Some(503));
         assert_eq!(NodeSessionElsewhere.fault(), Fault::Operator);
+        assert_eq!(NodeSpaceElsewhere.http_status(), Some(503));
+        assert_eq!(NodeSpaceElsewhere.fault(), Fault::Operator);
         assert_eq!(BackendUnknown.http_status(), Some(400));
         assert_eq!(BackendUnknown.fault(), Fault::Bundle);
         assert_eq!(BackendNotAllowed.http_status(), Some(403));

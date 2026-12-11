@@ -11,7 +11,8 @@ use openseat_store::model::{Beat, EndedWhy, Member, MemberState, Millis};
 use openseat_store::repo::MemberRepo;
 use openseat_types::api::Timestamp;
 use openseat_types::api::nodes::{
-    NodeDifference, NodeEnded, NodeLikeness, NodeState, NodeStatus, NodeStorage, NodesResponse,
+    Confirmation, ConfirmationSpace, NodeDifference, NodeEnded, NodeLikeness, NodeState,
+    NodeStatus, NodeStorage, NodesResponse,
 };
 use std::sync::Arc;
 
@@ -77,9 +78,22 @@ pub fn listed(
         })
         .map(|(member, beat, published)| {
             // What the node published of its instances (piece 5.2c2).
+            // A count is shown only from a heartbeat that is fresh, and
+            // from a node that says what it can start, which one that
+            // publishes spaces does (C144 L1): a value that is old, or of
+            // a release that publishes none, is no count of 0.
             let instances = beat
                 .as_ref()
+                .filter(|beat| {
+                    now.saturating_sub(beat.beat_at)
+                        <= Millis::try_from(
+                            (crate::membership::BEAT_EVERY * crate::shared::PUBLISHED_FOR_BEATS)
+                                .as_millis(),
+                        )
+                        .unwrap_or(0)
+                })
                 .and_then(|beat| beat.published.as_deref())
+                .filter(|text| Published::publishes_spaces(text))
                 .map(|text| {
                     Published::read(Some(text))
                         .spaces
@@ -154,6 +168,67 @@ pub async fn list(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Resp
     Ok(ok(&NodesResponse { nodes }))
 }
 
+/// The spaces that have data and set no `capacity.nodes` (C98).
+async fn unset_with_data(app: &App) -> ApiResult<Vec<ConfirmationSpace>> {
+    use openseat_store::model::SpaceKind;
+    use openseat_store::repo::SpaceRepo;
+    let mut found = Vec::new();
+    for space in app.store.list_spaces().await? {
+        if space.kind != SpaceKind::Service || space.settings.capacity.nodes.is_some() {
+            continue;
+        }
+        // A space whose data cannot be looked at is listed: the
+        // administrator is told more rather than less.
+        let empty = app
+            .backends
+            .space_data_empty(space.id)
+            .await
+            .unwrap_or(false);
+        if !empty {
+            found.push(ConfirmationSpace {
+                name: space.name.to_string(),
+                backend: space.backend.clone(),
+            });
+        }
+    }
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(found)
+}
+
+async fn confirmation_of(app: &App) -> ApiResult<Response> {
+    let confirmed_at = app.store.confirmation().await?.map(Timestamp::from_millis);
+    let spaces = if confirmed_at.is_some() {
+        Vec::new()
+    } else {
+        unset_with_data(app).await?
+    };
+    Ok(ok(&Confirmation {
+        confirmed_at,
+        spaces,
+    }))
+}
+
+/// `GET /admin/nodes/confirmation`.
+pub async fn confirmation(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
+    caller.require_admin()?;
+    confirmation_of(&app).await
+}
+
+/// `POST /admin/nodes/confirmation`: records it, once.
+pub async fn confirm(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
+    caller.require_admin()?;
+    if app.store.confirm_several_nodes(caller.user_id()).await? {
+        let _ = crate::membership::record_node_event(
+            &app.store,
+            "node.confirmed",
+            "",
+            &caller.user_id().to_string(),
+        )
+        .await;
+    }
+    confirmation_of(&app).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,6 +270,66 @@ mod tests {
             cleaned_at: None,
             drain_deadline: None,
         }
+    }
+
+    /// [C144 L1] The count of instances comes from a fresh heartbeat of a
+    /// node that publishes what it runs; it is absent for an old one and
+    /// for one of a release that publishes none, and 0 only when the node
+    /// says it runs nothing.
+    #[test]
+    fn the_count_of_instances_is_shown_only_from_a_fresh_beat_that_publishes_spaces() {
+        let beat = |at: Millis, text: Option<&str>| {
+            Some(Beat {
+                node_id: NodeId("n".into()),
+                beat_at: at,
+                published: text.map(str::to_owned),
+            })
+        };
+        let version = openseat_types::id::VersionId::new();
+        let space = openseat_types::id::SpaceId::new();
+        let two = serde_json::json!({
+            "can_start": true,
+            "spaces": [{"space": space, "versions": [[version, 2]], "free_slots": 0}],
+        })
+        .to_string();
+        let none = r#"{"can_start":true}"#;
+        let before = r#"{"storage":"answers"}"#;
+        let now = 1_000_000;
+        let rows = vec![
+            (
+                member("fresh", 1, MemberState::Active, &[]),
+                beat(now - 1_000, Some(&two)),
+            ),
+            (
+                member("idle", 2, MemberState::Active, &[]),
+                beat(now - 1_000, Some(none)),
+            ),
+            (
+                member("old", 3, MemberState::Active, &[]),
+                beat(now - 600_000, Some(&two)),
+            ),
+            (
+                member("early", 4, MemberState::Active, &[]),
+                beat(now - 1_000, Some(before)),
+            ),
+            (
+                member("nothing", 5, MemberState::Active, &[]),
+                beat(now - 1_000, None),
+            ),
+        ];
+        let nodes = listed(rows, now, None);
+        let of = |name: &str| {
+            nodes
+                .iter()
+                .find(|node| node.name == name)
+                .unwrap()
+                .instances
+        };
+        assert_eq!(of("fresh"), Some(2));
+        assert_eq!(of("idle"), Some(0));
+        assert_eq!(of("old"), None);
+        assert_eq!(of("early"), None);
+        assert_eq!(of("nothing"), None);
     }
 
     /// [5.2b3, C136(2)] Each node is shown with its differences from the

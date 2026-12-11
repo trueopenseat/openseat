@@ -49,6 +49,7 @@ pub(super) fn run_from(row: &SqliteRow) -> StoreResult<Run> {
         params_given: get(row, "params_given")?,
         variant: get(row, "variant")?,
         has_deadline: get(row, "has_deadline")?,
+        hook_id: parsed_opt(row, "hook_id")?,
     })
 }
 
@@ -86,8 +87,8 @@ pub(super) fn insert_query(run: &Run) -> super::Query<'static> {
         "INSERT INTO runs (id, created_at, updated_at, revision, space_id, version_id,
             version_number, trigger, retry_of, attempt, requested_by, state, not_before,
             exit_code, reason, message, started_at, finished_at, instance_id, time_limit,
-            node_id, scheduled_for, params, params_given, variant)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            node_id, scheduled_for, params, params_given, variant, hook_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(run.id.to_string())
@@ -119,6 +120,7 @@ pub(super) fn insert_query(run: &Run) -> super::Query<'static> {
     )
     .bind(run.params_given)
     .bind(run.variant.clone())
+    .bind(run.hook_id.map(|h| h.to_string()))
 }
 
 /// The compare-and-set write of a run: its revision and its state.
@@ -489,16 +491,28 @@ impl RunRepo for SqliteStore {
     ) -> StoreResult<Taken> {
         let space = run.space_id.to_string();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
-        let holder: Option<Option<String>> =
-            sqlx::query_scalar("SELECT holder FROM space_placement WHERE space_id = ?")
-                .bind(&space)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_error)?;
-        if let Some(holder) = holder.flatten()
-            && holder != node.as_str()
+        let holder = if gate.one {
+            super::placement::hold_in(&mut tx, &space, node.as_str()).await?
+        } else {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT holder FROM space_placement WHERE space_id = ?",
+            )
+            .bind(&space)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_error)?
+            .flatten()
+        };
+        if let Some(holder) = &holder
+            && holder.as_str() != node.as_str()
         {
-            return Ok(Taken::HeldBy(NodeId(holder)));
+            return Ok(Taken::HeldBy(NodeId(holder.clone())));
+        }
+        // A member that may hold no place (a draining one) takes no run
+        // of a one-node space that has no holder (C158(3)): the run
+        // waits for one that may.
+        if gate.one && holder.is_none() {
+            return Ok(Taken::NoRoom);
         }
         // A take whose answer was lost was made (C41, C129(3)).
         if let Some(stored) = fetch_opt(
@@ -755,6 +769,11 @@ impl RunRepo for SqliteStore {
             return Err(StoreError::Conflict);
         }
         super::schedules::sync_schedule(&mut tx, space).await?;
+        // An activation that writes another owner suspends the notification
+        // like any change of owner (webhooks, C30).
+        if before.owner_id != space.owner_id {
+            super::notify::suspend_for_owner_change(&mut tx, &id, space.updated_at).await?;
+        }
         let moved = super::variants::gone_and_returned(&mut tx, &before, space).await?;
         drop_changed_variants(&mut tx, space, space.updated_at).await?;
         if previous != output {

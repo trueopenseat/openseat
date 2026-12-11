@@ -12,6 +12,29 @@ mod types_dir;
 
 include!("common/safeguards_hub.rs");
 
+/// Undoes the thirty-second migration (the mark of a told end) and the
+/// thirty-first (webhooks W1): the hooks and the notification go; then
+/// [`UNDO_30`].
+const UNDO_31: [&str; 9] = [
+    "ALTER TABLE deployments DROP COLUMN notify_written",
+    "DELETE FROM schema_migrations WHERE number = 32",
+    "DROP TABLE notify_outbox",
+    "DROP TABLE space_notify",
+    "ALTER TABLE sources DROP COLUMN early_polled_at",
+    "ALTER TABLE sources DROP COLUMN poll_requested_at",
+    "ALTER TABLE runs DROP COLUMN hook_id",
+    "DROP TABLE space_hooks",
+    "DELETE FROM schema_migrations WHERE number = 31",
+];
+
+/// Undoes the thirtieth migration (the confirmation of C98); then
+/// [`UNDO_29`].
+const UNDO_30: [&str; 3] = [
+    "ALTER TABLE installation DROP COLUMN confirmed_by",
+    "ALTER TABLE installation DROP COLUMN confirmed_at",
+    "DELETE FROM schema_migrations WHERE number = 30",
+];
+
 /// Undoes the twenty-ninth migration (DB-31): the note of a change goes;
 /// then [`UNDO_28`].
 const UNDO_29: [&str; 2] = [
@@ -133,8 +156,10 @@ async fn at_migration_16(database: &Path) {
         .connect()
         .await
         .unwrap();
-    for sql in UNDO_29
+    for sql in UNDO_31
         .into_iter()
+        .chain(UNDO_30)
+        .chain(UNDO_29)
         .chain(UNDO_28)
         .chain(UNDO_27)
         .chain(UNDO_26)

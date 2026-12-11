@@ -569,6 +569,8 @@ pub async fn following_and_an_owner_attachment_at_once<S: Store + Clone + 'stati
             tries: 0,
             tried_given_up: false,
             stopped_reason: None,
+            poll_requested_at: None,
+            early_polled_at: None,
         };
         let owner = attachment_of(&team, &github, AttachedAs::Owner, &bob);
         let answers = at_once(8, |n| {
@@ -1272,6 +1274,7 @@ pub async fn the_gate_of_a_space_s_runs_holds_among_many<S: Store + Clone + 'sta
             waiting.push(next);
         }
         let room = TakeGate {
+            one: false,
             per_space: Some(2),
             concurrency: Concurrency::Allow,
         };
