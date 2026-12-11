@@ -744,6 +744,7 @@ forward! {
         fn update_user(user: &User) -> StoreResult<User>;
         fn update_user_keeping_an_admin(user: &User) -> StoreResult<User>;
         fn delete_user(id: UserId, revision: i64) -> StoreResult<()>;
+        fn delete_user_keeping_an_admin(id: UserId, revision: i64) -> StoreResult<()>;
     }
     GroupRepo {
         fn insert_group(group: &Group) -> StoreResult<()>;

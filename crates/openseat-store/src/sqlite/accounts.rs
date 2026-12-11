@@ -195,6 +195,24 @@ impl UserRepo for SqliteStore {
     }
 
     async fn delete_user(&self, id: UserId, revision: i64) -> StoreResult<()> {
+        self.delete_user_in(id, revision, false).await
+    }
+
+    async fn delete_user_keeping_an_admin(&self, id: UserId, revision: i64) -> StoreResult<()> {
+        self.delete_user_in(id, revision, true).await
+    }
+}
+
+impl SqliteStore {
+    /// `delete_user`, and `delete_user_keeping_an_admin` where `keep_an_admin`
+    /// is set: the count of the other administrators and the delete are one
+    /// transaction on the one writer.
+    async fn delete_user_in(
+        &self,
+        id: UserId,
+        revision: i64,
+        keep_an_admin: bool,
+    ) -> StoreResult<()> {
         let id = id.to_string();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         let stored: Option<i64> = sqlx::query_scalar("SELECT revision FROM users WHERE id = ?")
@@ -206,6 +224,20 @@ impl UserRepo for SqliteStore {
             None => return Ok(()),
             Some(stored) if stored != revision => return Err(StoreError::Conflict),
             Some(_) => {}
+        }
+        if keep_an_admin {
+            let last: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM users u WHERE u.id = ? AND u.role = 'admin' AND u.disabled = 0
+                   AND NOT EXISTS (SELECT 1 FROM users o WHERE o.id <> u.id
+                                   AND o.role = 'admin' AND o.disabled = 0)",
+            )
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_error)?;
+            if last.is_some() {
+                return Err(StoreError::LastAdministrator);
+            }
         }
         for sql in [
             "DELETE FROM auth_codes
