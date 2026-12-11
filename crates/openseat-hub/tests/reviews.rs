@@ -2944,6 +2944,31 @@ fn a_collaborator_cannot_prepare_the_deletion_of_a_space() {
 }
 
 #[test]
+fn a_collaborator_learns_nothing_of_the_access_from_a_review_of_it() {
+    use openseat_store::model::SpaceRole;
+    let w = world_with_extra(NOTIFY_ON);
+    let bob = w.hub.person("bob", "publisher");
+    w.hub
+        .grant_user(w.nightly_id(), "bob", SpaceRole::Collaborator);
+    let theirs = token_of(&w.hub, &bob.cookie);
+    // Whether the guess matches the space's access or not, the answer is
+    // the same refusal: the access is read only once the owner asks.
+    for guess in [
+        json!({ "kind": "access", "visibility": "public", "rules": [] }),
+        json!({ "kind": "access", "visibility": "all_users", "rules": [] }),
+    ] {
+        let body = json!({ "space": "nightly", "return_to": "/", "changes": [guess] });
+        let reply = call(&w.hub, "POST", "/api/v1/reviews", &theirs, Some(&body));
+        assert_eq!(reply.status, 403, "{}", reply.text());
+        assert!(
+            !reply.text().contains("access the space has"),
+            "{}",
+            reply.text()
+        );
+    }
+}
+
+#[test]
 fn a_notification_cleared_and_set_again_between_the_check_and_the_clearing_is_not_cleared() {
     use openseat_store::repo::SpaceRepo;
     use openseat_types::api::hooks::NotifyOn;

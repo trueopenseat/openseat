@@ -1276,14 +1276,33 @@ pub async fn create(
     let Some(space_name) = body.space.as_ref() else {
         return Err(invalid("a review of a space names the space in `space`"));
     };
-    // The person could make each change: a collaborator may make most; those
-    // that are the owner's alone (`needs_owner`) are asked again below, once
-    // they are made into what is stored.
+    // The person could make each change. A change that is the owner's alone
+    // is refused to a collaborator here, before anything the owner alone may
+    // read (the access, an approval's state) is looked at; `needs_owner` asks
+    // again below, once the changes are made into what is stored.
+    let owner_only = body.changes.iter().any(|c| {
+        matches!(
+            c,
+            ReviewChange::Access { .. }
+                | ReviewChange::SelfAccess { .. }
+                | ReviewChange::AddressAdd { .. }
+                | ReviewChange::AddressRemove { .. }
+                | ReviewChange::AddressPrimary { .. }
+                | ReviewChange::OwnerApprove { .. }
+                | ReviewChange::DeleteSpace {}
+                | ReviewChange::MailSet { .. }
+                | ReviewChange::NotifyClear {}
+        )
+    });
     let granted = space_for(
         &app,
         &caller.p,
         space_name.as_str(),
-        Role::Collaborator,
+        if owner_only {
+            Role::Owner
+        } else {
+            Role::Collaborator
+        },
         Needed::Deploy,
     )
     .await?;
