@@ -40,6 +40,7 @@ pub mod foreign;
 pub mod images;
 pub mod janitor;
 pub mod moving;
+pub mod notifier;
 pub mod outbox;
 pub mod output;
 pub mod rebuild;
@@ -61,6 +62,7 @@ pub use config::{
 pub use deploy_log::{DeployLog, DeployLogs, LogFollower, LogRecord};
 pub use deployment::{EndedWork, RecoveryReport, StartupSpecs};
 pub use follower::{FollowParts, FollowReport, HEAD_DEADLINE, MAX_FETCHES, MAX_TRIES};
+pub use notifier::{NotifyParts, NotifyReport};
 pub use outbox::{Compose, ComposeFollow, FOLLOW_FAILURES_PER_HOUR, MailParts, OutboxReport};
 pub use output::OutputIndex;
 pub use records::StoreRecords;
@@ -202,6 +204,13 @@ pub(crate) struct Inner<S> {
     pub(crate) mail: std::sync::OnceLock<Arc<outbox::MailParts>>,
     /// Set once the task that sends mail was started.
     pub(crate) outbox_started: std::sync::atomic::AtomicBool,
+    /// Set when notifications are on (webhooks, W4).
+    pub(crate) notify: std::sync::OnceLock<Arc<notifier::NotifyParts>>,
+    /// Set once the task that sends notifications was started.
+    pub(crate) notifier_started: std::sync::atomic::AtomicBool,
+    /// Held by a look at the notification outbox, so that two looks of one
+    /// process never send two rows of a space at once.
+    pub(crate) notifier_look: tokio::sync::Mutex<()>,
     /// Set when following is on.
     pub(crate) follow: std::sync::OnceLock<Arc<follower::FollowParts>>,
     /// Asked before a first deployment makes its space `public` (C50):
@@ -433,6 +442,9 @@ impl<S: Store + 'static> Deployer<S> {
                 numbering: std::sync::atomic::AtomicBool::new(false),
                 mail: std::sync::OnceLock::new(),
                 outbox_started: std::sync::atomic::AtomicBool::new(false),
+                notify: std::sync::OnceLock::new(),
+                notifier_started: std::sync::atomic::AtomicBool::new(false),
+                notifier_look: tokio::sync::Mutex::new(()),
                 follow: std::sync::OnceLock::new(),
                 public_check: std::sync::RwLock::new(None),
                 unprotected_check: std::sync::OnceLock::new(),

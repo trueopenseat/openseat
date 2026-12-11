@@ -2694,6 +2694,8 @@ name = "openseat-deploy"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "futures-util",
+ "hmac 0.12.1",
  "openseat-content",
  "openseat-dispatch",
  "openseat-exec",

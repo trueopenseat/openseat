@@ -1020,22 +1020,18 @@ impl<S: Store + 'static> Deployer<S> {
         loop {
             // The end of a deployment that succeeded proves the tree it
             // ran from, in the same transaction (C149(1)).
-            let written = match (&run.proves, state) {
+            let proves = match (&run.proves, state) {
                 (Some((environment, tree)), DeploymentState::Succeeded) => {
-                    inner
-                        .store
-                        .update_deployment_proving(
-                            &last,
-                            expected,
-                            &openseat_store::model::Proves {
-                                environment: *environment,
-                                tree,
-                            },
-                        )
-                        .await
+                    Some(openseat_store::model::Proves {
+                        environment: *environment,
+                        tree,
+                    })
                 }
-                _ => inner.store.update_deployment(&last, expected).await,
+                _ => None,
             };
+            let written = self
+                .store_deployment_end(&last, expected, proves.as_ref())
+                .await;
             match written {
                 Ok(_) | Err(StoreError::NotFound) => break,
                 Err(StoreError::Conflict) => {
@@ -3171,22 +3167,19 @@ impl<S: Store + 'static> Deployer<S> {
             },
             None => None,
         };
-        let written = match &proves {
-            Some((environment, tree)) => {
-                inner
-                    .store
-                    .update_deployment_proving(
-                        &last,
-                        expected,
-                        &openseat_store::model::Proves {
-                            environment: *environment,
-                            tree,
-                        },
-                    )
-                    .await
-            }
-            None => inner.store.update_deployment(&last, expected).await,
-        };
+        let written = self
+            .store_deployment_end(
+                &last,
+                expected,
+                proves
+                    .as_ref()
+                    .map(|(environment, tree)| openseat_store::model::Proves {
+                        environment: *environment,
+                        tree,
+                    })
+                    .as_ref(),
+            )
+            .await;
         match written {
             Ok(_) => {}
             Err(StoreError::Conflict) => return Ok(false),
@@ -3370,7 +3363,6 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     async fn mark_interrupted(&self, row: Deployment) -> Result<bool> {
-        let inner = &self.inner;
         let error = interrupted();
         let expected = row.state;
         let mut last = row.clone();
@@ -3379,7 +3371,7 @@ impl<S: Store + 'static> Deployer<S> {
         last.fault = Some(error.fault);
         last.updated_at = self.now();
         last.finished_at = Some(last.updated_at);
-        match inner.store.update_deployment(&last, expected).await {
+        match self.store_deployment_end(&last, expected, None).await {
             Ok(_) => {}
             Err(StoreError::Conflict) => return Ok(false),
             Err(e) => return Err(e.into()),

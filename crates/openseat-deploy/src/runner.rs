@@ -1780,6 +1780,12 @@ impl<S: Store + 'static> Deployer<S> {
         } else {
             None
         };
+        let notify = self
+            .notify_facts(
+                last.space_id,
+                crate::outbox::mail_kind(last.trigger, last.state).is_some(),
+            )
+            .await;
         let writes = EndWrites {
             mail: if self.mail_on() {
                 crate::outbox::mail_kind(last.trigger, last.state)
@@ -1787,7 +1793,7 @@ impl<S: Store + 'static> Deployer<S> {
                 None
             },
             retry,
-            notify: None,
+            notify,
         };
         // Built before the write so the stored event and the one handed
         // to the sink are the same event (C133(3)).
@@ -1849,6 +1855,8 @@ impl<S: Store + 'static> Deployer<S> {
                 }),
             );
         }
+        self.notify_dropped(stored.space_id, &ended.notify_dropped)
+            .await;
         if ended.unwritten > 0 {
             self.outbox_full(stored, ended.unwritten).await;
         }
@@ -4416,6 +4424,12 @@ impl<S: Store + 'static> Deployer<S> {
             last.exit_code = ending.exit_code;
             last.updated_at = self.now();
             last.finished_at = Some(last.updated_at);
+            let notify = self
+                .notify_facts(
+                    last.space_id,
+                    crate::outbox::mail_kind(last.trigger, last.state).is_some(),
+                )
+                .await;
             let writes = EndWrites {
                 mail: if self.mail_on() {
                     // The store takes the lists of the run's variant, or
@@ -4426,7 +4440,7 @@ impl<S: Store + 'static> Deployer<S> {
                     None
                 },
                 retry: will_retry(&last, &ending, retries).then(|| self.retry_of(&last)),
-                notify: None,
+                notify,
             };
             // A run that is going is ended by the member its row names
             // and by no other (C83). A run that waits has no holder.
@@ -4495,6 +4509,8 @@ impl<S: Store + 'static> Deployer<S> {
                             }),
                         );
                     }
+                    self.notify_dropped(stored.space_id, &ended.notify_dropped)
+                        .await;
                     if ended.unwritten > 0 {
                         self.outbox_full(stored, ended.unwritten).await;
                     }
