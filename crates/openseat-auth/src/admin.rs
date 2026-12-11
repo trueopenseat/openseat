@@ -59,6 +59,24 @@ pub(crate) fn require_admin(actor: &Principal) -> Result<()> {
     }
 }
 
+/// A group of a sign-in provider is changed at the provider: refused for
+/// the change of its members.
+pub fn require_local_group(group: &Group) -> Result<()> {
+    if group.is_local() {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorCode::RequestInvalid,
+        format!(
+            "The group `{}` belongs to the sign-in provider `{}`: its name comes from \
+             the provider's `group_map` and its members from sign-ins through the \
+             provider. Change the group at the provider, or the map in the Hub's \
+             configuration.",
+            group.name, group.source
+        ),
+    ))
+}
+
 pub(crate) fn not_found(what: &str) -> Error {
     Error::new(
         ErrorCode::RequestNotFound,
@@ -87,12 +105,20 @@ impl<S: Store + Clone + 'static> Auth<S> {
 
     /// Replaces an account's password with a new one-time password, ends
     /// its sessions and revokes its API tokens.
-    pub async fn reset_password(&self, actor: &Principal, user: UserId) -> Result<OneTimePassword> {
+    pub async fn reset_password(
+        &self,
+        actor: &Principal,
+        user: UserId,
+        revision: i64,
+    ) -> Result<OneTimePassword> {
         require_admin(actor)?;
         let store = &self.inner.store;
         let Some(mut user) = store.user(user).await.map_err(db)? else {
             return Err(not_found("user"));
         };
+        // Written on the revision the caller read (or a review noted): an
+        // account that changed since is refused, not overwritten.
+        user.revision = revision;
         let now = self.now();
         let (password, hash) = self.new_one_time_password().await?;
         user.password_hash = Some(hash);
@@ -128,23 +154,16 @@ impl<S: Store + Clone + 'static> Auth<S> {
         )
     }
 
-    /// Changes an account's email, role or disabled state, if `revision`
-    /// is the stored one. The last administrator who can sign in cannot be
-    /// demoted or disabled.
-    pub async fn update_user(
-        &self,
-        actor: &Principal,
-        user: UserId,
-        revision: i64,
-        change: UserChange,
-    ) -> Result<User> {
-        require_admin(actor)?;
-        let store = &self.inner.store;
-        let Some(mut user) = store.user(user).await.map_err(db)? else {
+    /// The account as a change would leave it, beside the account as it is,
+    /// after what refuses the change: the account must exist, and the last
+    /// administrator who can sign in cannot be demoted or disabled. Nothing
+    /// is written.
+    async fn changed_user(&self, user: UserId, change: &UserChange) -> Result<(User, User)> {
+        let Some(was) = self.inner.store.user(user).await.map_err(db)? else {
             return Err(not_found("user"));
         };
-        let was_admin = user.role == ServerRole::Admin && !user.disabled;
-        let was_disabled = user.disabled;
+        let mut user = was.clone();
+        let was_admin = was.role == ServerRole::Admin && !was.disabled;
         if let Some(email) = change.email.clone() {
             // An address an administrator sets counts as verified.
             user.email_verified = email.is_some();
@@ -160,9 +179,57 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if was_admin && !is_admin && !self.another_admin_exists(user.id).await? {
             return Err(Self::last_admin());
         }
+        Ok((was, user))
+    }
+
+    /// Whether `change` to the account would be made, short of the write:
+    /// what [`Auth::update_user`] refuses without looking at the actor or
+    /// the revision. Used to refuse a review when it is prepared.
+    pub async fn check_user_change(&self, user: UserId, change: &UserChange) -> Result<()> {
+        self.changed_user(user, change).await.map(|_| ())
+    }
+
+    /// Whether an account of this name can be created: what
+    /// [`Auth::create_user`] refuses without looking at the actor.
+    pub async fn check_new_user(&self, name: &str) -> Result<()> {
+        crate::admin::check_name("user", name)?;
+        if self
+            .inner
+            .store
+            .user_by_name(name)
+            .await
+            .map_err(db)?
+            .is_some()
+        {
+            return Err(StoreError::NameTaken.into());
+        }
+        Ok(())
+    }
+
+    /// Changes an account's email, role or disabled state, if `revision`
+    /// is the stored one. The last administrator who can sign in cannot be
+    /// demoted or disabled.
+    pub async fn update_user(
+        &self,
+        actor: &Principal,
+        user: UserId,
+        revision: i64,
+        change: UserChange,
+    ) -> Result<User> {
+        require_admin(actor)?;
+        let store = &self.inner.store;
+        let (was, mut user) = self.changed_user(user, &change).await?;
+        let was_disabled = was.disabled;
         user.revision = revision;
         user.updated_at = self.now();
-        let user = store.update_user(&user).await.map_err(db)?;
+        // The check above is a first look (it names the refusal early); the
+        // write is guarded by the store, where the count and the write are
+        // one step, so two administrators who demote each other at once
+        // leave one.
+        let user = match store.update_user_keeping_an_admin(&user).await {
+            Err(openseat_store::repo::StoreError::InUse) => return Err(Self::last_admin()),
+            other => other.map_err(db)?,
+        };
         if user.disabled && !was_disabled {
             self.end_sessions(user.id, None).await?;
         }
@@ -239,6 +306,25 @@ impl<S: Store + Clone + 'static> Auth<S> {
         }
     }
 
+    /// Whether a group of this name can be created: what
+    /// [`Auth::create_group`] refuses without looking at the actor or the
+    /// members.
+    pub async fn check_new_group(&self, name: &str) -> Result<()> {
+        check_name("group", name)?;
+        self.not_a_provider_group_name(name)?;
+        if self
+            .inner
+            .store
+            .group_by_name(name)
+            .await
+            .map_err(db)?
+            .is_some()
+        {
+            return Err(StoreError::NameTaken.into());
+        }
+        Ok(())
+    }
+
     /// Creates a group with the given members.
     pub async fn create_group(
         &self,
@@ -288,18 +374,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let Some(mut group) = store.group(group).await.map_err(db)? else {
             return Err(not_found("group"));
         };
-        if !group.is_local() {
-            return Err(Error::new(
-                ErrorCode::RequestInvalid,
-                format!(
-                    "The group `{}` belongs to the sign-in provider `{}`: its name comes from \
-                     the provider's `group_map` and its members from sign-ins through the \
-                     provider. Change the group at the provider, or the map in the Hub's \
-                     configuration.",
-                    group.name, group.source
-                ),
-            ));
-        }
+        require_local_group(&group)?;
         if group.name != name {
             self.not_a_provider_group_name(name)?;
         }

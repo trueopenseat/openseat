@@ -104,6 +104,10 @@ pub enum CallbackOutcome {
     /// Nothing of the session or of any token changed (DB-5): the proof is
     /// the review's. The browser goes back to the review's page.
     ReviewProved { review: String },
+    /// The person signed in again at the provider for the dashboard's reads
+    /// of an administrator (D4a). The proof is on the session they are in
+    /// (C7); the browser goes on to `return_to`.
+    DashboardProved { return_to: String },
 }
 
 /// The user name of an account created from a provider's value: lower
@@ -510,6 +514,18 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     Some(value) => self.live_session(value).await?,
                     None => None,
                 };
+                if reauth.device.starts_with(crate::proof::DASHBOARD_PREFIX) {
+                    let session = live.as_ref().map(|(session, _)| session.id);
+                    let signed_in = live.map(|(_, user)| user);
+                    return self
+                        .prove_dashboard_after_reauthentication(
+                            provider, &identity, reauth, signed_in, session,
+                        )
+                        .await
+                        .map(|()| CallbackOutcome::DashboardProved {
+                            return_to: flow.return_to.clone(),
+                        });
+                }
                 if reauth.device.starts_with(crate::proof::REVIEW_PREFIX) {
                     let session = live.as_ref().map(|(session, _)| session.id);
                     let signed_in = live.map(|(_, user)| user);

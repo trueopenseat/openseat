@@ -226,6 +226,23 @@ impl SessionRepo for PgStore {
         })
     }
 
+    async fn prove_session(&self, id: SessionId, user: UserId, at: Millis) -> StoreResult<bool> {
+        // The time only moves forward: of two proofs that arrive out of
+        // order, the later one stays.
+        with_retry!(self, "prove_session", |tx| {
+            let matched = tx
+                .execute(
+                    sql("UPDATE sessions SET signed_in_at = GREATEST(COALESCE(signed_in_at, $1), $1)
+                         WHERE id = $2 AND user_id = $3")
+                    .bind(at)
+                    .bind(id.to_string())
+                    .bind(user.to_string()),
+                )
+                .await?;
+            Ok(End::Commit(matched == 1))
+        })
+    }
+
     async fn delete_session(&self, id: SessionId) -> StoreResult<()> {
         delete_sessions!(self, "delete_session", Sessions::One(id))?;
         Ok(())

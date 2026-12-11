@@ -40,6 +40,11 @@ impl Principal {
 /// the sign-in again is for a review, which follows it (D3a4).
 pub const REVIEW_PREFIX: &str = "review:";
 
+/// What `device` of a [`crate::flow::Reauthentication`] begins with when the
+/// sign-in again is for the dashboard's administrators' reads (D4a): the rest
+/// is the id of the sign-in session that the proof is for.
+pub const DASHBOARD_PREFIX: &str = "dashboard:";
+
 /// How old a proof may be: five minutes.
 pub const FRESH_PROOF: Millis = crate::device::FRESH_SIGN_IN;
 
@@ -64,6 +69,18 @@ pub enum FreshWay {
 #[derive(Debug)]
 pub struct FreshProof {
     user: UserId,
+}
+
+/// What an administrator whose account cannot prove a fresh sign-in on a
+/// page is told (DB-18, W-9): administration is done with the command line,
+/// and the page does not send them to their provider again.
+pub fn cannot_prove_for_dashboard_words() -> Error {
+    Error::new(
+        ErrorCode::AuthRecentSigninRequired,
+        "This account cannot prove a fresh sign-in on a page, so the dashboard cannot show \
+         users and groups or change them. Do it with the command line: `openseat login --admin`, \
+         then `openseat admin users` or `openseat admin groups`.",
+    )
 }
 
 /// What an account that cannot prove a fresh sign-in on a page is told
@@ -412,6 +429,179 @@ impl<S: Store + Clone + 'static> Auth<S> {
             self.record(event);
         }
         Ok(ReviewProof(()))
+    }
+
+    /// Whether the person can prove who they are for the dashboard's
+    /// administrators' reads, by the way the account has (DB-18, DB-24): the
+    /// same ways as a strong review. The reason an account cannot, with the
+    /// command that does the work instead, is the error.
+    pub async fn check_can_prove_for_dashboard(
+        &self,
+        user: &User,
+        transport: Transport,
+    ) -> Result<FreshWay> {
+        let way = self.fresh_way(user).await?;
+        match &way {
+            FreshWay::Cannot => Err(cannot_prove_for_dashboard_words()),
+            FreshWay::HostPassword(_) => self
+                .check_host_proof_possible(user, transport)
+                .await
+                .map_err(host_proof_refused)
+                .map(|()| way),
+            FreshWay::Password | FreshWay::Provider(_) => Ok(way),
+        }
+    }
+
+    /// Records that the person of the sign-in session `actor` came with
+    /// proved who they are just now, by the password they typed again
+    /// (the account's own, or its host account's). The session keeps going
+    /// and so do the dashboard tokens bound to it: they read an
+    /// administrator's pages from now for fifteen minutes (C7). Nothing is
+    /// recorded for an account that proves by a provider: that is
+    /// [`Auth::begin_dashboard_reauthentication`].
+    pub async fn prove_dashboard_sign_in(
+        &self,
+        actor: &Principal,
+        password: Option<&str>,
+        client_addr: IpAddr,
+        transport: Transport,
+    ) -> Result<()> {
+        let Some(session) = actor.session else {
+            return Err(Error::new(
+                ErrorCode::AuthForbidden,
+                "Only a person signed in with a browser proves who they are again here.",
+            ));
+        };
+        let password = password.filter(|p| !p.is_empty());
+        let again = |what: &str| {
+            Error::new(
+                ErrorCode::AuthInvalidCredentials,
+                format!("Type {what} again to go on."),
+            )
+        };
+        let by = match self.fresh_way(&actor.user).await? {
+            FreshWay::Password => {
+                let password = password.ok_or_else(|| again("your password"))?;
+                let user = self
+                    .check_password(&actor.user.name, password, client_addr)
+                    .await?;
+                if user.id != actor.user.id {
+                    return Err(again("your password"));
+                }
+                "password"
+            }
+            FreshWay::HostPassword(_) => {
+                let password =
+                    password.ok_or_else(|| again("the password of your host account"))?;
+                self.check_host_password_again(
+                    &actor.user,
+                    password,
+                    client_addr,
+                    transport,
+                    Some(session),
+                )
+                .await?;
+                "host_password"
+            }
+            FreshWay::Provider(_) => {
+                return Err(Error::new(
+                    ErrorCode::AuthForbidden,
+                    "This account proves who it is at its provider, not by a password here.",
+                ));
+            }
+            FreshWay::Cannot => return Err(cannot_prove_for_dashboard_words()),
+        };
+        self.record_dashboard_proof(actor.user.id, &actor.user.name, session, self.now(), by)
+            .await
+    }
+
+    /// Sends the person to sign in again at their provider, to prove who
+    /// they are for the dashboard's reads of an administrator, in the
+    /// session `session` they are in. The session is the one that goes on:
+    /// the answer is recorded on it by
+    /// [`Auth::prove_dashboard_after_reauthentication`].
+    pub async fn begin_dashboard_reauthentication(
+        &self,
+        user: &User,
+        session: SessionId,
+        return_to: &str,
+        client_addr: IpAddr,
+    ) -> Result<crate::accounts::ProviderStart> {
+        self.begin_reauthentication(
+            user,
+            format!("{DASHBOARD_PREFIX}{session}"),
+            return_to,
+            client_addr,
+        )
+        .await
+    }
+
+    /// The end of that sign-in again: records the proof on the session the
+    /// person started it in, if the provider says they signed in just now,
+    /// as the account that asked. Nothing is made: not a session, not a
+    /// token.
+    pub(crate) async fn prove_dashboard_after_reauthentication(
+        &self,
+        provider: &crate::provider::External,
+        identity: &crate::provider::ExternalIdentity,
+        reauth: &crate::flow::Reauthentication,
+        signed_in: Option<User>,
+        browser_session: Option<SessionId>,
+    ) -> Result<()> {
+        let refused = |why: &str| Error::new(ErrorCode::AuthForbidden, why.to_owned());
+        let (user, signed_in_at) = self
+            .checked_reauthentication(provider, identity, reauth, signed_in, "the dashboard")
+            .await?;
+        let session: SessionId = reauth
+            .device
+            .strip_prefix(DASHBOARD_PREFIX)
+            .and_then(|id| id.parse().ok())
+            .ok_or_else(|| refused("This sign-in again was not for the dashboard."))?;
+        // The browser that comes back is in the session the proof is for. A
+        // provider's answer posted from another site carries no session
+        // cookie (SAML): the waiting sign-in, which only this browser's
+        // cookie selects, then stands for it.
+        if browser_session.is_some_and(|s| s != session) {
+            return Err(refused(
+                "This sign-in again was started in another session. Nothing was proved.",
+            ));
+        }
+        self.record_dashboard_proof(
+            user.id,
+            &user.name,
+            session,
+            signed_in_at.unwrap_or_else(|| self.now()),
+            "provider",
+        )
+        .await
+    }
+
+    /// Writes the proof on the session, if the session is the user's, and
+    /// records the event.
+    async fn record_dashboard_proof(
+        &self,
+        user: UserId,
+        name: &str,
+        session: SessionId,
+        at: Millis,
+        by: &str,
+    ) -> Result<()> {
+        let live = self
+            .inner
+            .store
+            .prove_session(session, user, at)
+            .await
+            .map_err(crate::db)?;
+        if !live {
+            return Err(Error::new(
+                ErrorCode::AuthForbidden,
+                "The session this sign-in was for is over. Open the dashboard again.",
+            ));
+        }
+        let mut event = Event::new("dashboard.fresh_sign_in", self.now()).actor(user, None);
+        event.detail = serde_json::json!({ "user": name, "by": by });
+        self.record(event);
+        Ok(())
     }
 
     /// Whether the actor's user signed in again at the provider for this

@@ -5,7 +5,7 @@
 
 use super::access::AccessRule;
 use super::hub_socket::AttachedAs;
-use super::{Method, Route, Timestamp};
+use super::{Method, Route, ServerRole, Timestamp};
 use crate::id::SpaceName;
 use crate::project::Visibility;
 use crate::schedule::Missed;
@@ -141,6 +141,65 @@ pub enum ReviewChange {
         #[serde(default)]
         on_failure: Vec<String>,
     },
+    /// An account created (`POST /users`): its name, its email address if it
+    /// has one, and its role. The one-time password is shown once, on the
+    /// Hub's page after the review is agreed to. Strong. The only change of
+    /// its review, which names no space.
+    UserCreate {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        email: Option<String>,
+        role: ServerRole,
+    },
+    /// An account's role changed (`PATCH /users/{name}`). Strong. The only
+    /// change of its review, which names no space.
+    UserRole { name: String, role: ServerRole },
+    /// An account disabled, which ends its sessions (`PATCH /users/{name}`
+    /// with `disabled`). Strong. The only change of its review.
+    UserDisable { name: String },
+    /// An account enabled. Strong. The only change of its review.
+    UserEnable { name: String },
+    /// An account's password replaced by a one-time password, shown once on
+    /// the Hub's page; its sessions and tokens end (`PATCH /users/{name}`
+    /// with `reset_password`). Strong. The only change of its review.
+    UserResetPassword { name: String },
+    /// A group created, with members (`POST /groups`). Strong. The only
+    /// change of its review.
+    GroupCreate {
+        name: String,
+        #[serde(default)]
+        members: Vec<String>,
+    },
+    /// Users added to and taken off a group (`PUT /groups/{name}` with the
+    /// members as they come to be). Strong. The only change of its review.
+    GroupMembers {
+        name: String,
+        #[serde(default)]
+        add: Vec<String>,
+        #[serde(default)]
+        remove: Vec<String>,
+    },
+    /// A group deleted, with its memberships and the access rules that name
+    /// it (`DELETE /groups/{name}`). Strong. The only change of its review.
+    GroupDelete { name: String },
+}
+
+impl ReviewChange {
+    /// Whether the change is to an account or a group of the Hub, which a
+    /// review of its own holds, and not to a space (D4a).
+    pub fn is_administration(&self) -> bool {
+        matches!(
+            self,
+            Self::UserCreate { .. }
+                | Self::UserRole { .. }
+                | Self::UserDisable { .. }
+                | Self::UserEnable { .. }
+                | Self::UserResetPassword { .. }
+                | Self::GroupCreate { .. }
+                | Self::GroupMembers { .. }
+                | Self::GroupDelete { .. }
+        )
+    }
 }
 
 /// How much a review asks of the person (`dashboard.md`, §5).
@@ -249,6 +308,39 @@ impl std::fmt::Debug for ReviewChange {
                 .field("on_success", on_success)
                 .field("on_failure", on_failure)
                 .finish(),
+            Self::UserCreate { name, email, role } => f
+                .debug_struct("UserCreate")
+                .field("name", name)
+                .field("email", email)
+                .field("role", role)
+                .finish(),
+            Self::UserRole { name, role } => f
+                .debug_struct("UserRole")
+                .field("name", name)
+                .field("role", role)
+                .finish(),
+            Self::UserDisable { name } => {
+                f.debug_struct("UserDisable").field("name", name).finish()
+            }
+            Self::UserEnable { name } => f.debug_struct("UserEnable").field("name", name).finish(),
+            Self::UserResetPassword { name } => f
+                .debug_struct("UserResetPassword")
+                .field("name", name)
+                .finish(),
+            Self::GroupCreate { name, members } => f
+                .debug_struct("GroupCreate")
+                .field("name", name)
+                .field("members", members)
+                .finish(),
+            Self::GroupMembers { name, add, remove } => f
+                .debug_struct("GroupMembers")
+                .field("name", name)
+                .field("add", add)
+                .field("remove", remove)
+                .finish(),
+            Self::GroupDelete { name } => {
+                f.debug_struct("GroupDelete").field("name", name).finish()
+            }
         }
     }
 }
@@ -257,8 +349,11 @@ impl std::fmt::Debug for ReviewChange {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrepareReview {
-    /// The space every change is to.
-    pub space: SpaceName,
+    /// The space every change is to. Absent for a review of an account or a
+    /// group of the Hub (D4a), which holds one such change and names no
+    /// space; a review of a space names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<SpaceName>,
     /// One to [`MAX_CHANGES`] changes, made in this order.
     pub changes: Vec<ReviewChange>,
     /// Where the browser goes back to: a path of the dashboard's own
@@ -291,11 +386,32 @@ pub enum ReviewState {
     Expired,
 }
 
+/// What kind of thing a review of administration is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectKind {
+    User,
+    Group,
+}
+
+/// The account or group a review of administration is of, by kind and name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewObject {
+    pub kind: ObjectKind,
+    pub name: String,
+}
+
 /// A review, as the dashboard reads it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Review {
     pub id: String,
-    pub space: SpaceName,
+    /// The space the review is of; absent for a review of an account or a
+    /// group, which has `object`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<SpaceName>,
+    /// The account or group a review of one is of (D4a).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<ReviewObject>,
     pub state: ReviewState,
     pub created_at: Timestamp,
     pub expires_at: Timestamp,
@@ -443,6 +559,84 @@ mod tests {
         );
         let odd = serde_json::json!({ "kind": "mail_set", "variant": "a" });
         assert!(serde_json::from_value::<ReviewChange>(odd).is_err());
+    }
+
+    #[test]
+    fn a_change_of_an_account_or_a_group_has_the_shape_of_its_route() {
+        let create = serde_json::json!({
+            "kind": "user_create", "name": "dana", "email": "dana@example.com", "role": "publisher"
+        });
+        let read = serde_json::from_value::<ReviewChange>(create.clone()).unwrap();
+        assert_eq!(
+            read,
+            ReviewChange::UserCreate {
+                name: "dana".to_owned(),
+                email: Some("dana@example.com".to_owned()),
+                role: ServerRole::Publisher,
+            }
+        );
+        assert_eq!(serde_json::to_value(&read).unwrap(), create);
+        assert!(read.is_administration());
+        // A password cannot be chosen by the administrator.
+        let odd = serde_json::json!({ "kind": "user_create", "name": "d", "role": "viewer",
+                                      "password": "x" });
+        assert!(serde_json::from_value::<ReviewChange>(odd).is_err());
+        for kind in [
+            "user_disable",
+            "user_enable",
+            "user_reset_password",
+            "group_delete",
+        ] {
+            let body = serde_json::json!({ "kind": kind, "name": "dana" });
+            let read = serde_json::from_value::<ReviewChange>(body.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&read).unwrap(), body);
+            assert!(read.is_administration());
+            let odd = serde_json::json!({ "kind": kind, "name": "dana", "x": 1 });
+            assert!(serde_json::from_value::<ReviewChange>(odd).is_err());
+        }
+        let role = serde_json::json!({ "kind": "user_role", "name": "dana", "role": "admin" });
+        let read = serde_json::from_value::<ReviewChange>(role.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), role);
+        let members = serde_json::json!({
+            "kind": "group_members", "name": "staff", "add": ["a"], "remove": ["b"]
+        });
+        let read = serde_json::from_value::<ReviewChange>(members.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), members);
+        let none = serde_json::from_value::<ReviewChange>(
+            serde_json::json!({ "kind": "group_members", "name": "staff" }),
+        )
+        .unwrap();
+        assert_eq!(
+            none,
+            ReviewChange::GroupMembers {
+                name: "staff".to_owned(),
+                add: Vec::new(),
+                remove: Vec::new()
+            }
+        );
+        let group = serde_json::json!({ "kind": "group_create", "name": "staff" });
+        assert_eq!(
+            serde_json::from_value::<ReviewChange>(group).unwrap(),
+            ReviewChange::GroupCreate {
+                name: "staff".to_owned(),
+                members: Vec::new()
+            }
+        );
+        assert!(!ReviewChange::ScheduleClear {}.is_administration());
+        // The space is optional in a review's body, and absent from the
+        // answer of one that has none.
+        let body: PrepareReview = serde_json::from_value(serde_json::json!({
+            "changes": [{ "kind": "group_delete", "name": "staff" }], "return_to": "/"
+        }))
+        .unwrap();
+        assert_eq!(body.space, None);
+        assert!(
+            !serde_json::to_value(&body)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("space")
+        );
     }
 
     #[test]

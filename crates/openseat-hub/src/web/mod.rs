@@ -53,6 +53,10 @@ pub fn routes() -> Router<Arc<App>> {
         .route(SIGNOUT_PATH, post(signin::sign_out))
         .route(AUTHORIZE_PATH, get(authorize::authorize))
         .route(dashboard::DASHBOARD_PATH, get(dashboard::authorize))
+        .route(
+            dashboard::FRESH_PATH,
+            get(dashboard::fresh).post(dashboard::fresh_submit),
+        )
         .route(review::REVIEW_ROUTE, get(review::show).post(review::decide))
         .route(review::PROVE_ROUTE, axum::routing::post(review::prove))
         .route(
