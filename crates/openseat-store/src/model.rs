@@ -1262,6 +1262,12 @@ pub const OUTBOX_PER_SPACE: i64 = 500;
 pub struct EndWrites {
     /// The list whose outbox rows are written, unless `retry` is stored.
     pub mail: Option<MailKind>,
+    /// Asks for a notification row too (webhooks, C14): written unless
+    /// `retry` is stored, when the space has a notification that is not
+    /// suspended and that wants this end. The run's end must be one that
+    /// mail would be sent about; the caller decides that, as it does for
+    /// `mail`.
+    pub notify: Option<NotifyFacts>,
     /// A run that tries this one again, inserted in the same transaction.
     /// When it cannot be stored, the rows of `mail` are written instead.
     pub retry: Option<Run>,
@@ -1276,6 +1282,9 @@ pub struct EndedRun {
     /// Outbox rows not written because the space had
     /// [`OUTBOX_PER_SPACE`] waiting.
     pub unwritten: usize,
+    /// The notification rows that were dropped to make room for this end's
+    /// row (C29), each with the space it was of and the cap.
+    pub notify_dropped: Vec<(SpaceId, NotifyCap)>,
 }
 
 /// One row of the outbox: one entry of a list, for one run; or, of the
@@ -2309,6 +2318,32 @@ pub struct DeletedCredentials {
     pub hooks: Vec<SpaceHook>,
 }
 
+/// What the update that ends a deployment wrote besides its row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeploymentEnd {
+    /// The deployment as stored.
+    pub deployment: Deployment,
+    /// The notification rows that were dropped to make room for this end's
+    /// row (C29), each with the space it was of and the cap.
+    pub notify_dropped: Vec<(SpaceId, NotifyCap)>,
+}
+
+/// What the store cannot know and a notification's body needs (C13): who
+/// the Hub is, and the space's name and address as the Hub made them. The
+/// caller of the update that records an end gives it, together with the
+/// caps; the store makes the body from the end it records, in the same
+/// transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotifyFacts {
+    /// `server.hub_host`.
+    pub hub: String,
+    pub space_name: String,
+    /// The address the Hub made from the space's name, never an alias or a
+    /// custom domain, as in mail.
+    pub space_url: String,
+    pub caps: NotifyCaps,
+}
+
 /// A space's notification (webhooks, C12): the address and the signing
 /// secret sealed, each bound to this row and its column.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2345,8 +2380,30 @@ pub struct SpaceNotify {
     pub given_up: i64,
     pub dropped: i64,
     /// The clock hour for which `notify.failed` or `notify.dropped` was
-    /// last recorded; the sender's.
+    /// last recorded, and in its low bits which of the two were (see
+    /// [`NotifyTold`]); written by `tell_notify` only.
     pub told_hour: Millis,
+}
+
+/// The events that are recorded once per space and clock hour (§4, §7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyTold {
+    /// `notify.failed`: rows given up.
+    Failed,
+    /// `notify.dropped`: rows dropped to make room.
+    Dropped,
+}
+
+impl NotifyTold {
+    /// The bit of `space_notify.told_hour` that says the event was recorded
+    /// in the hour. A clock hour is a multiple of 3,600,000, which is a
+    /// multiple of 128, so the low seven bits of the column are free.
+    pub const fn flag(self) -> i64 {
+        match self {
+            NotifyTold::Failed => 1,
+            NotifyTold::Dropped => 2,
+        }
+    }
 }
 
 /// What `put_notify` writes beside the settings of the row it stores.

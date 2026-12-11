@@ -2,16 +2,19 @@
 
 use super::environments::LOCK_ENVIRONMENT;
 use super::spaces::LOCK_SPACE;
-use super::tx::End;
+use super::tx::{End, Tx, TxResult};
 use super::{
     PgStore, corrupt, get, json, parsed, parsed_opt, repeated_insert, sql, unmatched, word,
 };
 use crate::model::{
-    Bundle, Change, ChangeKind, ChangeState, Deployment, DeploymentState, Millis, Version,
+    Bundle, Change, ChangeKind, ChangeState, Deployment, DeploymentEnd, DeploymentState, Millis,
+    NotifyFacts, Version,
 };
+use crate::notify_body::{deployment_ended, text, wants_deployment};
 use crate::repo::{DeploymentRepo, StoreError, StoreResult};
 use openseat_types::Fault;
 use openseat_types::api::deployments::DeploymentTrigger;
+use openseat_types::api::hooks::{NotifyCap, NotifyEvent};
 use openseat_types::id::{BundleId, ChangeId, DeploymentId, SpaceId, VersionId};
 use sqlx::postgres::PgRow;
 
@@ -126,6 +129,159 @@ fn busy_from(row: &PgRow) -> StoreResult<bool> {
 
 fn text_from(row: &PgRow) -> StoreResult<String> {
     get(row, 0)
+}
+
+/// The proof of a deployment that succeeded (C149, C150): in the caller's
+/// transaction, which has written the end and holds the environment's lock.
+async fn prove_in(
+    tx: &mut Tx<'_>,
+    deployment: &Deployment,
+    proves: &crate::model::Proves<'_>,
+) -> TxResult<()> {
+    if deployment.state == DeploymentState::Succeeded {
+        let environment = proves.environment.to_string();
+        let claim: Option<(Option<String>, Option<String>)> = tx
+            .optional(
+                sql("SELECT tree, proved_tree FROM environment_claims
+                     WHERE environment_id = $1 FOR UPDATE")
+                .bind(environment.clone()),
+                |row| Ok((get(row, "tree")?, get(row, "proved_tree")?)),
+            )
+            .await?;
+        // A proof never goes back: a deployment that ends after a
+        // newer tree was proved writes its end alone (C150(1)).
+        if let Some((current, proved)) = claim
+            && proves.proves_now(current.as_deref(), proved.as_deref())
+        {
+            tx.execute(
+                sql("UPDATE environment_claims SET proved_tree = $2
+                     WHERE environment_id = $1")
+                .bind(environment.clone())
+                .bind(proves.tree),
+            )
+            .await?;
+            if let Some(before) = proved {
+                // The tree that stops being the proved one counts
+                // its grace from now, not from the rebuild that
+                // made it old (C150(3)).
+                if current.as_deref() != Some(before.as_str()) {
+                    tx.execute(
+                        sql("INSERT INTO old_trees (name, environment_id, became_old_at)
+                             VALUES ($1, $2, $3)
+                             ON CONFLICT (name) DO UPDATE
+                             SET became_old_at = EXCLUDED.became_old_at")
+                        .bind(before)
+                        .bind(environment.clone())
+                        .bind(deployment.updated_at),
+                    )
+                    .await?;
+                }
+                // The other spaces that use the environment follow
+                // the new tree; a space with a deployment under
+                // way is not raised, its candidate was numbered
+                // with the old minimum (C150(5)).
+                tx.execute(
+                    sql("UPDATE space_placement
+                         SET wanted = wanted + 1, revision = revision + 1
+                         WHERE space_id <> $2
+                           AND space_id IN (SELECT space_id FROM versions
+                                            WHERE environment_id = $1)
+                           AND NOT EXISTS (SELECT 1 FROM deployments d
+                                           WHERE d.space_id = space_placement.space_id
+                                             AND d.state NOT IN
+                                                 ('succeeded', 'failed', 'cancelled'))")
+                    .bind(environment.clone())
+                    .bind(deployment.space_id.to_string()),
+                )
+                .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The notification of a deployment's end (C14): written, in the
+/// transaction of the end, for a deployment that succeeded or failed and
+/// that the space's notification wants. The caps are counted without a
+/// lock of the space, as the mail outbox's are (webhooks, §10).
+async fn notify_in(
+    tx: &mut Tx<'_>,
+    stored: &Deployment,
+    facts: &NotifyFacts,
+) -> TxResult<Vec<(SpaceId, NotifyCap)>> {
+    if !matches!(
+        stored.state,
+        DeploymentState::Succeeded | DeploymentState::Failed
+    ) {
+        return Ok(Vec::new());
+    }
+    // The number of the version the deployment made, kept with the body.
+    let version: Option<i64> = match stored.version_id {
+        Some(version) => {
+            tx.optional(
+                sql("SELECT number FROM versions WHERE id = $1").bind(version.to_string()),
+                |row| get::<i64, _>(row, "number"),
+            )
+            .await?
+        }
+        None => None,
+    };
+    let enqueued = super::notify::enqueue_made_in(
+        tx,
+        stored.space_id,
+        NotifyEvent::DeploymentEnded.as_str(),
+        stored.finished_at.unwrap_or(stored.updated_at),
+        &facts.caps,
+        |notify, delivery| {
+            wants_deployment(notify.on, stored.state)
+                .then(|| text(&deployment_ended(delivery, facts, stored, version)))
+        },
+    )
+    .await?;
+    Ok(enqueued.dropped)
+}
+
+/// The compare-and-set of a deployment's end: the row as stored, or the
+/// refusal that says why it was not written.
+async fn end_row(
+    tx: &mut Tx<'_>,
+    deployment: &Deployment,
+    expected: DeploymentState,
+) -> TxResult<Deployment> {
+    let written = tx
+        .optional(
+            sql(
+                "UPDATE deployments SET updated_at = $1, revision = revision + 1,
+                    state = $2, error_code = $3, fault = $4, version_id = $5,
+                    finished_at = $6, bundle_id = $7
+                 WHERE id = $8 AND revision = $9 AND state = $10
+                 RETURNING *",
+            )
+            .bind(deployment.updated_at)
+            .bind(deployment.state.as_str())
+            .bind(deployment.error_code.map(|c| c.as_str()))
+            .bind(deployment.fault.map(fault_text))
+            .bind(deployment.version_id.map(|v| v.to_string()))
+            .bind(deployment.finished_at)
+            .bind(deployment.bundle_id.map(|b| b.to_string()))
+            .bind(deployment.id.to_string())
+            .bind(deployment.revision)
+            .bind(expected.as_str()),
+            deployment_from,
+        )
+        .await?;
+    match written {
+        Some(written) => Ok(written),
+        None => {
+            let stored = tx
+                .optional(
+                    sql(DEPLOYMENT).bind(deployment.id.to_string()),
+                    deployment_from,
+                )
+                .await?;
+            Err(unmatched(stored).into())
+        }
+    }
 }
 
 impl DeploymentRepo for PgStore {
@@ -425,66 +581,46 @@ impl DeploymentRepo for PgStore {
                     .await?;
                 return Err(unmatched(stored).into());
             };
-            if deployment.state == DeploymentState::Succeeded {
-                let environment = proves.environment.to_string();
-                let claim: Option<(Option<String>, Option<String>)> = tx
-                    .optional(
-                        sql("SELECT tree, proved_tree FROM environment_claims
-                             WHERE environment_id = $1 FOR UPDATE")
-                        .bind(environment.clone()),
-                        |row| Ok((get(row, "tree")?, get(row, "proved_tree")?)),
-                    )
-                    .await?;
-                // A proof never goes back: a deployment that ends after a
-                // newer tree was proved writes its end alone (C150(1)).
-                if let Some((current, proved)) = claim
-                    && proves.proves_now(current.as_deref(), proved.as_deref())
-                {
-                    tx.execute(
-                        sql("UPDATE environment_claims SET proved_tree = $2
-                             WHERE environment_id = $1")
-                        .bind(environment.clone())
-                        .bind(proves.tree),
-                    )
-                    .await?;
-                    if let Some(before) = proved {
-                        // The tree that stops being the proved one counts
-                        // its grace from now, not from the rebuild that
-                        // made it old (C150(3)).
-                        if current.as_deref() != Some(before.as_str()) {
-                            tx.execute(
-                                sql("INSERT INTO old_trees (name, environment_id, became_old_at)
-                                     VALUES ($1, $2, $3)
-                                     ON CONFLICT (name) DO UPDATE
-                                     SET became_old_at = EXCLUDED.became_old_at")
-                                .bind(before)
-                                .bind(environment.clone())
-                                .bind(deployment.updated_at),
-                            )
-                            .await?;
-                        }
-                        // The other spaces that use the environment follow
-                        // the new tree; a space with a deployment under
-                        // way is not raised, its candidate was numbered
-                        // with the old minimum (C150(5)).
-                        tx.execute(
-                            sql("UPDATE space_placement
-                                 SET wanted = wanted + 1, revision = revision + 1
-                                 WHERE space_id <> $2
-                                   AND space_id IN (SELECT space_id FROM versions
-                                                    WHERE environment_id = $1)
-                                   AND NOT EXISTS (SELECT 1 FROM deployments d
-                                                   WHERE d.space_id = space_placement.space_id
-                                                     AND d.state NOT IN
-                                                         ('succeeded', 'failed', 'cancelled'))")
-                            .bind(environment.clone())
-                            .bind(deployment.space_id.to_string()),
-                        )
-                        .await?;
-                    }
-                }
-            }
+            prove_in(tx, deployment, proves).await?;
             Ok(End::Commit(written))
+        })
+    }
+
+    async fn end_deployment(
+        &self,
+        deployment: &Deployment,
+        expected: DeploymentState,
+        notify: &NotifyFacts,
+    ) -> StoreResult<DeploymentEnd> {
+        with_retry!(self, "end_deployment", |tx| {
+            let end = end_row(tx, deployment, expected).await?;
+            let notify_dropped = notify_in(tx, &end, notify).await?;
+            Ok(End::Commit(DeploymentEnd {
+                deployment: end,
+                notify_dropped,
+            }))
+        })
+    }
+
+    async fn end_deployment_proving(
+        &self,
+        deployment: &Deployment,
+        expected: DeploymentState,
+        proves: &crate::model::Proves<'_>,
+        notify: &NotifyFacts,
+    ) -> StoreResult<DeploymentEnd> {
+        with_retry!(self, "end_deployment_proving", |tx| {
+            // The environment's lock first, as `update_deployment_proving`
+            // takes it.
+            tx.guard_row(sql(LOCK_ENVIRONMENT).bind(proves.environment.to_string()))
+                .await?;
+            let end = end_row(tx, deployment, expected).await?;
+            prove_in(tx, deployment, proves).await?;
+            let notify_dropped = notify_in(tx, &end, notify).await?;
+            Ok(End::Commit(DeploymentEnd {
+                deployment: end,
+                notify_dropped,
+            }))
         })
     }
 

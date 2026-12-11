@@ -1787,6 +1787,7 @@ impl<S: Store + 'static> Deployer<S> {
                 None
             },
             retry,
+            notify: None,
         };
         // Built before the write so the stored event and the one handed
         // to the sink are the same event (C133(3)).
@@ -1875,6 +1876,7 @@ impl<S: Store + 'static> Deployer<S> {
         let writes = EndWrites {
             mail: None,
             retry: None,
+            notify: None,
         };
         let ended = match self
             .inner
@@ -4424,6 +4426,7 @@ impl<S: Store + 'static> Deployer<S> {
                     None
                 },
                 retry: will_retry(&last, &ending, retries).then(|| self.retry_of(&last)),
+                notify: None,
             };
             // A run that is going is ended by the member its row names
             // and by no other (C83). A run that waits has no holder.
@@ -4569,6 +4572,7 @@ impl<S: Store + 'static> Deployer<S> {
             run: stored,
             retry,
             unwritten: 0,
+            notify_dropped: Vec::new(),
         }
     }
 

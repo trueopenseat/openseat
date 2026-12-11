@@ -4,10 +4,12 @@ use super::{
     SqliteStore, execute, fetch_list, fetch_opt, get, map_error, parsed, parsed_opt, word,
 };
 use crate::model::{
-    DueNotify, Millis, NotifyCaps, NotifyEnqueued, NotifyRow, NotifySealed, NotifyWait, SpaceNotify,
+    DueNotify, Millis, NotifyCaps, NotifyEnqueued, NotifyFacts, NotifyRow, NotifySealed,
+    NotifyTold, NotifyWait, SpaceNotify,
 };
+use crate::notify_body::{test, text};
 use crate::repo::{NotifyRepo, StoreError, StoreResult};
-use openseat_types::api::hooks::{NotifyCap, NotifyOn, NotifySuspended};
+use openseat_types::api::hooks::{NotifyCap, NotifyEvent, NotifyOn, NotifySuspended};
 use openseat_types::id::{DeliveryId, SpaceId};
 use sqlx::sqlite::SqliteRow;
 
@@ -58,6 +60,9 @@ fn outbox_from(row: &SqliteRow) -> StoreResult<NotifyRow> {
 
 const NOTIFY: &str = "SELECT * FROM space_notify WHERE space_id = ?";
 
+/// A clock hour, in milliseconds.
+const HOUR: Millis = 3_600_000;
+
 /// Drops the oldest waiting row of `space` and counts it on the space's
 /// notification. Returns whether there was one.
 async fn drop_oldest(tx: &mut sqlx::SqliteConnection, space: &str) -> StoreResult<bool> {
@@ -99,8 +104,7 @@ async fn fullest(
 }
 
 /// Writes an outbox row for `space` in the caller's transaction, making
-/// room by the caps of C29 (`enqueue_notify`; a run's end writes its row
-/// through this, in its own transaction, in W4).
+/// room by the caps of C29 (`enqueue_notify`).
 pub(super) async fn enqueue_in(
     tx: &mut sqlx::SqliteConnection,
     space: SpaceId,
@@ -108,6 +112,22 @@ pub(super) async fn enqueue_in(
     payload: &str,
     now: Millis,
     caps: &NotifyCaps,
+) -> StoreResult<NotifyEnqueued> {
+    enqueue_made_in(tx, space, event, now, caps, |_, _| Some(payload.to_owned())).await
+}
+
+/// As [`enqueue_in`], for a row whose body is made from the notification
+/// and the row's own id (the delivery id is in the body): `make` answers
+/// `None` when the notification does not want this end, and then nothing
+/// is written and nothing dropped. A run's or a deployment's end writes
+/// its row through this, in the transaction of the end (C14).
+pub(super) async fn enqueue_made_in(
+    tx: &mut sqlx::SqliteConnection,
+    space: SpaceId,
+    event: &str,
+    now: Millis,
+    caps: &NotifyCaps,
+    make: impl FnOnce(&SpaceNotify, DeliveryId) -> Option<String>,
 ) -> StoreResult<NotifyEnqueued> {
     let id = space.to_string();
     let Some(notify) = fetch_opt(sqlx::query(NOTIFY).bind(&id), &mut *tx, notify_from).await?
@@ -117,6 +137,10 @@ pub(super) async fn enqueue_in(
     if notify.suspended.is_some() {
         return Ok(NotifyEnqueued::default());
     }
+    let delivery = DeliveryId::new();
+    let Some(payload) = make(&notify, delivery) else {
+        return Ok(NotifyEnqueued::default());
+    };
     let mut dropped = Vec::new();
     // The space's own cap, or the dead space's.
     let (own, cause) = if notify.dead {
@@ -173,11 +197,11 @@ pub(super) async fn enqueue_in(
             "INSERT INTO notify_outbox (id, created_at, space_id, event, payload, attempts)
              VALUES (?, ?, ?, ?, ?, 0)",
         )
-        .bind(DeliveryId::new().to_string())
+        .bind(delivery.to_string())
         .bind(now)
         .bind(&id)
         .bind(event)
-        .bind(payload),
+        .bind(&payload),
         &mut *tx,
     )
     .await?;
@@ -356,6 +380,54 @@ impl NotifyRepo for SqliteStore {
         let enqueued = enqueue_in(&mut tx, space, event, payload, now, caps).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(enqueued)
+    }
+
+    async fn enqueue_notify_test(
+        &self,
+        space: SpaceId,
+        facts: &NotifyFacts,
+        now: Millis,
+    ) -> StoreResult<NotifyEnqueued> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let enqueued = enqueue_made_in(
+            &mut tx,
+            space,
+            NotifyEvent::Test.as_str(),
+            now,
+            &facts.caps,
+            |_, delivery| Some(text(&test(delivery, facts, space, now))),
+        )
+        .await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(enqueued)
+    }
+
+    async fn tell_notify(
+        &self,
+        space: SpaceId,
+        told: NotifyTold,
+        now: Millis,
+    ) -> StoreResult<bool> {
+        // The clock hour of `now`, a multiple of 128, and the event's bit
+        // in the seven bits below it: told when the column does not hold
+        // this hour with this bit already.
+        let hour = now - now.rem_euclid(HOUR);
+        let changed = execute(
+            sqlx::query(
+                "UPDATE space_notify
+                 SET told_hour = CASE WHEN told_hour - (told_hour % 128) = ?1
+                                      THEN told_hour + ?2 ELSE ?1 + ?2 END
+                 WHERE space_id = ?3
+                   AND NOT (told_hour - (told_hour % 128) = ?1
+                            AND (told_hour % 128) / ?2 % 2 = 1)",
+            )
+            .bind(hour)
+            .bind(told.flag())
+            .bind(space.to_string()),
+            &self.writer,
+        )
+        .await?;
+        Ok(changed > 0)
     }
 
     async fn notify_rows(&self, space: SpaceId) -> StoreResult<Vec<NotifyRow>> {

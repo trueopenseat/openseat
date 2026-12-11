@@ -29,6 +29,16 @@ use openseat_types::id::{
 use openseat_types::settings::Concurrency;
 
 /// Drops an answer the test does not look at.
+/// What a notification's body is made with.
+fn notify_facts() -> openseat_store::model::NotifyFacts {
+    openseat_store::model::NotifyFacts {
+        hub: "hub.example.com".to_owned(),
+        space_name: "report".to_owned(),
+        space_url: "https://report.apps.example.com/".to_owned(),
+        caps: NotifyCaps::STANDARD,
+    }
+}
+
 fn ignore<T>(_: T) {}
 
 const NOW: i64 = 1_800_000_000_000;
@@ -195,6 +205,37 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
                     .await
                     .unwrap(),
             );
+        }
+        "end_deployment" | "end_deployment_proving" => {
+            store.record(false);
+            let d = fx::deployment(&files, owner);
+            store.lock_space(&d).await.unwrap();
+            store
+                .put_notify(&notify::notify_of(&sp, owner), 0, NotifyWait::Keep)
+                .await
+                .unwrap();
+            store.record(true);
+            let mut done = d.clone();
+            done.state = openseat_store::model::DeploymentState::Failed;
+            let facts = notify_facts();
+            if method == "end_deployment" {
+                ignore(store.end_deployment(&done, d.state, &facts).await.unwrap());
+            } else {
+                ignore(
+                    store
+                        .end_deployment_proving(
+                            &done,
+                            d.state,
+                            &openseat_store::model::Proves {
+                                environment: openseat_types::id::EnvironmentId::new(),
+                                tree: "t.1",
+                            },
+                            &facts,
+                        )
+                        .await
+                        .unwrap(),
+                );
+            }
         }
         "insert_change" => store
             .insert_change(&fx::change(&sp, owner, ChangeKind::Settings))
@@ -435,6 +476,34 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
                 .await
                 .unwrap(),
         ),
+        "enqueue_notify_test" => {
+            store.record(false);
+            store
+                .put_notify(&notify::notify_of(&sp, owner), 0, NotifyWait::Keep)
+                .await
+                .unwrap();
+            store.record(true);
+            ignore(
+                store
+                    .enqueue_notify_test(sp.id, &notify_facts(), NOW)
+                    .await
+                    .unwrap(),
+            );
+        }
+        "tell_notify" => {
+            store.record(false);
+            store
+                .put_notify(&notify::notify_of(&sp, owner), 0, NotifyWait::Keep)
+                .await
+                .unwrap();
+            store.record(true);
+            ignore(
+                store
+                    .tell_notify(sp.id, openseat_store::model::NotifyTold::Failed, NOW)
+                    .await
+                    .unwrap(),
+            );
+        }
         "clear_notify"
         | "enqueue_notify"
         | "notify_delivered"

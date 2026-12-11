@@ -4,14 +4,19 @@ use super::spaces::LOCK_SPACE;
 use super::tx::{End, Tx, TxResult};
 use super::{PgStore, corrupt, get, parsed, parsed_opt, sql, word};
 use crate::model::{
-    DueNotify, Millis, NotifyCaps, NotifyEnqueued, NotifyRow, NotifySealed, NotifyWait, SpaceNotify,
+    DueNotify, Millis, NotifyCaps, NotifyEnqueued, NotifyFacts, NotifyRow, NotifySealed,
+    NotifyTold, NotifyWait, SpaceNotify,
 };
+use crate::notify_body::{test, text};
 use crate::repo::{NotifyRepo, StoreError, StoreResult};
-use openseat_types::api::hooks::{NotifyCap, NotifyOn, NotifySuspended};
+use openseat_types::api::hooks::{NotifyCap, NotifyEvent, NotifyOn, NotifySuspended};
 use openseat_types::id::{DeliveryId, SpaceId};
 use sqlx::postgres::PgRow;
 
 const NOTIFY: &str = "SELECT * FROM space_notify WHERE space_id = $1";
+
+/// A clock hour, in milliseconds.
+const HOUR: Millis = 3_600_000;
 
 fn notify_from(row: &PgRow) -> StoreResult<SpaceNotify> {
     let suspended: Option<String> = get(row, "suspended")?;
@@ -104,6 +109,22 @@ async fn enqueue_in(
     now: Millis,
     caps: &NotifyCaps,
 ) -> TxResult<NotifyEnqueued> {
+    enqueue_made_in(tx, space, event, now, caps, |_, _| Some(payload.to_owned())).await
+}
+
+/// As [`enqueue_in`], for a row whose body is made from the notification
+/// and the row's own id (the delivery id is in the body): `make` answers
+/// `None` when the notification does not want this end, and then nothing
+/// is written and nothing dropped. A run's or a deployment's end writes
+/// its row through this, in the transaction of the end (C14).
+pub(super) async fn enqueue_made_in(
+    tx: &mut Tx<'_>,
+    space: SpaceId,
+    event: &str,
+    now: Millis,
+    caps: &NotifyCaps,
+    make: impl FnOnce(&SpaceNotify, DeliveryId) -> Option<String>,
+) -> TxResult<NotifyEnqueued> {
     let id = space.to_string();
     let Some(notify) = tx
         .optional(sql(NOTIFY).bind(id.clone()), notify_from)
@@ -114,6 +135,10 @@ async fn enqueue_in(
     if notify.suspended.is_some() {
         return Ok(NotifyEnqueued::default());
     }
+    let delivery = DeliveryId::new();
+    let Some(payload) = make(&notify, delivery) else {
+        return Ok(NotifyEnqueued::default());
+    };
     let mut dropped = Vec::new();
     let (own, cause) = if notify.dead {
         (caps.dead_space, NotifyCap::DeadSpace)
@@ -165,11 +190,11 @@ async fn enqueue_in(
             "INSERT INTO notify_outbox (id, created_at, space_id, event, payload, attempts)
              VALUES ($1, $2, $3, $4, $5, 0)",
         )
-        .bind(DeliveryId::new().to_string())
+        .bind(delivery.to_string())
         .bind(now)
         .bind(id)
         .bind(event.to_owned())
-        .bind(payload.to_owned()),
+        .bind(payload),
     )
     .await?;
     Ok(NotifyEnqueued {
@@ -332,6 +357,56 @@ impl NotifyRepo for PgStore {
             tx.guard_row(sql(LOCK_SPACE).bind(&id)).await?;
             let enqueued = enqueue_in(tx, space, event, payload, now, caps).await?;
             Ok(End::Commit(enqueued))
+        })
+    }
+
+    async fn enqueue_notify_test(
+        &self,
+        space: SpaceId,
+        facts: &NotifyFacts,
+        now: Millis,
+    ) -> StoreResult<NotifyEnqueued> {
+        let id = space.to_string();
+        with_retry!(self, "enqueue_notify_test", |tx| {
+            tx.guard_row(sql(LOCK_SPACE).bind(&id)).await?;
+            let enqueued = enqueue_made_in(
+                tx,
+                space,
+                NotifyEvent::Test.as_str(),
+                now,
+                &facts.caps,
+                |_, delivery| Some(text(&test(delivery, facts, space, now))),
+            )
+            .await?;
+            Ok(End::Commit(enqueued))
+        })
+    }
+
+    async fn tell_notify(
+        &self,
+        space: SpaceId,
+        told: NotifyTold,
+        now: Millis,
+    ) -> StoreResult<bool> {
+        // The clock hour of `now`, a multiple of 128, and the event's bit
+        // in the seven bits below it: told when the column does not hold
+        // this hour with this bit already.
+        let hour = now - now.rem_euclid(HOUR);
+        with_retry!(self, "tell_notify", |tx| {
+            let changed = tx
+                .execute(
+                    sql("UPDATE space_notify
+                         SET told_hour = CASE WHEN told_hour - (told_hour % 128) = $1
+                                              THEN told_hour + $2 ELSE $1 + $2 END
+                         WHERE space_id = $3
+                           AND NOT (told_hour - (told_hour % 128) = $1
+                                    AND (told_hour % 128) / $2 % 2 = 1)")
+                    .bind(hour)
+                    .bind(told.flag())
+                    .bind(space.to_string()),
+                )
+                .await?;
+            Ok(End::Commit(changed > 0))
         })
     }
 

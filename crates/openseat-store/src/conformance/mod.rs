@@ -217,6 +217,41 @@ where
         &open().await,
     )
     .await;
+    boxed(
+        notify::a_run_s_end_writes_its_notification_row,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::an_end_that_is_not_written_writes_no_row,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::an_end_makes_room_by_dropping_the_oldest_row,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::a_deployment_s_end_writes_its_notification_row,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::a_test_row_is_written_for_a_notification_that_can_be_sent,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::an_event_is_told_once_per_space_kind_and_hour,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::an_event_is_told_once_under_many_callers,
+        &open().await,
+    )
+    .await;
     boxed(crud::environments, &open().await).await;
     boxed(integrations::integrations_and_connections, &open().await).await;
     boxed(integrations::sources_and_removal, &open().await).await;

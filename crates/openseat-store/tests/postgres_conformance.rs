@@ -777,6 +777,7 @@ async fn a_retry_refused_by_any_error_leaves_the_end_and_its_mail() {
             &EndWrites {
                 mail: Some(MailKind::Failure),
                 retry: Some(retry.clone()),
+                notify: None,
             },
         )
         .await
@@ -1706,6 +1707,8 @@ const WRITE_METHODS: &[&str] = &[
     "put_notify",
     "clear_notify",
     "enqueue_notify",
+    "enqueue_notify_test",
+    "tell_notify",
     "notify_delivered",
     "notify_retry",
     "notify_give_up",
@@ -1799,6 +1802,8 @@ const WRITE_METHODS: &[&str] = &[
     "lock_space",
     "update_deployment",
     "update_deployment_proving",
+    "end_deployment",
+    "end_deployment_proving",
     "insert_change",
     "update_change",
     "insert_version",

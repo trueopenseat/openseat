@@ -340,6 +340,13 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("delete_bundle", Kind::R, Guard::None),
     ("lock_space", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     ("update_deployment", Kind::R, Guard::None),
+    // The end of a deployment and its notification row (webhooks, C14).
+    ("end_deployment", Kind::R, Guard::None),
+    (
+        "end_deployment_proving",
+        Kind::O,
+        Guard::First(environments::LOCK_ENVIRONMENT),
+    ),
     (
         "update_deployment_proving",
         Kind::O,
@@ -444,6 +451,13 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("put_notify", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     ("clear_notify", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     ("enqueue_notify", Kind::S, Guard::First(spaces::LOCK_SPACE)),
+    (
+        "enqueue_notify_test",
+        Kind::S,
+        Guard::First(spaces::LOCK_SPACE),
+    ),
+    // One conditional statement on the row.
+    ("tell_notify", Kind::R, Guard::None),
     ("notify_delivered", Kind::N, Guard::None),
     ("notify_retry", Kind::N, Guard::None),
     ("notify_give_up", Kind::N, Guard::None),

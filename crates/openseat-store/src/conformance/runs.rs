@@ -1588,6 +1588,7 @@ pub async fn a_run_is_ended_by_its_holder_only<S: Store>(store: &S) {
     let with_retry = EndWrites {
         mail: Some(MailKind::Failure),
         retry: Some(retry.clone()),
+        notify: None,
     };
     // Another member: nothing is written, neither end nor retry nor mail.
     assert_eq!(
@@ -1647,6 +1648,7 @@ pub async fn a_run_is_ended_by_its_holder_only<S: Store>(store: &S) {
     let mailing = EndWrites {
         mail: Some(MailKind::Failure),
         retry: None,
+        notify: None,
     };
     assert_eq!(
         store

@@ -36,8 +36,9 @@ use crate::model::{
     EnvironmentClaimed, OldTree, Review,
 };
 use crate::model::{
-    DeletedCredentials, DueNotify, HookCounted, HookMade, HookRotation, NotifyCaps, NotifyEnqueued,
-    NotifyRow, NotifySealed, NotifyWait, PollMarked, SpaceHook, SpaceNotify,
+    DeletedCredentials, DeploymentEnd, DueNotify, HookCounted, HookMade, HookRotation, NotifyCaps,
+    NotifyEnqueued, NotifyFacts, NotifyRow, NotifySealed, NotifyTold, NotifyWait, PollMarked,
+    SpaceHook, SpaceNotify,
 };
 #[cfg(feature = "postgres")]
 use crate::postgres::{HubLease, MembersRule, PgMemberHold, PgStore};
@@ -884,6 +885,8 @@ forward! {
         fn interrupted_deployments_of(node: &NodeId) -> StoreResult<Vec<Deployment>>;
         fn update_deployment(deployment: &Deployment, expected: DeploymentState) -> StoreResult<Deployment>;
         fn update_deployment_proving(deployment: &Deployment, expected: DeploymentState, proves: &crate::model::Proves<'_>) -> StoreResult<Deployment>;
+        fn end_deployment(deployment: &Deployment, expected: DeploymentState, notify: &NotifyFacts) -> StoreResult<DeploymentEnd>;
+        fn end_deployment_proving(deployment: &Deployment, expected: DeploymentState, proves: &crate::model::Proves<'_>, notify: &NotifyFacts) -> StoreResult<DeploymentEnd>;
         fn insert_change(change: &Change) -> StoreResult<()>;
         fn change(id: ChangeId) -> StoreResult<Option<Change>>;
         fn list_changes(space: SpaceId, before: Option<ChangeId>, limit: u32) -> StoreResult<Vec<Change>>;
@@ -1080,6 +1083,8 @@ forward! {
         fn put_notify(notify: &SpaceNotify, expected: i64, wait: NotifyWait) -> StoreResult<SpaceNotify>;
         fn clear_notify(space: SpaceId, expected: Option<i64>) -> StoreResult<bool>;
         fn enqueue_notify(space: SpaceId, event: &str, payload: &str, now: Millis, caps: &NotifyCaps) -> StoreResult<NotifyEnqueued>;
+        fn enqueue_notify_test(space: SpaceId, facts: &NotifyFacts, now: Millis) -> StoreResult<NotifyEnqueued>;
+        fn tell_notify(space: SpaceId, told: NotifyTold, now: Millis) -> StoreResult<bool>;
         fn notify_rows(space: SpaceId) -> StoreResult<Vec<NotifyRow>>;
         fn due_notify_spaces(now: Millis, limit: u32) -> StoreResult<Vec<DueNotify>>;
         fn notify_delivered(space: SpaceId, revision: i64, row: DeliveryId, outcome: &str, now: Millis) -> StoreResult<bool>;

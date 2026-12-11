@@ -12,7 +12,6 @@
 //! * Rows that expire are expired at the moment `expires_at`: a row is valid
 //!   at `now` if `expires_at > now`.
 
-use crate::model::EndedDeployment;
 use crate::model::{
     AccessRule, Address, AddressAdded, Approved, Attachment, AttemptPolicy, AuthCode, Bundle,
     Change, ChangeState, Connection, ContentSession, DashboardBinding, DashboardCode,
@@ -40,8 +39,10 @@ use crate::model::{
 use crate::model::{CacheClaim, ClaimEnd, EnvironmentClaim, EnvironmentClaimed, OldTree};
 use crate::model::{
     DeletedCredentials, DueNotify, HookCounted, HookMade, HookRotation, NotifyCaps, NotifyEnqueued,
-    NotifyRow, NotifySealed, NotifyWait, PollMarked, SpaceHook, SpaceNotify,
+    NotifyFacts, NotifyRow, NotifySealed, NotifyTold, NotifyWait, PollMarked, SpaceHook,
+    SpaceNotify,
 };
+use crate::model::{DeploymentEnd, EndedDeployment};
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
@@ -1097,6 +1098,27 @@ pub trait DeploymentRepo: Send + Sync {
         deployment: &Deployment,
         expected: DeploymentState,
     ) -> impl Future<Output = StoreResult<Deployment>> + Send;
+
+    /// [`DeploymentRepo::update_deployment`], and, in the same transaction,
+    /// when the new state is `succeeded` or `failed`: one outbox row for the
+    /// space's notification, if it has one that is not suspended and wants
+    /// this end (webhooks, C14, C15). The body is made from the deployment
+    /// as stored and from `notify`. Answers the rows dropped to make room.
+    fn end_deployment(
+        &self,
+        deployment: &Deployment,
+        expected: DeploymentState,
+        notify: &NotifyFacts,
+    ) -> impl Future<Output = StoreResult<DeploymentEnd>> + Send;
+    /// [`DeploymentRepo::update_deployment_proving`] with the notification
+    /// of [`DeploymentRepo::end_deployment`], all in one transaction.
+    fn end_deployment_proving(
+        &self,
+        deployment: &Deployment,
+        expected: DeploymentState,
+        proves: &crate::model::Proves<'_>,
+        notify: &NotifyFacts,
+    ) -> impl Future<Output = StoreResult<DeploymentEnd>> + Send;
 
     fn insert_change(&self, change: &Change) -> impl Future<Output = StoreResult<()>> + Send;
     fn change(&self, id: ChangeId) -> impl Future<Output = StoreResult<Option<Change>>> + Send;
@@ -2749,6 +2771,27 @@ pub trait NotifyRepo: Send + Sync {
         now: Millis,
         caps: &NotifyCaps,
     ) -> impl Future<Output = StoreResult<NotifyEnqueued>> + Send;
+    /// Writes one outbox row of the event `test` for `space` (§4), in one
+    /// transaction, as [`NotifyRepo::enqueue_notify`] does: nothing is
+    /// written when the space has no notification or it is suspended. The
+    /// body is made here, from `facts`, with the row's own id as its
+    /// delivery id.
+    fn enqueue_notify_test(
+        &self,
+        space: SpaceId,
+        facts: &NotifyFacts,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<NotifyEnqueued>> + Send;
+    /// Says that the event `told` is recorded for `space` in the clock hour
+    /// of `now`: one conditional update, so that of any number of callers,
+    /// on any node, one is told `true` per space, event and hour. `false`
+    /// too when the space has no notification.
+    fn tell_notify(
+        &self,
+        space: SpaceId,
+        told: NotifyTold,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
     /// A space's waiting rows, oldest first.
     fn notify_rows(
         &self,

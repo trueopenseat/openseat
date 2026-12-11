@@ -40,6 +40,7 @@ fn mailing(kind: MailKind) -> EndWrites {
     EndWrites {
         mail: Some(kind),
         retry: None,
+        notify: None,
     }
 }
 
@@ -185,6 +186,7 @@ pub async fn settings_and_the_outbox_written_with_a_run_s_end<S: Store>(store: &
             &EndWrites {
                 mail: Some(MailKind::Failure),
                 retry: Some(retry.clone()),
+                notify: None,
             },
         )
         .await
@@ -205,6 +207,7 @@ pub async fn settings_and_the_outbox_written_with_a_run_s_end<S: Store>(store: &
             &EndWrites {
                 mail: Some(MailKind::Success),
                 retry: Some(retry.clone()),
+                notify: None,
             },
         )
         .await

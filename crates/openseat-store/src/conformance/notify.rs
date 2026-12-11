@@ -7,7 +7,7 @@ use crate::model::{
 };
 use crate::repo::{Store, StoreError};
 use openseat_types::api::hooks::{NotifyCap, NotifyOn, NotifySuspended};
-use openseat_types::id::DeliveryId;
+use openseat_types::id::{DeliveryId, SpaceId};
 
 /// A notification of `space`, as it is first set by its owner.
 pub fn notify_of(space: &Space, by: &User) -> SpaceNotify {
@@ -655,4 +655,646 @@ pub async fn an_activation_that_changes_the_owner_suspends_the_notification<S: S
     assert_eq!(after.suspended, Some(NotifySuspended::OwnerChanged));
     assert_eq!(after.revision, put.revision + 1);
     assert!(store.notify_rows(a.id).await.unwrap().is_empty());
+}
+
+// ---- W4: the rows an end writes (C14, C15), the test row, the hourly marks ----
+
+use super::runs::run;
+use super::schedules::stored_version;
+use super::{bundle, deployment};
+use crate::model::{DeploymentState, EndWrites, NotifyFacts, NotifyTold};
+use openseat_types::api::hooks::{NotifyBody, NotifyEvent};
+use openseat_types::api::runs::RunState;
+use openseat_types::error::ErrorCode;
+
+fn facts(caps: NotifyCaps) -> NotifyFacts {
+    NotifyFacts {
+        hub: "hub.example.com".to_owned(),
+        space_name: "report".to_owned(),
+        space_url: "https://report.apps.example.com/".to_owned(),
+        caps,
+    }
+}
+
+fn notifying(caps: NotifyCaps) -> EndWrites {
+    EndWrites {
+        mail: None,
+        retry: None,
+        notify: Some(facts(caps)),
+    }
+}
+
+fn run_ended(mut run: crate::model::Run, state: RunState, at: i64) -> crate::model::Run {
+    run.state = state;
+    run.started_at = Some(at - 5);
+    run.finished_at = Some(at);
+    run.updated_at = at;
+    run.reason = match state {
+        RunState::Failed => Some(ErrorCode::RunFailed),
+        RunState::TimedOut => Some(ErrorCode::RunTimedOut),
+        RunState::Cancelled => Some(ErrorCode::RunCancelled),
+        _ => None,
+    };
+    run
+}
+
+fn body_of(row: &crate::model::NotifyRow) -> NotifyBody {
+    serde_json::from_str(&row.payload).expect("a stored body is a notification body")
+}
+
+pub async fn a_run_s_end_writes_its_notification_row<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let report = space("report", &ada);
+    store.insert_space(&report).await.unwrap();
+    let version = stored_version(store, &report).await;
+    let caps = NotifyCaps::STANDARD;
+
+    // No notification: the end is written and no row.
+    let first = run(&version, &ada);
+    store.insert_run(&first).await.unwrap();
+    store
+        .end_run(
+            &run_ended(first, RunState::Failed, T0 + 10),
+            RunState::Queued,
+            &notifying(caps),
+        )
+        .await
+        .unwrap();
+    assert!(store.notify_rows(report.id).await.unwrap().is_empty());
+
+    let set = store
+        .put_notify(&notify_of(&report, &ada), 0, NotifyWait::Keep)
+        .await
+        .unwrap();
+
+    // A failure writes one row, with the body of §4: codes, ids, times; the
+    // row's id is the delivery id.
+    let mut failing = run(&version, &ada);
+    failing.message = Some("MARKER-message".to_owned());
+    failing.variant = String::new();
+    failing.params = Some(
+        serde_json::json!({"MARKER-name": "MARKER-value"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    store.insert_run(&failing).await.unwrap();
+    let ended = store
+        .end_run(
+            &run_ended(failing.clone(), RunState::Failed, T0 + 20),
+            RunState::Queued,
+            &notifying(caps),
+        )
+        .await
+        .unwrap();
+    assert!(ended.notify_dropped.is_empty());
+    let rows = store.notify_rows(report.id).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].event, "run.ended");
+    assert_eq!(rows[0].created_at, T0 + 20);
+    assert!(!rows[0].payload.contains("MARKER"), "{}", rows[0].payload);
+    let body = body_of(&rows[0]);
+    assert_eq!(body.event, NotifyEvent::RunEnded);
+    assert_eq!(body.delivery, rows[0].id.to_string());
+    assert_eq!(body.hub, "hub.example.com");
+    assert_eq!(body.space.id, report.id);
+    assert_eq!(body.space.name, "report");
+    assert_eq!(body.space.url, "https://report.apps.example.com/");
+    assert_eq!(body.occurred_at.as_millis(), T0 + 20);
+    assert!(body.deployment.is_none());
+    let shown = body.run.unwrap();
+    assert_eq!(shown.id, failing.id.to_string());
+    assert_eq!(shown.state, "failed");
+    assert_eq!(shown.reason.as_deref(), Some("run.failed"));
+    assert_eq!(shown.trigger, "api");
+    assert_eq!(shown.attempt, 1);
+    assert_eq!(shown.version, u32::try_from(version.number).ok());
+    assert_eq!(shown.variant, None);
+    assert_eq!(shown.started_at.map(|t| t.as_millis()), Some(T0 + 15));
+    assert_eq!(shown.finished_at.map(|t| t.as_millis()), Some(T0 + 20));
+
+    // `failure` writes nothing for a success; `always` does.
+    let ok = run(&version, &ada);
+    store.insert_run(&ok).await.unwrap();
+    store
+        .end_run(
+            &run_ended(ok, RunState::Succeeded, T0 + 30),
+            RunState::Queued,
+            &notifying(caps),
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.notify_rows(report.id).await.unwrap().len(), 1);
+    let mut always = notify_of(&report, &ada);
+    always.on = NotifyOn::Always;
+    always.updated_at = T0 + 31;
+    store
+        .put_notify(&always, set.revision, NotifyWait::Keep)
+        .await
+        .unwrap();
+    let ok = run(&version, &ada);
+    store.insert_run(&ok).await.unwrap();
+    store
+        .end_run(
+            &run_ended(ok.clone(), RunState::Succeeded, T0 + 32),
+            RunState::Queued,
+            &notifying(caps),
+        )
+        .await
+        .unwrap();
+    let rows = store.notify_rows(report.id).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    let shown = body_of(&rows[1]).run.unwrap();
+    assert_eq!((shown.state.as_str(), shown.reason), ("succeeded", None));
+
+    // A cancelled run writes nothing, even for `always`; and neither does a
+    // run that will be tried again, nor an end whose caller did not ask.
+    let cancelled = run(&version, &ada);
+    store.insert_run(&cancelled).await.unwrap();
+    store
+        .end_run(
+            &run_ended(cancelled, RunState::Cancelled, T0 + 40),
+            RunState::Queued,
+            &notifying(caps),
+        )
+        .await
+        .unwrap();
+    let first_try = run(&version, &ada);
+    store.insert_run(&first_try).await.unwrap();
+    let mut retry = run(&version, &ada);
+    retry.retry_of = Some(first_try.id);
+    retry.attempt = 2;
+    let tried = store
+        .end_run(
+            &run_ended(first_try, RunState::Failed, T0 + 41),
+            RunState::Queued,
+            &EndWrites {
+                mail: None,
+                retry: Some(retry.clone()),
+                notify: Some(facts(caps)),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(tried.retry.as_ref().map(|r| r.id), Some(retry.id));
+    let unasked = run(&version, &ada);
+    store.insert_run(&unasked).await.unwrap();
+    store
+        .end_run(
+            &run_ended(unasked, RunState::Failed, T0 + 42),
+            RunState::Queued,
+            &EndWrites::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.notify_rows(report.id).await.unwrap().len(), 2);
+
+    // The last attempt of a retried run does write one, and names its
+    // attempt and its trigger.
+    let last = retry.clone();
+    store
+        .end_run(
+            &run_ended(last, RunState::TimedOut, T0 + 50),
+            RunState::Queued,
+            &notifying(caps),
+        )
+        .await
+        .unwrap();
+    let rows = store.notify_rows(report.id).await.unwrap();
+    assert_eq!(rows.len(), 3);
+    let shown = body_of(&rows[2]).run.unwrap();
+    assert_eq!(
+        (shown.state.as_str(), shown.attempt, shown.reason.as_deref()),
+        ("timed_out", 2, Some("run.timed_out"))
+    );
+
+    // A suspended notification writes nothing.
+    let current = store.notify(report.id).await.unwrap().unwrap();
+    let mut suspended = notify_of(&report, &ada);
+    suspended.on = NotifyOn::Always;
+    suspended.suspended = Some(NotifySuspended::OwnerChanged);
+    store
+        .put_notify(&suspended, current.revision, NotifyWait::Keep)
+        .await
+        .unwrap();
+    let late = run(&version, &ada);
+    store.insert_run(&late).await.unwrap();
+    store
+        .end_run(
+            &run_ended(late, RunState::Failed, T0 + 60),
+            RunState::Queued,
+            &notifying(caps),
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.notify_rows(report.id).await.unwrap().len(), 3);
+}
+
+pub async fn an_end_that_is_not_written_writes_no_row<S: Store>(store: &S) {
+    use crate::model::{Ended, NodeId};
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let (report, _) = notified(store, "report", &ada).await;
+    let version = stored_version(store, &report).await;
+    let caps = NotifyCaps::STANDARD;
+
+    // The row's state is not the one expected: the end is refused, and the
+    // row of the notification with it (the same transaction).
+    let running = run(&version, &ada);
+    store.insert_run(&running).await.unwrap();
+    let wrong = store
+        .end_run(
+            &run_ended(running.clone(), RunState::Failed, T0 + 10),
+            RunState::Running,
+            &notifying(caps),
+        )
+        .await;
+    assert_eq!(wrong, Err(StoreError::Conflict));
+    assert!(store.notify_rows(report.id).await.unwrap().is_empty());
+    assert_eq!(
+        store.run(running.id).await.unwrap().unwrap().state,
+        RunState::Queued
+    );
+
+    // `end_run_as` by a member the row does not name: nothing is written.
+    let mut going = run(&version, &ada);
+    going.state = RunState::Running;
+    going.node_id = "node-1".to_owned();
+    store.insert_run(&going).await.unwrap();
+    let other = NodeId("node-2".to_owned());
+    let refused = store
+        .end_run_as(
+            &run_ended(going.clone(), RunState::Failed, T0 + 11),
+            &notifying(caps),
+            &other,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused, Ended::NotMine);
+    assert!(store.notify_rows(report.id).await.unwrap().is_empty());
+    // The holder's end writes it.
+    let holder = NodeId("node-1".to_owned());
+    let Ended::Yes(ended) = store
+        .end_run_as(
+            &run_ended(going.clone(), RunState::Failed, T0 + 12),
+            &notifying(caps),
+            &holder,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("the holder ends its run")
+    };
+    assert!(ended.notify_dropped.is_empty());
+    let rows = store.notify_rows(report.id).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        body_of(&rows[0]).run.unwrap().id,
+        going.id.to_string(),
+        "the row is of the run that ended"
+    );
+}
+
+pub async fn an_end_makes_room_by_dropping_the_oldest_row<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let (report, _) = notified(store, "report", &ada).await;
+    let version = stored_version(store, &report).await;
+    // The caps are lowered: 2 rows to a space.
+    let caps = NotifyCaps {
+        space: 2,
+        dead_space: 1,
+        owner: 100,
+        hub: 100,
+    };
+    let mut ids = Vec::new();
+    let mut dropped = Vec::new();
+    for n in 0..3 {
+        let failing = run(&version, &ada);
+        ids.push(failing.id.to_string());
+        store.insert_run(&failing).await.unwrap();
+        let ended = store
+            .end_run(
+                &run_ended(failing, RunState::Failed, T0 + 10 + n),
+                RunState::Queued,
+                &notifying(caps),
+            )
+            .await
+            .unwrap();
+        dropped.push(ended.notify_dropped);
+    }
+    assert_eq!(
+        dropped,
+        vec![vec![], vec![], vec![(report.id, NotifyCap::Space)]]
+    );
+    let rows = store.notify_rows(report.id).await.unwrap();
+    let kept: Vec<String> = rows.iter().map(|r| body_of(r).run.unwrap().id).collect();
+    assert_eq!(
+        kept,
+        ids[1..],
+        "the newest are kept, the oldest was dropped"
+    );
+    assert_eq!(store.notify(report.id).await.unwrap().unwrap().dropped, 1);
+}
+
+pub async fn a_deployment_s_end_writes_its_notification_row<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let report = space("report", &ada);
+    store.insert_space(&report).await.unwrap();
+    let files = bundle(&report, "sha256:aaaa");
+    store.insert_bundle(&files).await.unwrap();
+    let made = store.insert_version(&super::version(&files)).await.unwrap();
+    let caps = NotifyCaps::STANDARD;
+    let set = store
+        .put_notify(&notify_of(&report, &ada), 0, NotifyWait::Keep)
+        .await
+        .unwrap();
+
+    let pending = |trigger| {
+        let mut d = deployment(&files, &ada);
+        d.trigger = trigger;
+        d
+    };
+    let end = |mut d: crate::model::Deployment, state, at| {
+        d.state = state;
+        d.updated_at = at;
+        d.finished_at = Some(at);
+        d
+    };
+
+    // A failure writes a row: the error is a code, and there is no version
+    // and no commit.
+    let failing = pending(openseat_types::api::deployments::DeploymentTrigger::Request);
+    store.lock_space(&failing).await.unwrap();
+    let mut failed = end(failing.clone(), DeploymentState::Failed, T0 + 10);
+    failed.error_code = Some(ErrorCode::DeployBundleRejected);
+    let ended = store
+        .end_deployment(&failed, DeploymentState::Queued, &facts(caps))
+        .await
+        .unwrap();
+    assert_eq!(ended.deployment.state, DeploymentState::Failed);
+    assert!(ended.notify_dropped.is_empty());
+    let rows = store.notify_rows(report.id).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].event, "deployment.ended");
+    let body = body_of(&rows[0]);
+    assert_eq!(body.delivery, rows[0].id.to_string());
+    assert!(body.run.is_none());
+    let shown = body.deployment.unwrap();
+    assert_eq!(shown.id, failing.id.to_string());
+    assert_eq!(shown.state, "failed");
+    assert_eq!(shown.error.as_deref(), Some("deploy.bundle_rejected"));
+    assert_eq!(shown.trigger, "request");
+    assert_eq!((shown.version, shown.commit), (None, None));
+    assert_eq!(shown.finished_at.map(|t| t.as_millis()), Some(T0 + 10));
+
+    // A success writes nothing for `failure`.
+    let done = pending(openseat_types::api::deployments::DeploymentTrigger::Request);
+    store.lock_space(&done).await.unwrap();
+    let mut succeeded = end(done.clone(), DeploymentState::Succeeded, T0 + 20);
+    succeeded.version_id = Some(made.id);
+    store
+        .end_deployment(&succeeded, DeploymentState::Queued, &facts(caps))
+        .await
+        .unwrap();
+    assert_eq!(store.notify_rows(report.id).await.unwrap().len(), 1);
+
+    // With `always`, one with the version's number, and a followed one with
+    // its commit, whichever way it is written (proving or not).
+    let mut always = notify_of(&report, &ada);
+    always.on = NotifyOn::Always;
+    always.updated_at = T0 + 21;
+    store
+        .put_notify(&always, set.revision, NotifyWait::Keep)
+        .await
+        .unwrap();
+    // (A followed deployment needs a followed source to be stored; its
+    // trigger word is checked on the body alone, in `notify_body`.)
+    let mut followed = pending(openseat_types::api::deployments::DeploymentTrigger::Request);
+    followed.source = Some(crate::model::DeploymentSource {
+        repository: "acme/report".to_owned(),
+        git_ref: "main".to_owned(),
+        commit: "0123abcd".to_owned(),
+    });
+    store.lock_space(&followed).await.unwrap();
+    let mut succeeded = end(followed.clone(), DeploymentState::Succeeded, T0 + 30);
+    succeeded.version_id = Some(made.id);
+    store
+        .end_deployment(&succeeded, DeploymentState::Queued, &facts(caps))
+        .await
+        .unwrap();
+    let rows = store.notify_rows(report.id).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    let shown = body_of(&rows[1]).deployment.unwrap();
+    assert_eq!(shown.state, "succeeded");
+    assert_eq!(shown.trigger, "request");
+    assert_eq!(shown.commit.as_deref(), Some("0123abcd"));
+    assert_eq!(shown.version, u32::try_from(made.number).ok());
+    assert_eq!(shown.error, None);
+
+    let proved = pending(openseat_types::api::deployments::DeploymentTrigger::Rebuild);
+    store.lock_space(&proved).await.unwrap();
+    let mut succeeded = end(proved.clone(), DeploymentState::Failed, T0 + 40);
+    succeeded.error_code = Some(ErrorCode::DeployBundleRejected);
+    store
+        .end_deployment_proving(
+            &succeeded,
+            DeploymentState::Queued,
+            &crate::model::Proves {
+                environment: openseat_types::id::EnvironmentId::new(),
+                tree: "t.1",
+            },
+            &facts(caps),
+        )
+        .await
+        .unwrap();
+    let rows = store.notify_rows(report.id).await.unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(body_of(&rows[2]).deployment.unwrap().trigger, "rebuild");
+
+    // A cancelled deployment writes nothing.
+    let cancelled = pending(openseat_types::api::deployments::DeploymentTrigger::Request);
+    store.lock_space(&cancelled).await.unwrap();
+    store
+        .end_deployment(
+            &end(cancelled, DeploymentState::Cancelled, T0 + 50),
+            DeploymentState::Queued,
+            &facts(caps),
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.notify_rows(report.id).await.unwrap().len(), 3);
+
+    // The same transaction: an end that is refused writes no row.
+    let stale = pending(openseat_types::api::deployments::DeploymentTrigger::Request);
+    store.lock_space(&stale).await.unwrap();
+    let refused = store
+        .end_deployment(
+            &end(stale.clone(), DeploymentState::Failed, T0 + 60),
+            DeploymentState::Starting,
+            &facts(caps),
+        )
+        .await;
+    assert_eq!(refused, Err(StoreError::Conflict));
+    assert_eq!(store.notify_rows(report.id).await.unwrap().len(), 3);
+    assert_eq!(
+        store.deployment(stale.id).await.unwrap().unwrap().state,
+        DeploymentState::Queued
+    );
+}
+
+pub async fn a_test_row_is_written_for_a_notification_that_can_be_sent<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let report = space("report", &ada);
+    store.insert_space(&report).await.unwrap();
+    let caps = NotifyCaps::STANDARD;
+    // None set: nothing.
+    let none = store
+        .enqueue_notify_test(report.id, &facts(caps), T0 + 1)
+        .await
+        .unwrap();
+    assert!(!none.written);
+    let set = store
+        .put_notify(&notify_of(&report, &ada), 0, NotifyWait::Keep)
+        .await
+        .unwrap();
+    let written = store
+        .enqueue_notify_test(report.id, &facts(caps), T0 + 2)
+        .await
+        .unwrap();
+    assert!(written.written);
+    let rows = store.notify_rows(report.id).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].event, "test");
+    let body = body_of(&rows[0]);
+    assert_eq!(body.event, NotifyEvent::Test);
+    assert_eq!(body.delivery, rows[0].id.to_string());
+    assert!(body.run.is_none() && body.deployment.is_none());
+    assert_eq!(body.occurred_at.as_millis(), T0 + 2);
+    // Suspended: nothing more.
+    let mut suspended = notify_of(&report, &ada);
+    suspended.suspended = Some(NotifySuspended::OwnerChanged);
+    store
+        .put_notify(&suspended, set.revision, NotifyWait::Keep)
+        .await
+        .unwrap();
+    let again = store
+        .enqueue_notify_test(report.id, &facts(caps), T0 + 3)
+        .await
+        .unwrap();
+    assert!(!again.written);
+    assert_eq!(store.notify_rows(report.id).await.unwrap().len(), 1);
+}
+
+pub async fn an_event_is_told_once_per_space_kind_and_hour<S: Store>(store: &S) {
+    const HOUR: i64 = 3_600_000;
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let (one, _) = notified(store, "one", &ada).await;
+    let (two, _) = notified(store, "two", &ada).await;
+    let now = (T0 / HOUR) * HOUR + 5 * 60_000;
+    // The first call in the hour wins, for each event on its own.
+    assert!(
+        store
+            .tell_notify(one.id, NotifyTold::Failed, now)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .tell_notify(one.id, NotifyTold::Failed, now + 1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .tell_notify(one.id, NotifyTold::Dropped, now + 2)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .tell_notify(one.id, NotifyTold::Dropped, now + 3)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .tell_notify(one.id, NotifyTold::Failed, now + 50 * 60_000)
+            .await
+            .unwrap()
+    );
+    // Another space has its own.
+    assert!(
+        store
+            .tell_notify(two.id, NotifyTold::Failed, now)
+            .await
+            .unwrap()
+    );
+    // The next hour starts over, for both.
+    let next = now + HOUR;
+    assert!(
+        store
+            .tell_notify(one.id, NotifyTold::Dropped, next)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .tell_notify(one.id, NotifyTold::Failed, next)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .tell_notify(one.id, NotifyTold::Failed, next + 1)
+            .await
+            .unwrap()
+    );
+    // A space without a notification is told nothing.
+    let bare = space("bare", &ada);
+    store.insert_space(&bare).await.unwrap();
+    assert!(
+        !store
+            .tell_notify(bare.id, NotifyTold::Failed, now)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .tell_notify(SpaceId::new(), NotifyTold::Failed, now)
+            .await
+            .unwrap()
+    );
+}
+
+pub async fn an_event_is_told_once_under_many_callers<S: Store + Clone + 'static>(store: &S) {
+    const HOUR: i64 = 3_600_000;
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let (report, _) = notified(store, "report", &ada).await;
+    let now = (T0 / HOUR) * HOUR + 1;
+    let mut tasks = Vec::new();
+    for _ in 0..12 {
+        let store = store.clone();
+        let space = report.id;
+        tasks.push(tokio::spawn(async move {
+            store
+                .tell_notify(space, NotifyTold::Dropped, now)
+                .await
+                .unwrap()
+        }));
+    }
+    let mut told = 0;
+    for task in tasks {
+        if task.await.unwrap() {
+            told += 1;
+        }
+    }
+    assert_eq!(told, 1, "one caller in the hour is told, whichever node");
 }
