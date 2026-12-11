@@ -659,6 +659,49 @@ async fn check_dashboard(out: &mut String, config: &HubConfig, db: &DbRead, prob
     }
 }
 
+/// The warning for notifications that go through `server.outbound_proxy`
+/// (webhooks, §4): the Hub cannot see where the proxy connects, so the
+/// proxy must refuse private addresses itself. `None` when notifications
+/// are off or no proxy is set.
+pub fn notifications_proxy_warning(config: &HubConfig) -> Option<String> {
+    let proxy = config.server.outbound_proxy.as_ref()?;
+    config.notifications.enabled.then(|| {
+        format!(
+            "`notifications.enabled` is true and `server.outbound_proxy` ({proxy}) carries the \
+             Hub's notifications: the Hub checks that an address does not resolve to a \
+             loopback, link-local or private address with its own resolver, but the proxy \
+             resolves the name again and connects where its answer says. Make the proxy refuse \
+             such addresses (see docs/notifications.md)"
+        )
+    })
+}
+
+/// What the Hub would do with notifications (webhooks, §4).
+fn check_notifications(out: &mut String, config: &HubConfig) {
+    let n = &config.notifications;
+    let _ = writeln!(out, "notifications:");
+    if !n.enabled {
+        let _ = writeln!(out, "  off: `notifications.enabled` is false");
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "  on; an owner may set {}",
+        if n.allow_hosts.is_empty() {
+            "any public host".to_owned()
+        } else {
+            format!("only {}", n.allow_hosts.join(", "))
+        }
+    );
+    if !n.allow_private_hosts.is_empty() {
+        let _ = writeln!(
+            out,
+            "  private addresses are reached for: {}",
+            n.allow_private_hosts.join(", ")
+        );
+    }
+}
+
 /// What the Hub would do with mail. The server is not contacted: `openseat
 /// admin mail test` does that.
 async fn check_mail(out: &mut String, config: &HubConfig, db: &DbRead, problems: &mut u32) {
@@ -1691,6 +1734,9 @@ async fn report_and_identity(
     if let Some(warning) = outbound_proxy_warning(config) {
         let _ = writeln!(out, "warning: {warning}");
     }
+    if let Some(warning) = notifications_proxy_warning(config) {
+        let _ = writeln!(out, "warning: {warning}");
+    }
     let _ = writeln!(out, "configuration: valid");
     let _ = writeln!(
         out,
@@ -1879,6 +1925,7 @@ async fn report_and_identity(
     check_sign_in(&mut out, config, &db, &mut problems).await;
 
     check_mail(&mut out, config, &db, &mut problems).await;
+    check_notifications(&mut out, config);
 
     check_dashboard(&mut out, config, &db, &mut problems).await;
 
@@ -3369,6 +3416,22 @@ mod tests {
         let (text, ok) = run(&path).await;
         assert!(!ok);
         assert!(text.contains("server.hub_host"), "{text}");
+    }
+
+    #[test]
+    fn notifications_through_an_outbound_proxy_are_warned_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = process_config(dir.path(), "/usr/bin/python3");
+        // Off, or without a proxy: nothing to say.
+        config.server.outbound_proxy = Some("http://proxy.example.com:3128".into());
+        assert_eq!(notifications_proxy_warning(&config), None);
+        config.server.outbound_proxy = None;
+        config.notifications.enabled = true;
+        assert_eq!(notifications_proxy_warning(&config), None);
+        config.server.outbound_proxy = Some("http://proxy.example.com:3128".into());
+        let warning = notifications_proxy_warning(&config).unwrap();
+        assert!(warning.contains("server.outbound_proxy"), "{warning}");
+        assert!(warning.contains("private"), "{warning}");
     }
 
     #[test]

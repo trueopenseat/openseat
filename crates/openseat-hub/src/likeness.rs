@@ -57,6 +57,18 @@ pub fn fingerprints(
     put("content.mode", json(&config.content.mode));
     put("content.domain", json(&config.content.domain));
     put("content.host", json(&config.content.host));
+    // A notification sent by one holder of the lease and refused by the
+    // next, or set on one node and refused on another, would be a fault
+    // nobody could see (webhooks, C31).
+    put("notifications.enabled", json(&config.notifications.enabled));
+    put(
+        "notifications.allow_hosts",
+        json(&config.notifications.allow_hosts),
+    );
+    put(
+        "notifications.allow_private_hosts",
+        json(&config.notifications.allow_private_hosts),
+    );
     // `server.hub_host` is not named by §6: it is part of the rest of
     // the configuration, which is shown and never enforced.
     put("cluster.node_timeout", json(&config.cluster.node_timeout));

@@ -457,6 +457,7 @@ async fn pending_connections_are_three_at_most_and_end_after_ten_minutes() {
 fn outbound(si: &StandIn, allow: &[&str]) -> Outbound {
     Outbound::new(&OutboundConfig {
         allow_private_hosts: allow.iter().map(|h| (*h).to_owned()).collect(),
+        private_hosts_key: None,
         proxy: None,
         extra_roots: Some(std::fs::read(&si.ca_file).unwrap()),
     })
