@@ -133,6 +133,30 @@ impl SqliteStore {
     /// The events of a space after the event `after`, oldest first, and
     /// only those created at or after `since`. For reading the log forward
     /// and for following it.
+    /// The events of every space and the Hub's own, after `after`, oldest
+    /// first, from `since` on.
+    pub async fn list_all_events_after(
+        &self,
+        after: Option<EventId>,
+        since: Option<Millis>,
+        limit: u32,
+    ) -> StoreResult<Vec<Event>> {
+        sqlx::query(
+            "SELECT * FROM events
+             WHERE (?1 IS NULL OR id > ?1) AND (?2 IS NULL OR created_at >= ?2)
+             ORDER BY id ASC LIMIT ?3",
+        )
+        .bind(after.map(|a| a.to_string()))
+        .bind(since)
+        .bind(limit)
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?
+        .iter()
+        .map(event_from)
+        .collect()
+    }
+
     pub async fn list_events_after(
         &self,
         space: SpaceId,

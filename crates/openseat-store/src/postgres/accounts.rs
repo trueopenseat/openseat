@@ -1,7 +1,7 @@
 //! `users`, `groups`, `group_members`, `identities`, `tokens` and
 //! `login_attempts`.
 
-use super::tx::End;
+use super::tx::{End, Tx, TxResult};
 use super::{PgStore, get, json, parsed, repeated_insert, sql, unmatched, word};
 use crate::model::{
     AttemptPolicy, Group, Identity, IdentityId, LoginAttempt, LoginReservation, Millis, ServerRole,
@@ -302,45 +302,82 @@ impl UserRepo for PgStore {
     async fn delete_user(&self, id: UserId, revision: i64) -> StoreResult<()> {
         let id = id.to_string();
         with_retry!(self, "delete_user", |tx| {
-            // The user locked to be deleted: no row that refers to it can
-            // be inserted meanwhile.
-            tx.guard_row(sql(LOCK_USER_TO_DELETE).bind(&id)).await?;
-            match tx
-                .optional(sql(REVISION_OF_USER).bind(&id), revision_from)
-                .await?
-            {
-                None => return Ok(End::Rollback(())),
-                Some(stored) if stored != revision => return Err(StoreError::Conflict.into()),
-                Some(_) => {}
-            }
-            // The user's sessions locked too: a content session or a code
-            // refers to a session, not to the user, so the user's lock
-            // does not hold them back. No session can be added now.
-            tx.lock_ids(sql(LOCK_SESSIONS_OF_USER_TO_DELETE).bind(&id))
-                .await?;
-            for text in [
-                "DELETE FROM auth_codes
-                 WHERE session_id IN (SELECT id FROM sessions WHERE user_id = $1)",
-                "DELETE FROM content_sessions
-                 WHERE session_id IN (SELECT id FROM sessions WHERE user_id = $1)",
-                "DELETE FROM sessions WHERE user_id = $1",
-                "DELETE FROM tokens WHERE user_id = $1",
-                "DELETE FROM group_members WHERE user_id = $1",
-                "DELETE FROM identities WHERE user_id = $1",
-                "DELETE FROM device_codes WHERE user_id = $1",
-                "DELETE FROM access_rules WHERE principal_kind = 'user' AND principal_id = $1",
-                "DELETE FROM grants WHERE user_id = $1",
-                "DELETE FROM connections WHERE user_id = $1",
-                "DELETE FROM sources WHERE set_by = $1",
-                // Fails, and undoes the above, while a space, deployment,
-                // change or run refers to the account.
-                "DELETE FROM users WHERE id = $1",
-            ] {
-                tx.execute(sql(text).bind(&id)).await?;
-            }
-            Ok(End::Commit(()))
+            delete_user_in(tx, &id, revision, false).await
         })
     }
+
+    async fn delete_user_keeping_an_admin(&self, id: UserId, revision: i64) -> StoreResult<()> {
+        let id = id.to_string();
+        with_retry!(self, "delete_user_keeping_an_admin", |tx| {
+            // Every change that may take an administrator away goes one at
+            // a time, with `update_user_keeping_an_admin`: the count below
+            // is of rows no other such change is writing.
+            tx.guard_keys(&[ADMINISTRATORS]).await?;
+            delete_user_in(tx, &id, revision, true).await
+        })
+    }
+}
+
+/// The body of `delete_user` and of `delete_user_keeping_an_admin`, after
+/// the guard of the second.
+async fn delete_user_in(
+    tx: &mut Tx<'_>,
+    id: &str,
+    revision: i64,
+    keep_an_admin: bool,
+) -> TxResult<End<()>> {
+    // The user locked to be deleted: no row that refers to it can be
+    // inserted meanwhile.
+    tx.guard_row(sql(LOCK_USER_TO_DELETE).bind(id)).await?;
+    match tx
+        .optional(sql(REVISION_OF_USER).bind(id), revision_from)
+        .await?
+    {
+        None => return Ok(End::Rollback(())),
+        Some(stored) if stored != revision => return Err(StoreError::Conflict.into()),
+        Some(_) => {}
+    }
+    if keep_an_admin {
+        let last = tx
+            .optional(
+                sql("SELECT revision FROM users u WHERE u.id = $1
+                        AND u.role = 'admin' AND NOT u.disabled
+                        AND NOT EXISTS (SELECT 1 FROM users o WHERE o.id <> u.id
+                                        AND o.role = 'admin' AND NOT o.disabled)")
+                .bind(id),
+                revision_from,
+            )
+            .await?;
+        if last.is_some() {
+            return Err(StoreError::LastAdministrator.into());
+        }
+    }
+    // The user's sessions locked too: a content session or a code refers to
+    // a session, not to the user, so the user's lock does not hold them
+    // back. No session can be added now.
+    tx.lock_ids(sql(LOCK_SESSIONS_OF_USER_TO_DELETE).bind(id))
+        .await?;
+    for text in [
+        "DELETE FROM auth_codes
+         WHERE session_id IN (SELECT id FROM sessions WHERE user_id = $1)",
+        "DELETE FROM content_sessions
+         WHERE session_id IN (SELECT id FROM sessions WHERE user_id = $1)",
+        "DELETE FROM sessions WHERE user_id = $1",
+        "DELETE FROM tokens WHERE user_id = $1",
+        "DELETE FROM group_members WHERE user_id = $1",
+        "DELETE FROM identities WHERE user_id = $1",
+        "DELETE FROM device_codes WHERE user_id = $1",
+        "DELETE FROM access_rules WHERE principal_kind = 'user' AND principal_id = $1",
+        "DELETE FROM grants WHERE user_id = $1",
+        "DELETE FROM connections WHERE user_id = $1",
+        "DELETE FROM sources WHERE set_by = $1",
+        // Fails, and undoes the above, while a space, deployment, change or
+        // run refers to the account.
+        "DELETE FROM users WHERE id = $1",
+    ] {
+        tx.execute(sql(text).bind(id)).await?;
+    }
+    Ok(End::Commit(()))
 }
 
 impl GroupRepo for PgStore {

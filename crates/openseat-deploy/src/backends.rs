@@ -260,22 +260,10 @@ impl<S: Store + 'static> Deployer<S> {
         })
     }
 
-    /// Changes a backend's state for an administrator, `by` (C59), and
-    /// returns the row as stored. The state is written while nothing
-    /// starts on the backend. A stop then stops the instances of its
-    /// spaces through the dispatcher, cancels their runs, and stops what
-    /// else the backend still lists; opening or closing a stopped backend
-    /// gives its spaces their instances back.
-    ///
-    /// Errors: `request.not_found` for a name that no backend has;
-    /// `backend.is_default` for closing the default backend;
-    /// `request.invalid` for `missing`, which is shown and never set.
-    pub async fn set_backend_state(
-        &self,
-        name: &str,
-        to: BackendState,
-        by: UserId,
-    ) -> Result<BackendRow> {
+    /// What `set_backend_state` refuses before it looks at the backend or
+    /// writes anything: a state that is shown and never set, and closing
+    /// the default backend. Used to refuse a review when it is prepared.
+    pub fn check_backend_state(&self, name: &str, to: BackendState) -> Result<()> {
         let inner = &self.inner;
         if matches!(to, BackendState::Missing | BackendState::Unknown) {
             return Err(Error::new(
@@ -294,6 +282,40 @@ impl<S: Store + 'static> Deployer<S> {
             )
             .with_detail(json!({ "backend": name })));
         }
+        Ok(())
+    }
+
+    /// Changes a backend's state for an administrator, `by` (C59), and
+    /// returns the row as stored. The state is written while nothing
+    /// starts on the backend. A stop then stops the instances of its
+    /// spaces through the dispatcher, cancels their runs, and stops what
+    /// else the backend still lists; opening or closing a stopped backend
+    /// gives its spaces their instances back.
+    ///
+    /// Errors: `request.not_found` for a name that no backend has;
+    /// `backend.is_default` for closing the default backend;
+    /// `request.invalid` for `missing`, which is shown and never set.
+    pub async fn set_backend_state(
+        &self,
+        name: &str,
+        to: BackendState,
+        by: UserId,
+    ) -> Result<BackendRow> {
+        self.set_backend_state_expecting(name, to, by, None).await
+    }
+
+    /// [`Self::set_backend_state`], refused with `review.object_changed`
+    /// when the row, read under the backend's lock, is not the revision and
+    /// state `expect` names (a review's).
+    pub async fn set_backend_state_expecting(
+        &self,
+        name: &str,
+        to: BackendState,
+        by: UserId,
+        expect: Option<(i64, BackendState)>,
+    ) -> Result<BackendRow> {
+        let inner = &self.inner;
+        self.check_backend_state(name, to)?;
         let not_found = || {
             Error::new(
                 ErrorCode::RequestNotFound,
@@ -322,6 +344,17 @@ impl<S: Store + 'static> Deployer<S> {
         else {
             return Err(not_found());
         };
+        if let Some((revision, state)) = expect
+            && (before.revision != revision || before.state != state)
+        {
+            return Err(Error::new(
+                ErrorCode::ReviewObjectChanged,
+                format!(
+                    "The backend `{name}` changed after this review was prepared, so the review \
+                     makes nothing of what it shows. Prepare the change again."
+                ),
+            ));
+        }
         let now = self.now();
         let stored = inner
             .backends

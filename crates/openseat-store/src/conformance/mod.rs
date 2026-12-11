@@ -238,6 +238,11 @@ where
     )
     .await;
     boxed(
+        concurrency::two_administrators_cannot_delete_each_other_away,
+        &open().await,
+    )
+    .await;
+    boxed(
         concurrency::a_retry_after_a_conflict_succeeds,
         &open().await,
     )

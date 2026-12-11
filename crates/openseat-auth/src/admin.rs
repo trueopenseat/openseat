@@ -258,10 +258,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if is_admin && !self.another_admin_exists(user.id).await? {
             return Err(Self::last_admin());
         }
+        // The check above is a first look (it names the refusal early); the
+        // delete is guarded by the store, where the count and the delete
+        // are one step, so two administrators who delete each other at once
+        // leave one.
         store
-            .delete_user(user.id, revision)
+            .delete_user_keeping_an_admin(user.id, revision)
             .await
             .map_err(|e| match e {
+                StoreError::LastAdministrator => Self::last_admin(),
                 StoreError::InUse => Error::new(
                     ErrorCode::ConflictRevision,
                     format!(

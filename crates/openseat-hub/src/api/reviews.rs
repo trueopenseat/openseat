@@ -30,13 +30,17 @@ use openseat_auth::admin::UserChange;
 use openseat_auth::proof::ReviewProof;
 use openseat_store::model::Review as Row;
 use openseat_store::repo::{
-    AccessRepo, GroupRepo, IntegrationRepo, ReviewRepo, SpaceRepo, UserRepo,
+    AccessRepo, BackendRepo, GroupRepo, IntegrationRepo, ReviewRepo, SpaceRepo, UserRepo,
 };
 use openseat_types::api::Timestamp;
 use openseat_types::api::access::AccessRule;
 use openseat_types::api::access::PutAccess;
 use openseat_types::api::addresses::{AddAddress, AddressKind};
+use openseat_types::api::backends::BackendState;
 use openseat_types::api::hub_socket::{Approve, Attach, AttachedAs, StateChange};
+use openseat_types::api::integrations::{
+    CreateIntegration, IntegrationKind, Sensitive, Template, UpdateIntegration,
+};
 use openseat_types::api::mail::SetMailSettings;
 use openseat_types::api::reviews::{
     MAX_CHANGES, MAX_WAITING, ObjectKind, PrepareReview, REVIEW_SECS, Review, ReviewChange,
@@ -244,6 +248,112 @@ pub enum Stored {
         revision: i64,
         members: Vec<Who>,
     },
+    /// An integration registered: everything of the request but the client
+    /// secret, which is sealed (and never shown).
+    IntegrationCreate {
+        facts: IntegrationFacts,
+        sealed: String,
+    },
+    /// An integration changed, on the id and revision it had. Of the client
+    /// secret only whether it is replaced is kept, with the new value sealed.
+    IntegrationUpdate {
+        name: String,
+        id: String,
+        revision: i64,
+        /// The display name it has and the one it gets.
+        #[serde(default)]
+        display_name: Option<(String, String)>,
+        #[serde(default)]
+        sealed: Option<String>,
+        /// The scopes it has and those it gets.
+        #[serde(default)]
+        scopes: Option<(Vec<String>, Vec<String>)>,
+        /// How many users are connected now.
+        connections: u64,
+    },
+    IntegrationDelete {
+        name: String,
+        id: String,
+        revision: i64,
+        template: Template,
+        integration_kind: IntegrationKind,
+        connections: u64,
+        /// The names of the spaces attached to it or with a Git source
+        /// through it, as noted.
+        #[serde(default)]
+        spaces: Vec<String>,
+    },
+    /// A backend's state set, on the revision of its record; the number of
+    /// spaces it has and of instances it runs are those of the preparation.
+    BackendState {
+        name: String,
+        revision: i64,
+        was: BackendState,
+        state: BackendState,
+        default: bool,
+        configured: bool,
+        spaces: u64,
+        instances: u32,
+    },
+}
+
+/// What a review of a new integration shows of it: all of the request but
+/// the client secret.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntegrationFacts {
+    pub name: String,
+    pub display_name: Option<String>,
+    pub template: Template,
+    pub integration_kind: IntegrationKind,
+    pub base_url: Option<String>,
+    pub authorize_url: Option<String>,
+    pub token_url: Option<String>,
+    pub userinfo_url: Option<String>,
+    pub revoke_url: Option<String>,
+    pub account_id_field: Option<String>,
+    pub account_name_field: Option<String>,
+    pub client_id: String,
+    pub scopes: Vec<String>,
+}
+
+impl IntegrationFacts {
+    fn of(body: &CreateIntegration) -> Self {
+        Self {
+            name: body.name.clone(),
+            display_name: body.display_name.clone(),
+            template: body.template,
+            integration_kind: body.kind,
+            base_url: body.base_url.clone(),
+            authorize_url: body.authorize_url.clone(),
+            token_url: body.token_url.clone(),
+            userinfo_url: body.userinfo_url.clone(),
+            revoke_url: body.revoke_url.clone(),
+            account_id_field: body.account_id_field.clone(),
+            account_name_field: body.account_name_field.clone(),
+            client_id: body.client_id.clone(),
+            scopes: body.scopes.clone(),
+        }
+    }
+
+    /// The request, with the client secret given.
+    fn with_secret(&self, secret: &str) -> CreateIntegration {
+        CreateIntegration {
+            name: self.name.clone(),
+            display_name: self.display_name.clone(),
+            template: self.template,
+            kind: self.integration_kind,
+            base_url: self.base_url.clone(),
+            authorize_url: self.authorize_url.clone(),
+            token_url: self.token_url.clone(),
+            userinfo_url: self.userinfo_url.clone(),
+            revoke_url: self.revoke_url.clone(),
+            account_id_field: self.account_id_field.clone(),
+            account_name_field: self.account_name_field.clone(),
+            client_id: self.client_id.clone(),
+            client_secret: Sensitive::new(secret),
+            scopes: self.scopes.clone(),
+        }
+    }
 }
 
 /// An account as a review names it: by name and by the id it had when the
@@ -285,6 +395,11 @@ impl Stored {
             Stored::GroupCreate { name, .. }
             | Stored::GroupMembers { name, .. }
             | Stored::GroupDelete { name, .. } => (ObjectKind::Group, name),
+            Stored::IntegrationCreate { facts, .. } => (ObjectKind::Integration, &facts.name),
+            Stored::IntegrationUpdate { name, .. } | Stored::IntegrationDelete { name, .. } => {
+                (ObjectKind::Integration, name)
+            }
+            Stored::BackendState { name, .. } => (ObjectKind::Backend, name),
             _ => return None,
         };
         Some(ReviewObject {
@@ -1344,10 +1459,14 @@ pub async fn create(
             | ReviewChange::UserResetPassword { .. }
             | ReviewChange::GroupCreate { .. }
             | ReviewChange::GroupMembers { .. }
-            | ReviewChange::GroupDelete { .. } => {
+            | ReviewChange::GroupDelete { .. }
+            | ReviewChange::IntegrationCreate { .. }
+            | ReviewChange::IntegrationUpdate { .. }
+            | ReviewChange::IntegrationDelete { .. }
+            | ReviewChange::BackendState { .. } => {
                 return Err(bad(
-                    "a change of an account or a group is the only change of its review, and \
-                     names no space",
+                    "a change of an account, a group, an integration or a backend is the only \
+                     change of its review, and names no space",
                 )
                 .into());
             }
@@ -1577,10 +1696,11 @@ async fn member_names(app: &App, group: &openseat_store::model::Group) -> Result
     Ok(members)
 }
 
-/// Prepares the review of one change to an account or a group (D4a). The
-/// person must be an administrator who signed in afresh within 15 minutes
-/// (the reads of administrators, design C7); the change is refused now
-/// where the route would refuse it, or where it would change nothing.
+/// Prepares the review of one change to an account, a group, an integration
+/// or a backend (D4a, D4b). The person must be an administrator who signed
+/// in afresh within 15 minutes (the reads of administrators, design C7); the
+/// change is refused now where the route would refuse it, or where it would
+/// change nothing.
 async fn create_admin(
     app: &Arc<App>,
     caller: &Caller,
@@ -1590,27 +1710,32 @@ async fn create_admin(
 ) -> ApiResult<Response> {
     if body.space.is_some() {
         return Err(bad(
-            "a review of an account or a group names no space: it is a review of its own",
+            "a review of an account, a group, an integration or a backend names no space: it is \
+             a review of its own",
         )
         .into());
     }
     if body.changes.len() != 1 {
-        return Err(bad("a review of an account or a group holds that one change").into());
+        return Err(bad(
+            "a review of an account, a group, an integration or a backend holds that one change",
+        )
+        .into());
     }
     if !rules::may_administer(&caller.p.subject()) {
         return Err(super::forbidden(
-            "Only an administrator may change accounts and groups.",
+            "Only an administrator may change accounts, groups, integrations and backends.",
         ));
     }
     let now = app.now();
     if !caller.p.has_fresh_dashboard_sign_in(now) {
         return Err(Error::new(
             ErrorCode::AuthFreshSigninRequired,
-            "Changing accounts and groups needs a sign-in within the last 15 minutes. Sign in \
-             again, and the dashboard returns here.",
+            "Changing accounts, groups, integrations and backends needs a sign-in within the \
+             last 15 minutes. Sign in again, and the dashboard returns here.",
         )
         .into());
     }
+    let id = app.auth.new_review_id()?;
     let (stored, name, revision) = match &body.changes[0] {
         ReviewChange::UserCreate { name, email, role } => {
             app.auth.check_new_user(name).await?;
@@ -1783,14 +1908,162 @@ async fn create_admin(
                 group.revision,
             )
         }
-        _ => unreachable!("only a change of an account or a group comes here"),
+        ReviewChange::IntegrationCreate { integration } => {
+            // Everything the route refuses before it seals the secret, and
+            // the name.
+            super::integrations::checked_new(app, integration, now).await?;
+            if app
+                .store
+                .integration_by_name(&integration.name)
+                .await?
+                .is_some()
+            {
+                return Err(Error::new(
+                    ErrorCode::ConflictNameTaken,
+                    format!(
+                        "There is already an integration named `{}`.",
+                        integration.name
+                    ),
+                )
+                .into());
+            }
+            (
+                Stored::IntegrationCreate {
+                    facts: IntegrationFacts::of(integration),
+                    sealed: app
+                        .auth
+                        .seal_review_value(&id, integration.client_secret.expose())?,
+                },
+                integration.name.clone(),
+                0,
+            )
+        }
+        ReviewChange::IntegrationUpdate { name, update } => {
+            let known = super::integrations::by_name(app, name).await?;
+            super::integrations::check_update(app, update)?;
+            let display_name = match &update.display_name {
+                Some(new) if *new == known.display_name => {
+                    return Err(bad(format!(
+                        "The integration {} has that display name already.",
+                        visible(name)
+                    ))
+                    .into());
+                }
+                Some(new) => Some((known.display_name.clone(), new.clone())),
+                None => None,
+            };
+            let scopes = match &update.scopes {
+                Some(new) => {
+                    let (mut old, mut now_scopes) = (known.scopes.clone(), new.clone());
+                    old.sort();
+                    now_scopes.sort();
+                    if old == now_scopes {
+                        return Err(bad(format!(
+                            "The integration {} has those scopes already.",
+                            visible(name)
+                        ))
+                        .into());
+                    }
+                    Some((known.scopes.clone(), new.clone()))
+                }
+                None => None,
+            };
+            let sealed = update
+                .client_secret
+                .as_ref()
+                .map(|secret| app.auth.seal_review_value(&id, secret.expose()))
+                .transpose()?;
+            if display_name.is_none() && scopes.is_none() && sealed.is_none() {
+                return Err(bad("this changes nothing of the integration").into());
+            }
+            (
+                Stored::IntegrationUpdate {
+                    name: name.clone(),
+                    id: known.id.to_string(),
+                    revision: known.revision,
+                    display_name,
+                    sealed,
+                    scopes,
+                    connections: app.store.count_connections(known.id).await?,
+                },
+                name.clone(),
+                known.revision,
+            )
+        }
+        ReviewChange::IntegrationDelete { name } => {
+            let known = super::integrations::by_name(app, name).await?;
+            (
+                Stored::IntegrationDelete {
+                    name: name.clone(),
+                    id: known.id.to_string(),
+                    revision: known.revision,
+                    template: known.template,
+                    integration_kind: known.kind,
+                    connections: app.store.count_connections(known.id).await?,
+                    spaces: spaces_using(app, known.id).await?,
+                },
+                name.clone(),
+                known.revision,
+            )
+        }
+        ReviewChange::BackendState { name, state } => {
+            // What the route refuses before it looks at the backend.
+            app.deployer.check_backend_state(name, *state)?;
+            let row = app
+                .store
+                .backends()
+                .await?
+                .into_iter()
+                .find(|b| b.name == *name)
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::RequestNotFound,
+                        format!(
+                            "there is no backend {}; `openseat admin backends` lists them",
+                            visible(name)
+                        ),
+                    )
+                })?;
+            // Stopping again is allowed, as the route allows it: it stops
+            // what a stop that failed in part left running.
+            if row.state == *state && *state != BackendState::Stopped {
+                return Err(bad(format!(
+                    "The backend {} is {} already.",
+                    visible(name),
+                    state.as_str()
+                ))
+                .into());
+            }
+            let info = super::backends::backend_infos(app)
+                .await?
+                .into_iter()
+                .find(|info| info.name == *name);
+            (
+                Stored::BackendState {
+                    name: name.clone(),
+                    revision: row.revision,
+                    was: row.state,
+                    state: *state,
+                    default: info.as_ref().is_some_and(|i| i.default),
+                    configured: info
+                        .as_ref()
+                        .is_some_and(|i| i.state != BackendState::Missing),
+                    spaces: info.as_ref().map_or(0, |i| i.spaces),
+                    instances: info.as_ref().map_or(0, |i| i.instances),
+                },
+                name.clone(),
+                row.revision,
+            )
+        }
+        _ => unreachable!(
+            "only a change of an account, a group, an integration or a backend comes here"
+        ),
     };
     // Every one is strong: an account that cannot prove is told now, with
     // the command that makes the change.
     app.auth
         .check_can_prove_for_review(&caller.p.user, transport)
         .await?;
-    let id = app.auth.new_review_id()?;
     let row = Row {
         id,
         created_at: now,
@@ -1824,6 +2097,11 @@ async fn create_admin(
         )
         .into());
     }
+    // A sealed value is emptied when the review runs out (DB-26 (6)).
+    tokio::spawn(empty_when_over(
+        app.clone(),
+        std::time::Duration::from_secs(REVIEW_SECS as u64 + 1),
+    ));
     Ok(created(&to_api(&row, now)?))
 }
 
@@ -1832,6 +2110,7 @@ async fn create_admin(
 async fn perform_admin(
     app: &Arc<App>,
     person: Principal,
+    ctx: Ctx,
     row: &Row,
     change: &Stored,
 ) -> Result<Done, Error> {
@@ -1859,6 +2138,14 @@ async fn perform_admin(
             .ok()
             .flatten()
             .filter(|u| u.id.to_string() == id && u.revision == revision)
+    }
+    // Whatever the kind, only an administrator makes these, as the person
+    // is now (the role may have changed since the review was prepared).
+    if !rules::may_administer(&person.subject()) {
+        return Err(Error::new(
+            ErrorCode::AuthForbidden,
+            "Only an administrator may make this change, and this account no longer is one.",
+        ));
     }
     match change {
         Stored::UserCreate { name, email, role } => {
@@ -1974,11 +2261,147 @@ async fn perform_admin(
             app.auth.delete_group(&person, group.id, *revision).await?;
             Ok(Done::Made)
         }
+        Stored::IntegrationCreate { facts, sealed } => {
+            let Some(value) = app.auth.open_review_value(&row.id, sealed) else {
+                return Err(Error::new(
+                    ErrorCode::StorageDatabaseUnavailable,
+                    "the client secret of this review cannot be opened",
+                ));
+            };
+            super::integrations::create(
+                State(app.clone()),
+                Caller::of_person(person, ctx),
+                Json(facts.with_secret(&value)),
+            )
+            .await
+            .map_err(|e| match error_of(e) {
+                // Another integration has the name now.
+                e if e.code == ErrorCode::ConflictNameTaken => {
+                    changed(&format!("The integration {}", visible(&facts.name)))
+                }
+                e => e,
+            })?;
+            Ok(Done::Made)
+        }
+        Stored::IntegrationUpdate {
+            name,
+            id,
+            revision,
+            display_name,
+            sealed,
+            scopes,
+            ..
+        } => {
+            let client_secret = match sealed {
+                Some(sealed) => {
+                    let Some(value) = app.auth.open_review_value(&row.id, sealed) else {
+                        return Err(Error::new(
+                            ErrorCode::StorageDatabaseUnavailable,
+                            "the client secret of this review cannot be opened",
+                        ));
+                    };
+                    Some(Sensitive::new(value.to_string()))
+                }
+                None => None,
+            };
+            let noted = id
+                .parse::<openseat_types::id::IntegrationId>()
+                .map_err(|_| changed(&format!("The integration {}", visible(name))))?;
+            super::integrations::update_expecting(
+                app,
+                &Caller::of_person(person, ctx),
+                name,
+                &UpdateIntegration {
+                    display_name: display_name.as_ref().map(|(_, new)| new.clone()),
+                    client_secret,
+                    scopes: scopes.as_ref().map(|(_, new)| new.clone()),
+                },
+                Some((noted, *revision)),
+            )
+            .await
+            .map_err(|e| match error_of(e) {
+                // The row changed between the read and the write.
+                e if e.code == ErrorCode::ConflictRevision
+                    || e.code == ErrorCode::IntegrationNotFound =>
+                {
+                    changed(&format!("The integration {}", visible(name)))
+                }
+                e => e,
+            })?;
+            Ok(Done::Made)
+        }
+        Stored::IntegrationDelete {
+            name,
+            id,
+            revision,
+            spaces,
+            ..
+        } => {
+            let noted = id
+                .parse::<openseat_types::id::IntegrationId>()
+                .map_err(|_| changed(&format!("The integration {}", visible(name))))?;
+            // Attachments and sources do not move the integration's
+            // revision: the spaces that lose them are compared by name.
+            if spaces_using(app, noted).await? != *spaces {
+                return Err(changed(&format!(
+                    "The spaces that use the integration {}",
+                    visible(name)
+                )));
+            }
+            super::integrations::delete_expecting(
+                app,
+                &Caller::of_person(person, ctx),
+                name,
+                Some((noted, *revision)),
+            )
+            .await
+            .map_err(|e| match error_of(e) {
+                e if e.code == ErrorCode::ConflictRevision
+                    || e.code == ErrorCode::IntegrationNotFound =>
+                {
+                    changed(&format!("The integration {}", visible(name)))
+                }
+                e => e,
+            })?;
+            Ok(Done::Made)
+        }
+        Stored::BackendState {
+            name,
+            revision,
+            was,
+            state,
+            ..
+        } => {
+            // The record as the review noted it (the same state, the same
+            // revision) is checked under the backend's own lock.
+            super::backends::apply_state(
+                app,
+                name,
+                *state,
+                person.user.id,
+                Some((*revision, *was)),
+            )
+            .await
+            .map_err(|e| {
+                // A step that failed after the state was written: say so.
+                let written =
+                    e.0.detail
+                        .as_ref()
+                        .is_some_and(|d| d.get("state").is_some());
+                let mut e = error_of(e);
+                if written {
+                    e = e.with_detail(serde_json::json!({ "state_written": true }));
+                }
+                e
+            })?;
+            Ok(Done::Made)
+        }
         _ => {
             let _ = row;
             Err(Error::new(
                 ErrorCode::StorageDatabaseUnavailable,
-                "a review of an account or a group holds another change",
+                "a review of an account, a group, an integration or a backend holds another \
+                 change",
             ))
         }
     }
@@ -2324,8 +2747,246 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
                 visible(id),
                 members_text(members)
             )),
+            Stored::IntegrationCreate { facts, .. } => {
+                lines.extend(create_integration_words(facts))
+            }
+            Stored::IntegrationUpdate {
+                name,
+                id,
+                display_name,
+                sealed,
+                scopes,
+                connections,
+                ..
+            } => {
+                if let Some((was, new)) = display_name {
+                    lines.push(format!(
+                        "The display name of the integration {} (id {}) changes from {} to {}.",
+                        visible(name),
+                        visible(id),
+                        visible(was),
+                        visible(new)
+                    ));
+                }
+                if sealed.is_some() {
+                    lines.push(format!(
+                        "The client secret of the integration {} (id {}) is replaced. The new \
+                         secret is not shown; the page keeps it only until it is made.",
+                        visible(name),
+                        visible(id)
+                    ));
+                }
+                if let Some((was, new)) = scopes {
+                    lines.push(format!(
+                        "The scopes of the integration {} (id {}) change from {} to {}. Each of \
+                         its {} connection(s) must be made again by its user.",
+                        visible(name),
+                        visible(id),
+                        scopes_text(was),
+                        scopes_text(new),
+                        connections
+                    ));
+                }
+            }
+            Stored::IntegrationDelete {
+                name,
+                id,
+                template,
+                integration_kind,
+                connections,
+                spaces,
+                ..
+            } => lines.push(format!(
+                "The integration {} (id {}; template: {}; kind: {}) is deleted, with its {} \
+                 connection(s), the attachments of spaces to it, the grants given for them and \
+                 the Git sources of spaces through it: {}. The service is asked to revoke the \
+                 tokens of each connection.",
+                visible(name),
+                visible(id),
+                template.as_str(),
+                integration_kind.as_str(),
+                connections,
+                if spaces.is_empty() {
+                    "no space uses it".to_owned()
+                } else {
+                    format!(
+                        "the spaces {}",
+                        spaces
+                            .iter()
+                            .map(|n| visible(n))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
+            )),
+            Stored::BackendState {
+                name,
+                was,
+                state,
+                default,
+                configured,
+                spaces,
+                instances,
+                ..
+            } => {
+                lines.push(if was == state {
+                    format!(
+                        "The backend {} is {} already; this stops again what still runs on it.",
+                        visible(name),
+                        state.as_str()
+                    )
+                } else {
+                    format!(
+                        "The state of the backend {} changes from {} to {}.",
+                        visible(name),
+                        was.as_str(),
+                        state.as_str()
+                    )
+                });
+                lines.push(format!(
+                    "It has {spaces} space(s) and runs {instances} instance(s) now{}{}.",
+                    if *default {
+                        "; it is the default backend"
+                    } else {
+                        ""
+                    },
+                    if *configured {
+                        ""
+                    } else {
+                        "; it is not in the configuration"
+                    }
+                ));
+                lines.push(
+                    match state {
+                        BackendState::Open => {
+                            "It takes new spaces and runs its own; the instances of its spaces \
+                             are given back if it was stopped."
+                        }
+                        BackendState::Closed => {
+                            "It takes no new space; its spaces go on. The instances of its \
+                             spaces are given back if it was stopped."
+                        }
+                        _ => {
+                            "It starts nothing: its instances and runs are stopped, and its \
+                             spaces are unavailable."
+                        }
+                    }
+                    .to_owned(),
+                );
+            }
         }
     }
+    lines
+}
+
+/// What a change of an account, group, integration or backend that failed
+/// made: nothing, unless a backend's state was written and a step after it
+/// failed.
+fn admin_failure(error: Error, words: Vec<String>) -> Failed {
+    let written = error
+        .detail
+        .as_ref()
+        .is_some_and(|d| d.get("state_written").is_some());
+    if written {
+        Failed {
+            made: vec!["The state of the backend was written.".to_owned()],
+            begun: Vec::new(),
+            left: vec![
+                "The change is incomplete: the instances and runs may still run, or the \
+                 instances of its spaces are not all given back. Prepare a review to stop the \
+                 backend again (a stopped backend can be stopped again), or use `openseat \
+                 admin backends`."
+                    .to_owned(),
+            ],
+            error,
+        }
+    } else {
+        Failed {
+            made: Vec::new(),
+            begun: Vec::new(),
+            left: words,
+            error,
+        }
+    }
+}
+
+/// The names of the spaces that have the integration attached or a Git
+/// source through it, sorted.
+async fn spaces_using(
+    app: &App,
+    id: openseat_types::id::IntegrationId,
+) -> Result<Vec<String>, Error> {
+    let mut names = Vec::new();
+    for space in app.store.list_spaces().await? {
+        let attached = app
+            .store
+            .attachments(space.id)
+            .await?
+            .iter()
+            .any(|a| a.integration_id == id);
+        let sourced = app
+            .store
+            .source(space.id)
+            .await?
+            .is_some_and(|s| s.integration_id == id);
+        if attached || sourced {
+            names.push(space.name.to_string());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn scopes_text(scopes: &[String]) -> String {
+    if scopes.is_empty() {
+        "none".to_owned()
+    } else {
+        scopes
+            .iter()
+            .map(|s| visible(s))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// The lines of a new integration: what it is and where it points. The client
+/// secret is not among them, and not in `facts`.
+fn create_integration_words(facts: &IntegrationFacts) -> Vec<String> {
+    let mut lines = vec![format!(
+        "The integration {} is registered: template {}, kind {}, client id {}{}.",
+        visible(&facts.name),
+        facts.template.as_str(),
+        facts.integration_kind.as_str(),
+        visible(&facts.client_id),
+        match &facts.display_name {
+            Some(display) => format!(", display name {}", visible(display)),
+            None => String::new(),
+        }
+    )];
+    let addresses: Vec<String> = [
+        ("base address", &facts.base_url),
+        ("authorize address", &facts.authorize_url),
+        ("token address", &facts.token_url),
+        ("user-info address", &facts.userinfo_url),
+        ("revoke address", &facts.revoke_url),
+        ("account id field", &facts.account_id_field),
+        ("account name field", &facts.account_name_field),
+    ]
+    .into_iter()
+    .filter_map(|(what, value)| value.as_ref().map(|v| format!("{what} {}", visible(v))))
+    .collect();
+    if !addresses.is_empty() {
+        lines.push(format!(
+            "It talks to the service at: {}.",
+            addresses.join("; ")
+        ));
+    }
+    lines.push(format!("Its scopes: {}.", scopes_text(&facts.scopes)));
+    lines.push(
+        "Its client secret is stored sealed and is not shown here or anywhere after it is \
+         made."
+            .to_owned(),
+    );
     lines
 }
 
@@ -2565,14 +3226,9 @@ pub async fn perform(
     // A change of an account or a group is the only change of its review,
     // made as the person on the object as the review noted it.
     if stored.len() == 1 && stored[0].object().is_some() {
-        return perform_admin(app, person, row, &stored[0])
+        return perform_admin(app, person, ctx, row, &stored[0])
             .await
-            .map_err(|error| Failed {
-                made: Vec::new(),
-                begun: Vec::new(),
-                left: lines.concat(),
-                error,
-            });
+            .map_err(|error| admin_failure(error, lines.concat()));
     }
     let stopped = |error: Error, _made: usize| stopped_with(error, &[]);
     let changed = |what: &str| {
@@ -3011,8 +3667,13 @@ pub async fn perform(
             | Stored::UserResetPassword { .. }
             | Stored::GroupCreate { .. }
             | Stored::GroupMembers { .. }
-            | Stored::GroupDelete { .. } => Err(bad(
-                "a change of an account or a group is a review of its own",
+            | Stored::GroupDelete { .. }
+            | Stored::IntegrationCreate { .. }
+            | Stored::IntegrationUpdate { .. }
+            | Stored::IntegrationDelete { .. }
+            | Stored::BackendState { .. } => Err(bad(
+                "a change of an account, a group, an integration or a backend is a review of \
+                 its own",
             )),
             Stored::SecretSet {
                 name: secret,
@@ -3157,10 +3818,14 @@ mod tests {
             ReviewChange::GroupCreate { .. } => "group_create",
             ReviewChange::GroupMembers { .. } => "group_members",
             ReviewChange::GroupDelete { .. } => "group_delete",
+            ReviewChange::IntegrationCreate { .. } => "integration_create",
+            ReviewChange::IntegrationUpdate { .. } => "integration_update",
+            ReviewChange::IntegrationDelete { .. } => "integration_delete",
+            ReviewChange::BackendState { .. } => "backend_state",
         }
     }
 
-    const ALL_KINDS: [&str; 26] = [
+    const ALL_KINDS: [&str; 30] = [
         "settings",
         "secret_set",
         "secret_delete",
@@ -3187,6 +3852,10 @@ mod tests {
         "group_create",
         "group_members",
         "group_delete",
+        "integration_create",
+        "integration_update",
+        "integration_delete",
+        "backend_state",
     ];
 
     /// Every route the dashboard's token may not use, as the table of
@@ -3300,15 +3969,15 @@ mod tests {
             ),
             (
                 "t_integrations::CREATE",
-                none("an integration is the administrator's, with the client"),
+                Words::Of(Strong, &["integration_create"]),
             ),
             (
                 "t_integrations::UPDATE",
-                none("an integration is the administrator's, with the client"),
+                Words::Of(Strong, &["integration_update"]),
             ),
             (
                 "t_integrations::DELETE",
-                none("an integration is the administrator's, with the client"),
+                Words::Of(Strong, &["integration_delete"]),
             ),
             (
                 "t_integrations::DISCONNECT_MINE",
@@ -3327,7 +3996,7 @@ mod tests {
             ),
             (
                 "types::backends::SET_STATE",
-                none("an administrator's change of the Hub"),
+                Words::Of(Strong, &["backend_state"]),
             ),
             (
                 "types::rebuilds::CREATE",
@@ -3562,6 +4231,143 @@ mod tests {
         assert_eq!(strength_of(&[user]), Strength::Strong);
     }
 
+    fn github_facts() -> IntegrationFacts {
+        IntegrationFacts {
+            name: "github".into(),
+            display_name: Some("GitHub".into()),
+            template: Template::Github,
+            integration_kind: IntegrationKind::User,
+            base_url: None,
+            authorize_url: None,
+            token_url: None,
+            userinfo_url: None,
+            revoke_url: None,
+            account_id_field: None,
+            account_name_field: None,
+            client_id: "Iv1.abc".into(),
+            scopes: vec!["repo".into(), "read:user".into()],
+        }
+    }
+
+    #[test]
+    fn a_backend_whose_state_was_written_and_stop_failed_is_reported_as_incomplete() {
+        let half = Error::new(
+            ErrorCode::RequestInvalid,
+            "the backend `b` is stopped, but 1 step failed",
+        )
+        .with_detail(serde_json::json!({ "state_written": true }));
+        let failed = admin_failure(half, vec!["The state changes.".into()]);
+        let text = failed.lines();
+        assert!(
+            text.contains("The state of the backend was written."),
+            "{text}"
+        );
+        assert!(text.contains("The change is incomplete"), "{text}");
+        assert!(text.contains("openseat admin backends"), "{text}");
+        let plain = admin_failure(
+            Error::new(ErrorCode::RequestInvalid, "no"),
+            vec!["The state changes.".into()],
+        );
+        assert_eq!(
+            plain.lines(),
+            "Made before it stopped: nothing. Not made: The state changes."
+        );
+    }
+
+    #[test]
+    fn the_words_of_an_integration_and_a_backend_show_no_secret_and_name_what_changes() {
+        let one = |change: Stored| words(&[change]).join(" ");
+        let created = one(Stored::IntegrationCreate {
+            facts: github_facts(),
+            sealed: "k.SEALEDVALUE".into(),
+        });
+        assert!(created.contains("The integration github is registered: template github, kind user, client id Iv1.abc, display name GitHub."), "{created}");
+        assert!(created.contains("Its scopes: repo read:user."), "{created}");
+        assert!(created.contains("sealed and is not shown"), "{created}");
+        assert!(!created.contains("SEALEDVALUE"), "{created}");
+        // The facts of a request hold no secret: the request with one is made
+        // from them and the secret given apart.
+        let body = github_facts().with_secret("the-secret");
+        assert_eq!(body.client_secret.expose(), "the-secret");
+        assert!(
+            !serde_json::to_string(&github_facts())
+                .unwrap()
+                .contains("secret")
+        );
+        let update = one(Stored::IntegrationUpdate {
+            name: "github".into(),
+            id: "i1".into(),
+            revision: 3,
+            display_name: Some(("GitHub".into(), "GH".into())),
+            sealed: Some("k.SEALEDVALUE".into()),
+            scopes: Some((vec!["repo".into()], vec!["repo".into(), "read:user".into()])),
+            connections: 4,
+        });
+        assert_eq!(
+            update,
+            "The display name of the integration github (id i1) changes from GitHub to GH. \
+             The client secret of the integration github (id i1) is replaced. The new secret \
+             is not shown; the page keeps it only until it is made. The scopes of the \
+             integration github (id i1) change from repo to repo read:user. Each of its 4 \
+             connection(s) must be made again by its user."
+        );
+        assert!(!update.contains("SEALEDVALUE"));
+        assert_eq!(
+            one(Stored::IntegrationDelete {
+                name: "github".into(),
+                id: "i1".into(),
+                revision: 3,
+                template: Template::Github,
+                integration_kind: IntegrationKind::User,
+                connections: 2,
+                spaces: vec!["docs".into(), "report".into()],
+            }),
+            "The integration github (id i1; template: github; kind: user) is deleted, with its \
+             2 connection(s), the attachments of spaces to it, the grants given for them and \
+             the Git sources of spaces through it: the spaces docs, report. The service is \
+             asked to revoke the tokens of each connection."
+        );
+        let backend = one(Stored::BackendState {
+            name: "default".into(),
+            revision: 2,
+            was: BackendState::Open,
+            state: BackendState::Stopped,
+            default: true,
+            configured: true,
+            spaces: 3,
+            instances: 5,
+        });
+        assert!(
+            backend.starts_with(
+                "The state of the backend default changes from open to stopped. It has 3 space(s) \
+             and runs 5 instance(s) now; it is the default backend."
+            ),
+            "{backend}"
+        );
+        assert!(
+            backend.contains("its instances and runs are stopped"),
+            "{backend}"
+        );
+        // Every one has an object, which the page names and the person types.
+        assert_eq!(
+            Stored::BackendState {
+                name: "b".into(),
+                revision: 1,
+                was: BackendState::Open,
+                state: BackendState::Closed,
+                default: false,
+                configured: false,
+                spaces: 0,
+                instances: 0,
+            }
+            .object(),
+            Some(ReviewObject {
+                kind: ObjectKind::Backend,
+                name: "b".into()
+            })
+        );
+    }
+
     fn facts(schedule: &str, timezone: &str, missed: Missed) -> ScheduleFacts {
         ScheduleFacts {
             schedule: schedule.to_owned(),
@@ -3689,6 +4495,38 @@ mod tests {
                         id: "i".into(),
                         revision: 1,
                         members: Vec::new(),
+                    },
+                    "integration_create" => Stored::IntegrationCreate {
+                        facts: github_facts(),
+                        sealed: String::new(),
+                    },
+                    "integration_update" => Stored::IntegrationUpdate {
+                        name: "g".into(),
+                        id: "i".into(),
+                        revision: 1,
+                        display_name: Some(("A".into(), "B".into())),
+                        sealed: None,
+                        scopes: None,
+                        connections: 0,
+                    },
+                    "integration_delete" => Stored::IntegrationDelete {
+                        name: "g".into(),
+                        id: "i".into(),
+                        revision: 1,
+                        template: Template::Github,
+                        integration_kind: IntegrationKind::User,
+                        connections: 0,
+                        spaces: Vec::new(),
+                    },
+                    "backend_state" => Stored::BackendState {
+                        name: "b".into(),
+                        revision: 1,
+                        was: BackendState::Open,
+                        state: BackendState::Stopped,
+                        default: false,
+                        configured: true,
+                        spaces: 0,
+                        instances: 0,
                     },
                     _ => continue,
                 };
