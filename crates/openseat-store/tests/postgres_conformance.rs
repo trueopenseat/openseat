@@ -411,6 +411,8 @@ cases! {
         conformance::runs::a_living_member_s_run_is_not_moved,
     runs_an_output_is_written_by_its_runs_holder_only =>
         conformance::runs::an_output_is_written_by_its_runs_holder_only,
+    runs_a_lone_member_takes_the_run_of_a_one_node_space =>
+        conformance::runs::a_lone_member_takes_the_run_of_a_one_node_space,
     schedules_a_look_reads_only_the_schedules_that_are_due =>
         conformance::schedules::a_look_reads_only_the_schedules_that_are_due,
     schedules_each_variant_has_a_schedule_of_its_own =>
@@ -582,6 +584,28 @@ cases! {
 // Placement (5.2c1).
 cases! {
     placement_a_claim_adds_one => conformance::placement::a_claim_adds_one,
+    placement_the_first_claim_writes_the_holder =>
+        conformance::placement::the_first_claim_writes_the_holder,
+    placement_a_change_to_one_names_the_holder_and_a_change_to_any_frees_it =>
+        conformance::placement::a_change_to_one_names_the_holder_and_a_change_to_any_frees_it,
+    placement_a_claim_that_does_not_ask_for_one_node_keeps_the_holder_and_a_draining_member_is_not_named =>
+        conformance::placement::a_claim_that_does_not_ask_for_one_node_keeps_the_holder_and_a_draining_member_is_not_named,
+    placement_the_confirmation_counts_a_draining_member_that_runs_instances =>
+        conformance::placement::the_confirmation_counts_a_draining_member_that_runs_instances,
+    placement_the_confirmation_counts_a_draining_member_that_runs_a_user_s_own_instance =>
+        conformance::placement::the_confirmation_counts_a_draining_member_that_runs_a_user_s_own_instance,
+    placement_the_confirmation_is_recorded_once =>
+        conformance::placement::the_confirmation_is_recorded_once,
+    placement_another_member_s_claim_is_refused_with_the_holder =>
+        conformance::placement::another_member_s_claim_is_refused_with_the_holder,
+    placement_the_holder_named_by_a_change_has_the_most_instances =>
+        conformance::placement::the_holder_named_by_a_change_has_the_most_instances,
+    runs_the_first_take_of_a_space_kept_on_one_member_makes_its_holder =>
+        conformance::runs::the_first_take_of_a_space_kept_on_one_member_makes_its_holder,
+    runs_a_draining_member_takes_no_run_of_a_space_without_a_holder =>
+        conformance::runs::a_draining_member_takes_no_run_of_a_space_without_a_holder,
+    placement_the_second_member_waits_for_the_confirmation =>
+        conformance::placement::the_second_member_waits_for_the_confirmation,
     placement_the_maximum_and_a_stale_number =>
         conformance::placement::the_maximum_and_a_stale_number,
     placement_a_new_number_for_the_same_instances =>
@@ -599,6 +623,8 @@ cases! {
     placement_a_member_that_leaves => conformance::placement::a_member_that_leaves,
     placement_the_succession_moves_the_places =>
         conformance::placement::the_succession_moves_the_places,
+    placement_the_succession_moves_the_held_spaces =>
+        conformance::placement::the_succession_moves_the_held_spaces,
     placement_one_of_two_scales_down => conformance::placement::one_of_two_scales_down,
     placement_the_members_share_one_maximum =>
         conformance::placement::the_members_share_one_maximum,
@@ -1030,13 +1056,16 @@ fn migration_18_is_sqlite_s_translated() {
     assert!(postgres.iter().all(|s| !s.contains("STRICT")));
 }
 
-/// Undoes migrations 29 to 20 on Postgres: the note of a change, the proofs
+/// Undoes migrations 30 to 20 on Postgres: the confirmation of 5.2c3, the note of a change, the proofs
 /// of reviews, the table of reviews, the tables of the dashboard's token,
 /// the count of bound instances of 5.2c2, the claims of 5.2b2, then the
 /// tables of placement of 5.2c1, then the deadline column and the table of
 /// the spaces' rows, then the members' tables of 5.2a1, then the
 /// installation's id.
-const UNDO_20: &str = "ALTER TABLE changes DROP COLUMN note;
+const UNDO_20: &str = "ALTER TABLE installation DROP COLUMN confirmed_by;
+    ALTER TABLE installation DROP COLUMN confirmed_at;
+    DELETE FROM schema_migrations WHERE number = 30;
+    ALTER TABLE changes DROP COLUMN note;
     DELETE FROM schema_migrations WHERE number = 29;
     DROP TABLE review_proofs;
     DELETE FROM schema_migrations WHERE number = 28;
@@ -1063,10 +1092,13 @@ const UNDO_20: &str = "ALTER TABLE changes DROP COLUMN note;
     DROP TABLE installation;
     DELETE FROM schema_migrations WHERE number = 20;";
 
-/// Undoes migrations 25, 24, 23, 22, 21, 20, 19 and 18 on Postgres, as `UNDO_20`,
+/// Undoes migrations 30 to 18 on Postgres, as `UNDO_20`,
 /// `UNDO_19` and `UNDO_18` of the SQLite tests do there: what the
 /// baseline at 17 had is left.
-const UNDO_18: &str = "ALTER TABLE changes DROP COLUMN note;
+const UNDO_18: &str = "ALTER TABLE installation DROP COLUMN confirmed_by;
+    ALTER TABLE installation DROP COLUMN confirmed_at;
+    DELETE FROM schema_migrations WHERE number = 30;
+    ALTER TABLE changes DROP COLUMN note;
     DELETE FROM schema_migrations WHERE number = 29;
     DROP TABLE review_proofs;
     DELETE FROM schema_migrations WHERE number = 28;
@@ -1139,7 +1171,7 @@ async fn a_populated_database_at_17_takes_migration_18() {
             .unwrap();
     assert_eq!(
         applied,
-        [17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
+        [17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
     );
     assert_eq!(
         store.space(space.id).await.unwrap().unwrap().name,
@@ -1847,6 +1879,9 @@ const WRITE_METHODS: &[&str] = &[
     "make_place",
     "raise_wanted",
     "set_own_entries",
+    "hold_space",
+    "free_space",
+    "confirm_several_nodes",
 ];
 
 const POLICY: AttemptPolicy = AttemptPolicy {

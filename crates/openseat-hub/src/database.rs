@@ -2118,6 +2118,9 @@ mod tests {
             .await
             .unwrap();
         for undo in [
+            "ALTER TABLE installation DROP COLUMN confirmed_by",
+            "ALTER TABLE installation DROP COLUMN confirmed_at",
+            "DELETE FROM schema_migrations WHERE number = 30",
             "ALTER TABLE changes DROP COLUMN note",
             "DELETE FROM schema_migrations WHERE number = 29",
             "DROP TABLE review_proofs",

@@ -753,7 +753,11 @@ async fn new_instances_run_from_the_new_tree_and_the_old_tree_goes_with_its_last
         space: b.id,
         version: version.id,
         wanted,
-        limits: PlaceLimits { max: 4, min: 1 },
+        limits: PlaceLimits {
+            max: 4,
+            min: 1,
+            one: false,
+        },
         reason: ClaimReason::Demand,
         user: None,
     };

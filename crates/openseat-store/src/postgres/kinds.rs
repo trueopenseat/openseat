@@ -380,9 +380,13 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("set_approved", Kind::R, Guard::None),
     // integrations.rs
     ("insert_integration", Kind::R, Guard::None),
-    ("update_integration", Kind::R, Guard::None),
     // The spaces that have it attached are locked first, in the order of
     // their ids, then the integration's own row (stage 5, piece 5.2c2).
+    (
+        "update_integration",
+        Kind::P,
+        Guard::First(integrations::LOCK_ATTACHED_SPACES),
+    ),
     (
         "delete_integration",
         Kind::P,
@@ -582,6 +586,21 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Kind::C,
         Guard::First(members::PLACE_PLACEMENT),
     ),
+    // The holder of a space is written under the placement row's lock
+    // (piece 5.2c3).
+    (
+        "hold_space",
+        Kind::C,
+        Guard::First(members::PLACE_PLACEMENT),
+    ),
+    (
+        "free_space",
+        Kind::C,
+        Guard::First(members::PLACE_PLACEMENT),
+    ),
+    // One statement, conditional on the row: the confirmation is recorded
+    // once (C98).
+    ("confirm_several_nodes", Kind::R, Guard::None),
 ];
 
 /// The kind and guard of a method; `None` for one the table leaves out.

@@ -1272,6 +1272,7 @@ pub async fn the_gate_of_a_space_s_runs_holds_among_many<S: Store + Clone + 'sta
             waiting.push(next);
         }
         let room = TakeGate {
+            one: false,
             per_space: Some(2),
             concurrency: Concurrency::Allow,
         };

@@ -41,6 +41,7 @@ async fn first<S: Store>(store: &S, name: &str) -> Member {
 /// A further member, seen by `witness` and active.
 async fn further<S: Store>(store: &S, name: &str, witness: &Member) -> Member {
     let member = joined(store, name).await;
+    super::members::confirmed(store).await;
     assert!(store.witness_member(&member.id, &witness.id).await.unwrap());
     assert_eq!(
         store.activate_member(&member.id).await.unwrap(),
@@ -87,7 +88,11 @@ fn asked(
         space,
         version,
         wanted,
-        limits: PlaceLimits { max, min },
+        limits: PlaceLimits {
+            max,
+            min,
+            one: false,
+        },
         reason,
         user: None,
     }
@@ -608,6 +613,7 @@ pub async fn the_comparison_subtracts_and_adds_nothing<S: Store>(store: &S) {
         wanted: 0,
         user: None,
         count,
+        unplaced: 0,
     };
     // As the entries say: no change.
     let before = (revision(store, site).await, revision(store, other).await);
@@ -726,6 +732,7 @@ pub async fn a_user_s_own_instance<S: Store>(store: &S) {
         wanted: 0,
         user: Some(ada),
         count,
+        unplaced: 0,
     };
     assert_eq!(
         store.set_own_entries(&alpha.id, &[runs(1)]).await.unwrap(),
@@ -749,6 +756,27 @@ pub async fn a_user_s_own_instance<S: Store>(store: &S) {
     assert_eq!(
         store.bound_instance(site, ada).await.unwrap(),
         Some(alpha.id.clone())
+    );
+    assert_eq!(
+        store.set_own_entries(&alpha.id, &[]).await.unwrap(),
+        Vec::new()
+    );
+    assert_eq!(store.bound_instance(site, ada).await.unwrap(), None);
+    // An instance of the user that runs without a place keeps the row:
+    // the entry goes with the comparison, and the row stays while the
+    // instance runs (C155(2)).
+    assert_eq!(store.claim_place(&own).await.unwrap(), Claimed::Yes);
+    let unplaced = RunningPlaces {
+        count: 0,
+        unplaced: 1,
+        ..runs(0)
+    };
+    store.set_own_entries(&alpha.id, &[unplaced]).await.unwrap();
+    assert_eq!(store.entries_of(site).await.unwrap(), Vec::new());
+    assert_eq!(
+        store.bound_instance(site, ada).await.unwrap(),
+        Some(alpha.id.clone()),
+        "the row of a user whose instance runs without a place was freed"
     );
     assert_eq!(
         store.set_own_entries(&alpha.id, &[]).await.unwrap(),
@@ -947,6 +975,39 @@ pub async fn the_succession_moves_the_places<S: Store>(store: &S) {
         claim(store, &earlier, site, one, 0, (4, 2), ClaimReason::Demand).await,
         Claimed::Full
     );
+}
+
+/// The succession gives the spaces the earlier member held to its
+/// successor, and no other (C83, C100).
+pub async fn the_succession_moves_the_held_spaces<S: Store>(store: &S) {
+    let earlier = first(store, "alpha").await;
+    // A fresh member is not taken for a stale one by the join below.
+    store.beat(&earlier.id, None).await.unwrap();
+    let other = further(store, "beta", &earlier).await;
+    let site = a_space(store, "site").await;
+    let kept = a_space(store, "kept").await;
+    assert_eq!(
+        store.hold_space(site, &earlier.id).await.unwrap(),
+        Some(earlier.id.clone())
+    );
+    assert_eq!(
+        store.hold_space(kept, &other.id).await.unwrap(),
+        Some(other.id.clone())
+    );
+    let mut new = new_member("alpha");
+    new.host.pid = 4712;
+    let succeeding = JoinRule {
+        succeeds: Some(earlier.id.clone()),
+        ..rule()
+    };
+    let Joined::Member(successor) = store.join_member(&new, &succeeding).await.unwrap() else {
+        panic!("the successor joins");
+    };
+    assert_eq!(
+        store.holder_of(site).await.unwrap(),
+        Some(successor.id.clone())
+    );
+    assert_eq!(store.holder_of(kept).await.unwrap(), Some(other.id.clone()));
 }
 
 // ---------------------------------------------------------------------
@@ -1706,4 +1767,456 @@ pub async fn delete_address_raises_the_number<S: Store>(store: &S) {
         .unwrap()
         .expect("the address");
     assert_eq!(number(store, site.id).await, before + 1);
+}
+
+// ---------------------------------------------------------------------
+// A space that one member holds (stage 5, piece 5.2c3; C75).
+
+/// A claim of `node` for a space kept on one member (`one`), or not.
+fn asked_one(node: &Member, space: SpaceId, version: VersionId, one: bool) -> PlaceClaim {
+    let mut claim = asked(node, space, version, 0, (4, 0), ClaimReason::Demand);
+    claim.limits.one = one;
+    claim
+}
+
+/// [C75] The first claim of a space kept on one member writes the holder
+/// and the same member claims on; `hold_space` and `free_space` are the
+/// calls for the rest, and a claim of a space that is not asked to be so
+/// kept leaves the holder as it is (C157).
+pub async fn the_first_claim_writes_the_holder<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let site = a_space(store, "site").await;
+    let one = VersionId::new();
+    assert_eq!(store.holder_of(site).await.unwrap(), None);
+    // A claim of a space that is not kept on one member writes none.
+    assert_eq!(
+        store
+            .claim_place(&asked_one(&alpha, site, one, false))
+            .await
+            .unwrap(),
+        Claimed::Yes
+    );
+    assert_eq!(store.holder_of(site).await.unwrap(), None);
+    assert_eq!(
+        store
+            .claim_place(&asked_one(&alpha, site, one, true))
+            .await
+            .unwrap(),
+        Claimed::Yes
+    );
+    assert_eq!(store.holder_of(site).await.unwrap(), Some(alpha.id.clone()));
+    assert_eq!(
+        store.placement_of(site).await.unwrap().unwrap().holder,
+        Some(alpha.id.clone())
+    );
+    // The holder claims on.
+    assert_eq!(
+        store
+            .claim_place(&asked_one(&alpha, site, one, true))
+            .await
+            .unwrap(),
+        Claimed::Yes
+    );
+    // Freeing is by the holder only; a stranger changes nothing.
+    assert!(!store.free_space(site, &NodeId::new()).await.unwrap());
+    assert_eq!(store.holder_of(site).await.unwrap(), Some(alpha.id.clone()));
+    assert!(store.free_space(site, &alpha.id).await.unwrap());
+    assert!(!store.free_space(site, &alpha.id).await.unwrap());
+    assert_eq!(store.holder_of(site).await.unwrap(), None);
+    // `hold_space` makes the member the holder, once.
+    assert_eq!(
+        store.hold_space(site, &alpha.id).await.unwrap(),
+        Some(alpha.id.clone())
+    );
+    assert_eq!(store.holder_of(site).await.unwrap(), Some(alpha.id.clone()));
+    // A claim that does not ask for one node, at the present number,
+    // does not free it (C157).
+    assert_eq!(
+        store
+            .claim_place(&asked_one(&alpha, site, one, false))
+            .await
+            .unwrap(),
+        Claimed::Yes
+    );
+    assert_eq!(store.holder_of(site).await.unwrap(), Some(alpha.id.clone()));
+    assert!(store.free_space(site, &alpha.id).await.unwrap());
+    // A space that does not exist, and a member that is not one, have
+    // no holder to make.
+    assert_eq!(
+        store.hold_space(SpaceId::new(), &alpha.id).await.unwrap(),
+        None
+    );
+    assert_eq!(store.hold_space(site, &NodeId::new()).await.unwrap(), None);
+    assert_eq!(store.holder_of(site).await.unwrap(), None);
+}
+
+/// [C75] A change of the space's own settings to `"one"` names the holder
+/// from the instances there are, and a change to `"any"` frees it.
+pub async fn a_change_to_one_names_the_holder_and_a_change_to_any_frees_it<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let (_, mut site) = a_stored_space(store, "site").await;
+    let version = VersionId::new();
+    // No instance: nothing to name.
+    site.settings.capacity.nodes = Some(openseat_types::settings::Nodes::One);
+    store
+        .update_title_settings_and_self_access(&site, None)
+        .await
+        .unwrap();
+    assert_eq!(store.holder_of(site.id).await.unwrap(), None);
+    let wanted = number(store, site.id).await;
+    assert_eq!(
+        claim(
+            store,
+            &alpha,
+            site.id,
+            version,
+            wanted,
+            (4, 0),
+            ClaimReason::Demand
+        )
+        .await,
+        Claimed::Yes
+    );
+    assert_eq!(store.holder_of(site.id).await.unwrap(), None);
+    let mut again = store.space(site.id).await.unwrap().unwrap();
+    again.title = Some("Changed".to_owned());
+    store.update_space(&again).await.unwrap();
+    assert_eq!(
+        store.holder_of(site.id).await.unwrap(),
+        Some(alpha.id.clone()),
+        "a write while the setting is `one` names the holder"
+    );
+    let mut any = store.space(site.id).await.unwrap().unwrap();
+    any.settings.capacity.nodes = Some(openseat_types::settings::Nodes::Any);
+    store
+        .update_title_settings_and_self_access(&any, None)
+        .await
+        .unwrap();
+    assert_eq!(store.holder_of(site.id).await.unwrap(), None);
+}
+
+/// [C75] While a holder is set, a claim of another member is refused and
+/// names the holder, and writes no entry; a claim at a stale number is
+/// still stale.
+pub async fn another_member_s_claim_is_refused_with_the_holder<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let beta = further(store, "beta", &alpha).await;
+    let site = a_space(store, "site").await;
+    let other = a_space(store, "other").await;
+    let version = VersionId::new();
+    assert_eq!(
+        store
+            .claim_place(&asked_one(&alpha, site, version, true))
+            .await
+            .unwrap(),
+        Claimed::Yes
+    );
+    let before = revision(store, site).await;
+    for _ in 0..2 {
+        assert_eq!(
+            store
+                .claim_place(&asked_one(&beta, site, version, true))
+                .await
+                .unwrap(),
+            Claimed::HeldBy(alpha.id.clone())
+        );
+    }
+    assert_eq!(
+        revision(store, site).await,
+        before,
+        "a refusal writes nothing"
+    );
+    assert_eq!(
+        store.entries_of(site).await.unwrap(),
+        vec![entry(site, &alpha.id, version, 0, 1)]
+    );
+    let mut stale = asked_one(&beta, site, version, true);
+    stale.wanted = 7;
+    assert_eq!(
+        store.claim_place(&stale).await.unwrap(),
+        Claimed::Stale { wanted: 0 }
+    );
+    // Another space is not held, and the same member may hold it.
+    assert_eq!(
+        store
+            .claim_place(&asked_one(&beta, other, version, true))
+            .await
+            .unwrap(),
+        Claimed::Yes
+    );
+    assert_eq!(store.holder_of(other).await.unwrap(), Some(beta.id.clone()));
+    // `hold_space` answers the holder to another member.
+    assert_eq!(
+        store.hold_space(site, &beta.id).await.unwrap(),
+        Some(alpha.id.clone())
+    );
+    // Freed, and with no instance of the first, the other member may
+    // hold it: the instances there are name the holder (C75).
+    assert!(store.free_space(site, &alpha.id).await.unwrap());
+    assert_eq!(
+        store
+            .claim_place(&asked_one(&beta, site, version, true))
+            .await
+            .unwrap(),
+        Claimed::HeldBy(alpha.id.clone()),
+        "alpha still has an instance"
+    );
+    assert!(store.free_space(site, &alpha.id).await.unwrap());
+    store
+        .release_place(&alpha.id, site, version, 0, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .claim_place(&asked_one(&beta, site, version, true))
+            .await
+            .unwrap(),
+        Claimed::Yes
+    );
+    assert_eq!(store.holder_of(site).await.unwrap(), Some(beta.id.clone()));
+}
+
+/// [C75] When the setting changes to `"one"` while several members have
+/// instances, the change's transaction names the member with the most
+/// instances, the lowest id among equals.
+pub async fn the_holder_named_by_a_change_has_the_most_instances<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let beta = further(store, "beta", &alpha).await;
+    let gamma = further(store, "gamma", &alpha).await;
+    let (_, mut site) = a_stored_space(store, "site").await;
+    let version = VersionId::new();
+    let wanted = store.make_place(site.id).await.unwrap();
+    for (member, count) in [(&alpha, 1), (&beta, 2), (&gamma, 2)] {
+        for _ in 0..count {
+            assert_eq!(
+                claim(
+                    store,
+                    member,
+                    site.id,
+                    version,
+                    wanted,
+                    (8, 0),
+                    ClaimReason::Demand
+                )
+                .await,
+                Claimed::Yes
+            );
+        }
+    }
+    site.settings.capacity.nodes = Some(openseat_types::settings::Nodes::One);
+    store
+        .update_title_settings_and_self_access(&site, None)
+        .await
+        .unwrap();
+    let lowest = if beta.id.as_str() < gamma.id.as_str() {
+        &beta
+    } else {
+        &gamma
+    };
+    assert_eq!(
+        store.holder_of(site.id).await.unwrap(),
+        Some(lowest.id.clone()),
+        "most instances, the lowest id among equals"
+    );
+    // The members that are not the holder are refused from now on.
+    let wanted = number(store, site.id).await;
+    let mut ask = asked_one(&alpha, site.id, version, true);
+    ask.wanted = wanted;
+    assert_eq!(
+        store.claim_place(&ask).await.unwrap(),
+        Claimed::HeldBy(lowest.id.clone())
+    );
+
+    // One member with more than the others wins whatever its id.
+    let (_, mut busy) = a_stored_space(store, "busy").await;
+    let wanted = store.make_place(busy.id).await.unwrap();
+    for (member, count) in [(&alpha, 3), (&beta, 1), (&gamma, 2)] {
+        for _ in 0..count {
+            claim(
+                store,
+                member,
+                busy.id,
+                version,
+                wanted,
+                (8, 0),
+                ClaimReason::Demand,
+            )
+            .await;
+        }
+    }
+    busy.settings.capacity.nodes = Some(openseat_types::settings::Nodes::One);
+    store
+        .update_title_settings_and_self_access(&busy, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.holder_of(busy.id).await.unwrap(),
+        Some(alpha.id.clone())
+    );
+}
+
+/// [C98] The second member of an installation stays `joining` until the
+/// confirmation is recorded, which is recorded once and read back.
+pub async fn the_second_member_waits_for_the_confirmation<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    assert_eq!(store.confirmation().await.unwrap(), None);
+    let beta = joined(store, "beta").await;
+    assert_eq!(
+        store.activate_member(&beta.id).await.unwrap(),
+        MemberActivated::Unconfirmed
+    );
+    assert_eq!(
+        store.activate_member(&beta.id).await.unwrap(),
+        MemberActivated::Unconfirmed
+    );
+    assert!(store.confirm_several_nodes(UserId::new()).await.unwrap());
+    let at = store.confirmation().await.unwrap().expect("recorded");
+    // Once: a second confirmation changes nothing.
+    assert!(!store.confirm_several_nodes(UserId::new()).await.unwrap());
+    assert_eq!(store.confirmation().await.unwrap(), Some(at));
+    assert!(store.witness_member(&beta.id, &alpha.id).await.unwrap());
+    assert_eq!(
+        store.activate_member(&beta.id).await.unwrap(),
+        MemberActivated::Yes
+    );
+    // A third member is not asked again.
+    let gamma = joined(store, "gamma").await;
+    store.witness_member(&gamma.id, &alpha.id).await.unwrap();
+    assert_eq!(
+        store.activate_member(&gamma.id).await.unwrap(),
+        MemberActivated::Yes
+    );
+}
+
+/// [C98] On every database: the confirmation is recorded once; the first
+/// member needs none.
+pub async fn the_confirmation_is_recorded_once<S: Store>(store: &S) {
+    assert_eq!(store.confirmation().await.unwrap(), None);
+    let alpha = joined(store, "alpha").await;
+    assert_eq!(
+        store.activate_member(&alpha.id).await.unwrap(),
+        MemberActivated::Yes
+    );
+    assert!(store.confirm_several_nodes(UserId::new()).await.unwrap());
+    assert!(store.confirmation().await.unwrap().is_some());
+    assert!(!store.confirm_several_nodes(UserId::new()).await.unwrap());
+}
+
+/// [C157] A claim that does not ask for one node, by the holder or by
+/// another member, never clears the holder; a draining member is never
+/// named holder, by a claim or by `hold_space`.
+pub async fn a_claim_that_does_not_ask_for_one_node_keeps_the_holder_and_a_draining_member_is_not_named<
+    S: Store,
+>(
+    store: &S,
+) {
+    let alpha = first(store, "alpha").await;
+    let beta = further(store, "beta", &alpha).await;
+    let site = a_space(store, "site").await;
+    let version = VersionId::new();
+    assert_eq!(
+        store
+            .claim_place(&asked_one(&alpha, site, version, true))
+            .await
+            .unwrap(),
+        Claimed::Yes
+    );
+    for member in [&beta, &alpha, &beta] {
+        assert_eq!(
+            store
+                .claim_place(&asked_one(member, site, version, false))
+                .await
+                .unwrap(),
+            Claimed::Yes
+        );
+        assert_eq!(
+            store.holder_of(site).await.unwrap(),
+            Some(alpha.id.clone()),
+            "a claim that does not ask for one node clears nothing"
+        );
+    }
+    // Only freeing clears it.
+    assert!(store.free_space(site, &alpha.id).await.unwrap());
+    assert_eq!(store.holder_of(site).await.unwrap(), None);
+
+    // A draining member is not named: not by its own claim, not by
+    // `hold_space`, and not by the instances it has.
+    let gamma = further(store, "gamma", &alpha).await;
+    let quiet = a_space(store, "quiet").await;
+    assert!(store.drain_member(&gamma.id, None).await.unwrap());
+    assert_eq!(
+        store
+            .claim_place(&asked_one(&gamma, quiet, version, true))
+            .await
+            .unwrap(),
+        Claimed::Full
+    );
+    assert_eq!(store.hold_space(quiet, &gamma.id).await.unwrap(), None);
+    assert_eq!(store.holder_of(quiet).await.unwrap(), None);
+    assert_eq!(
+        store.hold_space(quiet, &beta.id).await.unwrap(),
+        Some(beta.id.clone())
+    );
+}
+
+/// [C157] The confirmation of a second node counts every member that
+/// still runs instances, a draining one too.
+pub async fn the_confirmation_counts_a_draining_member_that_runs_instances<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let site = a_space(store, "site").await;
+    let version = VersionId::new();
+    assert_eq!(
+        store
+            .claim_place(&asked_one(&alpha, site, version, false))
+            .await
+            .unwrap(),
+        Claimed::Yes
+    );
+    assert!(store.drain_member(&alpha.id, None).await.unwrap());
+    let beta = joined(store, "beta").await;
+    assert_eq!(
+        store.activate_member(&beta.id).await.unwrap(),
+        MemberActivated::Unconfirmed,
+        "the draining member still runs an instance"
+    );
+    store
+        .release_place(&alpha.id, site, version, 0, None)
+        .await
+        .unwrap();
+    assert_ne!(
+        store.activate_member(&beta.id).await.unwrap(),
+        MemberActivated::Unconfirmed,
+        "nothing runs on the draining member any more"
+    );
+}
+
+/// [C158(4)] A draining member that runs only users' own instances still
+/// counts for the confirmation of a second node.
+pub async fn the_confirmation_counts_a_draining_member_that_runs_a_user_s_own_instance<S: Store>(
+    store: &S,
+) {
+    let alpha = first(store, "alpha").await;
+    let site = a_space(store, "site").await;
+    let version = VersionId::new();
+    let ada = UserId::new();
+    let own = PlaceClaim {
+        user: Some(ada),
+        ..asked(&alpha, site, version, 0, (4, 0), ClaimReason::Demand)
+    };
+    assert_eq!(store.claim_place(&own).await.unwrap(), Claimed::Yes);
+    assert!(store.drain_member(&alpha.id, None).await.unwrap());
+    let beta = joined(store, "beta").await;
+    assert_eq!(
+        store.activate_member(&beta.id).await.unwrap(),
+        MemberActivated::Unconfirmed,
+        "the draining member still runs a user's own instance"
+    );
+    store
+        .release_place(&alpha.id, site, version, 0, Some(ada))
+        .await
+        .unwrap();
+    assert_ne!(
+        store.activate_member(&beta.id).await.unwrap(),
+        MemberActivated::Unconfirmed
+    );
 }

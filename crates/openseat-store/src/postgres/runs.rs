@@ -567,14 +567,23 @@ impl RunRepo for PgStore {
         let space = run.space_id.to_string();
         with_retry!(self, "take_run", |tx| {
             tx.guard_placement(&space).await?;
-            let holder = tx
-                .optional(sql(HOLDER).bind(&space), optional_text_from)
-                .await?
-                .flatten();
-            if let Some(holder) = holder
-                && holder != node.as_str()
+            let holder = if gate.one {
+                super::placement::hold_in(tx, &space, node.as_str()).await?
+            } else {
+                tx.optional(sql(HOLDER).bind(&space), optional_text_from)
+                    .await?
+                    .flatten()
+            };
+            if let Some(holder) = &holder
+                && holder.as_str() != node.as_str()
             {
-                return Ok(End::Rollback(Taken::HeldBy(NodeId(holder))));
+                return Ok(End::Rollback(Taken::HeldBy(NodeId(holder.clone()))));
+            }
+            // A member that may hold no place (a draining one) takes no
+            // run of a one-node space that has no holder (C158(3)): the
+            // run waits for one that may.
+            if gate.one && holder.is_none() {
+                return Ok(End::Rollback(Taken::NoRoom));
             }
             // A take whose answer was lost was made (C41, C129(3)): the
             // row is `running` under this member with the instance this

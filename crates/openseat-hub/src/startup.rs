@@ -1389,6 +1389,8 @@ pub fn server(app: &Arc<App>) -> Arc<Server> {
         ),
         store: app.store.clone(),
         backends: Arc::clone(&app.backends),
+        respec: app.placing.as_ref().map(|(_, respec)| Arc::clone(respec)),
+        respecced: Default::default(),
     };
     let proxy = ProxyService::with_slots(
         Arc::new(slots),

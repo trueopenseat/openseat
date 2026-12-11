@@ -61,6 +61,19 @@ pub fn fingerprints(
     // the configuration, which is shown and never enforced.
     put("cluster.node_timeout", json(&config.cluster.node_timeout));
     put("cluster.run_grace", json(&config.cluster.run_grace));
+    // The name of the balancer's cookie (C110).
+    put(
+        "cluster.balancer_cookie",
+        json(&config.cluster.balancer_cookie),
+    );
+    // Whether a space is limited to one node is decided alike on every
+    // node (C157): the installation's default, and the operator's content
+    // type definitions as a whole (C158(1)).
+    put(
+        "defaults.capacity.nodes",
+        json(&config.defaults.capacity.nodes),
+    );
+    put(CONTENT_TYPES, content_type_files(config));
     // The kind of the shared file system, and for NFS its major version.
     let (kind, major) = match mount {
         Some(mount) => (mount_kind_text(mount.kind.clone()), mount.nfs_major),
@@ -101,6 +114,40 @@ pub fn fingerprints(
         rest_of_configuration(config),
     );
     found
+}
+
+/// The name of the item for the operator's content type definitions.
+pub const CONTENT_TYPES: &str = "content_types.files";
+
+/// The operator's content type definitions as the likeness sees them
+/// (C158(1)): each file's name and a digest of its whole text, so that
+/// whatever a definition sets, by a text or by an expression, is the
+/// same on every node. The definitions are not evaluated here (the
+/// Hub's own process is never the first to evaluate a text). A file that
+/// cannot be read counts by its name alone; a directory that cannot be
+/// read holds none.
+fn content_type_files(config: &HubConfig) -> String {
+    use sha2::{Digest, Sha256};
+    let mut found: BTreeMap<String, String> = BTreeMap::new();
+    if let Ok(files) = crate::content_dir::read(&config.content_types.dir) {
+        for file in files {
+            let digest = match &file.text {
+                Ok(text) => Sha256::digest(text.as_bytes())
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>(),
+                Err(_) => String::from("unreadable"),
+            };
+            found.insert(file.file_name, digest);
+        }
+    }
+    json(&found)
+}
+
+/// The fingerprint of this node's content type definitions, for the
+/// comparison at a reload.
+pub fn content_types_fingerprint(config: &HubConfig, keys: &Keys) -> Option<String> {
+    keys.likeness_of(CONTENT_TYPES, &content_type_files(config))
 }
 
 /// The items in which `own` differs from `cluster`, enforced first, each
@@ -240,7 +287,11 @@ fn rest_of_configuration(config: &HubConfig) -> String {
         ),
         part("sources", &config.sources, &[]),
         part("telemetry", &config.telemetry, &[]),
-        part("cluster", &config.cluster, &["node_timeout", "run_grace"]),
+        part(
+            "cluster",
+            &config.cluster,
+            &["node_timeout", "run_grace", "balancer_cookie"],
+        ),
     ];
     serde_json::to_string(&parts).unwrap_or_default()
 }

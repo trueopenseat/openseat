@@ -462,7 +462,12 @@ pub const TABLES: &[TableSpec] = &[
     TableSpec {
         name: "installation",
         key: &["id"],
-        columns: &[col("id", Text, true), col("created_at", Integer, false)],
+        columns: &[
+            col("id", Text, true),
+            col("created_at", Integer, false),
+            col("confirmed_at", Integer, false),
+            col("confirmed_by", Text, false),
+        ],
     },
     TableSpec {
         name: "integrations",

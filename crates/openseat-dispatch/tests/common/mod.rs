@@ -652,6 +652,10 @@ pub enum Claims {
     Stale,
     /// Every claim fails, as while the database cannot be reached.
     Fail,
+    /// Every claim is refused as held by another member, named "the-holder".
+    Held,
+    /// Every claim is refused as the user's row being on another node.
+    UserElsewhere,
 }
 
 /// How a `Places` answers.
@@ -910,6 +914,10 @@ impl NodePlaces {
 }
 
 impl Placement for NodePlaces {
+    fn name_of<'a>(&'a self, node: NodeId) -> PortFuture<'a, Result<Option<String>>> {
+        Box::pin(async move { Ok(Some(format!("name-of-{}", node.as_str()))) })
+    }
+
     fn claim<'a>(
         &'a self,
         space: SpaceId,
@@ -941,6 +949,10 @@ impl Placement for NodePlaces {
             });
             let answer = if inner.claims == Claims::Full {
                 Claimed::Full
+            } else if inner.claims == Claims::Held {
+                Claimed::HeldBy(NodeId("the-holder".to_owned()))
+            } else if inner.claims == Claims::UserElsewhere {
+                Claimed::UserElsewhere(NodeId("the-other".to_owned()))
             } else if inner.claims == Claims::Stale || wanted != row {
                 // The test says that every claim is stale, or the number
                 // the claim was made for is not the row's.
@@ -1152,7 +1164,7 @@ impl Placement for NodePlaces {
                 let run: u32 = running
                     .iter()
                     .filter(|r| r.space == space && r.user == Some(user))
-                    .map(|r| r.count)
+                    .map(|r| r.count + r.unplaced)
                     .sum();
                 if run == 0 {
                     inner.bound.remove(&(space, user));

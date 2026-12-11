@@ -9,6 +9,35 @@ use serde::{Deserialize, Serialize};
 /// ended within a day.
 pub const LIST: Route = Route::new(Method::Get, "/api/v1/admin/nodes");
 
+/// `GET /admin/nodes/confirmation` (stage 5, C98). `admin`, scope `admin`.
+/// Answers `200` with [`Confirmation`]: whether an administrator has
+/// confirmed that the installation's spaces may run on several nodes, and
+/// the spaces that have data and no explicit `capacity.nodes`.
+pub const CONFIRMATION: Route = Route::new(Method::Get, "/api/v1/admin/nodes/confirmation");
+
+/// `POST /admin/nodes/confirmation`. `admin`, scope `admin`. Records the
+/// confirmation, once for the installation; asked again it changes nothing.
+/// Answers `200` with [`Confirmation`].
+pub const CONFIRM: Route = Route::new(Method::Post, "/api/v1/admin/nodes/confirmation");
+
+/// The answer of [`CONFIRMATION`] and [`CONFIRM`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Confirmation {
+    /// When the confirmation was recorded; `None` while it is not.
+    pub confirmed_at: Option<Timestamp>,
+    /// The spaces that have data and set no `capacity.nodes` of their own:
+    /// what would run on several nodes at once.
+    pub spaces: Vec<ConfirmationSpace>,
+}
+
+/// One space of a [`Confirmation`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmationSpace {
+    pub name: String,
+    /// The backend the space's data is on.
+    pub backend: Option<String>,
+}
+
 /// The state of a member.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

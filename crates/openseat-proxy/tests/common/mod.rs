@@ -294,6 +294,20 @@ async fn serve_instance(
                 )
                 .await
         }
+        // `/balancer-cookies`: sets cookies named as `SERVERID`, with and
+        // without a domain, and one that is not.
+        "/balancer-cookies" => {
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\
+                      Set-Cookie: SERVERID=evil; Path=/\r\n\
+                      Set-Cookie: SERVERID=evil; Domain=apps.example.com; Path=/\r\n\
+                      Set-Cookie: __Host-SERVERID=evil; Path=/; Secure\r\n\
+                      Set-Cookie: SERVERIDX=kept\r\n\
+                      Set-Cookie: other=kept\r\n\r\nok",
+                )
+                .await
+        }
         "/cookies" => {
             stream
                 .write_all(
@@ -420,6 +434,8 @@ pub enum Plan {
     },
     Wait,
     Refuse(ErrorCode),
+    /// Another node holds the space: its name.
+    Held(String),
 }
 
 type Planner = Box<dyn FnMut(&Request) -> Plan + Send>;
@@ -517,9 +533,16 @@ impl Slots for StubSlots {
                 Plan::Wait => Grant::Wait(Wait {
                     retry_after: Duration::from_secs(2),
                 }),
+                Plan::Held(name) => Grant::Refused(Refusal {
+                    code: ErrorCode::NodeSpaceElsewhere,
+                    message: format!("the space is held by the node `{name}`"),
+                    holder: Some(name),
+                    retry_after: Duration::from_secs(2),
+                }),
                 Plan::Refuse(code) => Grant::Refused(Refusal {
                     code,
                     message: "The space has no free slot. Try again shortly.".to_owned(),
+                    holder: None,
                     retry_after: Duration::from_secs(10),
                 }),
             }

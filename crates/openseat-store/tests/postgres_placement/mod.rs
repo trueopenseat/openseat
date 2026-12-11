@@ -37,7 +37,11 @@ fn asked(node: &NodeId, space: SpaceId, version: VersionId, max: u32) -> PlaceCl
         space,
         version,
         wanted: 0,
-        limits: PlaceLimits { max, min: 0 },
+        limits: PlaceLimits {
+            max,
+            min: 0,
+            one: false,
+        },
         reason: ClaimReason::Demand,
         user: None,
     }
@@ -108,7 +112,7 @@ fn total(entries: &[Entry]) -> u32 {
 /// Calls the write method `method` of placement once, on rows it makes
 /// first. False for a method that is not one of them.
 pub async fn call(store: &PgStore, method: &str) -> bool {
-    const METHODS: [&str; 8] = [
+    const METHODS: [&str; 10] = [
         "claim_place",
         "release_place",
         "shrink_place",
@@ -117,6 +121,8 @@ pub async fn call(store: &PgStore, method: &str) -> bool {
         "make_place",
         "raise_wanted",
         "set_own_entries",
+        "hold_space",
+        "free_space",
     ];
     if !METHODS.contains(&method) {
         return false;
@@ -161,6 +167,8 @@ pub async fn call(store: &PgStore, method: &str) -> bool {
             Vec::new(),
             "the member runs nothing"
         ),
+        "hold_space" => drop(store.hold_space(space, id).await.unwrap()),
+        "free_space" => drop(store.free_space(space, id).await.unwrap()),
         _ => unreachable!(),
     }
     true
@@ -182,6 +190,8 @@ async fn the_placement_row_is_locked_first_and_after_the_space_s_own() {
         "make_place",
         "raise_wanted",
         "set_own_entries",
+        "hold_space",
+        "free_space",
     ] {
         assert!(call(&store, method).await);
         store.record(false);
@@ -404,13 +414,16 @@ async fn a_claim_and_the_member_s_succession_meet_no_deadlock() {
         .open_patient_as("b5210000000000000000000000000004")
         .await;
     let mut watcher = case.admin().await;
-    for claim_first in [true, false] {
-        let name = format!("node-{claim_first}");
+    // A space the member holds is moved to the successor as well
+    // (`MOVE_HELD`), and its row is locked in the claim's order.
+    for (claim_first, holds) in [(true, false), (false, false), (true, true), (false, true)] {
+        let name = format!("node-{claim_first}-{holds}");
         let member = joined(&store, &name).await;
         let handle = store.as_member(&member.id);
         let space = a_space(&store).await;
         let version = VersionId::new();
-        let claim = asked(&member.id, space, version, 4);
+        let mut claim = asked(&member.id, space, version, 4);
+        claim.limits.one = holds;
         assert_eq!(handle.claim_place(&claim).await.unwrap(), Claimed::Yes);
         let successor = new_member(&name);
         let succeeding = JoinRule {
@@ -447,10 +460,21 @@ async fn a_claim_and_the_member_s_succession_meet_no_deadlock() {
         let entries = other.entries_of(space).await.unwrap();
         assert_eq!(entries.len(), 1, "{entries:?}");
         assert_eq!(entries[0].owner, successor.id, "{entries:?}");
+        assert_eq!(
+            other.holder_of(space).await.unwrap(),
+            holds.then(|| successor.id.clone()),
+            "the held space goes to the successor"
+        );
         if claim_first {
             // The claim was the member's while it stood, and moved.
             assert_eq!(claimed.unwrap(), Claimed::Yes);
             assert_eq!(entries[0].count, 2);
+        } else if holds {
+            // The claim waited for the row of the space the member held,
+            // which the succession had locked first; the member was
+            // replaced when it came to look at the row.
+            assert_eq!(claimed.unwrap(), Claimed::Full);
+            assert_eq!(entries[0].count, 1);
         } else {
             unavailable(claimed);
             assert_eq!(entries[0].count, 1);
@@ -553,7 +577,11 @@ async fn a_claim_and_the_member_s_orderly_stop_meet_no_deadlock() {
         let claim = asked(&member.id, space, version, 1);
         assert_eq!(handle.claim_place(&claim).await.unwrap(), Claimed::Yes);
         let again = PlaceClaim {
-            limits: PlaceLimits { max: 4, min: 0 },
+            limits: PlaceLimits {
+                max: 4,
+                min: 0,
+                one: false,
+            },
             ..claim.clone()
         };
         let claiming = {
@@ -622,6 +650,7 @@ async fn a_comparison_that_changes_nothing_keeps_no_row() {
         wanted: 0,
         user: None,
         count: 1,
+        unplaced: 0,
     }];
     let dropped = store.set_own_entries(&member.id, &runs).await.unwrap();
     assert_eq!(dropped.len(), 1);
@@ -690,5 +719,43 @@ async fn a_member_s_handle_writes_the_places_of_that_member_only() {
             .await
             .unwrap(),
         Claimed::Yes
+    );
+}
+
+/// [C159, C158(4)] A draining member that has a row of a user's own
+/// instance and no placement entry (an instance that runs without a
+/// place, as after an adoption) still counts for the confirmation of a
+/// second node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_draining_member_with_a_bound_instance_and_no_entry_counts_for_the_confirmation() {
+    use openseat_store::model::MemberActivated;
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    let alpha = joined(&store, "alpha").await;
+    store.activate_member(&alpha.id).await.unwrap();
+    let mut admin = case.admin().await;
+    sqlx::query(
+        "INSERT INTO bound_instances (space_id, user_id, node_id, count)
+         VALUES ('s-bound', 'u-bound', $1, 1)",
+    )
+    .bind(alpha.id.as_str())
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    assert!(store.drain_member(&alpha.id, None).await.unwrap());
+    let beta = joined(&store, "beta").await;
+    assert_eq!(
+        store.activate_member(&beta.id).await.unwrap(),
+        MemberActivated::Unconfirmed,
+        "the draining member still has a user's own instance"
+    );
+    sqlx::query("DELETE FROM bound_instances WHERE node_id = $1")
+        .bind(alpha.id.as_str())
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert_ne!(
+        store.activate_member(&beta.id).await.unwrap(),
+        MemberActivated::Unconfirmed
     );
 }

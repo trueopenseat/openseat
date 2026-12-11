@@ -12,6 +12,14 @@ mod types_dir;
 
 include!("common/safeguards_hub.rs");
 
+/// Undoes the thirtieth migration (the confirmation of C98); then
+/// [`UNDO_29`].
+const UNDO_30: [&str; 3] = [
+    "ALTER TABLE installation DROP COLUMN confirmed_by",
+    "ALTER TABLE installation DROP COLUMN confirmed_at",
+    "DELETE FROM schema_migrations WHERE number = 30",
+];
+
 /// Undoes the twenty-ninth migration (DB-31): the note of a change goes;
 /// then [`UNDO_28`].
 const UNDO_29: [&str; 2] = [
@@ -133,8 +141,9 @@ async fn at_migration_16(database: &Path) {
         .connect()
         .await
         .unwrap();
-    for sql in UNDO_29
+    for sql in UNDO_30
         .into_iter()
+        .chain(UNDO_29)
         .chain(UNDO_28)
         .chain(UNDO_27)
         .chain(UNDO_26)

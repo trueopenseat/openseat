@@ -109,6 +109,7 @@ pub fn table() -> &'static [Entry] {
             types::backends::LIST,
             types::rebuilds::GET,
             types::nodes::LIST,
+            types::nodes::CONFIRMATION,
             types::images::LIST,
         ],
         Rule::Allow(Needed::Run) => [t_runs::CREATE, t_runs::CANCEL],
@@ -119,6 +120,7 @@ pub fn table() -> &'static [Entry] {
             types::reviews::CREATE,
         ],
         Rule::Refuse => [
+            types::nodes::CONFIRM,
             t_spaces::CREATE,
             t_spaces::UPDATE,
             t_spaces::DELETE,

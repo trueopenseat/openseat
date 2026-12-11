@@ -1113,6 +1113,10 @@ impl RunGate {
 /// the space's running runs (stage 5, C84).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TakeGate {
+    /// The space is kept on one member (`capacity.nodes = "one"`): the
+    /// first take of a run makes the taker the holder, unless members
+    /// have instances that name another (C75).
+    pub one: bool,
     /// The most runs of the space that may be `running` once the run is
     /// taken (`limits.runs_per_space`); `None` for a run that no limit of
     /// its space holds, as the render of a deployment.
@@ -2106,6 +2110,9 @@ pub enum MemberActivated {
     Yes,
     /// Another member is active and none has seen this member's file yet.
     NotSeen,
+    /// Another member is active, and nobody has confirmed that the
+    /// installation's spaces may run on several nodes (C98).
+    Unconfirmed,
     /// The member is ended, or there is no such member.
     Ended,
 }

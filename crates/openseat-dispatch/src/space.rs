@@ -274,6 +274,12 @@ pub(crate) enum Outcome {
     /// The start of a user's own instance got no place: that user's row
     /// among the nodes names another one (stage 5, piece 5.2c2).
     Elsewhere { instance: InstanceId },
+    /// The start got no place: another node holds the space (C75). The
+    /// holder's name, as the balancer's cookie names it.
+    Held {
+        instance: InstanceId,
+        holder: String,
+    },
 }
 
 /// The data of one space.
@@ -325,6 +331,9 @@ pub(crate) struct SpaceCore {
     /// Places (stage 5, piece 5.2c1). No start for demand is tried
     /// before this, after one that got no place.
     pub unplaced_until: u64,
+    /// The name of the node that held the space when this node last
+    /// asked for a place, and until when it is believed (C75, C98).
+    pub held_by: Option<(String, u64)>,
     /// The instance whose stop for being idle is being asked about.
     pub shrinking: Option<InstanceId>,
     /// That instance ended before the answer came.
@@ -387,6 +396,7 @@ impl SpaceCore {
             start_failures: HashMap::new(),
             user_backoff: HashMap::new(),
             unplaced_until: 0,
+            held_by: None,
             shrinking: None,
             shrunk_gone: false,
             backs_owed: BTreeMap::new(),
@@ -830,6 +840,7 @@ async fn run_effect(flying: InFlight, effect: Effect) {
         } => {
             // The place first, where places are asked for: the backend
             // is asked only for an instance that has one.
+            let mut held = None;
             let (may, elsewhere) = match ctx.placement.get() {
                 Some(placed) => {
                     match crate::place::claim_for_start(
@@ -843,6 +854,10 @@ async fn run_effect(flying: InFlight, effect: Effect) {
                         }
                         crate::place::StartPlace::None => (false, false),
                         crate::place::StartPlace::Elsewhere => (false, true),
+                        crate::place::StartPlace::Held(holder) => {
+                            held = Some(holder);
+                            (false, false)
+                        }
                     }
                 }
                 None => (true, false),
@@ -858,6 +873,8 @@ async fn run_effect(flying: InFlight, effect: Effect) {
                 Outcome::Started { instance, result }
             } else if elsewhere {
                 Outcome::Elsewhere { instance }
+            } else if let Some(holder) = held {
+                Outcome::Held { instance, holder }
             } else {
                 Outcome::Unplaced {
                     instance,

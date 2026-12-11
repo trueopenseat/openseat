@@ -316,7 +316,11 @@ pub async fn a_rebuild_leaves_an_old_tree_and_raises_wanted<S: Store>(store: &S)
         space: site.id,
         version: one.id,
         wanted,
-        limits: crate::model::PlaceLimits { max: 4, min: 1 },
+        limits: crate::model::PlaceLimits {
+            max: 4,
+            min: 1,
+            one: false,
+        },
         reason: crate::model::ClaimReason::Demand,
         user: None,
     };
@@ -943,6 +947,7 @@ pub async fn a_claim_of_a_living_member_is_not_let_go_by_another<S: Store>(store
     let alpha = joined(store, "alpha").await;
     store.activate_member(&alpha.id).await.unwrap();
     let beta = joined(store, "beta").await;
+    super::members::confirmed(store).await;
     store.activate_member(&beta.id).await.unwrap();
     let env = environment("abab");
     store.insert_environment(&env).await.unwrap();
