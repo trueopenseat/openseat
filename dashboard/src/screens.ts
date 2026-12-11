@@ -83,7 +83,7 @@ function failureText(e: unknown): string {
     return "This needs a fresh sign-in. Sign in again at the Hub, then reload this screen.";
   }
   if (f.code === "auth.review_required") {
-    return "This change needs a review; not built in this screen yet.";
+    return "This change needs a review, which this screen does not make.";
   }
   if (typeof f.status === "number" && typeof f.message === "string") {
     const code = f.code ? " (" + visible(cut(f.code, 60)) + ")" : "";
@@ -176,6 +176,9 @@ const TABS: [string, string][] = [
   ["versions", "Versions"],
   ["deployments", "Deployments"],
   ["logs", "Logs"],
+  ["runs", "Runs"],
+  ["schedule", "Schedule"],
+  ["params", "Parameters"],
 ];
 
 async function spaceScreen(mine: number, name: string, tab: string, id: string | null): Promise<void> {
@@ -238,6 +241,19 @@ async function spaceScreen(mine: number, name: string, tab: string, id: string |
       break;
     case "logs":
       logsTab(mine, body, name);
+      break;
+    case "runs":
+      if (id === null) {
+        await runsTab(mine, body, space, name);
+      } else {
+        await runTab(mine, body, space, name, id);
+      }
+      break;
+    case "schedule":
+      await scheduleTab(mine, body, space, name);
+      break;
+    case "params":
+      await paramsTab(mine, body, space, name);
       break;
     default:
       await statusTab(mine, body, space, name);
@@ -550,6 +566,11 @@ function notFound(): void {
 async function show(): Promise<void> {
   screenCount += 1;
   const mine = screenCount;
+  // A note about a review that ended belongs to the screen it came back to.
+  const note = document.getElementById("note");
+  if (note !== null) {
+    mount(note);
+  }
   if (stopCurrent !== null) {
     stopCurrent();
     stopCurrent = null;

@@ -24,6 +24,8 @@
     "src/api.ts",
     "src/session.ts",
     "src/screens.ts",
+    "src/runs.ts",
+    "src/schedule.ts",
     "src/main.ts"
   ]
 }
