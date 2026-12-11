@@ -390,6 +390,18 @@ impl ProviderRepo for PgStore {
         })
     }
 
+    async fn delete_approved_device_codes_of_user(&self, user: UserId) -> StoreResult<u64> {
+        with_retry!(self, "delete_approved_device_codes_of_user", |tx| {
+            let n = tx
+                .execute(
+                    sql("DELETE FROM device_codes WHERE user_id = $1 AND state = 'approved'")
+                        .bind(user.to_string()),
+                )
+                .await?;
+            Ok(End::Commit(n))
+        })
+    }
+
     async fn delete_expired_device_codes(&self, now: Millis) -> StoreResult<u64> {
         with_retry!(self, "delete_expired_device_codes", |tx| {
             let n = tx

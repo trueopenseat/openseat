@@ -1598,6 +1598,7 @@ const WRITE_METHODS: &[&str] = &[
     "start_device_code",
     "decide_device_code",
     "poll_device_code",
+    "delete_approved_device_codes_of_user",
     "delete_expired_device_codes",
     "insert_saml_request",
     "count_saml_refusal",
@@ -1898,6 +1899,12 @@ async fn call(store: &PgStore, method: &str) {
         "poll_device_code" => ignore(
             store
                 .poll_device_code(&code.device_code_hash, NOW, 0)
+                .await
+                .unwrap(),
+        ),
+        "delete_approved_device_codes_of_user" => ignore(
+            store
+                .delete_approved_device_codes_of_user(owner.id)
                 .await
                 .unwrap(),
         ),

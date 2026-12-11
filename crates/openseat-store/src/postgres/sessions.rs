@@ -176,6 +176,15 @@ impl SessionRepo for PgStore {
             .await
     }
 
+    async fn sessions_of_user(&self, user: UserId) -> StoreResult<Vec<Session>> {
+        self.fetch_list(
+            sql("SELECT * FROM sessions WHERE user_id = $1 ORDER BY created_at DESC, id DESC")
+                .bind(user.to_string()),
+            session_from,
+        )
+        .await
+    }
+
     async fn session_by_hash(&self, value_hash: &str) -> StoreResult<Option<Session>> {
         self.fetch_opt(
             sql("SELECT * FROM sessions WHERE value_hash = $1").bind(value_hash),

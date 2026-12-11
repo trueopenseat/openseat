@@ -171,8 +171,9 @@ pub async fn sign_out_others(
     match app.auth.sign_out_other_sessions(&p).await {
         Ok(()) => {
             let body = format!(
-                "<p>Every other browser sign-in of yours has ended. This one stays. Your API \
-                 tokens are not changed.</p>{}",
+                "<p>Every other browser sign-in of yours has ended, and so have the approvals of \
+                 <code>openseat login</code> that were made in a browser and not yet collected. This one \
+                 stays. Your API tokens are not changed.</p>{}",
                 back()
             );
             plain(&app, &ctx, StatusCode::OK, Note::None, &body)
