@@ -1314,8 +1314,19 @@ pub trait MemberRepo: Send + Sync {
         fingerprints: &BTreeMap<String, String>,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
 
+    /// When an administrator confirmed that the installation's spaces
+    /// may run on several nodes (C98), if one did.
+    fn confirmation(&self) -> impl Future<Output = StoreResult<Option<Millis>>> + Send;
+
+    /// Records the confirmation of C98, by the user `by`. A confirmation
+    /// that is recorded is not replaced: asked again, the call changes
+    /// nothing. Whether this call recorded it.
+    fn confirm_several_nodes(&self, by: UserId) -> impl Future<Output = StoreResult<bool>> + Send;
+
     /// Makes a `joining` member `active`: when another member has seen
-    /// its file, or no other member is active.
+    /// its file, or no other member is active. When another member is
+    /// active and the confirmation of C98 is not recorded, the answer is
+    /// [`MemberActivated::Unconfirmed`] and the member stays `joining`.
     fn activate_member(
         &self,
         id: &NodeId,
@@ -1568,6 +1579,31 @@ pub trait PlacementRepo: Send + Sync {
         &self,
         space: SpaceId,
     ) -> impl Future<Output = StoreResult<Option<PlacementRow>>> + Send;
+
+    /// Makes `node` the holder of the space (C75) when it has none, and
+    /// answers the holder: `node` when it is, or the member that is. The
+    /// one the instances there are name is the holder, when members
+    /// have any (most instances, lowest id among equals); else `node`.
+    /// `None` for a space that does not exist and for a node that is not
+    /// a member that may hold places. A first claim and a first take of a
+    /// run write the holder in their own transaction; this is the call
+    /// for the rest.
+    fn hold_space(
+        &self,
+        space: SpaceId,
+        node: &NodeId,
+    ) -> impl Future<Output = StoreResult<Option<NodeId>>> + Send;
+
+    /// Clears the holder of the space when it is `node`. Whether it was.
+    fn free_space(
+        &self,
+        space: SpaceId,
+        node: &NodeId,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    /// The member that holds the space alone, if one does.
+    fn holder_of(&self, space: SpaceId)
+    -> impl Future<Output = StoreResult<Option<NodeId>>> + Send;
 
     /// The member that has the user's own instance of the space, counted
     /// or not.

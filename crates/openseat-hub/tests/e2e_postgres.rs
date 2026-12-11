@@ -527,14 +527,18 @@ fn schema_version(db: &TestDatabase) -> i64 {
     })
 }
 
-/// Undoes the migrations of stage 5.2, newest first: the claims and old
+/// Undoes the migrations of stage 5.2, newest first: the confirmation (26),
+/// the count of bound instances (25), the claims and old
 /// trees (24), the tables of placement (23), the flag of a run's deadline
 /// (22) and the members' tables (21). The schema is as the release before
 /// left it, at migration 20.
 fn back_to_the_release_before(db: &TestDatabase) {
     as_administrator(
         db,
-        "DELETE FROM schema_migrations WHERE number = 25;
+        "ALTER TABLE installation DROP COLUMN confirmed_by;
+         ALTER TABLE installation DROP COLUMN confirmed_at;
+         DELETE FROM schema_migrations WHERE number = 26;
+         DELETE FROM schema_migrations WHERE number = 25;
          DROP TABLE cache_claims;
          DROP TABLE old_trees;
          DROP TABLE environment_builds;

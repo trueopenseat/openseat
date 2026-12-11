@@ -18,6 +18,19 @@ pub enum Assignment {
     Spread,
 }
 
+/// How many nodes of a cluster may run a space at once (stage 5, C75).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Nodes {
+    /// Any node may run instances and runs of the space.
+    #[default]
+    Any,
+    /// One member at a time holds the space: every instance and run of it
+    /// is on that member. Accepted and inert on an installation with one
+    /// node.
+    One,
+}
+
 /// How an application learns who the viewer is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,6 +82,9 @@ pub struct CapacitySettings {
     pub max_lifetime: Option<Duration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignment: Option<Assignment>,
+    /// `"any"` or `"one"` (stage 5, C75).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nodes: Option<Nodes>,
 }
 
 /// The `[session]` table.
@@ -531,7 +547,7 @@ impl SpaceSettings {
             min_instances, max_instances, slots_per_instance, spare_slots,
             startup_timeout, idle_timeout, drain_timeout, wait_limit,
             wait_timeout, request_timeout, health_failures, stop_grace,
-            max_lifetime, assignment);
+            max_lifetime, assignment, nodes);
         fill!(self.session, lower.session;
             session_idle_timeout, session_confirm_timeout,
             max_sessions_per_user, identity, pass_authorization);
@@ -561,6 +577,8 @@ pub struct ServerDefaults {
     pub memory: ByteSize,
     pub pids: u32,
     pub network: Network,
+    /// `defaults.capacity.nodes` (C75).
+    pub nodes: Nodes,
 }
 
 impl Default for ServerDefaults {
@@ -570,6 +588,7 @@ impl Default for ServerDefaults {
             memory: ByteSize::from_gib(2),
             pids: 256,
             network: Network::Allow,
+            nodes: Nodes::Any,
         }
     }
 }
@@ -621,6 +640,10 @@ pub struct EffectiveSettings {
     pub stop_grace: Duration,
     pub max_lifetime: Option<Duration>,
     pub assignment: Assignment,
+    /// Left out when `any`, so that the stored form of a space that does
+    /// not set it is what it was before (C75).
+    #[serde(default, skip_serializing_if = "is_any")]
+    pub nodes: Nodes,
     pub session_idle_timeout: Duration,
     pub session_confirm_timeout: Duration,
     pub max_sessions_per_user: u32,
@@ -658,6 +681,10 @@ pub const MAX_RUNS_KEPT: u32 = 1000;
 /// The most published outputs a space may keep. Each can be as large as
 /// `limits.output_size`.
 pub const MAX_OUTPUTS_KEPT: u32 = 100;
+
+fn is_any(nodes: &Nodes) -> bool {
+    *nodes == Nodes::Any
+}
 
 fn default_run_timeout() -> Duration {
     Duration::from_mins(60)
@@ -754,6 +781,7 @@ pub fn resolve_for(
         stop_grace: c.stop_grace.unwrap_or(Duration::from_secs(10)),
         max_lifetime: c.max_lifetime,
         assignment: c.assignment.unwrap_or(Assignment::Pack),
+        nodes: c.nodes.unwrap_or(server.nodes),
         session_idle_timeout: s
             .session
             .session_idle_timeout

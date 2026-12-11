@@ -72,7 +72,11 @@ fn given_back(places: &Places) -> usize {
 }
 
 fn limits(max: u32, min: u32) -> PlaceLimits {
-    PlaceLimits { max, min }
+    PlaceLimits {
+        max,
+        min,
+        one: false,
+    }
 }
 
 /// With no `Placement` the dispatcher decides alone: nothing is asked.

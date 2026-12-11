@@ -567,10 +567,13 @@ impl RunRepo for PgStore {
         let space = run.space_id.to_string();
         with_retry!(self, "take_run", |tx| {
             tx.guard_placement(&space).await?;
-            let holder = tx
-                .optional(sql(HOLDER).bind(&space), optional_text_from)
-                .await?
-                .flatten();
+            let holder = if gate.one {
+                super::placement::hold_in(tx, &space, node.as_str()).await?
+            } else {
+                tx.optional(sql(HOLDER).bind(&space), optional_text_from)
+                    .await?
+                    .flatten()
+            };
             if let Some(holder) = holder
                 && holder != node.as_str()
             {

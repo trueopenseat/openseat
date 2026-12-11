@@ -1175,6 +1175,7 @@ fn gate(concurrency: Concurrency, queue: u32) -> RunGate {
 
 fn room(per_space: u32, concurrency: Concurrency) -> TakeGate {
     TakeGate {
+        one: false,
         per_space: Some(per_space),
         concurrency,
     }
@@ -1196,6 +1197,7 @@ async fn taken<S: Store>(store: &S, w: &World, by: &str) -> Run {
     let row = run(&w.one, &w.ada);
     store.insert_run(&row).await.unwrap();
     let gate = TakeGate {
+        one: false,
         per_space: None,
         concurrency: Concurrency::Allow,
     };
@@ -1527,6 +1529,7 @@ pub async fn a_waiting_run_is_taken_once<S: Store>(store: &S) {
     );
     // A run that no limit of its space holds, as a deployment's.
     let free = TakeGate {
+        one: false,
         per_space: None,
         concurrency: Concurrency::Allow,
     };
@@ -1940,4 +1943,72 @@ pub async fn a_held_space_s_run_is_taken_by_its_holder<S: Store>(
         .delete_space_cascade(w.report.id, stored.revision)
         .await
         .unwrap();
+}
+
+/// [C75, C102] The first take of a run of a space kept on one member
+/// writes the taker as its holder; the runs of the space are then taken
+/// by that member only, whatever the other's gate says.
+pub async fn the_first_take_of_a_space_kept_on_one_member_makes_its_holder<S: Store>(store: &S) {
+    use super::members::{confirmed, joined};
+    let w = world(store).await;
+    let alpha = joined(store, "alpha").await;
+    store.activate_member(&alpha.id).await.unwrap();
+    let beta = joined(store, "beta").await;
+    confirmed(store).await;
+    assert!(store.witness_member(&beta.id, &alpha.id).await.unwrap());
+    store.activate_member(&beta.id).await.unwrap();
+    let kept = TakeGate {
+        one: true,
+        ..room(3, Concurrency::Allow)
+    };
+    let first = run(&w.one, &w.ada);
+    let second = run(&w.one, &w.ada);
+    store.insert_run(&first).await.unwrap();
+    store.insert_run(&second).await.unwrap();
+    assert_eq!(store.holder_of(w.report.id).await.unwrap(), None);
+    // A take that is not of a space kept on one member makes no holder.
+    assert!(matches!(
+        store
+            .take_run(
+                &started(&first, T0 + 1),
+                &alpha.id,
+                room(3, Concurrency::Allow),
+                false
+            )
+            .await
+            .unwrap(),
+        Taken::Yes(_)
+    ));
+    assert_eq!(store.holder_of(w.report.id).await.unwrap(), None);
+    let third = run(&w.one, &w.ada);
+    store.insert_run(&third).await.unwrap();
+    // The first take of a kept space does.
+    assert!(matches!(
+        store
+            .take_run(&started(&second, T0 + 2), &beta.id, kept, false)
+            .await
+            .unwrap(),
+        Taken::Yes(row) if row.node_id == beta.id.as_str()
+    ));
+    assert_eq!(
+        store.holder_of(w.report.id).await.unwrap(),
+        Some(beta.id.clone())
+    );
+    for gate in [kept, room(3, Concurrency::Allow)] {
+        assert_eq!(
+            store
+                .take_run(&started(&third, T0 + 3), &alpha.id, gate, false)
+                .await
+                .unwrap(),
+            Taken::HeldBy(beta.id.clone())
+        );
+    }
+    assert_eq!(store.run(third.id).await.unwrap(), Some(third.clone()));
+    assert!(matches!(
+        store
+            .take_run(&started(&third, T0 + 3), &beta.id, kept, false)
+            .await
+            .unwrap(),
+        Taken::Yes(_)
+    ));
 }

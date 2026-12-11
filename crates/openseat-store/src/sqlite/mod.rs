@@ -145,6 +145,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         25,
         include_str!("../../migrations/sqlite/0025_bound_count.sql"),
     ),
+    (26, include_str!("../../migrations/sqlite/0026_confirm.sql")),
 ];
 
 /// A store over one SQLite file.

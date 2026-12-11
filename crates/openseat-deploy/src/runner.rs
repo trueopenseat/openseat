@@ -66,18 +66,21 @@ fn take_gate(run: &Run, concurrency: Concurrency, per_space: u32) -> TakeGate {
     match run.trigger {
         // It belongs to its deployment, not to `concurrency`.
         RunTrigger::Deploy | RunTrigger::Rollback => TakeGate {
+            one: false,
             per_space: None,
             concurrency: Concurrency::Allow,
         },
         // An activation's refresh is not held by `concurrency`, only by
         // the space's limit (C18).
         RunTrigger::Refresh => TakeGate {
+            one: false,
             per_space: Some(per_space),
             concurrency: Concurrency::Allow,
         },
         // `skip` and `queue`: one run of each variant at a time, and the
         // space's runs together within `limits.runs_per_space`.
         _ => TakeGate {
+            one: false,
             per_space: Some(per_space),
             concurrency,
         },

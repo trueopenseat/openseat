@@ -1009,6 +1009,7 @@ impl Membership {
         let started = tokio::time::Instant::now();
         let mut said = false;
         let mut said_unanswered = false;
+        let mut said_unconfirmed = false;
         let mut warned: Option<std::time::Instant> = None;
         loop {
             let answer = {
@@ -1022,6 +1023,7 @@ impl Membership {
             let waited_for = match answer {
                 Ok(MemberActivated::Yes) => {
                     self.shared.set_not_seen(false);
+                    self.shared.set_unconfirmed(false);
                     self.state.send_replace(MemberState::Active);
                     self.shown.send_replace(MemberState::Active);
                     let id = self.id();
@@ -1034,7 +1036,26 @@ impl Membership {
                     }
                     return Ok(());
                 }
+                Ok(MemberActivated::Unconfirmed) => {
+                    // The second node of the installation waits for the
+                    // one confirmation of C98, with the node asked
+                    // again each second (C112(7)).
+                    if !said_unconfirmed {
+                        tracing::warn!(
+                            node = %self.name,
+                            "{}",
+                            crate::shared::unconfirmed_text()
+                        );
+                        said_unconfirmed = true;
+                    }
+                    self.shared.set_unconfirmed(true);
+                    Refusal::new(
+                        ErrorCode::NodeUnconfirmed,
+                        "an administrator to confirm that the installation's spaces may run on                          several nodes (`openseat admin nodes confirm --yes`)",
+                    )
+                }
                 Ok(MemberActivated::NotSeen) => {
+                    self.shared.set_unconfirmed(false);
                     if !said {
                         tracing::info!(
                             node = %self.name,

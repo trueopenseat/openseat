@@ -134,6 +134,7 @@ fn limits_of(spec: &WantedSpec) -> PlaceLimits {
     PlaceLimits {
         max: spec.settings.max_instances,
         min: spec.settings.min_instances,
+        one: spec.settings.nodes == openseat_types::settings::Nodes::One,
     }
 }
 

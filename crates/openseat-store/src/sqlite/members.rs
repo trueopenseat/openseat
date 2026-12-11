@@ -17,7 +17,7 @@ use crate::model::{
 use crate::model::{DeploymentState, EndedDeployment};
 use crate::repo::{MemberRepo, StoreError, StoreResult};
 use openseat_types::ErrorCode;
-use openseat_types::id::{DeploymentId, EventId};
+use openseat_types::id::{DeploymentId, EventId, UserId};
 use sqlx::SqliteConnection;
 use sqlx::sqlite::SqliteRow;
 use std::collections::BTreeMap;
@@ -126,6 +126,11 @@ const STATE_OF: &str = "SELECT state, seen_by FROM nodes WHERE id = ?1";
 
 const OTHER_ACTIVE: &str = "SELECT 1 AS active FROM nodes
     WHERE state = 'active' AND id <> ?1 LIMIT 1";
+
+const CONFIRMED: &str = "SELECT confirmed_at FROM installation LIMIT 1";
+
+const CONFIRM: &str = "UPDATE installation
+    SET confirmed_at = ?1, confirmed_by = ?2 WHERE confirmed_at IS NULL";
 
 const ACTIVATE: &str = "UPDATE nodes SET state = 'active' WHERE id = ?1 AND state = 'joining'";
 
@@ -716,15 +721,26 @@ impl MemberRepo for SqliteStore {
             MemberState::Active | MemberState::Draining => return Ok(MemberActivated::Yes),
             MemberState::Gone | MemberState::Left => return Ok(MemberActivated::Ended),
         }
-        if seen_by.is_none()
-            && fetch_opt(
-                q(OTHER_ACTIVE).bind(id.as_str().to_owned()),
-                &mut *tx,
-                found,
-            )
+        let other_active = fetch_opt(
+            q(OTHER_ACTIVE).bind(id.as_str().to_owned()),
+            &mut *tx,
+            found,
+        )
+        .await?
+        .is_some();
+        // The second member of an installation waits for the one
+        // confirmation (C98).
+        if other_active
+            && fetch_opt(q(CONFIRMED), &mut *tx, |row| {
+                get::<Option<i64>>(row, "confirmed_at")
+            })
             .await?
-            .is_some()
+            .flatten()
+            .is_none()
         {
+            return Ok(MemberActivated::Unconfirmed);
+        }
+        if seen_by.is_none() && other_active {
             return Ok(MemberActivated::NotSeen);
         }
         let changed = execute(q(ACTIVATE).bind(id.as_str().to_owned()), &mut *tx).await?;
@@ -734,6 +750,19 @@ impl MemberRepo for SqliteStore {
         } else {
             MemberActivated::Ended
         })
+    }
+
+    async fn confirmation(&self) -> StoreResult<Option<Millis>> {
+        Ok(fetch_opt(q(CONFIRMED), &self.readers, |row| {
+            get::<Option<i64>>(row, "confirmed_at")
+        })
+        .await?
+        .flatten())
+    }
+
+    async fn confirm_several_nodes(&self, by: UserId) -> StoreResult<bool> {
+        let now = now_ms();
+        Ok(execute(q(CONFIRM).bind(now).bind(by.to_string()), &self.writer).await? > 0)
     }
 
     async fn unseen_members(&self) -> StoreResult<Vec<Member>> {

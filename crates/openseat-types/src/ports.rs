@@ -543,6 +543,11 @@ pub struct PlaceLimits {
     pub max: u32,
     /// `min_instances`.
     pub min: u32,
+    /// `capacity.nodes = "one"`: the first claim of the space makes the
+    /// claimant its holder, and a claim of another member is refused with
+    /// [`Claimed::HeldBy`] (C75). A claim of a space that is not so kept,
+    /// at the space's present number, frees it.
+    pub one: bool,
 }
 
 /// Why a node asks for a place (C126).
@@ -572,8 +577,8 @@ pub enum Claimed {
     /// space's present one, which is given. It builds the spec again
     /// before it asks again.
     Stale { wanted: i64 },
-    /// Another node holds the space alone. Not answered before piece
-    /// 5.2c3.
+    /// Another node holds the space alone (C75), and is named. The node
+    /// starts nothing of the space and does not ask again soon.
     HeldBy(NodeId),
     /// The user's own instance of the space is on another node.
     UserElsewhere(NodeId),

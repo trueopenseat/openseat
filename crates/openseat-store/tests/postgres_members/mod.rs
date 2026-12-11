@@ -731,6 +731,11 @@ async fn of_two_first_members_that_activate_at_once_one_is_not_seen() {
     let Some(case) = case().await else { return };
     let one = case.open().await;
     let two = case.open().await;
+    // The installation's confirmation (C98) is in: the answers are about
+    // the witness.
+    one.confirm_several_nodes(openseat_types::id::UserId::new())
+        .await
+        .unwrap();
     for round in 0..300 {
         let a = joined(&one, &format!("a-{round}")).await;
         let b = joined(&two, &format!("b-{round}")).await;
@@ -1610,7 +1615,9 @@ async fn without_members_a_take_is_as_before() {
     // A schema at 20: a Hub takes the lease before it migrates.
     let mut admin = case.admin().await;
     sqlx::raw_sql(
-        "DELETE FROM schema_migrations WHERE number = 25; DROP TABLE cache_claims; DROP TABLE old_trees; DROP TABLE environment_builds; DROP TABLE environment_claims;
+        "ALTER TABLE installation DROP COLUMN confirmed_by; ALTER TABLE installation DROP COLUMN confirmed_at;
+         DELETE FROM schema_migrations WHERE number = 26;
+         DELETE FROM schema_migrations WHERE number = 25; DROP TABLE cache_claims; DROP TABLE old_trees; DROP TABLE environment_builds; DROP TABLE environment_claims;
          DELETE FROM schema_migrations WHERE number = 24;
          DROP TABLE bound_instances; DROP TABLE placement_entries;
          DELETE FROM schema_migrations WHERE number = 23;

@@ -5,7 +5,8 @@
 
 use crate::model::{ClaimReason, Claimed, MemberState, NodeId, PlaceClaim};
 use crate::repo::{StoreError, StoreResult};
-use openseat_types::settings::SpaceSettings;
+use openseat_types::settings::{Nodes, SpaceSettings};
+use std::collections::BTreeMap;
 
 /// The minimum a space's own settings set (`capacity.min_instances`),
 /// from the JSON of its row; `None` when it sets none. The store does not
@@ -16,6 +17,42 @@ pub(crate) fn own_minimum(settings: &str) -> StoreResult<Option<i64>> {
     let parsed: SpaceSettings = serde_json::from_str(settings)
         .map_err(|_| StoreError::Unavailable(format!("{} `settings`", crate::repo::CORRUPT)))?;
     Ok(parsed.capacity.min_instances.map(i64::from))
+}
+
+/// What a space's own settings say of `capacity.nodes` (C75); `None`
+/// when they say nothing, which leaves the holder to the nodes' claims,
+/// since the store does not know the defaults of the installation or of
+/// the content type.
+pub(crate) fn own_nodes(settings: &str) -> StoreResult<Option<Nodes>> {
+    let parsed: SpaceSettings = serde_json::from_str(settings)
+        .map_err(|_| StoreError::Unavailable(format!("{} `settings`", crate::repo::CORRUPT)))?;
+    Ok(parsed.capacity.nodes)
+}
+
+/// The member the change of a space to `"one"` names as holder (C75): the
+/// one with the most instances, the lowest id among equals. `None` when
+/// no member has an instance.
+pub(crate) fn named_holder(held: &[Held]) -> Option<String> {
+    let mut per_owner: BTreeMap<&str, i64> = BTreeMap::new();
+    for entry in held {
+        *per_owner.entry(entry.owner.as_str()).or_default() += entry.count;
+    }
+    // The map is in the order of ids, and only a greater count replaces
+    // the choice, so the lowest id wins a tie.
+    let mut chosen: Option<(&str, i64)> = None;
+    for (owner, count) in per_owner {
+        if count > 0 && chosen.is_none_or(|(_, most)| count > most) {
+            chosen = Some((owner, count));
+        }
+    }
+    chosen.map(|(owner, _)| owner.to_owned())
+}
+
+/// A write to the holder column that a decision calls for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HolderWrite {
+    Set(String),
+    Clear,
 }
 
 /// The space's row of `space_placement`, as far as the rules read it.
@@ -49,6 +86,8 @@ pub(crate) struct Facts {
     pub held: Vec<Held>,
     /// The counted member that has the claiming user's own instance.
     pub bound: Option<String>,
+    /// The member the row names as holder (C75).
+    pub holder: Option<String>,
 }
 
 impl Facts {
@@ -85,7 +124,7 @@ impl Facts {
     }
 
     /// Whether the member that asks may hold places.
-    fn may_hold(&self) -> bool {
+    pub(crate) fn may_hold(&self) -> bool {
         matches!(
             self.standing,
             Some(MemberState::Joining | MemberState::Active | MemberState::Draining)
@@ -99,6 +138,8 @@ pub(crate) struct Verdict<A> {
     pub answer: A,
     /// The minimum to write into the row, when it differs.
     pub minimum: Option<i64>,
+    /// The holder to write into the row (C75).
+    pub holder: Option<HolderWrite>,
 }
 
 /// The minimum a call whose number is the row's writes, when it differs.
@@ -111,6 +152,7 @@ pub(crate) fn claim(facts: &Facts, claim: &PlaceClaim) -> Verdict<Claimed> {
     let refused = |answer| Verdict {
         answer,
         minimum: None,
+        holder: None,
     };
     let Some(row) = facts.row else {
         return refused(Claimed::Full);
@@ -119,10 +161,48 @@ pub(crate) fn claim(facts: &Facts, claim: &PlaceClaim) -> Verdict<Claimed> {
         return refused(Claimed::Stale { wanted: row.wanted });
     }
     let minimum = minimum_to_write(row, claim.wanted, claim.limits.min);
-    let answered = |answer| Verdict { answer, minimum };
+    let answered = |answer| Verdict {
+        answer,
+        minimum,
+        holder: None,
+    };
     if !facts.may_hold() {
         return answered(Claimed::Full);
     }
+    // A space that one member holds (C75). The first claim writes the
+    // holder; where members already have instances, as when the setting
+    // came with the installation's default, the one with the most is
+    // named, and the claimant is refused when it is not that one. A
+    // claim of a space that is not kept on one member, whose number is
+    // the row's, frees it.
+    let mut holder_write = None;
+    if claim.limits.one {
+        let me = claim.node.as_str();
+        let holder = match &facts.holder {
+            Some(holder) => holder.clone(),
+            None => named_holder(&facts.held).unwrap_or_else(|| me.to_owned()),
+        };
+        if facts.holder.is_none() {
+            holder_write = Some(HolderWrite::Set(holder.clone()));
+        }
+        if holder != me {
+            return Verdict {
+                answer: Claimed::HeldBy(NodeId(holder)),
+                minimum,
+                holder: holder_write,
+            };
+        }
+    } else if facts.holder.is_some() {
+        holder_write = Some(HolderWrite::Clear);
+    }
+    // The first claim writes the holder only when it is granted.
+    let answered = |answer: Claimed| Verdict {
+        holder: holder_write
+            .clone()
+            .filter(|write| answer == Claimed::Yes || *write == HolderWrite::Clear),
+        answer,
+        minimum,
+    };
     if let Some(other) = &facts.bound
         && other != claim.node.as_str()
     {
@@ -170,10 +250,15 @@ pub(crate) fn shrink(
         return Verdict {
             answer: Shrunk::Nothing,
             minimum: None,
+            holder: None,
         };
     };
     let minimum = minimum_to_write(row, wanted, min);
-    let answered = |answer| Verdict { answer, minimum };
+    let answered = |answer| Verdict {
+        answer,
+        minimum,
+        holder: None,
+    };
     if facts.own(node, version, wanted) < 1 {
         return answered(Shrunk::Nothing);
     }
@@ -247,6 +332,7 @@ mod tests {
             standing: Some(MemberState::Active),
             held,
             bound: None,
+            holder: None,
         }
     }
 
@@ -256,7 +342,11 @@ mod tests {
             space: SpaceId::new(),
             version: VersionId::new(),
             wanted,
-            limits: PlaceLimits { max, min },
+            limits: PlaceLimits {
+                max,
+                min,
+                one: false,
+            },
             reason,
             user: None,
         }

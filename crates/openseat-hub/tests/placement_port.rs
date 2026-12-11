@@ -36,7 +36,14 @@ async fn the_hub_s_placement_asks_the_store_for_its_member_s_places() {
         HubStore::Postgres(base.as_member(&member.id)),
         Arc::new(move || id.clone()),
     );
-    let (version, limits) = (VersionId::new(), PlaceLimits { max: 2, min: 0 });
+    let (version, limits) = (
+        VersionId::new(),
+        PlaceLimits {
+            max: 2,
+            min: 0,
+            one: false,
+        },
+    );
     let ask = |reason| port.claim(space.id, version, wanted, limits, reason, None);
     assert_eq!(ask(ClaimReason::Demand).await.unwrap(), Claimed::Yes);
     assert_eq!(ask(ClaimReason::Demand).await.unwrap(), Claimed::Yes);

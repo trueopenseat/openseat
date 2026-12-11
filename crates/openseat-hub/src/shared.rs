@@ -698,6 +698,8 @@ pub struct Shared {
     /// Set while a joining node waits to be seen for longer than
     /// [`NOT_SEEN_AFTER`].
     not_seen: AtomicBool,
+    /// Whether the node waits for the confirmation of C98.
+    unconfirmed: AtomicBool,
     /// One more than the time on [`lease_clock`], in ms, of the last
     /// look that found another active member whose directory answers; 0
     /// before any.
@@ -760,6 +762,7 @@ impl Shared {
             layout,
             warnings: Mutex::new(Vec::new()),
             not_seen: AtomicBool::new(false),
+            unconfirmed: AtomicBool::new(false),
             another_at: AtomicU64::new(0),
             was_stuck: AtomicBool::new(false),
             unanswered: AtomicBool::new(false),
@@ -833,6 +836,9 @@ impl Shared {
         if self.not_seen.load(Ordering::SeqCst) {
             warnings.push(not_seen_text());
         }
+        if self.unconfirmed.load(Ordering::SeqCst) {
+            warnings.push(unconfirmed_text());
+        }
         warnings
     }
 
@@ -849,6 +855,11 @@ impl Shared {
     /// [`NOT_SEEN_AFTER`].
     pub fn set_not_seen(&self, not_seen: bool) {
         self.not_seen.store(not_seen, Ordering::SeqCst);
+    }
+
+    /// Says whether this node waits for the confirmation of C98.
+    pub fn set_unconfirmed(&self, unconfirmed: bool) {
+        self.unconfirmed.store(unconfirmed, Ordering::SeqCst);
     }
 
     /// What the node publishes with its next heartbeat. Reads memory
@@ -916,6 +927,14 @@ impl Drop for Shared {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// What a second node says while nobody has confirmed (C98).
+pub fn unconfirmed_text() -> String {
+    format!(
+        "this node is the second of the installation and stays `joining`: an administrator has          not yet confirmed that its spaces may run on several nodes. Run `openseat admin nodes          confirm` on a node that serves, read the spaces it lists, and run it again with `--yes`          ({})",
+        ErrorCode::NodeUnconfirmed.as_str()
+    )
 }
 
 /// What a joining node says while no member has seen it.

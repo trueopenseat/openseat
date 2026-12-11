@@ -470,6 +470,13 @@ where
         boxed(members::one_hub_on_its_database, &open().await).await;
     }
     boxed(placement::a_claim_adds_one, &open().await).await;
+    boxed(placement::the_first_claim_writes_the_holder, &open().await).await;
+    boxed(
+        placement::a_change_to_one_names_the_holder_and_a_change_to_any_frees_it,
+        &open().await,
+    )
+    .await;
+    boxed(placement::the_confirmation_is_recorded_once, &open().await).await;
     boxed(placement::the_maximum_and_a_stale_number, &open().await).await;
     boxed(
         placement::a_new_number_for_the_same_instances,
@@ -587,6 +594,26 @@ where
     boxed(claims::the_succession_moves_the_claims, &open().await).await;
     if expect.several_members {
         boxed(placement::one_of_two_scales_down, &open().await).await;
+        boxed(
+            placement::another_member_s_claim_is_refused_with_the_holder,
+            &open().await,
+        )
+        .await;
+        boxed(
+            placement::the_holder_named_by_a_change_has_the_most_instances,
+            &open().await,
+        )
+        .await;
+        boxed(
+            runs::the_first_take_of_a_space_kept_on_one_member_makes_its_holder,
+            &open().await,
+        )
+        .await;
+        boxed(
+            placement::the_second_member_waits_for_the_confirmation,
+            &open().await,
+        )
+        .await;
         boxed(
             placement::two_members_stamping_places_anew_stay_under_the_maximum,
             &open().await,

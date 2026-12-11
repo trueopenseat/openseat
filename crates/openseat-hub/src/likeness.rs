@@ -61,6 +61,11 @@ pub fn fingerprints(
     // the configuration, which is shown and never enforced.
     put("cluster.node_timeout", json(&config.cluster.node_timeout));
     put("cluster.run_grace", json(&config.cluster.run_grace));
+    // The name of the balancer's cookie (C110).
+    put(
+        "cluster.balancer_cookie",
+        json(&config.cluster.balancer_cookie),
+    );
     // The kind of the shared file system, and for NFS its major version.
     let (kind, major) = match mount {
         Some(mount) => (mount_kind_text(mount.kind.clone()), mount.nfs_major),
@@ -240,7 +245,11 @@ fn rest_of_configuration(config: &HubConfig) -> String {
         ),
         part("sources", &config.sources, &[]),
         part("telemetry", &config.telemetry, &[]),
-        part("cluster", &config.cluster, &["node_timeout", "run_grace"]),
+        part(
+            "cluster",
+            &config.cluster,
+            &["node_timeout", "run_grace", "balancer_cookie"],
+        ),
     ];
     serde_json::to_string(&parts).unwrap_or_default()
 }

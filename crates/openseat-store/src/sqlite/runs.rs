@@ -489,13 +489,19 @@ impl RunRepo for SqliteStore {
     ) -> StoreResult<Taken> {
         let space = run.space_id.to_string();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
-        let holder: Option<Option<String>> =
-            sqlx::query_scalar("SELECT holder FROM space_placement WHERE space_id = ?")
-                .bind(&space)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_error)?;
-        if let Some(holder) = holder.flatten()
+        let holder = if gate.one {
+            super::placement::hold_in(&mut tx, &space, node.as_str()).await?
+        } else {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT holder FROM space_placement WHERE space_id = ?",
+            )
+            .bind(&space)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_error)?
+            .flatten()
+        };
+        if let Some(holder) = holder
             && holder != node.as_str()
         {
             return Ok(Taken::HeldBy(NodeId(holder)));

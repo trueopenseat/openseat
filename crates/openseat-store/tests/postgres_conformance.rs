@@ -578,6 +578,20 @@ cases! {
 // Placement (5.2c1).
 cases! {
     placement_a_claim_adds_one => conformance::placement::a_claim_adds_one,
+    placement_the_first_claim_writes_the_holder =>
+        conformance::placement::the_first_claim_writes_the_holder,
+    placement_a_change_to_one_names_the_holder_and_a_change_to_any_frees_it =>
+        conformance::placement::a_change_to_one_names_the_holder_and_a_change_to_any_frees_it,
+    placement_the_confirmation_is_recorded_once =>
+        conformance::placement::the_confirmation_is_recorded_once,
+    placement_another_member_s_claim_is_refused_with_the_holder =>
+        conformance::placement::another_member_s_claim_is_refused_with_the_holder,
+    placement_the_holder_named_by_a_change_has_the_most_instances =>
+        conformance::placement::the_holder_named_by_a_change_has_the_most_instances,
+    runs_the_first_take_of_a_space_kept_on_one_member_makes_its_holder =>
+        conformance::runs::the_first_take_of_a_space_kept_on_one_member_makes_its_holder,
+    placement_the_second_member_waits_for_the_confirmation =>
+        conformance::placement::the_second_member_waits_for_the_confirmation,
     placement_the_maximum_and_a_stale_number =>
         conformance::placement::the_maximum_and_a_stale_number,
     placement_a_new_number_for_the_same_instances =>
@@ -978,11 +992,15 @@ fn migration_18_is_sqlite_s_translated() {
     assert!(postgres.iter().all(|s| !s.contains("STRICT")));
 }
 
-/// Undoes migrations 25, 24, 23, 22, 21 and 20 on Postgres: the tables of
+/// Undoes migrations 26, 25, 24, 23, 22, 21 and 20 on Postgres: the
+/// confirmation of 5.2c3 first, then the tables of
 /// placement of 5.2c1 first, then the deadline column and the table of
 /// the spaces' rows, then the members' tables of 5.2a1, then the
 /// installation's id.
-const UNDO_20: &str = "DELETE FROM schema_migrations WHERE number = 25;
+const UNDO_20: &str = "ALTER TABLE installation DROP COLUMN confirmed_by;
+    ALTER TABLE installation DROP COLUMN confirmed_at;
+    DELETE FROM schema_migrations WHERE number = 26;
+    DELETE FROM schema_migrations WHERE number = 25;
     DROP TABLE cache_claims;
     DROP TABLE old_trees;
     DROP TABLE environment_builds;
@@ -1000,10 +1018,13 @@ const UNDO_20: &str = "DELETE FROM schema_migrations WHERE number = 25;
     DROP TABLE installation;
     DELETE FROM schema_migrations WHERE number = 20;";
 
-/// Undoes migrations 25, 24, 23, 22, 21, 20, 19 and 18 on Postgres, as `UNDO_20`,
+/// Undoes migrations 26, 25, 24, 23, 22, 21, 20, 19 and 18 on Postgres, as `UNDO_20`,
 /// `UNDO_19` and `UNDO_18` of the SQLite tests do there: what the
 /// baseline at 17 had is left.
-const UNDO_18: &str = "DELETE FROM schema_migrations WHERE number = 25;
+const UNDO_18: &str = "ALTER TABLE installation DROP COLUMN confirmed_by;
+    ALTER TABLE installation DROP COLUMN confirmed_at;
+    DELETE FROM schema_migrations WHERE number = 26;
+    DELETE FROM schema_migrations WHERE number = 25;
     DROP TABLE cache_claims;
     DROP TABLE old_trees;
     DROP TABLE environment_builds;
@@ -1065,7 +1086,7 @@ async fn a_populated_database_at_17_takes_migration_18() {
             .fetch_all(&mut conn)
             .await
             .unwrap();
-    assert_eq!(applied, [17, 18, 19, 20, 21, 22, 23, 24, 25]);
+    assert_eq!(applied, [17, 18, 19, 20, 21, 22, 23, 24, 25, 26]);
     assert_eq!(
         store.space(space.id).await.unwrap().unwrap().name,
         space.name
