@@ -9,11 +9,13 @@
 //! the review noted. Nothing here makes a session or a token "recently
 //! signed in" (DB-5): a review reads the session and never writes it.
 //!
-//! Only two kinds of change have words yet: settings of the first strength
-//! (*Confirm*: capacity, retention, the session limits, resources other
-//! than the network, a job's timeout, concurrency and retries) and
-//! secrets. Every other change has no words and so no review: the token
-//! gets `auth.review_required` as before (D3a4 adds the rest).
+//! The kinds of change that have words are those of the table in
+//! `docs/reviews.md`: settings, secrets, access, addresses, integrations, the
+//! owner's approval, the deletion of a space, and (dashboard piece D3c1) the
+//! schedule of a job, set or cleared, and (dashboard piece D3c2) the Git
+//! source of a space, set, cleared or no longer followed, and the space's mail
+//! settings. Every other change has no words and so no review: the token gets
+//! `auth.review_required` as before.
 
 use super::{
     ApiResult, Caller, Ctx, HostTransport, IfMatch, Json, Role, created, invalid, ok, space_for,
@@ -34,16 +36,22 @@ use openseat_types::api::access::AccessRule;
 use openseat_types::api::access::PutAccess;
 use openseat_types::api::addresses::{AddAddress, AddressKind};
 use openseat_types::api::hub_socket::{Approve, Attach, AttachedAs, StateChange};
+use openseat_types::api::mail::SetMailSettings;
 use openseat_types::api::reviews::{
     MAX_CHANGES, MAX_WAITING, PrepareReview, REVIEW_SECS, Review, ReviewChange, ReviewState,
     Strength, is_simple_return,
 };
+use openseat_types::api::schedules::SetSchedule;
 use openseat_types::api::secrets::PutSecret;
+use openseat_types::api::sources::SetSource;
 use openseat_types::api::spaces::UpdateSpace;
 use openseat_types::api::tokens::Needed;
 use openseat_types::id::SpaceName;
 use openseat_types::project::Visibility;
-use openseat_types::settings::SpaceSettings;
+use openseat_types::schedule::Missed;
+use openseat_types::settings::{
+    SettingsFor, SpaceSettings, check_schedule, check_schedule_budget_over,
+};
 use openseat_types::{Error, ErrorCode};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -134,6 +142,109 @@ pub enum Stored {
         force: bool,
         exists: bool,
     },
+    /// The space's schedule set, as the schedule route takes it: what was
+    /// asked, and what it comes to (the canonical fields and zone) beside
+    /// what the space has now.
+    ScheduleSet {
+        schedule: String,
+        #[serde(default)]
+        timezone: Option<String>,
+        #[serde(default)]
+        missed: Option<Missed>,
+        now: ScheduleFacts,
+        #[serde(default)]
+        was: Option<ScheduleFacts>,
+    },
+    /// The space's schedule cleared; `was` is what it has now.
+    ScheduleClear {
+        was: ScheduleFacts,
+    },
+    /// The space's Git source set as the source route takes it; `was` is
+    /// what it has now (`None`: no source). The integration is noted by
+    /// id, as an attachment's is.
+    SourceSet {
+        integration: String,
+        repository: String,
+        git_ref: String,
+        path: String,
+        follow: bool,
+        #[serde(default)]
+        noted: Option<NotedIntegration>,
+        #[serde(default)]
+        was: Option<SourceFacts>,
+    },
+    /// The space's Git source removed; `was` is what it has now.
+    SourceClear {
+        was: SourceFacts,
+    },
+    /// Following of the space's Git source turned off; `was` is the source
+    /// it has now, which is followed.
+    SourceUnfollow {
+        was: SourceFacts,
+    },
+    /// The space's mail settings set: both lists as they would be stored,
+    /// beside the lists it has now and the revision of those, which the
+    /// route is given as its `If-Match`.
+    MailSet {
+        on_success: Vec<String>,
+        on_failure: Vec<String>,
+        was_success: Vec<String>,
+        was_failure: Vec<String>,
+        revision: i64,
+    },
+}
+
+/// A Git source as the Hub shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceFacts {
+    pub integration: String,
+    pub repository: String,
+    pub git_ref: String,
+    pub path: String,
+    pub follow: bool,
+}
+
+/// The source the space has, as the Hub shows it.
+async fn source_facts(
+    app: &App,
+    space: &openseat_store::model::Space,
+) -> Result<Option<SourceFacts>, super::ApiError> {
+    let Some(source) = app.store.source(space.id).await? else {
+        return Ok(None);
+    };
+    let integration = app
+        .store
+        .integration(source.integration_id)
+        .await?
+        .map(|i| i.name)
+        .unwrap_or_default();
+    Ok(Some(SourceFacts {
+        integration,
+        repository: source.repository,
+        git_ref: source.git_ref,
+        path: source.path,
+        follow: source.follow,
+    }))
+}
+
+/// A schedule as the Hub shows it: the fields and the zone in their
+/// canonical form, and what happens to firings that were missed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleFacts {
+    pub schedule: String,
+    pub timezone: String,
+    pub missed: Missed,
+}
+
+/// The schedule the settings' job holds, if it holds one.
+fn schedule_facts(
+    job: &openseat_types::settings::JobSettings,
+) -> Result<Option<ScheduleFacts>, Error> {
+    Ok(job.parsed_schedule()?.map(|schedule| ScheduleFacts {
+        schedule: schedule.fields().to_owned(),
+        timezone: schedule.zone_name().to_owned(),
+        missed: job.missed.unwrap_or_default(),
+    }))
 }
 
 /// A user or group a review names, with the id the name stood for.
@@ -448,6 +559,18 @@ pub fn strength_of(stored: &[Stored]) -> Strength {
             // add or replace one is as strong as `launch.env` (DB-30 (1)).
             Stored::SecretSet { .. } => Strength::Strong,
             Stored::SecretDelete { .. } => Strength::Confirm,
+            // A schedule starts runs of the code the space already has, at
+            // times: the first strength (design §5).
+            Stored::ScheduleSet { .. } | Stored::ScheduleClear { .. } => Strength::Confirm,
+            // Setting a source chooses the code that later deployments run
+            // (stage 2b's list, design §5): strong. Removing a source, or
+            // turning following off, gives no access, runs no code and
+            // reaches nothing: the first strength. Mail lists are at
+            // Confirm in the design's table.
+            Stored::SourceSet { .. } => Strength::Strong,
+            Stored::SourceClear { .. } | Stored::SourceUnfollow { .. } | Stored::MailSet { .. } => {
+                Strength::Confirm
+            }
             _ => Strength::Strong,
         })
         .max()
@@ -593,6 +716,206 @@ async fn access_stored(
     })
 }
 
+/// A schedule set, as words and as what is stored, checked as the route
+/// checks it (`PUT /spaces/{name}/schedule`), short of the write: a review is
+/// refused when it is prepared if the route would refuse it (G-2).
+fn schedule_set_stored(
+    app: &App,
+    space: &openseat_store::model::Space,
+    asked: SetSchedule,
+) -> Result<Stored, super::ApiError> {
+    super::spaces::refuse_without_type(space)?;
+    if space.kind != openseat_store::model::SpaceKind::Job {
+        return Err(Error::new(
+            ErrorCode::ScheduleNotJob,
+            format!(
+                "space `{}` is a service; only scripts and documents can have a schedule",
+                visible(space.name.as_str())
+            ),
+        )
+        .into());
+    }
+    let mut settings = space.settings.clone();
+    settings.job.schedule = Some(asked.schedule.clone());
+    settings.job.timezone = asked.timezone.clone();
+    settings.job.missed = asked.missed;
+    let limits = app.config.operator_limits();
+    check_schedule(SettingsFor::Job, &settings.job, &limits)?;
+    check_schedule_budget_over(&settings, &space.settings, &limits)?;
+    let now = schedule_facts(&settings.job)?.ok_or_else(|| bad("this schedule is empty"))?;
+    let was = schedule_facts(&space.settings.job)?;
+    if was.as_ref() == Some(&now) {
+        return Err(bad("the schedule in this change is the schedule the space has").into());
+    }
+    Ok(Stored::ScheduleSet {
+        schedule: asked.schedule,
+        timezone: asked.timezone,
+        missed: asked.missed,
+        now,
+        was,
+    })
+}
+
+/// A schedule cleared: refused, as the route refuses it, when the space has
+/// none.
+fn schedule_clear_stored(space: &openseat_store::model::Space) -> Result<Stored, super::ApiError> {
+    let job = &space.settings.job;
+    let Some(raw) = job.schedule.as_deref() else {
+        return Err(Error::new(
+            ErrorCode::ScheduleNotSet,
+            format!(
+                "space `{}` has no schedule to clear",
+                visible(space.name.as_str())
+            ),
+        )
+        .into());
+    };
+    // A stored schedule that no longer parses is cleared all the same, as
+    // the route clears it; the words then show what is stored, as it is.
+    let was = match schedule_facts(job) {
+        Ok(Some(facts)) => facts,
+        _ => ScheduleFacts {
+            schedule: raw.to_owned(),
+            timezone: job.timezone.clone().unwrap_or_default(),
+            missed: job.missed.unwrap_or_default(),
+        },
+    };
+    Ok(Stored::ScheduleClear { was })
+}
+
+/// A source set, as words and as what is stored, checked as the route
+/// checks it (`PUT /spaces/{name}/source`), short of the sign-in in person,
+/// which the strong review's proof stands for, and of the write.
+async fn source_set_stored(
+    app: &App,
+    caller: &Caller,
+    space: &openseat_store::model::Space,
+    asked: SetSource,
+) -> Result<Stored, super::ApiError> {
+    let integration = super::sources::check_set(app, caller, space, &asked, None).await?;
+    let was = source_facts(app, space).await?;
+    let now = SourceFacts {
+        integration: integration.name.clone(),
+        repository: asked.repository.clone(),
+        git_ref: asked.git_ref.clone(),
+        path: asked.path.clone(),
+        follow: asked.follow,
+    };
+    if was.as_ref() == Some(&now) {
+        return Err(bad("the source in this change is the source the space has").into());
+    }
+    Ok(Stored::SourceSet {
+        integration: integration.name.clone(),
+        repository: asked.repository,
+        git_ref: asked.git_ref,
+        path: asked.path,
+        follow: asked.follow,
+        noted: Some(noted_integration(&integration)),
+        was,
+    })
+}
+
+fn source_not_set(space: &openseat_store::model::Space) -> super::ApiError {
+    Error::new(
+        ErrorCode::SourceNotSet,
+        format!("space `{}` has no Git source", visible(space.name.as_str())),
+    )
+    .into()
+}
+
+/// A source removed, or no longer followed: refused, as the route refuses
+/// it, when the space has none; and refused when there is nothing to turn
+/// off.
+async fn source_end_stored(
+    app: &App,
+    space: &openseat_store::model::Space,
+    unfollow: bool,
+) -> Result<Stored, super::ApiError> {
+    let Some(was) = source_facts(app, space).await? else {
+        return Err(source_not_set(space));
+    };
+    if !unfollow {
+        return Ok(Stored::SourceClear { was });
+    }
+    if !was.follow {
+        return Err(
+            bad("the space does not follow its source, so there is nothing to turn off").into(),
+        );
+    }
+    Ok(Stored::SourceUnfollow { was })
+}
+
+/// The mail settings set, checked as the route checks them (a Hub that
+/// sends mail, a script or a document with a type, valid lists), beside
+/// what the space has now.
+async fn mail_set_stored(
+    app: &App,
+    space: &openseat_store::model::Space,
+    asked: &SetMailSettings,
+) -> Result<Stored, super::ApiError> {
+    super::spaces::refuse_without_type(space)?;
+    let (_, on_success, on_failure) = app
+        .deployer
+        .checked_mail_settings(space.id, "", asked)
+        .await?;
+    let was = app.deployer.mail_settings(space.id).await?;
+    if was.on_success == on_success && was.on_failure == on_failure {
+        return Err(bad("the mail settings in this change are those the space has").into());
+    }
+    Ok(Stored::MailSet {
+        on_success,
+        on_failure,
+        was_success: was.on_success,
+        was_failure: was.on_failure,
+        revision: was.revision,
+    })
+}
+
+/// A source as one phrase.
+fn source_text(facts: &SourceFacts) -> String {
+    format!(
+        "the repository {} at {}, directory {}, through the integration {}, {}",
+        visible(&facts.repository),
+        visible(&facts.git_ref),
+        visible(&facts.path),
+        visible(&facts.integration),
+        if facts.follow {
+            "followed"
+        } else {
+            "not followed"
+        }
+    )
+}
+
+/// A list of recipients as one phrase.
+fn recipients_text(list: &[String]) -> String {
+    if list.is_empty() {
+        "nobody".to_owned()
+    } else {
+        list.iter()
+            .map(|r| visible(r))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// A schedule as one phrase: the fields, the zone, and what becomes of the
+/// firings that were missed.
+fn schedule_text(facts: &ScheduleFacts) -> String {
+    format!(
+        "`{}` in the time zone {}, missed firings {}",
+        visible(&facts.schedule),
+        visible(&facts.timezone),
+        match facts.missed {
+            Missed::Skip => "skipped",
+            Missed::RunOnce => "made up once",
+        }
+    )
+}
+
+const SCHEDULE_LASTS: &str =
+    "It lasts until the next deployment, which takes the schedule from the project file.";
+
 fn state_of(row: &Row, now: i64) -> ReviewState {
     match (&row.outcome, row.used_at) {
         (Some(done), _) if done == "done" => ReviewState::Done,
@@ -675,6 +998,7 @@ pub async fn create(
                 | ReviewChange::AddressPrimary { .. }
                 | ReviewChange::OwnerApprove { .. }
                 | ReviewChange::DeleteSpace {}
+                | ReviewChange::MailSet { .. }
         )
     });
     // The person could make each change.
@@ -716,6 +1040,9 @@ pub async fn create(
     let mut integrations = Vec::new();
     let mut approvals = Vec::new();
     let mut secrets = Vec::new();
+    let mut schedule: Option<Stored> = None;
+    let mut source: Option<Stored> = None;
+    let mut mail: Option<Stored> = None;
     let mut delete = false;
     let mut named: Vec<String> = Vec::new();
     for change in &body.changes {
@@ -808,6 +1135,88 @@ pub async fn create(
                 });
             }
             ReviewChange::DeleteSpace {} => delete = true,
+            ReviewChange::ScheduleSet {
+                schedule: fields,
+                timezone,
+                missed,
+            } => {
+                if schedule.is_some() {
+                    return Err(bad("a review changes the schedule of a space once").into());
+                }
+                schedule = Some(schedule_set_stored(
+                    &app,
+                    &space,
+                    SetSchedule {
+                        schedule: fields.clone(),
+                        timezone: timezone.clone(),
+                        missed: *missed,
+                    },
+                )?);
+            }
+            ReviewChange::ScheduleClear {} => {
+                if schedule.is_some() {
+                    return Err(bad("a review changes the schedule of a space once").into());
+                }
+                schedule = Some(schedule_clear_stored(&space)?);
+            }
+            ReviewChange::SourceSet {
+                integration,
+                repository,
+                git_ref,
+                path,
+                follow,
+            } => {
+                if source.is_some() {
+                    return Err(bad("a review changes the source of a space once").into());
+                }
+                source = Some(
+                    source_set_stored(
+                        &app,
+                        &caller,
+                        &space,
+                        SetSource {
+                            integration: integration.clone(),
+                            repository: repository.clone(),
+                            git_ref: git_ref.clone(),
+                            path: path.clone().unwrap_or_else(|| ".".to_owned()),
+                            follow: *follow,
+                        },
+                    )
+                    .await?,
+                );
+            }
+            ReviewChange::SourceClear {} | ReviewChange::SourceUnfollow {} => {
+                if source.is_some() {
+                    return Err(bad("a review changes the source of a space once").into());
+                }
+                source = Some(
+                    source_end_stored(
+                        &app,
+                        &space,
+                        matches!(change, ReviewChange::SourceUnfollow {}),
+                    )
+                    .await?,
+                );
+            }
+            ReviewChange::MailSet {
+                on_success,
+                on_failure,
+            } => {
+                if mail.is_some() {
+                    return Err(bad("a review changes the mail settings of a space once").into());
+                }
+                mail = Some(
+                    mail_set_stored(
+                        &app,
+                        &space,
+                        &SetMailSettings {
+                            on_success: on_success.clone(),
+                            on_failure: on_failure.clone(),
+                        },
+                    )
+                    .await?,
+                );
+            }
             ReviewChange::SecretSet { name, value, force } => {
                 check_secret_name(name)?;
                 refuse_twice(&mut named, "secret", name)?;
@@ -839,6 +1248,49 @@ pub async fn create(
         )
         .into());
     }
+    // A schedule is stored in the space's settings, so it is made on the
+    // revision the review noted, and nothing before it in the review may
+    // move that revision: it is one review with at most secrets.
+    if schedule.is_some()
+        && (!updates.is_empty()
+            || self_access.is_some()
+            || access.is_some()
+            || !addresses.is_empty()
+            || !integrations.is_empty()
+            || !approvals.is_empty()
+            || delete)
+    {
+        return Err(bad(
+            "the schedule of a space is changed in a review of its own, or with secrets: any \
+             other change is made on the revision the review noted, which a schedule moves",
+        )
+        .into());
+    }
+    // An integration attached as the owner's and a followed source cannot
+    // be: the attachment is made before the source change in a review, so a
+    // review that holds both would make the first and be refused at the
+    // second, or the first would be refused by a source that follows. Refused
+    // here, before anything is shown.
+    let owner_attach = integrations.iter().any(|c| {
+        matches!(
+            c,
+            Stored::IntegrationAttach {
+                attached_as: AttachedAs::Owner,
+                ..
+            }
+        )
+    });
+    if owner_attach && let Some(change) = &source {
+        let following_now = match change {
+            Stored::SourceSet { follow, .. } if *follow => true,
+            Stored::SourceSet { was, .. } => was.as_ref().is_some_and(|w| w.follow),
+            Stored::SourceClear { was } | Stored::SourceUnfollow { was } => was.follow,
+            _ => false,
+        };
+        if following_now {
+            return Err(super::sources::follow_owner_integration(&space.name));
+        }
+    }
     let mut stored = Vec::new();
     if !updates.is_empty() {
         let mut one = settings_stored(&space.settings, &updates)?;
@@ -865,9 +1317,12 @@ pub async fn create(
         });
     }
     stored.extend(access);
+    stored.extend(schedule);
     stored.extend(addresses);
     stored.extend(integrations);
     stored.extend(approvals);
+    stored.extend(source);
+    stored.extend(mail);
     stored.extend(secrets);
     if delete {
         stored.push(Stored::DeleteSpace);
@@ -1070,6 +1525,80 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
                     instances(*force)
                 ));
             }
+            Stored::ScheduleSet { now, was, .. } => lines.push(match was {
+                Some(was) => format!(
+                    "The schedule changes from {} to {}. {SCHEDULE_LASTS}",
+                    schedule_text(was),
+                    schedule_text(now)
+                ),
+                None => format!(
+                    "The space is given the schedule {}. {SCHEDULE_LASTS}",
+                    schedule_text(now)
+                ),
+            }),
+            Stored::ScheduleClear { was } => lines.push(format!(
+                "The schedule {} is cleared, so the space no longer starts runs by itself. \
+                 {SCHEDULE_LASTS}",
+                schedule_text(was)
+            )),
+            Stored::SourceSet {
+                integration,
+                repository,
+                git_ref,
+                path,
+                follow,
+                noted,
+                was,
+            } => {
+                let now = format!(
+                    "the repository {} at {}, directory {}, through the integration {}",
+                    visible(repository),
+                    visible(git_ref),
+                    visible(path),
+                    integration_text(integration, noted.as_ref()),
+                );
+                let lead = match was {
+                    Some(was) => format!(
+                        "The Git source of the space changes from {} to {now}.",
+                        source_text(was)
+                    ),
+                    None => format!("The space is given the Git source {now}."),
+                };
+                lines.push(format!(
+                    "{lead} {} Deployments from the source run the code found there.",
+                    if *follow {
+                        "The space follows it: the Hub deploys whenever the ref moves, with the \
+                         account of the person who agrees to this review."
+                    } else {
+                        "The space does not follow it: it is deployed from it by hand."
+                    }
+                ));
+            }
+            Stored::SourceClear { was } => lines.push(format!(
+                "The Git source of the space, {}, is removed. The space can no longer be \
+                 deployed from it, and it stops following it.",
+                source_text(was)
+            )),
+            Stored::SourceUnfollow { was } => lines.push(format!(
+                "The space stops following its Git source, {}: the Hub no longer deploys when \
+                 the ref moves. The space can still be deployed from the source by hand.",
+                source_text(was)
+            )),
+            Stored::MailSet {
+                on_success,
+                on_failure,
+                was_success,
+                was_failure,
+                ..
+            } => lines.push(format!(
+                "The mail about the space's runs changes. A run that succeeds is mailed to {} \
+                 (to {} now). A run that fails, times out or is lost is mailed to {} (to {} \
+                 now).",
+                recipients_text(on_success),
+                recipients_text(was_success),
+                recipients_text(on_failure),
+                recipients_text(was_failure),
+            )),
             Stored::SecretDelete {
                 name,
                 force,
@@ -1382,6 +1911,11 @@ pub async fn perform(
             | Stored::IntegrationDetach {
                 integration,
                 noted: Some(n),
+            }
+            | Stored::SourceSet {
+                integration,
+                noted: Some(n),
+                ..
             } => {
                 let now = app
                     .store
@@ -1399,6 +1933,55 @@ pub async fn perform(
                 }
             }
             _ => {}
+        }
+    }
+    // The source and the mail settings are as they were when the review was
+    // shown: what the words give as old is what they are now.
+    for change in &stored {
+        let (was, current) = match change {
+            Stored::SourceSet { was, .. } => (
+                was.clone(),
+                source_facts(app, &space)
+                    .await
+                    .map_err(|e| stopped(error_of(e), 0))?,
+            ),
+            Stored::SourceClear { was } | Stored::SourceUnfollow { was } => (
+                Some(was.clone()),
+                source_facts(app, &space)
+                    .await
+                    .map_err(|e| stopped(error_of(e), 0))?,
+            ),
+            Stored::MailSet {
+                was_success,
+                was_failure,
+                ..
+            } => {
+                let now = app
+                    .deployer
+                    .mail_settings(space.id)
+                    .await
+                    .map_err(|e| stopped(e, 0))?;
+                if now.on_success != *was_success || now.on_failure != *was_failure {
+                    return Err(stopped(
+                        changed(&format!(
+                            "The mail settings of the space {}",
+                            visible(&row.space_name)
+                        )),
+                        0,
+                    ));
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        if was != current {
+            return Err(stopped(
+                changed(&format!(
+                    "The Git source of the space {}",
+                    visible(&row.space_name)
+                )),
+                0,
+            ));
         }
     }
     // A strong review is made on the space as it was shown: the access, the
@@ -1560,6 +2143,123 @@ pub async fn perform(
                     error
                 }
             }),
+            Stored::ScheduleSet {
+                schedule,
+                timezone,
+                missed,
+                ..
+            } => super::schedules::set(
+                app,
+                &caller(),
+                &row.space_name,
+                None,
+                &SetSchedule {
+                    schedule,
+                    timezone,
+                    missed,
+                },
+                Some(row.space_revision),
+            )
+            .await
+            .map_err(|error| {
+                let error = error_of(error);
+                if error.code == ErrorCode::ConflictRevision {
+                    changed(&format!("The space {}", visible(&row.space_name)))
+                } else {
+                    error
+                }
+            }),
+            Stored::ScheduleClear { .. } => super::schedules::clear(
+                app,
+                &caller(),
+                &row.space_name,
+                None,
+                Some(row.space_revision),
+            )
+            .await
+            .map_err(|error| {
+                let error = error_of(error);
+                if error.code == ErrorCode::ConflictRevision {
+                    changed(&format!("The space {}", visible(&row.space_name)))
+                } else {
+                    error
+                }
+            }),
+            Stored::SourceSet {
+                integration,
+                repository,
+                git_ref,
+                path,
+                follow,
+                noted,
+                ..
+            } => {
+                let name = integration.clone();
+                super::sources::put_noting(
+                    app.clone(),
+                    caller(),
+                    row.space_name.clone(),
+                    SetSource {
+                        integration,
+                        repository,
+                        git_ref,
+                        path,
+                        follow,
+                    },
+                    noted.as_ref().map(|n| n.id.as_str()),
+                )
+                .await
+                .map_err(|error| {
+                    let error = error_of(error);
+                    if error.code == ErrorCode::ReviewObjectChanged {
+                        changed(&format!(
+                            "The integration the name {} stood for",
+                            visible(&name)
+                        ))
+                    } else {
+                        error
+                    }
+                })
+            }
+            Stored::SourceClear { .. } => {
+                super::sources::delete(State(app.clone()), caller(), Path(row.space_name.clone()))
+                    .await
+                    .map_err(error_of)
+            }
+            Stored::SourceUnfollow { .. } => {
+                super::sources::unfollow(State(app.clone()), caller(), Path(row.space_name.clone()))
+                    .await
+                    .map_err(error_of)
+            }
+            Stored::MailSet {
+                on_success,
+                on_failure,
+                revision,
+                ..
+            } => super::mail::set(
+                app,
+                &caller(),
+                &row.space_name,
+                false,
+                "",
+                &SetMailSettings {
+                    on_success,
+                    on_failure,
+                },
+                |_| Ok(revision),
+            )
+            .await
+            .map_err(|error| {
+                let error = error_of(error);
+                if error.code == ErrorCode::ConflictRevision {
+                    changed(&format!(
+                        "The mail settings of the space {}",
+                        visible(&row.space_name)
+                    ))
+                } else {
+                    error
+                }
+            }),
             Stored::DeleteSpace => {
                 super::spaces::delete(State(app.clone()), caller(), Path(row.space_name.clone()))
                     .await
@@ -1677,10 +2377,16 @@ mod tests {
             ReviewChange::IntegrationDetach { .. } => "integration_detach",
             ReviewChange::OwnerApprove { .. } => "owner_approve",
             ReviewChange::DeleteSpace {} => "delete_space",
+            ReviewChange::ScheduleSet { .. } => "schedule_set",
+            ReviewChange::ScheduleClear {} => "schedule_clear",
+            ReviewChange::SourceSet { .. } => "source_set",
+            ReviewChange::SourceClear {} => "source_clear",
+            ReviewChange::SourceUnfollow {} => "source_unfollow",
+            ReviewChange::MailSet { .. } => "mail_set",
         }
     }
 
-    const ALL_KINDS: [&str; 12] = [
+    const ALL_KINDS: [&str; 18] = [
         "settings",
         "secret_set",
         "secret_delete",
@@ -1693,6 +2399,12 @@ mod tests {
         "integration_detach",
         "owner_approve",
         "delete_space",
+        "schedule_set",
+        "schedule_clear",
+        "source_set",
+        "source_clear",
+        "source_unfollow",
+        "mail_set",
     ];
 
     /// Every route the dashboard's token may not use, as the table of
@@ -1721,13 +2433,10 @@ mod tests {
                 "t_versions::ACTIVATE",
                 none("a version is activated with the client"),
             ),
-            (
-                "t_schedules::PUT",
-                none("a schedule has its own route and no words yet"),
-            ),
+            ("t_schedules::PUT", Words::Of(Confirm, &["schedule_set"])),
             (
                 "t_schedules::DELETE",
-                none("a schedule has its own route and no words yet"),
+                Words::Of(Confirm, &["schedule_clear"]),
             ),
             (
                 "t_instances::RESTART",
@@ -1743,17 +2452,11 @@ mod tests {
                 "t_addresses::SET_PRIMARY",
                 Words::Of(Strong, &["address_primary"]),
             ),
-            (
-                "t_sources::PUT",
-                none("a Git source is set with the client"),
-            ),
-            (
-                "t_sources::DELETE",
-                none("a Git source is set with the client"),
-            ),
+            ("t_sources::PUT", Words::Of(Strong, &["source_set"])),
+            ("t_sources::DELETE", Words::Of(Confirm, &["source_clear"])),
             (
                 "t_sources::UNFOLLOW",
-                none("a Git source is set with the client"),
+                Words::Of(Confirm, &["source_unfollow"]),
             ),
             ("t_secrets::PUT", Words::Of(Strong, &["secret_set"])),
             ("t_secrets::DELETE", Words::Of(Confirm, &["secret_delete"])),
@@ -1860,7 +2563,7 @@ mod tests {
                 "types::nodes::CONFIRM",
                 none("an administrator's change of the Hub"),
             ),
-            ("t_mail::PUT", none("an administrator's change of the Hub")),
+            ("t_mail::PUT", Words::Of(Confirm, &["mail_set"])),
             (
                 "t_mail::ME",
                 none("an address for mail is set on the Hub's own page"),
@@ -1917,6 +2620,88 @@ mod tests {
         }
     }
 
+    fn source_facts_of() -> SourceFacts {
+        SourceFacts {
+            integration: "github".into(),
+            repository: "acme/site".into(),
+            git_ref: "main".into(),
+            path: ".".into(),
+            follow: true,
+        }
+    }
+
+    #[test]
+    fn the_words_of_a_source_and_of_mail_name_what_was_and_what_becomes() {
+        let set = |was, follow| Stored::SourceSet {
+            integration: "github".into(),
+            repository: "acme/site".into(),
+            git_ref: "main".into(),
+            path: "docs".into(),
+            follow,
+            noted: Some(NotedIntegration {
+                id: "i1".into(),
+                kind: "user".into(),
+            }),
+            was,
+        };
+        let first = words(&[set(None, true)]);
+        assert_eq!(
+            first[0],
+            "The space is given the Git source the repository acme/site at main, directory \
+             docs, through the integration github (kind: user; id: i1). The space follows it: \
+             the Hub deploys whenever the ref moves, with the account of the person who agrees \
+             to this review. Deployments from the source run the code found there."
+        );
+        let changed = words(&[set(Some(source_facts_of()), false)]);
+        assert!(
+            changed[0].starts_with(
+                "The Git source of the space changes from the repository acme/site at main, \
+                 directory ., through the integration github, followed to the repository"
+            ),
+            "{changed:?}"
+        );
+        assert!(
+            changed[0].contains("The space does not follow it: it is deployed from it by hand."),
+            "{changed:?}"
+        );
+        let clear = words(&[Stored::SourceClear {
+            was: source_facts_of(),
+        }]);
+        assert!(
+            clear[0].contains("is removed") && clear[0].contains("acme/site"),
+            "{clear:?}"
+        );
+        let off = words(&[Stored::SourceUnfollow {
+            was: source_facts_of(),
+        }]);
+        assert!(off[0].contains("stops following"), "{off:?}");
+        let mail = words(&[Stored::MailSet {
+            on_success: vec!["viewers".into()],
+            on_failure: vec!["owner".into(), "a@example.com\u{202e}".into()],
+            was_success: Vec::new(),
+            was_failure: vec!["owner".into()],
+            revision: 1,
+        }]);
+        assert_eq!(
+            mail[0],
+            "The mail about the space's runs changes. A run that succeeds is mailed to viewers \
+             (to nobody now). A run that fails, times out or is lost is mailed to owner, \
+             a@example.com\\u{202e} (to owner now)."
+        );
+        // Odd characters in a source are written out.
+        let mut hostile = source_facts_of();
+        hostile.repository = "a/b\u{202e}".into();
+        assert!(!words(&[Stored::SourceClear { was: hostile }])[0].contains('\u{202e}'));
+    }
+
+    fn facts(schedule: &str, timezone: &str, missed: Missed) -> ScheduleFacts {
+        ScheduleFacts {
+            schedule: schedule.to_owned(),
+            timezone: timezone.to_owned(),
+            missed,
+        }
+    }
+
     #[test]
     fn the_strength_of_each_kind_is_the_one_the_table_names() {
         let stored = |kinds: &[&str], strength: Strength| {
@@ -1960,6 +2745,38 @@ mod tests {
                     "owner_approve" => Stored::OwnerApprove {
                         state: "s".into(),
                         changed: Vec::new(),
+                    },
+                    "schedule_set" => Stored::ScheduleSet {
+                        schedule: "0 7 * * *".into(),
+                        timezone: None,
+                        missed: None,
+                        now: facts("0 7 * * *", "UTC", Missed::Skip),
+                        was: None,
+                    },
+                    "schedule_clear" => Stored::ScheduleClear {
+                        was: facts("0 7 * * *", "UTC", Missed::Skip),
+                    },
+                    "source_set" => Stored::SourceSet {
+                        integration: "g".into(),
+                        repository: "a/b".into(),
+                        git_ref: "main".into(),
+                        path: ".".into(),
+                        follow: false,
+                        noted: None,
+                        was: None,
+                    },
+                    "source_clear" => Stored::SourceClear {
+                        was: source_facts_of(),
+                    },
+                    "source_unfollow" => Stored::SourceUnfollow {
+                        was: source_facts_of(),
+                    },
+                    "mail_set" => Stored::MailSet {
+                        on_success: Vec::new(),
+                        on_failure: vec!["owner".into()],
+                        was_success: Vec::new(),
+                        was_failure: Vec::new(),
+                        revision: 0,
                     },
                     _ => continue,
                 };
@@ -2092,5 +2909,131 @@ mod tests {
         for key in ["capacity", "variants.x.params", "", "launch"] {
             assert!(key_strength(key).is_err(), "{key}");
         }
+    }
+
+    fn job_settings(
+        schedule: Option<&str>,
+        zone: Option<&str>,
+        missed: Option<Missed>,
+    ) -> SpaceSettings {
+        let mut settings = SpaceSettings::default();
+        settings.job.schedule = schedule.map(str::to_owned);
+        settings.job.timezone = zone.map(str::to_owned);
+        settings.job.missed = missed;
+        settings
+    }
+
+    #[test]
+    fn a_schedule_as_the_hub_shows_it_is_canonical_with_the_default_missed() {
+        // Fields with extra spaces and a zone in other case come out as the
+        // Hub shows a schedule; a schedule without a zone is UTC, and
+        // without `missed` is skipped.
+        let plain = job_settings(Some("0  7 * * *"), Some("europe/warsaw"), None);
+        let shown = schedule_facts(&plain.job).unwrap().unwrap();
+        assert_eq!(shown, facts("0 7 * * *", "Europe/Warsaw", Missed::Skip));
+        let bare = job_settings(Some("*/15 * * * *"), None, Some(Missed::RunOnce));
+        assert_eq!(
+            schedule_facts(&bare.job).unwrap().unwrap(),
+            facts("*/15 * * * *", "UTC", Missed::RunOnce)
+        );
+        assert!(
+            schedule_facts(&SpaceSettings::default().job)
+                .unwrap()
+                .is_none()
+        );
+        // A schedule that does not parse is no schedule to show.
+        let bad = job_settings(Some("every day"), None, None);
+        assert_eq!(
+            schedule_facts(&bad.job).unwrap_err().code,
+            ErrorCode::ScheduleInvalid
+        );
+    }
+
+    #[test]
+    fn the_words_of_a_schedule_name_what_it_was_and_what_it_becomes() {
+        let set = |was| Stored::ScheduleSet {
+            schedule: "0 7 * * *".into(),
+            timezone: Some("Europe/Warsaw".into()),
+            missed: Some(Missed::RunOnce),
+            now: facts("0 7 * * *", "Europe/Warsaw", Missed::RunOnce),
+            was,
+        };
+        let first = words(&[set(None)]);
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            first[0],
+            "The space is given the schedule `0 7 * * *` in the time zone Europe/Warsaw, \
+             missed firings made up once. It lasts until the next deployment, which takes the \
+             schedule from the project file."
+        );
+        let changed = words(&[set(Some(facts("30 6 * * 1", "UTC", Missed::Skip)))]);
+        assert_eq!(
+            changed[0],
+            "The schedule changes from `30 6 * * 1` in the time zone UTC, missed firings \
+             skipped to `0 7 * * *` in the time zone Europe/Warsaw, missed firings made up \
+             once. It lasts until the next deployment, which takes the schedule from the \
+             project file."
+        );
+        let clear = words(&[Stored::ScheduleClear {
+            was: facts("30 6 * * 1", "UTC", Missed::Skip),
+        }]);
+        assert_eq!(
+            clear[0],
+            "The schedule `30 6 * * 1` in the time zone UTC, missed firings skipped is \
+             cleared, so the space no longer starts runs by itself. It lasts until the next \
+             deployment, which takes the schedule from the project file."
+        );
+    }
+
+    #[test]
+    fn odd_characters_in_a_schedule_are_written_out() {
+        let shown = words(&[Stored::ScheduleClear {
+            was: facts("0 7 * * *\u{202e}", "UTC\u{1b}", Missed::Skip),
+        }]);
+        assert!(
+            shown[0].contains("\\u{202e}") && shown[0].contains("\\u{001b}"),
+            "{shown:?}"
+        );
+        assert!(!shown[0].contains('\u{202e}') && !shown[0].contains('\u{1b}'));
+    }
+
+    #[test]
+    fn a_schedule_change_is_first_strength_and_the_strongest_change_sets_the_review() {
+        let set = Stored::ScheduleSet {
+            schedule: "0 7 * * *".into(),
+            timezone: None,
+            missed: None,
+            now: facts("0 7 * * *", "UTC", Missed::Skip),
+            was: None,
+        };
+        let clear = Stored::ScheduleClear {
+            was: facts("0 7 * * *", "UTC", Missed::Skip),
+        };
+        assert_eq!(strength_of(std::slice::from_ref(&set)), Strength::Confirm);
+        assert_eq!(strength_of(std::slice::from_ref(&clear)), Strength::Confirm);
+        // With a secret that is added, the review is strong.
+        let secret = Stored::SecretSet {
+            name: "A".into(),
+            sealed: String::new(),
+            force: false,
+            replaces: false,
+        };
+        assert_eq!(strength_of(&[set, secret]), Strength::Strong);
+        assert_eq!(strength_of(&[clear]), Strength::Confirm);
+    }
+
+    #[test]
+    fn a_stored_schedule_change_reads_back_as_it_was_written() {
+        let set = Stored::ScheduleSet {
+            schedule: "0 7 * * *".into(),
+            timezone: Some("UTC".into()),
+            missed: None,
+            now: facts("0 7 * * *", "UTC", Missed::Skip),
+            was: Some(facts("1 7 * * *", "UTC", Missed::Skip)),
+        };
+        let text = serde_json::to_string(&vec![set.clone()]).unwrap();
+        assert!(text.contains("\"kind\":\"schedule_set\""), "{text}");
+        let back: Vec<Stored> = serde_json::from_str(&text).unwrap();
+        assert_eq!(words(&back), words(&[set]));
     }
 }

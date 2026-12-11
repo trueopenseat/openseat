@@ -5,7 +5,7 @@ use super::{Method, Route, path};
 use crate::id::SpaceName;
 use serde::{Deserialize, Serialize};
 
-/// `GET /spaces/{name}/addresses`. `owner`, scope `deploy`. Answers `200`
+/// `GET /spaces/{name}/addresses`. `owner`, scope `read`. Answers `200`
 /// with a list of [`Address`], the generated one first.
 pub const LIST: Route = Route::new(Method::Get, "/api/v1/spaces/{name}/addresses");
 

@@ -8,6 +8,73 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### Dashboard D3c2: addresses, source and mail (stage 3's part of a space's page)
+
+- The space page gains **Addresses**, **Source** and **Mail** (existing API
+  only, with one scope change below). Addresses are shown to the owner, who
+  adds an alias or a custom domain, takes one off and chooses the primary
+  address, each a strong review (the kinds `address_add`, `address_remove` and
+  `address_primary` existed). The source is shown with the state of following;
+  setting it is a strong review, removing it and turning following off are
+  reviews of the first strength. The mail settings of the space are shown, and
+  the owner sets them by a review of the first strength.
+- New kinds of review change (`POST /api/v1/reviews`): `source_set` (strong),
+  `source_clear`, `source_unfollow` and `mail_set` (the first strength), with
+  words that give the old and the new source, and each recipient list. The Hub
+  refuses when the review is prepared what the route would (the source's
+  integration, parts and connection, following; a Hub with no mail, a service,
+  lists not allowed), refuses a change that is none, and at the agreement
+  refuses (`review.object_changed`) a source or mail lists that are no longer
+  what the words gave as old. They are made through the routes' own handlers,
+  and are not stored in the space's settings, so they may go beside any other
+  change. The table of refused routes now has words for `PUT`/`DELETE` of the
+  source, `DELETE` of its following and `PUT` of the mail settings.
+- `GET /spaces/{name}/addresses` and `GET /spaces/{name}/access` need the scope
+  `read` (they were `deploy`), by DB-35: every read the dashboard's token's table
+  lists asks the read scope, which is all the token has for a read. The owner
+  role is still needed. A test asks every read of the table with a token of the
+  read scope.
+- A review that holds an integration attached as the owner's and a source that
+  is followed (or is followed now) is refused when it is prepared
+  (`source.follow_owner_integration`): the attachment is made first, and the
+  source change would be refused after it. A source is set through the route's
+  handler with the integration's id the review noted.
+- Tests: the table, strengths and words (unit); two review programs; a third
+  browser test (`e2e_dashboard_browser`).
+
+### Dashboard D3c1: runs, schedule, parameters and variants (stage 2's part of a space's page)
+
+- The dashboard's space page gains three parts: **Runs** (the list, one run with
+  its values and its followed log, start with the declared parameters'
+  values, cancel), **Schedule** (shown; pause and resume; set and clear) and
+  **Parameters** (the declarations, and the variants with their values,
+  schedule and output; render a variant now; pause and resume a variant's
+  schedule). They use the existing API only. `docs/dashboard.md` describes
+  them.
+- A schedule is set or cleared by a review of the first strength: new kinds
+  `schedule_set` and `schedule_clear` of the review's changes
+  (`POST /api/v1/reviews`), with words beside the schedule handler: the
+  schedule's fields, zone and missed-firings choice as old and new, and that it
+  lasts until the next deployment. The Hub refuses when the review is prepared
+  what the route would refuse (`schedule.not_job`, `schedule.invalid`,
+  `schedule.too_frequent`, `schedule.not_set`, a schedule the space has), makes
+  it through the route's own handler on the revision the review noted
+  (`review.object_changed` when the space changed), and refuses a schedule
+  beside any change that would move that revision (settings, access, an
+  address, an integration, the owner's approval, a deletion): with secrets only.
+  Pausing and resuming stay direct actions of the token.
+- The dashboard sends the browser to the Hub's page of a review and, back on its
+  page, shows how the review ended and the screen it left; the screen and the
+  review's id are kept in the tab's session storage for the trip only.
+  `api.ts` has a `send` for the token's own actions and for preparing a review.
+- No route of the API changes a document's parameters or a variant (the project
+  file declares them; `PATCH /spaces` refuses `variants`), so the dashboard
+  shows them and says where they are changed.
+- Tests: the table of the token's refused routes, the strength of each kind and
+  the words (unit); three review programs on a job space; the build rule; a
+  second browser test (`e2e_dashboard_browser`) with one path through each
+  section.
+
 ### Order 043: fixes of the settings paths and the notes of a change (DB-31)
 
 - What a change of settings made is the settings of the revision it was

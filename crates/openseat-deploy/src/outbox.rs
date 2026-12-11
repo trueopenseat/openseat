@@ -276,23 +276,21 @@ impl<S: Store + 'static> Deployer<S> {
             .await
     }
 
-    /// Sets the mail settings of the space's variant `variant` (stage
-    /// 3d), as [`Self::set_mail_settings`] sets the default's (`""`), with
-    /// the revision of that variant's own settings (0 when it has none).
-    /// Two empty lists remove them, and the variant falls back on the
-    /// default's `on_failure` again. `space.mail_changed` names the
-    /// variant. The caller has checked that `actor` owns the space.
+    /// What setting the mail settings of `variant` (`""`: the space's own)
+    /// checks before it writes anything: a Hub that sends mail, a space
+    /// that has a type and is not a service, a known variant, and valid
+    /// lists. Answers the space and the lists as they would be stored.
+    /// A review of the settings is refused by the same checks when it is
+    /// prepared.
     ///
-    /// Errors: those of [`Self::set_mail_settings`], and
-    /// `variants.unknown` for a variant the space's settings do not have.
-    pub async fn set_variant_mail_settings(
+    /// Errors: those of [`Self::set_variant_mail_settings`], except
+    /// `conflict.revision`.
+    pub async fn checked_mail_settings(
         &self,
         space: SpaceId,
         variant: &str,
-        actor: UserId,
-        revision: i64,
         wanted: &SetMailSettings,
-    ) -> Result<MailSettings> {
+    ) -> Result<(openseat_store::model::Space, Vec<String>, Vec<String>)> {
         let Some(mail) = self.mail() else {
             return Err(Error::new(
                 ErrorCode::MailNotConfigured,
@@ -324,6 +322,28 @@ impl<S: Store + 'static> Deployer<S> {
             &wanted.on_failure,
             &mail.allowed_domains,
         )?);
+        Ok((space, on_success, on_failure))
+    }
+
+    /// Sets the mail settings of the space's variant `variant` (stage
+    /// 3d), as [`Self::set_mail_settings`] sets the default's (`""`), with
+    /// the revision of that variant's own settings (0 when it has none).
+    /// Two empty lists remove them, and the variant falls back on the
+    /// default's `on_failure` again. `space.mail_changed` names the
+    /// variant. The caller has checked that `actor` owns the space.
+    ///
+    /// Errors: those of [`Self::set_mail_settings`], and
+    /// `variants.unknown` for a variant the space's settings do not have.
+    pub async fn set_variant_mail_settings(
+        &self,
+        space: SpaceId,
+        variant: &str,
+        actor: UserId,
+        revision: i64,
+        wanted: &SetMailSettings,
+    ) -> Result<MailSettings> {
+        let (space, on_success, on_failure) =
+            self.checked_mail_settings(space, variant, wanted).await?;
         let now = self.now();
         let stored = self
             .inner

@@ -92,27 +92,43 @@ pub async fn put(
     headers: HeaderMap,
     Json(body): Json<SetMailSettings>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Deploy).await?;
+    let named = query.variant.is_some();
+    let variant = query.variant.unwrap_or_default();
+    set(&app, &caller, &name, named, &variant, &body, |variant| {
+        revision_for(&headers, variant)
+    })
+    .await
+}
+
+/// Sets the mail settings, as `PUT` does: `variant` is the variant's name
+/// (empty for the space's own; `named` says whether the request gave the
+/// query at all, so that an empty name is refused), and `revision_read` gives
+/// the revision of those settings that the caller read (a request's
+/// `If-Match`; a review's, DB-26 (2): the one it noted), asked for once the
+/// caller's role is known.
+pub async fn set(
+    app: &App,
+    caller: &Caller,
+    name: &str,
+    named: bool,
+    variant: &str,
+    body: &SetMailSettings,
+    revision_read: impl FnOnce(&str) -> ApiResult<i64>,
+) -> ApiResult<Response> {
+    let granted = space_for(app, &caller.p, name, Role::Owner, Needed::Deploy).await?;
     super::spaces::refuse_without_type(&granted.space)?;
-    if query.variant.as_deref() == Some("") {
+    if named && variant.is_empty() {
         return Err(super::schedules::empty_variant());
     }
-    let variant = query.variant.unwrap_or_default();
-    let revision = revision_for(&headers, &variant)?;
+    let revision = revision_read(variant)?;
     let shown = app
         .deployer
-        .set_variant_mail_settings(
-            granted.space.id,
-            &variant,
-            caller.user_id(),
-            revision,
-            &body,
-        )
+        .set_variant_mail_settings(granted.space.id, variant, caller.user_id(), revision, body)
         .await?;
     if variant.is_empty() {
         return Ok(ok(&shown));
     }
-    Ok(ok(&of_variant(shown, variant)))
+    Ok(ok(&of_variant(shown, variant.to_owned())))
 }
 
 /// `openseat account mail off|on`: applies to every mail the Hub would

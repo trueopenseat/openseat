@@ -75,7 +75,9 @@ pub async fn list(
     caller: Caller,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Deploy).await?;
+    // A read: the scope `read` is enough, so that the dashboard's token, which
+    // answers every read the person's role allows (design §4), can show them.
+    let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Read).await?;
     let mut listed = app.deployer.addresses(granted.space.id).await?;
     // The one made from the name first, then the aliases, then the
     // domains, each by value.

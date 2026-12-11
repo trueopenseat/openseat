@@ -26,6 +26,12 @@ dashboard's token, and no review can be made for it.
 | `integration_attach`, `integration_detach` | The integration by name, kind and id, and as whom it acts (viewers, the service, the owner); for the owner, what changed in the space since the last approval | Strong |
 | `owner_approve` | That the owner approves the whole state, and what changed since the last approval: which part, who changed it, the version's number, the names | Strong |
 | `delete_space` | That the space is deleted with its versions, secrets, data and addresses, and cannot be brought back | Strong |
+| `schedule_set` | The schedule's fields, its time zone and what becomes of missed firings, as old and new (or as given, if there was none), and that it lasts until the next deployment takes the schedule from the project file | Confirm |
+| `schedule_clear` | The schedule that goes, and that the space no longer starts runs by itself | Confirm |
+| `source_set` | The Git source as old and new (or as given): repository, ref, directory, the integration by name, kind and id, and whether the space follows the ref (the Hub then deploys with the account of the person who agrees) | Strong |
+| `source_clear` | The source that goes, and that the space can no longer be deployed from it | Confirm |
+| `source_unfollow` | That the space stops following its source, which stays for deployments by hand | Confirm |
+| `mail_set` | Whom a run that succeeds and a run that fails are mailed to, each list as old and new | Confirm |
 
 Settings of the first strength are `capacity.*`, `retention.*`,
 `session.session_idle_timeout`, `session.session_confirm_timeout`,
@@ -33,9 +39,12 @@ Settings of the first strength are `capacity.*`, `retention.*`,
 `resources.pids`, `job.run_timeout`, `job.concurrency` and `job.retries`.
 `launch.command`, `launch.env.*`, `resources.network`, `session.identity`,
 `session.pass_authorization` and `compat.connect_identity` are strong. A
-job's schedule has its own route and no words (`job.schedule`,
-`job.timezone`, `job.missed`), and a variant's settings have none: they are
-refused **by name**. A test lists every refused route of the dashboard's
+job's schedule is changed with `schedule_set` and `schedule_clear`, not as a
+setting (`job.schedule`, `job.timezone` and `job.missed` are refused **by
+name** in a `settings` change), and a variant's settings have no words: they
+are refused by name too. A variant's schedule, and the parameters a variant
+has, are in the project file only: no route of the API changes them, so no
+review does. A test lists every refused route of the dashboard's
 token and every key of the settings, and fails for one that has neither words
 and a strength nor a refusal.
 
@@ -63,6 +72,40 @@ Hub's key, and the row's changes are emptied once the review ends.
 
 ### What a review of one kind may be made with
 
+- A Git source is set, cleared or no longer followed once in a review, and
+  the mail settings of a space are set once. Neither is stored in the space's
+  settings, so they may be made beside any other change. The Hub checks when
+  the review is prepared what the route checks: for a source, the
+  integration (a GitHub or GitLab one of kind `user`), the parts of the
+  source, the person's working connection, and that following is allowed
+  (`source.*`, `integration.*`); for mail, a Hub that sends mail, a script or
+  document with a type, and valid lists (`mail.*`). It refuses a change that
+  is none (the source or the lists the space has, a clear or an unfollow with
+  nothing to end). At the agreement it refuses the review
+  (`review.object_changed`) if the source or the mail lists are no longer
+  what the words gave as old, or if the integration's name stands for another
+  one. A source is set by the person's own sign-in, which a strong review's
+  proof stands for, as for the command line. A strong `source_set` with
+  `follow` records that person's sign-in in person, as the route does, so that
+  following does not stop at once with `owner_inactive`; the session and the
+  token are not made "recently signed in" (DB-5). A review that holds an
+  integration attached as the owner's beside a source that is followed, or is
+  followed now, is refused when it is prepared: the attachment is made first. Mail is the owner's to set, a source a
+  collaborator's. A variant's own mail settings have no words and are
+  changed with the client.
+
+- A schedule is set or cleared once in a review. It is stored in the space's
+  settings, so it is made on the revision the review noted, and a review that
+  holds one holds no settings, access, address, integration, approval or
+  deletion: at most secrets with it. The Hub refuses at once, when the review
+  is prepared, what the route would refuse: a space that is a service
+  (`schedule.not_job`), a schedule that is not valid or fires too often
+  (`schedule.invalid`, `schedule.too_frequent`), a clear when there is none
+  (`schedule.not_set`), and a schedule the space already has as it is
+  (`request.invalid`, nothing to change). A clear of a stored schedule that no
+  longer parses is not refused: the route clears it, and the words show the
+  text as stored. Pausing and
+  resuming are not reviewed: the dashboard's token does them itself.
 - The deletion of a space is the only change of its review.
 - The access of a space, and its settings (with `self_access`), are two
   reviews: each is made on the revision the review noted.

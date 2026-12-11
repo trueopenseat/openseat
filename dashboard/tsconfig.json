@@ -24,6 +24,11 @@
     "src/api.ts",
     "src/session.ts",
     "src/screens.ts",
+    "src/runs.ts",
+    "src/schedule.ts",
+    "src/addresses.ts",
+    "src/source.ts",
+    "src/mail.ts",
     "src/main.ts"
   ]
 }
