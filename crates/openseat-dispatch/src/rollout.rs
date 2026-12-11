@@ -44,6 +44,20 @@ pub(crate) struct Rollout {
 }
 
 impl SpaceCore {
+    /// The `wanted` number of the spec the space is working to (stage 5,
+    /// C144(1)): the number of the change under way when there is one,
+    /// and else of the spec it runs. A node that is starting a candidate
+    /// for the stored number has that number, though its spec in use is
+    /// still the old one; whoever compares the stored number with this
+    /// one does not ask for the change again, which would replace it.
+    pub(crate) fn number_in_hand(&self) -> Option<i64> {
+        self.current.as_ref().map(|current| {
+            self.rollout
+                .as_ref()
+                .map_or(current.wanted, |r| r.spec.wanted)
+        })
+    }
+
     /// Whether an instance that takes new work exists.
     fn is_running(&self) -> bool {
         self.have() > 0

@@ -32,13 +32,15 @@ fn nodes(hub: &Hub, token: &str) -> Vec<serde_json::Value> {
 
 /// The rows without the age of the heartbeat, which moves, and without
 /// what the member says of its data directory, which is there from its
-/// first heartbeat on (piece 5.2b1).
+/// first heartbeat on (piece 5.2b1), and of its instances, which is a few
+/// seconds old (piece 5.2c2).
 fn steady(mut rows: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
     for row in &mut rows {
         if let Some(row) = row.as_object_mut() {
             row.remove("heartbeat_age_ms");
             row.remove("storage");
             row.remove("warnings");
+            row.remove("instances");
         }
     }
     rows
@@ -149,6 +151,7 @@ fn a_hub_on_the_sqlite_database_of_the_release_before_serves_at_its_first_start(
                 .await
                 .unwrap();
             for undo in [
+                "DELETE FROM schema_migrations WHERE number = 25",
                 "DROP TABLE cache_claims",
                 "DROP TABLE old_trees",
                 "DROP TABLE environment_builds",

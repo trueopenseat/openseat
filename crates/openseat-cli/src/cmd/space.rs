@@ -908,6 +908,9 @@ pub struct SecretsArgs {
 struct ForceArg {
     /// Replace the instances at once, without waiting for one with the new
     /// value to become ready first. For a space that cannot start as it is.
+    /// Where several nodes serve one database, a node that cannot reach the
+    /// database keeps its instances, and the old value in them, until it
+    /// returns: for at most `access.max_stale`.
     #[arg(long)]
     force: bool,
 }

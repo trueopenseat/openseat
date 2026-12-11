@@ -261,16 +261,10 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Kind::S,
         Guard::First(spaces::LOCK_SPACE),
     ),
-    (
-        "change_secret",
-        Kind::R,
-        Guard::First(spaces::RAISE_SECRETS_REVISION),
-    ),
-    (
-        "change_secrets",
-        Kind::R,
-        Guard::First(spaces::RAISE_SECRETS_REVISION),
-    ),
+    // A change of secrets writes the space's number too: the space's row
+    // is locked before the placement row (stage 5, piece 5.2c2).
+    ("change_secret", Kind::S, Guard::First(spaces::LOCK_SPACE)),
+    ("change_secrets", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     (
         "allocate_container_uid",
         Kind::K,
@@ -330,17 +324,19 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ),
     (
         "update_title_settings_and_self_access",
-        Kind::R,
-        Guard::First(hub_socket::UPDATE_TITLE_AND_SETTINGS),
+        Kind::S,
+        Guard::First(spaces::LOCK_SPACE),
     ),
     ("set_approved", Kind::R, Guard::None),
     // integrations.rs
     ("insert_integration", Kind::R, Guard::None),
     ("update_integration", Kind::R, Guard::None),
+    // The spaces that have it attached are locked first, in the order of
+    // their ids, then the integration's own row (stage 5, piece 5.2c2).
     (
         "delete_integration",
         Kind::P,
-        Guard::First(integrations::LOCK_INTEGRATION_TO_DELETE),
+        Guard::First(integrations::LOCK_ATTACHED_SPACES),
     ),
     ("put_connection", Kind::O, Guard::First(accounts::LOCK_USER)),
     (
@@ -457,8 +453,18 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Guard::First(spaces::LOCK_SPACE),
     ),
     ("assign_unassigned", Kind::N, Guard::None),
-    ("record_space_backend", Kind::R, Guard::None),
-    ("set_space_backend", Kind::R, Guard::None),
+    // A backend assigned writes the space's number too: the space's row
+    // is locked before the placement row (stage 5, piece 5.2c2).
+    (
+        "record_space_backend",
+        Kind::S,
+        Guard::First(spaces::LOCK_SPACE),
+    ),
+    (
+        "set_space_backend",
+        Kind::S,
+        Guard::First(spaces::LOCK_SPACE),
+    ),
     ("move_queued_runs", Kind::R, Guard::None),
     ("record_protections", Kind::R, Guard::None),
     // rebuilds.rs
@@ -508,6 +514,11 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ),
     (
         "declare_place",
+        Kind::C,
+        Guard::First(members::PLACE_PLACEMENT),
+    ),
+    (
+        "make_place",
         Kind::C,
         Guard::First(members::PLACE_PLACEMENT),
     ),

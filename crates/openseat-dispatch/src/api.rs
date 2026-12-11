@@ -17,6 +17,7 @@ use openseat_types::plan::{Readiness, SlotUnit};
 use openseat_types::ports::{Signer, Viewer};
 use openseat_types::settings::EffectiveSettings;
 use openseat_types::spec::InstanceSpec;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::atomic::Ordering;
@@ -445,6 +446,17 @@ pub struct SpaceStatus {
     /// During the crash back-off: when the next probe start is due, in
     /// milliseconds since the Unix epoch.
     pub next_probe_at: Option<i64>,
+}
+
+/// What a node publishes of one of its spaces with each heartbeat (stage
+/// 5, piece 5.2c2): the instances it runs, counted per version, and the
+/// free slots of the ready instances that take new work.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpacePublished {
+    pub space: SpaceId,
+    /// The versions the node runs instances of, with how many of each.
+    pub versions: Vec<(VersionId, u32)>,
+    pub free_slots: u32,
 }
 
 /// What adoption found.
@@ -893,6 +905,75 @@ impl Dispatcher {
     /// The spaces the dispatcher knows.
     pub fn spaces(&self) -> Vec<SpaceId> {
         self.registry().keys().copied().collect()
+    }
+
+    /// The spaces this node has instances of, with the `wanted` number
+    /// of the spec each works to (stage 5, piece 5.2c2): the number of the
+    /// change under way when there is one, and else of the spec in use
+    /// (C144(1)). An instance that has ended is not one.
+    pub fn numbered_spaces(&self) -> Vec<(SpaceId, i64)> {
+        let mut found: Vec<(SpaceId, i64)> = self
+            .registry()
+            .values()
+            .filter_map(|shared| {
+                let core = shared.lock();
+                let wanted = core.number_in_hand()?;
+                let has = core.instances.values().any(|i| !i.state.is_terminal());
+                has.then_some((shared.id, wanted))
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// The `wanted` number and the `spare_slots` of the spec `space`
+    /// runs under (stage 5, piece 5.2c2); `None` for a space the
+    /// dispatcher has no spec of.
+    pub fn spare_of(&self, space: SpaceId) -> Option<(i64, u32)> {
+        let shared = self.find(space)?;
+        let core = shared.lock();
+        core.current
+            .as_ref()
+            .map(|spec| (spec.wanted, spec.settings.spare_slots))
+    }
+
+    /// What this node publishes of the spaces it has instances of (stage
+    /// 5, piece 5.2c2): for each, the instances counted per version and
+    /// the free slots. A space whose instances have all ended is not
+    /// published.
+    pub fn published_spaces(&self) -> Vec<SpacePublished> {
+        let mut found: Vec<SpacePublished> = self
+            .registry()
+            .values()
+            .filter_map(|shared| {
+                let core = shared.lock();
+                let slots = core.slots_per_instance();
+                let mut versions: BTreeMap<VersionId, u32> = BTreeMap::new();
+                let mut free_slots = 0_u32;
+                for i in core.instances.values() {
+                    if i.state.is_terminal() {
+                        continue;
+                    }
+                    *versions.entry(i.version_id).or_default() += 1;
+                    if i.state == InstanceState::Ready && core.takes_new_work(i) {
+                        free_slots = free_slots.saturating_add(slots.saturating_sub(i.in_use));
+                    }
+                }
+                (!versions.is_empty()).then(|| SpacePublished {
+                    space: shared.id,
+                    versions: versions.into_iter().collect(),
+                    free_slots,
+                })
+            })
+            .collect();
+        found.sort_by_key(|published| published.space);
+        found
+    }
+
+    /// Whether this node can still start an instance within its host
+    /// limits (stage 5, piece 5.2c2): what it publishes as `can_start`.
+    pub fn can_start(&self) -> bool {
+        self.ctx.budgets().host_has_room()
     }
 
     /// Stops dispatching and leaves every instance running, for a Hub

@@ -7,12 +7,16 @@
 //! A Hub that is alone on a SQLite database sets none, and its dispatcher
 //! decides alone ([`placement_for`] answers `None`).
 
+use crate::membership::BEAT_EVERY;
+use crate::shared::{PUBLISHED_FOR_BEATS, Published};
 use openseat_dispatch::{Dispatcher, Noted};
-use openseat_store::{DatabaseKind, HubStore, model::PlaceClaim, repo::PlacementRepo};
+use openseat_store::model::{MemberState, Millis};
+use openseat_store::repo::{MemberRepo, PlacementRepo};
+use openseat_store::{DatabaseKind, HubStore, model::PlaceClaim};
 use openseat_types::error::Result;
 use openseat_types::id::{NodeId, SpaceId, UserId, VersionId};
 use openseat_types::ports::{
-    ClaimReason, Claimed, Dropped, PlaceLimits, Placement, PortFuture, RunningPlaces,
+    ClaimReason, Claimed, Dropped, PlaceLimits, Placement, PortFuture, Restamped, RunningPlaces,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -89,12 +93,13 @@ impl Placement for StorePlacement {
         version: VersionId,
         wanted: i64,
         min: u32,
+        user: Option<UserId>,
     ) -> PortFuture<'a, Result<bool>> {
         Box::pin(async move {
             let node = (self.node)();
             Ok(self
                 .store
-                .shrink_place(&node, space, version, wanted, min)
+                .shrink_place(&node, space, version, wanted, min, user)
                 .await?)
         })
     }
@@ -105,12 +110,13 @@ impl Placement for StorePlacement {
         version: VersionId,
         from: i64,
         to: i64,
-    ) -> PortFuture<'a, Result<bool>> {
+        max: u32,
+    ) -> PortFuture<'a, Result<Restamped>> {
         Box::pin(async move {
             let node = (self.node)();
             Ok(self
                 .store
-                .restamp_place(&node, space, version, from, to)
+                .restamp_place(&node, space, version, from, to, max)
                 .await?)
         })
     }
@@ -179,8 +185,67 @@ pub async fn compare_once(dispatcher: &Dispatcher) {
     }
 }
 
-/// Starts the task that polls for spaces below their minimum and
-/// compares the places. It ends with the dispatcher.
+/// One look at the free slots the nodes publish for the spaces this node
+/// has instances of (stage 5, piece 5.2c2): where they sum to less than
+/// the space's `spare_slots`, the node may add one. What the nodes
+/// publish is a few seconds old, so the cluster may briefly have an
+/// instance more than needed; scaling down removes it. A value older
+/// than three heartbeats is ignored, and so is a member that is not
+/// `active`.
+pub async fn spare_once(dispatcher: &Dispatcher, store: &HubStore, respec: &Respec) {
+    let spaces = dispatcher.numbered_spaces();
+    if spaces.is_empty() {
+        return;
+    }
+    let rows = match store.members().await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::debug!("the members cannot be read now: {e}");
+            return;
+        }
+    };
+    let now = match store.database_now().await {
+        Ok(now) => now,
+        Err(e) => {
+            tracing::debug!("the database's time cannot be read now: {e}");
+            return;
+        }
+    };
+    let fresh = Millis::try_from((BEAT_EVERY * PUBLISHED_FOR_BEATS).as_millis()).unwrap_or(0);
+    let published: Vec<Published> = rows
+        .iter()
+        .filter(|(member, beat)| {
+            member.state == MemberState::Active
+                && beat
+                    .as_ref()
+                    .is_some_and(|beat| now.saturating_sub(beat.beat_at) <= fresh)
+        })
+        .map(|(_, beat)| Published::read(beat.as_ref().and_then(|beat| beat.published.as_deref())))
+        .collect();
+    for (space, _) in spaces {
+        let Some((wanted, spare)) = dispatcher.spare_of(space) else {
+            continue;
+        };
+        if spare == 0 {
+            continue;
+        }
+        let free = published
+            .iter()
+            .filter_map(|published| published.spaces.iter().find(|s| s.space == space))
+            .map(|s| s.free_slots)
+            .fold(0_u32, u32::saturating_add);
+        if free < spare {
+            match dispatcher.spare_wanted(space, wanted) {
+                Noted::Waits => {}
+                Noted::NoSpec | Noted::Stale => respec(space),
+            }
+        }
+    }
+}
+
+/// Starts the task that polls for spaces below their minimum, looks at
+/// the free slots the nodes publish, and compares the places. It ends
+/// with the dispatcher.
 pub fn start(dispatcher: Dispatcher, store: HubStore, respec: Respec) {
     tokio::spawn(async move {
         let mut compared = Duration::ZERO;
@@ -190,6 +255,7 @@ pub fn start(dispatcher: Dispatcher, store: HubStore, respec: Respec) {
                 return;
             }
             poll_once(&dispatcher, &store, &respec).await;
+            spare_once(&dispatcher, &store, &respec).await;
             compared += POLL_EVERY;
             if compared >= COMPARE_EVERY {
                 compared = Duration::ZERO;

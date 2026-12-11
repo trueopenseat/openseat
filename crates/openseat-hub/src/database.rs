@@ -2118,6 +2118,7 @@ mod tests {
             .await
             .unwrap();
         for undo in [
+            "DELETE FROM schema_migrations WHERE number = 25",
             "DROP TABLE cache_claims",
             "DROP TABLE old_trees",
             "DROP TABLE environment_builds",

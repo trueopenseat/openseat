@@ -29,7 +29,7 @@ use crate::model::{
     Member, MemberActivated, NewMember, NodeId,
 };
 use crate::model::{
-    BelowMinimum, Claimed, Dropped, Entry, PlaceClaim, PlacementRow, RunningPlaces,
+    BelowMinimum, Claimed, Dropped, Entry, PlaceClaim, PlacementRow, Restamped, RunningPlaces,
 };
 use crate::model::{CacheClaim, ClaimEnd, EnvironmentClaim, EnvironmentClaimed, OldTree};
 #[cfg(feature = "postgres")]
@@ -1101,9 +1101,10 @@ forward! {
     PlacementRepo {
         fn claim_place(claim: &PlaceClaim) -> StoreResult<Claimed>;
         fn release_place(node: &NodeId, space: SpaceId, version: VersionId, wanted: i64, user: Option<UserId>) -> StoreResult<()>;
-        fn shrink_place(node: &NodeId, space: SpaceId, version: VersionId, wanted: i64, min: u32) -> StoreResult<bool>;
-        fn restamp_place(node: &NodeId, space: SpaceId, version: VersionId, from: i64, to: i64) -> StoreResult<bool>;
+        fn shrink_place(node: &NodeId, space: SpaceId, version: VersionId, wanted: i64, min: u32, user: Option<UserId>) -> StoreResult<bool>;
+        fn restamp_place(node: &NodeId, space: SpaceId, version: VersionId, from: i64, to: i64, max: u32) -> StoreResult<Restamped>;
         fn declare_place(space: SpaceId, wanted: i64, min: u32) -> StoreResult<i64>;
+        fn make_place(space: SpaceId) -> StoreResult<i64>;
         fn raise_wanted(space: SpaceId, min: u32) -> StoreResult<i64>;
         fn set_own_entries(node: &NodeId, running: &[RunningPlaces]) -> StoreResult<Vec<Dropped>>;
         fn entries_of(space: SpaceId) -> StoreResult<Vec<Entry>>;

@@ -19,8 +19,9 @@ pub(crate) const LOCK_SPACE: &str = "SELECT 1 FROM spaces WHERE id = $1 FOR NO K
 /// The guard of a space deleted (kind P): `FOR UPDATE` also holds back
 /// every new row that would refer to it.
 pub(crate) const LOCK_SPACE_TO_DELETE: &str = "SELECT 1 FROM spaces WHERE id = $1 FOR UPDATE";
-/// The first statement of a change of secrets: the space's
-/// compare-and-set, which also locks its row (kind R).
+/// The compare-and-set of a change of secrets: it raises the space's
+/// revisions and locks its row, which the transaction's guard holds
+/// already (kind S).
 pub(crate) const RAISE_SECRETS_REVISION: &str =
     "UPDATE spaces SET secrets_revision = secrets_revision + 1, revision = revision + 1,
         updated_at = $1
@@ -446,7 +447,12 @@ impl SpaceRepo for PgStore {
             // Every write of the active version is under the space's guard,
             // so that the version checked here is not deleted meanwhile.
             tx.guard_row(sql(LOCK_SPACE).bind(&id)).await?;
-            Ok(End::Commit(update_space_in(tx, space).await?))
+            let stored = update_space_in(tx, space).await?;
+            // The row is written from what a spec is built: an activation,
+            // a change of settings, a new name or type. Its number moves
+            // with the write (stage 5, piece 5.2c2).
+            super::placement::raise_in(tx, &id).await?;
+            Ok(End::Commit(stored))
         })
     }
 
@@ -755,9 +761,13 @@ impl PgStore {
     ) -> StoreResult<i64> {
         let space = space.to_string();
         with_retry!(self, method, |tx| {
+            // The space's guard first, as every transaction that writes
+            // what a spec is built from takes it before the placement row
+            // (stage 5, piece 5.2c2).
+            tx.guard_row(sql(LOCK_SPACE).bind(&space)).await?;
             // The space's own revision rises too, so that a writer holding
             // the space as it was cannot store the old `secrets_revision`
-            // again. This statement locks the space's row first.
+            // again.
             let Some(secrets_revision) = tx
                 .optional(sql(RAISE_SECRETS_REVISION).bind(now).bind(&space), |r| {
                     get::<i64, _>(r, "secrets_revision")
@@ -809,6 +819,8 @@ impl PgStore {
                     }
                 }
             }
+            // A secret set or deleted changes what a spec is built from.
+            super::placement::raise_in(tx, &space).await?;
             Ok(End::Commit(secrets_revision))
         })
     }
