@@ -1083,7 +1083,7 @@ forward! {
     NotifyRepo {
         fn notify(space: SpaceId) -> StoreResult<Option<SpaceNotify>>;
         fn put_notify(notify: &SpaceNotify, expected: i64, wait: NotifyWait) -> StoreResult<SpaceNotify>;
-        fn clear_notify(space: SpaceId, expected: Option<i64>) -> StoreResult<bool>;
+        fn clear_notify(space: SpaceId, expected: Option<(i64, Millis)>) -> StoreResult<bool>;
         fn enqueue_notify(space: SpaceId, event: &str, payload: &str, now: Millis, caps: &NotifyCaps) -> StoreResult<NotifyEnqueued>;
         fn enqueue_notify_test(space: SpaceId, facts: &NotifyFacts, now: Millis) -> StoreResult<NotifyEnqueued>;
         fn enqueue_deployment_notify(deployment: DeploymentId, facts: &NotifyFacts) -> StoreResult<Vec<(SpaceId, openseat_types::api::hooks::NotifyCap)>>;

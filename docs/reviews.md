@@ -116,8 +116,22 @@ Hub's key, and the row's changes are emptied once the review ends.
   collaborator or a viewer is refused when they prepare it. The Hub refuses at
   once a space with none (`notify.not_set`); at the agreement it refuses the
   review (`review.object_changed`) if the notification is gone or changed (its
-  host or its revision) since the words were written. It works on a Hub with
+  host, its revision or the time it was set: a notification set again after a
+  clear starts again at revision 1) since the words were written, and the
+  store compares them again in the transaction that deletes it. It works on a Hub with
   notifications off, as the route does.
+- **An administrator who agrees to a review after fifteen minutes.** An
+  administrator reaches a space that is not theirs only within fifteen minutes
+  of a sign-in by proof (the dashboard's rule). The time may run out between
+  preparing a review and agreeing to it, and the Hub makes the changes as the
+  person by their session, so it asks again at the agreement: unless the
+  administrator gives a fresh proof (the password, or the provider asked
+  again, which a strong review asks for anyway), the review is judged by their
+  plain account, as if they were no administrator. The changes that are the
+  owner's alone (access, the space's own state, addresses, the owner's
+  approval, deletion, mail settings and the notification) need the account to
+  be an owner of the space; the others, a collaborator. Otherwise the review
+  makes nothing and says `auth.fresh_signin_required` (403).
 - The deletion of a space is the only change of its review.
 - The access of a space, and its settings (with `self_access`), are two
   reviews: each is made on the revision the review noted.

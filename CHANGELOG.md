@@ -21,6 +21,16 @@ See the status and the known limitations in the [README](./README.md).
   the part shows. `GET /meta` lists `notifications` in `features` when
   `notifications.enabled` is set, and the part says when they are off.
   The Hooks part waits for the hooks.
+- A review agreed to by an administrator whose fifteen minutes since a sign-in
+  by proof ran out after it was prepared is judged by their plain account
+  (an owner for the owner's changes, a collaborator for the others) unless they
+  give a fresh proof at the agreement; otherwise it makes nothing, with
+  `auth.fresh_signin_required`. The kinds that are the owner's alone are one
+  function used when a review is prepared and when it is agreed to.
+- Clearing a notification by a review is compared and made in one store
+  transaction on the notification's revision and the time it was set
+  (`clear_notify` takes both), so a notification cleared and set again between
+  the review and its agreement is not cleared.
 
 ### Webhooks W4: notifications
 

@@ -749,13 +749,14 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// Removes the notification and the space's waiting rows. With
-    /// `expected`, only when the notification has that revision, compared and
+    /// `expected` (revision and creation time), only when the notification is
+    /// that one, compared and
     /// deleted in one transaction: another revision is `conflict.revision`.
     pub async fn clear_notify(
         &self,
         space: SpaceId,
         actor: UserId,
-        expected: Option<i64>,
+        expected: Option<(i64, Millis)>,
     ) -> Result<()> {
         if !self.inner.store.clear_notify(space, expected).await? {
             return Err(not_set());

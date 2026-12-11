@@ -121,7 +121,7 @@ pub async fn delete_at(
     app: &App,
     caller: &Caller,
     name: &str,
-    expected: Option<i64>,
+    expected: Option<(i64, i64)>,
 ) -> ApiResult<Response> {
     let granted = space_for(app, &caller.p, name, Role::Owner, Needed::Deploy).await?;
     if expected.is_some() {
