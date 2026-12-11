@@ -72,6 +72,9 @@ pub enum StoreError {
     InUse,
     /// The space already has a deployment that is not over.
     InProgress,
+    /// The change would leave the Hub with no enabled administrator
+    /// (`UserRepo::delete_user_keeping_an_admin`). Nothing is written.
+    LastAdministrator,
     /// The disk is full.
     NoSpace,
     /// A value the database cannot store, such as a text that holds the
@@ -137,6 +140,9 @@ impl fmt::Display for StoreError {
             StoreError::InProgress => f.write_str(
                 "the space has a deployment in progress; wait for it to end, or cancel it",
             ),
+            StoreError::LastAdministrator => {
+                f.write_str("the change would leave no enabled administrator")
+            }
             StoreError::NoSpace => f.write_str("the disk is full"),
             StoreError::Invalid(why) => write!(f, "the value cannot be stored: {why}"),
             StoreError::Unavailable(why) => write!(f, "the database is unavailable: {why}"),
@@ -250,6 +256,7 @@ impl From<StoreError> for Error {
             StoreError::InProgress => ErrorCode::DeployInProgress,
             StoreError::NotFound => ErrorCode::RequestNotFound,
             StoreError::NoSpace => ErrorCode::StorageNoSpace,
+            StoreError::LastAdministrator => ErrorCode::RequestInvalid,
             StoreError::Invalid(_) => ErrorCode::RequestInvalid,
             StoreError::Unavailable(_) => ErrorCode::StorageDatabaseUnavailable,
             StoreError::Unsupported(_) => ErrorCode::StorageDatabaseUnsupported,
@@ -314,6 +321,17 @@ pub trait UserRepo: Send + Sync {
     /// [`StoreError::InUse`] while a space, deployment, change or run
     /// refers to the account. Deleting an account that does not exist succeeds.
     fn delete_user(
+        &self,
+        id: UserId,
+        revision: i64,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// As [`UserRepo::delete_user`], but never leaves the Hub with no enabled
+    /// administrator: where the stored account is an enabled administrator
+    /// and no other enabled administrator exists, nothing is written and the
+    /// answer is [`StoreError::LastAdministrator`]. The count and the delete
+    /// are one step, also against another such change (or an update by
+    /// `update_user_keeping_an_admin`) made at the same time.
+    fn delete_user_keeping_an_admin(
         &self,
         id: UserId,
         revision: i64,

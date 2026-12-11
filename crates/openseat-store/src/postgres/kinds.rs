@@ -62,6 +62,11 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Kind::P,
         Guard::First(accounts::LOCK_USER_TO_DELETE),
     ),
+    (
+        "delete_user_keeping_an_admin",
+        Kind::K,
+        Guard::Advisory(accounts::ADMINISTRATORS.0),
+    ),
     ("insert_group", Kind::R, Guard::None),
     ("update_group", Kind::R, Guard::None),
     (

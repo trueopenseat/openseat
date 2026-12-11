@@ -1,4 +1,5 @@
-// Administration (stage D4a, design §4 C7, §5): the Hub's users and groups,
+// Administration (stages D4a and D4b, design §4 C7, §5): the Hub's users and
+// groups here, its integrations, backends and server reads in `server.ts`,
 // shown to an administrator only. The reads need a sign-in within the last 15
 // minutes: when the Hub says so (`auth.fresh_signin_required`) the browser goes
 // to the Hub's page that asks again, and comes back to this screen. Every
@@ -69,6 +70,13 @@ async function adminReview(change: object, at: string, message: HTMLElement): Pr
 const ADMIN_PARTS: [string, string][] = [
   ["users", "Users"],
   ["groups", "Groups"],
+  ["integrations", "Integrations"],
+  ["backends", "Backends"],
+  ["nodes", "Nodes"],
+  ["images", "Images"],
+  ["types", "Content types"],
+  ["events", "Event log"],
+  ["status", "Server status"],
 ];
 
 function adminNav(current: string): HTMLElement {
@@ -92,11 +100,35 @@ async function adminScreen(mine: number, part: string): Promise<void> {
     return;
   }
   const body = h("div", null);
-  mount(view, h("h1", null, "Administration"), adminNav(part === "groups" ? "groups" : "users"), body);
-  if (part === "groups") {
-    await groupsScreen(mine, body);
-  } else {
-    await usersScreen(mine, body);
+  const known = ADMIN_PARTS.some(([key]) => key === part) ? part : "users";
+  mount(view, h("h1", null, "Administration"), adminNav(known), body);
+  switch (known) {
+    case "groups":
+      await groupsScreen(mine, body);
+      break;
+    case "integrations":
+      await integrationsScreen(mine, body);
+      break;
+    case "backends":
+      await backendsScreen(mine, body);
+      break;
+    case "nodes":
+      await nodesScreen(mine, body);
+      break;
+    case "images":
+      await imagesScreen(mine, body);
+      break;
+    case "types":
+      await typesScreen(mine, body);
+      break;
+    case "events":
+      await eventsScreen(mine, body);
+      break;
+    case "status":
+      await statusScreen(mine, body);
+      break;
+    default:
+      await usersScreen(mine, body);
   }
 }
 

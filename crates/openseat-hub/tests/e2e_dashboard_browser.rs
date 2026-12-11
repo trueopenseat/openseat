@@ -845,3 +845,152 @@ fn the_dashboard_asks_an_administrator_to_sign_in_again_and_changes_users_and_gr
         );
     }
 }
+
+#[test]
+fn the_dashboard_changes_integrations_and_backends_by_reviews_and_reads_the_servers_parts() {
+    if skipped() {
+        return;
+    }
+    require_playwright();
+    let hub = PlainHub::start(ON);
+    let cookie = hub.cookie_of("admin");
+    let secret = "TOPSECRET-typed-in-the-form";
+    let seen = drive(
+        "dashboard_server.cjs",
+        &json!({
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "cookie": cookie,
+            "password": plain_hub::PASSWORD,
+            "secret": secret,
+            "backend": "testing",
+        }),
+        String::new,
+    );
+    eprintln!("browser: Chromium {}", seen["browser"]);
+    assert_eq!(seen["ok"], true, "{seen:#}");
+    let text = |key: &str| seen[key].as_str().unwrap_or_default().to_owned();
+    assert!(
+        text("empty_integrations").contains("There are no integrations."),
+        "{seen}"
+    );
+    // The reviews say what they do, name the object, and ask for the password
+    // and the name; none shows a secret, and no screen does either.
+    for (key, words, named) in [
+        (
+            "create_review",
+            "The integration corp-git is registered: template oauth2, kind user, client id hub-client, display name Corp Git.",
+            "integration",
+        ),
+        (
+            "update_review",
+            "changes from Corp Git to Git of the corporation.",
+            "integration",
+        ),
+        (
+            "delete_review",
+            "The integration corp-git (id ",
+            "integration",
+        ),
+        (
+            "stop_review",
+            "The state of the backend testing changes from open to stopped.",
+            "backend",
+        ),
+        (
+            "open_review",
+            "The state of the backend testing changes from stopped to open.",
+            "backend",
+        ),
+    ] {
+        let page = text(key);
+        assert!(page.contains(words), "{key}: {seen}");
+        assert!(
+            page.contains(&format!("type the name of the {named}")),
+            "{key}: {seen}"
+        );
+        assert!(page.contains("Type your password again"), "{key}: {seen}");
+    }
+    assert!(
+        text("update_review").contains("The client secret of the integration corp-git"),
+        "{seen}"
+    );
+    for key in [
+        "create_review",
+        "update_review",
+        "delete_review",
+        "integrations_after_create",
+        "integrations_after_update",
+        "events_screen",
+        "final_storage",
+    ] {
+        assert!(
+            !text(key).contains(secret),
+            "{key} shows the secret: {seen}"
+        );
+        assert!(!text(key).contains("REPLACEMENT-secret-2"), "{key}: {seen}");
+    }
+    assert!(
+        text("integrations_after_create").contains("corp-git"),
+        "{seen}"
+    );
+    assert!(
+        text("integrations_after_create").contains("/auth/integrations/corp-git/callback"),
+        "the redirect address to register is shown: {seen}"
+    );
+    assert_eq!(seen["refused_here"], true, "{seen}");
+    assert!(
+        text("backends_screen").contains("The default backend."),
+        "{seen}"
+    );
+    assert!(
+        text("default_close_refused").contains("default backend"),
+        "{seen}"
+    );
+    assert!(text("nodes_screen").contains("(this node)"), "{seen}");
+    assert!(text("images_screen").contains("Images"), "{seen}");
+    assert!(
+        text("types_screen").contains("Interpreters and tools"),
+        "{seen}"
+    );
+    assert!(text("status_screen").contains("Version"), "{seen}");
+    assert!(
+        text("events_screen").contains("integration.created"),
+        "{seen}"
+    );
+    assert!(
+        text("events_screen").contains("backend.state_changed"),
+        "{seen}"
+    );
+    let searched = text("events_searched");
+    assert!(searched.contains("backend.state_changed"), "{seen}");
+    assert!(
+        !searched.contains("integration.created"),
+        "the search narrows: {seen}"
+    );
+    assert!(
+        text("events_hour").contains("integration.created"),
+        "{seen}"
+    );
+    // Nothing but reviews, and the token's own exchange, was asked of the Hub.
+    for post in seen["posts"].as_array().unwrap() {
+        let post = post.as_str().unwrap();
+        assert!(
+            post == "POST /api/v1/reviews"
+                || post.ends_with("/dashboard-token")
+                || post.ends_with("/dashboard-token/renew"),
+            "{post}"
+        );
+    }
+    assert!(seen["overflow_at_320"].as_i64().unwrap() <= 0, "{seen}");
+    assert_eq!(seen["final_storage"], "{}", "{seen}");
+    for error in seen["console_errors"].as_array().unwrap() {
+        assert!(
+            error
+                .as_str()
+                .unwrap()
+                .starts_with("Failed to load resource: the server responded with a status of 4"),
+            "{error}"
+        );
+    }
+}

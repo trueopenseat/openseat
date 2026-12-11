@@ -822,6 +822,7 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_instances::RESTART, instances::restart)
         .mount(&t_logs::LOGS, logs::logs)
         .mount(&t_logs::EVENTS, logs::events)
+        .mount(&t_logs::HUB_EVENTS, logs::hub_events)
         .mount(&t_access::GET, access::get)
         .mount(&t_access::PUT, access::put)
         .mount(&t_addresses::LIST, addresses::list)

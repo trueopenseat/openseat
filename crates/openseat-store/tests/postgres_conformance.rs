@@ -472,6 +472,7 @@ cases! {
     concurrency_one_lease_two_holders => conformance::concurrency::one_lease_two_holders,
     concurrency_one_row_two_writers => conformance::concurrency::one_row_two_writers,
     concurrency_two_administrators => conformance::concurrency::two_administrators_cannot_take_each_other_away,
+    concurrency_two_administrators_deleting => conformance::concurrency::two_administrators_cannot_delete_each_other_away,
     concurrency_a_retry_after_a_conflict_succeeds =>
         conformance::concurrency::a_retry_after_a_conflict_succeeds,
     concurrency_a_write_repeated_after_an_unknown_outcome =>
@@ -1673,6 +1674,7 @@ const WRITE_METHODS: &[&str] = &[
     "update_user",
     "update_user_keeping_an_admin",
     "delete_user",
+    "delete_user_keeping_an_admin",
     "insert_group",
     "update_group",
     "delete_group",
@@ -1913,6 +1915,10 @@ async fn call(store: &PgStore, method: &str) {
             ignore(store.update_user_keeping_an_admin(&owner).await.unwrap())
         }
         "delete_user" => store.delete_user(owner.id, 1).await.unwrap(),
+        "delete_user_keeping_an_admin" => store
+            .delete_user_keeping_an_admin(owner.id, 1)
+            .await
+            .unwrap(),
         "insert_group" => store.insert_group(&group(&random_hex())).await.unwrap(),
         "update_group" => ignore(store.update_group(&g).await.unwrap()),
         "delete_group" => store.delete_group(g.id, 1).await.unwrap(),

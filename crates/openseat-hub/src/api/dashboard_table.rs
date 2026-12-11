@@ -104,6 +104,7 @@ pub fn table() -> &'static [Entry] {
             t_groups::LIST,
             t_groups::GET,
             t_identities::LIST,
+            t_logs::HUB_EVENTS,
             t_admin::STATUS,
             types::backends::LIST,
             types::rebuilds::GET,

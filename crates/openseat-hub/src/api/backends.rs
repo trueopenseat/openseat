@@ -29,23 +29,39 @@ pub async fn set_state(
     Json(body): Json<SetBackendState>,
 ) -> ApiResult<Response> {
     caller.require_admin()?;
-    let by = caller.user_id();
-    app.deployer
-        .set_backend_state(&name, body.state, by)
-        .await?;
+    let info = apply_state(&app, &name, body.state, caller.user_id(), None).await?;
+    Ok(ok(&info))
+}
+
+/// Sets a backend's state as `by`, and forgets what is cached about its
+/// spaces: the work of the route, also made for a review.
+pub(super) async fn apply_state(
+    app: &App,
+    name: &str,
+    state: BackendState,
+    by: openseat_types::id::UserId,
+    expect: Option<(i64, BackendState)>,
+) -> Result<BackendInfo, ApiError> {
+    let made = app
+        .deployer
+        .set_backend_state_expecting(name, state, by, expect)
+        .await;
     // A space's pages answer from its backend's state: forget what is
-    // cached about every space on it.
-    for space in app.store.spaces_on(&name).await? {
-        app.resolver.invalidate_space(space);
-        app.auth.cache().invalidate(space);
+    // cached about every space on it, also when a step of the change failed
+    // after the state was written.
+    if let Ok(spaces) = app.store.spaces_on(name).await {
+        for space in spaces {
+            app.resolver.invalidate_space(space);
+            app.auth.cache().invalidate(space);
+        }
     }
     app.resolver.invalidate_all();
-    let info = backend_infos(&app)
+    made?;
+    Ok(backend_infos(app)
         .await?
         .into_iter()
         .find(|info| info.name == name)
-        .ok_or_else(|| Error::new(ErrorCode::RequestNotFound, format!("no backend `{name}`")))?;
-    Ok(ok(&info))
+        .ok_or_else(|| Error::new(ErrorCode::RequestNotFound, format!("no backend `{name}`")))?)
 }
 
 /// Every backend as the API shows it: the configured ones first, in the

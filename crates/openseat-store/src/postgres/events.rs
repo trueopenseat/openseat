@@ -162,6 +162,26 @@ impl PgStore {
     /// The events of a space after the event `after`, oldest first, and
     /// only those created at or after `since`. For reading the log forward
     /// and for following it.
+    /// The events of every space and the Hub's own, after the event
+    /// `after`, oldest first, and only those created at or after `since`.
+    pub async fn list_all_events_after(
+        &self,
+        after: Option<EventId>,
+        since: Option<Millis>,
+        limit: u32,
+    ) -> StoreResult<Vec<Event>> {
+        self.fetch_list(
+            sql("SELECT * FROM events
+                 WHERE ($1::text IS NULL OR id > $1) AND ($2::bigint IS NULL OR created_at >= $2)
+                 ORDER BY id ASC LIMIT $3")
+            .bind(after.map(|a| a.to_string()))
+            .bind(since)
+            .bind(i64::from(limit)),
+            event_from,
+        )
+        .await
+    }
+
     pub async fn list_events_after(
         &self,
         space: SpaceId,

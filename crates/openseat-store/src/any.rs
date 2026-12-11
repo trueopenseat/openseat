@@ -555,6 +555,21 @@ impl HubStore {
         }
     }
 
+    /// The events of every space and the Hub's own after `after`, oldest
+    /// first, from `since` on: the server-wide log.
+    pub async fn list_all_events_after(
+        &self,
+        after: Option<EventId>,
+        since: Option<Millis>,
+        limit: u32,
+    ) -> StoreResult<Vec<Event>> {
+        match self.plain() {
+            Plain::Sqlite(store) => store.list_all_events_after(after, since, limit).await,
+            #[cfg(feature = "postgres")]
+            Plain::Postgres(store) => store.list_all_events_after(after, since, limit).await,
+        }
+    }
+
     /// Makes the database this process's alone: on SQLite the store holds
     /// the lock on the file already; on Postgres the `hub` lease is taken
     /// for `holder` as `timing` says, by the database's clock, or
@@ -744,6 +759,7 @@ forward! {
         fn update_user(user: &User) -> StoreResult<User>;
         fn update_user_keeping_an_admin(user: &User) -> StoreResult<User>;
         fn delete_user(id: UserId, revision: i64) -> StoreResult<()>;
+        fn delete_user_keeping_an_admin(id: UserId, revision: i64) -> StoreResult<()>;
     }
     GroupRepo {
         fn insert_group(group: &Group) -> StoreResult<()>;

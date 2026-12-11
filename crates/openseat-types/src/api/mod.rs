@@ -780,6 +780,7 @@ pub const ROUTES: &[Route] = &[
     instances::RESTART,
     logs::LOGS,
     logs::EVENTS,
+    logs::HUB_EVENTS,
     access::GET,
     access::PUT,
     secrets::LIST,
@@ -909,7 +910,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 103);
+        assert_eq!(ROUTES.len(), 104);
     }
 
     #[test]
