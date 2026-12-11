@@ -111,6 +111,36 @@ pub enum ReviewChange {
     /// The space's schedule cleared (`DELETE /spaces/{name}/schedule`).
     /// Confirm.
     ScheduleClear {},
+    /// The space's Git source set, as `PUT /spaces/{name}/source` takes it
+    /// (the integration by name, the repository, the ref, the directory,
+    /// and whether the space follows the ref). Strong: it chooses the code
+    /// that later deployments run.
+    SourceSet {
+        integration: String,
+        repository: String,
+        #[serde(rename = "ref")]
+        git_ref: String,
+        /// The directory of the repository; the root when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        follow: bool,
+    },
+    /// The space's Git source removed (`DELETE /spaces/{name}/source`).
+    /// Confirm.
+    SourceClear {},
+    /// Following of the space's Git source turned off (`DELETE
+    /// /spaces/{name}/source/follow`). Confirm.
+    SourceUnfollow {},
+    /// The space's mail settings set, as `PUT /spaces/{name}/mail` takes
+    /// them: the whole of both lists. Confirm. The variants' own settings
+    /// are not part of it.
+    MailSet {
+        #[serde(default)]
+        on_success: Vec<String>,
+        #[serde(default)]
+        on_failure: Vec<String>,
+    },
 }
 
 /// How much a review asks of the person (`dashboard.md`, §5).
@@ -195,6 +225,30 @@ impl std::fmt::Debug for ReviewChange {
                 .field("missed", missed)
                 .finish(),
             Self::ScheduleClear {} => f.debug_struct("ScheduleClear").finish(),
+            Self::SourceSet {
+                integration,
+                repository,
+                git_ref,
+                path,
+                follow,
+            } => f
+                .debug_struct("SourceSet")
+                .field("integration", integration)
+                .field("repository", repository)
+                .field("ref", git_ref)
+                .field("path", path)
+                .field("follow", follow)
+                .finish(),
+            Self::SourceClear {} => f.debug_struct("SourceClear").finish(),
+            Self::SourceUnfollow {} => f.debug_struct("SourceUnfollow").finish(),
+            Self::MailSet {
+                on_success,
+                on_failure,
+            } => f
+                .debug_struct("MailSet")
+                .field("on_success", on_success)
+                .field("on_failure", on_failure)
+                .finish(),
         }
     }
 }
@@ -335,6 +389,59 @@ mod tests {
         let odd = serde_json::json!({ "kind": "schedule_set", "schedule": "* * * * *", "x": 1 });
         assert!(serde_json::from_value::<ReviewChange>(odd).is_err());
         let odd = serde_json::json!({ "kind": "schedule_clear", "variant": "a" });
+        assert!(serde_json::from_value::<ReviewChange>(odd).is_err());
+    }
+
+    #[test]
+    fn a_source_and_a_mail_change_have_the_shape_of_their_routes() {
+        let set = serde_json::json!({
+            "kind": "source_set", "integration": "github", "repository": "acme/site",
+            "ref": "main", "path": "docs", "follow": true
+        });
+        let read = serde_json::from_value::<ReviewChange>(set.clone()).unwrap();
+        assert_eq!(
+            read,
+            ReviewChange::SourceSet {
+                integration: "github".to_owned(),
+                repository: "acme/site".to_owned(),
+                git_ref: "main".to_owned(),
+                path: Some("docs".to_owned()),
+                follow: true,
+            }
+        );
+        assert_eq!(serde_json::to_value(&read).unwrap(), set);
+        let plain = serde_json::json!({
+            "kind": "source_set", "integration": "g", "repository": "a/b", "ref": "main"
+        });
+        assert_eq!(
+            serde_json::to_value(serde_json::from_value::<ReviewChange>(plain.clone()).unwrap())
+                .unwrap(),
+            plain
+        );
+        for kind in ["source_clear", "source_unfollow"] {
+            let body = serde_json::json!({ "kind": kind });
+            let read = serde_json::from_value::<ReviewChange>(body.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&read).unwrap(), body);
+            let odd = serde_json::json!({ "kind": kind, "x": 1 });
+            assert!(serde_json::from_value::<ReviewChange>(odd).is_err());
+        }
+        let mail = serde_json::json!({
+            "kind": "mail_set", "on_success": ["viewers"], "on_failure": ["owner", "a@example.com"]
+        });
+        let read = serde_json::from_value::<ReviewChange>(mail.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), mail);
+        // A list that is absent is empty, as the route's body has it.
+        let empty =
+            serde_json::from_value::<ReviewChange>(serde_json::json!({ "kind": "mail_set" }))
+                .unwrap();
+        assert_eq!(
+            empty,
+            ReviewChange::MailSet {
+                on_success: Vec::new(),
+                on_failure: Vec::new()
+            }
+        );
+        let odd = serde_json::json!({ "kind": "mail_set", "variant": "a" });
         assert!(serde_json::from_value::<ReviewChange>(odd).is_err());
     }
 

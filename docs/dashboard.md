@@ -9,7 +9,7 @@ undone.
 ## A space's page
 
 A space's page has a part for each of: Status, Versions, Deployments, Logs,
-Runs, Schedule and Parameters. Every part has an address of its own
+Runs, Schedule, Parameters, Addresses, Source and Mail. Every part has an address of its own
 (`#/spaces/<name>/runs`), so that it can be linked and reloaded. The page
 shows what the API answers for the signed-in person, and does nothing the API
 would refuse them: a button is shown only to a collaborator or an owner of the space (a
@@ -65,6 +65,41 @@ and the variants themselves are written in the project file (`[params]`,
 `[variants.<name>]`) and change with a deployment; no route of the API changes
 them, so the dashboard shows where to change them and does not offer to.
 
+### Addresses
+
+The addresses of a space: the one made from its name, its aliases and its
+custom domains, with which one names the space, whether a domain has a
+certificate, and a link to each. Only the owner of the space sees and changes
+them. **Add an address** (an alias, or a custom domain), **Take off** and
+**Make primary** are each a strong review ([reviews.md](reviews.md)): the Hub's
+page says what changes, and asks for your password (or a sign-in again at your
+provider) and the name of the space typed before its button works. The address
+list is a read the dashboard's token makes with the scope `read` (DB-35).
+
+### Source
+
+Where the space's code comes from when it is deployed from a Git repository:
+the integration, repository, ref, directory, who set it and when, whether the
+space follows the ref and, when it was tried, the commit and the number of
+tries; when following stopped, why. A collaborator or an owner may change it.
+**Set the source** is a strong review (it chooses the code later deployments
+run); you need a working connection to the integration, as on the command line.
+**Stop following** and **Remove the source** are reviews of the first strength.
+The Hub refuses when the review is prepared what the source route would (an
+integration that is not a GitHub or GitLab one of kind user, a repository, ref
+or directory that is not valid, no connection, following that is off or
+refused beside an owner's integration). Deploying from the source is not part
+of this screen.
+
+### Mail
+
+Whom the runs of a script or a document are mailed to when they succeed and
+when they fail, for the space itself. A collaborator sees it; the owner changes
+it with **Change the mail settings**, a review of the first strength that shows
+each list as old and new. A variant's own mail settings are shown and changed
+with the command line. A Hub with no mail server, a service, and an address
+outside the allowed domains are refused when the review is prepared.
+
 ## Owed
 
 *   **Sign in again, and back to the same screen.** A call that needs a fresh
@@ -77,7 +112,7 @@ them, so the dashboard shows where to change them and does not offer to.
     address is owed; the dashboard then sends the browser to it and back to
     the same screen.
 *   **Reviews, for the other screens.** The screens of a space make a review
-    only for a schedule. A change of a setting, a secret, access, an address or
+    only for a schedule, addresses, a source and mail. A change of a setting, a secret, access or
     an integration still shows "This change needs a review, which this screen
     does not make"; the Hub has words for them, and the screens for them (and
     for rolling back) are not built. The Hub's own page of a review returns to

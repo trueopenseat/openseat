@@ -69,7 +69,8 @@ pub async fn get(
     caller: Caller,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Deploy).await?;
+    // A read: the scope `read` is enough (DB-35); the owner role is still needed.
+    let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Read).await?;
     Ok(ok(&access_out(&app, &granted.space, granted.rules).await?))
 }
 

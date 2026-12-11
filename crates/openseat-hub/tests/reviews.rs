@@ -1890,6 +1890,311 @@ fn a_space_that_changed_since_refuses_a_schedule_review_and_nothing_is_set() {
     assert_eq!(review["error"], "review.object_changed");
 }
 
+// ---- the Git source and the mail of a space (dashboard piece D3c2) ---------
+
+const MAIL_ON: &str = "[dashboard]\nenabled = true\nhost = \"dash.test\"\n\
+    [email]\nhost = \"127.0.0.1\"\nport = 9\nencryption = \"none\"\n\
+    from = \"Open Seat Hub <hub@example.com>\"\nallowed_domains = [\"example.com\"]\n";
+
+/// Like `world`, with the dashboard and the mail on, and the job `nightly`.
+fn world_with_mail() -> World {
+    world_with_extra(MAIL_ON)
+}
+
+/// The same, with the configuration `config`.
+fn world_with_extra(config: &str) -> World {
+    let hub = PlainHub::start(config);
+    let alice = hub.person("alice", "publisher");
+    hub.add_space(
+        "report",
+        "alice",
+        Visibility::Private,
+        None,
+        "fastapi",
+        T0 + 1,
+    );
+    let token = token_of(&hub, &alice.cookie);
+    let w = World { hub, alice, token };
+    add_job(&w);
+    w
+}
+
+impl World {
+    fn api_of(&self, method: &str, path: &str, body: Option<&Value>) -> Reply {
+        self.hub.api(
+            method,
+            path,
+            Some(&self.alice.token),
+            body.map(Value::to_string).as_deref(),
+        )
+    }
+
+    /// An integration `gh` that can be a source, and alice's working
+    /// connection to it.
+    fn add_integration(&self) {
+        use openseat_store::conformance::integrations::{connection, integration};
+        use openseat_store::repo::{IntegrationRepo, UserRepo};
+        self.hub.runtime.block_on(async {
+            let store = &self.hub.app.store;
+            let made = integration("gh");
+            store.insert_integration(&made).await.unwrap();
+            let user = store.user_by_name("alice").await.unwrap().unwrap();
+            store
+                .put_connection(&connection(&user, &made))
+                .await
+                .unwrap();
+        });
+    }
+}
+
+const SET_SOURCE: fn(bool) -> Value = |follow| {
+    json!([{ "kind": "source_set", "integration": "gh", "repository": "acme/site",
+             "ref": "main", "path": "docs", "follow": follow }])
+};
+
+#[test]
+fn a_source_is_set_by_a_strong_review_and_ended_by_reviews_of_the_first_strength() {
+    let w = world_with_mail();
+    w.add_integration();
+    // The token itself may do none of it.
+    for (method, path, body) in [
+        (
+            "PUT",
+            "/api/v1/spaces/nightly/source",
+            Some(json!({ "integration": "gh", "repository": "acme/site", "ref": "main" })),
+        ),
+        ("DELETE", "/api/v1/spaces/nightly/source/follow", None),
+        ("DELETE", "/api/v1/spaces/nightly/source", None),
+    ] {
+        let reply = call(&w.hub, method, path, &w.token, body.as_ref());
+        assert_eq!(reply.status, 403, "{method} {path}: {}", reply.text());
+        assert_eq!(code_of(&reply), "auth.review_required");
+    }
+    // Setting: strong, in words, with the password and the space's name.
+    let reply = w.prepare_for("nightly", SET_SOURCE(true));
+    assert_eq!(reply.status, 201, "{}", reply.text());
+    assert_eq!(reply.json()["strength"], "strong");
+    let id = reply.json()["id"].as_str().unwrap().to_owned();
+    let page = w.page(&id).text();
+    assert!(
+        page.contains(
+            "The space is given the Git source the repository acme/site at main, directory docs, \
+             through the integration gh (kind: user; id: "
+        ),
+        "{page}"
+    );
+    assert!(page.contains("The space follows it"), "{page}");
+    assert_eq!(
+        w.api_of("GET", "/api/v1/spaces/nightly/source", None)
+            .status,
+        409
+    );
+    // The button alone, or the wrong name, makes nothing.
+    assert_ne!(agree_bare(&w.hub, &w.alice.cookie, &id).status, 303);
+    assert_eq!(
+        w.api_of("GET", "/api/v1/spaces/nightly/source", None)
+            .status,
+        409
+    );
+    let done = agree_strong(&w.hub, &w.alice.cookie, &id, PASSWORD, "nightly");
+    assert_eq!(done.status, 303, "{}", done.text());
+    assert_eq!(w.review(&id).json()["state"], "done");
+    let shown = w
+        .api_of("GET", "/api/v1/spaces/nightly/source", None)
+        .json();
+    assert_eq!(shown["repository"], "acme/site");
+    assert_eq!(shown["path"], "docs");
+    assert_eq!(shown["follow"], true);
+    // The same source again is no change; a different ref is old and new.
+    assert_eq!(w.prepare_for("nightly", SET_SOURCE(true)).status, 400);
+    // A source the route would refuse is refused when prepared.
+    for (change, code) in [
+        (
+            json!([{ "kind": "source_set", "integration": "nope", "repository": "a/b", "ref": "m" }]),
+            "integration.not_found",
+        ),
+        (
+            json!([{ "kind": "source_set", "integration": "gh", "repository": "not a repo", "ref": "m" }]),
+            "source.invalid",
+        ),
+        (
+            json!([{ "kind": "source_set", "integration": "gh", "repository": "a/b", "ref": "m", "path": "/etc" }]),
+            "source.invalid",
+        ),
+    ] {
+        let reply = w.prepare_for("nightly", change.clone());
+        assert_eq!(code_of(&reply), code, "{change}: {}", reply.text());
+    }
+    // Two source changes in one review are refused.
+    let reply = w.prepare_for(
+        "nightly",
+        json!([{ "kind": "source_unfollow" }, { "kind": "source_clear" }]),
+    );
+    assert_eq!(reply.status, 400, "{}", reply.text());
+    // Unfollowing: the first strength.
+    let reply = w.prepare_for("nightly", json!([{ "kind": "source_unfollow" }]));
+    assert_eq!(reply.status, 201, "{}", reply.text());
+    assert_eq!(reply.json()["strength"], "confirm");
+    let id = reply.json()["id"].as_str().unwrap().to_owned();
+    assert!(
+        w.page(&id)
+            .text()
+            .contains("The space stops following its Git source"),
+    );
+    assert_eq!(agree(&w.hub, &w.alice.cookie, &id).status, 303);
+    let shown = w
+        .api_of("GET", "/api/v1/spaces/nightly/source", None)
+        .json();
+    assert_eq!(shown["follow"], false);
+    // Nothing is followed now, so there is nothing to turn off.
+    assert_eq!(
+        w.prepare_for("nightly", json!([{ "kind": "source_unfollow" }]))
+            .status,
+        400
+    );
+    // Clearing: a review that went stale refuses and removes nothing.
+    let id = w.prepared_for("nightly", json!([{ "kind": "source_clear" }]));
+    // Someone changes the source meanwhile (through the store: the route
+    // needs a sign-in in person).
+    w.hub.runtime.block_on(async {
+        use openseat_store::repo::{IntegrationRepo, SpaceRepo};
+        let space = w
+            .hub
+            .app
+            .store
+            .space_by_name("nightly")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut source = w.hub.app.store.source(space.id).await.unwrap().unwrap();
+        source.repository = "acme/other".to_owned();
+        w.hub.app.store.put_source(&source).await.unwrap();
+    });
+    let done = agree(&w.hub, &w.alice.cookie, &id);
+    assert_eq!(done.status, 409, "{}", done.text());
+    assert_eq!(w.review(&id).json()["error"], "review.object_changed");
+    assert_eq!(
+        w.api_of("GET", "/api/v1/spaces/nightly/source", None)
+            .status,
+        200
+    );
+    let id = w.prepared_for("nightly", json!([{ "kind": "source_clear" }]));
+    assert!(w.page(&id).text().contains("acme/other"));
+    assert_eq!(agree(&w.hub, &w.alice.cookie, &id).status, 303);
+    assert_eq!(
+        w.api_of("GET", "/api/v1/spaces/nightly/source", None)
+            .status,
+        409
+    );
+    assert_eq!(
+        code_of(&w.prepare_for("nightly", json!([{ "kind": "source_clear" }]))),
+        "source.not_set"
+    );
+}
+
+#[test]
+fn the_mail_settings_are_set_by_a_review_of_the_first_strength_in_words() {
+    let w = world_with_mail();
+    let mail = |changes: Value| w.prepare_for("nightly", changes);
+    // The token itself may not.
+    let reply = call(
+        &w.hub,
+        "PUT",
+        "/api/v1/spaces/nightly/mail",
+        &w.token,
+        Some(&json!({ "on_failure": ["owner"] })),
+    );
+    assert_eq!(code_of(&reply), "auth.review_required");
+    let reply = mail(
+        json!([{ "kind": "mail_set", "on_success": ["viewers"], "on_failure": ["owner", "ops@example.com"] }]),
+    );
+    assert_eq!(reply.status, 201, "{}", reply.text());
+    assert_eq!(reply.json()["strength"], "confirm");
+    let id = reply.json()["id"].as_str().unwrap().to_owned();
+    let page = w.page(&id).text();
+    assert!(
+        page.contains("A run that succeeds is mailed to viewers (to nobody now).")
+            && page.contains("mailed to owner, ops@example.com (to nobody now)"),
+        "{page}"
+    );
+    assert_eq!(
+        w.api_of("GET", "/api/v1/spaces/nightly/mail", None).json()["revision"],
+        0
+    );
+    assert_eq!(agree(&w.hub, &w.alice.cookie, &id).status, 303);
+    let shown = w.api_of("GET", "/api/v1/spaces/nightly/mail", None).json();
+    assert_eq!(shown["on_success"], json!(["viewers"]));
+    assert_eq!(shown["on_failure"], json!(["owner", "ops@example.com"]));
+    // As old and new; the same lists are no change; what the route refuses
+    // is refused when prepared.
+    let id = w.prepared_for(
+        "nightly",
+        json!([{ "kind": "mail_set", "on_failure": ["owner"] }]),
+    );
+    let page = w.page(&id).text();
+    assert!(
+        page.contains("mailed to nobody (to viewers now)")
+            && page.contains("(to owner, ops@example.com now)"),
+        "{page}"
+    );
+    assert_eq!(
+        mail(json!([{ "kind": "mail_set", "on_success": ["viewers"], "on_failure": ["owner", "ops@example.com"] }]))
+            .status,
+        400
+    );
+    let reply = mail(json!([{ "kind": "mail_set", "on_failure": ["x@elsewhere.test"] }]));
+    assert_eq!(
+        code_of(&reply),
+        "mail.recipient_not_allowed",
+        "{}",
+        reply.text()
+    );
+    let reply = w.prepare_for(
+        "report",
+        json!([{ "kind": "mail_set", "on_failure": ["owner"] }]),
+    );
+    assert_eq!(code_of(&reply), "mail.not_job", "{}", reply.text());
+    // Someone changes the mail meanwhile: the review makes nothing.
+    let set = w.api_of(
+        "PUT",
+        "/api/v1/spaces/nightly/mail",
+        Some(&json!({ "on_failure": ["viewers"] })),
+    );
+    assert_eq!(set.status, 400, "no If-Match: {}", set.text());
+    w.hub.runtime.block_on(async {
+        use openseat_store::repo::SpaceRepo;
+        let space = w
+            .hub
+            .app
+            .store
+            .space_by_name("nightly")
+            .await
+            .unwrap()
+            .unwrap();
+        w.hub
+            .app
+            .deployer
+            .set_mail_settings(
+                space.id,
+                space.owner_id,
+                1,
+                &openseat_types::api::mail::SetMailSettings {
+                    on_success: Vec::new(),
+                    on_failure: vec!["viewers".to_owned()],
+                },
+            )
+            .await
+            .unwrap();
+    });
+    let done = agree(&w.hub, &w.alice.cookie, &id);
+    assert_eq!(done.status, 409, "{}", done.text());
+    assert_eq!(w.review(&id).json()["error"], "review.object_changed");
+    assert_eq!(
+        w.api_of("GET", "/api/v1/spaces/nightly/mail", None).json()["on_failure"],
+        json!(["viewers"])
+    );
+}
+
 #[test]
 fn a_schedule_that_no_longer_parses_is_cleared_by_a_review_showing_what_is_stored() {
     let w = world();
@@ -1925,4 +2230,226 @@ fn a_schedule_and_a_secret_in_one_review_are_made_in_order_and_the_review_is_str
     let shown = w.schedule_of("nightly");
     assert_eq!(shown.status, 200, "{}", shown.text());
     assert_eq!(shown.json()["schedule"], "0 7 * * *");
+}
+
+/// `nightly`'s approval state, for an integration attached as the owner's.
+fn state_of_nightly(w: &World) -> String {
+    let reply = w.prepare_for(
+        "nightly",
+        json!([{ "kind": "owner_approve", "state": "x" }]),
+    );
+    assert_eq!(reply.status, 409, "{}", reply.text());
+    let text = reply.json()["message"].as_str().unwrap().to_owned();
+    let (_, rest) = text.split_once("it is ").expect("the state is told");
+    rest.split(',').next().unwrap().to_owned()
+}
+
+/// Sets `nightly`'s source by a strong review.
+fn set_source_by_review(w: &World, follow: bool, git_ref: &str) {
+    let change = json!([{ "kind": "source_set", "integration": "gh", "repository": "acme/site",
+                          "ref": git_ref, "follow": follow }]);
+    let id = w.prepared_for("nightly", change);
+    let done = agree_strong(&w.hub, &w.alice.cookie, &id, PASSWORD, "nightly");
+    assert_eq!(done.status, 303, "{}", done.text());
+}
+
+/// Changes the stored source of `nightly`, as another person would.
+fn change_source(w: &World, change: impl FnOnce(&mut openseat_store::model::Source)) {
+    use openseat_store::repo::{IntegrationRepo, SpaceRepo};
+    w.hub.runtime.block_on(async {
+        let space = w
+            .hub
+            .app
+            .store
+            .space_by_name("nightly")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut source = w.hub.app.store.source(space.id).await.unwrap().unwrap();
+        change(&mut source);
+        w.hub.app.store.put_source(&source).await.unwrap();
+    });
+}
+
+#[test]
+fn a_source_beside_an_integration_attached_as_the_owners_is_refused_when_prepared() {
+    let w = world_with_mail();
+    w.add_integration();
+    let state = state_of_nightly(&w);
+    let attach =
+        json!({ "kind": "integration_attach", "integration": "gh", "as": "owner", "state": state });
+    // Following and an owner's attachment cannot be: refused at once.
+    let reply = w.prepare_for(
+        "nightly",
+        json!([attach, { "kind": "source_set", "integration": "gh", "repository": "a/b",
+                         "ref": "main", "follow": true }]),
+    );
+    assert_eq!(
+        code_of(&reply),
+        "source.follow_owner_integration",
+        "{}",
+        reply.text()
+    );
+    // A source that is followed now: the attachment would be refused first.
+    set_source_by_review(&w, true, "main");
+    for other in [
+        json!({ "kind": "source_unfollow" }),
+        json!({ "kind": "source_clear" }),
+        json!({ "kind": "source_set", "integration": "gh", "repository": "a/b", "ref": "dev" }),
+    ] {
+        let reply = w.prepare_for("nightly", json!([attach.clone(), other.clone()]));
+        assert_eq!(
+            code_of(&reply),
+            "source.follow_owner_integration",
+            "{other}: {}",
+            reply.text()
+        );
+    }
+    // A source that is not followed goes beside it: one review.
+    change_source(&w, |s| s.follow = false);
+    let reply = w.prepare_for(
+        "nightly",
+        json!([attach, { "kind": "source_set", "integration": "gh", "repository": "a/b", "ref": "dev" }]),
+    );
+    assert_eq!(reply.status, 201, "{}", reply.text());
+}
+
+#[test]
+fn a_source_the_route_would_refuse_for_following_is_refused_when_prepared() {
+    use openseat_store::repo::{IntegrationRepo, SpaceRepo, UserRepo};
+    // Following off in the configuration.
+    let w = world_with_extra(&format!("{MAIL_ON}[sources]\nfollow = false\n"));
+    w.add_integration();
+    let reply = w.prepare_for("nightly", SET_SOURCE(true));
+    assert_eq!(
+        code_of(&reply),
+        "source.follow_disabled",
+        "{}",
+        reply.text()
+    );
+    assert_eq!(w.prepare_for("nightly", SET_SOURCE(false)).status, 201);
+    // An integration of the owner's is attached.
+    let w = world_with_mail();
+    w.add_integration();
+    w.hub.runtime.block_on(async {
+        use openseat_types::api::hub_socket::AttachedAs;
+        let store = &w.hub.app.store;
+        let space = store.space_by_name("nightly").await.unwrap().unwrap();
+        let gh = store.integration_by_name("gh").await.unwrap().unwrap();
+        let user = store.user_by_name("alice").await.unwrap().unwrap();
+        store
+            .put_attachment(&openseat_store::model::Attachment {
+                space_id: space.id,
+                integration_id: gh.id,
+                attached_as: AttachedAs::Owner,
+                attached_by: user.id,
+                attached_at: T0,
+            })
+            .await
+            .unwrap();
+    });
+    let reply = w.prepare_for("nightly", SET_SOURCE(true));
+    assert_eq!(
+        code_of(&reply),
+        "source.follow_owner_integration",
+        "{}",
+        reply.text()
+    );
+    assert_eq!(w.prepare_for("nightly", SET_SOURCE(false)).status, 201);
+    // No working connection to the integration.
+    let w = world_with_mail();
+    w.hub.runtime.block_on(async {
+        let other = openseat_store::conformance::integrations::integration("gh");
+        w.hub.app.store.insert_integration(&other).await.unwrap();
+    });
+    let reply = w.prepare_for("nightly", SET_SOURCE(false));
+    assert_eq!(
+        code_of(&reply),
+        "source.connection_missing",
+        "{}",
+        reply.text()
+    );
+}
+
+#[test]
+fn a_collaborator_cannot_prepare_the_mail_of_a_space_and_the_owner_can() {
+    use openseat_store::model::SpaceRole;
+    let w = world_with_mail();
+    let bob = w.hub.person("bob", "publisher");
+    let id = w.hub.runtime.block_on(async {
+        use openseat_store::repo::SpaceRepo;
+        w.hub
+            .app
+            .store
+            .space_by_name("nightly")
+            .await
+            .unwrap()
+            .unwrap()
+            .id
+    });
+    w.hub.grant_user(id, "bob", SpaceRole::Collaborator);
+    let theirs = token_of(&w.hub, &bob.cookie);
+    let body = json!({ "space": "nightly", "return_to": "/",
+                       "changes": [{ "kind": "mail_set", "on_failure": ["owner"] }] });
+    let reply = call(&w.hub, "POST", "/api/v1/reviews", &theirs, Some(&body));
+    assert_eq!(reply.status, 403, "{}", reply.text());
+    // The same collaborator may prepare what a collaborator may: a source change.
+    assert_eq!(
+        w.prepare_for(
+            "nightly",
+            json!([{ "kind": "mail_set", "on_failure": ["owner"] }])
+        )
+        .status,
+        201
+    );
+}
+
+#[test]
+fn an_integration_that_stands_for_another_since_refuses_a_source_review() {
+    let w = world_with_mail();
+    w.add_integration();
+    let id = w.prepared_for("nightly", SET_SOURCE(false));
+    w.hub.runtime.block_on(async {
+        use openseat_store::repo::IntegrationRepo;
+        let store = &w.hub.app.store;
+        let was = store.integration_by_name("gh").await.unwrap().unwrap();
+        store.delete_integration(was.id).await.unwrap();
+        let other = openseat_store::conformance::integrations::integration("gh");
+        store.insert_integration(&other).await.unwrap();
+    });
+    let done = agree_strong(&w.hub, &w.alice.cookie, &id, PASSWORD, "nightly");
+    assert_eq!(done.status, 409, "{}", done.text());
+    assert_eq!(w.review(&id).json()["error"], "review.object_changed");
+    assert_eq!(
+        w.api_of("GET", "/api/v1/spaces/nightly/source", None)
+            .status,
+        409
+    );
+}
+
+#[test]
+fn a_source_that_changed_since_refuses_a_set_and_an_unfollow() {
+    let w = world_with_mail();
+    w.add_integration();
+    set_source_by_review(&w, true, "main");
+    // A set, prepared against `main`, is refused when the source moved.
+    let id = w.prepared_for(
+        "nightly",
+        json!([{ "kind": "source_set", "integration": "gh", "repository": "acme/site", "ref": "dev" }]),
+    );
+    change_source(&w, |s| s.git_ref = "other".to_owned());
+    let done = agree_strong(&w.hub, &w.alice.cookie, &id, PASSWORD, "nightly");
+    assert_eq!(done.status, 409, "{}", done.text());
+    assert_eq!(w.review(&id).json()["error"], "review.object_changed");
+    assert_eq!(
+        w.api_of("GET", "/api/v1/spaces/nightly/source", None)
+            .json()["ref"],
+        "other"
+    );
+    // An unfollow, prepared while followed, is refused when it is not.
+    let id = w.prepared_for("nightly", json!([{ "kind": "source_unfollow" }]));
+    change_source(&w, |s| s.follow = false);
+    let done = agree(&w.hub, &w.alice.cookie, &id);
+    assert_eq!(done.status, 409, "{}", done.text());
+    assert_eq!(w.review(&id).json()["error"], "review.object_changed");
 }
