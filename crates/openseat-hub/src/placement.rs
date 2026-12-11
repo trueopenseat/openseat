@@ -206,6 +206,48 @@ pub async fn compare_once(dispatcher: &Dispatcher) {
     }
 }
 
+/// Stops, at once and without draining, the instances this node runs of a
+/// space that another member holds (C75, C95, piece 5.2d3). A node that was
+/// declared gone and woke may run what another node took over; it must stop
+/// it before it is active, and the comparison of places cannot, as it
+/// writes and a joining member may not. A space with no holder, or this
+/// member as its holder, is left alone. Answers how many were stopped.
+pub async fn stop_held_elsewhere(
+    dispatcher: &Dispatcher,
+    store: &HubStore,
+    me: &openseat_store::model::NodeId,
+) -> usize {
+    let mut stopped = 0;
+    let mut elsewhere: std::collections::BTreeMap<SpaceId, bool> =
+        std::collections::BTreeMap::new();
+    for (space, instance) in dispatcher.one_node_instances() {
+        let other = match elsewhere.get(&space) {
+            Some(known) => *known,
+            None => match store.holder_of(space).await {
+                Ok(holder) => {
+                    let other = holder.is_some_and(|holder| holder != *me);
+                    elsewhere.insert(space, other);
+                    other
+                }
+                Err(e) => {
+                    tracing::warn!(%space, "the holder of the space cannot be read now: {e}");
+                    continue;
+                }
+            },
+        };
+        if other && dispatcher.stop_instance(space, &instance).is_ok() {
+            stopped += 1;
+        }
+    }
+    if stopped > 0 {
+        tracing::warn!(
+            stopped,
+            "instances of spaces that another node holds were stopped"
+        );
+    }
+    stopped
+}
+
 /// One look at the free slots the nodes publish for the spaces this node
 /// has instances of (stage 5, piece 5.2c2): where they sum to less than
 /// the space's `spare_slots`, the node may add one. What the nodes

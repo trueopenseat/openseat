@@ -11809,6 +11809,10 @@ instance on one node.
   node moves it on in the round it makes for runs, also for an instance that
   ran before the space was set to `"one"`, and until it ends once one was
   armed. The trait `Backend` has `move_instance_deadline`.
+- **A node that wakes after it was declared gone stops the instances of a
+  space that another member holds**, in the step of its rejoin that comes
+  before it is `active`, with no drain. The comparison of places cannot do it
+  there, as a joining member writes none.
 - Tests: the store case, the janitor's, the instance deadlines on the fake
   backend, and the backend lifecycle case. Written and not run where there
   is no host: the instance's timer and the killed Hub on systemd, the

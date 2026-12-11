@@ -1174,6 +1174,7 @@ async fn build_app(
             // The rows of this node that the join gave to take back: the
             // membership keeps the steps, so the steps do not keep it.
             let rows = Arc::downgrade(member);
+            let holding_store = store.clone();
             member.set_rejoin_steps(crate::membership::RejoinSteps {
                 cancel: Box::new(move |earlier| {
                     begun.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1192,6 +1193,7 @@ async fn build_app(
                 joined: Box::new(move |earlier, now| {
                     let deployer = joining.clone();
                     let dispatcher = comparing.clone();
+                    let holders = holding_store.clone();
                     let changes =
                         std::mem::take(&mut *changes.lock().unwrap_or_else(|e| e.into_inner()));
                     became.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1231,6 +1233,16 @@ async fn build_app(
                         // it: those there is room for are kept, the rest
                         // stopped newest first, with `space.over_limit`.
                         crate::placement::compare_once(&dispatcher).await;
+                        // A space another member holds now is not run
+                        // here: its instances stop before this member is
+                        // active (C75, C95). A joining member writes no
+                        // place, so the comparison above may not reach it.
+                        crate::placement::stop_held_elsewhere(
+                            &dispatcher,
+                            &holders,
+                            &openseat_store::model::NodeId(now.as_str().to_owned()),
+                        )
+                        .await;
                     })
                 }),
                 refused: Box::new(move || {

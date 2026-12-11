@@ -892,7 +892,9 @@ The default is `"any"`, and with one node the setting does nothing.
     on in the round it makes for runs. The host stops the instance at the
     deadline, which is before the wait of the janitor has passed. A holder
     that is frozen beyond the wait and wakes stops its instances of the
-    space within seconds and before it is `active` again. An instance of a
+    space within seconds and before it is `active` again: while it joins
+    as a new member it reads the holder, and stops at once each instance of a
+    space that another member holds. An instance of a
     space of `"any"` has no deadline. An instance that ran before the space
     was set to `"one"` is given one in the next round. One that has been
     given a deadline keeps being extended until it ends, also when the

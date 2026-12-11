@@ -673,13 +673,37 @@ impl Dispatcher {
         found
     }
 
+    /// The instances of the spaces whose spec says one node that go and are
+    /// not being stopped (C75, piece 5.2d3): what a node that rejoined
+    /// compares with the holder before it is active again.
+    pub fn one_node_instances(&self) -> Vec<(SpaceId, InstanceId)> {
+        let spaces: Vec<Arc<Shared>> = self.registry().values().cloned().collect();
+        let mut found = Vec::new();
+        for shared in spaces {
+            let core = shared.lock();
+            let one = core
+                .current
+                .as_ref()
+                .is_some_and(|spec| spec.settings.nodes == openseat_types::settings::Nodes::One);
+            if !one {
+                continue;
+            }
+            for instance in core.instances.values() {
+                if !instance.stop_sent && !instance.state.is_terminal() {
+                    found.push((shared.id, instance.id.clone()));
+                }
+            }
+        }
+        found
+    }
+
     /// Notes that a deadline was armed for the instance: the Hub moves it
     /// on from now on (C75, piece 5.2d3).
     pub fn deadline_armed(&self, space: SpaceId, instance: &InstanceId) {
-        if let Some(shared) = self.find(space) {
-            if let Some(found) = shared.lock().instances.get_mut(instance) {
-                found.armed = true;
-            }
+        if let Some(shared) = self.find(space)
+            && let Some(found) = shared.lock().instances.get_mut(instance)
+        {
+            found.armed = true;
         }
     }
 

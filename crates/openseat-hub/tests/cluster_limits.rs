@@ -464,7 +464,7 @@ fn a_space_on_one_node_is_taken_over_after_the_wait_and_not_before() {
         freed_at.elapsed()
     );
     let lines = stamps_of(&stamps);
-    let last_old = lines.iter().filter(|l| l.1 == old).last().unwrap().0;
+    let last_old = lines.iter().rfind(|l| l.1 == old).unwrap().0;
     let first_new = lines.iter().find(|l| l.1 != old).unwrap().0;
     assert!(last_old < first_new, "the two instances overlapped");
     let new = holder_of_space(&cluster).expect("the space has a holder again");
@@ -532,7 +532,7 @@ fn a_frozen_holder_stops_its_instance_when_it_wakes_beyond_the_wait() {
     });
     std::thread::sleep(Duration::from_secs(5));
     let lines = stamps_of(&stamps);
-    let last_old = lines.iter().filter(|l| l.1 == old).last().unwrap().0;
+    let last_old = lines.iter().rfind(|l| l.1 == old).unwrap().0;
     assert!(
         last_old <= active_at,
         "the old instance wrote {} s after the new member was active",
