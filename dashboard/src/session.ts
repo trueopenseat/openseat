@@ -219,6 +219,64 @@ function routeParts(): string[] | null {
   }
 }
 
+// ---- reviews ---------------------------------------------------------------
+//
+// A change that needs a review is prepared through the API, and the browser
+// is sent to the Hub's page for it (design §5). The Hub sends it back to the
+// dashboard's one page (`/`): a path of the dashboard's own, with no fragment
+// to say which screen. So the review's id and the screen it was made on are
+// kept in the tab's session storage for the trip, and read once when the
+// dashboard is back, to show the outcome on that screen.
+
+const REVIEW = "openseat.dashboard.review";
+// A review waits five minutes for the person; a little more for the trip.
+const REVIEW_LIMIT_MS = 10 * 60_000;
+const REVIEW_ID = /^[A-Za-z0-9_-]{1,100}$/;
+const REVIEW_PAGE = /^\/auth\/review\/[A-Za-z0-9_-]{1,100}$/;
+
+// Sends the browser to the Hub's page of a prepared review, and keeps what is
+// needed to come back to `at`, a screen's address (`#/...`). Answers false,
+// and goes nowhere, if the Hub's answer is not what a review looks like.
+function goToReview(id: string, page: string, at: string): boolean {
+  if (!REVIEW_ID.test(id) || !REVIEW_PAGE.test(page) || page !== "/auth/review/" + id) {
+    return false;
+  }
+  if (!store(REVIEW, JSON.stringify({ id, at: ROUTE_FORM.test(at) ? at : "#/", made: Date.now() }))) {
+    return false;
+  }
+  window.location.assign(getHubOrigin() + page);
+  return true;
+}
+
+// The review the browser went to, if it is back from it: read once. The
+// screen it left is put back in the address.
+function takeReview(): string | null {
+  const text = stored(REVIEW);
+  unstore(REVIEW);
+  if (text === null) {
+    return null;
+  }
+  let record: { id?: unknown; at?: unknown; made?: unknown };
+  try {
+    record = JSON.parse(text) as typeof record;
+  } catch {
+    return null;
+  }
+  const age = typeof record.made === "number" ? Date.now() - record.made : -1;
+  if (typeof record.id !== "string" || !REVIEW_ID.test(record.id) || age < 0 || age > REVIEW_LIMIT_MS) {
+    return null;
+  }
+  if (typeof record.at === "string" && ROUTE_FORM.test(record.at)) {
+    window.history.replaceState(null, "", window.location.pathname + record.at);
+  }
+  return record.id;
+}
+
+// Moves to a screen of the dashboard.
+function goToRoute(address: string): void {
+  window.location.hash = address;
+}
+
 // The token is forgotten when the person leaves for the Hub's page to sign
 // out: the dashboard cannot end the session itself (the Hub's sign-out is a
 // form that posts to the Hub, which is outside the dashboard's policy). The

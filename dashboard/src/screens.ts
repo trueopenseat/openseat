@@ -4,6 +4,7 @@
 // that came from the API goes through `h` as text.
 
 interface SpaceRow {
+  id?: string;
   name: string;
   title: string | null;
   state: string;
@@ -83,7 +84,7 @@ function failureText(e: unknown): string {
     return "This needs a fresh sign-in. Sign in again at the Hub, then reload this screen.";
   }
   if (f.code === "auth.review_required") {
-    return "This change needs a review; not built in this screen yet.";
+    return "This change needs a review, which this screen does not make.";
   }
   if (typeof f.status === "number" && typeof f.message === "string") {
     const code = f.code ? " (" + visible(cut(f.code, 60)) + ")" : "";
@@ -176,7 +177,27 @@ const TABS: [string, string][] = [
   ["versions", "Versions"],
   ["deployments", "Deployments"],
   ["logs", "Logs"],
+  ["runs", "Runs"],
+  ["schedule", "Schedule"],
+  ["params", "Parameters"],
 ];
+
+// The caller's role in a space. The space's own answer does not carry it; the
+// list does (absent for a space opened only through its visibility), and it
+// can be asked for one space by its id. A role that cannot be learned is none,
+// so no action button is shown.
+async function roleIn(space: SpaceRow): Promise<string | null> {
+  if (space.id === undefined) {
+    return null;
+  }
+  try {
+    const answer = await call<Page<SpaceRow>>("/api/v1/spaces?limit=1&id=" + encodeURIComponent(space.id));
+    const row = answer.items.find((r) => r.name === space.name);
+    return row?.my_role ?? null;
+  } catch {
+    return null;
+  }
+}
 
 async function spaceScreen(mine: number, name: string, tab: string, id: string | null): Promise<void> {
   const view = root();
@@ -184,6 +205,7 @@ async function spaceScreen(mine: number, name: string, tab: string, id: string |
   let space: SpaceRow;
   try {
     space = await call<SpaceRow>("/api/v1/spaces/" + encodeURIComponent(name));
+    space.my_role = await roleIn(space);
   } catch (e) {
     if (!stale(mine)) {
       mount(view, link(route(), "All spaces"), failed(e));
@@ -238,6 +260,19 @@ async function spaceScreen(mine: number, name: string, tab: string, id: string |
       break;
     case "logs":
       logsTab(mine, body, name);
+      break;
+    case "runs":
+      if (id === null) {
+        await runsTab(mine, body, space, name);
+      } else {
+        await runTab(mine, body, space, name, id);
+      }
+      break;
+    case "schedule":
+      await scheduleTab(mine, body, space, name);
+      break;
+    case "params":
+      await paramsTab(mine, body, space, name);
       break;
     default:
       await statusTab(mine, body, space, name);
@@ -550,6 +585,11 @@ function notFound(): void {
 async function show(): Promise<void> {
   screenCount += 1;
   const mine = screenCount;
+  // A note about a review that ended belongs to the screen it came back to.
+  const note = document.getElementById("note");
+  if (note !== null) {
+    mount(note);
+  }
   if (stopCurrent !== null) {
     stopCurrent();
     stopCurrent = null;
