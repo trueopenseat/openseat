@@ -53,6 +53,11 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ),
     ("update_user", Kind::R, Guard::None),
     (
+        "update_user_keeping_an_admin",
+        Kind::K,
+        Guard::Advisory(accounts::ADMINISTRATORS.0),
+    ),
+    (
         "delete_user",
         Kind::P,
         Guard::First(accounts::LOCK_USER_TO_DELETE),
@@ -94,6 +99,7 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     // sessions.rs
     ("insert_session", Kind::R, Guard::None),
     ("touch_session", Kind::R, Guard::None),
+    ("prove_session", Kind::R, Guard::None),
     (
         "delete_session",
         Kind::P,

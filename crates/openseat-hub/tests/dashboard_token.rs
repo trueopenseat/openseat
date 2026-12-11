@@ -472,7 +472,11 @@ fn unproven_cookie(hub: &PlainHub, name: &str) -> String {
 fn session_cookie(hub: &PlainHub, name: &str, proved: Option<i64>) -> String {
     use openseat_auth::session::CookieKind;
     use openseat_store::repo::UserRepo;
-    let value = "u".repeat(43);
+    // A value of its own for each session, so that several can stand side by
+    // side in one Hub.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let value = format!("{:u>43}", format!("s{n}"));
     hub.runtime.block_on(async {
         let user = hub.app.store.user_by_name(name).await.unwrap().unwrap();
         let now = std::time::SystemTime::now()
@@ -1135,4 +1139,325 @@ fn a_token_of_the_read_scope_lists_the_addresses_of_its_owner_and_no_other_perso
         Some(r#"{"value":"report-two"}"#),
     );
     assert_eq!(added.status, 403, "{}", added.text());
+}
+
+// ---- D4a: the administrator's fresh sign-in ---------------------------------
+
+const MINUTE_MS: i64 = 60_000;
+
+/// What a browser sends to a page of the Hub with a form: its cookie and the
+/// Hub's own origin.
+fn post_form(hub: &PlainHub, cookie: &str, path: &str, body: &str) -> Reply {
+    let origin = hub.origin();
+    common::http(
+        hub.port,
+        "POST",
+        &hub.host(),
+        path,
+        &[
+            ("Cookie", cookie),
+            ("Origin", &origin),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("Content-Type", "application/x-www-form-urlencoded"),
+        ],
+        Some(body.as_bytes()),
+    )
+}
+
+fn fresh_path(secret: &str, state: &str) -> String {
+    format!(
+        "/auth/dashboard/fresh?challenge={}&state={state}",
+        challenge_of(secret)
+    )
+}
+
+fn fresh_body(secret: &str, state: &str, password: &str) -> String {
+    format!(
+        "challenge={}&state={state}&password={}",
+        challenge_of(secret),
+        openseat_types::api::encode_segment(password)
+    )
+}
+
+/// The reads an administrator's token is refused without a fresh sign-in:
+/// every route the table lists as an administrator's read that has no
+/// further need of an object.
+const ADMIN_READS: [&str; 5] = [
+    "/api/v1/users",
+    "/api/v1/users/admin",
+    "/api/v1/groups",
+    "/api/v1/users/admin/identities",
+    "/api/v1/admin/status",
+];
+
+#[test]
+fn an_administrator_s_read_is_answered_until_fifteen_minutes_and_refused_after() {
+    let hub = PlainHub::start(ON);
+    hub.group("staff", &[]);
+    let now = now_millis();
+    for (age, answered) in [
+        (0, true),
+        (14 * MINUTE_MS, true),
+        (16 * MINUTE_MS, false),
+        (3 * 60 * MINUTE_MS, false),
+    ] {
+        let cookie = session_cookie(&hub, "admin", Some(now - age));
+        let token = token_of(&hub, &cookie);
+        for path in ADMIN_READS.iter().chain(&["/api/v1/groups/staff"]) {
+            let reply = call(&hub, "GET", path, &token);
+            if answered {
+                assert_eq!(reply.status, 200, "{age} ms old, {path}: {}", reply.text());
+            } else {
+                assert_eq!(reply.status, 403, "{age} ms old, {path}: {}", reply.text());
+                assert_eq!(error_code(&reply), "auth.fresh_signin_required", "{path}");
+            }
+        }
+    }
+}
+
+#[test]
+fn what_is_not_an_administrator_is_refused_these_reads_by_the_role_and_not_the_sign_in() {
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    hub.group("staff", &[]);
+    // Her sign-in is as fresh as can be; her role is no administrator's.
+    let token = token_of(&hub, &alice.cookie);
+    for path in ADMIN_READS.iter().chain(&["/api/v1/groups/staff"]) {
+        let reply = call(&hub, "GET", path, &token);
+        assert_eq!(reply.status, 403, "{path}: {}", reply.text());
+        assert_eq!(error_code(&reply), "auth.forbidden", "{path}");
+    }
+    // Her own account, which is no administrator's read, is answered.
+    assert_eq!(call(&hub, "GET", "/api/v1/users/me", &token).status, 200);
+}
+
+#[test]
+fn the_identities_of_an_account_are_an_administrator_s_read_of_the_table() {
+    let rule = |template: &str| {
+        table()
+            .iter()
+            .find(|e| e.route.path == template && e.route.method.as_str() == "GET")
+            .map(|e| e.rule)
+    };
+    assert_eq!(
+        rule("/api/v1/users/{name}/identities"),
+        Some(Rule::AdminRead)
+    );
+    for template in [
+        "/api/v1/users",
+        "/api/v1/users/{name}",
+        "/api/v1/groups",
+        "/api/v1/groups/{name}",
+    ] {
+        assert_eq!(rule(template), Some(Rule::AdminRead), "{template}");
+    }
+}
+
+#[test]
+fn the_fresh_sign_in_page_sends_a_browser_without_a_session_to_sign_in_and_back() {
+    let hub = PlainHub::start(ON);
+    let s = secret(1);
+    let reply = hub.page(None, &fresh_path(&s, "abc"));
+    assert_eq!(reply.status, 303, "{}", reply.text());
+    let to = reply.header("location").unwrap();
+    assert!(to.starts_with("/auth/signin?return="), "{to}");
+    assert!(to.contains("auth%2Fdashboard%2Ffresh"), "{to}");
+    // A link that is no link of the dashboard's is refused.
+    let admin = hub.admin_person();
+    for path in [
+        "/auth/dashboard/fresh?challenge=short&state=abc",
+        &format!(
+            "/auth/dashboard/fresh?challenge={}&state=a%20b",
+            challenge_of(&s)
+        ),
+    ] {
+        let reply = hub.page(Some(&admin.cookie), path);
+        assert_eq!(reply.status, 400, "{path}: {}", reply.text());
+    }
+}
+
+#[test]
+fn an_administrator_with_a_fresh_sign_in_goes_straight_on_to_the_exchange() {
+    let hub = PlainHub::start(ON);
+    let s = secret(1);
+    let cookie = session_cookie(&hub, "admin", Some(now_millis() - 5 * MINUTE_MS));
+    let reply = hub.page(Some(&cookie), &fresh_path(&s, "abc"));
+    assert_eq!(reply.status, 303, "{}", reply.text());
+    let to = reply.header("location").unwrap();
+    assert!(to.starts_with("/auth/dashboard?challenge="), "{to}");
+    assert!(to.ends_with("&state=abc"), "{to}");
+    // And the exchange then gives a code.
+    let reply = hub.page(Some(&cookie), to);
+    assert_eq!(reply.status, 302, "{}", reply.text());
+}
+
+#[test]
+fn the_password_again_keeps_the_session_and_makes_the_tokens_of_its_other_tabs_fresh() {
+    let hub = PlainHub::start(ON);
+    let s = secret(1);
+    // An administrator whose sign-in is hours old, with two tabs.
+    let cookie = session_cookie(&hub, "admin", Some(now_millis() - 180 * MINUTE_MS));
+    let tab_one = token_of(&hub, &cookie);
+    let tab_two = token_of(&hub, &cookie);
+    for token in [&tab_one, &tab_two] {
+        let reply = call(&hub, "GET", "/api/v1/users", token);
+        assert_eq!(error_code(&reply), "auth.fresh_signin_required");
+    }
+    // The page asks for the password, and posts to itself, nowhere else.
+    let page = hub.page(Some(&cookie), &fresh_path(&s, "abc"));
+    assert_eq!(page.status, 200, "{}", page.text());
+    let text = page.text();
+    assert!(text.contains("name=\"password\""), "{text}");
+    assert!(
+        text.contains(&format!("value=\"{}\"", challenge_of(&s))),
+        "{text}"
+    );
+    let policy = page.header("content-security-policy").unwrap();
+    assert!(policy.contains(&dash_origin(&hub)), "{policy}");
+    // A wrong password proves nothing and says so; it can be typed again.
+    let wrong = post_form(
+        &hub,
+        &cookie,
+        "/auth/dashboard/fresh",
+        &fresh_body(&s, "abc", "not it"),
+    );
+    assert_eq!(wrong.status, 401, "{}", wrong.text());
+    assert!(wrong.text().contains("name=\"password\""));
+    assert_eq!(
+        error_code(&call(&hub, "GET", "/api/v1/users", &tab_one)),
+        "auth.fresh_signin_required"
+    );
+    // The right one: back to the exchange, and the same session is fresh.
+    let right = post_form(
+        &hub,
+        &cookie,
+        "/auth/dashboard/fresh",
+        &fresh_body(&s, "abc", PASSWORD),
+    );
+    assert_eq!(right.status, 303, "{}", right.text());
+    let to = right.header("location").unwrap();
+    assert!(to.starts_with("/auth/dashboard?challenge="), "{to}");
+    for token in [&tab_one, &tab_two] {
+        let reply = call(&hub, "GET", "/api/v1/users", token);
+        assert_eq!(reply.status, 200, "{}", reply.text());
+    }
+    // It is the session that was kept: no new one was made.
+    let sessions = hub.runtime.block_on(async {
+        use openseat_store::repo::{SessionRepo, UserRepo};
+        let admin = hub.app.store.user_by_name("admin").await.unwrap().unwrap();
+        hub.app.store.sessions_of_user(admin.id).await.unwrap()
+    });
+    assert_eq!(sessions.len(), 1, "no session was made");
+    let proved = sessions[0]
+        .signed_in_at
+        .expect("the session holds the proof");
+    assert!(now_millis() - proved < 5 * MINUTE_MS, "{proved}");
+}
+
+#[test]
+fn a_post_to_the_fresh_page_from_another_origin_proves_nothing() {
+    let hub = PlainHub::start(ON);
+    let s = secret(1);
+    let cookie = session_cookie(&hub, "admin", Some(now_millis() - 180 * MINUTE_MS));
+    let token = token_of(&hub, &cookie);
+    let body = fresh_body(&s, "abc", PASSWORD);
+    // From the dashboard's own origin, with the cookie: a script of the
+    // dashboard that knows the password cannot make the proof either.
+    let origin = dash_origin(&hub);
+    for (origin, site) in [
+        (origin.as_str(), "same-site"),
+        ("http://evil.test", "cross-site"),
+    ] {
+        let reply = common::http(
+            hub.port,
+            "POST",
+            &hub.host(),
+            "/auth/dashboard/fresh",
+            &[
+                ("Cookie", &cookie),
+                ("Origin", origin),
+                ("Sec-Fetch-Site", site),
+                ("Content-Type", "application/x-www-form-urlencoded"),
+            ],
+            Some(body.as_bytes()),
+        );
+        assert_eq!(reply.status, 403, "{origin}: {}", reply.text());
+    }
+    assert_eq!(
+        error_code(&call(&hub, "GET", "/api/v1/users", &token)),
+        "auth.fresh_signin_required"
+    );
+}
+
+#[test]
+fn the_fresh_sign_in_is_for_an_administrator_and_for_the_session_that_proves_it() {
+    let hub = PlainHub::start(ON);
+    let s = secret(1);
+    let alice = hub.person("alice", "publisher");
+    // A publisher has nothing to prove here: the page and the form refuse.
+    let reply = hub.page(Some(&alice.cookie), &fresh_path(&s, "abc"));
+    assert_eq!(reply.status, 403, "{}", reply.text());
+    let reply = post_form(
+        &hub,
+        &alice.cookie,
+        "/auth/dashboard/fresh",
+        &fresh_body(&s, "abc", PASSWORD),
+    );
+    assert_eq!(reply.status, 403, "{}", reply.text());
+    // The proof of one session does not make another's fresh.
+    let old = session_cookie(&hub, "admin", Some(now_millis() - 180 * MINUTE_MS));
+    let other = session_cookie(&hub, "admin", Some(now_millis() - 200 * MINUTE_MS));
+    let token_other = token_of(&hub, &other);
+    let reply = post_form(
+        &hub,
+        &old,
+        "/auth/dashboard/fresh",
+        &fresh_body(&s, "abc", PASSWORD),
+    );
+    assert_eq!(reply.status, 303, "{}", reply.text());
+    assert_eq!(
+        error_code(&call(&hub, "GET", "/api/v1/users", &token_other)),
+        "auth.fresh_signin_required"
+    );
+    let token_old = token_of(&hub, &old);
+    assert_eq!(call(&hub, "GET", "/api/v1/users", &token_old).status, 200);
+}
+
+#[test]
+fn an_account_that_cannot_prove_a_fresh_sign_in_is_told_the_command_and_not_sent_on() {
+    use openseat_store::repo::UserRepo;
+    let hub = PlainHub::start(ON);
+    let s = secret(1);
+    let cookie = session_cookie(&hub, "admin", Some(now_millis() - 180 * MINUTE_MS));
+    // No password the Hub can check, and no provider: the account is
+    // treated as having none (DB-18, DB-24).
+    hub.runtime.block_on(async {
+        let mut admin = hub.app.store.user_by_name("admin").await.unwrap().unwrap();
+        admin.password_hash = None;
+        hub.app.store.update_user(&admin).await.unwrap();
+    });
+    for reply in [
+        hub.page(Some(&cookie), &fresh_path(&s, "abc")),
+        post_form(
+            &hub,
+            &cookie,
+            "/auth/dashboard/fresh",
+            &fresh_body(&s, "abc", PASSWORD),
+        ),
+    ] {
+        assert_eq!(reply.status, 403, "{}", reply.text());
+        let text = reply.text();
+        assert!(text.contains("openseat login --admin"), "{text}");
+        assert!(text.contains("openseat admin users"), "{text}");
+        assert!(
+            !text.contains("name=\"password\"") && !text.contains("provider</button>"),
+            "{text}"
+        );
+        assert!(reply.header("location").is_none());
+    }
+    let token = token_of(&hub, &cookie);
+    assert_eq!(
+        error_code(&call(&hub, "GET", "/api/v1/users", &token)),
+        "auth.fresh_signin_required"
+    );
 }

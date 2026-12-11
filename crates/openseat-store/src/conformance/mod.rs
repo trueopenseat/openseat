@@ -233,6 +233,11 @@ where
     boxed(concurrency::one_lease_two_holders, &open().await).await;
     boxed(concurrency::one_row_two_writers, &open().await).await;
     boxed(
+        concurrency::two_administrators_cannot_take_each_other_away,
+        &open().await,
+    )
+    .await;
+    boxed(
         concurrency::a_retry_after_a_conflict_succeeds,
         &open().await,
     )

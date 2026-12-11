@@ -299,6 +299,15 @@ pub trait UserRepo: Send + Sync {
     /// Stores `user` if its `revision` is the stored one. Returns the row as
     /// stored, with the next revision.
     fn update_user(&self, user: &User) -> impl Future<Output = StoreResult<User>> + Send;
+    /// As [`UserRepo::update_user`], but never leaves the Hub with no enabled
+    /// administrator: where the stored account is an enabled administrator,
+    /// `user` is not, and no other enabled administrator exists, nothing is
+    /// written and the answer is `StoreError::InUse`. The count and the write
+    /// are one step, also against another such change made at the same time.
+    fn update_user_keeping_an_admin(
+        &self,
+        user: &User,
+    ) -> impl Future<Output = StoreResult<User>> + Send;
     /// Deletes the account if `revision` is the stored one, with its
     /// tokens, sessions, content sessions, group memberships, identities,
     /// the device codes it decided and the access rules that name it. Fails with
@@ -572,6 +581,17 @@ pub trait SessionRepo: Send + Sync {
         last_seen_at: Millis,
         expires_at: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Records that the person of this session proved who they are at
+    /// `at` (the password checked, or a provider asked again): the
+    /// session's `signed_in_at` moves forward to it, never back. The
+    /// session, its tokens and its revision stay. `false` when the user
+    /// has no such session.
+    fn prove_session(
+        &self,
+        id: SessionId,
+        user: UserId,
+        at: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
     /// Deletes a session with its content sessions and codes. Does nothing
     /// if it does not exist.
     fn delete_session(&self, id: SessionId) -> impl Future<Output = StoreResult<()>> + Send;

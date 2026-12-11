@@ -1759,3 +1759,70 @@ fn a_saml_provider_needs_an_https_hub_and_a_fixed_subject() {
         "{warnings:?}"
     );
 }
+
+/// The dashboard's fresh sign-in through SAML (D4a): the answer of the
+/// provider proves the session the sign-in again was started in, in place,
+/// and the browser goes on to the page it was sent from. Another person at
+/// the provider proves nothing.
+#[tokio::test]
+async fn a_sign_in_again_for_the_dashboard_proves_the_session_it_was_started_in() {
+    let hub = Hub::start(Subject::NameId).await;
+    let cookie = hub.sign_in().await;
+    let session = hub
+        .app
+        .store
+        .session_by_hash(&openseat_secrets::token_hash(&cookie))
+        .await
+        .unwrap()
+        .unwrap();
+    let user = hub.app.store.user_by_name("member").await.unwrap().unwrap();
+    let before = session.signed_in_at;
+    let go = "/auth/dashboard?challenge=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&state=bbbbbbbbbbbbbbbbbbbbbb";
+    let start = hub
+        .app
+        .auth
+        .begin_dashboard_reauthentication(&user, session.id, go, client(1))
+        .await
+        .unwrap();
+    assert!(forces_authn(&start.redirect));
+    let StartCookie::Saml { key, .. } = &start.cookie else {
+        panic!("not a SAML start");
+    };
+    let row = hub.app.store.saml_request(key).await.unwrap().unwrap();
+    assert!(
+        row.reauth_device
+            .as_deref()
+            .unwrap()
+            .starts_with("dashboard:")
+    );
+    let purpose = Purpose {
+        force: true,
+        fresh: false,
+        reauth: Some((
+            row.reauth_device.clone().unwrap(),
+            row.reauth_user.clone().unwrap(),
+        )),
+    };
+    // Another person at the provider proves nothing.
+    let waiting = hub.waiting_of(PROVIDER, purpose.clone()).await;
+    let answer = hub
+        .post(&hub_case("hub-other-subject"), &waiting, client(1))
+        .await;
+    assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.body);
+    let same = hub.app.store.session(session.id).await.unwrap().unwrap();
+    assert_eq!(same.signed_in_at, before);
+    // The same person, just now: the session is proved in place, and the
+    // browser is sent on. No session is made.
+    let waiting = hub.waiting_of(PROVIDER, purpose).await;
+    let answer = hub
+        .post(&hub_case("hub-second-assertion-id"), &waiting, client(1))
+        .await;
+    assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.body);
+    // (The waiting sign-in of this test's helper returns to `/`.)
+    assert_eq!(answer.location.as_deref(), Some("/"));
+    assert!(answer.session().is_none());
+    let proved = hub.app.store.session(session.id).await.unwrap().unwrap();
+    assert_eq!(proved.signed_in_at, Some(NOW - 10 * SECOND));
+    assert_eq!(proved.id, session.id);
+    assert_eq!(hub.events("dashboard.fresh_sign_in").await.len(), 1);
+}

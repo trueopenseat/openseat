@@ -471,6 +471,7 @@ cases! {
         conformance::host_accounts::identities_sharing_a_uid_or_a_name,
     concurrency_one_lease_two_holders => conformance::concurrency::one_lease_two_holders,
     concurrency_one_row_two_writers => conformance::concurrency::one_row_two_writers,
+    concurrency_two_administrators => conformance::concurrency::two_administrators_cannot_take_each_other_away,
     concurrency_a_retry_after_a_conflict_succeeds =>
         conformance::concurrency::a_retry_after_a_conflict_succeeds,
     concurrency_a_write_repeated_after_an_unknown_outcome =>
@@ -1668,6 +1669,7 @@ async fn every_write_method_sends_its_guard_first() {
 const WRITE_METHODS: &[&str] = &[
     "insert_user",
     "update_user",
+    "update_user_keeping_an_admin",
     "delete_user",
     "insert_group",
     "update_group",
@@ -1689,6 +1691,7 @@ const WRITE_METHODS: &[&str] = &[
     "delete_passed_login_attempts",
     "insert_session",
     "touch_session",
+    "prove_session",
     "delete_session",
     "delete_sessions_of_user",
     "delete_expired_sessions",
@@ -1904,6 +1907,9 @@ async fn call(store: &PgStore, method: &str) {
     match method {
         "insert_user" => store.insert_user(&user(&random_hex())).await.unwrap(),
         "update_user" => ignore(store.update_user(&owner).await.unwrap()),
+        "update_user_keeping_an_admin" => {
+            ignore(store.update_user_keeping_an_admin(&owner).await.unwrap())
+        }
         "delete_user" => store.delete_user(owner.id, 1).await.unwrap(),
         "insert_group" => store.insert_group(&group(&random_hex())).await.unwrap(),
         "update_group" => ignore(store.update_group(&g).await.unwrap()),
@@ -1960,6 +1966,7 @@ async fn call(store: &PgStore, method: &str) {
             .await
             .unwrap(),
         "touch_session" => store.touch_session(s.id, NOW + 1, NOW + 2).await.unwrap(),
+        "prove_session" => ignore(store.prove_session(s.id, s.user_id, NOW).await.unwrap()),
         "delete_session" => store.delete_session(s.id).await.unwrap(),
         "delete_sessions_of_user" => {
             ignore(store.delete_sessions_of_user(owner.id, None).await.unwrap())
