@@ -2481,7 +2481,14 @@ impl<S: Store + 'static> Deployer<S> {
                 matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
                     && run.node_id != me.0
             }) {
-                if let Ok(Some(_)) = inner.store.version(run.version_id).await {
+                // Only the holder of the space takes it: another node
+                // that finds the version in the database does not (a
+                // rollback's target always is there).
+                let holder_here = matches!(
+                    inner.store.holder_of(run.space_id).await,
+                    Ok(Some(holder)) if holder.as_str() == me.0.as_str()
+                );
+                if holder_here && let Ok(Some(_)) = inner.store.version(run.version_id).await {
                     stored.insert(run.id);
                 }
             }
@@ -4790,12 +4797,14 @@ impl<S: Store + 'static> Deployer<S> {
                     }
                     // Another member that holds the space carries the
                     // run: its end is in the row (C102).
-                    if held_elsewhere
-                        && matches!(
-                            inner.store.run(run.id).await,
-                            Ok(Some(row)) if !matches!(row.state, RunState::Queued | RunState::Running)
-                        )
-                    {
+                    // The row is read whoever may take the run: one that
+                    // another member took is not ours to wait for on a
+                    // local channel.
+                    if matches!(
+                        inner.store.run(run.id).await,
+                        Ok(Some(row)) if row.node_id != me
+                            && !matches!(row.state, RunState::Queued | RunState::Running)
+                    ) {
                         break;
                     }
                 }

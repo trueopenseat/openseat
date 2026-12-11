@@ -34,7 +34,8 @@ pub(crate) fn own_nodes(settings: &str) -> StoreResult<Option<Nodes>> {
 /// no member has an instance.
 pub(crate) fn named_holder(held: &[Held]) -> Option<String> {
     let mut per_owner: BTreeMap<&str, i64> = BTreeMap::new();
-    for entry in held {
+    // A draining member is never named (C157).
+    for entry in held.iter().filter(|entry| !entry.draining) {
         *per_owner.entry(entry.owner.as_str()).or_default() += entry.count;
     }
     // The map is in the order of ids, and only a greater count replaces
@@ -52,7 +53,6 @@ pub(crate) fn named_holder(held: &[Held]) -> Option<String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HolderWrite {
     Set(String),
-    Clear,
 }
 
 /// The space's row of `space_placement`, as far as the rules read it.
@@ -123,6 +123,15 @@ impl Facts {
             .sum()
     }
 
+    /// Whether the member that asks may be named holder: a draining one
+    /// may hold places but is never named (C157).
+    pub(crate) fn may_be_named(&self) -> bool {
+        matches!(
+            self.standing,
+            Some(MemberState::Joining | MemberState::Active)
+        )
+    }
+
     /// Whether the member that asks may hold places.
     pub(crate) fn may_hold(&self) -> bool {
         matches!(
@@ -173,14 +182,20 @@ pub(crate) fn claim(facts: &Facts, claim: &PlaceClaim) -> Verdict<Claimed> {
     // holder; where members already have instances, as when the setting
     // came with the installation's default, the one with the most is
     // named, and the claimant is refused when it is not that one. A
-    // claim of a space that is not kept on one member, whose number is
-    // the row's, frees it.
+    // claim of a space that is not asked to be kept on one member leaves
+    // the holder as it is: the space's own settings, a succession or
+    // freeing change it, and no node's defaults (C157).
     let mut holder_write = None;
     if claim.limits.one {
         let me = claim.node.as_str();
         let holder = match &facts.holder {
             Some(holder) => holder.clone(),
-            None => named_holder(&facts.held).unwrap_or_else(|| me.to_owned()),
+            None => match named_holder(&facts.held) {
+                Some(named) => named,
+                None if facts.may_be_named() => me.to_owned(),
+                // A draining member does not become the holder.
+                None => return answered(Claimed::Full),
+            },
         };
         if facts.holder.is_none() {
             holder_write = Some(HolderWrite::Set(holder.clone()));
@@ -192,14 +207,10 @@ pub(crate) fn claim(facts: &Facts, claim: &PlaceClaim) -> Verdict<Claimed> {
                 holder: holder_write,
             };
         }
-    } else if facts.holder.is_some() {
-        holder_write = Some(HolderWrite::Clear);
     }
     // The first claim writes the holder only when it is granted.
     let answered = |answer: Claimed| Verdict {
-        holder: holder_write
-            .clone()
-            .filter(|write| answer == Claimed::Yes || *write == HolderWrite::Clear),
+        holder: holder_write.clone().filter(|_| answer == Claimed::Yes),
         answer,
         minimum,
     };
@@ -483,5 +494,32 @@ mod tests {
         // The minimum is written by a call whose number is the row's.
         assert_eq!(shrink(&one, "a", "v", 1, 1).minimum, Some(1));
         assert_eq!(shrink(&old, "a", "v", 1, 1).minimum, None);
+    }
+
+    /// [C157] A claim that does not ask for one node writes no holder,
+    /// whoever claims; a draining member is not named.
+    #[test]
+    fn a_claim_that_does_not_ask_for_one_node_clears_nothing_and_a_draining_member_is_not_named() {
+        let mut held_by_a = facts(3, vec![held("a", 3, 1, false)]);
+        held_by_a.holder = Some("a".to_owned());
+        for node in ["a", "b"] {
+            let mut claimed = asked(3, 4, 0, ClaimReason::Demand);
+            claimed.node = NodeId(node.to_owned());
+            let verdict = claim(&held_by_a, &claimed);
+            assert_eq!(verdict.answer, Claimed::Yes);
+            assert_eq!(verdict.holder, None);
+        }
+        assert_eq!(
+            named_holder(&[held("a", 0, 5, true), held("b", 0, 1, false)]),
+            Some("b".to_owned())
+        );
+        assert_eq!(named_holder(&[held("a", 0, 5, true)]), None);
+        // A draining member that would be the first holder is refused.
+        let mut draining = facts(3, Vec::new());
+        draining.standing = Some(MemberState::Draining);
+        let mut one = asked(3, 4, 0, ClaimReason::Demand);
+        one.limits.one = true;
+        let verdict = claim(&draining, &one);
+        assert_eq!((verdict.answer, verdict.holder), (Claimed::Full, None));
     }
 }

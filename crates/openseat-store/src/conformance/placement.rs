@@ -1781,8 +1781,8 @@ fn asked_one(node: &Member, space: SpaceId, version: VersionId, one: bool) -> Pl
 
 /// [C75] The first claim of a space kept on one member writes the holder
 /// and the same member claims on; `hold_space` and `free_space` are the
-/// calls for the rest, and a claim of a space that is not so kept frees
-/// it.
+/// calls for the rest, and a claim of a space that is not asked to be so
+/// kept leaves the holder as it is (C157).
 pub async fn the_first_claim_writes_the_holder<S: Store>(store: &S) {
     let alpha = first(store, "alpha").await;
     let site = a_space(store, "site").await;
@@ -1829,8 +1829,8 @@ pub async fn the_first_claim_writes_the_holder<S: Store>(store: &S) {
         Some(alpha.id.clone())
     );
     assert_eq!(store.holder_of(site).await.unwrap(), Some(alpha.id.clone()));
-    // A claim of a space that is no longer kept on one member, at the
-    // present number, frees it.
+    // A claim that does not ask for one node, at the present number,
+    // does not free it (C157).
     assert_eq!(
         store
             .claim_place(&asked_one(&alpha, site, one, false))
@@ -1838,7 +1838,8 @@ pub async fn the_first_claim_writes_the_holder<S: Store>(store: &S) {
             .unwrap(),
         Claimed::Yes
     );
-    assert_eq!(store.holder_of(site).await.unwrap(), None);
+    assert_eq!(store.holder_of(site).await.unwrap(), Some(alpha.id.clone()));
+    assert!(store.free_space(site, &alpha.id).await.unwrap());
     // A space that does not exist, and a member that is not one, have
     // no holder to make.
     assert_eq!(
@@ -2099,4 +2100,92 @@ pub async fn the_confirmation_is_recorded_once<S: Store>(store: &S) {
     assert!(store.confirm_several_nodes(UserId::new()).await.unwrap());
     assert!(store.confirmation().await.unwrap().is_some());
     assert!(!store.confirm_several_nodes(UserId::new()).await.unwrap());
+}
+
+/// [C157] A claim that does not ask for one node, by the holder or by
+/// another member, never clears the holder; a draining member is never
+/// named holder, by a claim or by `hold_space`.
+pub async fn a_claim_that_does_not_ask_for_one_node_keeps_the_holder_and_a_draining_member_is_not_named<
+    S: Store,
+>(
+    store: &S,
+) {
+    let alpha = first(store, "alpha").await;
+    let beta = further(store, "beta", &alpha).await;
+    let site = a_space(store, "site").await;
+    let version = VersionId::new();
+    assert_eq!(
+        store
+            .claim_place(&asked_one(&alpha, site, version, true))
+            .await
+            .unwrap(),
+        Claimed::Yes
+    );
+    for member in [&beta, &alpha, &beta] {
+        assert_eq!(
+            store
+                .claim_place(&asked_one(member, site, version, false))
+                .await
+                .unwrap(),
+            Claimed::Yes
+        );
+        assert_eq!(
+            store.holder_of(site).await.unwrap(),
+            Some(alpha.id.clone()),
+            "a claim that does not ask for one node clears nothing"
+        );
+    }
+    // Only freeing clears it.
+    assert!(store.free_space(site, &alpha.id).await.unwrap());
+    assert_eq!(store.holder_of(site).await.unwrap(), None);
+
+    // A draining member is not named: not by its own claim, not by
+    // `hold_space`, and not by the instances it has.
+    let gamma = further(store, "gamma", &alpha).await;
+    let quiet = a_space(store, "quiet").await;
+    assert!(store.drain_member(&gamma.id, None).await.unwrap());
+    assert_eq!(
+        store
+            .claim_place(&asked_one(&gamma, quiet, version, true))
+            .await
+            .unwrap(),
+        Claimed::Full
+    );
+    assert_eq!(store.hold_space(quiet, &gamma.id).await.unwrap(), None);
+    assert_eq!(store.holder_of(quiet).await.unwrap(), None);
+    assert_eq!(
+        store.hold_space(quiet, &beta.id).await.unwrap(),
+        Some(beta.id.clone())
+    );
+}
+
+/// [C157] The confirmation of a second node counts every member that
+/// still runs instances, a draining one too.
+pub async fn the_confirmation_counts_a_draining_member_that_runs_instances<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let site = a_space(store, "site").await;
+    let version = VersionId::new();
+    assert_eq!(
+        store
+            .claim_place(&asked_one(&alpha, site, version, false))
+            .await
+            .unwrap(),
+        Claimed::Yes
+    );
+    assert!(store.drain_member(&alpha.id, None).await.unwrap());
+    let beta = joined(store, "beta").await;
+    assert_eq!(
+        store.activate_member(&beta.id).await.unwrap(),
+        MemberActivated::Unconfirmed,
+        "the draining member still runs an instance"
+    );
+    store
+        .release_place(&alpha.id, site, version, 0, None)
+        .await
+        .unwrap();
+    assert_ne!(
+        store.activate_member(&beta.id).await.unwrap(),
+        MemberActivated::Unconfirmed,
+        "nothing runs on the draining member any more"
+    );
 }

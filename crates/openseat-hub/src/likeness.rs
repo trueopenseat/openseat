@@ -66,6 +66,14 @@ pub fn fingerprints(
         "cluster.balancer_cookie",
         json(&config.cluster.balancer_cookie),
     );
+    // Whether a space is limited to one node is decided alike on every
+    // node (C157): the installation's default, and the `nodes` that the
+    // operator's content types give.
+    put(
+        "defaults.capacity.nodes",
+        json(&config.defaults.capacity.nodes),
+    );
+    put("content_types.nodes", content_type_nodes(config));
     // The kind of the shared file system, and for NFS its major version.
     let (kind, major) = match mount {
         Some(mount) => (mount_kind_text(mount.kind.clone()), mount.nfs_major),
@@ -106,6 +114,55 @@ pub fn fingerprints(
         rest_of_configuration(config),
     );
     found
+}
+
+/// What the operator's content type files say of `nodes`: for each file
+/// that sets it, the file's name and the values it sets. The definitions
+/// are not evaluated here (the Hub's own process is never the first to
+/// evaluate a text); a file is read for the places where `nodes` is
+/// assigned a text, and a file that does not mention it counts for
+/// nothing. A directory that cannot be read holds none.
+fn content_type_nodes(config: &HubConfig) -> String {
+    let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if let Ok(files) = crate::content_dir::read(&config.content_types.dir) {
+        for file in files {
+            if let Ok(text) = &file.text {
+                let values = nodes_assigned(text);
+                if !values.is_empty() {
+                    found.insert(file.file_name, values);
+                }
+            }
+        }
+    }
+    json(&found)
+}
+
+/// The texts that `nodes = "..."` assigns in a definition, in order.
+fn nodes_assigned(text: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("");
+        let mut rest = line;
+        while let Some(at) = rest.find("nodes") {
+            let before = rest[..at].chars().next_back();
+            let after = &rest[at + "nodes".len()..];
+            rest = after;
+            if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            let Some(after) = after.trim_start().strip_prefix('=') else {
+                continue;
+            };
+            let after = after.trim_start();
+            let Some(quote) = after.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+                continue;
+            };
+            if let Some(end) = after[1..].find(quote) {
+                values.push(after[1..1 + end].to_owned());
+            }
+        }
+    }
+    values
 }
 
 /// The items in which `own` differs from `cluster`, enforced first, each
@@ -563,6 +620,22 @@ mod tests {
         assert_eq!(
             one, two,
             "the range is the backend's alone, and a process backend has none"
+        );
+    }
+
+    /// [C157] What a definition sets as `nodes` is read from its text;
+    /// a word that only ends in it, a comment and a value that is no text
+    /// are not.
+    #[test]
+    fn the_nodes_a_definition_sets_are_read_from_its_text() {
+        assert_eq!(
+            nodes_assigned("defaults = capacity(nodes = \"one\")\nx = other_nodes = \"any\""),
+            vec!["one".to_owned()]
+        );
+        assert!(nodes_assigned("# nodes = \"one\"\nnodes = 3\n").is_empty());
+        assert_eq!(
+            nodes_assigned("capacity(nodes='any', slots = 1)"),
+            vec!["any".to_owned()]
         );
     }
 }

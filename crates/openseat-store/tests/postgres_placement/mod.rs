@@ -414,13 +414,16 @@ async fn a_claim_and_the_member_s_succession_meet_no_deadlock() {
         .open_patient_as("b5210000000000000000000000000004")
         .await;
     let mut watcher = case.admin().await;
-    for claim_first in [true, false] {
-        let name = format!("node-{claim_first}");
+    // A space the member holds is moved to the successor as well
+    // (`MOVE_HELD`), and its row is locked in the claim's order.
+    for (claim_first, holds) in [(true, false), (false, false), (true, true), (false, true)] {
+        let name = format!("node-{claim_first}-{holds}");
         let member = joined(&store, &name).await;
         let handle = store.as_member(&member.id);
         let space = a_space(&store).await;
         let version = VersionId::new();
-        let claim = asked(&member.id, space, version, 4);
+        let mut claim = asked(&member.id, space, version, 4);
+        claim.limits.one = holds;
         assert_eq!(handle.claim_place(&claim).await.unwrap(), Claimed::Yes);
         let successor = new_member(&name);
         let succeeding = JoinRule {
@@ -457,10 +460,21 @@ async fn a_claim_and_the_member_s_succession_meet_no_deadlock() {
         let entries = other.entries_of(space).await.unwrap();
         assert_eq!(entries.len(), 1, "{entries:?}");
         assert_eq!(entries[0].owner, successor.id, "{entries:?}");
+        assert_eq!(
+            other.holder_of(space).await.unwrap(),
+            holds.then(|| successor.id.clone()),
+            "the held space goes to the successor"
+        );
         if claim_first {
             // The claim was the member's while it stood, and moved.
             assert_eq!(claimed.unwrap(), Claimed::Yes);
             assert_eq!(entries[0].count, 2);
+        } else if holds {
+            // The claim waited for the row of the space the member held,
+            // which the succession had locked first; the member was
+            // replaced when it came to look at the row.
+            assert_eq!(claimed.unwrap(), Claimed::Full);
+            assert_eq!(entries[0].count, 1);
         } else {
             unavailable(claimed);
             assert_eq!(entries[0].count, 1);

@@ -205,6 +205,43 @@ async fn a_node_that_differs_in_what_must_be_equal_stays_joining_and_a_shown_dif
             .contains("`cluster.balancer_cookie`")
     );
 
+    // Whether a space is limited to one node is decided alike (C157):
+    // the installation's default is refused when it differs ...
+    let member = join(
+        &at.open(0).await.unwrap(),
+        &config(dir.path(), "keys", "[defaults.capacity]\nnodes = \"one\"\n"),
+        dir.path(),
+        "default-one",
+        "ubuntu 24.04 x86_64",
+    )
+    .await;
+    assert!(
+        refusal_of(&member)
+            .await
+            .contains("`defaults.capacity.nodes`")
+    );
+    // ... and so is the `nodes` of an operator's content type.
+    let types = dir.path().join("types");
+    std::fs::create_dir(&types).unwrap();
+    std::fs::write(
+        types.join("alone.star"),
+        "def plan(ctx):\n    return service_plan(defaults = capacity(nodes = \"one\"))\n",
+    )
+    .unwrap();
+    let member = join(
+        &at.open(0).await.unwrap(),
+        &config(
+            dir.path(),
+            "keys",
+            &format!("[content_types]\ndir = \"{}\"\n", types.display()),
+        ),
+        dir.path(),
+        "type-one",
+        "ubuntu 24.04 x86_64",
+    )
+    .await;
+    assert!(refusal_of(&member).await.contains("`content_types.nodes`"));
+
     // The data directory's path: another path is refused.
     let mut moved = first_config.clone();
     moved.server.data_dir = dir.path().join("elsewhere");

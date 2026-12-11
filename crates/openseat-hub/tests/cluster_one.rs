@@ -27,8 +27,11 @@ const SPACE: &str = "single";
 const BALANCER_COOKIE: &str = "SERVERID";
 
 /// A node silent for 25 s may be declared gone.
-const CLUSTER: &str =
-    "\n[cluster]\nnode_timeout = \"25s\"\nrun_grace = \"2m\"\nbalancer_cookie = \"SERVERID\"\n";
+fn cluster_section(cookie: &str) -> String {
+    format!(
+        "\n[cluster]\nnode_timeout = \"25s\"\nrun_grace = \"2m\"\nbalancer_cookie = \"{cookie}\"\n"
+    )
+}
 
 /// The document type of the tests of published outputs: its run writes a
 /// page with a script of the bundle.
@@ -93,6 +96,12 @@ Server(sys.argv[1], Handler).serve_forever()
 /// directory of content types; none is started. `None` where the test
 /// cannot run.
 fn cluster_of(test: &str, nodes: usize) -> Option<(Cluster, tempfile::TempDir)> {
+    cluster_with(test, nodes, false)
+}
+
+/// [`cluster_of`], with the harness's balancer in front of the nodes
+/// when `balancer`; the nodes then name the balancer's own cookie.
+fn cluster_with(test: &str, nodes: usize, balancer: bool) -> Option<(Cluster, tempfile::TempDir)> {
     if !cfg!(feature = "cluster-preview") {
         eprintln!("skipped: {test}: this build admits one member (C90)");
         return None;
@@ -116,6 +125,7 @@ fn cluster_of(test: &str, nodes: usize) -> Option<(Cluster, tempfile::TempDir)> 
     };
     let cluster = Cluster::start(ClusterOptions {
         nodes,
+        balancer,
         start: StartNodes::None,
         node_options: (0..nodes)
             .map(|index| (index, own))
@@ -135,7 +145,12 @@ fn cluster_of(test: &str, nodes: usize) -> Option<(Cluster, tempfile::TempDir)> 
         std::fs::write(
             node.config_path(),
             format!(
-                "{config}{CLUSTER}\n[content_types]\ndir = \"{}\"\n",
+                "{config}{}\n[content_types]\ndir = \"{}\"\n",
+                cluster_section(if balancer {
+                    cluster::balancer::COOKIE
+                } else {
+                    BALANCER_COOKIE
+                }),
                 types.path().display()
             ),
         )
@@ -162,24 +177,35 @@ fn eventually(what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
     }
 }
 
-fn project(cluster: &Cluster) -> PathBuf {
-    cluster.dir().join("projects").join(SPACE)
+fn project_of(cluster: &Cluster, name: &str) -> PathBuf {
+    cluster.dir().join("projects").join(name)
 }
 
 /// The service, deployed through the first node, with `capacity.nodes`
 /// as given.
 fn deploy(cluster: &Cluster, min: u32, max: u32, nodes: &str) {
-    let dir = project(cluster);
+    deploy_as(cluster, SPACE, min, max, nodes);
+}
+
+/// [`deploy`] of the space `name`.
+fn deploy_as(cluster: &Cluster, name: &str, min: u32, max: u32, nodes: &str) {
+    let dir = project_of(cluster, name);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("serve.py"), SERVER).unwrap();
     std::fs::write(dir.join("version.txt"), "one").unwrap();
     std::fs::write(dir.join("pyproject.toml"), PYPROJECT).unwrap();
     std::fs::write(dir.join("uv.lock"), LOCK).unwrap();
+    // An empty `nodes` leaves the setting out.
+    let nodes = if nodes.is_empty() {
+        String::new()
+    } else {
+        format!("nodes = \"{nodes}\"\n")
+    };
     std::fs::write(
         dir.join("openseat.toml"),
         format!(
-            "schema_version = 1\n[space]\nname = \"{SPACE}\"\ntype = \"plainsocket\"\n\n\
-             [capacity]\nmin_instances = {min}\nmax_instances = {max}\nnodes = \"{nodes}\"\n"
+            "schema_version = 1\n[space]\nname = \"{name}\"\ntype = \"plainsocket\"\n\n\
+             [capacity]\nmin_instances = {min}\nmax_instances = {max}\n{nodes}"
         ),
     )
     .unwrap();
@@ -413,6 +439,40 @@ fn a_deployment_sent_to_a_node_that_is_not_the_holder_is_run_by_the_holder() {
         assert_eq!(row["runner"], row["holder"], "{rows_now:?}");
         assert_eq!(row["state"], "succeeded", "{rows_now:?}");
     }
+
+    // A rollback through the same node, to the first version, whose
+    // output is no longer there: the run that renders it is queued with
+    // the version stored (a rollback's target always is), and still only
+    // the holder takes it; the node that asked ends its wait by the row.
+    let ids = cluster.database().sql(
+        "SELECT r.id AS run, s.id AS space FROM runs r JOIN spaces s ON s.id = r.space_id \
+         WHERE s.name = 'doc' AND r.trigger = 'deploy' ORDER BY r.id",
+    );
+    let (run, space) = (
+        ids[0]["run"].as_str().unwrap().to_owned(),
+        ids[0]["space"].as_str().unwrap().to_owned(),
+    );
+    let output = cluster.data_dir().join("outputs").join(&space).join(&run);
+    assert!(output.is_dir(), "the first output is kept: {output:?}");
+    let status = std::process::Command::new("chmod")
+        .arg("-R")
+        .arg("u+w")
+        .arg(&output)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::remove_dir_all(&output).unwrap();
+    let back = cluster.cli("admin2", Some(&dir), &["rollback", "1"], None);
+    assert_eq!(back.code, 0, "{}", back.all());
+    let rolled = cluster.database().sql(
+        "SELECT r.node_id AS runner, p.holder AS holder, r.state AS state \
+         FROM runs r JOIN spaces s ON s.id = r.space_id \
+         JOIN space_placement p ON p.space_id = s.id \
+         WHERE s.name = 'doc' AND r.trigger = 'rollback'",
+    );
+    assert_eq!(rolled.len(), 1, "{rolled:?}");
+    assert_eq!(rolled[0]["runner"], rolled[0]["holder"], "{rolled:?}");
+    assert_eq!(rolled[0]["state"], "succeeded", "{rolled:?}");
 }
 
 /// [C98, C112(7)] The second node of an installation stays `joining` until
@@ -450,11 +510,32 @@ fn a_second_node_waits_for_the_confirmation_and_a_third_is_not_asked_again() {
                 || cluster.node(1).log().contains("confirm")
         },
     );
+    // A space that has data and sets no `capacity.nodes`: the list names
+    // it.
+    deploy_as(&cluster, "legacy", 0, 1, "");
+    let id = cluster
+        .database()
+        .sql("SELECT id FROM spaces WHERE name = 'legacy'");
+    let data = cluster
+        .data_dir()
+        .join("spaces")
+        .join(id[0]["id"].as_str().unwrap())
+        .join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("keep.db"), "data\n").unwrap();
     // Without `--yes` nothing is changed.
     let listed = cluster.cli("admin", None, &["admin", "nodes", "confirm"], None);
     assert_eq!(listed.code, 0, "{}", listed.all());
     assert!(
-        listed.stdout.contains("Nothing was changed"),
+        listed
+            .stdout
+            .contains("These spaces have data and set no `capacity.nodes`."),
+        "{}",
+        listed.all()
+    );
+    assert!(listed.stdout.contains("legacy"), "{}", listed.all());
+    assert!(
+        listed.stdout.contains("Nothing was changed."),
         "{}",
         listed.all()
     );
@@ -478,8 +559,169 @@ fn a_second_node_waits_for_the_confirmation_and_a_third_is_not_asked_again() {
     );
     let again = cluster.cli("admin", None, &["admin", "nodes", "confirm"], None);
     assert!(
-        again.stdout.contains("Already confirmed"),
+        again.stdout.contains("nothing is asked again."),
         "{}",
         again.all()
     );
+    assert!(
+        again.stdout.contains("Already confirmed ("),
+        "{}",
+        again.all()
+    );
+}
+
+/// One request of a browser through the balancer: a page of `host`.
+fn page_through(
+    browser: &mut cluster::balancer::Browser,
+    token: &str,
+    path: &str,
+) -> common::Reply {
+    let bearer = format!("Bearer {token}");
+    browser.request(
+        "GET",
+        path,
+        &[
+            ("Authorization", bearer.as_str()),
+            (
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            ),
+        ],
+        None,
+    )
+}
+
+/// The address of the space `name` as a browser names it at the
+/// balancer.
+fn at_balancer(cluster: &Cluster, name: &str) -> String {
+    let own = cluster.node(0).space_host(name);
+    let (host, _) = own.rsplit_once(':').unwrap();
+    format!("{host}:{}", cluster.balancer().port())
+}
+
+/// [C75, C110, acceptance] Behind the harness's balancer, thirty browsers
+/// of a space on one node reach the holder by their second request and
+/// stay with it; their requests for a space on any node go on being
+/// answered; and a balancer that ignores its cookie gets the answer
+/// `503` at the second arrival at a node that does not hold the space,
+/// never a third redirect.
+#[test]
+fn thirty_browsers_reach_the_holder_by_their_second_request_and_stay() {
+    let Some((cluster, _types)) = cluster_with("thirty_browsers_reach_the_holder", 3, true) else {
+        return;
+    };
+    let token = cluster.first_admin(0);
+    for index in 1..3 {
+        cluster.node(index).start();
+    }
+    deploy(&cluster, 1, 4, "one");
+    deploy_as(&cluster, "roam", 1, 4, "any");
+    eventually(
+        "the space to have a holder",
+        Duration::from_secs(90),
+        || holder(&cluster).is_some(),
+    );
+    let held = holder(&cluster).unwrap();
+    let held_index = cluster
+        .nodes()
+        .iter()
+        .position(|node| node.name() == held)
+        .unwrap();
+    eventually("the holder to answer", Duration::from_secs(90), || {
+        ask(cluster.node(held_index), &token, false, None).status == 200
+    });
+    let balancer = cluster.balancer();
+    balancer.wait_for("every node in", Duration::from_secs(30), |view| {
+        (0..3).all(|node| view.standing(node) == cluster::balancer::Standing::In)
+    });
+    let host = at_balancer(&cluster, SPACE);
+    let roam = at_balancer(&cluster, "roam");
+
+    // Visitors at all three nodes keep each node's knowledge of the
+    // holder fresh (a node believes a claim's answer for two seconds); a
+    // page that comes to a node that has not asked yet is answered with
+    // the page that says the space is starting, and the holder is
+    // known from the request after it.
+    let load = Load::start(&cluster, &token, 1);
+    let mut browsers: Vec<_> = (0..30).map(|_| balancer.browser_at(&host)).collect();
+    let mut roaming: Vec<_> = (0..30).map(|_| balancer.browser_at(&roam)).collect();
+    let mut sent_on = 0;
+    for (number, (browser, other)) in browsers.iter_mut().zip(roaming.iter_mut()).enumerate() {
+        // The first request may be at a node that does not hold the
+        // space: it is sent on, once, with the balancer's cookie.
+        let first = page_through(browser, &token, "/");
+        let second = if first.status == 307 {
+            sent_on += 1;
+            page_through(browser, &token, "/")
+        } else {
+            first
+        };
+        assert_eq!(second.status, 200, "browser {number}: {}", second.text());
+        assert_eq!(
+            balancer.node_of(browser),
+            Some(held_index),
+            "browser {number}"
+        );
+        // It stays: five more requests, each answered by the holder.
+        for _ in 0..5 {
+            let again = page_through(browser, &token, "/");
+            assert_eq!(again.status, 200, "browser {number}: {}", again.text());
+            assert_eq!(balancer.node_of(browser), Some(held_index));
+        }
+        // Its requests for the space on any node go on, at the node the
+        // cookie names, whatever it is.
+        // A node that has no instance of it yet starts one, and says so
+        // meanwhile.
+        let started = Instant::now();
+        while page_through(other, &token, "/").status != 200 {
+            assert!(
+                started.elapsed() < Duration::from_secs(90),
+                "browser {number} at roam: no answer"
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        for _ in 0..3 {
+            let there = page_through(other, &token, "/");
+            assert_eq!(
+                there.status,
+                200,
+                "browser {number} at roam: {}",
+                there.text()
+            );
+        }
+    }
+    assert!(
+        sent_on > 0,
+        "no browser began at a node that is not the holder"
+    );
+    assert_eq!(owners(&cluster), vec![held.clone()]);
+
+    // A balancer that ignores its cookie: a browser sent on is sent to
+    // the next node, and a second arrival at a node that is not the
+    // holder is answered `503`, not sent on again.
+    balancer.ignore_the_cookie(true);
+    let mut refused = 0;
+    for number in 0..12 {
+        let mut browser = balancer.browser_at(&host);
+        let mut statuses = Vec::new();
+        for _ in 0..4 {
+            statuses.push(page_through(&mut browser, &token, "/").status);
+        }
+        for pair in statuses.windows(2) {
+            assert!(
+                !(pair[0] == 307 && pair[1] == 307),
+                "browser {number} was sent on twice in a row: {statuses:?}"
+            );
+        }
+        let sent_on_by = statuses.iter().filter(|status| **status == 307).count();
+        let refused_by = statuses.iter().filter(|status| **status == 503).count();
+        // Every arrival at a node that is not the holder is either the
+        // first (sent on) or a later one (refused); the three nodes are
+        // asked in turn, so a browser is sent on at most once.
+        assert!(sent_on_by <= 1, "browser {number}: {statuses:?}");
+        refused += refused_by;
+    }
+    assert!(refused > 0, "no browser was refused at a second arrival");
+    balancer.ignore_the_cookie(false);
+    load.stop();
 }

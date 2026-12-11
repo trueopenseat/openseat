@@ -184,6 +184,12 @@ const LOCK_ENTRIES_OF_OWNER: &str = "SELECT space_id FROM placement_entries
     WHERE owner_kind = 'node' AND owner_id = $1
     ORDER BY space_id, version_id, wanted FOR UPDATE";
 
+/// The placement rows of the spaces `$1` holds, in the order of their ids:
+/// a claim takes its space's row before its entry, so a succession takes
+/// the rows of the spaces it moves first (C157).
+const LOCK_HELD_OF_NODE: &str = "SELECT space_id FROM space_placement
+    WHERE holder = $1 ORDER BY space_id FOR UPDATE";
+
 /// As [`LOCK_ENTRIES_OF_OWNER`], the rows of its users' own instances.
 const LOCK_BOUND_OF_NODE: &str = "SELECT space_id FROM bound_instances
     WHERE node_id = $1 ORDER BY space_id, user_id FOR UPDATE";
@@ -367,9 +373,6 @@ async fn write_holder(tx: &mut Tx<'_>, space: &str, write: &HolderWrite) -> TxRe
             tx.execute(sql(SET_HOLDER).bind(space).bind(node.as_str()))
                 .await?;
         }
-        HolderWrite::Clear => {
-            tx.execute(sql(CLEAR_HOLDER).bind(space)).await?;
-        }
     }
     Ok(())
 }
@@ -387,7 +390,11 @@ pub(crate) async fn hold_in(tx: &mut Tx<'_>, space: &str, node: &str) -> TxResul
     if let Some(holder) = facts.holder {
         return Ok(Some(holder));
     }
-    let holder = rules::named_holder(&facts.held).unwrap_or_else(|| node.to_owned());
+    let holder = match rules::named_holder(&facts.held) {
+        Some(named) => named,
+        None if facts.may_be_named() => node.to_owned(),
+        None => return Ok(None),
+    };
     write_holder(tx, space, &HolderWrite::Set(holder.clone())).await?;
     tx.execute(sql(BUMP).bind(space)).await?;
     Ok(Some(holder))
@@ -396,6 +403,7 @@ pub(crate) async fn hold_in(tx: &mut Tx<'_>, space: &str, node: &str) -> TxResul
 /// Locks what the member `node` holds, before a succession takes the
 /// member's lock alone (C115(2)).
 pub(crate) async fn lock_of_member_in(tx: &mut Tx<'_>, node: &str) -> TxResult<()> {
+    tx.all(sql(LOCK_HELD_OF_NODE).bind(node), found).await?;
     tx.all(sql(LOCK_ENTRIES_OF_OWNER).bind(node), found).await?;
     tx.all(sql(LOCK_BOUND_OF_NODE).bind(node), found).await?;
     Ok(())

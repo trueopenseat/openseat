@@ -1486,9 +1486,11 @@ async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems:
 /// A space on one node cannot be sent to its holder by a path-addressed
 /// address: only the subdomain mode lets the Hub redirect a browser
 /// there (§5, piece 5.2c3). Says which spaces are such, in a mode that
-/// is not `subdomain`.
+/// is not `subdomain`. A space that sets none has the installation's
+/// default, `defaults.capacity.nodes` (C157).
 fn one_node_path_spaces(
     mode: openseat_types::api::meta::ContentMode,
+    default: openseat_types::settings::Nodes,
     spaces: &[(String, Option<openseat_types::settings::Nodes>)],
 ) -> Vec<String> {
     use openseat_types::settings::Nodes;
@@ -1497,7 +1499,7 @@ fn one_node_path_spaces(
     }
     let mut names: Vec<String> = spaces
         .iter()
-        .filter(|(_, nodes)| *nodes == Some(Nodes::One))
+        .filter(|(_, nodes)| nodes.unwrap_or(default) == Nodes::One)
         .map(|(name, _)| name.clone())
         .collect();
     names.sort();
@@ -1509,7 +1511,7 @@ fn check_one_node_spaces(
     config: &HubConfig,
     spaces: &[(String, Option<openseat_types::settings::Nodes>)],
 ) {
-    let names = one_node_path_spaces(config.content.mode, spaces);
+    let names = one_node_path_spaces(config.content.mode, config.defaults.capacity.nodes, spaces);
     if names.is_empty() {
         return;
     }
@@ -2644,6 +2646,7 @@ mod tests {
     fn spaces_on_one_node_are_named_only_where_content_is_addressed_by_path() {
         use openseat_types::api::meta::ContentMode;
         use openseat_types::settings::Nodes;
+        let any = Nodes::Any;
         let spaces = vec![
             ("b".to_owned(), Some(Nodes::One)),
             ("a".to_owned(), Some(Nodes::One)),
@@ -2651,15 +2654,21 @@ mod tests {
             ("d".to_owned(), None),
         ];
         assert_eq!(
-            one_node_path_spaces(ContentMode::Host, &spaces),
+            one_node_path_spaces(ContentMode::Host, any, &spaces),
             vec!["a", "b"]
         );
         assert_eq!(
-            one_node_path_spaces(ContentMode::SameOrigin, &spaces),
+            one_node_path_spaces(ContentMode::SameOrigin, any, &spaces),
             vec!["a", "b"]
         );
-        assert!(one_node_path_spaces(ContentMode::Subdomain, &spaces).is_empty());
-        assert!(one_node_path_spaces(ContentMode::Host, &spaces[2..]).is_empty());
+        assert!(one_node_path_spaces(ContentMode::Subdomain, any, &spaces).is_empty());
+        assert!(one_node_path_spaces(ContentMode::Host, any, &spaces[2..]).is_empty());
+        // With the installation's default `"one"` a space that sets
+        // none is on one node too (C157).
+        assert_eq!(
+            one_node_path_spaces(ContentMode::Host, Nodes::One, &spaces),
+            vec!["a", "b", "d"]
+        );
     }
 
     /// [5.2a2, C112] `check` fails a runtime directory on a disk, and

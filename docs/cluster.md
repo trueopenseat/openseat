@@ -821,9 +821,25 @@ The default is `"any"`, and with one node the setting does nothing.
     runs of the space.
 *   **Changing a space to `"one"`.** Where the space has instances on
     several nodes, the holder becomes the node with the most instances, the
-    lowest node id when they are equal. The instances of the others end
-    within the poll of the nodes (a few seconds, two minutes at most) and are
-    not started again. A change back to `"any"` frees the holder.
+    lowest node id when they are equal; a member that is draining is never
+    named. The instances of the others end within the poll of the nodes (a
+    few seconds, two minutes at most) and are not started again. A change
+    of the space itself back to `"any"`, a succession, and freeing the
+    space clear or move the holder. A claim of a node that does not ask for
+    one node never clears it.
+*   **Alike on every node.** Whether a space is limited to one node is
+    decided the same way everywhere: `defaults.capacity.nodes` and the
+    `nodes` that the operator's content types give are compared when a node
+    joins, and a node whose values differ stays `joining` with
+    `node.mismatch`. The content types are compared by what their files
+    set as `nodes` (the files are not evaluated at the join), so set a type's
+    `nodes` in the same way on every node. An installation that sets these
+    defaults sets them on every node before it joins another.
+*   **A holder that is gone.** The holder of a space that is gone (declared
+    gone, or ended) is not cleared yet: the space stays on that name until
+    the departure work of pieces 5.2d3 and 5.2e1 clears it. Until then an
+    administrator who sees a gone holder frees the space by a change of its
+    `capacity.nodes` to `"any"` and back.
 *   **A succession.** When a member is replaced by a start of the same name,
     the spaces it held pass to the successor.
 *   **A deployment** is made by the node that receives it, and its run (the
@@ -843,16 +859,19 @@ The default is `"any"`, and with one node the setting does nothing.
     `node.space_elsewhere` and the holder's name in the header
     `X-Openseat-Held-By`.
 *   **A balancer that does not read the cookie.** The redirect sets a second
-    cookie, `openseat_elsewhere`, for ten seconds on the Hub's own host. A
-    browser that arrives again with it gets `503`, not another redirect, so
-    that the redirects do not loop.
+    cookie, `openseat_elsewhere`, for ten seconds. It is a cookie of the
+    host of the space that was asked for (it has no `Domain`), so a
+    browser sends it back to that space's address only, and the cookies of
+    other spaces are not touched. A browser that arrives again with it gets
+    `503`, not another redirect, so that the redirects do not loop.
 *   **The application's own cookie of that name.** A `Set-Cookie` of the
     application that names the balancer cookie is removed from its
     response in both content modes: an application cannot move its
     viewers between nodes.
 
 `openseat-hub check` warns of such a space when content is addressed by
-path (`host` or `same-origin`) and more than one node is a member.
+path (`host` or `same-origin`) and more than one node is a member; a space
+that sets nothing counts as one when `defaults.capacity.nodes` is `"one"`.
 
 **What is not proven.** The redirect is tested with a stand-in balancer
 that reads the cookie. A real HAProxy or nginx is first proven in piece
@@ -871,7 +890,8 @@ confirms once for the installation:
 
 `openseat admin nodes` shows the state. The confirmation is recorded in
 the database (`GET` and `POST /api/v1/admin/nodes/confirmation`) and is
-asked once; a third node is not asked. Set `capacity.nodes` on the spaces it
+asked once; a third node is not asked. Every member that still runs
+instances counts as another node here, a draining one too. Set `capacity.nodes` on the spaces it
 names first, or confirm knowing that they will run on every node.
 
 ## `[cluster]`

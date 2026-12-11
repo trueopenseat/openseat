@@ -210,6 +210,16 @@ See the status and the known limitations in the [README](./README.md).
   table, `spare_slots` counts a starting instance, the published value is
   read part by part, and the instance count of `admin nodes` needs a fresh
   heartbeat.
+- The fix round of the review (C157): a run of a deployment or rollback
+  that another node queued is taken by the holder of the space only, and the
+  node that asked follows the run's row; whether a space is limited to one
+  node is decided alike on every node (`defaults.capacity.nodes` and the
+  `nodes` of the operator's content types are compared at joining); a claim
+  that does not ask for one node never clears a holder; a draining member is
+  never named holder and counts for the confirmation of a second node while
+  it runs instances; `check` counts `defaults.capacity.nodes = "one"`; a
+  succession locks the placement rows of the spaces it moves first. The
+  documents say that a gone holder is not cleared until 5.2d3/5.2e1.
 
 ### Dashboard D2b: the sessions page (order 034, DB-32)
 

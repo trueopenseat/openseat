@@ -617,6 +617,16 @@ where
         )
         .await;
         boxed(
+            placement::a_claim_that_does_not_ask_for_one_node_keeps_the_holder_and_a_draining_member_is_not_named,
+            &open().await,
+        )
+        .await;
+        boxed(
+            placement::the_confirmation_counts_a_draining_member_that_runs_instances,
+            &open().await,
+        )
+        .await;
+        boxed(
             placement::two_members_stamping_places_anew_stay_under_the_maximum,
             &open().await,
         )

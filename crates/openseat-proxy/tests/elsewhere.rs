@@ -136,6 +136,36 @@ async fn an_application_cannot_set_the_balancer_cookie() {
     assert!(sent.iter().any(|c| c.starts_with("SERVERIDX=kept")));
     assert!(sent.iter().any(|c| c.starts_with("other=kept")));
 
+    // The same in path mode, where an application's cookies are moved
+    // to its own path: the balancer's name is still not its to set.
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start(dir.path(), "a");
+    let slots = StubSlots::always(&upstream.socket);
+    let shared = serve(
+        slots,
+        ProxyConfig {
+            balancer_cookie: Some(COOKIE.to_owned()),
+            ..ProxyConfig::host_mode("apps.example-apps.com")
+        },
+        true,
+        dir,
+    )
+    .await;
+    let space = shared.resolver.add("sales");
+    shared.access.public.lock().unwrap().insert(space);
+    let reply = get("apps.example-apps.com", "/s/sales/balancer-cookies")
+        .send(shared.addr)
+        .await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let sent = reply.headers("set-cookie");
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(
+        sent.iter().any(|c| c.starts_with("SERVERIDX=kept")),
+        "{sent:?}"
+    );
+    assert!(sent.iter().any(|c| c.starts_with("other=kept")), "{sent:?}");
+    assert!(!sent.iter().any(|c| c.starts_with("SERVERID=")), "{sent:?}");
+
     // With no name configured, nothing is removed.
     let dir = tempfile::tempdir().unwrap();
     let upstream = Upstream::start(dir.path(), "a");

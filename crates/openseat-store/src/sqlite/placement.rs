@@ -409,9 +409,6 @@ async fn write_holder(
             )
             .await?;
         }
-        HolderWrite::Clear => {
-            execute(q(CLEAR_HOLDER).bind(space.to_owned()), &mut *conn).await?;
-        }
     }
     Ok(())
 }
@@ -432,7 +429,11 @@ pub(super) async fn hold_in(
     if let Some(holder) = facts.holder {
         return Ok(Some(holder));
     }
-    let holder = rules::named_holder(&facts.held).unwrap_or_else(|| node.to_owned());
+    let holder = match rules::named_holder(&facts.held) {
+        Some(named) => named,
+        None if facts.may_be_named() => node.to_owned(),
+        None => return Ok(None),
+    };
     write_holder(conn, space, &HolderWrite::Set(holder.clone())).await?;
     bump(conn, space).await?;
     Ok(Some(holder))
