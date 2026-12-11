@@ -64,16 +64,33 @@ pub async fn put(
     Query(query): Query<ScheduleQuery>,
     Json(body): Json<SetSchedule>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
-    refuse_variant(&query)?;
+    set(&app, &caller, &name, Some(&query), &body, None).await
+}
+
+/// Sets the schedule, as `PUT` does. `query` is the request's, if there was
+/// one (a review has none). `read` is the revision the space must still
+/// have, if the caller read it earlier (a review, DB-26 (2)); without one,
+/// the revision read here.
+pub async fn set(
+    app: &App,
+    caller: &Caller,
+    name: &str,
+    query: Option<&ScheduleQuery>,
+    body: &SetSchedule,
+    read: Option<i64>,
+) -> ApiResult<Response> {
+    let granted = space_for(app, &caller.p, name, Role::Collaborator, Needed::Deploy).await?;
+    if let Some(query) = query {
+        refuse_variant(query)?;
+    }
     super::spaces::refuse_without_type(&granted.space)?;
     let shown = app
         .deployer
         .set_schedule(
             granted.space.id,
             caller.user_id(),
-            &body,
-            Some(granted.space.revision),
+            body,
+            Some(read.unwrap_or(granted.space.revision)),
         )
         .await?;
     Ok(ok(&shown))
@@ -85,13 +102,26 @@ pub async fn delete(
     Path(name): Path<String>,
     Query(query): Query<ScheduleQuery>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
-    refuse_variant(&query)?;
+    clear(&app, &caller, &name, Some(&query), None).await
+}
+
+/// Clears the schedule, as `DELETE` does; `query` and `read` as for [`set`].
+pub async fn clear(
+    app: &App,
+    caller: &Caller,
+    name: &str,
+    query: Option<&ScheduleQuery>,
+    read: Option<i64>,
+) -> ApiResult<Response> {
+    let granted = space_for(app, &caller.p, name, Role::Collaborator, Needed::Deploy).await?;
+    if let Some(query) = query {
+        refuse_variant(query)?;
+    }
     app.deployer
         .clear_schedule(
             granted.space.id,
             caller.user_id(),
-            Some(granted.space.revision),
+            Some(read.unwrap_or(granted.space.revision)),
         )
         .await?;
     Ok(no_content())
