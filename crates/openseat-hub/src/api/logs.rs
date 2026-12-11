@@ -9,12 +9,12 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use openseat_exec::InstanceRef;
 use openseat_exec::logs::{instance_log, tail_start};
+use openseat_store::repo::SpaceRepo;
 use openseat_types::api::logs::{
     EventsQuery, HubEvent, HubEventsQuery, LogLine, LogLines, LogsQuery, SpaceEvent,
 };
 use openseat_types::api::tokens::Needed;
 use openseat_types::api::{LogStream, MAX_LIMIT, Page, Timestamp, page_limit};
-use openseat_store::repo::SpaceRepo;
 use openseat_types::event::Event;
 use openseat_types::id::{EventId, InstanceId, SpaceId, UserId};
 use openseat_types::shared::files;
@@ -268,9 +268,9 @@ pub async fn hub_events(
     for row in rows {
         let space = match row.space_id {
             Some(id) => {
-                if !spaces.contains_key(&id) {
+                if let std::collections::hash_map::Entry::Vacant(e) = spaces.entry(id) {
                     let name = app.store.space(id).await?.map(|s| s.name.to_string());
-                    spaces.insert(id, name);
+                    e.insert(name);
                 }
                 spaces.get(&id).cloned().flatten()
             }

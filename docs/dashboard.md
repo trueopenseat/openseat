@@ -148,6 +148,33 @@ below administrator, accept it for those minutes.
 Changing an email and deleting an account are not on these screens: they are
 made with `openseat admin users`.
 
+## The server's parts
+
+Beside **Users** and **Groups**, an administrator's **Administration** has
+these screens. Their reads need the same fresh sign-in.
+
+*   **Integrations.** The list (name, template, kind, scopes, state). **Register**
+    takes a template (GitHub, GitLab or a generic OAuth 2 provider, one form
+    each), a name, a display name, the client id and the client secret, and for
+    OAuth 2 the endpoints; **Change** takes a display name, scopes or a new
+    secret; **Delete** says what goes with it. Each makes a strong review. The
+    secret is typed on the dashboard once, sealed in the review, and shown
+    nowhere: not in the words, not on the Hub's page, not in a list. The
+    number of connections is not on the list, because the dashboard's token
+    reads integrations as an ordinary read.
+*   **Backends.** The list, and **Stop**, **Open** or **Close** for each, as a
+    strong review that says what the backend holds (spaces, instances). The
+    default backend cannot be closed: the Hub refuses it when the review is
+    prepared.
+*   **Nodes, Images, Content types, Status.** Read-only. Nodes are not changed
+    from the dashboard because the Hub has no route that confirms one.
+*   **Events.** The Hub's event log, oldest first, over a window (the last 24
+    hours by default) with a search over what is loaded, and **Load more**.
+
+**Not here.** Caches have no API and are left out. Rebuilding images and
+reloading, detecting and checking a content type stay with the command line
+(`openseat admin`).
+
 ## Owed
 
 *   **Reviews, for the other screens.** The screens of a space make a review

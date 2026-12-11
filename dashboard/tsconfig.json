@@ -30,6 +30,7 @@
     "src/source.ts",
     "src/mail.ts",
     "src/admin.ts",
+    "src/server.ts",
     "src/main.ts"
   ]
 }

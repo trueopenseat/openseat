@@ -4,7 +4,9 @@
 //! session (`docs/designs/dashboard.md` section 5, DB-5).
 
 use super::access::AccessRule;
+use super::backends::BackendState;
 use super::hub_socket::AttachedAs;
+use super::integrations::{CreateIntegration, UpdateIntegration};
 use super::{Method, Route, ServerRole, Timestamp};
 use crate::id::SpaceName;
 use crate::project::Visibility;
@@ -182,11 +184,31 @@ pub enum ReviewChange {
     /// A group deleted, with its memberships and the access rules that name
     /// it (`DELETE /groups/{name}`). Strong. The only change of its review.
     GroupDelete { name: String },
+    /// An integration registered (`POST /integrations`), as the route takes
+    /// it. The client secret is sealed when the review is prepared, never
+    /// shown, and opened to make the change. Strong. The only change of its
+    /// review, which names no space.
+    IntegrationCreate { integration: CreateIntegration },
+    /// An integration's display name, client secret or scopes changed
+    /// (`PATCH /integrations/{name}`). Strong. The only change of its
+    /// review.
+    IntegrationUpdate {
+        name: String,
+        update: UpdateIntegration,
+    },
+    /// An integration deleted, with its connections, the attachments to it
+    /// and the Git sources through it (`DELETE /integrations/{name}`).
+    /// Strong. The only change of its review.
+    IntegrationDelete { name: String },
+    /// A backend's state set (`POST /admin/backends/{name}/state`). Strong.
+    /// The only change of its review.
+    BackendState { name: String, state: BackendState },
 }
 
 impl ReviewChange {
-    /// Whether the change is to an account or a group of the Hub, which a
-    /// review of its own holds, and not to a space (D4a).
+    /// Whether the change is to an account, a group, an integration or a
+    /// backend of the Hub, which a review of its own holds, and not to a
+    /// space (D4a, D4b).
     pub fn is_administration(&self) -> bool {
         matches!(
             self,
@@ -198,6 +220,10 @@ impl ReviewChange {
                 | Self::GroupCreate { .. }
                 | Self::GroupMembers { .. }
                 | Self::GroupDelete { .. }
+                | Self::IntegrationCreate { .. }
+                | Self::IntegrationUpdate { .. }
+                | Self::IntegrationDelete { .. }
+                | Self::BackendState { .. }
         )
     }
 }
@@ -341,6 +367,25 @@ impl std::fmt::Debug for ReviewChange {
             Self::GroupDelete { name } => {
                 f.debug_struct("GroupDelete").field("name", name).finish()
             }
+            // The secrets are `Sensitive`, which print nothing of them.
+            Self::IntegrationCreate { integration } => f
+                .debug_struct("IntegrationCreate")
+                .field("integration", integration)
+                .finish(),
+            Self::IntegrationUpdate { name, update } => f
+                .debug_struct("IntegrationUpdate")
+                .field("name", name)
+                .field("update", update)
+                .finish(),
+            Self::IntegrationDelete { name } => f
+                .debug_struct("IntegrationDelete")
+                .field("name", name)
+                .finish(),
+            Self::BackendState { name, state } => f
+                .debug_struct("BackendState")
+                .field("name", name)
+                .field("state", state)
+                .finish(),
         }
     }
 }
@@ -392,6 +437,8 @@ pub enum ReviewState {
 pub enum ObjectKind {
     User,
     Group,
+    Integration,
+    Backend,
 }
 
 /// The account or group a review of administration is of, by kind and name.

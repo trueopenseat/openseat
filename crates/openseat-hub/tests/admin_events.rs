@@ -63,10 +63,19 @@ fn an_administrator_reads_the_events_of_every_space_and_the_hub_s_own() {
             made("t.last", 4_000, Some(id)),
         ],
     );
-    let reply = hub.api("GET", "/api/v1/events?since=1970-01-01T00:00:00Z", Some(&hub.admin), None);
+    let reply = hub.api(
+        "GET",
+        "/api/v1/events?since=1970-01-01T00:00:00Z",
+        Some(&hub.admin),
+        None,
+    );
     assert_eq!(reply.status, 200, "{}", reply.text());
     let all = items(&reply.json());
-    let ours: Vec<_> = all.iter().filter(|(k, _)| k.starts_with("t.")).cloned().collect();
+    let ours: Vec<_> = all
+        .iter()
+        .filter(|(k, _)| k.starts_with("t."))
+        .cloned()
+        .collect();
     assert_eq!(
         ours,
         [
@@ -103,18 +112,30 @@ fn the_filters_are_since_after_and_limit_and_a_page_says_where_the_next_begins()
     };
     let first = get("&limit=2");
     assert_eq!(
-        items(&first).iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        items(&first)
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect::<Vec<_>>(),
         ["t.a", "t.b"]
     );
     let next = first["next"].as_str().expect("more follow").to_owned();
     let second = get(&format!("&limit=2&after={next}"));
     assert_eq!(
-        items(&second).iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        items(&second)
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect::<Vec<_>>(),
         ["t.c", "t.d"]
     );
-    let third = get(&format!("&limit=2&after={}", second["next"].as_str().unwrap()));
+    let third = get(&format!(
+        "&limit=2&after={}",
+        second["next"].as_str().unwrap()
+    ));
     assert_eq!(
-        items(&third).iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        items(&third)
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect::<Vec<_>>(),
         ["t.e"]
     );
     assert!(third["next"].is_null());
@@ -126,7 +147,10 @@ fn the_filters_are_since_after_and_limit_and_a_page_says_where_the_next_begins()
         None,
     );
     assert_eq!(
-        items(&later.json()).iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        items(&later.json())
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect::<Vec<_>>(),
         ["t.d", "t.e"]
     );
 }
@@ -134,8 +158,19 @@ fn the_filters_are_since_after_and_limit_and_a_page_says_where_the_next_begins()
 #[test]
 fn the_log_cannot_be_followed_and_a_bad_filter_is_refused() {
     let hub = PlainHub::start("");
-    for query in ["follow=true", "after=not-an-id", "since=yesterday", "limit=x", "kind=a"] {
-        let reply = hub.api("GET", &format!("/api/v1/events?{query}"), Some(&hub.admin), None);
+    for query in [
+        "follow=true",
+        "after=not-an-id",
+        "since=yesterday",
+        "limit=x",
+        "kind=a",
+    ] {
+        let reply = hub.api(
+            "GET",
+            &format!("/api/v1/events?{query}"),
+            Some(&hub.admin),
+            None,
+        );
         assert_eq!(reply.status, 400, "{query}: {}", reply.text());
     }
 }

@@ -8,6 +8,31 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### Dashboard D4b: integrations, backends, the event log and the server's parts
+
+- The dashboard's **Administration** gains **Integrations**, **Backends**,
+  **Nodes**, **Images**, **Content types**, **Events** and **Status**. The
+  last-named four and the nodes are read-only.
+- New review kinds `integration_create`, `integration_update`,
+  `integration_delete` and `backend_state`, all strong, each the only change of
+  its review and naming no space. The Hub refuses when the review is prepared
+  what the route refuses (a bad template or scope, a name taken, nothing to
+  change, closing the default backend) and, at the agreement, refuses
+  `review.object_changed` for an integration or backend that is no longer the
+  one noted. A client secret is sealed in the review, never shown in words,
+  and emptied when the review ends. The create, update and delete routes and
+  these reviews share their checks.
+- New `GET /events`: the server-wide event log for administrators, with
+  `since`, `after` and `limit` (it cannot be followed). It is an
+  administrator's read in the dashboard token's table.
+- A user is now deleted in one step that keeps an administrator
+  (`UserRepo::delete_user_keeping_an_admin`, new `StoreError::LastAdministrator`),
+  as a role change already was: two administrators deleting each other can no
+  longer leave none. Conformance case on both stores.
+- Not on the dashboard: caches (the Hub has no API for them), a node's
+  confirmation (there is no route), rebuilds and a content type's reload,
+  detect and check. They stay with `openseat admin`.
+
 ### Dashboard D4a: administrators, the fresh sign-in, users and groups
 
 - The dashboard gains **Administration**, for administrators only, with

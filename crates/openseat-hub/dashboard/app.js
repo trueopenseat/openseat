@@ -1821,6 +1821,13 @@ async function adminReview(change, at, message) {
 const ADMIN_PARTS = [
     ["users", "Users"],
     ["groups", "Groups"],
+    ["integrations", "Integrations"],
+    ["backends", "Backends"],
+    ["nodes", "Nodes"],
+    ["images", "Images"],
+    ["types", "Content types"],
+    ["events", "Event log"],
+    ["status", "Server status"],
 ];
 function adminNav(current) {
     return h("nav", { "aria-label": "Parts of the administration" }, h("ul", { class: "tabs" }, ...ADMIN_PARTS.map(([key, label]) => h("li", null, h("a", { href: route("admin", key), "aria-current": key === current ? "page" : false }, label)))));
@@ -1832,12 +1839,35 @@ async function adminScreen(mine, part) {
         return;
     }
     const body = h("div", null);
-    mount(view, h("h1", null, "Administration"), adminNav(part === "groups" ? "groups" : "users"), body);
-    if (part === "groups") {
-        await groupsScreen(mine, body);
-    }
-    else {
-        await usersScreen(mine, body);
+    const known = ADMIN_PARTS.some(([key]) => key === part) ? part : "users";
+    mount(view, h("h1", null, "Administration"), adminNav(known), body);
+    switch (known) {
+        case "groups":
+            await groupsScreen(mine, body);
+            break;
+        case "integrations":
+            await integrationsScreen(mine, body);
+            break;
+        case "backends":
+            await backendsScreen(mine, body);
+            break;
+        case "nodes":
+            await nodesScreen(mine, body);
+            break;
+        case "images":
+            await imagesScreen(mine, body);
+            break;
+        case "types":
+            await typesScreen(mine, body);
+            break;
+        case "events":
+            await eventsScreen(mine, body);
+            break;
+        case "status":
+            await statusScreen(mine, body);
+            break;
+        default:
+            await usersScreen(mine, body);
     }
 }
 async function usersScreen(mine, body) {
@@ -1999,6 +2029,429 @@ function createGroupForm(at, message) {
             void adminReview({ kind: "group_create", name: name.value.trim(), members: namesOf(members) }, at, message);
         },
     })));
+}
+function scopesOf(input) {
+    return input.value
+        .split(/[\s,]+/)
+        .filter((part) => part !== "");
+}
+function valueOf(input) {
+    return input.value.trim();
+}
+function field(label, id, kind, value = "") {
+    const input = h("input", { type: kind, id, "aria-label": label, value });
+    return [h("div", { class: "field" }, h("label", null, label + " ", input)), input];
+}
+async function integrationsScreen(mine, body) {
+    const at = route("admin", "integrations");
+    const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
+    const message = h("p", { "aria-live": "polite" });
+    mount(body, h("h2", null, "Integrations"), h("p", null, "An integration is an OAuth client of another service that users connect their accounts to. Every change is a review on a page of the Hub; the client secret is sealed there and never shown."), holder, message, h("div", null, createIntegrationForm("GitHub", "github", [], at, message), createIntegrationForm("GitLab", "gitlab", ["base_url"], at, message), createIntegrationForm("another OAuth 2 service", "oauth2", ["authorize_url", "token_url", "userinfo_url", "revoke_url", "account_id_field", "account_name_field"], at, message)));
+    try {
+        const answer = await call("/api/v1/integrations");
+        if (stale(mine)) {
+            return;
+        }
+        const rows = itemsOf(answer);
+        mount(holder, rows.length === 0 ? h("p", null, "There are no integrations.") : integrationsTable(rows, at, message));
+    }
+    catch (e) {
+        if (!stale(mine)) {
+            mount(holder, failed(e));
+        }
+    }
+}
+function integrationsTable(rows, at, message) {
+    return table(["Name", "Display name", "Template", "Kind", "Client id", "Scopes", "Redirect address", "Actions"], rows.map((i) => [
+        bdi(i.name),
+        bdi(i.display_name),
+        i.template,
+        i.kind === "service" ? "Service (one identity)" : "Users connect their own",
+        bdi(i.client_id),
+        i.scopes.length === 0 ? "None" : bdi(i.scopes.join(" ")),
+        h("code", null, visible(cut(i.redirect_uri, 200))),
+        integrationActions(i, at, message),
+    ]));
+}
+function integrationActions(i, at, message) {
+    const [nameField, display] = field("Display name", "display-" + i.name, "text", i.display_name);
+    const [scopeField, scopes] = field("Scopes", "scopes-" + i.name, "text", i.scopes.join(" "));
+    const [secretField, secret] = field("New client secret (leave empty to keep it)", "secret-" + i.name, "password");
+    const change = on(h("button", { type: "button" }, "Review the change"), {
+        click: () => {
+            const update = {};
+            if (valueOf(display) !== i.display_name) {
+                update.display_name = valueOf(display);
+            }
+            const wanted = scopesOf(scopes);
+            if (wanted.join(" ") !== i.scopes.join(" ")) {
+                update.scopes = wanted;
+            }
+            const given = secret.value;
+            if (given !== "") {
+                update.client_secret = given;
+            }
+            if (Object.keys(update).length === 0) {
+                mount(message, "Nothing is different from what the integration has.");
+                return;
+            }
+            void adminReview({ kind: "integration_update", name: i.name, update }, at, message).then(() => {
+                secret.value = "";
+            });
+        },
+    });
+    return h("span", null, h("details", null, h("summary", null, "Change " + visible(cut(i.name, 60))), nameField, scopeField, secretField, h("p", null, change)), on(h("button", { type: "button", "aria-label": "Delete " + visible(cut(i.name, 60)) }, "Delete"), {
+        click: () => {
+            void adminReview({ kind: "integration_delete", name: i.name }, at, message);
+        },
+    }));
+}
+function createIntegrationForm(label, template, extra, at, message) {
+    const [nameField, name] = field("Name (lower-case letters, digits and -)", "new-integration-" + template + "-name", "text");
+    const [displayField, display] = field("Display name (optional)", "new-integration-" + template + "-display", "text");
+    const [idField, clientId] = field("Client id", "new-integration-" + template + "-client", "text");
+    const [secretField, secret] = field("Client secret", "new-integration-" + template + "-secret", "password");
+    const [scopeField, scopes] = field("Scopes", "new-integration-" + template + "-scopes", "text");
+    const inputs = {};
+    const extras = extra.map((key) => {
+        const [wrapper, input] = field(key.replace(/_/g, " "), "new-integration-" + template + "-" + key, "text");
+        inputs[key] = input;
+        return wrapper;
+    });
+    const create = (kind, text) => on(h("button", { type: "button" }, text), {
+        click: () => {
+            const integration = {
+                name: valueOf(name),
+                template,
+                kind,
+                client_id: valueOf(clientId),
+                client_secret: secret.value,
+                scopes: scopesOf(scopes),
+            };
+            if (valueOf(display) !== "") {
+                integration.display_name = valueOf(display);
+            }
+            for (const key of extra) {
+                const input = inputs[key];
+                if (input !== undefined && valueOf(input) !== "") {
+                    integration[key] = valueOf(input);
+                }
+            }
+            void adminReview({ kind: "integration_create", integration }, at, message).then(() => {
+                secret.value = "";
+            });
+        },
+    });
+    return h("details", null, h("summary", null, "Register " + label), h("p", null, "You agree to the change on a page of the Hub, which does not show the secret."), nameField, displayField, idField, secretField, scopeField, ...extras, h("p", null, ...(template === "oauth2"
+        ? [create("user", "Review: users connect their own accounts"), " ", create("service", "Review: one identity of its own")]
+        : [create("user", "Review the registration")])));
+}
+function levelWords(level) {
+    const detail = level.from ?? level.limit ?? level.reason;
+    const state = level.state === undefined ? "unknown" : words(level.state);
+    return detail === undefined ? state : state + " (" + visible(cut(detail, 120)) + ")";
+}
+async function backendsScreen(mine, body) {
+    const at = route("admin", "backends");
+    const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
+    const message = h("p", { "aria-live": "polite" });
+    mount(body, h("h2", null, "Backends"), h("p", null, "Where content runs. Closing a backend lets its spaces go on and takes no new one; stopping it stops its instances and runs and makes its spaces unavailable. Each change is a review on a page of the Hub."), holder, message);
+    try {
+        const rows = itemsOf(await call("/api/v1/admin/backends"));
+        if (stale(mine)) {
+            return;
+        }
+        mount(holder, rows.length === 0 ? h("p", null, "There are no backends.") : backendsTable(rows, at, message));
+    }
+    catch (e) {
+        if (!stale(mine)) {
+            mount(holder, failed(e));
+        }
+    }
+}
+function backendsTable(rows, at, message) {
+    return table(["Name", "Kind", "State", "Spaces", "Instances", "Notes", "Protections", "Actions"], rows.map((b) => [
+        bdi(b.name),
+        bdi(b.kind),
+        words(b.state),
+        String(b.spaces),
+        String(b.instances),
+        backendNotes(b),
+        protectionsOf(b),
+        backendActions(b, at, message),
+    ]));
+}
+function backendNotes(b) {
+    const notes = [];
+    if (b.default) {
+        notes.push("The default backend.");
+    }
+    if (b.testing_only) {
+        notes.push("For testing only.");
+    }
+    if (b.unprotected) {
+        notes.push("Content on it could read what the Hub holds.");
+    }
+    if (b.publishers.length > 0) {
+        notes.push("Publishers: " + b.publishers.map((p) => visible(cut(p, 60))).join(", ") + ".");
+    }
+    if (b.warning !== undefined) {
+        notes.push(visible(cut(b.warning, 300)));
+    }
+    return h("span", null, notes.length === 0 ? "None" : notes.join(" "));
+}
+function protectionsOf(b) {
+    if (b.protections.length === 0) {
+        return h("span", null, "None known");
+    }
+    return h("details", null, h("summary", null, String(b.protections.length) + " protections"), h("ul", null, ...b.protections.map((p) => h("li", null, bdi(p.name), p.required ? " (required)" : "", ": instances " + levelWords(p.instances) + "; builds " + levelWords(p.builds) + "; runs " + levelWords(p.runs)))));
+}
+function backendActions(b, at, message) {
+    const button = (label, state) => on(h("button", { type: "button", "aria-label": label + " " + visible(cut(b.name, 60)) }, label), {
+        click: () => {
+            void adminReview({ kind: "backend_state", name: b.name, state }, at, message);
+        },
+    });
+    return h("span", null, button("Open", "open"), " ", button("Close", "closed"), " ", button("Stop", "stopped"));
+}
+async function nodesScreen(mine, body) {
+    const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
+    mount(body, h("h2", null, "Nodes"), h("p", null, "The members of the cluster; an installation with one node lists that node. Read only."), holder);
+    try {
+        const answer = await call("/api/v1/admin/nodes");
+        if (stale(mine)) {
+            return;
+        }
+        mount(holder, answer.nodes.length === 0
+            ? h("p", null, "There are no nodes.")
+            : table(["Name", "State", "Release", "Platform", "Process", "Started", "Heartbeat", "Storage", "Instances", "Notes"], answer.nodes.map((n) => [
+                h("span", null, bdi(n.name), n.this === true ? " (this node)" : ""),
+                n.ended === undefined ? words(n.state) : words(n.state) + ", " + words(n.ended),
+                bdi(n.release),
+                bdi(n.platform),
+                String(n.pid),
+                when(n.started_at),
+                n.heartbeat_age_ms === undefined ? "" : String(Math.round(n.heartbeat_age_ms / 1000)) + " s ago",
+                n.storage === undefined ? "" : words(n.storage),
+                n.instances === undefined ? "" : String(n.instances),
+                nodeNotes(n),
+            ])));
+    }
+    catch (e) {
+        if (!stale(mine)) {
+            mount(holder, failed(e));
+        }
+    }
+}
+function nodeNotes(n) {
+    const notes = [];
+    for (const w of n.warnings ?? []) {
+        notes.push(visible(cut(w, 200)));
+    }
+    for (const d of n.differences ?? []) {
+        notes.push("Differs: " + visible(cut(d.item, 100)) + (d.enforced ? " (enforced)" : ""));
+    }
+    if (n.likeness !== undefined) {
+        notes.push("Likeness: " + words(n.likeness));
+    }
+    return notes.join(" ");
+}
+async function imagesScreen(mine, body) {
+    const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
+    mount(body, h("h2", null, "Images"), h("p", null, "The images backends run content in, with each id stored versions still need. Read only."), holder);
+    try {
+        const rows = itemsOf(await call("/api/v1/admin/images"));
+        if (stale(mine)) {
+            return;
+        }
+        const lines = [];
+        for (const image of rows) {
+            const ids = [];
+            if (image.current !== null) {
+                ids.push(["Current", image.current]);
+            }
+            for (const older of image.older) {
+                ids.push(["Older", older]);
+            }
+            if (ids.length === 0) {
+                lines.push([bdi(image.name), bdi(image.reference), image.configured ? "" : "Not configured", "No id yet", "", "", ""]);
+            }
+            for (const [which, id] of ids) {
+                lines.push([
+                    bdi(image.name),
+                    bdi(image.reference),
+                    image.configured ? which : which + ", not configured",
+                    bdi(id.id),
+                    id.state === "usable" ? "Usable" : "Unusable" + (id.reason === undefined ? "" : ": " + visible(cut(id.reason, 200))),
+                    bdi(id.os + " " + id.os_version + " " + id.arch),
+                    String(id.spaces) + " spaces, " + String(id.versions) + " versions, " + String(id.environments) + " environments",
+                ]);
+            }
+        }
+        mount(holder, lines.length === 0 ? h("p", null, "There are no images.") : table(["Name", "Reference", "Which", "Id", "State", "System", "Used by"], lines));
+    }
+    catch (e) {
+        if (!stale(mine)) {
+            mount(holder, failed(e));
+        }
+    }
+}
+async function typesScreen(mine, body) {
+    const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
+    mount(body, h("h2", null, "Content types and interpreters"), h("p", null, "What the Hub can run. Read only: the operator's definitions are reloaded with the command line."), holder);
+    try {
+        const [interpreters, types] = await Promise.all([
+            call("/api/v1/interpreters"),
+            call("/api/v1/content-types"),
+        ]);
+        if (stale(mine)) {
+            return;
+        }
+        const versions = (list) => (list.length === 0 ? "None" : list.map((v) => visible(cut(v.version, 40))).join(", "));
+        mount(holder, h("h3", null, "Interpreters and tools"), table(["What", "Versions"], [
+            ["Python", versions(interpreters.python)],
+            ["R", versions(interpreters.r)],
+            ...interpreters.tools.map((t) => [bdi(t.name), bdi(t.version)]),
+        ]), h("h3", null, "Content types"), types.items.length === 0
+            ? h("p", null, "There are no content types.")
+            : table(["Name", "Kind", "Api", "Definition", "Origin", "Notes"], types.items.map((t) => [
+                bdi(t.name),
+                bdi(t.kind),
+                String(t.api_version),
+                bdi(t.definition_version),
+                t.origin === "operator" ? "The operator's" : "Built in",
+                visible(cut([...(t.unstable ?? []).map((u) => "Unstable: " + u), ...(t.load_error === undefined ? [] : [t.load_error])].join(" "), 300)),
+            ])), (types.skipped ?? []).length === 0
+            ? null
+            : h("p", { role: "alert", class: "problem" }, "Definitions that were skipped: " + (types.skipped ?? []).map((s) => visible(cut(s.file, 80)) + " (" + visible(cut(s.error, 160)) + ")").join("; ")));
+    }
+    catch (e) {
+        if (!stale(mine)) {
+            mount(holder, failed(e));
+        }
+    }
+}
+const EVENT_WINDOWS = [
+    ["The last hour", 3_600_000],
+    ["The last 24 hours", 86_400_000],
+    ["The last 7 days", 7 * 86_400_000],
+    ["All", 0],
+];
+async function eventsScreen(mine, body) {
+    const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
+    const more = h("button", { type: "button", hidden: true }, "Load more");
+    const note = h("p", { "aria-live": "polite" });
+    const search = h("input", { type: "text", id: "event-search", "aria-label": "Search in the events loaded" });
+    const bar = h("p", null, "From: ");
+    let window_ = 1;
+    const rows = [];
+    let next = null;
+    const draw = () => {
+        const needle = valueOf(search).toLowerCase();
+        const shown = needle === "" ? rows : rows.filter((e) => eventText(e).toLowerCase().includes(needle));
+        mount(holder, rows.length === 0
+            ? h("p", null, "There are no events in this window.")
+            : h("div", null, h("p", null, String(shown.length) + " of " + String(rows.length) + " events loaded, oldest first."), eventsTable(shown)));
+        more.hidden = next === null;
+    };
+    const load = async (fresh) => {
+        if (fresh) {
+            rows.length = 0;
+            next = null;
+            mount(holder, h("p", { "aria-busy": "true" }, "Loading."));
+        }
+        try {
+            const [, span] = EVENT_WINDOWS[window_] ?? EVENT_WINDOWS[1] ?? ["", 0];
+            const since = span === 0 ? "" : "&since=" + encodeURIComponent(new Date(Date.now() - span).toISOString());
+            const after = next === null ? "" : "&after=" + encodeURIComponent(next);
+            const answer = await call("/api/v1/events?limit=100" + since + after);
+            if (stale(mine)) {
+                return;
+            }
+            rows.push(...answer.items);
+            next = answer.next;
+            draw();
+        }
+        catch (e) {
+            if (!stale(mine)) {
+                mount(holder, failed(e));
+            }
+        }
+    };
+    EVENT_WINDOWS.forEach(([label], index) => {
+        add(bar, on(h("button", { type: "button", "aria-current": index === window_ ? "true" : false }, label), {
+            click: () => {
+                window_ = index;
+                void load(true);
+            },
+        }));
+        add(bar, " ");
+    });
+    on(search, { input: draw });
+    on(more, {
+        click: () => {
+            void load(false);
+        },
+    });
+    mount(body, h("h2", null, "Event log"), h("p", null, "What the Hub recorded, of every space and of its own. Searching looks only at the events loaded."), bar, h("div", { class: "field" }, h("label", null, "Search ", search)), holder, more, note);
+    await load(true);
+}
+function eventText(e) {
+    return [e.kind, e.actor ?? "", e.space ?? "", e.reason ?? "", JSON.stringify(e.detail ?? null)].join(" ");
+}
+function eventsTable(rows) {
+    return table(["When", "Event", "Space", "By", "Reason", "Detail"], rows.map((e) => [
+        when(e.at),
+        bdi(e.kind),
+        e.space === null || e.space === undefined ? "" : bdi(e.space),
+        e.actor === null || e.actor === undefined ? "The Hub" : bdi(e.actor),
+        e.reason === null || e.reason === undefined ? "" : bdi(e.reason),
+        e.detail === null || e.detail === undefined ? "" : h("code", null, visible(cut(JSON.stringify(e.detail), 300))),
+    ]));
+}
+async function statusScreen(mine, body) {
+    const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
+    mount(body, h("h2", null, "Server status"), holder);
+    try {
+        const s = await call("/api/v1/admin/status");
+        if (stale(mine)) {
+            return;
+        }
+        const pair = (name, value) => [name, value];
+        mount(holder, s.warnings.length === 0
+            ? h("p", null, "No warnings.")
+            : h("ul", { role: "alert", class: "problem" }, ...s.warnings.map((w) => h("li", null, visible(cut(w, 400))))), h("h3", null, "The Hub"), table(["Part", "Value"], [
+            pair("Version", bdi(s.versions.hub)),
+            pair("Api versions", bdi(s.versions.api.join(", "))),
+            pair("Project schemas", bdi(s.versions.project_schema.join(", "))),
+            pair("Plan version", String(s.versions.plan)),
+            pair("uv", s.versions.uv === null ? "Not found" : bdi(s.versions.uv)),
+            pair("renv", s.versions.renv === null ? "Not found" : bdi(s.versions.renv)),
+            pair("Content mode", bdi(s.content_mode)),
+            pair("Database", h("span", null, bdi(s.database.kind), s.database.available ? ", available" : ", not available", ", schema " + String(s.database.schema_version))),
+            pair("This node", h("span", null, bdi(s.node.id), " on ", bdi(s.node.host), ", ", bdi(s.node.platform))),
+            pair("Instances", String(s.host_budget.instances) + " of at most " + String(s.host_budget.max_instances)),
+            pair("Memory", h("span", null, bdi(String(s.host_budget.memory)), s.host_budget.max_memory === null ? "" : " of at most ", s.host_budget.max_memory === null ? null : bdi(String(s.host_budget.max_memory)))),
+        ]), h("h3", null, "The default backend " + visible(cut(s.backend.name, 60)) + " (" + visible(cut(s.backend.kind, 60)) + ")"), h("p", null, s.backend.ready ? "It can start instances." : "It cannot start instances: a required protection is missing."), table(["Protection", "In effect", "Required", "Notes"], s.backend.protections.map((p) => [
+            bdi(p.name),
+            p.present ? "Yes" : p.pending === true ? "Pending" : "No",
+            p.required ? "Yes" : "No",
+            p.held_missing === undefined ? "" : visible(cut(p.held_missing, 200)),
+        ])), (s.environments_held ?? []).length === 0
+            ? null
+            : h("div", null, h("h3", null, "Environments held back"), table(["Environment", "Backend", "Why", "Since", "Tries"], (s.environments_held ?? []).map((e) => [
+                bdi(e.key),
+                e.backend === null ? "" : bdi(e.backend),
+                visible(cut(e.code + ": " + e.message, 300)),
+                when(e.since),
+                String(e.tries),
+            ]))));
+    }
+    catch (e) {
+        if (!stale(mine)) {
+            mount(holder, failed(e));
+        }
+    }
 }
 function hubFromPage() {
     const meta = document.querySelector('meta[name="openseat-hub"]');

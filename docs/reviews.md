@@ -19,6 +19,8 @@ dashboard's token, and no review can be made for it.
 | `settings` of the first strength | "The setting *key* changes from *old* to *new*" | Confirm |
 | `user_create`, `user_role`, `user_disable`, `user_enable`, `user_reset_password` | "The account *name* is created with the role *role*" (and that the Hub shows its one-time password once), "changes from *old* to *new*", "is disabled: it cannot sign in, and its sessions end", "is enabled", "is replaced by a one-time password ... its sessions end and its API tokens are revoked" | Strong |
 | `group_create`, `group_members`, `group_delete` | "The group *name* is created with the members ...", "gains *x*", "loses *y*", "is deleted, with its memberships and the access rules of spaces that name it" | Strong |
+| `integration_create`, `integration_update`, `integration_delete` | "The integration *name* is registered (template, kind, scopes; its client secret is sealed and never shown)", "changes: display name from *old* to *new*, scopes ..., the client secret is replaced", "is deleted, with its *n* connection(s), the attachments of spaces to it and the Git sources of spaces through it" | Strong |
+| `backend_state` | "The backend *name* changes from *old* to *new*" and what it holds: whether it is the default, and that its instances and runs are stopped | Strong |
 | `secret_set` | The name of the secret, that its value is sealed and never shown, and that the instances receive it as an environment variable | Strong |
 | `secret_delete` | The name of the secret | Confirm |
 | `settings` of the launch command, its environment, the network, the identity a space is given, what it passes on, the connect identity | The same words | Strong |
@@ -117,6 +119,23 @@ Hub's key, and the row's changes are emptied once the review ends.
 - A strong review refuses at once, when it is prepared, an account that
   cannot prove who it is again (below), with the command that makes the
   change.
+
+### Reviews of integrations and backends
+
+The kinds `integration_create`, `integration_update`, `integration_delete` and
+`backend_state` (dashboard piece D4b) are of the same sort as those for
+accounts and groups: the only change of their review, no space, an
+administrator with a fresh sign-in, strong, with the typed name of the
+integration or backend. The Hub refuses at preparation what the route refuses
+(`integrations::checked_new` and `check_update`, and the backend check
+`check_backend_state`, are the route's own), and what changes nothing (the
+same display name, the same scopes, the state the backend has). The client
+secret of a create or an update is sealed under the review's id and emptied
+when the review ends; the words never include it. At the agreement the Hub
+refuses `review.object_changed` for an integration that was deleted, made
+again or changed (another id or revision) and for a backend whose revision or
+state is no longer the one noted. A stop that half-fails after the state is
+written is reported as a failed review, as the route does.
 
 ### Reviews of accounts and groups
 

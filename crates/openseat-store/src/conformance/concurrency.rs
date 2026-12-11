@@ -1141,12 +1141,9 @@ pub async fn two_administrators_cannot_delete_each_other_away<S: Store + Clone +
                 // The other way of taking an administrator away: disabling.
                 let mut b_out = b.clone();
                 b_out.disabled = true;
-                tokio::spawn(async move {
-                    store
-                        .update_user_keeping_an_admin(&b_out)
-                        .await
-                        .map(|_| ())
-                })
+                tokio::spawn(
+                    async move { store.update_user_keeping_an_admin(&b_out).await.map(|_| ()) },
+                )
             }
         };
         let results = [first.await.unwrap(), second.await.unwrap()];
