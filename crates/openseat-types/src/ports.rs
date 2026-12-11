@@ -661,6 +661,14 @@ pub trait Placement: Send + Sync {
         user: Option<UserId>,
     ) -> PortFuture<'a, Result<bool>>;
 
+    /// The name of the member `node`, as the balancer's cookie names it
+    /// (C98, C110): `None` for a member that is not known. A Hub with no
+    /// cluster knows none.
+    fn name_of<'a>(&'a self, node: NodeId) -> PortFuture<'a, Result<Option<String>>> {
+        let _ = node;
+        Box::pin(async { Ok(None) })
+    }
+
     /// Moves the node's places of `version` from one number to another:
     /// the node's spec did not change with the number, so nothing
     /// restarts (C99). [`Restamped::Stale`] when `to` is not the space's

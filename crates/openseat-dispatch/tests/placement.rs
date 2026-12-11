@@ -1160,12 +1160,13 @@ async fn a_rejoin_that_finds_the_row_on_another_node_stops_its_own_instance() {
     let compared = h.d.compare_places().await.unwrap();
     h.settle().await;
     assert_eq!(compared.stopped, vec![instance.clone()]);
-    let over = h.events.of("space.over_limit");
+    let over = h.events.of("space.user_elsewhere");
     assert_eq!(over.len(), 1);
+    assert_eq!(h.events.count("space.over_limit"), 0, "[52c2 L6] not over the limit");
     assert_eq!(over[0].detail["instances"][0], instance.as_str());
     assert_eq!(
         h.events.last_cause("instance.stopping").as_deref(),
-        Some("over_limit")
+        Some("session_elsewhere")
     );
     // The stopped instance had no place to give back, and the row of the
     // other node is left as it is.
@@ -1448,4 +1449,53 @@ async fn a_place_stamped_anew_stays_under_the_maximum() {
         "the busy instance was kept"
     );
     drop(busy);
+}
+
+/// [52c1b-fix L5] A reclaim refused for another reason than room is told
+/// from one refused as full: held by another member is `space_elsewhere`
+/// with the event `space.held_elsewhere`, and a user's row elsewhere is
+/// `session_elsewhere`; only `Full` is over the limit.
+#[tokio::test]
+async fn a_refused_reclaim_is_told_apart_by_its_kind() {
+    for (claims, cause, event) in [
+        (Claims::Held, "space_elsewhere", "space.held_elsewhere"),
+        (Claims::UserElsewhere, "session_elsewhere", "space.user_elsewhere"),
+        (Claims::Full, "over_limit", "space.over_limit"),
+    ] {
+        let (_places, h, _node, _app, _instance) = kept_by_a_visitor_then(claims).await;
+        h.settle().await;
+        assert_eq!(h.events.of(event).len(), 1, "{claims:?}");
+        assert_eq!(
+            h.events.last_cause("instance.stopping").as_deref(),
+            Some(cause),
+            "{claims:?}"
+        );
+        for other in ["space.over_limit", "space.held_elsewhere", "space.user_elsewhere"] {
+            if other != event {
+                assert_eq!(h.events.count(other), 0, "{claims:?} {other}");
+            }
+        }
+    }
+}
+
+/// [C98] A visitor's start refused because another member holds the space
+/// is answered `node.space_elsewhere` with the holder's name, and does not
+/// pause the space as a crash would.
+#[tokio::test]
+async fn a_start_refused_as_held_is_answered_with_the_holder() {
+    let places = Places::default();
+    let h = Hub::new();
+    let _node = h.join(&places, None);
+    let app = service(4);
+    wanted(&h, &app, "h1").await;
+    places.claims(Claims::Held);
+    let waiting = asking(&h, &app);
+    h.run(secs(3)).await;
+    let refused = waiting.await.unwrap();
+    let Acquired::AtCapacity(refusal) = refused else {
+        panic!("the visitor was not refused");
+    };
+    assert_eq!(refusal.code, ErrorCode::NodeSpaceElsewhere);
+    assert_eq!(refusal.holder.as_deref(), Some("name-of-the-holder"));
+    assert_eq!(h.events.count("instance.crashed"), 0);
 }

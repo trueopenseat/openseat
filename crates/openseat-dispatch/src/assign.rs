@@ -93,7 +93,34 @@ impl SpaceCore {
             code,
             message: message.to_owned(),
             retry_after,
+            holder: None,
         }
+    }
+
+    /// The refusal of a space that another node holds (C75, C98), while
+    /// the last claim said so.
+    pub(crate) fn held_refusal(&self, now: u64) -> Option<Refusal> {
+        let (holder, until) = self.held_by.as_ref()?;
+        (now < *until).then(|| {
+            let mut refusal = self.refusal(
+                ErrorCode::NodeSpaceElsewhere,
+                &format!("the space is held by the node `{holder}`"),
+            );
+            refusal.holder = Some(holder.clone());
+            refusal
+        })
+    }
+
+    /// Refuses every request that waits, and every page that waits for
+    /// the start, with the holder's name.
+    pub(crate) fn refuse_held(&mut self, now: u64) {
+        let Some(refusal) = self.held_refusal(now) else {
+            return;
+        };
+        for waiter in self.waiters.drain(..) {
+            let _ = waiter.tx.send(Err(refusal.clone()));
+        }
+        self.page_demand.clear();
     }
 
     /// The refusal for "no slot and none in sight", with the reason the
@@ -260,6 +287,9 @@ impl SpaceCore {
             _ => return done(Acquired::AtCapacity(self.capacity_refusal())),
         };
         if self.per_user() {
+            if let Some(refusal) = self.held_refusal(now) {
+                return done(Acquired::AtCapacity(refusal));
+            }
             return self.acquire_for_user(request, &spec, now);
         }
         if spec.slot_unit == SlotUnit::Session {
@@ -286,6 +316,10 @@ impl SpaceCore {
             return done(Acquired::Granted(
                 self.grant(request, &instance, &spec, now),
             ));
+        }
+        // Another node holds the space (C75): nothing here can serve.
+        if let Some(refusal) = self.held_refusal(now) {
+            return done(Acquired::AtCapacity(refusal));
         }
         if self.backoff.is_active() {
             return done(Acquired::AtCapacity(self.capacity_refusal()));

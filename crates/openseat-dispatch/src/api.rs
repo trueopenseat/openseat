@@ -359,19 +359,26 @@ pub struct Wait {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
     /// `space.at_capacity`; `node.at_capacity` when the host budget is
-    /// what stops the space from growing; `space.crash_loop` during the
+    /// what stops the space from growing; `node.space_elsewhere` when
+    /// another node holds the space (C75); `space.crash_loop` during the
     /// crash back-off; `space.not_deployed` when the space has nothing to
     /// run.
     pub code: ErrorCode,
     pub message: String,
     /// For the `Retry-After` header.
     pub retry_after: Duration,
+    /// With `node.space_elsewhere`: the name of the node that holds the
+    /// space (C98).
+    pub holder: Option<String>,
 }
 
 impl Refusal {
     pub fn into_error(self) -> Error {
-        Error::new(self.code, self.message)
-            .with_detail(serde_json::json!({ "retry_after_s": self.retry_after.as_secs() }))
+        let mut detail = serde_json::json!({ "retry_after_s": self.retry_after.as_secs() });
+        if let Some(holder) = self.holder {
+            detail["holder"] = serde_json::Value::String(holder);
+        }
+        Error::new(self.code, self.message).with_detail(detail)
     }
 }
 
@@ -776,6 +783,7 @@ impl Dispatcher {
                 code: ErrorCode::SpaceNotDeployed,
                 message: "the space has no active version; deploy it first".to_owned(),
                 retry_after: self.ctx.options.retry_after,
+                holder: None,
             });
         };
         let asked = self.ctx.clock.now();
