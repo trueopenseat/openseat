@@ -2670,6 +2670,12 @@ mod tests {
         assert_eq!(shared.tasks(), ["witness"]);
         assert_eq!(shared.guarded().limit(), Some(CALL_LIMIT));
 
+        // The second member waits for the installation's confirmation
+        // first (C98); confirmed, it waits only for a witness.
+        store
+            .confirm_several_nodes(openseat_types::id::UserId::new())
+            .await
+            .unwrap();
         let other = joining(&store, "n1", "the-proof-of-n1").await;
         let seen_by = |id: NodeId| {
             let store = store.clone();
