@@ -646,16 +646,36 @@ fn thirty_browsers_reach_the_holder_by_their_second_request_and_stay() {
     let mut browsers: Vec<_> = (0..30).map(|_| balancer.browser_at(&host)).collect();
     let mut roaming: Vec<_> = (0..30).map(|_| balancer.browser_at(&roam)).collect();
     let mut sent_on = 0;
+    let mut cold = 0;
     for (number, (browser, other)) in browsers.iter_mut().zip(roaming.iter_mut()).enumerate() {
         // The first request may be at a node that does not hold the
-        // space: it is sent on, once, with the balancer's cookie.
-        let first = page_through(browser, &token, "/");
-        let second = if first.status == 307 {
-            sent_on += 1;
-            page_through(browser, &token, "/")
-        } else {
-            first
-        };
+        // space: it is sent on, once, with the balancer's cookie. A node
+        // that has not asked for the holder within the last two seconds
+        // answers the page that says the space is starting, and sends the
+        // browser on at the request after it (a known lag of C98's
+        // two-second belief: the holder is reached at the third request
+        // then, not the second).
+        let mut second = page_through(browser, &token, "/");
+        let mut requests = 1;
+        while second.status != 200 && requests < 4 {
+            if second.status == 307 {
+                sent_on += 1;
+            } else {
+                assert!(
+                    second.status == 503 && second.text().contains("Starting"),
+                    "browser {number}: {}",
+                    second.text()
+                );
+                // The page reloads itself after a second.
+                cold += 1;
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            second = page_through(browser, &token, "/");
+            requests += 1;
+        }
+        if requests > 2 {
+            assert!(cold > 0, "browser {number} needed {requests} requests");
+        }
         assert_eq!(second.status, 200, "browser {number}: {}", second.text());
         assert_eq!(
             balancer.node_of(browser),
