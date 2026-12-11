@@ -673,6 +673,20 @@ async fn a_node_that_holds_more_waits_thirty_seconds_for_the_others() {
     assert_eq!(minimum(&places).last(), Some(&Claimed::Yes));
 }
 
+/// [C160(2)] A node publishes the spaces it has a spec of only where
+/// their minimum is above 0.
+#[tokio::test]
+async fn only_spaces_with_a_minimum_are_published_as_having_a_spec() {
+    let places = Places::default();
+    let kept = service(4).tune(|s| s.capacity.min_instances = Some(2));
+    let free = service(4);
+    let hub = Hub::new();
+    hub.join(&places, None);
+    wanted(&hub, &kept, "h1").await;
+    wanted(&hub, &free, "h1").await;
+    assert_eq!(hub.d.spaces_with_spec(), vec![kept.space]);
+}
+
 /// [C160(2)] A space that is below its minimum again, a few seconds
 /// after the minimum was met, is spread anew: the node's count of how
 /// long it has been short is forgotten when its poll finds the minimum
