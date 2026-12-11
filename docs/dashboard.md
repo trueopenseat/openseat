@@ -141,6 +141,10 @@ Every change is a **strong review** of the Hub's own (see
 and the name of the account or group, and the Hub makes it as the person. A
 one-time password (a new account, a reset) is shown once, on the Hub's page
 after the agreement, with a back link; it is in no redirect and no row.
+A fresh sign-in made through the dashboard also counts as the Hub's
+five-minute proof of the same session, as an ordinary fresh password sign-in
+does: the tokens page for a provider's account, and the approval of devices
+below administrator, accept it for those minutes.
 Changing an email and deleting an account are not on these screens: they are
 made with `openseat admin users`.
 

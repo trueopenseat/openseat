@@ -1605,7 +1605,7 @@ async fn only_administrators_manage_users_and_groups_and_names_are_checked() {
     assert_eq!(err.code, ErrorCode::AuthForbidden);
     let err = hub
         .auth
-        .reset_password(&publisher, root.id)
+        .reset_password(&publisher, root.id, root.revision)
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::AuthForbidden);
@@ -1627,7 +1627,15 @@ async fn only_administrators_manage_users_and_groups_and_names_are_checked() {
 
     // A reset gives a new one-time password and ends the sessions.
     let session = hub.sign_in("alice").await;
-    let reset = hub.auth.reset_password(&admin, alice.id).await.unwrap();
+    let reset = hub
+        .auth
+        .reset_password(
+            &admin,
+            alice.id,
+            hub.store.user(alice.id).await.unwrap().unwrap().revision,
+        )
+        .await
+        .unwrap();
     hub.auth
         .authenticate_session(&session.value, None)
         .await
@@ -2428,7 +2436,14 @@ async fn a_password_reset_by_an_administrator_revokes_the_users_tokens() {
     // Used once, so that the cache holds it.
     hub.auth.authenticate_bearer(&token, None).await.unwrap();
 
-    hub.auth.reset_password(&root, alice.id).await.unwrap();
+    hub.auth
+        .reset_password(
+            &root,
+            alice.id,
+            hub.store.user(alice.id).await.unwrap().unwrap().revision,
+        )
+        .await
+        .unwrap();
 
     let err = hub
         .auth
@@ -2453,7 +2468,15 @@ async fn a_token_of_an_account_that_must_change_its_password_is_refused_and_dies
     let root = hub.user("root", ServerRole::Admin).await;
     let alice = hub.user("alice", ServerRole::Publisher).await;
     let root = hub.principal(&root).await;
-    let reset = hub.auth.reset_password(&root, alice.id).await.unwrap();
+    let reset = hub
+        .auth
+        .reset_password(
+            &root,
+            alice.id,
+            hub.store.user(alice.id).await.unwrap().unwrap().revision,
+        )
+        .await
+        .unwrap();
 
     // A token that is stored all the same, as one written by a request
     // that raced the reset would be.

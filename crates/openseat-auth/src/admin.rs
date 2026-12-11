@@ -105,12 +105,20 @@ impl<S: Store + Clone + 'static> Auth<S> {
 
     /// Replaces an account's password with a new one-time password, ends
     /// its sessions and revokes its API tokens.
-    pub async fn reset_password(&self, actor: &Principal, user: UserId) -> Result<OneTimePassword> {
+    pub async fn reset_password(
+        &self,
+        actor: &Principal,
+        user: UserId,
+        revision: i64,
+    ) -> Result<OneTimePassword> {
         require_admin(actor)?;
         let store = &self.inner.store;
         let Some(mut user) = store.user(user).await.map_err(db)? else {
             return Err(not_found("user"));
         };
+        // Written on the revision the caller read (or a review noted): an
+        // account that changed since is refused, not overwritten.
+        user.revision = revision;
         let now = self.now();
         let (password, hash) = self.new_one_time_password().await?;
         user.password_hash = Some(hash);
@@ -214,7 +222,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let was_disabled = was.disabled;
         user.revision = revision;
         user.updated_at = self.now();
-        let user = store.update_user(&user).await.map_err(db)?;
+        // The check above is a first look (it names the refusal early); the
+        // write is guarded by the store, where the count and the write are
+        // one step, so two administrators who demote each other at once
+        // leave one.
+        let user = match store.update_user_keeping_an_admin(&user).await {
+            Err(openseat_store::repo::StoreError::InUse) => return Err(Self::last_admin()),
+            other => other.map_err(db)?,
+        };
         if user.disabled && !was_disabled {
             self.end_sessions(user.id, None).await?;
         }

@@ -788,15 +788,23 @@ fn the_dashboard_asks_an_administrator_to_sign_in_again_and_changes_users_and_gr
             "account",
         ),
         ("role_review", "changes from viewer to publisher", "account"),
-        ("disable_review", "The account dora is disabled", "account"),
-        ("enable_review", "The account dora is enabled", "account"),
+        (
+            "disable_review",
+            "is disabled: it cannot sign in",
+            "account",
+        ),
+        (
+            "enable_review",
+            "is enabled: it can sign in again",
+            "account",
+        ),
         (
             "group_review",
             "The group crew is created with the members dora",
             "group",
         ),
-        ("remove_review", "The group crew loses dora.", "group"),
-        ("delete_review", "The group crew is deleted", "group"),
+        ("remove_review", "loses dora (id", "group"),
+        ("delete_review", "is deleted, with its memberships", "group"),
     ] {
         let page = text(key);
         assert!(page.contains(words), "{key}: {seen}");

@@ -137,7 +137,10 @@ Every one is strong: the page asks for the password (or the provider again)
 and the **name of the account or group**, typed. The review's row keeps the
 object's name in `space_name`, the nil id in `space_id`, and the revision of
 the object in `space_revision`; the changes hold the object's id and
-revision. At the agreement the Hub refuses (`review.object_changed`) a user
+revision, and each member of a group with its id. The words give each
+account and group with its id, and show free text (an email address) with
+control and direction characters made visible; an account made again under
+a name has another id, so it refuses the review. At the agreement the Hub refuses (`review.object_changed`) a user
 or group that is not the one noted (another id, another revision, a name
 taken since, members changed since) and makes nothing. The change is made by
 the same calls as the route (`openseat-auth`'s `create_user`, `update_user`,

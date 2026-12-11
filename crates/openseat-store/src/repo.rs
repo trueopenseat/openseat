@@ -299,6 +299,15 @@ pub trait UserRepo: Send + Sync {
     /// Stores `user` if its `revision` is the stored one. Returns the row as
     /// stored, with the next revision.
     fn update_user(&self, user: &User) -> impl Future<Output = StoreResult<User>> + Send;
+    /// As [`UserRepo::update_user`], but never leaves the Hub with no enabled
+    /// administrator: where the stored account is an enabled administrator,
+    /// `user` is not, and no other enabled administrator exists, nothing is
+    /// written and the answer is `StoreError::InUse`. The count and the write
+    /// are one step, also against another such change made at the same time.
+    fn update_user_keeping_an_admin(
+        &self,
+        user: &User,
+    ) -> impl Future<Output = StoreResult<User>> + Send;
     /// Deletes the account if `revision` is the stored one, with its
     /// tokens, sessions, content sessions, group memberships, identities,
     /// the device codes it decided and the access rules that name it. Fails with

@@ -34,6 +34,17 @@ See the status and the known limitations in the [README](./README.md).
   `review.object_changed` when the account or group is no longer the one noted.
   A one-time password is shown once on the Hub's page. The table of refused
   routes now has words for the users and groups routes it listed as without.
+- A fresh sign-in made through the dashboard also counts as the five-minute
+  proof of that session (the tokens page of a provider's account, the approval
+  of devices below administrator), as an ordinary fresh password sign-in does.
+- The last enabled administrator can no longer be taken away by two changes at
+  once: new store call `update_user_keeping_an_admin` counts and writes in one
+  step (one statement on SQLite; an advisory lock on PostgreSQL), used by the
+  `PATCH /users` route and by the reviews. `reset_password` is written on the
+  revision the caller read or the review noted. Words of a review of an account
+  or a group give each account and group with its id, make free text visible,
+  and the review refuses (`review.object_changed`) an account made again under
+  the same name.
 - The sqlite pins table is brought up to date (three migration files whose
   header comments were corrected, and `sessions.rs`).
 

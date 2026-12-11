@@ -742,6 +742,7 @@ forward! {
         fn list_users() -> StoreResult<Vec<User>>;
         fn list_users_numbered() -> StoreResult<Vec<(User, Option<i64>)>>;
         fn update_user(user: &User) -> StoreResult<User>;
+        fn update_user_keeping_an_admin(user: &User) -> StoreResult<User>;
         fn delete_user(id: UserId, revision: i64) -> StoreResult<()>;
     }
     GroupRepo {

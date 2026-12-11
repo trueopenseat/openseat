@@ -13,6 +13,9 @@ use sqlx::postgres::PgRow;
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
+/// The scope of the advisory guard of `update_user_keeping_an_admin` (kind
+/// K): the set of enabled administrators, which no row owns.
+pub(crate) const ADMINISTRATORS: (&str, &str) = ("administrators", "");
 /// The guard of `insert_user`: the counter row, changed first.
 pub(crate) const NEXT_USER_NUMBER: &str = "UPDATE user_numbers SET last = last + 1 RETURNING last";
 /// The guard of `delete_user`: the parent deleted.
@@ -229,6 +232,55 @@ impl UserRepo for PgStore {
                     .optional(sql(USER).bind(user.id.to_string()), user_from)
                     .await?;
                 return Err(unmatched(stored).into());
+            }
+            Ok(End::Commit(User {
+                revision: user.revision + 1,
+                ..user.clone()
+            }))
+        })
+    }
+
+    async fn update_user_keeping_an_admin(&self, user: &User) -> StoreResult<User> {
+        with_retry!(self, "update_user_keeping_an_admin", |tx| {
+            // Every change that may take an administrator away goes one at
+            // a time: the count below is of rows no other such change is
+            // writing.
+            tx.guard_keys(&[ADMINISTRATORS]).await?;
+            let changed = tx
+                .execute(
+                    sql(
+                        "UPDATE users SET updated_at = $1, revision = revision + 1, name = $2,
+                        email = $3, role = $4, password_hash = $5, must_change_password = $6,
+                        otp_expires_at = $7, disabled = $8, mail_off = $9, email_verified = $10
+                     WHERE id = $11 AND revision = $12
+                       AND (NOT (role = 'admin' AND NOT disabled) OR $13
+                            OR EXISTS (SELECT 1 FROM users o WHERE o.id <> users.id
+                                       AND o.role = 'admin' AND NOT o.disabled))",
+                    )
+                    .bind(user.updated_at)
+                    .bind(&user.name)
+                    .bind(&user.email)
+                    .bind(user.role.as_str())
+                    .bind(&user.password_hash)
+                    .bind(user.must_change_password)
+                    .bind(user.otp_expires_at)
+                    .bind(user.disabled)
+                    .bind(user.mail_off)
+                    .bind(user.email_verified)
+                    .bind(user.id.to_string())
+                    .bind(user.revision)
+                    .bind(user.role.as_str() == "admin" && !user.disabled),
+                )
+                .await?;
+            if changed == 0 {
+                let stored = tx
+                    .optional(sql(USER).bind(user.id.to_string()), user_from)
+                    .await?;
+                return Err(match stored {
+                    Some(s) if s.revision == user.revision => StoreError::InUse,
+                    other => unmatched(other),
+                }
+                .into());
             }
             Ok(End::Commit(User {
                 revision: user.revision + 1,

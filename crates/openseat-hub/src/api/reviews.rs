@@ -227,23 +227,49 @@ pub enum Stored {
     },
     GroupCreate {
         name: String,
-        members: Vec<String>,
+        members: Vec<Who>,
     },
     /// A group's members: the list as it comes to be, beside the list it
-    /// has now, and the group's id and revision.
+    /// has now, and the group's id and revision. Members are noted by id.
     GroupMembers {
         name: String,
         id: String,
         revision: i64,
-        was: Vec<String>,
-        members: Vec<String>,
+        was: Vec<Who>,
+        members: Vec<Who>,
     },
     GroupDelete {
         name: String,
         id: String,
         revision: i64,
-        members: Vec<String>,
+        members: Vec<Who>,
     },
+}
+
+/// An account as a review names it: by name and by the id it had when the
+/// review was prepared (an account made again under the name is another).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Who {
+    pub name: String,
+    pub id: String,
+}
+
+impl Who {
+    #[cfg(test)]
+    fn of(name: &str) -> Self {
+        Who {
+            name: name.to_owned(),
+            id: format!("id-{name}"),
+        }
+    }
+
+    fn text(&self) -> String {
+        format!("{} (id {})", visible(&self.name), visible(&self.id))
+    }
+}
+
+fn who_list(list: &[Who]) -> String {
+    list.iter().map(Who::text).collect::<Vec<_>>().join(", ")
 }
 
 impl Stored {
@@ -1512,11 +1538,11 @@ fn stored_role(role: ServerRole) -> openseat_store::model::ServerRole {
 }
 
 /// The members of a group by name, in order, each an existing user, with
-/// none twice.
-async fn checked_members(app: &App, names: &[String]) -> Result<Vec<String>, Error> {
-    let mut out: Vec<String> = Vec::new();
+/// none twice, each with the id it has now.
+async fn checked_members(app: &App, names: &[String]) -> Result<Vec<Who>, Error> {
+    let mut out: Vec<Who> = Vec::new();
     for name in names {
-        if app.store.user_by_name(name).await?.is_none() {
+        let Some(user) = app.store.user_by_name(name).await? else {
             return Err(Error::new(
                 ErrorCode::RequestInvalid,
                 format!(
@@ -1524,27 +1550,31 @@ async fn checked_members(app: &App, names: &[String]) -> Result<Vec<String>, Err
                     visible(name)
                 ),
             ));
-        }
-        if !out.contains(name) {
-            out.push(name.clone());
+        };
+        if !out.iter().any(|w| w.name == *name) {
+            out.push(Who {
+                name: name.clone(),
+                id: user.id.to_string(),
+            });
         }
     }
     Ok(out)
 }
 
-async fn member_names(
-    app: &App,
-    group: &openseat_store::model::Group,
-) -> Result<Vec<String>, Error> {
-    let mut names: Vec<String> = app
+/// The members a group has now, by name and id, in the order of the names.
+async fn member_names(app: &App, group: &openseat_store::model::Group) -> Result<Vec<Who>, Error> {
+    let mut members: Vec<Who> = app
         .store
         .list_group_members(group.id)
         .await?
         .into_iter()
-        .map(|u| u.name)
+        .map(|u| Who {
+            name: u.name,
+            id: u.id.to_string(),
+        })
         .collect();
-    names.sort();
-    Ok(names)
+    members.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(members)
 }
 
 /// Prepares the review of one change to an account or a group (D4a). The
@@ -1693,14 +1723,15 @@ async fn create_admin(
             openseat_auth::admin::require_local_group(&group)?;
             let was = member_names(app, &group).await?;
             let add = checked_members(app, add).await?;
-            if let Some(both) = add.iter().find(|a| remove.contains(a)) {
+            let has = |list: &[Who], name: &str| list.iter().any(|w| w.name == name);
+            if let Some(both) = add.iter().find(|a| remove.contains(&a.name)) {
                 return Err(bad(format!(
                     "The user {} is both added to the group and taken off it.",
-                    visible(both)
+                    visible(&both.name)
                 ))
                 .into());
             }
-            if let Some(not) = remove.iter().find(|r| !was.contains(r)) {
+            if let Some(not) = remove.iter().find(|r| !has(&was, r)) {
                 return Err(bad(format!(
                     "The user {} is not a member of the group {}.",
                     visible(not),
@@ -1708,21 +1739,21 @@ async fn create_admin(
                 ))
                 .into());
             }
-            if let Some(already) = add.iter().find(|a| was.contains(a)) {
+            if let Some(already) = add.iter().find(|a| has(&was, &a.name)) {
                 return Err(bad(format!(
                     "The user {} is a member of the group {} already.",
-                    visible(already),
+                    visible(&already.name),
                     visible(name)
                 ))
                 .into());
             }
-            let mut members: Vec<String> = was
+            let mut members: Vec<Who> = was
                 .iter()
-                .filter(|m| !remove.contains(m))
+                .filter(|m| !remove.contains(&m.name))
                 .cloned()
                 .chain(add)
                 .collect();
-            members.sort();
+            members.sort_by(|a, b| a.name.cmp(&b.name));
             if members == was {
                 return Err(bad("this changes no member of the group").into());
             }
@@ -1889,7 +1920,7 @@ async fn perform_admin(
             let user = user_as_noted(app, name, id, *revision)
                 .await
                 .ok_or_else(|| account(name))?;
-            let reset = app.auth.reset_password(&person, user.id).await?;
+            let reset = app.auth.reset_password(&person, user.id, *revision).await?;
             Ok(Done::Password {
                 user: reset.user.name,
                 password: reset.password,
@@ -1953,10 +1984,19 @@ async fn perform_admin(
     }
 }
 
-async fn user_ids(app: &App, names: &[String]) -> Result<Vec<openseat_types::id::UserId>, Error> {
+/// The ids of the members a review noted, each of an account that still has
+/// that name and that id: an account made again under a name is another.
+async fn user_ids(app: &App, members: &[Who]) -> Result<Vec<openseat_types::id::UserId>, Error> {
     let mut ids = Vec::new();
-    for name in names {
-        ids.push(user_named(app, name).await?.id);
+    for who in members {
+        let user = user_named(app, &who.name).await?;
+        if user.id.to_string() != who.id {
+            return Err(Error::new(
+                ErrorCode::ReviewObjectChanged,
+                "an account of the review was made again",
+            ));
+        }
+        ids.push(user.id);
     }
     Ok(ids)
 }
@@ -2197,58 +2237,91 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
                 ));
             }
             Stored::UserCreate { name, email, role } => lines.push(format!(
-                "The account {name} is created with the role {}{}. It gets a one-time password, \
+                "The account {} is created with the role {}{}. It gets a one-time password, \
                  which the Hub shows once after you agree and keeps no copy of.",
+                visible(name),
                 role_word(*role),
                 match email {
-                    Some(email) => format!(" and the email address {email}"),
+                    Some(email) => format!(" and the email address {}", visible(email)),
                     None => String::new(),
                 }
             )),
             Stored::UserRole {
-                name, was, role, ..
+                name,
+                id,
+                was,
+                role,
+                ..
             } => lines.push(format!(
-                "The role of the account {name} changes from {} to {}.",
+                "The role of the account {} (id {}) changes from {} to {}.",
+                visible(name),
+                visible(id),
                 role_word(*was),
                 role_word(*role)
             )),
-            Stored::UserDisable { name, .. } => lines.push(format!(
-                "The account {name} is disabled: it cannot sign in, and its sessions end."
+            Stored::UserDisable { name, id, .. } => lines.push(format!(
+                "The account {} (id {}) is disabled: it cannot sign in, and its sessions end.",
+                visible(name),
+                visible(id)
             )),
-            Stored::UserEnable { name, .. } => lines.push(format!(
-                "The account {name} is enabled: it can sign in again."
+            Stored::UserEnable { name, id, .. } => lines.push(format!(
+                "The account {} (id {}) is enabled: it can sign in again.",
+                visible(name),
+                visible(id)
             )),
-            Stored::UserResetPassword { name, .. } => lines.push(format!(
-                "The password of the account {name} is replaced by a one-time password, which the \
-                 Hub shows once after you agree. Its sessions end and its API tokens are revoked."
+            Stored::UserResetPassword { name, id, .. } => lines.push(format!(
+                "The password of the account {} (id {}) is replaced by a one-time password, \
+                 which the Hub shows once after you agree. Its sessions end and its API tokens \
+                 are revoked.",
+                visible(name),
+                visible(id)
             )),
             Stored::GroupCreate { name, members } => lines.push(format!(
-                "The group {name} is created with {}.",
+                "The group {} is created with {}.",
+                visible(name),
                 members_text(members)
             )),
             Stored::GroupMembers {
-                name, was, members, ..
+                name,
+                id,
+                was,
+                members,
+                ..
             } => {
-                let added: Vec<String> = members
+                let added: Vec<Who> = members
                     .iter()
                     .filter(|m| !was.contains(m))
                     .cloned()
                     .collect();
-                let removed: Vec<String> = was
+                let removed: Vec<Who> = was
                     .iter()
                     .filter(|m| !members.contains(m))
                     .cloned()
                     .collect();
                 if !added.is_empty() {
-                    lines.push(format!("The group {name} gains {}.", added.join(", ")));
+                    lines.push(format!(
+                        "The group {} (id {}) gains {}.",
+                        visible(name),
+                        visible(id),
+                        who_list(&added)
+                    ));
                 }
                 if !removed.is_empty() {
-                    lines.push(format!("The group {name} loses {}.", removed.join(", ")));
+                    lines.push(format!(
+                        "The group {} (id {}) loses {}.",
+                        visible(name),
+                        visible(id),
+                        who_list(&removed)
+                    ));
                 }
             }
-            Stored::GroupDelete { name, members, .. } => lines.push(format!(
-                "The group {name} is deleted, with its memberships and the access rules of spaces \
-                 that name it. It has {} now.",
+            Stored::GroupDelete {
+                name, id, members, ..
+            } => lines.push(format!(
+                "The group {} (id {}) is deleted, with its memberships and the access rules of \
+                 spaces that name it. It has {} now.",
+                visible(name),
+                visible(id),
                 members_text(members)
             )),
         }
@@ -2264,11 +2337,11 @@ fn role_word(role: ServerRole) -> &'static str {
     }
 }
 
-fn members_text(members: &[String]) -> String {
+fn members_text(members: &[Who]) -> String {
     if members.is_empty() {
         "no members".to_owned()
     } else {
-        format!("the members {}", members.join(", "))
+        format!("the members {}", who_list(members))
     }
 }
 
@@ -3417,7 +3490,7 @@ mod tests {
                 was: ServerRole::Viewer,
                 role: ServerRole::Admin,
             }),
-            "The role of the account dora changes from viewer to administrator."
+            "The role of the account dora (id i) changes from viewer to administrator."
         );
         assert!(
             one(Stored::UserDisable {
@@ -3455,19 +3528,19 @@ mod tests {
                 name: "staff".into(),
                 id: id(),
                 revision: 1,
-                was: vec!["a".into(), "b".into()],
-                members: vec!["b".into(), "c".into()],
+                was: vec![Who::of("a"), Who::of("b")],
+                members: vec![Who::of("b"), Who::of("c")],
             }),
-            "The group staff gains c. The group staff loses a."
+            "The group staff (id i) gains c (id id-c). The group staff (id i) loses a (id id-a)."
         );
         assert!(
             one(Stored::GroupDelete {
                 name: "staff".into(),
                 id: id(),
                 revision: 1,
-                members: vec!["a".into()],
+                members: vec![Who::of("a")],
             })
-            .contains("access rules of spaces that name it. It has the members a now.")
+            .contains("spaces that name it. It has the members a (id id-a) now.")
         );
     }
 
@@ -3609,7 +3682,7 @@ mod tests {
                         id: "i".into(),
                         revision: 1,
                         was: Vec::new(),
-                        members: vec!["u".into()],
+                        members: vec![Who::of("u")],
                     },
                     "group_delete" => Stored::GroupDelete {
                         name: "g".into(),

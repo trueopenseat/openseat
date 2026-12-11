@@ -199,7 +199,14 @@ pub async fn show(
                 format!(" {made} of the {total} lines above were made before it stopped.")
             })
             .unwrap_or_default();
+        // A review of an account or a group has no space and no secret.
+        let administration = named_thing(&row) != "space";
         let note = match &row.outcome {
+            Some(done) if done == "done" && administration => {
+                "This review was agreed to and its changes were made in the Hub. A one-time \
+                 password, if it made one, was shown once and is not kept."
+                    .to_owned()
+            }
             Some(begun) if begun == "begun" => {
                 "This review was agreed to. The Hub took its changes and is making them: one \
                  that replaces the instances can still fail. The space's page shows how it ends."

@@ -15,6 +15,7 @@ use openseat_auth::dashboard::challenge_of;
 use openseat_store::repo::{GroupRepo, ReviewRepo, SessionRepo, UserRepo};
 use plain_hub::{PASSWORD, PlainHub};
 use serde_json::{Value, json};
+use std::os::unix::fs::PermissionsExt;
 
 const ON: &str = "[dashboard]\nenabled = true\nhost = \"dash.test\"\n";
 const MINUTE: i64 = 60_000;
@@ -288,10 +289,7 @@ fn a_role_is_changed_an_account_disabled_enabled_and_its_password_reset() {
     // Role.
     let id = w.prepared(json!({ "kind": "user_role", "name": "erin", "role": "publisher" }));
     let text = w.page(&id).text();
-    assert!(
-        text.contains("The role of the account erin changes from viewer to publisher."),
-        "{text}"
-    );
+    assert!(text.contains("changes from viewer to publisher."), "{text}");
     assert_eq!(w.agree(&id, "erin").status, 303);
     assert_eq!(
         w.user("erin").unwrap().role,
@@ -299,7 +297,11 @@ fn a_role_is_changed_an_account_disabled_enabled_and_its_password_reset() {
     );
     // Disable: its sessions end.
     let id = w.prepared(json!({ "kind": "user_disable", "name": "erin" }));
-    assert!(w.page(&id).text().contains("The account erin is disabled"));
+    assert!(
+        w.page(&id)
+            .text()
+            .contains("is disabled: it cannot sign in")
+    );
     assert_eq!(w.agree(&id, "erin").status, 303);
     assert!(w.user("erin").unwrap().disabled);
     // Enable.
@@ -334,7 +336,7 @@ fn a_group_is_created_changed_in_its_members_and_deleted() {
     }));
     let text = w.page(&id).text();
     assert!(
-        text.contains("The group staff is created with the members fay, gus."),
+        text.contains("The group staff is created with the members fay (id"),
         "{text}"
     );
     assert!(text.contains("type the name of the group"), "{text}");
@@ -347,15 +349,19 @@ fn a_group_is_created_changed_in_its_members_and_deleted() {
         "kind": "group_members", "name": "staff", "add": ["hal"], "remove": ["fay"]
     }));
     let text = w.page(&id).text();
-    assert!(text.contains("The group staff gains hal."), "{text}");
-    assert!(text.contains("The group staff loses fay."), "{text}");
+    assert!(text.contains("gains hal (id"), "{text}");
+    assert!(text.contains("loses fay (id"), "{text}");
     assert_eq!(w.agree(&id, "staff").status, 303);
     assert_eq!(
         w.group_members("staff"),
         Some(vec!["gus".into(), "hal".into()])
     );
     let id = w.prepared(json!({ "kind": "group_delete", "name": "staff" }));
-    assert!(w.page(&id).text().contains("The group staff is deleted"));
+    assert!(
+        w.page(&id)
+            .text()
+            .contains("is deleted, with its memberships")
+    );
     assert_eq!(w.agree(&id, "staff").status, 303);
     assert_eq!(w.group_members("staff"), None);
 }
@@ -579,5 +585,189 @@ fn a_change_in_between_refuses_the_review_and_nothing_is_made() {
     assert_eq!(
         w.user("oz").unwrap().role,
         openseat_store::model::ServerRole::Viewer
+    );
+}
+
+/// A Hub whose provider `corp` (the host's accounts) maps the provider's group
+/// `developers` to the group `devs`, with the administrator `boss`, whose
+/// session signed in just now and who has a dashboard token.
+fn world_with_a_provider() -> World {
+    let secret = tempfile::Builder::new()
+        .prefix("osc")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let file = secret.path().join("secret");
+    std::fs::write(&file, "x").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let hub = PlainHub::start(&format!(
+        "{ON}[auth]\n[[auth.providers]]\nid = \"corp\"\nname = \"Corp\"\ntype = \"oidc\"\n\
+         issuer = \"https://idp.example.test\"\nclient_id = \"hub\"\n\
+         client_secret_file = \"{}\"\ncreate_accounts = [\"developers\"]\n\
+         [auth.providers.group_map]\ndevelopers = \"devs\"\n",
+        file.display()
+    ));
+    std::mem::forget(secret);
+    let cookie = hub.cookie_of("admin");
+    let token = token_of(&hub, &cookie, "admin-1");
+    World { hub, cookie, token }
+}
+
+#[test]
+fn a_group_of_a_provider_and_a_name_the_provider_maps_are_refused_when_prepared() {
+    let w = world_with_a_provider();
+    let _ = w.hub.person("pat", "viewer");
+    // A group whose members come from the provider.
+    w.hub.runtime.block_on(async {
+        use openseat_store::model::Group;
+        use openseat_types::id::GroupId;
+        let now = w.hub.app.now();
+        w.hub
+            .app
+            .store
+            .insert_group(&Group {
+                id: GroupId::new(),
+                created_at: now,
+                updated_at: now,
+                revision: 1,
+                name: "from-corp".to_owned(),
+                source: "corp".to_owned(),
+            })
+            .await
+            .unwrap();
+    });
+    let reply = w.prepare(json!({ "kind": "group_members", "name": "from-corp", "add": ["pat"] }));
+    assert_eq!(reply.status, 400, "{}", reply.text());
+    assert!(
+        reply.text().contains("belongs to the sign-in provider"),
+        "{}",
+        reply.text()
+    );
+    // A name the provider's map makes the provider's.
+    // (The Hub made the group `devs` when it started; with it gone, the name
+    // is still the provider's.)
+    let gone = w.admin_api("DELETE", "/api/v1/groups/devs", None);
+    assert!(gone.status == 204 || gone.status == 404, "{}", gone.text());
+    let reply = w.prepare(json!({ "kind": "group_create", "name": "devs", "members": [] }));
+    assert!(reply.status >= 400, "{}", reply.text());
+    assert_eq!(code_of(&reply), "conflict.name_taken", "{}", reply.text());
+    assert!(reply.text().contains("group_map"), "{}", reply.text());
+    assert!(w.group_members("devs").is_none());
+}
+
+#[test]
+fn an_administrator_demoted_or_disabled_before_agreeing_makes_nothing() {
+    let w = world();
+    for name in ["boss", "chief"] {
+        let _ = w.hub.person(name, "admin");
+    }
+    for (who, how) in [
+        ("boss", json!({ "role": "viewer" })),
+        ("chief", json!({ "disabled": true })),
+    ] {
+        let cookie = w.hub.cookie_of(who);
+        let token = token_of(&w.hub, &cookie, &format!("{who}-1"));
+        let body = json!({
+            "changes": [{ "kind": "user_create", "name": format!("by-{who}"), "role": "viewer" }],
+            "return_to": "/"
+        });
+        let made = call(&w.hub, "POST", "/api/v1/reviews", &token, Some(&body));
+        assert_eq!(made.status, 201, "{}", made.text());
+        let id = made.json()["id"].as_str().unwrap().to_owned();
+        // Another administrator changes the person before they agree.
+        let revision = w.user(who).unwrap().revision.to_string();
+        let patched = common::http(
+            w.hub.port,
+            "PATCH",
+            &w.hub.host(),
+            &format!("/api/v1/users/{who}"),
+            &[
+                ("Authorization", &format!("Bearer {}", w.hub.admin)),
+                ("Content-Type", "application/json"),
+                ("If-Match", &revision),
+            ],
+            Some(how.to_string().as_bytes()),
+        );
+        assert_eq!(patched.status, 200, "{}", patched.text());
+        let reply = agree(&w.hub, &cookie, &id, PASSWORD, &format!("by-{who}"));
+        if who == "boss" {
+            // Still signed in, no longer an administrator.
+            assert_eq!(reply.status, 403, "{who}: {}", reply.text());
+        } else {
+            // The disabled account's sessions ended: sent to sign in.
+            assert_eq!(reply.status, 303, "{who}: {}", reply.text());
+            assert!(
+                reply
+                    .header("location")
+                    .unwrap()
+                    .starts_with("/auth/signin"),
+                "{:?}",
+                reply.header("location")
+            );
+        }
+        assert!(w.user(&format!("by-{who}")).is_none(), "{who} made it");
+    }
+}
+
+#[test]
+fn a_member_gone_in_between_or_an_account_made_again_refuses_the_review() {
+    let w = world();
+    for name in ["mia", "ned", "oz"] {
+        let _ = w.hub.person(name, "viewer");
+    }
+    w.hub.group("crew", &["mia", "ned"]);
+    let delete_ned = || {
+        let reply = w.admin_api("DELETE", "/api/v1/users/ned", None);
+        assert_eq!(reply.status, 204, "{}", reply.text());
+    };
+    // A member account is deleted while a review of the group waits: the
+    // group's revision does not move, the list of members does.
+    let before = w.admin_api("GET", "/api/v1/groups/crew", None).json()["revision"].clone();
+    let id = w.prepared(json!({ "kind": "group_delete", "name": "crew" }));
+    delete_ned();
+    assert_eq!(
+        w.admin_api("GET", "/api/v1/groups/crew", None).json()["revision"],
+        before,
+        "the group's revision did not move"
+    );
+    let failed = w.agree(&id, "crew");
+    assert_eq!(failed.status, 409, "{}", failed.text());
+    assert_eq!(w.group_members("crew"), Some(vec!["mia".into()]));
+    // The words give each member with the id.
+    let _ = w.hub.person("ned", "viewer");
+    let id = w.prepared(json!({ "kind": "group_members", "name": "crew", "add": ["ned"] }));
+    let text = w.page(&id).text();
+    let ned = w.user("ned").unwrap();
+    assert!(text.contains(&format!("ned (id {})", ned.id)), "{text}");
+    // An account made again under the name is another account.
+    delete_ned();
+    let _ = w.hub.person("ned", "viewer");
+    let failed = w.agree(&id, "crew");
+    assert_eq!(failed.status, 409, "{}", failed.text());
+    assert_eq!(w.group_members("crew"), Some(vec!["mia".into()]));
+    let id = w.prepared(json!({ "kind": "user_role", "name": "oz", "role": "publisher" }));
+    let reply = w.admin_api("DELETE", "/api/v1/users/oz", None);
+    assert_eq!(reply.status, 204, "{}", reply.text());
+    let _ = w.hub.person("oz", "viewer");
+    let failed = w.agree(&id, "oz");
+    assert_eq!(failed.status, 409, "{}", failed.text());
+    assert_eq!(
+        w.user("oz").unwrap().role,
+        openseat_store::model::ServerRole::Viewer
+    );
+}
+
+#[test]
+fn free_text_in_the_words_is_made_visible() {
+    let w = world();
+    let reply = w.prepare(json!({
+        "kind": "user_create", "name": "pia", "email": "pia@example.test\u{202e}gnp", "role": "viewer"
+    }));
+    assert_eq!(reply.status, 201, "{}", reply.text());
+    let id = reply.json()["id"].as_str().unwrap().to_owned();
+    let text = w.page(&id).text();
+    assert!(!text.contains('\u{202e}'), "{text}");
+    assert!(
+        text.contains("example.test\u{27e8}202e\u{27e9}gnp") || text.contains("202e"),
+        "{text}"
     );
 }

@@ -143,6 +143,47 @@ impl UserRepo for SqliteStore {
         })
     }
 
+    async fn update_user_keeping_an_admin(&self, user: &User) -> StoreResult<User> {
+        // One statement on the one writer: the count and the write cannot be
+        // parted by another change.
+        let done = sqlx::query(
+            "UPDATE users SET updated_at = ?, revision = revision + 1, name = ?, email = ?,
+                role = ?, password_hash = ?, must_change_password = ?, otp_expires_at = ?,
+                disabled = ?, mail_off = ?, email_verified = ?
+             WHERE id = ? AND revision = ?
+               AND (NOT (role = 'admin' AND disabled = 0) OR ?
+                    OR EXISTS (SELECT 1 FROM users o WHERE o.id <> users.id
+                               AND o.role = 'admin' AND o.disabled = 0))",
+        )
+        .bind(user.updated_at)
+        .bind(&user.name)
+        .bind(&user.email)
+        .bind(user.role.as_str())
+        .bind(&user.password_hash)
+        .bind(user.must_change_password)
+        .bind(user.otp_expires_at)
+        .bind(user.disabled)
+        .bind(user.mail_off)
+        .bind(user.email_verified)
+        .bind(user.id.to_string())
+        .bind(user.revision)
+        .bind(user.role.as_str() == "admin" && !user.disabled)
+        .execute(&self.writer)
+        .await
+        .map_err(map_error)?;
+        if done.rows_affected() == 0 {
+            return Err(match self.user_on(&self.writer, user.id).await? {
+                Some(stored) if stored.revision == user.revision => StoreError::InUse,
+                Some(_) => StoreError::Conflict,
+                None => StoreError::NotFound,
+            });
+        }
+        Ok(User {
+            revision: user.revision + 1,
+            ..user.clone()
+        })
+    }
+
     async fn user_number(&self, id: UserId) -> StoreResult<Option<i64>> {
         let number: Option<Option<i64>> =
             sqlx::query_scalar("SELECT number FROM users WHERE id = ?")
