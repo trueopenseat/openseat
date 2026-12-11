@@ -896,7 +896,7 @@ async fn a_rollback_run_is_taken_by_the_holder_only_and_its_asker_follows_the_ro
 /// the runs that another member ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_asker_that_may_not_start_follows_the_row_of_a_run_another_member_took() {
-    let (one, two) = two(RunLimits::default()).await;
+    let (one, _two) = two(RunLimits::default()).await;
     let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     one.deployer.gate_starts({
         let closed = Arc::clone(&closed);
