@@ -1460,6 +1460,16 @@ async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems:
     // installation on SQLite has one node.
     if shared {
         check_likeness(out, config, &rows, problems).await;
+        if live.len() > 1 {
+            use openseat_store::repo::SpaceRepo;
+            if let Ok(spaces) = store.list_spaces().await {
+                let pairs: Vec<_> = spaces
+                    .iter()
+                    .map(|s| (s.name.to_string(), s.settings.capacity.nodes))
+                    .collect();
+                check_one_node_spaces(out, config, &pairs);
+            }
+        }
     }
     check_filesystem(
         out,
@@ -1471,6 +1481,50 @@ async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems:
         problems,
     )
     .await;
+}
+
+/// A space on one node cannot be sent to its holder by a path-addressed
+/// address: only the subdomain mode lets the Hub redirect a browser
+/// there (§5, piece 5.2c3). Says which spaces are such, in a mode that
+/// is not `subdomain`.
+fn one_node_path_spaces(
+    mode: openseat_types::api::meta::ContentMode,
+    spaces: &[(String, Option<openseat_types::settings::Nodes>)],
+) -> Vec<String> {
+    use openseat_types::settings::Nodes;
+    if mode == openseat_types::api::meta::ContentMode::Subdomain {
+        return Vec::new();
+    }
+    let mut names: Vec<String> = spaces
+        .iter()
+        .filter(|(_, nodes)| *nodes == Some(Nodes::One))
+        .map(|(name, _)| name.clone())
+        .collect();
+    names.sort();
+    names
+}
+
+fn check_one_node_spaces(
+    out: &mut String,
+    config: &HubConfig,
+    spaces: &[(String, Option<openseat_types::settings::Nodes>)],
+) {
+    let names = one_node_path_spaces(config.content.mode, spaces);
+    if names.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "  warning: the spaces {} are set to run on one node, and content is addressed by \
+         path (`content.mode` is not `subdomain`) with several nodes as members. A browser \
+         that reaches a node that does not hold such a space is told so (503) and not sent \
+         to the holder. Use the subdomain mode, or run one node",
+        names
+            .iter()
+            .map(|n| format!("`{n}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
 }
 
 /// The likeness of the nodes (§6, piece 5.2b3; C136(3)): the member
@@ -2583,6 +2637,30 @@ fn writable_by(path: &Path, who: &HubUser, directory: bool) -> Result<bool, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [5.2c3] `check` names the spaces on one node where content is
+    /// addressed by path, and says nothing in the subdomain mode.
+    #[test]
+    fn spaces_on_one_node_are_named_only_where_content_is_addressed_by_path() {
+        use openseat_types::api::meta::ContentMode;
+        use openseat_types::settings::Nodes;
+        let spaces = vec![
+            ("b".to_owned(), Some(Nodes::One)),
+            ("a".to_owned(), Some(Nodes::One)),
+            ("c".to_owned(), Some(Nodes::Any)),
+            ("d".to_owned(), None),
+        ];
+        assert_eq!(
+            one_node_path_spaces(ContentMode::Host, &spaces),
+            vec!["a", "b"]
+        );
+        assert_eq!(
+            one_node_path_spaces(ContentMode::SameOrigin, &spaces),
+            vec!["a", "b"]
+        );
+        assert!(one_node_path_spaces(ContentMode::Subdomain, &spaces).is_empty());
+        assert!(one_node_path_spaces(ContentMode::Host, &spaces[2..]).is_empty());
+    }
 
     /// [5.2a2, C112] `check` fails a runtime directory on a disk, and
     /// warns for a unit that would remove the directory at a stop.
