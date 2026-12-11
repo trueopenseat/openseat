@@ -317,7 +317,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let keys = Keys::load_or_create(dir.path()).unwrap();
         let plain = fingerprints(&config(), &keys, None, "p");
-        let changes: [(&str, fn(&mut HubConfig)); 3] = [
+        type Change = fn(&mut HubConfig);
+        let changes: [(&str, Change); 3] = [
             ("notifications.enabled", |c| c.notifications.enabled = true),
             ("notifications.allow_hosts", |c| {
                 c.notifications.allow_hosts = vec!["alerts.example.com".to_owned()];
