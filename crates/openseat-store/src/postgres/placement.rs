@@ -66,6 +66,14 @@ const BOUND_COUNTED: &str = "SELECT b.node_id FROM bound_instances b
            OR (n.state = 'left' AND n.ended_why = 'stopped_running'
                AND n.cleaned_at IS NULL))";
 
+/// The members that are active, with what they publish: the claimant of a
+/// minimum is compared with those among them that have the spec (C160(2)).
+/// A draining member is not `active`.
+const ACTIVE_PEERS: &str = "SELECT n.id AS node_id, b.published
+    FROM nodes n LEFT JOIN node_beats b ON b.node_id = n.id
+    WHERE n.state = 'active'
+    ORDER BY n.id";
+
 const BOUND: &str = "SELECT node_id FROM bound_instances
     WHERE space_id = $1 AND user_id = $2";
 
@@ -254,6 +262,10 @@ fn row_from(row: &PgRow) -> StoreResult<Row> {
 
 fn state_from(row: &PgRow) -> StoreResult<MemberState> {
     word(row, "state", MemberState::parse)
+}
+
+fn peer_from(row: &PgRow) -> StoreResult<(String, Option<String>)> {
+    Ok((get(row, "node_id")?, get(row, "published")?))
 }
 
 fn node_from(row: &PgRow) -> StoreResult<String> {
@@ -481,7 +493,21 @@ async fn facts_in(tx: &mut Tx<'_>, space: &str, node: &str, user: Option<&str>) 
         held,
         bound,
         holder,
+        peers: Vec::new(),
     })
+}
+
+/// The active members that the spread of a minimum compares the claimant
+/// with (C160(2)), read under the placement row's lock.
+async fn peers_in(tx: &mut Tx<'_>, space: &str) -> TxResult<Vec<rules::Peer>> {
+    let rows = tx.all(sql(ACTIVE_PEERS), peer_from).await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, published)| rules::Peer {
+            id,
+            has_spec: rules::has_spec(published.as_deref(), space),
+        })
+        .collect())
 }
 
 /// Sets an entry's count, and removes the row at zero.
@@ -526,7 +552,10 @@ async fn claim_in(tx: &mut Tx<'_>, claim: &PlaceClaim) -> TxResult<End<Claimed>>
     let node = claim.node.as_str();
     let user = claim.user.map(|user| user.to_string());
     tx.guard_placement(&space).await?;
-    let facts = facts_in(tx, &space, node, user.as_deref()).await?;
+    let mut facts = facts_in(tx, &space, node, user.as_deref()).await?;
+    if facts.spread_matters(claim) {
+        facts.peers = peers_in(tx, &space).await?;
+    }
     let verdict = rules::claim(&facts, claim);
     if verdict.minimum.is_none() && verdict.holder.is_none() && verdict.answer != Claimed::Yes {
         return Ok(End::Rollback(verdict.answer));

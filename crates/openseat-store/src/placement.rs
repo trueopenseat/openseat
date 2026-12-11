@@ -76,6 +76,33 @@ pub(crate) struct Held {
     pub draining: bool,
 }
 
+/// How long a space that is below its minimum is spread one place per
+/// node: before this, a node that holds more of its instances than an
+/// active member that has its spec is refused (C160(2)).
+pub(crate) const SPREAD_MS: u64 = 30_000;
+
+/// An active member that is not draining, as far as the spread of a
+/// minimum reads it (C160(2)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Peer {
+    pub id: String,
+    /// The member publishes that it has the space's spec: [`has_spec`].
+    pub has_spec: bool,
+}
+
+/// Whether the text a member publishes with its heartbeat names `space`
+/// among the spaces it has a spec of (`specs`). A text that is absent or
+/// cannot be read names none.
+pub(crate) fn has_spec(published: Option<&str>, space: &str) -> bool {
+    let Some(serde_json::Value::Object(fields)) =
+        published.and_then(|text| serde_json::from_str(text).ok())
+    else {
+        return false;
+    };
+    matches!(fields.get("specs"), Some(serde_json::Value::Array(items))
+        if items.iter().any(|item| item.as_str() == Some(space)))
+}
+
 /// What a decision reads under the lock.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Facts {
@@ -88,9 +115,47 @@ pub(crate) struct Facts {
     pub bound: Option<String>,
     /// The member the row names as holder (C75).
     pub holder: Option<String>,
+    /// The active members that are not draining, read only for a claim
+    /// that [`Facts::spread_matters`] says may need them; empty else.
+    pub peers: Vec<Peer>,
 }
 
 impl Facts {
+    /// Whether a claim may be refused by the spread of the minimum, and
+    /// the members must be read: it is for the minimum, the space has
+    /// been below it for less than [`SPREAD_MS`], and the claimant holds
+    /// some of the space's instances (it cannot hold more than another
+    /// otherwise).
+    pub(crate) fn spread_matters(&self, claim: &PlaceClaim) -> bool {
+        let Some(row) = self.row else {
+            return false;
+        };
+        claim.reason == ClaimReason::Minimum
+            && claim.short_for_ms < SPREAD_MS
+            && claim.wanted == row.wanted
+            && self.of_node(claim.node.as_str(), row.wanted) > 0
+    }
+
+    /// The instances `node` has started for the number `wanted`.
+    fn of_node(&self, node: &str, wanted: i64) -> i64 {
+        self.held
+            .iter()
+            .filter(|held| held.owner == node && held.wanted == wanted)
+            .map(|held| held.count)
+            .sum()
+    }
+
+    /// Whether the claimant holds more of the space's instances than an
+    /// active member that has the space's spec and is not draining
+    /// (C160(2)).
+    fn holds_more_than_a_peer(&self, node: &str, wanted: i64) -> bool {
+        let mine = self.of_node(node, wanted);
+        self.peers
+            .iter()
+            .filter(|peer| peer.has_spec && peer.id != node)
+            .any(|peer| self.of_node(&peer.id, wanted) < mine)
+    }
+
     /// The instances started for the number `wanted`.
     fn at(&self, wanted: i64) -> i64 {
         self.held
@@ -231,6 +296,10 @@ pub(crate) fn claim(facts: &Facts, claim: &PlaceClaim) -> Verdict<Claimed> {
                 && within_max
                 && facts.standing != Some(MemberState::Draining)
                 && facts.staying_at(row.wanted) < min
+                // A space below its minimum is spread one place per
+                // node for a while (C160(2)).
+                && !(claim.short_for_ms < SPREAD_MS
+                    && facts.holds_more_than_a_peer(claim.node.as_str(), row.wanted))
         }
     };
     answered(if room { Claimed::Yes } else { Claimed::Full })
@@ -344,11 +413,20 @@ mod tests {
             held,
             bound: None,
             holder: None,
+            peers: Vec::new(),
+        }
+    }
+
+    fn peer(id: &str, has_spec: bool) -> Peer {
+        Peer {
+            id: id.to_owned(),
+            has_spec,
         }
     }
 
     fn asked(wanted: i64, max: u32, min: u32, reason: ClaimReason) -> PlaceClaim {
         PlaceClaim {
+            short_for_ms: 0,
             node: NodeId("a".to_owned()),
             space: SpaceId::new(),
             version: VersionId::new(),
@@ -521,5 +599,52 @@ mod tests {
         one.limits.one = true;
         let verdict = claim(&draining, &one);
         assert_eq!((verdict.answer, verdict.holder), (Claimed::Full, None));
+    }
+
+    /// [C160(2)] A claim for the minimum by a node that holds more than
+    /// an active member that has the spec is refused for 30 seconds.
+    #[test]
+    fn a_minimum_is_spread_for_thirty_seconds() {
+        let mut claimed = asked(1, 4, 3, ClaimReason::Minimum);
+        let mut state = facts(1, vec![held("a", 1, 1, false)]);
+        state.peers = vec![peer("a", true), peer("b", true), peer("c", true)];
+        // A holds one, B and C none: A waits.
+        for waited in [0, 1, SPREAD_MS - 1] {
+            claimed.short_for_ms = waited;
+            assert_eq!(claim(&state, &claimed).answer, Claimed::Full, "{waited}");
+        }
+        // After the bound any node may claim, as before.
+        claimed.short_for_ms = SPREAD_MS;
+        assert_eq!(claim(&state, &claimed).answer, Claimed::Yes);
+        // A node that holds no more than every other claims at once.
+        claimed.short_for_ms = 0;
+        let mut even = facts(1, vec![held("a", 1, 1, false), held("b", 1, 1, false)]);
+        even.peers = vec![peer("a", true), peer("b", true)];
+        assert_eq!(claim(&even, &claimed).answer, Claimed::Yes);
+        // The node that holds none claims at once.
+        claimed.node = NodeId("b".to_owned());
+        assert_eq!(claim(&state, &claimed).answer, Claimed::Yes);
+        // Members that have no spec, and those that are not peers, are
+        // not waited for.
+        claimed.node = NodeId("a".to_owned());
+        state.peers = vec![peer("a", true), peer("b", false)];
+        assert_eq!(claim(&state, &claimed).answer, Claimed::Yes);
+        // Demand is not spread.
+        state.peers = vec![peer("a", true), peer("b", true)];
+        let mut demand = asked(1, 4, 3, ClaimReason::Demand);
+        demand.short_for_ms = 0;
+        assert_eq!(claim(&state, &demand).answer, Claimed::Yes);
+    }
+
+    #[test]
+    fn what_a_member_publishes_names_the_specs_it_has() {
+        assert!(has_spec(
+            Some(r#"{"specs":["s1","s2"],"can_start":true}"#),
+            "s2"
+        ));
+        assert!(!has_spec(Some(r#"{"specs":["s1"]}"#), "s2"));
+        assert!(!has_spec(Some(r#"{"can_start":true}"#), "s2"));
+        assert!(!has_spec(Some("not json"), "s2"));
+        assert!(!has_spec(None, "s2"));
     }
 }

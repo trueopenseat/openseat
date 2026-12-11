@@ -48,7 +48,7 @@ use openseat_store::model::{Beat, Member, MemberState, Millis, NodeId};
 use openseat_store::repo::MemberRepo;
 use openseat_store::{DatabaseKind, HubStore, lease_clock};
 use openseat_types::ErrorCode;
-use openseat_types::id::VersionId;
+use openseat_types::id::{SpaceId, VersionId};
 use openseat_types::paths::Layout;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -238,6 +238,11 @@ pub struct Published {
     /// must be exact.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spaces: Vec<SpacePublished>,
+    /// The spaces the node has a spec of (C160(2)): the store compares a
+    /// claim for a space's minimum with the active members that publish
+    /// the space here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub specs: Vec<SpaceId>,
     /// Whether the node can still start instances within its host
     /// limits.
     #[serde(default)]
@@ -287,6 +292,9 @@ impl Published {
                     .collect(),
                 _ => Vec::new(),
             },
+            specs: part("specs")
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default(),
             can_start: part("can_start")
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default(),
@@ -318,6 +326,7 @@ impl Published {
         }
         write(&Published {
             spaces: Vec::new(),
+            specs: Vec::new(),
             ..self.clone()
         })
     }
@@ -1971,9 +1980,23 @@ mod tests {
         );
     }
 
+    /// [C160(2)] The spaces a node has a spec of are published under
+    /// `specs`, the name the store reads.
+    #[test]
+    fn the_specs_a_node_has_are_published_under_the_name_the_store_reads() {
+        let space = SpaceId::new();
+        let published = Published {
+            specs: vec![space],
+            ..Published::default()
+        };
+        let text = published.text();
+        assert_eq!(Published::read(Some(&text)), published);
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["specs"], serde_json::json!([space.to_string()]));
+    }
+
     #[test]
     fn a_published_value_of_more_than_256_kb_leaves_its_spaces_out() {
-        use openseat_types::id::SpaceId;
         let space = SpaceId::new();
         let version = VersionId::new();
         let spaces = |n: usize| {

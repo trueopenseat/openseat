@@ -179,6 +179,40 @@ pub(crate) struct Short {
     pub reason: ClaimReason,
 }
 
+/// How long the poll for the minimum may be silent about a space before
+/// the space is taken as not below it for a while: more than two polls,
+/// which are 5 seconds apart. The node's own view of how long the space
+/// has been short starts again after it (C160(2)).
+const SHORT_GAP_MS: u64 = 12_000;
+
+/// Since when the poll has told this node, without a break longer than
+/// [`SHORT_GAP_MS`], that a space is below its minimum for the number
+/// `wanted`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShortSeen {
+    pub wanted: i64,
+    pub since: u64,
+    pub last: u64,
+}
+
+impl ShortSeen {
+    /// What the poll's word at `now` makes of what was seen before.
+    fn told(seen: Option<ShortSeen>, wanted: i64, now: u64) -> ShortSeen {
+        match seen {
+            Some(seen)
+                if seen.wanted == wanted && now.saturating_sub(seen.last) <= SHORT_GAP_MS =>
+            {
+                ShortSeen { last: now, ..seen }
+            }
+            _ => ShortSeen {
+                wanted,
+                since: now,
+                last: now,
+            },
+        }
+    }
+}
+
 /// `call`, or `None` when it took longer than `limit` on the
 /// dispatcher's clock.
 async fn timed<T>(ctx: &Ctx, limit: Duration, call: impl Future<Output = T>) -> Option<T> {
@@ -235,18 +269,31 @@ pub(crate) async fn claim_for_start(
     spec: &WantedSpec,
     reason: ClaimReason,
 ) -> StartPlace {
-    let user = shared.lock().instances.get(instance).and_then(|i| i.user);
+    let (user, short_for) = {
+        let core = shared.lock();
+        let user = core.instances.get(instance).and_then(|i| i.user);
+        // How long this node has been told that the space is below its
+        // minimum, for the claim that spreads the minimum (C160(2)).
+        let short_for = match core.short_seen {
+            Some(seen) if reason == ClaimReason::Minimum && seen.wanted == spec.wanted => {
+                ctx.clock.now().saturating_sub(seen.since)
+            }
+            _ => 0,
+        };
+        (user, short_for)
+    };
     let asked = async {
         let guard = ops(ctx).await;
         let answer = placed
             .placement
-            .claim(
+            .claim_after(
                 shared.id,
                 spec.version_id,
                 spec.wanted,
                 limits_of(spec),
                 reason,
                 user,
+                short_for,
             )
             .await;
         (answer, guard)
@@ -544,6 +591,9 @@ impl Dispatcher {
         let noted = {
             let mut core = shared.lock();
             let now = self.ctx.clock.now();
+            if reason == ClaimReason::Minimum {
+                core.short_seen = Some(ShortSeen::told(core.short_seen, wanted, now));
+            }
             // The number the space works to, not of the spec in use: a
             // change under way for this number is not stale, and asking
             // for the spec again would replace it (C144(1)).

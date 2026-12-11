@@ -556,6 +556,123 @@ async fn a_space_below_its_minimum_gets_an_instance_after_the_wait() {
     assert!(matches!(waiting.await.unwrap(), Acquired::Granted(_)));
 }
 
+/// [C160(2)] The nodes' polls are not aligned, and a space below its
+/// minimum is spread one place per node: the node that was told first
+/// does not take a second while another that has the spec holds none,
+/// until the space has been short for 30 seconds.
+#[tokio::test]
+async fn a_minimum_is_spread_over_nodes_whose_polls_are_not_aligned() {
+    let places = Places::default();
+    let app = service(4).tune(|s| s.capacity.min_instances = Some(3));
+    let first = Hub::new();
+    let second = Hub::new();
+    let third = Hub::new();
+    let nodes = [
+        first.join(&places, None),
+        second.join(&places, None),
+        third.join(&places, None),
+    ];
+    for hub in [&first, &second, &third] {
+        wanted(hub, &app, "h1").await;
+    }
+    assert_eq!(places.minimum(app.space), 3);
+    // One poll of a node: told, and its wait is over.
+    let poll = |hub: &Hub| {
+        let missing = 3_u32.saturating_sub(places.current(app.space)).max(1);
+        assert_eq!(hub.d.below_minimum(app.space, 0, missing), Noted::Waits);
+    };
+    let minimum = |places: &Places| {
+        claims(places)
+            .into_iter()
+            .filter(|(reason, _)| *reason == ClaimReason::Minimum)
+            .map(|(_, answer)| answer)
+            .collect::<Vec<_>>()
+    };
+
+    // The first node's poll comes, it takes a place; its next poll, five
+    // seconds later, finds two missing and the others not yet asked.
+    poll(&first);
+    first.advance(Duration::from_millis(600)).await;
+    assert_eq!(minimum(&places), vec![Claimed::Yes]);
+    first.run(secs(5)).await;
+    poll(&first);
+    first.advance(Duration::from_millis(1200)).await;
+    assert_eq!(minimum(&places), vec![Claimed::Yes, Claimed::Full]);
+    assert_eq!(places.of(&nodes[0].id, app.space), 1);
+    // The others' polls come a little later: each takes one.
+    poll(&second);
+    second.advance(Duration::from_millis(600)).await;
+    poll(&third);
+    third.advance(Duration::from_millis(600)).await;
+    assert_eq!(
+        minimum(&places),
+        vec![Claimed::Yes, Claimed::Full, Claimed::Yes, Claimed::Yes]
+    );
+    for node in &nodes {
+        assert_eq!(places.of(&node.id, app.space), 1);
+    }
+    assert_eq!(places.current(app.space), 3);
+}
+
+/// [C160(2)] A node that cannot get the others to take their places
+/// waits for them at most 30 seconds of the space being short; a break of
+/// the polls longer than two of them starts the 30 seconds again.
+#[tokio::test]
+async fn a_node_that_holds_more_waits_thirty_seconds_for_the_others() {
+    let places = Places::default();
+    let app = service(4).tune(|s| s.capacity.min_instances = Some(3));
+    let hub = Hub::new();
+    let node = hub.join(&places, None);
+    // Two more nodes of the cluster that never take a place.
+    places.node(std::sync::Arc::new(|| 0));
+    places.node(std::sync::Arc::new(|| 0));
+    wanted(&hub, &app, "h1").await;
+    let minimum = |places: &Places| {
+        claims(places)
+            .into_iter()
+            .filter(|(reason, _)| *reason == ClaimReason::Minimum)
+            .map(|(_, answer)| answer)
+            .collect::<Vec<_>>()
+    };
+    // One poll, then five seconds on its clock.
+    let poll = |missing: u32| {
+        assert_eq!(hub.d.below_minimum(app.space, 0, missing), Noted::Waits);
+    };
+    let five = async {
+        hub.advance(Duration::from_millis(1200)).await;
+        hub.run(Duration::from_millis(3800)).await;
+    };
+    poll(3);
+    five.await;
+    assert_eq!(minimum(&places), vec![Claimed::Yes]);
+    // Polls at 5, 10, ... 25 seconds: refused each time.
+    for round in 1..=5 {
+        poll(2);
+        hub.advance(Duration::from_millis(1200)).await;
+        hub.run(Duration::from_millis(3800)).await;
+        assert_eq!(minimum(&places).len(), 1 + round, "round {round}");
+        assert_eq!(places.of(&node.id, app.space), 1);
+    }
+    // No poll for 15 seconds: the node's count of the time starts again.
+    hub.run(secs(15)).await;
+    for round in 1..=6 {
+        poll(2);
+        hub.advance(Duration::from_millis(1200)).await;
+        hub.run(Duration::from_millis(3800)).await;
+        assert_eq!(
+            places.of(&node.id, app.space),
+            1,
+            "after the break, {round}"
+        );
+    }
+    // The poll 30 seconds after the first one since the break: any node
+    // may claim.
+    poll(2);
+    hub.advance(Duration::from_millis(1200)).await;
+    assert_eq!(places.of(&node.id, app.space), 2);
+    assert_eq!(minimum(&places).last(), Some(&Claimed::Yes));
+}
+
 /// The comparison subtracts what the node holds and does not run, and
 /// adds nothing.
 #[tokio::test]

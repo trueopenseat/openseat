@@ -630,6 +630,8 @@ cases! {
         conformance::placement::the_members_share_one_maximum,
     placement_a_draining_member_counts_for_no_minimum =>
         conformance::placement::a_draining_member_counts_for_no_minimum,
+    placement_the_minimum_is_spread_one_place_per_node =>
+        conformance::placement::the_minimum_is_spread_one_place_per_node,
     placement_entries_of_ended_members => conformance::placement::entries_of_ended_members,
 }
 

@@ -749,6 +749,7 @@ async fn new_instances_run_from_the_new_tree_and_the_old_tree_goes_with_its_last
         None => hub.store.declare_place(b.id, 0, 1).await.unwrap(),
     };
     let asked = PlaceClaim {
+        short_for_ms: 0,
         node: alpha.clone(),
         space: b.id,
         version: version.id,
@@ -1410,6 +1411,7 @@ impl openseat_types::ports::Placement for StorePort {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             let claim = PlaceClaim {
+                short_for_ms: 0,
                 node: self.node.clone(),
                 space,
                 version,

@@ -33,6 +33,7 @@ async fn a_member(store: &PgStore) -> Member {
 
 fn asked(node: &NodeId, space: SpaceId, version: VersionId, max: u32) -> PlaceClaim {
     PlaceClaim {
+        short_for_ms: 0,
         node: node.clone(),
         space,
         version,
@@ -577,6 +578,7 @@ async fn a_claim_and_the_member_s_orderly_stop_meet_no_deadlock() {
         let claim = asked(&member.id, space, version, 1);
         assert_eq!(handle.claim_place(&claim).await.unwrap(), Claimed::Yes);
         let again = PlaceClaim {
+            short_for_ms: 0,
             limits: PlaceLimits {
                 max: 4,
                 min: 0,

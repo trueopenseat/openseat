@@ -711,6 +711,8 @@ pub enum Asked {
 struct PlacesInner {
     wanted: BTreeMap<SpaceId, i64>,
     minimum: BTreeMap<SpaceId, u32>,
+    /// The nodes of the cluster, which all have every space's spec.
+    nodes: Vec<String>,
     /// By space, node, version and `wanted` number.
     entries: BTreeMap<(SpaceId, String, VersionId, i64), u32>,
     answers: Answers,
@@ -749,6 +751,16 @@ impl PlacesInner {
             .sum()
     }
 
+    /// What `node` has of the space for the space's present number.
+    fn of_current(&self, space: SpaceId, node: &str) -> u32 {
+        let wanted = self.wanted.get(&space).copied().unwrap_or(0);
+        self.entries
+            .iter()
+            .filter(|((s, n, _, w), _)| *s == space && n == node && *w == wanted)
+            .map(|(_, count)| *count)
+            .sum()
+    }
+
     fn all(&self, space: SpaceId) -> u32 {
         self.entries
             .iter()
@@ -772,8 +784,10 @@ impl Places {
 
     /// The port of a new node, which samples `starts` at every claim.
     pub fn node(&self, starts: Arc<dyn Fn() -> usize + Send + Sync>) -> NodePlaces {
+        let id = NodeId::new();
+        self.lock().nodes.push(id.as_str().to_owned());
         NodePlaces {
-            id: NodeId::new(),
+            id,
             places: self.clone(),
             starts,
             seen: Arc::default(),
@@ -913,6 +927,7 @@ impl NodePlaces {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 impl Placement for NodePlaces {
     fn name_of<'a>(&'a self, node: NodeId) -> PortFuture<'a, Result<Option<String>>> {
         Box::pin(async move { Ok(Some(format!("name-of-{}", node.as_str()))) })
@@ -926,6 +941,21 @@ impl Placement for NodePlaces {
         limits: PlaceLimits,
         reason: ClaimReason,
         user: Option<UserId>,
+    ) -> PortFuture<'a, Result<Claimed>> {
+        // A claim that says nothing of how long the space has been short
+        // is not spread.
+        self.claim_after(space, version, wanted, limits, reason, user, u64::MAX)
+    }
+
+    fn claim_after<'a>(
+        &'a self,
+        space: SpaceId,
+        version: VersionId,
+        wanted: i64,
+        limits: PlaceLimits,
+        reason: ClaimReason,
+        user: Option<UserId>,
+        short_for_ms: u64,
     ) -> PortFuture<'a, Result<Claimed>> {
         Box::pin(async move {
             self.seen.lock().unwrap().push((self.starts)());
@@ -967,7 +997,14 @@ impl Placement for NodePlaces {
                     ClaimReason::Candidate => within_twice,
                     ClaimReason::Demand => within_twice && current < limits.max,
                     ClaimReason::Minimum => {
-                        within_twice && current < limits.max && current < limits.min
+                        // C160(2): spread for 30 seconds, as the store's
+                        // rules do among nodes that all have the spec.
+                        let mine = inner.of_current(space, self.id.as_str());
+                        let spread = short_for_ms < 30_000
+                            && inner.nodes.iter().any(|node| {
+                                node != self.id.as_str() && inner.of_current(space, node) < mine
+                            });
+                        within_twice && current < limits.max && current < limits.min && !spread
                     }
                 };
                 if room {

@@ -1132,6 +1132,7 @@ async fn build_app(
                 let deployer = deployer.clone();
                 member.publish_with(Arc::new(move |published| {
                     published.spaces = dispatcher.published_spaces();
+                    published.specs = dispatcher.spaces_with_spec();
                     published.can_start = dispatcher.can_start();
                     published.unavailable = deployer.unavailable_versions();
                 }));

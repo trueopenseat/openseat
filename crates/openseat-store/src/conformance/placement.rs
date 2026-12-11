@@ -84,6 +84,7 @@ fn asked(
     reason: ClaimReason,
 ) -> PlaceClaim {
     PlaceClaim {
+        short_for_ms: 0,
         node: node.id.clone(),
         space,
         version,
@@ -681,6 +682,7 @@ pub async fn a_user_s_own_instance<S: Store>(store: &S) {
     let ada = UserId::new();
     assert_eq!(store.bound_instance(site, ada).await.unwrap(), None);
     let own = PlaceClaim {
+        short_for_ms: 0,
         user: Some(ada),
         ..asked(&alpha, site, one, 0, (4, 0), ClaimReason::Demand)
     };
@@ -812,6 +814,7 @@ pub async fn deleting_a_space_removes_its_placement<S: Store>(store: &S) {
     let ada = UserId::new();
     for space in [kept, plain, whole] {
         let own = PlaceClaim {
+            short_for_ms: 0,
             user: Some(ada),
             ..asked(&alpha, space, one, 0, (4, 1), ClaimReason::Demand)
         };
@@ -855,6 +858,7 @@ pub async fn a_member_that_leaves<S: Store>(store: &S) {
     let one = VersionId::new();
     let ada = UserId::new();
     let own = PlaceClaim {
+        short_for_ms: 0,
         user: Some(ada),
         ..asked(&alpha, site, one, 0, (4, 1), ClaimReason::Demand)
     };
@@ -918,6 +922,7 @@ pub async fn a_member_that_leaves<S: Store>(store: &S) {
     let beta = *beta;
     let other = a_space(store, "other").await;
     let own = PlaceClaim {
+        short_for_ms: 0,
         user: Some(ada),
         ..asked(&beta, other, one, 0, (4, 0), ClaimReason::Demand)
     };
@@ -935,6 +940,7 @@ pub async fn the_succession_moves_the_places<S: Store>(store: &S) {
     let one = VersionId::new();
     let ada = UserId::new();
     let own = PlaceClaim {
+        short_for_ms: 0,
         user: Some(ada),
         ..asked(&earlier, site, one, 0, (4, 2), ClaimReason::Demand)
     };
@@ -1124,10 +1130,12 @@ pub async fn the_members_share_one_maximum<S: Store>(store: &S) {
     let own = a_space(store, "own").await;
     let ada = UserId::new();
     let of_alpha = PlaceClaim {
+        short_for_ms: 0,
         user: Some(ada),
         ..asked(&alpha, own, one, 0, (4, 0), demand)
     };
     let of_beta = PlaceClaim {
+        short_for_ms: 0,
         node: beta.id.clone(),
         ..of_alpha.clone()
     };
@@ -1251,6 +1259,130 @@ pub async fn a_draining_member_counts_for_no_minimum<S: Store>(store: &S) {
     );
 }
 
+/// What a member publishes when it has the spec of `spaces` (C160(2)).
+fn publishing(spaces: &[SpaceId]) -> String {
+    let ids: Vec<String> = spaces.iter().map(ToString::to_string).collect();
+    serde_json::json!({ "specs": ids, "can_start": true }).to_string()
+}
+
+async fn publishes<S: Store>(store: &S, member: &Member, spaces: &[SpaceId]) {
+    store
+        .beat(&member.id, Some(&publishing(spaces)))
+        .await
+        .unwrap();
+}
+
+/// [C160(2)] A claim for the minimum, by a node that holds more of the
+/// space's instances than an active member that has its spec and is not
+/// draining, is refused while the space has been short for less than 30
+/// seconds; a member without the spec, a draining one and a space whose
+/// minimum is claimed after the 30 seconds do not hold it back.
+pub async fn the_minimum_is_spread_one_place_per_node<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let beta = further(store, "beta", &alpha).await;
+    let gamma = further(store, "gamma", &alpha).await;
+    let delta = further(store, "delta", &alpha).await;
+    let site = a_space(store, "site").await;
+    let other = a_space(store, "other").await;
+    let one = VersionId::new();
+    let limits = (6, 3);
+    let minimum = ClaimReason::Minimum;
+    let asked_after = |node: &Member, space: SpaceId, short_for_ms: u64| {
+        let mut claim = asked(node, space, one, 0, limits, minimum);
+        claim.short_for_ms = short_for_ms;
+        claim
+    };
+    // Alpha, beta and delta have the spec of the site; gamma has none.
+    publishes(store, &alpha, &[site, other]).await;
+    publishes(store, &beta, &[site, other]).await;
+    publishes(store, &gamma, &[other]).await;
+    publishes(store, &delta, &[site]).await;
+    assert!(store.drain_member(&delta.id, None).await.unwrap());
+
+    // Alpha holds nothing, as every other: it claims at once.
+    assert_eq!(
+        store
+            .claim_place(&asked_after(&alpha, site, 0))
+            .await
+            .unwrap(),
+        Claimed::Yes
+    );
+    // Alpha holds one and beta none: alpha waits, for the whole of the
+    // 30 seconds and not a millisecond less.
+    for waited in [0, 1, 29_999] {
+        assert_eq!(
+            store
+                .claim_place(&asked_after(&alpha, site, waited))
+                .await
+                .unwrap(),
+            Claimed::Full,
+            "after {waited} ms"
+        );
+    }
+    assert_eq!(counts_at(store, site, 0).await, 1);
+    // A refusal by the spread writes no place.
+    assert_eq!(
+        store.entries_of(site).await.unwrap(),
+        vec![entry(site, &alpha.id, one, 0, 1)]
+    );
+    // Beta holds none: it claims at once, though alpha holds one.
+    assert_eq!(
+        store
+            .claim_place(&asked_after(&beta, site, 0))
+            .await
+            .unwrap(),
+        Claimed::Yes
+    );
+    // Alpha and beta hold one each. Gamma has no spec of the site, and
+    // delta is draining: neither holds alpha back, though each holds none.
+    assert_eq!(
+        store
+            .claim_place(&asked_after(&alpha, site, 0))
+            .await
+            .unwrap(),
+        Claimed::Yes
+    );
+    assert_eq!(counts_at(store, site, 0).await, 3);
+
+    // After the 30 seconds any node may claim, as before.
+    assert_eq!(
+        store
+            .claim_place(&asked_after(&alpha, other, 0))
+            .await
+            .unwrap(),
+        Claimed::Yes
+    );
+    assert_eq!(
+        store
+            .claim_place(&asked_after(&alpha, other, 0))
+            .await
+            .unwrap(),
+        Claimed::Full
+    );
+    assert_eq!(
+        store
+            .claim_place(&asked_after(&alpha, other, 30_000))
+            .await
+            .unwrap(),
+        Claimed::Yes
+    );
+    // Only a claim for the minimum is spread: demand is not.
+    let mut demand = asked(&alpha, other, one, 0, limits, ClaimReason::Demand);
+    demand.short_for_ms = 0;
+    assert_eq!(store.claim_place(&demand).await.unwrap(), Claimed::Yes);
+    // And a space whose members publish nothing of it is not spread.
+    let bare = a_space(store, "bare").await;
+    for _ in 0..2 {
+        assert_eq!(
+            store
+                .claim_place(&asked_after(&alpha, bare, 0))
+                .await
+                .unwrap(),
+            Claimed::Yes
+        );
+    }
+}
+
 /// The entries of a `gone` member count for nothing, and those of a
 /// member that left as `stopped_running` for the maximum and the minimum
 /// until it is cleaned (C111). The cleaning deletes a member's entries
@@ -1276,6 +1408,7 @@ pub async fn entries_of_ended_members<S: Store>(store: &S) {
         );
     }
     let of_beta = PlaceClaim {
+        short_for_ms: 0,
         user: Some(ada),
         ..asked(&beta, own, one, 0, (4, 0), demand)
     };
@@ -1299,6 +1432,7 @@ pub async fn entries_of_ended_members<S: Store>(store: &S) {
     );
     // Its user's own instance is no one's.
     let of_alpha = PlaceClaim {
+        short_for_ms: 0,
         node: alpha.id.clone(),
         ..of_beta.clone()
     };
@@ -1348,6 +1482,7 @@ pub async fn entries_of_ended_members<S: Store>(store: &S) {
         Claimed::Full
     );
     let of_gamma_user = PlaceClaim {
+        short_for_ms: 0,
         node: gamma.id.clone(),
         ..of_beta.clone()
     };
@@ -1377,6 +1512,7 @@ pub async fn entries_of_ended_members<S: Store>(store: &S) {
     // earlier row that comes late takes nothing of that.
     let again = further(store, "beta", &alpha).await;
     let of_again = PlaceClaim {
+        short_for_ms: 0,
         node: again.id.clone(),
         ..of_beta.clone()
     };
@@ -2200,6 +2336,7 @@ pub async fn the_confirmation_counts_a_draining_member_that_runs_a_user_s_own_in
     let version = VersionId::new();
     let ada = UserId::new();
     let own = PlaceClaim {
+        short_for_ms: 0,
         user: Some(ada),
         ..asked(&alpha, site, version, 0, (4, 0), ClaimReason::Demand)
     };

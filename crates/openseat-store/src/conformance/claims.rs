@@ -312,6 +312,7 @@ pub async fn a_rebuild_leaves_an_old_tree_and_raises_wanted<S: Store>(store: &S)
     );
     let wanted = store.wanted_of(&[site.id]).await.unwrap()[0].1;
     let asked = crate::model::PlaceClaim {
+        short_for_ms: 0,
         node: owner.id.clone(),
         space: site.id,
         version: one.id,
