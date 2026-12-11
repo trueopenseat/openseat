@@ -27,6 +27,8 @@ use tokio::sync::oneshot;
 
 /// How long a first page request waits for the claim's answer.
 const FIRST_PAGE_MS: u64 = 1_000;
+/// How long a first page waits for a start to begin its claim.
+const FIRST_PAGE_START_MS: u64 = 150;
 /// How often it looks.
 const FIRST_PAGE_STEP: Duration = Duration::from_millis(20);
 
@@ -842,14 +844,26 @@ impl Dispatcher {
     /// A page request that would get the starting page at a node that is
     /// to ask for a place first (a one-node space, C158(2)) waits for the
     /// claim's answer, at most `FIRST_PAGE_MS`: when another node holds
-    /// the space it is told so at once, and not on its next request. The
-    /// wait ends as soon as the place is held.
+    /// the space it is told so at once, and not on its next request. It
+    /// waits only for a claim that is in flight, or a start that is about
+    /// to claim (`FIRST_PAGE_START_MS`); the wait ends as soon as the place
+    /// is held. After the wait the space is asked once more.
     async fn hold_first_page(&self, shared: &Shared, request: &Request, first: Wait) -> Acquired {
+        use crate::assign::ClaimWait;
         let started = self.ctx.clock.now();
         let mut answer = Acquired::Wait(first);
-        while shared.lock().claim_unanswered()
-            && self.ctx.clock.now().saturating_sub(started) < FIRST_PAGE_MS
-        {
+        let mut waited = false;
+        loop {
+            let elapsed = self.ctx.clock.now().saturating_sub(started);
+            let wanted = match shared.lock().claim_wait() {
+                ClaimWait::No => false,
+                ClaimWait::Coming => elapsed < FIRST_PAGE_START_MS,
+                ClaimWait::Asked => elapsed < FIRST_PAGE_MS,
+            };
+            if !wanted {
+                break;
+            }
+            waited = true;
             self.ctx.clock.sleep(FIRST_PAGE_STEP).await;
             let now = self.ctx.clock.now();
             let again = shared.lock().acquire(request, now);
@@ -859,7 +873,18 @@ impl Dispatcher {
                     answer = Acquired::Wait(wait);
                 }
                 crate::assign::Attempt::Done(other) => return other,
-                crate::assign::Attempt::Queued { .. } => break,
+                crate::assign::Attempt::Queued { .. } => return answer,
+            }
+        }
+        if waited {
+            // The answer may have come in the last step.
+            let now = self.ctx.clock.now();
+            let last = shared.lock().acquire(request, now);
+            shared.poke();
+            if let crate::assign::Attempt::Done(other) = last
+                && !matches!(other, Acquired::Wait(_))
+            {
+                return other;
             }
         }
         answer

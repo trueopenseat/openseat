@@ -25,6 +25,14 @@ pub(crate) struct LeaseRecord {
 pub(crate) type Answer = std::result::Result<Lease, Refusal>;
 
 /// A request that is held until a slot is free.
+/// See [`Core::claim_wait`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaimWait {
+    No,
+    Coming,
+    Asked,
+}
+
 pub(crate) struct Waiter {
     pub id: u64,
     pub request: Request,
@@ -97,21 +105,41 @@ impl SpaceCore {
         }
     }
 
-    /// A one-node space of a cluster has a start under way whose place
-    /// is not yet answered (C158(2)).
-    pub(crate) fn claim_unanswered(&self) -> bool {
+    /// What a first page of a one-node space of a cluster waits for
+    /// (C158(2), C159): the claim of a start, once one is in flight
+    /// (`Asked`), or the start itself, which the space makes in a moment
+    /// (`Coming`). A space whose starts are held back, whose claims erred,
+    /// or whose start is already placed (this node is the holder) waits
+    /// for nothing. A per-user space waits for nothing: it says where the
+    /// session is by its arrivals.
+    pub(crate) fn claim_wait(&self) -> ClaimWait {
         use crate::place::Place;
-        self.ctx.placement.get().is_some()
-            && self
+        if self.ctx.placement.get().is_none()
+            || self.per_user()
+            || self.page_demand.is_empty()
+            || !self
                 .current
                 .as_ref()
                 .is_some_and(|s| s.settings.nodes == openseat_types::settings::Nodes::One)
-            && !self.page_demand.is_empty()
-            && !self.instances.values().any(|i| {
-                i.generation == self.generation
-                    && i.state == InstanceState::Starting
-                    && matches!(i.place, Place::Held(_))
-            })
+        {
+            return ClaimWait::No;
+        }
+        let mut asked = false;
+        for i in self.instances.values() {
+            if i.generation != self.generation || i.state != InstanceState::Starting {
+                continue;
+            }
+            match i.place {
+                Place::Held(_) => return ClaimWait::No,
+                Place::Asked => asked = true,
+                Place::None => {}
+            }
+        }
+        if asked {
+            ClaimWait::Asked
+        } else {
+            ClaimWait::Coming
+        }
     }
 
     /// The refusal of a space that another node holds (C75, C98), while

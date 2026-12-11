@@ -5,7 +5,7 @@ use super::{ApiError, ApiResult, Caller, Json, invalid, ok};
 use crate::content_dir;
 use crate::eval_child::CheckSetting;
 use crate::state::App;
-use axum::extract::{FromRequestParts, State};
+use axum::extract::{FromRequestParts, Query, State};
 use axum::http::request::Parts;
 use axum::response::Response;
 use openseat_content::{Limits, Origin};
@@ -92,19 +92,51 @@ pub async fn check(
         .await))
 }
 
+/// The query of `POST /content-types/reload`.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct ReloadQuery {
+    /// The reload of the first node of a rolling change of the definitions
+    /// in a cluster (C159).
+    #[serde(default)]
+    pub first: bool,
+}
+
 /// `POST /content-types/reload`. Running spaces are not touched: their
 /// versions hold their plans. A new definition applies to the next
 /// deployment.
-pub async fn reload(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
+pub async fn reload(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Query(query): Query<ReloadQuery>,
+) -> ApiResult<Response> {
     caller.require_admin()?;
-    // In a cluster the definitions are alike on every node (C158(1)).
-    if let Some(member) = app.holding.member()
-        && let Err(refusal) = member.content_types_alike(&app.config).await
-    {
-        return Err(openseat_types::Error::new(refusal.code, refusal.message).into());
+    // In a cluster the definitions are alike on every node (C158(1)); a
+    // reload goes through where another active node has the same, or the
+    // operator says `first` (C159).
+    let mut first_used = false;
+    if let Some(member) = app.holding.member() {
+        first_used = member
+            .content_types_alike(&app.config, query.first)
+            .await
+            .map_err(|refusal| openseat_types::Error::new(refusal.code, refusal.message))?;
     }
     let response = match content_dir::load(&app).await {
-        Ok(response) => response,
+        Ok(response) => {
+            // What this node now has is what it records, once it is loaded
+            // (a file that was skipped is not in use).
+            if let Some(member) = app.holding.member()
+                && !response
+                    .items
+                    .iter()
+                    .any(|item| item.result == ReloadOutcome::Skipped)
+            {
+                member
+                    .record_content_types(&app.config)
+                    .await
+                    .map_err(|refusal| openseat_types::Error::new(refusal.code, refusal.message))?;
+            }
+            response
+        }
         // The directory as a whole cannot be used: the definitions in
         // use stay, and the answer says why.
         Err(why) => {
@@ -130,6 +162,12 @@ pub async fn reload(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Re
             .filter(|item| item.result == outcome)
             .count()
     };
+    if first_used {
+        app.events.record(
+            Event::new("content_types.reload_first", app.now())
+                .actor(caller.user_id(), Some(caller.ctx.client)),
+        );
+    }
     app.events.record(
         Event::new("content_types.reloaded", app.now())
             .actor(caller.user_id(), Some(caller.ctx.client))

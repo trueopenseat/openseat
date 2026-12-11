@@ -244,8 +244,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/members.rs",
-        37,
-        "3adcb93ea06144c7c9cae3e4d0b48f43b66e33fab02dae759edddba27999a031",
+        45,
+        "b9c0b8d12a464887075ffb48a461ebf26e7b8c399b22b60c125df73e4d29532f",
     ),
     (
         "src/sqlite/mod.rs",

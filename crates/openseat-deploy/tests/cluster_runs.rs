@@ -18,6 +18,7 @@ use openseat_types::api::runs::RunState;
 use openseat_types::error::ErrorCode;
 use openseat_types::id::RunId;
 use openseat_types::spec::RunEnd;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// A deployer of a build that admits several members.
@@ -887,4 +888,116 @@ async fn a_rollback_run_is_taken_by_the_holder_only_and_its_asker_follows_the_ro
     for run in rollbacks {
         assert_eq!(run.node_id, "node-3", "taken by the holder: {run:?}");
     }
+}
+
+/// [C159] The node that asked for a run follows the run's row to its end
+/// by its own poll, also while its passes do nothing: `schedule` returns
+/// early where the node may not start work, and with it the forgetting of
+/// the runs that another member ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_asker_that_may_not_start_follows_the_row_of_a_run_another_member_took() {
+    let (one, two) = two(RunLimits::default()).await;
+    let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    one.deployer.gate_starts({
+        let closed = Arc::clone(&closed);
+        Arc::new(move || !closed.load(std::sync::atomic::Ordering::SeqCst))
+    });
+    if matches!(
+        *one.host.at,
+        openseat_store::testing_postgres::StoreAt::Sqlite(_)
+    ) {
+        eprintln!("skipped: SQLite admits one member; the test needs OPENSEAT_TEST_POSTGRES");
+        return;
+    }
+    // The holder is a member whose deployer does not run yet.
+    let three = Hub::on(one.host.clone(), member("node-3", RunLimits::default()));
+    join_beside(&one, "node-3", 3).await;
+    let space = one
+        .deployer
+        .ensure_space(&"report".parse().unwrap(), "quarto", None, None, one.user)
+        .await
+        .unwrap()
+        .0;
+    let project = "schema_version = 1\n\n[space]\nname = \"report\"\ntype = \"quarto\"\n\n\
+                   [capacity]\nnodes = \"one\"\n"
+        .to_owned();
+    for text in ["# One\n", "# Two\n"] {
+        one.fake
+            .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", text)]));
+        one.deploy(
+            space.id,
+            &[("openseat.toml", &project), ("report.qmd", text)],
+        )
+        .await;
+    }
+    let holder = NodeId("node-3".to_owned());
+    if let Some(named) = one.store.holder_of(space.id).await.unwrap() {
+        one.store.free_space(space.id, &named).await.unwrap();
+    }
+    assert_eq!(
+        one.store.hold_space(space.id, &holder).await.unwrap(),
+        Some(holder.clone())
+    );
+    // The first version's output is gone, so that the rollback renders.
+    let first = one
+        .store
+        .list_versions(space.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|version| version.number == 1)
+        .unwrap();
+    for output in one.store.list_outputs(space.id).await.unwrap() {
+        if output.version_id == first.id {
+            let dir = one.layout.output(space.id, output.id);
+            let _ = std::process::Command::new("chmod")
+                .args(["-R", "u+w"])
+                .arg(&dir)
+                .status();
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+    one.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "back")]));
+    let change = one
+        .deployer
+        .activate_version(space.id, one.user, 1, true)
+        .await
+        .unwrap();
+    // The asker's own passes do nothing from here on: it may not start work
+    // (draining, a stale heartbeat, a stuck data directory), and the pass
+    // that forgets the runs that another member ended does not run. Its
+    // wait for the run ends by the run's row alone (C159).
+    closed.store(true, std::sync::atomic::Ordering::SeqCst);
+    three.deployer.start_runner();
+    let mut ended = false;
+    for _ in 0..200 {
+        tick(&three).await;
+        one.clock.advance(Duration::from_millis(300));
+        one.breathe().await;
+        if one
+            .store
+            .change(change.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+            .is_terminal()
+        {
+            ended = true;
+            break;
+        }
+    }
+    assert!(
+        ended,
+        "the asker did not follow the run's row to its end while it may not start"
+    );
+    one.succeeded(&change).await;
+    let runs = one.store.list_runs(space.id, None, 50).await.unwrap();
+    assert!(
+        runs.iter()
+            .filter(|run| run.trigger == openseat_types::api::runs::RunTrigger::Rollback)
+            .all(|run| run.node_id == "node-3"),
+        "{runs:?}"
+    );
 }

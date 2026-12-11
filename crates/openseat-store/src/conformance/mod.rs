@@ -151,6 +151,11 @@ where
         &open().await,
     )
     .await;
+    boxed(
+        runs::a_lone_member_takes_the_run_of_a_one_node_space,
+        &open().await,
+    )
+    .await;
     boxed(schedules::a_firing_moves_the_mark_once, &open().await).await;
     boxed(schedules::a_firing_passes_the_gate, &open().await).await;
     boxed(

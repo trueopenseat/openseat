@@ -2053,3 +2053,29 @@ pub async fn a_draining_member_takes_no_run_of_a_space_without_a_holder<S: Store
         Some(alpha.id.clone())
     );
 }
+
+/// [C159] A lone member always has its own row, so that the run of a space
+/// kept on one member is taken by it, and it becomes the holder.
+pub async fn a_lone_member_takes_the_run_of_a_one_node_space<S: Store>(store: &S) {
+    use super::members::joined;
+    let w = world(store).await;
+    let alpha = joined(store, "alpha").await;
+    store.activate_member(&alpha.id).await.unwrap();
+    let kept = TakeGate {
+        one: true,
+        ..room(3, Concurrency::Allow)
+    };
+    let waiting = run(&w.one, &w.ada);
+    store.insert_run(&waiting).await.unwrap();
+    assert!(matches!(
+        store
+            .take_run(&started(&waiting, T0 + 1), &alpha.id, kept, false)
+            .await
+            .unwrap(),
+        Taken::Yes(row) if row.node_id == alpha.id.as_str()
+    ));
+    assert_eq!(
+        store.holder_of(w.report.id).await.unwrap(),
+        Some(alpha.id.clone())
+    );
+}

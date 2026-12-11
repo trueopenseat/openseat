@@ -411,6 +411,8 @@ cases! {
         conformance::runs::a_living_member_s_run_is_not_moved,
     runs_an_output_is_written_by_its_runs_holder_only =>
         conformance::runs::an_output_is_written_by_its_runs_holder_only,
+    runs_a_lone_member_takes_the_run_of_a_one_node_space =>
+        conformance::runs::a_lone_member_takes_the_run_of_a_one_node_space,
     schedules_a_look_reads_only_the_schedules_that_are_due =>
         conformance::schedules::a_look_reads_only_the_schedules_that_are_due,
     schedules_each_variant_has_a_schedule_of_its_own =>

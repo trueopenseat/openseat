@@ -836,14 +836,27 @@ The default is `"any"`, and with one node the setting does nothing.
     evaluated at the join, and a setting made by an expression counts as
     much as one made by a text). Definition files must be identical on every
     node. A `content-types reload` compares the files on disk with those the
-    other active nodes recorded, and is refused with `node.mismatch` on a
-    difference; where the others have the same, or the node is alone, it
-    goes on and the node records what it has now. To change the definitions
-    of a cluster, stop the other nodes, change the files on every node,
-    reload on one, and start the others again. An installation that sets
-    these defaults sets them on every node before it joins another.
+    other active nodes recorded: it goes on when at least one of them has
+    the same, or when no other records any (a node that is alone), and is
+    refused with `node.mismatch` otherwise. The operator who changes the
+    files in a cluster changes them on every node, reloads the first node
+    with `openseat content-types reload --first` (which goes on although no
+    other node has the new files yet, and records the event
+    `content_types.reload_first`), and then reloads each of the others with a
+    plain reload, which matches the first. Until the last node has reloaded,
+    the nodes differ in their definitions. A node records its files only
+    once they are loaded (and not when a file was skipped); if the record
+    cannot be written the reload says so and is to be made again. A start
+    or a join is compared with the oldest active member as before. A member
+    that crashed and is still `active` counts with the files it recorded
+    until it is declared gone; a plain reload needs another with the new
+    files, and `--first` goes past it. An installation that sets these
+    defaults sets them on every node before it joins another.
 *   **A draining node.** A member that is draining is never named holder, and
-    takes no run of a space that has no holder.
+    takes no run of a space that has no holder. The run of a space kept on
+    one node waits (it stays queued) while no member may hold the space: no
+    holder because the members are draining, have left, or are gone. A Hub
+    on SQLite is its own member and holds its spaces.
 *   **A holder that is gone.** The holder of a space that is gone (declared
     gone, or ended) is not cleared yet: the space stays on that name until
     the departure work of pieces 5.2d3 and 5.2e1 clears it. Until then an
@@ -863,9 +876,16 @@ The default is `"any"`, and with one node the setting does nothing.
     with a cookie that names the holder, and a balancer that keeps a
     browser on a node by that cookie sends the second request to the
     holder. A node that has not been told within the last two seconds who
-    holds the space holds the first page request for the answer of its
-    claim, a second at most, so that the holder is reached by the second
-    request. The cookie is named by `cluster.balancer_cookie`; it has no
+    holds the space holds the first page request while the claim of a start
+    is in flight, a second at most, so that the holder is reached by the
+    second request. It waits only for a claim that is under way: a start
+    that is held back, a claim that failed, or a node that is the holder
+    answers the starting page at once, as does a node that has not yet built
+    the space's specification (it builds it within the poll of the nodes,
+    two minutes at most, and until then answers the starting page). A space
+    of a user's own instances kept on one node says where the session is by
+    the arrival of the request (`node.session_elsewhere`) and does not
+    hold the page. The cookie is named by `cluster.balancer_cookie`; it has no
     domain, the path `/`, and is `Secure`, `HttpOnly` and `SameSite=Lax`
     (without `Secure` only where `server.allow_insecure_cookies` is on).
     The address is the one the node routed the request by, never a

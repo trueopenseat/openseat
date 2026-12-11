@@ -721,3 +721,41 @@ async fn a_member_s_handle_writes_the_places_of_that_member_only() {
         Claimed::Yes
     );
 }
+
+/// [C159, C158(4)] A draining member that has a row of a user's own
+/// instance and no placement entry (an instance that runs without a
+/// place, as after an adoption) still counts for the confirmation of a
+/// second node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_draining_member_with_a_bound_instance_and_no_entry_counts_for_the_confirmation() {
+    use openseat_store::model::MemberActivated;
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    let alpha = joined(&store, "alpha").await;
+    store.activate_member(&alpha.id).await.unwrap();
+    let mut admin = case.admin().await;
+    sqlx::query(
+        "INSERT INTO bound_instances (space_id, user_id, node_id, count)
+         VALUES ('s-bound', 'u-bound', $1, 1)",
+    )
+    .bind(alpha.id.as_str())
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    assert!(store.drain_member(&alpha.id, None).await.unwrap());
+    let beta = joined(&store, "beta").await;
+    assert_eq!(
+        store.activate_member(&beta.id).await.unwrap(),
+        MemberActivated::Unconfirmed,
+        "the draining member still has a user's own instance"
+    );
+    sqlx::query("DELETE FROM bound_instances WHERE node_id = $1")
+        .bind(alpha.id.as_str())
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert_ne!(
+        store.activate_member(&beta.id).await.unwrap(),
+        MemberActivated::Unconfirmed
+    );
+}

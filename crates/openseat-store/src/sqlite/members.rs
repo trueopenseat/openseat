@@ -127,6 +127,9 @@ const STATE_OF: &str = "SELECT state, seen_by FROM nodes WHERE id = ?1";
 /// A member that is active, or that drains and still runs instances
 /// (C157, C158(4)): the confirmation of a second node counts both, and
 /// users' own instances are instances.
+/// The clause on `bound_instances` is defensive: a user's own instance
+/// has a placement entry too, and a row without one (an instance that runs
+/// without a place) is counted all the same.
 const OTHER_ACTIVE: &str = "SELECT 1 AS active FROM nodes
     WHERE id <> ?1
       AND (state = 'active'
@@ -955,5 +958,60 @@ impl MemberRepo for SqliteStore {
 
     async fn database_now(&self) -> StoreResult<Millis> {
         Ok(now_ms())
+    }
+}
+
+#[cfg(test)]
+mod other_active_tests {
+    use super::OTHER_ACTIVE;
+    use sqlx::Connection;
+
+    /// [C159] The statement counts a draining member that has a row of a
+    /// user's own instance and no placement entry, and not one that has
+    /// neither.
+    #[tokio::test]
+    async fn a_draining_member_with_a_bound_instance_and_no_entry_is_counted() {
+        let mut conn = sqlx::SqliteConnection::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        for statement in [
+            "CREATE TABLE nodes (id TEXT, state TEXT)",
+            "CREATE TABLE placement_entries (owner_kind TEXT, owner_id TEXT, count INTEGER)",
+            "CREATE TABLE bound_instances (space_id TEXT, user_id TEXT, node_id TEXT)",
+            "INSERT INTO nodes VALUES ('me', 'joining'), ('other', 'draining')",
+        ] {
+            sqlx::query(statement).execute(&mut conn).await.unwrap();
+        }
+        async fn count(conn: &mut sqlx::SqliteConnection) -> bool {
+            sqlx::query_scalar::<_, i64>(OTHER_ACTIVE)
+                .bind("me")
+                .fetch_optional(conn)
+                .await
+                .unwrap()
+                .is_some()
+        }
+        assert!(
+            !count(&mut conn).await,
+            "a draining member that runs nothing"
+        );
+        sqlx::query("INSERT INTO bound_instances VALUES ('s', 'u', 'other')")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert!(count(&mut conn).await, "a draining member with a bound row");
+        sqlx::query("DELETE FROM bound_instances")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO placement_entries VALUES ('user', 'other', 1)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert!(!count(&mut conn).await, "an entry of another owner kind");
+        sqlx::query("UPDATE placement_entries SET owner_kind = 'node'")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert!(count(&mut conn).await, "an entry of the node");
     }
 }

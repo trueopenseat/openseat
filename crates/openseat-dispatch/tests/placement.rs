@@ -1787,3 +1787,26 @@ async fn the_first_page_of_a_one_node_space_waits_for_the_claim() {
     h.run(secs(3)).await;
     assert!(matches!(page.await.unwrap(), Acquired::Wait(_)));
 }
+
+/// [C158(2), C159] A first page waits only for a claim that is in flight:
+/// where the claim is granted (this node holds the space) the page gets
+/// the starting page at once, and not after the full second.
+#[tokio::test]
+async fn the_first_page_of_the_holder_does_not_wait_the_second() {
+    let places = Places::default();
+    let h = Hub::new();
+    let _node = h.join(&places, None);
+    let app = service(4).tune(|s| {
+        s.capacity.nodes = Some(openseat_types::settings::Nodes::One);
+    });
+    wanted(&h, &app, "h1").await;
+    let page = asking_a_page(&h, &app);
+    for _ in 0..10 {
+        h.advance(Duration::from_millis(40)).await;
+    }
+    assert!(
+        page.is_finished(),
+        "the holder's first page waited for a claim that was granted"
+    );
+    assert!(!matches!(page.await.unwrap(), Acquired::AtCapacity(_)));
+}

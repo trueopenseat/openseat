@@ -89,6 +89,19 @@ openseat content-types reload
 flask.star: loaded (flask)
 ```
 
+Where several nodes serve one database, the definition files are the same on
+every node, and the nodes are compared in them (their names and a digest of
+each text). To change a definition in a cluster, change the file on every
+node, then reload the first node with `openseat content-types reload
+--first` (the event `content_types.reload_first` is recorded), and then
+reload each of the others with a plain `reload`: it goes through where
+another active node already has the same files, and is refused with
+`node.mismatch` where none has. Until the last node has reloaded the nodes
+differ in the definitions, and a node that starts meanwhile joins only if it
+has the files of the oldest active member. A member that crashed and is
+still `active` counts with its old files until it is declared gone; `--first`
+goes past it.
+
 `reload` needs the `admin` role and reads the whole directory again. The Hub
 is not restarted, and nothing that runs is touched: instances, runs and
 open connections go on. For each file it says one of:

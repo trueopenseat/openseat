@@ -461,3 +461,64 @@ fn a_space_changed_to_one_node_is_on_one_node_within_two_minutes() {
         places(&cluster)
     );
 }
+
+/// [C159] A reload of definition files that were changed on every node
+/// goes through the route this way: refused at first (no other node has
+/// the new files), allowed with `first`, which records its event, and then
+/// allowed at the next node, which matches the first.
+#[test]
+fn a_rolling_reload_of_the_definitions_goes_first_and_then_matches() {
+    let Some((cluster, token, types)) = three_nodes("a_rolling_reload_of_the_definitions") else {
+        return;
+    };
+    let path = types.path().join("plainsocket.star");
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str("\n# a new line in the definition\n");
+    std::fs::write(&path, text).unwrap();
+    let reload = |node: usize, query: &str| {
+        cluster.node(node).api().request(
+            "POST",
+            &format!("/api/v1/content-types/reload{query}"),
+            Some(&token),
+            None,
+        )
+    };
+    let events = |kind: &str| -> i64 {
+        cluster
+            .database()
+            .sql(&format!(
+                "SELECT count(*) AS n FROM events WHERE kind = '{kind}'"
+            ))
+            .first()
+            .and_then(|row| row["n"].as_i64())
+            .unwrap_or(0)
+    };
+    // No other node has the new files: refused, and nothing is recorded.
+    let refused = reload(0, "");
+    assert_ne!(refused.status, 200, "{}", refused.text());
+    assert!(
+        refused.text().contains("node.mismatch"),
+        "{}",
+        refused.text()
+    );
+    assert!(refused.text().contains("--first"), "{}", refused.text());
+    assert_eq!(events("content_types.reload_first"), 0);
+    // Still refused at the second node: the first has not reloaded.
+    assert_ne!(reload(1, "").status, 200);
+    // The first node goes with `first`.
+    let first = reload(0, "?first=true");
+    assert_eq!(first.status, 200, "{}", first.text());
+    eventually(
+        "the event of the first reload",
+        Duration::from_secs(20),
+        || events("content_types.reload_first") == 1,
+    );
+    // The others now match the first, with no `first`.
+    for node in 1..NODES {
+        let plain = reload(node, "");
+        assert_eq!(plain.status, 200, "node {node}: {}", plain.text());
+    }
+    // And the first, asked again with the same files, goes on too.
+    assert_eq!(reload(0, "").status, 200);
+    assert_eq!(events("content_types.reload_first"), 1);
+}

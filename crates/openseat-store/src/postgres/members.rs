@@ -216,6 +216,9 @@ const STATE_OF: &str = "SELECT state, seen_by FROM nodes WHERE id = $1";
 /// A member that is active, or that drains and still runs instances
 /// (C157, C158(4)): the confirmation of a second node counts both, and
 /// users' own instances are instances.
+/// The clause on `bound_instances` is defensive: a user's own instance
+/// has a placement entry too, and a row without one (an instance that runs
+/// without a place) is counted all the same.
 const OTHER_ACTIVE: &str = "SELECT 1 AS active FROM nodes
     WHERE id <> $1
       AND (state = 'active'

@@ -274,9 +274,9 @@ async fn a_node_that_differs_in_what_must_be_equal_stays_joining_and_a_shown_dif
     shown.check_alike().await.unwrap();
 }
 
-/// [C158(1)] A `content-types reload` compares the definitions on disk with
-/// the cluster's: it is refused where another active member recorded
-/// others, and allowed where they are the same or none is another.
+/// [C158(1), C159] A `content-types reload` compares the definitions on
+/// disk with those of the other active members: refused where none has the
+/// same, unless `first`; allowed where one has the same, or none is another.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reload_of_definitions_that_differ_from_the_cluster_s_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -308,7 +308,7 @@ async fn a_reload_of_definitions_that_differ_from_the_cluster_s_is_refused() {
     first.check_alike().await.unwrap();
     first.activate().await.unwrap();
     // Alone: whatever is on disk is the cluster's.
-    first.content_types_alike(&with_types).await.unwrap();
+    assert!(!first.content_types_alike(&with_types, false).await.unwrap());
 
     let second = join(
         &at.open(0).await.unwrap(),
@@ -319,15 +319,19 @@ async fn a_reload_of_definitions_that_differ_from_the_cluster_s_is_refused() {
     )
     .await;
     second.check_alike().await.unwrap();
-    // Unchanged: alike.
-    second.content_types_alike(&with_types).await.unwrap();
+    // Unchanged: alike with the active node.
+    assert!(
+        !second
+            .content_types_alike(&with_types, false)
+            .await
+            .unwrap()
+    );
 
-    // A file changed on this node only (or on every node, before any has
-    // reloaded): refused, naming the item. The first node is compared
-    // with the active members that are not itself: there is none.
+    // A file changed: refused, naming the item and the node; with `first`
+    // it goes on and says that `first` was needed.
     std::fs::write(types.join("alone.star"), "def plan(ctx):\n    return 1\n").unwrap();
     let refusal = second
-        .content_types_alike(&with_types)
+        .content_types_alike(&with_types, false)
         .await
         .expect_err("the reload was allowed");
     assert_eq!(refusal.code, ErrorCode::NodeMismatch, "{refusal:?}");
@@ -335,5 +339,16 @@ async fn a_reload_of_definitions_that_differ_from_the_cluster_s_is_refused() {
         refusal.message.contains("`content_types.files`"),
         "{refusal:?}"
     );
-    first.content_types_alike(&with_types).await.unwrap();
+    assert!(refusal.message.contains("`first`"), "{refusal:?}");
+    assert!(second.content_types_alike(&with_types, true).await.unwrap());
+    // Nothing was recorded by the comparison.
+    assert!(
+        second
+            .content_types_alike(&with_types, false)
+            .await
+            .is_err()
+    );
+    // The first node is compared with the active nodes other than itself:
+    // there is none.
+    assert!(!first.content_types_alike(&with_types, false).await.unwrap());
 }

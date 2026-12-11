@@ -313,6 +313,12 @@ See the status and the known limitations in the [README](./README.md).
   active nodes record others; a draining member takes no run of a one-node
   space that has no holder; the confirmation of a second node counts a
   draining member that runs only users' own instances.
+- The third fix round (C159): a `content-types reload` goes through where at
+  least one other active node has the same definition files, or where the
+  operator passes `--first` (the event `content_types.reload_first`); a node
+  records its files only after they are loaded; a first page waits only for a
+  claim that is in flight and asks the space once more after the wait; the
+  wait for a run follows the run's row also where the node may not start work.
 
 ### Dashboard D2b: the sessions page (order 034, DB-32)
 
