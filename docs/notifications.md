@@ -204,6 +204,18 @@ warns).
     outbox. `openseat-hub rotate-keys` seals the address and the secret again
     with the new key like every sealed value.
 
+## On the dashboard
+
+A space's page has a Notifications part for collaborators and the owner (not for
+a viewer): the host, what the notification is told, whether it is active, the
+last delivery and the counts. The address and the secret are never shown. The
+owner can clear the notification there: a review of the first strength (`notify_clear`,
+see [reviews.md](reviews.md)) that names the space and the host, and does what
+`openseat notify --clear` does, including the event `notify.cleared`. Setting
+one, making a new secret and a test delivery are done with the command line,
+which the part shows, because the dashboard never sees a secret. See
+[dashboard.md](dashboard.md#notifications).
+
 ## A notification that starts a run
 
 An owner may point a notification at a run hook of the same Hub, to start one

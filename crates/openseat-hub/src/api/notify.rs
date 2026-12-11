@@ -97,15 +97,44 @@ pub async fn test(
     Ok(accepted(&serde_json::json!({"queued": true})))
 }
 
+/// A step a test puts between a review's own check and its deletion, to
+/// change the notification there: it runs once, for the named space, before
+/// a clearing on a revision. Nothing in the Hub sets it.
+#[doc(hidden)]
+pub type Step = Box<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+#[doc(hidden)]
+pub static BEFORE_CLEAR: std::sync::Mutex<Option<(String, Step)>> = std::sync::Mutex::new(None);
+
 /// `DELETE /spaces/{name}/notify`.
 pub async fn delete(
     State(app): State<Arc<App>>,
     caller: Caller,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Deploy).await?;
+    delete_at(&app, &caller, &name, None).await
+}
+
+/// Clears the notification as the caller, who must be the owner. With
+/// `expected`, only the notification of that revision: the comparison and the
+/// deletion are one transaction in the store (a review's agreement).
+pub async fn delete_at(
+    app: &App,
+    caller: &Caller,
+    name: &str,
+    expected: Option<(i64, i64)>,
+) -> ApiResult<Response> {
+    let granted = space_for(app, &caller.p, name, Role::Owner, Needed::Deploy).await?;
+    if expected.is_some() {
+        let hook = BEFORE_CLEAR
+            .lock()
+            .expect("hook lock")
+            .take_if(|h| h.0 == name);
+        if let Some((_, hook)) = hook {
+            hook().await;
+        }
+    }
     app.deployer
-        .clear_notify(granted.space.id, caller.user_id())
+        .clear_notify(granted.space.id, caller.user_id(), expected)
         .await?;
     Ok(no_content())
 }

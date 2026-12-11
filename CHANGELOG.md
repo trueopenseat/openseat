@@ -8,6 +8,30 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### Webhooks W5a: the Notifications part of the dashboard
+
+- A space's page has a Notifications part for collaborators and the owner (a
+  viewer is shown none), of any kind of space: the host (never the address or
+  the secret), what it is told, active or suspended, the last delivery and the
+  counts given up and dropped. The owner clears it with a review of the first
+  strength, the new kind `notify_clear` (words naming the space and the host;
+  the same call as `DELETE /spaces/{name}/notify`, recording `notify.cleared`;
+  refused when the notification changed since the review was prepared). Setting,
+  a new secret and a test delivery stay with `openseat notify`, whose commands
+  the part shows. `GET /meta` lists `notifications` in `features` when
+  `notifications.enabled` is set, and the part says when they are off.
+  The Hooks part waits for the hooks.
+- A review agreed to by an administrator whose fifteen minutes since a sign-in
+  by proof ran out after it was prepared is judged by their plain account
+  (an owner for the owner's changes, a collaborator for the others) unless they
+  give a fresh proof at the agreement; otherwise it makes nothing, with
+  `auth.fresh_signin_required`. The kinds that are the owner's alone are one
+  function used when a review is prepared and when it is agreed to.
+- Clearing a notification by a review is compared and made in one store
+  transaction on the notification's revision and the time it was set
+  (`clear_notify` takes both), so a notification cleared and set again between
+  the review and its agreement is not cleared.
+
 ### Webhooks W4: notifications
 
 - A space's owner can set a notification: `openseat notify -s <space> --url

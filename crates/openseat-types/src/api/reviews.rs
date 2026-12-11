@@ -143,6 +143,11 @@ pub enum ReviewChange {
         #[serde(default)]
         on_failure: Vec<String>,
     },
+    /// The space's notification cleared (`DELETE /spaces/{name}/notify`), and
+    /// the notifications still waiting for it with it. Confirm. The owner's
+    /// change: setting, rotating and testing one are done with the command
+    /// line, since each shows a secret once.
+    NotifyClear {},
     /// An account created (`POST /users`): its name, its email address if it
     /// has one, and its role. The one-time password is shown once, on the
     /// Hub's page after the review is agreed to. Strong. The only change of
@@ -334,6 +339,7 @@ impl std::fmt::Debug for ReviewChange {
                 .field("on_success", on_success)
                 .field("on_failure", on_failure)
                 .finish(),
+            Self::NotifyClear {} => f.debug_struct("NotifyClear").finish(),
             Self::UserCreate { name, email, role } => f
                 .debug_struct("UserCreate")
                 .field("name", name)
@@ -581,7 +587,7 @@ mod tests {
                 .unwrap(),
             plain
         );
-        for kind in ["source_clear", "source_unfollow"] {
+        for kind in ["source_clear", "source_unfollow", "notify_clear"] {
             let body = serde_json::json!({ "kind": kind });
             let read = serde_json::from_value::<ReviewChange>(body.clone()).unwrap();
             assert_eq!(serde_json::to_value(&read).unwrap(), body);
