@@ -149,6 +149,8 @@ fn object_word(kind: openseat_types::api::reviews::ObjectKind) -> &'static str {
     match kind {
         openseat_types::api::reviews::ObjectKind::User => "account",
         openseat_types::api::reviews::ObjectKind::Group => "group",
+        openseat_types::api::reviews::ObjectKind::Integration => "integration",
+        openseat_types::api::reviews::ObjectKind::Backend => "backend",
     }
 }
 

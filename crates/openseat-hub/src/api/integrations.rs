@@ -228,24 +228,36 @@ fn new_integration(body: &CreateIntegration, now: i64) -> Result<model::Integrat
     Ok(row)
 }
 
-pub async fn create(
-    State(app): State<Arc<App>>,
-    caller: Caller,
-    Json(body): Json<CreateIntegration>,
-) -> ApiResult<Response> {
-    caller.require_admin()?;
+/// What `create` refuses before the client secret is sealed and the row
+/// stored: the body, the operator's rule for an unprotected backend (C67),
+/// and the addresses the template builds (https only, and no host that is
+/// private without the operator's leave). Writes nothing. Returns the row,
+/// without its sealed secret.
+pub(super) async fn checked_new(
+    app: &App,
+    body: &CreateIntegration,
+    now: i64,
+) -> ApiResult<model::Integration> {
     // C67: before the client secret is sealed or the row stored.
     app.refuse_unprotected(None, Asked::Integration)?;
-    let now = app.now();
-    let mut row = new_integration(&body, now)?;
-    // The addresses are checked as the template builds them: https only,
-    // and no host that is private without the operator's leave.
+    let row = new_integration(body, now)?;
     let service = app.integrations.service(&row)?;
     for host in service.hosts() {
         if let Some(why) = app.integrations.outbound().host_problem(&host).await {
             return Err(bad(why).into());
         }
     }
+    Ok(row)
+}
+
+pub async fn create(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Json(body): Json<CreateIntegration>,
+) -> ApiResult<Response> {
+    caller.require_admin()?;
+    let now = app.now();
+    let mut row = checked_new(&app, &body, now).await?;
     app.integrations
         .seal_client_secret(&mut row, &body.client_secret)?;
     match app.store.insert_integration(&row).await {
@@ -271,21 +283,14 @@ pub async fn create(
     Ok(created(&integration_out(&app, &row, Some(0))))
 }
 
-pub async fn update(
-    State(app): State<Arc<App>>,
-    caller: Caller,
-    Path(name): Path<String>,
-    Json(body): Json<UpdateIntegration>,
-) -> ApiResult<Response> {
-    caller.require_admin()?;
-    let mut row = by_name(&app, &name).await?;
-    let mut changed = Vec::new();
-    if let Some(display_name) = &body.display_name {
-        if let Some(why) = text_problem("display_name", display_name) {
-            return Err(bad(why).into());
-        }
-        row.display_name = display_name.clone();
-        changed.push("display_name");
+/// What `update` refuses in the body, before it reads anything: the text of
+/// the display name, the operator's rule for an unprotected backend (C67)
+/// and the length of a new client secret, the scopes. Writes nothing.
+pub(super) fn check_update(app: &App, body: &UpdateIntegration) -> ApiResult<()> {
+    if let Some(display_name) = &body.display_name
+        && let Some(why) = text_problem("display_name", display_name)
+    {
+        return Err(bad(why).into());
     }
     if let Some(secret) = &body.client_secret {
         // C67: replacing the client secret stores a new one.
@@ -293,14 +298,70 @@ pub async fn update(
         if secret.is_empty() || secret.expose().len() > 4096 {
             return Err(bad("`client_secret` must have 1 to 4096 characters").into());
         }
+    }
+    if let Some(scopes) = &body.scopes
+        && let Some(why) = scopes_problem(scopes)
+    {
+        return Err(bad(why).into());
+    }
+    Ok(())
+}
+
+pub async fn update(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(name): Path<String>,
+    Json(body): Json<UpdateIntegration>,
+) -> ApiResult<Response> {
+    update_expecting(&app, &caller, &name, &body, None).await
+}
+
+/// The integration as a review noted it: its id and revision. One that is
+/// another now (changed, or made again under the name) is refused with
+/// `review.object_changed`.
+pub(super) fn refuse_if_changed(
+    row: &model::Integration,
+    expect: Option<(IntegrationId, i64)>,
+) -> ApiResult<()> {
+    if let Some((id, revision)) = expect
+        && (row.id != id || row.revision != revision)
+    {
+        return Err(Error::new(
+            ErrorCode::ReviewObjectChanged,
+            format!(
+                "The integration {} changed after this review was prepared, so the review makes \
+                 nothing of what it shows. Prepare the change again.",
+                crate::api::reviews::visible(&row.name)
+            ),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// `update`, on the integration `expect` names (a review's) where given.
+pub(super) async fn update_expecting(
+    app: &App,
+    caller: &Caller,
+    name: &str,
+    body: &UpdateIntegration,
+    expect: Option<(IntegrationId, i64)>,
+) -> ApiResult<Response> {
+    caller.require_admin()?;
+    let mut row = by_name(app, name).await?;
+    refuse_if_changed(&row, expect)?;
+    check_update(app, body)?;
+    let mut changed = Vec::new();
+    if let Some(display_name) = &body.display_name {
+        row.display_name = display_name.clone();
+        changed.push("display_name");
+    }
+    if let Some(secret) = &body.client_secret {
         app.integrations.seal_client_secret(&mut row, secret)?;
         changed.push("client_secret");
     }
     let mut scopes_changed = false;
     if let Some(scopes) = &body.scopes {
-        if let Some(why) = scopes_problem(scopes) {
-            return Err(bad(why).into());
-        }
         let (mut old, mut new) = (row.scopes.clone(), scopes.clone());
         old.sort();
         new.sort();
@@ -323,7 +384,7 @@ pub async fn update(
             })),
     );
     let count = app.store.count_connections(stored.id).await?;
-    Ok(ok(&integration_out(&app, &stored, Some(count))))
+    Ok(ok(&integration_out(app, &stored, Some(count))))
 }
 
 pub async fn delete(
@@ -331,8 +392,19 @@ pub async fn delete(
     caller: Caller,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
+    delete_expecting(&app, &caller, &name, None).await
+}
+
+/// `delete`, of the integration `expect` names (a review's) where given.
+pub(super) async fn delete_expecting(
+    app: &App,
+    caller: &Caller,
+    name: &str,
+    expect: Option<(IntegrationId, i64)>,
+) -> ApiResult<Response> {
     caller.require_admin()?;
-    let row = by_name(&app, &name).await?;
+    let row = by_name(app, name).await?;
+    refuse_if_changed(&row, expect)?;
     let removed = app.integrations.remove(&row).await?;
     app.events.record(
         Event::new("integration.removed", app.now())
