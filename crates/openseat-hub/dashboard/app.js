@@ -764,6 +764,9 @@ const TABS = [
     ["runs", "Runs"],
     ["schedule", "Schedule"],
     ["params", "Parameters"],
+    ["addresses", "Addresses"],
+    ["source", "Source"],
+    ["mail", "Mail"],
 ];
 async function spaceScreen(mine, name, tab, id) {
     const view = root();
@@ -812,6 +815,15 @@ async function spaceScreen(mine, name, tab, id) {
             break;
         case "params":
             await paramsTab(mine, body, space, name);
+            break;
+        case "addresses":
+            await addressesTab(mine, body, space, name);
+            break;
+        case "source":
+            await sourceTab(mine, body, space, name);
+            break;
+        case "mail":
+            await mailTab(mine, body, space, name);
             break;
         default:
             await statusTab(mine, body, space, name);
@@ -1546,6 +1558,220 @@ function variantActions(base, name, variant, message, redraw) {
         }));
     }
     return h("div", { class: "actions" }, ...buttons);
+}
+function isOwner(space) {
+    return space.my_role === "owner";
+}
+function mayChange(space) {
+    return space.my_role === "collaborator" || space.my_role === "owner";
+}
+function kindWords(kind) {
+    switch (kind) {
+        case "generated":
+            return "Made from the name";
+        case "alias":
+            return "Alias";
+        case "domain":
+            return "Custom domain";
+        default:
+            return words(kind);
+    }
+}
+async function addressesTab(mine, body, space, name) {
+    const at = route("spaces", name, "addresses");
+    const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
+    const message = h("p", { "aria-live": "polite" });
+    mount(body, h("h2", null, "Addresses"), holder, message);
+    if (space.my_role === "collaborator" || space.my_role === "viewer") {
+        mount(holder, h("p", null, "Only the owner of the space sees and changes its addresses."));
+        return;
+    }
+    try {
+        const rows = await call("/api/v1/spaces/" + encodeURIComponent(name) + "/addresses");
+        if (stale(mine)) {
+            return;
+        }
+        const owner = isOwner(space);
+        mount(holder, rows.length === 0
+            ? h("p", null, "The space has no address.")
+            : table(["Address", "Kind", "Names the space", "Certificate", "Link", "Action"], rows.map((a) => [
+                bdi(a.value),
+                kindWords(a.kind),
+                a.primary ? "Yes" : "",
+                a.kind === "domain" ? (a.certificate === true ? "Served" : "Not served: no certificate covers it") : "",
+                addressLink(a.url),
+                owner ? addressActions(name, at, a, message) : "",
+            ])), owner ? addressForm(name, at, message) : h("p", null, "Only the owner of the space changes its addresses."));
+    }
+    catch (e) {
+        if (!stale(mine)) {
+            mount(holder, failed(e));
+        }
+    }
+}
+function addressActions(name, at, address, message) {
+    const label = visible(cut(address.value, 60));
+    const buttons = [];
+    if (!address.primary) {
+        buttons.push(on(h("button", { type: "button", "aria-label": "Make " + label + " the address that names the space" }, "Make primary"), {
+            click: () => {
+                void reviewChange(name, { kind: "address_primary", value: address.value }, at, message);
+            },
+        }));
+    }
+    if (address.kind === "alias" || address.kind === "domain") {
+        buttons.push(on(h("button", { type: "button", "aria-label": "Take " + label + " off the space" }, "Take off"), {
+            click: () => {
+                void reviewChange(name, { kind: "address_remove", value: address.value }, at, message);
+            },
+        }));
+    }
+    return h("div", { class: "actions" }, ...buttons);
+}
+function addressForm(name, at, message) {
+    const alias = h("input", { type: "text", id: "address-alias", placeholder: "sales-report", "aria-label": "Alias" });
+    const domain = h("input", { type: "text", id: "address-domain", placeholder: "reports.example.com", "aria-label": "Custom domain" });
+    const ask = (input, domainKind) => {
+        const value = input.value.trim();
+        if (value === "") {
+            mount(message, domainKind ? "Give the domain." : "Give the alias.");
+            return;
+        }
+        const change = { kind: "address_add", value };
+        if (domainKind) {
+            change.domain = true;
+        }
+        void reviewChange(name, change, at, message);
+    };
+    return h("details", null, h("summary", null, "Add an address"), h("p", null, "Every change of an address is agreed to on a page of the Hub, with your password and the name of the space typed."), h("div", { class: "field" }, h("label", null, "An alias: a name of letters, digits and dashes ", alias)), h("p", null, on(h("button", { type: "button" }, "Review adding the alias"), { click: () => ask(alias, false) })), h("div", { class: "field" }, h("label", null, "A custom domain ", domain)), h("p", null, on(h("button", { type: "button" }, "Review adding the domain"), { click: () => ask(domain, true) })));
+}
+function stopWords(reason) {
+    switch (reason) {
+        case "owner_lost_access":
+            return "the person who set it up is disabled or can no longer deploy to the space";
+        case "connection_missing":
+            return "the person who set it up has no working connection to the integration";
+        case "owner_inactive":
+            return "the person who set it up has not signed in for longer than the Hub allows";
+        case "superseded":
+            return "a person rolled the space back or deployed a bundle";
+        case "unfollowed":
+            return "a person turned it off";
+        default:
+            return words(reason);
+    }
+}
+async function sourceTab(mine, body, space, name) {
+    const path = "/api/v1/spaces/" + encodeURIComponent(name) + "/source";
+    const at = route("spaces", name, "source");
+    const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
+    const message = h("p", { "aria-live": "polite" });
+    mount(body, h("h2", null, "Git source"), holder, message);
+    const form = mayChange(space) ? sourceForm(name, at, message) : null;
+    try {
+        const data = await call(path);
+        if (stale(mine)) {
+            return;
+        }
+        mount(holder, h("dl", null, h("dt", null, "Integration"), h("dd", null, bdi(data.integration)), h("dt", null, "Repository"), h("dd", null, bdi(data.repository)), h("dt", null, "Ref"), h("dd", null, bdi(data.ref)), h("dt", null, "Directory"), h("dd", null, bdi(data.path)), h("dt", null, "Set by"), h("dd", null, bdi(data.set_by), " ", when(data.set_at)), h("dt", null, "Following"), h("dd", null, data.follow
+            ? "Yes: the Hub deploys when the ref moves, with the account of the person who set it."
+            : "No" + (data.stopped_reason ? ". It stopped because " + stopWords(data.stopped_reason) + "." : ".")), h("dt", null, "Last tried"), h("dd", null, data.tried_commit
+            ? visible(cut(data.tried_commit, 12)) +
+                ", " +
+                String(data.tries ?? 0) +
+                " time" +
+                (data.tries === 1 ? "" : "s") +
+                (data.tried_given_up ? "; following will not try it again" : "")
+            : "Nothing yet")), mayChange(space)
+            ? h("div", { class: "actions" }, data.follow
+                ? on(h("button", { type: "button" }, "Stop following"), {
+                    click: () => {
+                        void reviewChange(name, { kind: "source_unfollow" }, at, message);
+                    },
+                })
+                : null, on(h("button", { type: "button" }, "Remove the source"), {
+                click: () => {
+                    void reviewChange(name, { kind: "source_clear" }, at, message);
+                },
+            }))
+            : null, form);
+    }
+    catch (e) {
+        if (stale(mine)) {
+            return;
+        }
+        if (e.code === "source.not_set") {
+            mount(holder, h("p", null, "The space has no Git source."), form);
+        }
+        else {
+            mount(holder, failed(e));
+        }
+    }
+}
+function sourceForm(name, at, message) {
+    const integration = h("input", { type: "text", id: "source-integration", placeholder: "github", "aria-label": "Integration" });
+    const repository = h("input", { type: "text", id: "source-repository", placeholder: "acme/site", "aria-label": "Repository" });
+    const ref = h("input", { type: "text", id: "source-ref", placeholder: "main", "aria-label": "Branch or tag" });
+    const where = h("input", { type: "text", id: "source-path", placeholder: ".", "aria-label": "Directory" });
+    const follow = h("input", { type: "checkbox", id: "source-follow" });
+    const review = on(h("button", { type: "button" }, "Review the change"), {
+        click: () => {
+            const value = (el) => el.value.trim();
+            if (value(integration) === "" || value(repository) === "" || value(ref) === "") {
+                mount(message, "Give the integration, the repository and the branch or tag.");
+                return;
+            }
+            const change = {
+                kind: "source_set",
+                integration: value(integration),
+                repository: value(repository),
+                ref: value(ref),
+            };
+            if (value(where) !== "") {
+                change.path = value(where);
+            }
+            if (follow.checked) {
+                change.follow = true;
+            }
+            void reviewChange(name, change, at, message);
+        },
+    });
+    return h("details", null, h("summary", null, "Set the source"), h("p", null, "Setting a source is agreed to on a page of the Hub, with your password and the name of the space typed. You need a working connection to the integration (Account pages)."), h("div", { class: "field" }, h("label", null, "Integration ", integration)), h("div", { class: "field" }, h("label", null, "Repository ", repository)), h("div", { class: "field" }, h("label", null, "Branch or tag ", ref)), h("div", { class: "field" }, h("label", null, "Directory in the repository, empty for its root ", where)), h("div", { class: "field" }, h("label", null, follow, " Deploy whenever the branch or tag moves, with my account")), h("p", null, review));
+}
+function listText(list) {
+    return list.length === 0 ? "Nobody" : list.map((r) => visible(cut(r, 100))).join(", ");
+}
+async function mailTab(mine, body, space, name) {
+    const at = route("spaces", name, "mail");
+    const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
+    const message = h("p", { "aria-live": "polite" });
+    mount(body, h("h2", null, "Mail"), holder, message);
+    try {
+        const data = await call("/api/v1/spaces/" + encodeURIComponent(name) + "/mail");
+        if (stale(mine)) {
+            return;
+        }
+        mount(holder, h("dl", null, h("dt", null, "A run that succeeds is mailed to"), h("dd", null, listText(data.on_success)), h("dt", null, "A run that fails, times out or is lost is mailed to"), h("dd", null, listText(data.on_failure)), h("dt", null, "Set by"), h("dd", null, data.set_by === null ? "Nobody has set them" : bdi(data.set_by))), h("p", null, "A list holds owner, collaborators, viewers and addresses the Hub allows. A variant has settings of its own, which the command line shows and changes (", h("code", null, "openseat mail"), ")."), isOwner(space) ? mailForm(name, at, data, message) : h("p", null, "Only the owner of the space changes its mail settings."));
+    }
+    catch (e) {
+        if (!stale(mine)) {
+            mount(holder, failed(e));
+        }
+    }
+}
+function mailForm(name, at, data, message) {
+    const success = h("input", { type: "text", id: "mail-success", value: data.on_success.join(", "), "aria-label": "Mailed when a run succeeds" });
+    const failure = h("input", { type: "text", id: "mail-failure", value: data.on_failure.join(", "), "aria-label": "Mailed when a run fails" });
+    const split = (el) => el.value
+        .split(",")
+        .map((part) => part.trim())
+        .filter((part) => part !== "");
+    const review = on(h("button", { type: "button" }, "Review the change"), {
+        click: () => {
+            void reviewChange(name, { kind: "mail_set", on_success: split(success), on_failure: split(failure) }, at, message);
+        },
+    });
+    return h("details", null, h("summary", null, "Change the mail settings"), h("p", null, "Separate the entries with commas. Empty lists mail nobody. You agree to the change on a page of the Hub."), h("div", { class: "field" }, h("label", null, "Mailed when a run succeeds ", success)), h("div", { class: "field" }, h("label", null, "Mailed when a run fails ", failure)), h("p", null, review));
 }
 function hubFromPage() {
     const meta = document.querySelector('meta[name="openseat-hub"]');

@@ -45,7 +45,8 @@ The rules:
     `limits.aliases_per_space`. One more is refused with
     `conflict.address_limit`.
 *   Adding, removing and choosing the primary address need the `owner` role
-    of the space, and a token needs the `deploy` scope.
+    of the space, and a token needs the `deploy` scope. Listing them needs the
+    `owner` role and the `read` scope.
 *   Every address is under the access rules of its space. An alias is not a
     second way in.
 

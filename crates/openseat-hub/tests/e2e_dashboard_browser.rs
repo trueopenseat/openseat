@@ -6,7 +6,8 @@
 //! page as text.
 //!
 //! A second test drives the screens of a job space (D3c1): its runs, its
-//! schedule, its parameters and variants.
+//! schedule, its parameters and variants. A third drives the stage 3 parts of
+//! a space's page (D3c2): its addresses, its Git source and its mail.
 //!
 //! Needs Node with Playwright and its Chromium, as `e2e_browser.rs` does.
 //! Without them the test fails; `OPENSEAT_SKIP_BROWSER_TESTS=1` skips it and
@@ -480,6 +481,148 @@ fn the_dashboard_shows_runs_a_schedule_parameters_and_variants_and_changes_a_sch
     // The only things the browser objected to are the Hub's refusals that
     // the screens asked for and showed (a schedule not set, a schedule that
     // is not valid).
+    for error in seen["console_errors"].as_array().unwrap() {
+        assert!(
+            error
+                .as_str()
+                .unwrap()
+                .starts_with("Failed to load resource: the server responded with a status of 4"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn the_dashboard_shows_addresses_a_source_and_mail_and_changes_them_by_reviews() {
+    if skipped() {
+        return;
+    }
+    require_playwright();
+    let hub = PlainHub::start(&format!(
+        "{ON}[email]\nhost = \"127.0.0.1\"\nport = 9\nencryption = \"none\"\n\
+         from = \"Open Seat Hub <hub@example.com>\"\nallowed_domains = [\"example.com\"]\n"
+    ));
+    let alice = hub.person("alice", "publisher");
+    hub.runtime.block_on(async {
+        use openseat_store::conformance::integrations::{connection, integration};
+        use openseat_store::model::{Space, SpaceKind};
+        use openseat_store::repo::{IntegrationRepo, SpaceRepo, UserRepo};
+        use openseat_types::id::SpaceId;
+        use openseat_types::settings::SpaceSettings;
+        let owner = hub.app.store.user_by_name("alice").await.unwrap().unwrap();
+        let space = Space {
+            id: SpaceId::new(),
+            created_at: plain_hub::T0,
+            updated_at: plain_hub::T0 + 1,
+            revision: 1,
+            name: "nightly".parse().unwrap(),
+            content_type: "script".to_owned(),
+            kind: SpaceKind::Job,
+            title: None,
+            external: None,
+            owner_id: owner.id,
+            visibility: Visibility::Private,
+            settings: SpaceSettings::default(),
+            active_version_id: None,
+            secrets_revision: 0,
+            node_id: "node-1".to_owned(),
+            backend: None,
+        };
+        hub.app.store.insert_space(&space).await.unwrap();
+        let gh = integration("gh");
+        hub.app.store.insert_integration(&gh).await.unwrap();
+        hub.app
+            .store
+            .put_connection(&connection(&owner, &gh))
+            .await
+            .unwrap();
+    });
+    let seen = drive(
+        "dashboard_stage3.cjs",
+        &json!({
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "cookie": alice.cookie,
+            "password": plain_hub::PASSWORD,
+            "space": "nightly",
+        }),
+        String::new,
+    );
+    eprintln!("browser: Chromium {}", seen["browser"]);
+    assert_eq!(seen["ok"], true, "{seen:#}");
+    let text = |key: &str| seen[key].as_str().unwrap_or_default().to_owned();
+
+    // Addresses: the one made from the name; an alias is a strong review on the
+    // Hub's page (password and name), and shows once made; and goes again.
+    assert!(
+        text("addresses_before").contains("Made from the name"),
+        "{seen}"
+    );
+    assert!(
+        text("alias_review").contains("The alias nightly-two is added to the space."),
+        "{seen}"
+    );
+    assert!(
+        text("alias_review").contains("Type your password again"),
+        "{seen}"
+    );
+    assert!(text("addresses_after").contains("nightly-two"), "{seen}");
+    assert!(
+        text("alias_off_review").contains("The address nightly-two is taken off the space."),
+        "{seen}"
+    );
+    assert!(!text("addresses_end").contains("nightly-two"), "{seen}");
+    // The source: set strongly, in words; followed no more and removed by the
+    // first strength (no password asked).
+    let review = text("source_review");
+    assert!(
+        review.contains(
+            "The space is given the Git source the repository acme/site at main, directory docs"
+        ) && review.contains("Type your password again"),
+        "{review}"
+    );
+    let shown = text("source_after_set");
+    assert!(
+        shown.contains("acme/site") && shown.contains("Yes: the Hub deploys when the ref moves"),
+        "{shown}"
+    );
+    assert!(
+        text("unfollow_review").contains("The space stops following its Git source")
+            && !text("unfollow_review").contains("Type your password again"),
+        "{seen}"
+    );
+    assert!(
+        !text("source_after_unfollow").contains("Stop following"),
+        "{seen}"
+    );
+    assert!(
+        text("clear_review").contains("is removed") && !text("clear_review").contains("password"),
+        "{seen}"
+    );
+    // Mail: none, then set by a review of the first strength; a list the route
+    // would refuse is refused when prepared, and the browser stays.
+    assert!(text("mail_before").contains("Nobody"), "{seen}");
+    assert!(
+        text("mail_review").contains("mailed to viewers (to nobody now)"),
+        "{seen}"
+    );
+    assert!(
+        text("mail_after").contains("owner, ops@example.com"),
+        "{seen}"
+    );
+    assert_eq!(seen["mail_refused_here"], true, "{seen}");
+    // Nothing but reviews, and the token's own exchange, was asked of the Hub.
+    for post in seen["posts"].as_array().unwrap() {
+        let post = post.as_str().unwrap();
+        assert!(
+            post == "POST /api/v1/reviews"
+                || post.ends_with("/dashboard-token")
+                || post.ends_with("/dashboard-token/renew"),
+            "{post}"
+        );
+    }
+    assert!(seen["overflow_at_320"].as_i64().unwrap() <= 0, "{seen}");
+    assert_eq!(seen["final_storage"], "{}", "{seen}");
     for error in seen["console_errors"].as_array().unwrap() {
         assert!(
             error
