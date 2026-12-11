@@ -78,6 +78,7 @@ codes! {
     SettingsReservedName => "settings.reserved_name", Some(400), Caller;
     RequestNotFound => "request.not_found", Some(404), Caller;
     ConflictRevision => "conflict.revision", Some(409), Caller;
+    UserSelfLockout => "user.self_lockout", Some(409), Caller;
     ConflictNameTaken => "conflict.name_taken", Some(409), Caller;
     DeployInProgress => "deploy.in_progress", Some(409), Caller;
     DeployTypeMismatch => "deploy.type_mismatch", Some(409), Caller;
@@ -393,7 +394,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 168);
+        assert_eq!(seen.len(), 169);
     }
 
     #[test]

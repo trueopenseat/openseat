@@ -1530,7 +1530,7 @@ async fn disabling_an_account_ends_its_sessions_and_refuses_its_credentials() {
 }
 
 #[tokio::test]
-async fn the_last_administrator_cannot_be_demoted_disabled_or_deleted() {
+async fn the_last_administrator_and_anyone_else_cannot_demote_disabled_or_deleted() {
     let hub = hub().await;
     let root = hub.user("root", ServerRole::Admin).await;
     let admin = hub.principal(&root).await;
@@ -1549,14 +1549,14 @@ async fn the_last_administrator_cannot_be_demoted_disabled_or_deleted() {
             .update_user(&admin, root.id, root.revision, change)
             .await
             .unwrap_err();
-        assert_eq!(err.code, ErrorCode::RequestInvalid);
+        assert_eq!(err.code, ErrorCode::UserSelfLockout);
     }
     let err = hub
         .auth
         .delete_user(&admin, root.id, root.revision)
         .await
         .unwrap_err();
-    assert_eq!(err.code, ErrorCode::RequestInvalid);
+    assert_eq!(err.code, ErrorCode::UserSelfLockout);
 
     // With a second administrator it is allowed.
     let second = hub.user("second", ServerRole::Admin).await;
@@ -1581,6 +1581,84 @@ async fn the_last_administrator_cannot_be_demoted_disabled_or_deleted() {
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::AuthForbidden);
+}
+
+#[tokio::test]
+async fn an_administrator_cannot_lock_themselves_out_even_with_another_administrator() {
+    let hub = hub().await;
+    let root = hub.user("root", ServerRole::Admin).await;
+    let other = hub.user("other", ServerRole::Admin).await;
+    let admin = hub.principal(&root).await;
+    for change in [
+        UserChange {
+            role: Some(ServerRole::Viewer),
+            ..UserChange::default()
+        },
+        UserChange {
+            disabled: Some(true),
+            ..UserChange::default()
+        },
+    ] {
+        let err = hub
+            .auth
+            .update_user(&admin, root.id, root.revision, change.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::UserSelfLockout);
+        let err = hub
+            .auth
+            .check_user_change(&admin, root.id, &change)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::UserSelfLockout);
+        // The same change to the other administrator is allowed (checked,
+        // not written).
+        hub.auth
+            .check_user_change(&admin, other.id, &change)
+            .await
+            .unwrap();
+    }
+    let err = hub
+        .auth
+        .delete_user(&admin, root.id, root.revision)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::UserSelfLockout);
+    // Still an administrator, and still enabled.
+    let kept = hub.store.user(root.id).await.unwrap().unwrap();
+    assert_eq!(kept.role, ServerRole::Admin);
+    assert!(!kept.disabled);
+    // Allowed: staying an administrator, a password reset, a role "change"
+    // to the same role, and the change of another administrator.
+    hub.auth
+        .update_user(
+            &admin,
+            root.id,
+            root.revision,
+            UserChange {
+                role: Some(ServerRole::Admin),
+                ..UserChange::default()
+            },
+        )
+        .await
+        .unwrap();
+    let root = hub.store.user(root.id).await.unwrap().unwrap();
+    hub.auth
+        .reset_password(&admin, root.id, root.revision)
+        .await
+        .unwrap();
+    hub.auth
+        .update_user(
+            &admin,
+            other.id,
+            other.revision,
+            UserChange {
+                disabled: Some(true),
+                ..UserChange::default()
+            },
+        )
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

@@ -655,6 +655,62 @@ fn a_group_of_a_provider_and_a_name_the_provider_maps_are_refused_when_prepared(
 }
 
 #[test]
+fn an_administrator_cannot_prepare_or_agree_to_a_review_that_locks_themselves_out() {
+    let w = world();
+    // Another administrator exists: the refusal does not depend on it.
+    let _ = w.hub.person("boss", "admin");
+    for change in [
+        json!({ "kind": "user_disable", "name": "admin" }),
+        json!({ "kind": "user_role", "name": "admin", "role": "viewer" }),
+        json!({ "kind": "user_role", "name": "admin", "role": "publisher" }),
+    ] {
+        let reply = w.prepare(change.clone());
+        assert_eq!(reply.status, 409, "{change}: {}", reply.text());
+        assert_eq!(code_of(&reply), "user.self_lockout", "{}", reply.text());
+        assert!(!reply.text().contains("\"id\""), "{}", reply.text());
+    }
+    // The same changes to the other administrator are prepared.
+    let id = w.prepared(json!({ "kind": "user_role", "name": "boss", "role": "viewer" }));
+    w.prepared(json!({ "kind": "user_disable", "name": "boss" }));
+    // A review that names the person's own account when it is agreed to (made
+    // here from one that named the other administrator) makes nothing.
+    let mut row = w.row(&id);
+    let me = w.user("admin").unwrap();
+    let mut changes: Value = serde_json::from_str(&row.changes).unwrap();
+    for change in changes.as_array_mut().unwrap() {
+        change["name"] = json!("admin");
+        change["id"] = json!(me.id.to_string());
+        change["revision"] = json!(me.revision);
+    }
+    row.id = format!("{}x", &row.id[..row.id.len() - 1]);
+    row.changes = changes.to_string();
+    w.hub
+        .runtime
+        .block_on(w.hub.app.store.insert_review(&row, 100, w.hub.app.now()))
+        .unwrap();
+    let failed = w.agree(&row.id, "boss");
+    assert_eq!(failed.status, 409, "{}", failed.text());
+    assert!(failed.text().contains("own account"), "{}", failed.text());
+    assert_eq!(
+        w.row(&row.id)
+            .outcome
+            .as_deref()
+            .map(|o| o.split(' ').next().unwrap().to_owned()),
+        Some("user.self_lockout".into())
+    );
+    let me = w.user("admin").unwrap();
+    assert_eq!(me.role, openseat_store::model::ServerRole::Admin);
+    assert!(!me.disabled);
+    // The review of the other administrator is agreed to.
+    let done = w.agree(&id, "boss");
+    assert_eq!(done.status, 303, "{}", done.text());
+    assert_eq!(
+        w.user("boss").unwrap().role,
+        openseat_store::model::ServerRole::Viewer
+    );
+}
+
+#[test]
 fn an_administrator_demoted_or_disabled_before_agreeing_makes_nothing() {
     let w = world();
     for name in ["boss", "chief"] {

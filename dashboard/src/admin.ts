@@ -185,10 +185,12 @@ function usersTable(rows: UserRow[], at: string, message: HTMLElement): HTMLElem
 }
 
 // The buttons of an account: each one prepares a review. Not for the person's
-// own account (no one locks themself out from here): the command line does it.
+// own account (DB-37: an administrator cannot disable, demote or delete
+// themself, here or anywhere; the Hub refuses it with `user.self_lockout`):
+// the row says so instead.
 function userActions(user: UserRow, at: string, message: HTMLElement): HTMLElement {
   if (user.name === signedInName) {
-    return h("span", null, "Your account");
+    return h("span", null, "Your account. Another administrator disables, demotes or deletes it.");
   }
   const button = (label: string, change: object): HTMLElement =>
     on(h("button", { type: "button", "aria-label": label + " " + visible(cut(user.name, 60)) }, label), {

@@ -1045,6 +1045,12 @@ fn the_dashboard_asks_an_administrator_to_sign_in_again_and_changes_users_and_gr
     assert!(!text("users_after_fresh").contains(&otp), "{seen}");
     assert!(!text("final_storage").contains(&otp), "{seen}");
     assert!(text("own_row").contains("Your account"), "{seen}");
+    assert!(
+        text("own_row").contains("Another administrator disables, demotes or deletes it"),
+        "{seen}"
+    );
+    assert_eq!(seen["own_row_buttons"], 0, "{seen}");
+    assert!(seen["other_row_buttons"].as_i64().unwrap() >= 3, "{seen}");
     assert_eq!(seen["refused_here"], true, "{seen}");
     assert_eq!(seen["other_links"], 0, "{seen}");
     // Nothing but reviews, and the token's own exchange, was asked of the Hub.

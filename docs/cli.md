@@ -657,8 +657,8 @@ Administration. Needs the admin role and a token from `openseat login
 | `admin users list [-q <TEXT>]` | List the accounts, or those whose name contains the text. |
 | `admin users show <NAME>` | Show one account. |
 | `admin users create <NAME> --role <ROLE> [--email <EMAIL>]` | Create an account. The role is `viewer`, `publisher` or `admin`. The one-time password is printed once. |
-| `admin users update <NAME>` | Change an account. Options: `--role <ROLE>`, `--email <EMAIL>`, `--no-email`, `--disable` (this ends its sessions), `--enable`, `--reset-password` (prints a new one-time password). |
-| `admin users delete <NAME> [-y]` | Delete an account. Refused while a space it owns, or a deployment, a change or a run it asked for, refers to it; disable the account instead. |
+| `admin users update <NAME>` | Change an account. Your own account cannot be disabled or demoted (`user.self_lockout`; another administrator does it). Options: `--role <ROLE>`, `--email <EMAIL>`, `--no-email`, `--disable` (this ends its sessions), `--enable`, `--reset-password` (prints a new one-time password). |
+| `admin users delete <NAME> [-y]` | Delete an account. Refused with `user.self_lockout` for your own account. Refused while a space it owns, or a deployment, a change or a run it asked for, refers to it; disable the account instead. |
 | `admin users link <NAME> --provider <ID> --subject <SUBJECT> [--remove-password]` | Link an identity at a sign-in provider to an account: the person the provider reports under the subject signs in as it. The subject is the provider's unchanging identifier, not the email address. `--remove-password` removes the account's local password as well. |
 | `admin users unlink <NAME> --provider <ID> --subject <SUBJECT>` | Remove such a link. |
 | `admin users identities <NAME>` | List the identities linked to an account. |

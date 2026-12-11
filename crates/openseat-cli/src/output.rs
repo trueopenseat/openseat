@@ -96,6 +96,9 @@ pub fn suggestion(code: ErrorCode) -> Option<&'static str> {
             "Ask the space's owner or an administrator for the role this needs."
         }
         ErrorCode::ConflictRevision => "Someone else changed it meanwhile; run the command again.",
+        ErrorCode::UserSelfLockout => {
+            "Ask another administrator to make this change; you cannot disable, demote or delete your own account."
+        }
         ErrorCode::ConflictNameTaken => "Choose another name in `[space] name` of openseat.toml.",
         ErrorCode::DeployInProgress => {
             "Run `openseat deploy --wait` to queue behind the deployment in progress."

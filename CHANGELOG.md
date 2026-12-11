@@ -8,6 +8,19 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### DB-37: an administrator cannot lock themselves out
+
+- A change that disables an administrator's own account, takes the
+  administrator role from it, or deletes it is refused with `409`
+  `user.self_lockout`, whoever else is an administrator, by the API, the
+  command line and the dashboard's reviews alike (the check is in the
+  authentication service, by user id). A review that would do it is refused
+  when it is prepared and again when it is agreed to. Resetting one's own
+  password, signing out other sessions and revoking one's own tokens stay
+  allowed. The dashboard's own row shows no buttons and says another
+  administrator makes such a change. The last administrator's refusal for
+  another administrator's change is unchanged.
+
 ### Webhooks W5a: the Notifications part of the dashboard
 
 - A space's page has a Notifications part for collaborators and the owner (a
