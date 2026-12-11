@@ -749,6 +749,11 @@ where
             &open().await,
         )
         .await;
+        boxed(
+            placement::the_minimum_is_spread_one_place_per_node,
+            &open().await,
+        )
+        .await;
         boxed(placement::entries_of_ended_members, &open().await).await;
         boxed(
             claims::a_cleaned_member_lets_go_of_its_claims,

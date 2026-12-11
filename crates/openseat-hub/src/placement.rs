@@ -47,6 +47,7 @@ impl StorePlacement {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 impl Placement for StorePlacement {
     fn name_of<'a>(&'a self, node: NodeId) -> PortFuture<'a, Result<Option<String>>> {
         Box::pin(async move { Ok(self.store.member(&node).await?.map(|member| member.name)) })
@@ -61,6 +62,19 @@ impl Placement for StorePlacement {
         reason: ClaimReason,
         user: Option<UserId>,
     ) -> PortFuture<'a, Result<Claimed>> {
+        self.claim_after(space, version, wanted, limits, reason, user, 0)
+    }
+
+    fn claim_after<'a>(
+        &'a self,
+        space: SpaceId,
+        version: VersionId,
+        wanted: i64,
+        limits: PlaceLimits,
+        reason: ClaimReason,
+        user: Option<UserId>,
+        short_for_ms: u64,
+    ) -> PortFuture<'a, Result<Claimed>> {
         Box::pin(async move {
             let claim = PlaceClaim {
                 node: (self.node)(),
@@ -70,6 +84,7 @@ impl Placement for StorePlacement {
                 limits,
                 reason,
                 user,
+                short_for_ms,
             };
             Ok(self.store.claim_place(&claim).await?)
         })
@@ -164,6 +179,8 @@ pub async fn poll_once(dispatcher: &Dispatcher, store: &HubStore, respec: &Respe
             return;
         }
     };
+    let still_short: Vec<SpaceId> = below.iter().map(|space| space.space).collect();
+    dispatcher.minimum_met_except(&still_short);
     for space in below {
         match dispatcher.below_minimum(space.space, space.wanted, space.missing) {
             Noted::Waits => {}

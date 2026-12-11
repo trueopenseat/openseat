@@ -356,6 +356,9 @@ pub(crate) struct SpaceCore {
     pub declare_again: Option<u64>,
     /// The space was told to be below its minimum.
     pub short: Option<crate::place::Short>,
+    /// Since when the poll has told this node, without a break, that the
+    /// space is below its minimum (C160(2)).
+    pub short_seen: Option<crate::place::ShortSeen>,
     /// Counts the events written, which is to say the transitions made.
     transitions: std::cell::Cell<u64>,
 }
@@ -404,6 +407,7 @@ impl SpaceCore {
             declared: None,
             declare_again: None,
             short: None,
+            short_seen: None,
             transitions: std::cell::Cell::new(0),
         }
     }

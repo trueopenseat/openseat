@@ -106,12 +106,14 @@ impl SpaceCore {
     }
 
     /// What a first page of a one-node space of a cluster waits for
-    /// (C158(2), C159): the claim of a start, once one is in flight
-    /// (`Asked`), or the start itself, which the space makes in a moment
-    /// (`Coming`). A space whose starts are held back, whose claims erred,
-    /// or whose start is already placed (this node is the holder) waits
-    /// for nothing. A per-user space waits for nothing: it says where the
-    /// session is by its arrivals.
+    /// (C158(2), C159): `Asked` when a start's claim is in flight (up to a
+    /// second for its answer), `Coming` otherwise while the space has no
+    /// place held: a start that is about to claim, and also a space whose
+    /// starts are held back and one whose claims erred (no claim is in
+    /// flight then). `Coming` waits only the short 150 ms. A start that is
+    /// already placed (this node is the holder), a space that is not
+    /// one-node, a per-user space (it says where the session is by its
+    /// arrivals) and a space without page demand wait for nothing.
     pub(crate) fn claim_wait(&self) -> ClaimWait {
         use crate::place::Place;
         if self.ctx.placement.get().is_none()

@@ -605,7 +605,10 @@ pub enum ClaimReason {
     Demand,
     /// The space is below its minimum. Refused as `Demand` is, and also
     /// once the minimum is met: of two nodes that both saw one missing,
-    /// one adds.
+    /// one adds. Also refused while the space has been below its minimum
+    /// for less than 30 seconds and the node holds more of its instances
+    /// than an active member that has its spec and is not draining
+    /// (C160(2)).
     Minimum,
     /// The first instance of a change, started before the change is
     /// written. Refused only when all instances of the space have reached
@@ -688,6 +691,26 @@ pub trait Placement: Send + Sync {
         reason: ClaimReason,
         user: Option<UserId>,
     ) -> PortFuture<'a, Result<Claimed>>;
+
+    /// As [`Placement::claim`], for a start that the poll for spaces
+    /// below their minimum asked for: `short_for_ms` is how long this
+    /// node has been told that the space is below its minimum without a
+    /// break (C160(2)). A `Placement` that does not spread the minimum
+    /// ignores it, and so does the default.
+    #[allow(clippy::too_many_arguments)]
+    fn claim_after<'a>(
+        &'a self,
+        space: SpaceId,
+        version: VersionId,
+        wanted: i64,
+        limits: PlaceLimits,
+        reason: ClaimReason,
+        user: Option<UserId>,
+        short_for_ms: u64,
+    ) -> PortFuture<'a, Result<Claimed>> {
+        let _ = short_for_ms;
+        self.claim(space, version, wanted, limits, reason, user)
+    }
 
     /// Gives a place back: the instance has stopped, or did not start.
     fn give_back<'a>(
