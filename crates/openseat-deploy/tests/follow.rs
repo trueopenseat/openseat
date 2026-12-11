@@ -256,6 +256,8 @@ async fn follow_new_space(hub: &Hub, github: &Integration, name: &str) -> Space 
             tries: 0,
             tried_given_up: false,
             stopped_reason: None,
+            poll_requested_at: None,
+            early_polled_at: None,
         })
         .await
         .unwrap();

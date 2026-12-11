@@ -4,8 +4,8 @@
 use super::tx::{End, Tx, TxResult};
 use super::{PgStore, get, json, parsed, repeated_insert, sql, unmatched, word};
 use crate::model::{
-    AttemptPolicy, Group, Identity, IdentityId, LoginAttempt, LoginReservation, Millis, ServerRole,
-    Token, User,
+    AttemptPolicy, DeletedCredentials, Group, Identity, IdentityId, LoginAttempt, LoginReservation,
+    Millis, ServerRole, Token, User,
 };
 use crate::repo::{GroupRepo, StoreError, StoreResult, TokenRepo, UserRepo};
 use openseat_types::id::{EventId, GroupId, TokenId, UserId};
@@ -364,6 +364,11 @@ async fn delete_user_in(
          WHERE session_id IN (SELECT id FROM sessions WHERE user_id = $1)",
         "DELETE FROM sessions WHERE user_id = $1",
         "DELETE FROM tokens WHERE user_id = $1",
+        // The run hooks of the account go with its tokens (webhooks, C21).
+        // A run hook is written under `KEY SHARE` of its creator's row, so
+        // that none is made while this account is deleted. A push hook acts
+        // as nobody and stays.
+        "DELETE FROM space_hooks WHERE created_by = $1 AND kind = 'run'",
         "DELETE FROM group_members WHERE user_id = $1",
         "DELETE FROM identities WHERE user_id = $1",
         "DELETE FROM device_codes WHERE user_id = $1",
@@ -756,12 +761,25 @@ impl TokenRepo for PgStore {
         })
     }
 
-    async fn delete_tokens_of_user(&self, user: UserId) -> StoreResult<u64> {
-        with_retry!(self, "delete_tokens_of_user", |tx| {
-            let n = tx
+    async fn delete_credentials_of_user(&self, user: UserId) -> StoreResult<DeletedCredentials> {
+        with_retry!(self, "delete_credentials_of_user", |tx| {
+            // One statement answers the hooks it deletes, as they were.
+            let hooks = tx
+                .all(
+                    sql(
+                        "DELETE FROM space_hooks WHERE created_by = $1 AND kind = 'run'
+                         RETURNING *",
+                    )
+                    .bind(user.to_string()),
+                    super::hooks::hook_from,
+                )
+                .await?;
+            let tokens = tx
                 .execute(sql("DELETE FROM tokens WHERE user_id = $1").bind(user.to_string()))
                 .await?;
-            Ok(End::Commit(n))
+            let mut hooks = hooks;
+            hooks.sort_by(|a, b| (a.space_id, &a.label, a.id).cmp(&(b.space_id, &b.label, b.id)));
+            Ok(End::Commit(DeletedCredentials { tokens, hooks }))
         })
     }
 

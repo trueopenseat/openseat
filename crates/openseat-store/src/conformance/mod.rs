@@ -9,11 +9,13 @@ pub mod backends;
 pub mod claims;
 pub mod concurrency;
 pub mod crud;
+pub mod hooks;
 pub mod host_accounts;
 pub mod images;
 pub mod integrations;
 pub mod mail;
 pub mod members;
+pub mod notify;
 pub mod placement;
 pub mod races;
 pub mod remains;
@@ -176,6 +178,30 @@ where
     .await;
     boxed(mail::hourly_counts_and_the_switch_of_a_user, &open().await).await;
     boxed(mail::a_variant_has_mail_settings_of_its_own, &open().await).await;
+    boxed(hooks::hooks_are_made_within_their_limits, &open().await).await;
+    boxed(hooks::a_hook_is_rotated_by_its_kind, &open().await).await;
+    boxed(hooks::calls_are_counted_by_the_hour, &open().await).await;
+    boxed(
+        hooks::the_poll_mark_is_outside_the_sources_revision,
+        &open().await,
+    )
+    .await;
+    boxed(hooks::credentials_of_a_user_go_together, &open().await).await;
+    boxed(hooks::a_run_keeps_the_hook_it_came_through, &open().await).await;
+    boxed(notify::a_notification_is_set_and_cleared, &open().await).await;
+    boxed(notify::the_outbox_keeps_its_caps, &open().await).await;
+    boxed(
+        notify::rows_are_delivered_retried_and_given_up,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::a_change_of_owner_suspends_the_notification,
+        &open().await,
+    )
+    .await;
+    boxed(notify::the_rows_of_a_space_go_with_it, &open().await).await;
+    boxed(notify::sealed_values_are_sealed_again, &open().await).await;
     boxed(crud::environments, &open().await).await;
     boxed(integrations::integrations_and_connections, &open().await).await;
     boxed(integrations::sources_and_removal, &open().await).await;
@@ -338,6 +364,7 @@ where
         &open().await,
     )
     .await;
+    boxed(hooks::counting_calls_at_once, &open().await).await;
     boxed(
         concurrency::sign_in_failures_for_one_name_and_for_the_hub,
         &open().await,

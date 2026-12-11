@@ -206,6 +206,18 @@ impl SqliteStore {
             });
         }
         super::schedules::sync_schedule(tx, space).await?;
+        // A change of owner suspends the space's notification and deletes
+        // its waiting rows, in this transaction (webhooks, C30).
+        if let Some(before) = &before
+            && before.owner_id != space.owner_id
+        {
+            super::notify::suspend_for_owner_change(
+                &mut **tx,
+                &space.id.to_string(),
+                space.updated_at,
+            )
+            .await?;
+        }
         // A variant that leaves by this write is kept for seven days, as
         // one that leaves by an activation (C9, C30).
         if let Some(before) = &before {
@@ -385,6 +397,9 @@ impl SpaceRepo for SqliteStore {
             "DELETE FROM schedules WHERE space_id = ?",
             "DELETE FROM space_mail WHERE space_id = ?",
             "DELETE FROM mail_outbox WHERE space_id = ?",
+            "DELETE FROM space_hooks WHERE space_id = ?",
+            "DELETE FROM notify_outbox WHERE space_id = ?",
+            "DELETE FROM space_notify WHERE space_id = ?",
             "DELETE FROM mail_counts WHERE space_id = ?",
             "DELETE FROM foreign_bundles WHERE space_id = ?",
             "DELETE FROM variant_outputs WHERE space_id = ?",
@@ -991,6 +1006,9 @@ pub(crate) async fn delete_cascade_in(
         "DELETE FROM schedules WHERE space_id = ?",
         "DELETE FROM space_mail WHERE space_id = ?",
         "DELETE FROM mail_outbox WHERE space_id = ?",
+        "DELETE FROM space_hooks WHERE space_id = ?",
+        "DELETE FROM notify_outbox WHERE space_id = ?",
+        "DELETE FROM space_notify WHERE space_id = ?",
         "DELETE FROM mail_counts WHERE space_id = ?",
         "DELETE FROM foreign_bundles WHERE space_id = ?",
         "DELETE FROM changes WHERE space_id = ?",

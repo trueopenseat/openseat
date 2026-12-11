@@ -8,6 +8,32 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### Webhooks W1: the store and the types of hooks and notifications
+
+- Migration 31 (`hooks`, on SQLite and PostgreSQL; 30 is left to another piece)
+  adds the tables `space_hooks`, `space_notify` and `notify_outbox`, the column
+  `runs.hook_id`, and the columns `sources.poll_requested_at` and
+  `sources.early_polled_at`. The two poll marks are outside `sources.revision`:
+  setting or claiming one never changes it, so a writer that read the source
+  before still writes. Nothing writes the new tables yet; the routes, the
+  runner and the sender come in later pieces.
+- New store repositories `HookRepo` and `NotifyRepo`: hooks with their limits
+  (ten run hooks and one push hook a space), the hourly count of calls, the
+  outcome of the last call once a second, the early-poll mark and its claim
+  (at most once a minute), and a notification with its outbox and the caps of
+  the outbox (a space, a dead space, an owner, the Hub; the oldest row goes and
+  is counted). A change of a space's owner suspends its notification and
+  deletes its waiting rows in the same transaction. The rows of a space go
+  with it.
+- `delete_tokens_of_user` is now `delete_credentials_of_user`: a user's tokens
+  and run hooks go in one transaction and the hooks are returned. Deleting a
+  user deletes the user's run hooks too; push hooks belong to their space.
+- New types: `HookId`, `DeliveryId`, the hook and notification bodies of the
+  API (`api::hooks`), `Run.hook_id`, and the error codes `hook.*` and
+  `notify.*`. `openseat-hub rotate-keys` seals the push hooks' secrets and the
+  notifications' addresses and secrets again; a database copy carries the new
+  tables.
+
 ### Webhooks W0b: a run of a newer trigger is read as `unknown`
 
 - New `RunTrigger::Unknown` (`#[serde(other)]`): a client of this release reads

@@ -1414,6 +1414,7 @@ async fn a_run_with_values_is_judged_against_the_owner_of_the_moment() {
         params_given: true,
         variant: String::new(),
         has_deadline: false,
+        hook_id: None,
     };
     f.app.store.insert_run(&run).await.unwrap();
     let ask = || on_socket(&socket, "/v1/integrations/o2/token", "{}");
@@ -1547,6 +1548,7 @@ async fn a_variant_run_whose_values_no_longer_hold_withholds_the_owners_token() 
         params_given: false,
         variant: "north".to_owned(),
         has_deadline: false,
+        hook_id: None,
     };
     // Its values are the variant's: the token.
     let holds = run_with("APAC");

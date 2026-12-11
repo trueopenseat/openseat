@@ -57,6 +57,7 @@ pub fn run(of: &Version, by: &User) -> Run {
         params_given: false,
         variant: String::new(),
         has_deadline: false,
+        hook_id: None,
     }
 }
 
@@ -1338,6 +1339,7 @@ pub async fn a_run_s_deadline_is_recorded_by_its_holder_only<S: Store>(store: &S
     assert_eq!(
         Run {
             has_deadline: false,
+            hook_id: None,
             ..after.clone()
         },
         stored

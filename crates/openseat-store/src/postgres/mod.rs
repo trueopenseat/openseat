@@ -25,6 +25,7 @@ mod deploys;
 mod environments;
 mod events;
 mod foreign;
+mod hooks;
 mod host_accounts;
 mod hub_socket;
 mod images;
@@ -35,6 +36,7 @@ mod leases;
 mod mail;
 mod members;
 mod migrate;
+mod notify;
 mod placement;
 mod providers;
 mod rebuilds;
@@ -964,6 +966,11 @@ pub const UNIQUE_KEYS: &[(&str, UniqueMeans)] = &[
     ("nodes_pkey", UniqueMeans::NameTaken),
     ("nodes_name_not_ended", UniqueMeans::NameTaken),
     ("mail_outbox_pkey", UniqueMeans::NameTaken),
+    ("notify_outbox_pkey", UniqueMeans::NameTaken),
+    ("space_hooks_pkey", UniqueMeans::NameTaken),
+    ("space_hooks_secret_hash", UniqueMeans::NameTaken),
+    ("space_hooks_one_git", UniqueMeans::NameTaken),
+    ("space_notify_pkey", UniqueMeans::NameTaken),
     ("outputs_pkey", UniqueMeans::NameTaken),
     ("outputs_run_id_key", UniqueMeans::NameTaken),
     ("protection_checks_pkey", UniqueMeans::NameTaken),

@@ -1,0 +1,534 @@
+//! `space_notify` and `notify_outbox` (webhooks, §4, §10).
+
+use super::spaces::{LOCK_SPACE, space_exists};
+use super::tx::{End, Tx, TxResult};
+use super::{PgStore, corrupt, get, parsed, parsed_opt, sql, word};
+use crate::model::{
+    DueNotify, Millis, NotifyCaps, NotifyEnqueued, NotifyRow, NotifySealed, NotifyWait, SpaceNotify,
+};
+use crate::repo::{NotifyRepo, StoreError, StoreResult};
+use openseat_types::api::hooks::{NotifyCap, NotifyOn, NotifySuspended};
+use openseat_types::id::{DeliveryId, SpaceId};
+use sqlx::postgres::PgRow;
+
+const NOTIFY: &str = "SELECT * FROM space_notify WHERE space_id = $1";
+
+fn notify_from(row: &PgRow) -> StoreResult<SpaceNotify> {
+    let suspended: Option<String> = get(row, "suspended")?;
+    let suspended = match suspended {
+        None => None,
+        Some(text) => Some(NotifySuspended::parse(&text).ok_or_else(|| corrupt("suspended"))?),
+    };
+    Ok(SpaceNotify {
+        space_id: parsed(row, "space_id")?,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+        revision: get(row, "revision")?,
+        host: get(row, "host")?,
+        url_key_id: get(row, "url_key_id")?,
+        url_ciphertext: get(row, "url_ciphertext")?,
+        secret_key_id: get(row, "secret_key_id")?,
+        secret_ciphertext: get(row, "secret_ciphertext")?,
+        on: word(row, "on_what", NotifyOn::parse)?,
+        set_by: parsed_opt(row, "set_by")?,
+        owner_id: parsed(row, "owner_id")?,
+        suspended,
+        failures: get(row, "failures")?,
+        next_attempt_at: get(row, "next_attempt_at")?,
+        dead: get::<i64, _>(row, "dead")? != 0,
+        delivered_once: get::<i64, _>(row, "delivered_once")? != 0,
+        last_outcome: get(row, "last_outcome")?,
+        last_outcome_at: get(row, "last_outcome_at")?,
+        given_up: get(row, "given_up")?,
+        dropped: get(row, "dropped")?,
+        told_hour: get(row, "told_hour")?,
+    })
+}
+
+fn outbox_from(row: &PgRow) -> StoreResult<NotifyRow> {
+    Ok(NotifyRow {
+        id: parsed(row, "id")?,
+        created_at: get(row, "created_at")?,
+        space_id: parsed(row, "space_id")?,
+        event: get(row, "event")?,
+        payload: get(row, "payload")?,
+        attempts: get(row, "attempts")?,
+    })
+}
+
+/// Drops the oldest waiting row of `space` and counts it on the space's
+/// notification. Returns whether there was one.
+async fn drop_oldest(tx: &mut Tx<'_>, space: &str) -> TxResult<bool> {
+    let dropped = tx
+        .execute(
+            sql(
+                "DELETE FROM notify_outbox WHERE id = (SELECT id FROM notify_outbox
+                    WHERE space_id = $1 ORDER BY created_at, id LIMIT 1)",
+            )
+            .bind(space.to_owned()),
+        )
+        .await?;
+    if dropped == 0 {
+        return Ok(false);
+    }
+    tx.execute(
+        sql("UPDATE space_notify SET dropped = dropped + 1 WHERE space_id = $1")
+            .bind(space.to_owned()),
+    )
+    .await?;
+    Ok(true)
+}
+
+/// The space that holds the most waiting rows, among the owner's (`owner`
+/// given) or the Hub's, the one whose oldest row is the oldest first.
+async fn fullest(tx: &mut Tx<'_>, owner: Option<&str>) -> TxResult<Option<String>> {
+    tx.optional(
+        sql("SELECT o.space_id FROM notify_outbox o
+             JOIN space_notify n ON n.space_id = o.space_id
+             WHERE $1::text IS NULL OR n.owner_id = $1
+             GROUP BY o.space_id ORDER BY count(*) DESC, min(o.created_at), o.space_id LIMIT 1")
+        .bind(owner.map(str::to_owned)),
+        |row| get::<String, _>(row, "space_id"),
+    )
+    .await
+}
+
+/// The caps of C29, applied under the space's guard: a cap across spaces
+/// may be passed by the number of ends that race, as the mail outbox's
+/// may (webhooks, §10).
+async fn enqueue_in(
+    tx: &mut Tx<'_>,
+    space: SpaceId,
+    event: &str,
+    payload: &str,
+    now: Millis,
+    caps: &NotifyCaps,
+) -> TxResult<NotifyEnqueued> {
+    let id = space.to_string();
+    let Some(notify) = tx
+        .optional(sql(NOTIFY).bind(id.clone()), notify_from)
+        .await?
+    else {
+        return Ok(NotifyEnqueued::default());
+    };
+    if notify.suspended.is_some() {
+        return Ok(NotifyEnqueued::default());
+    }
+    let mut dropped = Vec::new();
+    let (own, cause) = if notify.dead {
+        (caps.dead_space, NotifyCap::DeadSpace)
+    } else {
+        (caps.space, NotifyCap::Space)
+    };
+    loop {
+        let waiting = tx
+            .one(
+                sql("SELECT count(*) AS n FROM notify_outbox WHERE space_id = $1").bind(id.clone()),
+                |row| get::<i64, _>(row, "n"),
+            )
+            .await?;
+        if waiting < own || !drop_oldest(tx, &id).await? {
+            break;
+        }
+        dropped.push((space, cause));
+    }
+    let owner = notify.owner_id.to_string();
+    for (limit, cause, scope) in [
+        (caps.owner, NotifyCap::Owner, Some(owner.as_str())),
+        (caps.hub, NotifyCap::Hub, None),
+    ] {
+        loop {
+            let waiting = tx
+                .one(
+                    sql("SELECT count(*) AS n FROM notify_outbox o
+                         JOIN space_notify n ON n.space_id = o.space_id
+                         WHERE $1::text IS NULL OR n.owner_id = $1")
+                    .bind(scope.map(str::to_owned)),
+                    |row| get::<i64, _>(row, "n"),
+                )
+                .await?;
+            if waiting < limit {
+                break;
+            }
+            let Some(victim) = fullest(tx, scope).await? else {
+                break;
+            };
+            if !drop_oldest(tx, &victim).await? {
+                break;
+            }
+            let victim: SpaceId = victim.parse().map_err(|_| corrupt("space_id"))?;
+            dropped.push((victim, cause));
+        }
+    }
+    tx.execute(
+        sql(
+            "INSERT INTO notify_outbox (id, created_at, space_id, event, payload, attempts)
+             VALUES ($1, $2, $3, $4, $5, 0)",
+        )
+        .bind(DeliveryId::new().to_string())
+        .bind(now)
+        .bind(id)
+        .bind(event.to_owned())
+        .bind(payload.to_owned()),
+    )
+    .await?;
+    Ok(NotifyEnqueued {
+        written: true,
+        dropped,
+    })
+}
+
+/// A change of a space's owner suspends its notification and deletes its
+/// waiting rows, in the owner change's own transaction (C30), which holds
+/// the space's guard.
+pub(super) async fn suspend_for_owner_change(
+    tx: &mut Tx<'_>,
+    space: &str,
+    now: Millis,
+) -> TxResult<()> {
+    tx.execute(
+        sql(
+            "UPDATE space_notify SET suspended = $1, updated_at = $2, revision = revision + 1
+             WHERE space_id = $3",
+        )
+        .bind(NotifySuspended::OwnerChanged.as_str())
+        .bind(now)
+        .bind(space.to_owned()),
+    )
+    .await?;
+    tx.execute(sql("DELETE FROM notify_outbox WHERE space_id = $1").bind(space.to_owned()))
+        .await?;
+    Ok(())
+}
+
+impl NotifyRepo for PgStore {
+    async fn notify(&self, space: SpaceId) -> StoreResult<Option<SpaceNotify>> {
+        self.fetch_opt(sql(NOTIFY).bind(space.to_string()), notify_from)
+            .await
+    }
+
+    async fn put_notify(
+        &self,
+        notify: &SpaceNotify,
+        expected: i64,
+        wait: NotifyWait,
+    ) -> StoreResult<SpaceNotify> {
+        let id = notify.space_id.to_string();
+        with_retry!(self, "put_notify", |tx| {
+            // The revision compared is that of a row that may not exist:
+            // two first writes at once would both see none.
+            tx.guard_row(sql(LOCK_SPACE).bind(&id)).await?;
+            if !space_exists(tx, &id).await? {
+                return Err(StoreError::NotFound.into());
+            }
+            let current = tx
+                .optional(sql(NOTIFY).bind(&id), notify_from)
+                .await?
+                .map(|row| row.revision);
+            if current.unwrap_or(0) != expected {
+                return Err(StoreError::Conflict.into());
+            }
+            let stored = if current.is_none() {
+                tx.one(
+                    sql(
+                        "INSERT INTO space_notify (space_id, created_at, updated_at, revision,
+                            host, url_key_id, url_ciphertext, secret_key_id, secret_ciphertext,
+                            on_what, set_by, owner_id, suspended)
+                         VALUES ($1, $2, $3, 1, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                         RETURNING *",
+                    )
+                    .bind(&id)
+                    .bind(notify.created_at)
+                    .bind(notify.updated_at)
+                    .bind(&notify.host)
+                    .bind(&notify.url_key_id)
+                    .bind(&notify.url_ciphertext)
+                    .bind(&notify.secret_key_id)
+                    .bind(&notify.secret_ciphertext)
+                    .bind(notify.on.as_str())
+                    .bind(notify.set_by.map(|u| u.to_string()))
+                    .bind(notify.owner_id.to_string())
+                    .bind(notify.suspended.map(|s| s.as_str())),
+                    notify_from,
+                )
+                .await?
+            } else {
+                let reset = wait == NotifyWait::Reset;
+                tx.one(
+                    sql(
+                        "UPDATE space_notify SET updated_at = $1, revision = revision + 1,
+                            host = $2, url_key_id = $3, url_ciphertext = $4,
+                            secret_key_id = $5, secret_ciphertext = $6, on_what = $7,
+                            set_by = $8, owner_id = $9, suspended = $10,
+                            failures = CASE WHEN $11 THEN 0 ELSE failures END,
+                            next_attempt_at = CASE WHEN $11 THEN 0 ELSE next_attempt_at END,
+                            dead = CASE WHEN $11 THEN 0 ELSE dead END,
+                            delivered_once = CASE WHEN $11 THEN 0 ELSE delivered_once END
+                         WHERE space_id = $12
+                         RETURNING *",
+                    )
+                    .bind(notify.updated_at)
+                    .bind(&notify.host)
+                    .bind(&notify.url_key_id)
+                    .bind(&notify.url_ciphertext)
+                    .bind(&notify.secret_key_id)
+                    .bind(&notify.secret_ciphertext)
+                    .bind(notify.on.as_str())
+                    .bind(notify.set_by.map(|u| u.to_string()))
+                    .bind(notify.owner_id.to_string())
+                    .bind(notify.suspended.map(|s| s.as_str()))
+                    .bind(reset)
+                    .bind(&id),
+                    notify_from,
+                )
+                .await?
+            };
+            Ok(End::Commit(stored))
+        })
+    }
+
+    async fn clear_notify(&self, space: SpaceId, expected: Option<i64>) -> StoreResult<bool> {
+        let id = space.to_string();
+        with_retry!(self, "clear_notify", |tx| {
+            tx.guard_row(sql(LOCK_SPACE).bind(&id)).await?;
+            let current = tx
+                .optional(sql(NOTIFY).bind(&id), notify_from)
+                .await?
+                .map(|row| row.revision);
+            if let (Some(expected), Some(current)) = (expected, current)
+                && expected != current
+            {
+                return Err(StoreError::Conflict.into());
+            }
+            tx.execute(sql("DELETE FROM notify_outbox WHERE space_id = $1").bind(&id))
+                .await?;
+            tx.execute(sql("DELETE FROM space_notify WHERE space_id = $1").bind(&id))
+                .await?;
+            Ok(End::Commit(current.is_some()))
+        })
+    }
+
+    async fn enqueue_notify(
+        &self,
+        space: SpaceId,
+        event: &str,
+        payload: &str,
+        now: Millis,
+        caps: &NotifyCaps,
+    ) -> StoreResult<NotifyEnqueued> {
+        let id = space.to_string();
+        with_retry!(self, "enqueue_notify", |tx| {
+            tx.guard_row(sql(LOCK_SPACE).bind(&id)).await?;
+            let enqueued = enqueue_in(tx, space, event, payload, now, caps).await?;
+            Ok(End::Commit(enqueued))
+        })
+    }
+
+    async fn notify_rows(&self, space: SpaceId) -> StoreResult<Vec<NotifyRow>> {
+        self.fetch_list(
+            sql("SELECT * FROM notify_outbox WHERE space_id = $1 ORDER BY created_at, id")
+                .bind(space.to_string()),
+            outbox_from,
+        )
+        .await
+    }
+
+    async fn due_notify_spaces(&self, now: Millis, limit: u32) -> StoreResult<Vec<DueNotify>> {
+        self.fetch_list(
+            sql(
+                "SELECT n.space_id, n.delivered_once, n.failures, n.next_attempt_at
+                 FROM space_notify n
+                 WHERE n.suspended IS NULL AND n.next_attempt_at <= $1
+                   AND EXISTS (SELECT 1 FROM notify_outbox o WHERE o.space_id = n.space_id)
+                 ORDER BY n.next_attempt_at, n.space_id LIMIT $2",
+            )
+            .bind(now)
+            .bind(i64::from(limit)),
+            |row| {
+                Ok(DueNotify {
+                    space_id: parsed(row, "space_id")?,
+                    delivered_once: get::<i64, _>(row, "delivered_once")? != 0,
+                    failures: get(row, "failures")?,
+                    next_attempt_at: get(row, "next_attempt_at")?,
+                })
+            },
+        )
+        .await
+    }
+
+    async fn notify_delivered(
+        &self,
+        space: SpaceId,
+        row: DeliveryId,
+        outcome: &str,
+        now: Millis,
+    ) -> StoreResult<bool> {
+        with_retry!(self, "notify_delivered", |tx| {
+            let deleted = tx
+                .execute(
+                    sql("DELETE FROM notify_outbox WHERE id = $1 AND space_id = $2")
+                        .bind(row.to_string())
+                        .bind(space.to_string()),
+                )
+                .await?;
+            tx.execute(
+                sql(
+                    "UPDATE space_notify SET failures = 0, dead = 0, delivered_once = 1,
+                        next_attempt_at = 0, last_outcome = $1, last_outcome_at = $2
+                     WHERE space_id = $3",
+                )
+                .bind(outcome)
+                .bind(now)
+                .bind(space.to_string()),
+            )
+            .await?;
+            Ok(End::Commit(deleted > 0))
+        })
+    }
+
+    async fn notify_retry(
+        &self,
+        space: SpaceId,
+        row: DeliveryId,
+        next_attempt_at: Millis,
+        outcome: &str,
+        now: Millis,
+    ) -> StoreResult<()> {
+        with_retry!(self, "notify_retry", |tx| {
+            tx.execute(
+                sql("UPDATE notify_outbox SET attempts = attempts + 1
+                     WHERE id = $1 AND space_id = $2")
+                .bind(row.to_string())
+                .bind(space.to_string()),
+            )
+            .await?;
+            tx.execute(
+                sql(
+                    "UPDATE space_notify SET failures = failures + 1, next_attempt_at = $1,
+                        last_outcome = $2, last_outcome_at = $3
+                     WHERE space_id = $4",
+                )
+                .bind(next_attempt_at)
+                .bind(outcome)
+                .bind(now)
+                .bind(space.to_string()),
+            )
+            .await?;
+            Ok(End::Commit(()))
+        })
+    }
+
+    async fn notify_give_up(
+        &self,
+        space: SpaceId,
+        row: DeliveryId,
+        next_attempt_at: Millis,
+        outcome: &str,
+        now: Millis,
+    ) -> StoreResult<bool> {
+        with_retry!(self, "notify_give_up", |tx| {
+            let deleted = tx
+                .execute(
+                    sql("DELETE FROM notify_outbox WHERE id = $1 AND space_id = $2")
+                        .bind(row.to_string())
+                        .bind(space.to_string()),
+                )
+                .await?;
+            tx.execute(
+                sql(
+                    "UPDATE space_notify SET given_up = given_up + $1, failures = failures + 1,
+                        dead = 1, next_attempt_at = $2, last_outcome = $3, last_outcome_at = $4
+                     WHERE space_id = $5",
+                )
+                .bind(i64::try_from(deleted).unwrap_or(i64::MAX))
+                .bind(next_attempt_at)
+                .bind(outcome)
+                .bind(now)
+                .bind(space.to_string()),
+            )
+            .await?;
+            Ok(End::Commit(deleted > 0))
+        })
+    }
+
+    async fn give_up_old_notify_rows(
+        &self,
+        written_before: Millis,
+        outcome: &str,
+        now: Millis,
+    ) -> StoreResult<Vec<(SpaceId, i64)>> {
+        with_retry!(self, "give_up_old_notify_rows", |tx| {
+            // One statement answers the rows it deletes; the counts are
+            // made from them.
+            let gone = tx
+                .all(
+                    sql("DELETE FROM notify_outbox WHERE created_at <= $1 RETURNING space_id")
+                        .bind(written_before),
+                    |row| parsed::<SpaceId>(row, "space_id"),
+                )
+                .await?;
+            let mut counts: Vec<(SpaceId, i64)> = Vec::new();
+            let mut gone = gone;
+            gone.sort();
+            for space in gone {
+                match counts.last_mut() {
+                    Some((last, n)) if *last == space => *n += 1,
+                    _ => counts.push((space, 1)),
+                }
+            }
+            for (space, n) in &counts {
+                tx.execute(
+                    sql("UPDATE space_notify SET given_up = given_up + $1, dead = 1,
+                            last_outcome = $2, last_outcome_at = $3
+                         WHERE space_id = $4")
+                    .bind(*n)
+                    .bind(outcome)
+                    .bind(now)
+                    .bind(space.to_string()),
+                )
+                .await?;
+            }
+            Ok(End::Commit(counts))
+        })
+    }
+
+    async fn sealed_notifications(&self) -> StoreResult<Vec<SpaceNotify>> {
+        self.fetch_list(
+            sql("SELECT * FROM space_notify ORDER BY space_id"),
+            notify_from,
+        )
+        .await
+    }
+
+    async fn reseal_notify(
+        &self,
+        space: SpaceId,
+        which: NotifySealed,
+        old_key_id: &str,
+        key_id: &str,
+        ciphertext: &[u8],
+    ) -> StoreResult<bool> {
+        let text = match which {
+            NotifySealed::Address => {
+                "UPDATE space_notify SET url_key_id = $1, url_ciphertext = $2
+                 WHERE space_id = $3 AND url_key_id = $4"
+            }
+            NotifySealed::Secret => {
+                "UPDATE space_notify SET secret_key_id = $1, secret_ciphertext = $2
+                 WHERE space_id = $3 AND secret_key_id = $4"
+            }
+        };
+        with_retry!(self, "reseal_notify", |tx| {
+            let changed = tx
+                .execute(
+                    sql(text)
+                        .bind(key_id)
+                        .bind(ciphertext)
+                        .bind(space.to_string())
+                        .bind(old_key_id),
+                )
+                .await?;
+            Ok(End::Commit(changed > 0))
+        })
+    }
+}

@@ -3,7 +3,7 @@
 use super::deployments::LineEvent;
 use super::{Method, Route, SseFrame, Timestamp, path};
 use crate::error::ErrorCode;
-use crate::id::{OutputId, RunId, SpaceName};
+use crate::id::{HookId, OutputId, RunId, SpaceName};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value as Json};
 
@@ -306,6 +306,10 @@ pub struct Run {
     /// The variant the run renders; `None` for the default rendering.
     #[serde(default)]
     pub variant: Option<String>,
+    /// The hook the run came through (webhooks, C3); absent for a run that
+    /// did not. A column only in this release: no run has one yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_id: Option<HookId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -458,6 +462,7 @@ mod tests {
                     .clone(),
             ),
             variant: None,
+            hook_id: None,
         };
         let value = serde_json::to_value(&run).unwrap();
         assert_eq!(

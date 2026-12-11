@@ -10,6 +10,7 @@ mod deploys;
 mod environments;
 mod events;
 mod foreign;
+mod hooks;
 mod host_accounts;
 mod hub_socket;
 mod images;
@@ -18,6 +19,7 @@ mod integrations;
 mod leases;
 mod mail;
 mod members;
+mod notify;
 mod placement;
 mod providers;
 mod rebuilds;
@@ -160,6 +162,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         29,
         include_str!("../../migrations/sqlite/0029_change_note.sql"),
     ),
+    (31, include_str!("../../migrations/sqlite/0031_hooks.sql")),
 ];
 
 /// A store over one SQLite file.

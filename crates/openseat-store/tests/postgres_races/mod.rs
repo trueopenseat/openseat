@@ -377,12 +377,12 @@ async fn a_deleted_space_is_locked_before_its_rows_go() {
             expires_at: NOW + 60_000,
         };
         // Held once every child is deleted, before the space: statement
-        // 16, after the read of the revision, the two statements that keep
-        // the rebuilds' rows, and thirteen deletes.
+        // 19, after the read of the revision, the two statements that keep
+        // the rebuilds' rows, and sixteen deletes.
         let (deleted, added, waited) = race(
             &store,
             "delete_space",
-            Point::AfterStatement(16),
+            Point::AfterStatement(19),
             async move { a.delete_space(id, revision).await },
             async move { b.put_foreign_bundle(&late, &[], 5).await },
         )

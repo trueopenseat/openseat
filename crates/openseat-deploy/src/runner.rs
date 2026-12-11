@@ -849,6 +849,7 @@ impl<S: Store + 'static> Deployer<S> {
             params_given: false,
             variant: String::new(),
             has_deadline: false,
+            hook_id: None,
         }
     }
 

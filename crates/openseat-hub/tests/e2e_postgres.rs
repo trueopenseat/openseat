@@ -536,7 +536,14 @@ fn schema_version(db: &TestDatabase) -> i64 {
 fn back_to_the_release_before(db: &TestDatabase) {
     as_administrator(
         db,
-        "ALTER TABLE changes DROP COLUMN note;
+        "DROP TABLE notify_outbox;
+         DROP TABLE space_notify;
+         ALTER TABLE sources DROP COLUMN early_polled_at;
+         ALTER TABLE sources DROP COLUMN poll_requested_at;
+         ALTER TABLE runs DROP COLUMN hook_id;
+         DROP TABLE space_hooks;
+         DELETE FROM schema_migrations WHERE number = 31;;
+         ALTER TABLE changes DROP COLUMN note;
          DELETE FROM schema_migrations WHERE number = 29;
          DROP INDEX review_proofs_session_id;
          DROP TABLE review_proofs;

@@ -49,6 +49,7 @@ pub(super) fn run_from(row: &SqliteRow) -> StoreResult<Run> {
         params_given: get(row, "params_given")?,
         variant: get(row, "variant")?,
         has_deadline: get(row, "has_deadline")?,
+        hook_id: parsed_opt(row, "hook_id")?,
     })
 }
 
@@ -86,8 +87,8 @@ pub(super) fn insert_query(run: &Run) -> super::Query<'static> {
         "INSERT INTO runs (id, created_at, updated_at, revision, space_id, version_id,
             version_number, trigger, retry_of, attempt, requested_by, state, not_before,
             exit_code, reason, message, started_at, finished_at, instance_id, time_limit,
-            node_id, scheduled_for, params, params_given, variant)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            node_id, scheduled_for, params, params_given, variant, hook_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(run.id.to_string())
@@ -119,6 +120,7 @@ pub(super) fn insert_query(run: &Run) -> super::Query<'static> {
     )
     .bind(run.params_given)
     .bind(run.variant.clone())
+    .bind(run.hook_id.map(|h| h.to_string()))
 }
 
 /// The compare-and-set write of a run: its revision and its state.

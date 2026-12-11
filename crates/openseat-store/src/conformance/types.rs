@@ -293,6 +293,8 @@ pub async fn every_flag_both_ways<S: Store>(store: &S) {
         tries: 0,
         tried_given_up: false,
         stopped_reason: None,
+        poll_requested_at: None,
+        early_polled_at: None,
     };
     let stored = store.put_source(&source).await.unwrap();
     assert!(stored.follow && !stored.tried_given_up);

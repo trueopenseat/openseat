@@ -101,6 +101,7 @@ pub async fn run_out(app: &App, run: model::Run, space: &SpaceName) -> ApiResult
         scheduled_for: run.scheduled_for.map(Timestamp::from_millis),
         params: run.params,
         variant: (!run.variant.is_empty()).then_some(run.variant),
+        hook_id: run.hook_id,
     })
 }
 

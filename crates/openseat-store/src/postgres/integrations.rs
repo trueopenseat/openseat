@@ -111,6 +111,8 @@ fn source_from(row: &PgRow) -> StoreResult<Source> {
                 None => None,
             }
         },
+        poll_requested_at: get(row, "poll_requested_at")?,
+        early_polled_at: get(row, "early_polled_at")?,
     })
 }
 
