@@ -711,8 +711,8 @@ fn g3_a_failed_run_delivers_one_signed_notification_and_settings_hold_their_rule
     assert_eq!(calls[2].json()["deployment"]["state"], "succeeded");
 
     // The events name no address and no secret.
-    for kind in ["notify.set"] {
-        let events = w.events_until(kind, 1);
+    {
+        let events = w.events_until("notify.set", 1);
         let text = serde_json::to_string(&events).unwrap();
         assert!(
             !text.contains("hooks/abc") && !text.contains(&secret),

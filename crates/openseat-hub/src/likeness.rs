@@ -309,6 +309,38 @@ mod tests {
         assert_eq!(mismatch_text(&shown_only, "n1"), None);
     }
 
+    /// Webhooks W4: a notification sent by one lease holder and not the
+    /// next would be a fault nobody could see, so a node that differs in a
+    /// `notifications.*` key stays joining, and the refusal names the key.
+    #[test]
+    fn nodes_that_differ_in_a_notifications_key_are_refused_naming_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::load_or_create(dir.path()).unwrap();
+        let plain = fingerprints(&config(), &keys, None, "p");
+        let changes: [(&str, fn(&mut HubConfig)); 3] = [
+            ("notifications.enabled", |c| c.notifications.enabled = true),
+            ("notifications.allow_hosts", |c| {
+                c.notifications.allow_hosts = vec!["alerts.example.com".to_owned()];
+            }),
+            ("notifications.allow_private_hosts", |c| {
+                c.notifications.allow_private_hosts =
+                    vec!["alerts.internal.example.com".to_owned()];
+            }),
+        ];
+        for (item, change) in changes {
+            let mut other = config();
+            change(&mut other);
+            let other = fingerprints(&other, &keys, None, "p");
+            let found = differences(&other, &plain);
+            assert!(
+                found.iter().any(|d| d.item == item && d.enforced),
+                "{item}: {found:?}"
+            );
+            let text = mismatch_text(&found, "n1").unwrap();
+            assert!(text.contains(&format!("`{item}`")), "{text}");
+        }
+    }
+
     #[test]
     fn an_item_that_only_one_side_has_differs() {
         let found = differences(
