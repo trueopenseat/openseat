@@ -71,6 +71,11 @@ pub(crate) const MIGRATIONS: &[(i64, &str)] = &[
         30,
         include_str!("../../migrations/postgres/0030_confirm.sql"),
     ),
+    (31, include_str!("../../migrations/postgres/0031_hooks.sql")),
+    (
+        32,
+        include_str!("../../migrations/postgres/0032_deployment_told.sql"),
+    ),
 ];
 
 /// The number of the newest migration.
@@ -327,11 +332,11 @@ mod tests {
         assert!(MIGRATIONS.windows(2).all(|pair| pair[0].0 < pair[1].0));
         assert_eq!(next(&[]).unwrap().map(|(n, _)| n), Some(BASELINE));
         // Each migration after the baseline is the one after the last that
-        // was applied, with no gap (22 and 23 are both here), and none
-        // follows the last.
+        // was applied, with no gap, and none follows the last.
         let mut applied = vec![BASELINE];
         while let Some((n, _)) = next(&applied).unwrap() {
-            assert_eq!(n, applied.last().unwrap() + 1);
+            let after = applied.last().unwrap() + 1;
+            assert_eq!(n, after);
             assert_eq!(n, MIGRATIONS[applied.len()].0);
             applied.push(n);
         }

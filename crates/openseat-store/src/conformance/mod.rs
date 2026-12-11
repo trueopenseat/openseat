@@ -9,11 +9,13 @@ pub mod backends;
 pub mod claims;
 pub mod concurrency;
 pub mod crud;
+pub mod hooks;
 pub mod host_accounts;
 pub mod images;
 pub mod integrations;
 pub mod mail;
 pub mod members;
+pub mod notify;
 pub mod placement;
 pub mod races;
 pub mod remains;
@@ -181,6 +183,85 @@ where
     .await;
     boxed(mail::hourly_counts_and_the_switch_of_a_user, &open().await).await;
     boxed(mail::a_variant_has_mail_settings_of_its_own, &open().await).await;
+    boxed(hooks::hooks_are_made_within_their_limits, &open().await).await;
+    boxed(hooks::a_hook_is_rotated_by_its_kind, &open().await).await;
+    boxed(hooks::calls_are_counted_by_the_hour, &open().await).await;
+    boxed(
+        hooks::the_poll_mark_is_outside_the_sources_revision,
+        &open().await,
+    )
+    .await;
+    boxed(hooks::credentials_of_a_user_go_together, &open().await).await;
+    boxed(hooks::a_run_keeps_the_hook_it_came_through, &open().await).await;
+    boxed(notify::a_notification_is_set_and_cleared, &open().await).await;
+    boxed(notify::the_outbox_keeps_its_caps, &open().await).await;
+    boxed(
+        notify::rows_are_delivered_retried_and_given_up,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::a_change_of_owner_suspends_the_notification,
+        &open().await,
+    )
+    .await;
+    boxed(notify::the_rows_of_a_space_go_with_it, &open().await).await;
+    boxed(notify::sealed_values_are_sealed_again, &open().await).await;
+    boxed(
+        notify::a_late_record_does_not_touch_a_new_receiver,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::a_notification_is_written_for_the_spaces_owner,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::an_activation_that_changes_the_owner_suspends_the_notification,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::a_run_s_end_writes_its_notification_row,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::an_end_that_is_not_written_writes_no_row,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::an_end_makes_room_by_dropping_the_oldest_row,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::a_deployment_s_end_writes_its_notification_row,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::an_end_written_by_a_sweep_is_told_once,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::a_test_row_is_written_for_a_notification_that_can_be_sent,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::an_event_is_told_once_per_space_kind_and_hour,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::an_event_is_told_once_under_many_callers,
+        &open().await,
+    )
+    .await;
     boxed(crud::environments, &open().await).await;
     boxed(integrations::integrations_and_connections, &open().await).await;
     boxed(integrations::sources_and_removal, &open().await).await;
@@ -343,6 +424,7 @@ where
         &open().await,
     )
     .await;
+    boxed(hooks::counting_calls_at_once, &open().await).await;
     boxed(
         concurrency::sign_in_failures_for_one_name_and_for_the_hub,
         &open().await,

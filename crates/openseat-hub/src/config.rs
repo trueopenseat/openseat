@@ -508,12 +508,37 @@ pub fn integrations_settings(
         },
         outbound: openseat_integrations::http::OutboundConfig {
             allow_private_hosts: i.allow_private_hosts.clone(),
+            private_hosts_key: None,
             proxy: config.server.outbound_proxy.clone(),
             extra_roots,
         },
         hub_origin: hub_origin(config),
         source_download: config.limits.source_download.as_bytes(),
         source_download_time: config.limits.source_download_time.as_std(),
+    })
+}
+
+/// What the client of notifications is made from (webhooks, §4): its own
+/// list of private hosts, `server.outbound_proxy`, and the authorities of
+/// `integrations.ca_file` besides the system's. Fails if the file cannot
+/// be read.
+pub fn notifications_outbound(
+    config: &HubConfig,
+) -> Result<openseat_integrations::http::OutboundConfig, String> {
+    let extra_roots = match &config.integrations.ca_file {
+        Some(path) => Some(std::fs::read(path).map_err(|e| {
+            format!(
+                "`integrations.ca_file` ({}) cannot be read: {e}",
+                path.display()
+            )
+        })?),
+        None => None,
+    };
+    Ok(openseat_integrations::http::OutboundConfig {
+        allow_private_hosts: config.notifications.allow_private_hosts.clone(),
+        private_hosts_key: Some("notifications.allow_private_hosts".to_owned()),
+        proxy: config.server.outbound_proxy.clone(),
+        extra_roots,
     })
 }
 

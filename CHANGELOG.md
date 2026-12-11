@@ -8,6 +8,90 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### Webhooks W4: notifications
+
+- A space's owner can set a notification: `openseat notify -s <space> --url
+  <https address> --on failure|always`, with `--rotate-secret`, `--test` and
+  `--clear`, and `GET`, `PUT`, `POST .../rotate`, `POST .../test` and `DELETE`
+  of `/api/v1/spaces/{name}/notify`. The Hub calls the address when a run
+  ends (the runs mail is about) and when a deployment succeeds or fails, with
+  a body of codes, ids and times, signed with HMAC-SHA-256 over
+  `<seconds>.<body>` in `X-OpenSeat-Signature`, and an `X-OpenSeat-Delivery`
+  id for dropping a second copy. The signing secret (`oshn_...`) is shown
+  once. See [docs/notifications.md](./docs/notifications.md).
+- A deployment ended by the cleaning after a node was declared gone, or by a
+  newer deployment at its join, calls once (migration 32 marks each deployment whose end was told). Spaces are served by their oldest
+  waiting call, and up to two of four places go to failing spaces. An address
+  whose host left `notifications.allow_hosts` is given up at send time.
+  `Retry-After` waits at least a minute. Rotate and test of a suspended
+  notification answer `409` `notify.suspended`.
+- New keys `notifications.enabled` (default `false`), `notifications.allow_hosts`
+  and `notifications.allow_private_hosts`; all three are items of the node
+  likeness check. While `enabled` is `false` nothing is written or sent and
+  setting one is `409` `notify.disabled`. `openseat-hub check` reports the
+  section and warns when notifications are on with `server.outbound_proxy` set.
+- The row of a call is written by the store in the transaction of the end it
+  reports (`end_run`, `end_run_as`, and new `end_deployment` and
+  `end_deployment_proving`), with the caps of the outbox. The sender runs under
+  the `scheduler` lease: by space, one call of a space at a time, four calls at
+  once of which two are kept for proven spaces, the space's wait of 1, 5, 30
+  minutes and then 2 hours (or a `Retry-After` of at most 2 hours), no
+  redirect followed, ten seconds a call, and a call given up after 24 hours
+  (`expired`). New events `notify.set`, `notify.secret_rotated`,
+  `notify.cleared`, `notify.suspended`, and `notify.failed` and
+  `notify.dropped` once per space and hour.
+- The `Outbound` client of the integrations takes the key its refusal names,
+  and a `post_json` for these calls; the sender depends on a `NotifyPoster`
+  port, which the Hub implements over it.
+
+### Webhooks W1: the store and the types of hooks and notifications
+
+- Migration 31 (`hooks`, on SQLite and PostgreSQL; 30 is piece 5.2c3's)
+  adds the tables `space_hooks`, `space_notify` and `notify_outbox`, the column
+  `runs.hook_id`, and the columns `sources.poll_requested_at` and
+  `sources.early_polled_at`. The two poll marks are outside `sources.revision`:
+  setting or claiming one never changes it, so a writer that read the source
+  before still writes. Nothing writes the new tables yet; the routes, the
+  runner and the sender come in later pieces.
+- New store repositories `HookRepo` and `NotifyRepo`: hooks with their limits
+  (ten run hooks and one push hook a space), the hourly count of calls, the
+  outcome of the last call once a second, the early-poll mark and its claim
+  (at most once a minute), and a notification with its outbox and the caps of
+  the outbox (a space, a dead space, an owner, the Hub; the oldest row goes and
+  is counted). A change of a space's owner suspends its notification and
+  deletes its waiting rows in the same transaction, also when the owner is
+  written by an activation; a notification is written only for the owner the
+  space has under its guard (`Conflict` otherwise). The rows of a space go
+  with it. When the owner's cap of the outbox is hit, the oldest row of the
+  owner's fullest space is dropped (and counted on that space), not the
+  oldest of the space that was written to. The three records of a send
+  (`notify_delivered`, `notify_retry`, `notify_give_up`) take the revision of
+  the notification the sender read and write nothing for another one. The
+  hourly count of a hook starts over only for a later hour.
+- `delete_tokens_of_user` is now `delete_credentials_of_user`: a user's tokens
+  and run hooks go in one transaction and the hooks are returned. Deleting a
+  user deletes the user's run hooks too; push hooks belong to their space.
+- New types: `HookId`, `DeliveryId`, the hook and notification bodies of the
+  API (`api::hooks`), `Run.hook_id`, and the error codes `hook.*` and
+  `notify.*`. `openseat-hub rotate-keys` seals the push hooks' secrets and the
+  notifications' addresses and secrets again; a database copy carries the new
+  tables.
+
+### Webhooks W0b: a run of a newer trigger is read as `unknown`
+
+- New `RunTrigger::Unknown` (`#[serde(other)]`): a client of this release reads
+  a run whose trigger it does not know, from a newer Hub, instead of failing to
+  read the whole list. `openseat runs` shows it as `unknown`. The Hub never
+  stores or sends it, it is not among `RunTrigger::ALL`, and the store still
+  refuses a stored word it does not know. The places that match on the
+  trigger name it where it matters (a run of an unknown trigger is not
+  retried, published or mailed, and needs the `deploy` scope to cancel); the
+  gate of a taken run (`take_gate`) and the `matches!` tests keep their `_`
+  or `matches!` form, which is safe for a never-stored `Unknown`. The piece that
+  adds `Webhook` names it in every `match` (C24). It ships one release before
+  the `webhook` trigger, so that a CLI of this release or later can list a
+  space's runs once one has come through a hook; an older CLI cannot.
+
 ### Dashboard D3d: viewers read runs and logs; tabs by kind (DB-36)
 
 - A space's viewers may read its runs and their logs: `GET /spaces/{name}/runs`,

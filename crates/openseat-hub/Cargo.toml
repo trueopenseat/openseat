@@ -65,6 +65,7 @@ flate2.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 httparse.workspace = true
+hmac.workspace = true
 # The `test` kind, whose fakes the tests give (`startup::build_with_backends`).
 # A release build never has it.
 openseat-exec = { workspace = true, features = ["test-kind"] }

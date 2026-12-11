@@ -2118,6 +2118,15 @@ mod tests {
             .await
             .unwrap();
         for undo in [
+            "ALTER TABLE deployments DROP COLUMN notify_written",
+            "DELETE FROM schema_migrations WHERE number = 32",
+            "DROP TABLE notify_outbox",
+            "DROP TABLE space_notify",
+            "ALTER TABLE sources DROP COLUMN early_polled_at",
+            "ALTER TABLE sources DROP COLUMN poll_requested_at",
+            "ALTER TABLE runs DROP COLUMN hook_id",
+            "DROP TABLE space_hooks",
+            "DELETE FROM schema_migrations WHERE number = 31",
             "ALTER TABLE installation DROP COLUMN confirmed_by",
             "ALTER TABLE installation DROP COLUMN confirmed_at",
             "DELETE FROM schema_migrations WHERE number = 30",

@@ -1102,8 +1102,22 @@ pub async fn tokens<S: Store>(store: &S) {
     for t in [&fourth, &fifth, &sixth] {
         store.insert_token(t).await.unwrap();
     }
-    assert_eq!(store.delete_tokens_of_user(ada.id).await.unwrap(), 2);
-    assert_eq!(store.delete_tokens_of_user(ada.id).await.unwrap(), 0);
+    assert_eq!(
+        store
+            .delete_credentials_of_user(ada.id)
+            .await
+            .unwrap()
+            .tokens,
+        2
+    );
+    assert_eq!(
+        store
+            .delete_credentials_of_user(ada.id)
+            .await
+            .unwrap()
+            .tokens,
+        0
+    );
     assert_eq!(store.list_tokens(None).await.unwrap(), vec![sixth]);
 }
 
@@ -3367,7 +3381,7 @@ pub async fn user_numbers_token_forms_and_sign_in_times<S: Store>(store: &S) {
     let mut of_cy = token(&cy, "hash-of-cy");
     of_cy.form = TokenForm::Connect;
     store.insert_token(&of_cy).await.unwrap();
-    store.delete_tokens_of_user(cy.id).await.unwrap();
+    store.delete_credentials_of_user(cy.id).await.unwrap();
     assert!(store.connect_key_known("hash-of-cy").await.unwrap());
 
     let mut signed_in = session(&ada, "s-ada");

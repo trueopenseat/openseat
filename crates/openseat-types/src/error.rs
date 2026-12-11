@@ -172,6 +172,22 @@ codes! {
     MailRecipientNotAllowed => "mail.recipient_not_allowed", Some(400), Caller;
     MailNotConfigured => "mail.not_configured", Some(409), Operator;
     MailNotJob => "mail.not_job", Some(409), Caller;
+    // Webhooks: the hooks of a space and its notification.
+    HookNotFound => "hook.not_found", Some(404), Caller;
+    HookInactive => "hook.inactive", Some(403), Caller;
+    HookRateLimited => "hook.rate_limited", Some(429), Caller;
+    HookNotJob => "hook.not_job", Some(409), Caller;
+    HookDisabled => "hook.disabled", Some(409), Operator;
+    HookTooMany => "hook.too_many", Some(409), Caller;
+    HookSignatureInvalid => "hook.signature_invalid", Some(401), Caller;
+    HookNotJson => "hook.not_json", Some(415), Caller;
+    HookNotCreator => "hook.not_creator", Some(403), Caller;
+    NotifyDisabled => "notify.disabled", Some(409), Operator;
+    NotifyNotSet => "notify.not_set", Some(404), Caller;
+    NotifySuspended => "notify.suspended", Some(409), Caller;
+    NotifyAddressInvalid => "notify.address_invalid", Some(400), Caller;
+    NotifyAddressRefused => "notify.address_refused", Some(400), Caller;
+    NotifyHostNotAllowed => "notify.host_not_allowed", Some(400), Caller;
     // Stage 3b, the Hub API additions.
     SpaceNoType => "space.no_type", Some(409), Caller;
     SpaceExternalNameTaken => "space.external_name_taken", Some(409), Caller;
@@ -377,7 +393,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 151);
+        assert_eq!(seen.len(), 168);
     }
 
     #[test]

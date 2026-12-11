@@ -1325,11 +1325,22 @@ async fn build_app(
                 per_hour: config.limits.mail_per_hour,
             });
         }
+        let notifications = crate::notify::Notifications::from_config(&config)
+            .map_err(|e| format!("notifications cannot be set up: {e}"))?
+            .map(Arc::new);
+        if let Some(notifications) = &notifications {
+            deployer.set_notifications(openseat_deploy::NotifyParts {
+                poster: notifications.poster(),
+                hub_host: config.server.hub_host.clone(),
+                caps: openseat_store::model::NotifyCaps::STANDARD,
+            });
+        }
         let upload_limits = crate::api::uploads::UploadLimits::of(&config.limits);
         let app = Arc::new(App {
             bundle_uploads: Arc::new(crate::api::uploads::Uploads::new("bundles", upload_limits)),
             held_uploads: Arc::new(crate::api::uploads::Uploads::new("archives", upload_limits)),
             mail,
+            notifications,
             hub_sockets,
             socket_backends,
             integrations,
@@ -1501,6 +1512,7 @@ pub async fn recover(app: &App) -> Result<(), String> {
     app.deployer.start_runner();
     app.deployer.start_scheduler();
     app.deployer.start_outbox();
+    app.deployer.start_notifier();
     app.deployer.start_follower();
     start_janitor(app).await;
     let specs = app

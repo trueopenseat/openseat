@@ -52,6 +52,8 @@ enum Command {
     Schedule(cmd::schedule::ScheduleArgs),
     /// Show or set whom the runs of a script or a document are mailed to.
     Mail(cmd::mail::MailArgs),
+    /// Show, set, rotate the secret of, test or clear the notification of a space.
+    Notify(cmd::notify::NotifyArgs),
     /// Your own account: switch mail from this Hub off or on.
     Account(cmd::mail::AccountArgs),
     /// Show a space and its instances, or every space with --all.
@@ -109,6 +111,7 @@ fn main() -> ExitCode {
         Command::Variants(args) => cmd::variants::variants(&ctx, args),
         Command::Schedule(args) => cmd::schedule::schedule(&ctx, args),
         Command::Mail(args) => cmd::mail::mail(&ctx, args),
+        Command::Notify(args) => cmd::notify::notify(&ctx, args),
         Command::Account(args) => cmd::mail::account(&ctx, args),
         Command::Status(args) => cmd::space::status(&ctx, args),
         Command::Logs(args) => cmd::space::logs(&ctx, args),

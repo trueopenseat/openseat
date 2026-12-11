@@ -215,6 +215,8 @@ pub async fn sources_and_removal<S: Store>(store: &S) {
         tries: 0,
         tried_given_up: false,
         stopped_reason: None,
+        poll_requested_at: None,
+        early_polled_at: None,
     };
     let stored = store.put_source(&source).await.unwrap();
     assert_eq!(stored, source);
@@ -297,6 +299,8 @@ pub async fn following_a_source<S: Store>(store: &S) {
         tries: 0,
         tried_given_up: false,
         stopped_reason: None,
+        poll_requested_at: None,
+        early_polled_at: None,
     };
     let stored = store.put_source(&source).await.unwrap();
     assert!(stored.follow);

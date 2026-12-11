@@ -34,9 +34,9 @@ const SPACE_OF_OUTPUT: &str = "SELECT space_id FROM outputs WHERE id = $1";
 const INSERT_RUN: &str = "INSERT INTO runs (id, created_at, updated_at, revision, space_id,
         version_id, version_number, trigger, retry_of, attempt, requested_by, state, not_before,
         exit_code, reason, message, started_at, finished_at, instance_id, time_limit, node_id,
-        scheduled_for, params, params_given, variant)
+        scheduled_for, params, params_given, variant, hook_id)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-        $19, $20, $21, $22, $23, $24, $25)
+        $19, $20, $21, $22, $23, $24, $25, $26)
      ON CONFLICT (id) DO NOTHING";
 
 pub(crate) const UPDATE_RUN: &str =
@@ -145,6 +145,7 @@ pub(super) fn run_from(row: &PgRow) -> StoreResult<Run> {
         params_given: get(row, "params_given")?,
         variant: get(row, "variant")?,
         has_deadline: get(row, "has_deadline")?,
+        hook_id: parsed_opt(row, "hook_id")?,
     })
 }
 
@@ -217,6 +218,7 @@ pub(super) fn insert_query(run: &Run) -> super::Query<'static> {
         )
         .bind(run.params_given)
         .bind(run.variant.clone())
+        .bind(run.hook_id.map(|h| h.to_string()))
 }
 
 /// The compare-and-set write of a run, its revision and its state, which
@@ -891,6 +893,11 @@ impl PgStore {
                 return Err(StoreError::Conflict.into());
             }
             super::schedules::sync_schedule(tx, space).await?;
+            // An activation that writes another owner suspends the
+            // notification like any change of owner (webhooks, C30).
+            if before.owner_id != space.owner_id {
+                super::notify::suspend_for_owner_change(tx, &id, space.updated_at).await?;
+            }
             let moved = super::variants::gone_and_returned(tx, &before, space).await?;
             drop_changed_variants(tx, space, space.updated_at).await?;
             if previous != output {

@@ -398,6 +398,53 @@ pub trait OutputLocator: Send + Sync {
     fn current(&self, space: SpaceId, variant: &str) -> StaticContent;
 }
 
+/// A notification as it is posted (webhooks, §4): the address, the headers
+/// the Hub made (the event, the delivery id, the signature) and the exact
+/// bytes of the body, which the signature covers.
+#[derive(Clone)]
+pub struct NotifyPost {
+    pub url: String,
+    pub headers: Vec<(&'static str, String)>,
+    pub body: Vec<u8>,
+}
+
+// The address may hold a secret of the receiver's: `{:?}` shows none of it.
+impl std::fmt::Debug for NotifyPost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotifyPost")
+            .field("body_len", &self.body.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a post of a notification came to, as the sender needs it (§4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyAnswer {
+    /// The receiver answered: its status, and a `Retry-After` in seconds.
+    Status {
+        status: u16,
+        retry_after: Option<u64>,
+    },
+    /// The rule of private addresses refused the address, before the call or
+    /// at the connection.
+    AddressRefused,
+    /// No connection could be made, or it was cut.
+    Connect,
+    /// No answer within ten seconds.
+    Timeout,
+    /// The TLS handshake was refused.
+    Tls,
+}
+
+/// Posts a notification: the one call the Hub makes to the outside for it.
+/// Implemented by `openseat-hub` over the `Outbound` client of
+/// `openseat-integrations`, with its own list of private hosts, no redirect
+/// followed and ten seconds for the whole call; used by the sender of
+/// `openseat-deploy`.
+pub trait NotifyPoster: Send + Sync {
+    fn post<'a>(&'a self, post: &'a NotifyPost) -> PortFuture<'a, NotifyAnswer>;
+}
+
 /// Sends one mail through the operator's server. Implemented by
 /// `openseat-mail`, used by the outbox of `openseat-deploy` and by the
 /// test mail of `openseat-hub`.

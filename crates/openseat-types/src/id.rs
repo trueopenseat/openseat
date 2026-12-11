@@ -89,6 +89,11 @@ uuid_id! {
     ConnectionId;
     GrantId;
     MailId;
+    /// A hook of a space: a run hook or a push hook (webhooks, C3, C9).
+    HookId;
+    /// A delivery of a space's notification: the id of its outbox row, sent
+    /// to the receiver as `X-OpenSeat-Delivery` (webhooks, C15).
+    DeliveryId;
     /// A foreign bundle a space holds (stage 3b).
     ForeignBundleId;
     /// A rebuild of spaces (stage 4).

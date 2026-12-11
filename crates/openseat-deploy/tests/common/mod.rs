@@ -1550,3 +1550,69 @@ impl Records for SaidRecords {
         self.store.images_absent(backend)
     }
 }
+
+/// A poster that answers `2xx` to everything, for tests of which ends write
+/// a row.
+pub struct OkPoster;
+
+impl openseat_types::ports::NotifyPoster for OkPoster {
+    fn post<'a>(
+        &'a self,
+        _post: &'a openseat_types::ports::NotifyPost,
+    ) -> openseat_types::ports::PortFuture<'a, openseat_types::ports::NotifyAnswer> {
+        Box::pin(async {
+            openseat_types::ports::NotifyAnswer::Status {
+                status: 200,
+                retry_after: None,
+            }
+        })
+    }
+}
+
+impl Hub {
+    /// Turns notifications on, with a poster that always succeeds.
+    pub fn notifications_on(&self) {
+        self.deployer
+            .set_notifications(openseat_deploy::NotifyParts {
+                poster: Arc::new(OkPoster),
+                hub_host: "hub.example.com".into(),
+                caps: openseat_store::model::NotifyCaps::STANDARD,
+            });
+    }
+
+    /// A notification `on = always` for the space, with stand-in sealed
+    /// values (nothing is sent in the tests that use it).
+    pub async fn notify_always(&self, space: SpaceId) {
+        use openseat_store::model::{NotifyWait, SpaceNotify};
+        use openseat_store::repo::NotifyRepo;
+        let owner = self.store.space(space).await.unwrap().unwrap().owner_id;
+        let notify = SpaceNotify {
+            space_id: space,
+            created_at: 1,
+            updated_at: 1,
+            revision: 0,
+            host: "hooks.example.com".to_owned(),
+            url_key_id: String::new(),
+            url_ciphertext: Vec::new(),
+            secret_key_id: String::new(),
+            secret_ciphertext: Vec::new(),
+            on: openseat_types::api::hooks::NotifyOn::Always,
+            set_by: Some(self.user),
+            owner_id: owner,
+            suspended: None,
+            failures: 0,
+            next_attempt_at: 0,
+            dead: false,
+            delivered_once: false,
+            last_outcome: None,
+            last_outcome_at: None,
+            given_up: 0,
+            dropped: 0,
+            told_hour: 0,
+        };
+        self.store
+            .put_notify(&notify, 0, NotifyWait::Keep)
+            .await
+            .unwrap();
+    }
+}

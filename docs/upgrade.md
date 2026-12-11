@@ -766,6 +766,19 @@ rewritten, and a member of the release before, which does not know the
 column, goes on beside it. Not reversible by the Hub itself: restore the
 backup taken before the upgrade to go back.
 
+### Hooks and notifications (webhooks W1)
+
+One migration (the thirty-first, `hooks`; number 30 is piece 5.2c3's), applied by the Hub at start. It adds the tables `space_hooks` (the
+hooks of a space), `space_notify` (a space's notification) and
+`notify_outbox` (notifications still to be sent), the column `runs.hook_id`,
+and the columns `sources.poll_requested_at` and `sources.early_polled_at`.
+Every new column is nullable or has a constant default, so no row is
+rewritten and a member of the release before goes on beside it. The new
+tables stay empty until a later release uses them. `openseat-hub
+rotate-keys` seals the new tables' secrets again, and a database copy and a
+backup carry them. Not reversible by the Hub itself: restore the backup
+taken before the upgrade to go back.
+
 ## Moving to PostgreSQL
 
 An installation on SQLite moves to PostgreSQL with `openseat-hub db copy`

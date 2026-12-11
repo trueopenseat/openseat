@@ -4016,6 +4016,22 @@ mod tests {
                 none("an address for mail is set on the Hub's own page"),
             ),
             ("t_mail::TEST", none("an administrator's change of the Hub")),
+            (
+                "t_hooks::NOTIFY_PUT",
+                none("a notification is set with `openseat notify`"),
+            ),
+            (
+                "t_hooks::NOTIFY_ROTATE",
+                none("a notification's secret is made with `openseat notify`"),
+            ),
+            (
+                "t_hooks::NOTIFY_TEST",
+                none("a test delivery is asked for with `openseat notify`"),
+            ),
+            (
+                "t_hooks::NOTIFY_DELETE",
+                none("a notification is cleared with `openseat notify`"),
+            ),
         ]
     }
 

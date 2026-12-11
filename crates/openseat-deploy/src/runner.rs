@@ -515,7 +515,11 @@ fn will_retry(run: &Run, ending: &Ending, retries: Option<u32>) -> bool {
         // A deployment's render fails the deployment; a refresh leaves the
         // variant's earlier output until the next firing or activation
         // (C34).
-        RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Refresh => false,
+        // `Unknown` is never stored; if it were met, nothing is repeated
+        // on a guess.
+        RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Refresh | RunTrigger::Unknown => {
+            false
+        }
     };
     let retried = match run.reason {
         Some(ErrorCode::RunFailed | ErrorCode::RunLost) => true,
@@ -852,6 +856,7 @@ impl<S: Store + 'static> Deployer<S> {
             params_given: false,
             variant: String::new(),
             has_deadline: false,
+            hook_id: None,
         }
     }
 
@@ -1782,6 +1787,12 @@ impl<S: Store + 'static> Deployer<S> {
         } else {
             None
         };
+        let notify = self
+            .notify_facts(
+                last.space_id,
+                crate::outbox::mail_kind(last.trigger, last.state).is_some(),
+            )
+            .await;
         let writes = EndWrites {
             mail: if self.mail_on() {
                 crate::outbox::mail_kind(last.trigger, last.state)
@@ -1789,6 +1800,7 @@ impl<S: Store + 'static> Deployer<S> {
                 None
             },
             retry,
+            notify,
         };
         // Built before the write so the stored event and the one handed
         // to the sink are the same event (C133(3)).
@@ -1850,6 +1862,8 @@ impl<S: Store + 'static> Deployer<S> {
                 }),
             );
         }
+        self.notify_dropped(stored.space_id, &ended.notify_dropped)
+            .await;
         if ended.unwritten > 0 {
             self.outbox_full(stored, ended.unwritten).await;
         }
@@ -1877,6 +1891,7 @@ impl<S: Store + 'static> Deployer<S> {
         let writes = EndWrites {
             mail: None,
             retry: None,
+            notify: None,
         };
         let ended = match self
             .inner
@@ -4436,6 +4451,12 @@ impl<S: Store + 'static> Deployer<S> {
             last.exit_code = ending.exit_code;
             last.updated_at = self.now();
             last.finished_at = Some(last.updated_at);
+            let notify = self
+                .notify_facts(
+                    last.space_id,
+                    crate::outbox::mail_kind(last.trigger, last.state).is_some(),
+                )
+                .await;
             let writes = EndWrites {
                 mail: if self.mail_on() {
                     // The store takes the lists of the run's variant, or
@@ -4446,6 +4467,7 @@ impl<S: Store + 'static> Deployer<S> {
                     None
                 },
                 retry: will_retry(&last, &ending, retries).then(|| self.retry_of(&last)),
+                notify,
             };
             // A run that is going is ended by the member its row names
             // and by no other (C83). A run that waits has no holder.
@@ -4514,6 +4536,8 @@ impl<S: Store + 'static> Deployer<S> {
                             }),
                         );
                     }
+                    self.notify_dropped(stored.space_id, &ended.notify_dropped)
+                        .await;
                     if ended.unwritten > 0 {
                         self.outbox_full(stored, ended.unwritten).await;
                     }
@@ -4591,6 +4615,7 @@ impl<S: Store + 'static> Deployer<S> {
             run: stored,
             retry,
             unwritten: 0,
+            notify_dropped: Vec::new(),
         }
     }
 
@@ -4646,14 +4671,16 @@ impl<S: Store + 'static> Deployer<S> {
     ) -> bool {
         let mut published = false;
         if let Some(output) = &output
-            && matches!(
-                run.trigger,
+            && match run.trigger {
                 RunTrigger::Api
-                    | RunTrigger::Retry
-                    | RunTrigger::SelfAccess
-                    | RunTrigger::Schedule
-                    | RunTrigger::Refresh
-            )
+                | RunTrigger::Retry
+                | RunTrigger::SelfAccess
+                | RunTrigger::Schedule
+                | RunTrigger::Refresh => true,
+                // A deployment's render is published by the deployment;
+                // `Unknown` is never stored.
+                RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Unknown => false,
+            }
         {
             // The store does not publish the output of a run whose row says
             // cancelled; `record_end_of` then ends it cancelled.

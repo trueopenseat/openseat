@@ -3,6 +3,7 @@
 use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::deployments::DeploymentTrigger;
+use openseat_types::api::hooks::{HookKind, NotifyCap, NotifyOn, NotifySuspended};
 use openseat_types::api::hub_socket::AttachedAs;
 pub use openseat_types::api::images::ImageState;
 use openseat_types::api::integrations::{ConnectionState, Endpoints, IntegrationKind, Template};
@@ -11,9 +12,9 @@ use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::api::sources::FollowStop;
 use openseat_types::api::tokens::TokenForm;
 use openseat_types::id::{
-    AddressId, BundleId, ChangeId, ConnectionId, DeploymentId, EnvironmentId, ForeignBundleId,
-    GrantId, GroupId, InstanceId, IntegrationId, InvalidId, MailId, OutputId, RebuildId, RunId,
-    SessionId, SpaceId, SpaceName, TokenId, UserId, VersionId,
+    AddressId, BundleId, ChangeId, ConnectionId, DeliveryId, DeploymentId, EnvironmentId,
+    ForeignBundleId, GrantId, GroupId, HookId, InstanceId, IntegrationId, InvalidId, MailId,
+    OutputId, RebuildId, RunId, SessionId, SpaceId, SpaceName, TokenId, UserId, VersionId,
 };
 use openseat_types::params::ParamDecls;
 use openseat_types::plan::VersionPlan;
@@ -1063,6 +1064,10 @@ pub struct Run {
     /// (stage 5, C79). A run without one is never tried again by the Hub
     /// itself when its holder is gone: it may still be running.
     pub has_deadline: bool,
+    /// The hook the run came through (webhooks, C3), if any. A retry keeps
+    /// it. Not a reference: the hook may be removed before the run's
+    /// record is pruned.
+    pub hook_id: Option<HookId>,
 }
 
 /// What a request for a run must pass, decided in the store over the
@@ -1261,6 +1266,12 @@ pub const OUTBOX_PER_SPACE: i64 = 500;
 pub struct EndWrites {
     /// The list whose outbox rows are written, unless `retry` is stored.
     pub mail: Option<MailKind>,
+    /// Asks for a notification row too (webhooks, C14): written unless
+    /// `retry` is stored, when the space has a notification that is not
+    /// suspended and that wants this end. The run's end must be one that
+    /// mail would be sent about; the caller decides that, as it does for
+    /// `mail`.
+    pub notify: Option<NotifyFacts>,
     /// A run that tries this one again, inserted in the same transaction.
     /// When it cannot be stored, the rows of `mail` are written instead.
     pub retry: Option<Run>,
@@ -1275,6 +1286,9 @@ pub struct EndedRun {
     /// Outbox rows not written because the space had
     /// [`OUTBOX_PER_SPACE`] waiting.
     pub unwritten: usize,
+    /// The notification rows that were dropped to make room for this end's
+    /// row (C29), each with the space it was of and the cap.
+    pub notify_dropped: Vec<(SpaceId, NotifyCap)>,
 }
 
 /// One row of the outbox: one entry of a list, for one run; or, of the
@@ -1439,6 +1453,13 @@ pub struct Source {
     pub tried_given_up: bool,
     /// Why following stopped, while it is off because it stopped.
     pub stopped_reason: Option<FollowStop>,
+    /// When a push hook asked for an early poll of the source, while that
+    /// has not been done (webhooks, C7). Outside `revision` (C23): writing
+    /// or clearing it never changes it, and `put_source` leaves it as it
+    /// is.
+    pub poll_requested_at: Option<Millis>,
+    /// When the last early poll was made (C26). Outside `revision` as well.
+    pub early_polled_at: Option<Millis>,
 }
 
 /// What a deployment from a source fetched.
@@ -2221,4 +2242,261 @@ pub struct BelowMinimum {
     pub wanted: i64,
     /// How many instances are missing.
     pub missing: u32,
+}
+
+/// A hook of a space (webhooks, C3, C9): a run hook, whose secret is in an
+/// address and stored as its SHA-256 only, or a push hook, whose secret is
+/// stored sealed because an HMAC needs it. The store never sees a secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpaceHook {
+    pub id: HookId,
+    pub space_id: SpaceId,
+    pub kind: HookKind,
+    pub label: String,
+    pub created_at: Millis,
+    /// Not a reference: the hook outlives the account (C4).
+    pub created_by: UserId,
+    /// A run hook's expiry.
+    pub expires_at: Option<Millis>,
+    /// A run hook's: the SHA-256 of its secret.
+    pub secret_hash: Option<String>,
+    /// A push hook's: the key that sealed its secret, and the sealed value,
+    /// bound to this row.
+    pub secret_key_id: Option<String>,
+    pub secret_ciphertext: Option<Vec<u8>>,
+    /// A run hook's fixed values.
+    pub params: Option<serde_json::Map<String, serde_json::Value>>,
+    pub variant: Option<String>,
+    /// The start of the clock hour that `window_count` counts, and the
+    /// calls counted in it (C6).
+    pub window_hour: Millis,
+    pub window_count: i64,
+    pub last_called_at: Option<Millis>,
+    pub last_outcome: Option<String>,
+    /// Whether `hook.expiring` was recorded for it (C33).
+    pub expiring_told: bool,
+}
+
+/// What the store answers to the making of a hook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookMade {
+    Made,
+    /// The space has the most run hooks it may, or a push hook already
+    /// (C18). Nothing was written.
+    TooMany,
+}
+
+/// What rotating a hook writes (C22): the new secret, the creator, which
+/// is the rotator when that is another person than the creator, and the
+/// fixed values, which the caller checked again under that creator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HookRotation {
+    pub created_by: UserId,
+    pub secret_hash: Option<String>,
+    pub secret_key_id: Option<String>,
+    pub secret_ciphertext: Option<Vec<u8>>,
+    pub expires_at: Option<Millis>,
+}
+
+/// What the hour's count of a run hook's calls answered (C6, Q105).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookCounted {
+    /// The call was counted; `count` calls are in the hour now.
+    Counted { count: i64 },
+    /// The hour is at the limit. Nothing was written.
+    AtLimit,
+    /// The hook is gone.
+    NoHook,
+}
+
+/// What the request for an early poll answered (C26).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PollMarked {
+    /// The mark was empty and is set.
+    Requested,
+    /// A mark was there already; it stays as it was.
+    Coalesced,
+    /// The space has no source.
+    NoSource,
+}
+
+/// What `delete_credentials_of_user` deleted (C21).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeletedCredentials {
+    /// How many tokens, of every form.
+    pub tokens: u64,
+    /// The person's run hooks, with their rows as they were.
+    pub hooks: Vec<SpaceHook>,
+}
+
+/// What the update that ends a deployment wrote besides its row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeploymentEnd {
+    /// The deployment as stored.
+    pub deployment: Deployment,
+    /// The notification rows that were dropped to make room for this end's
+    /// row (C29), each with the space it was of and the cap.
+    pub notify_dropped: Vec<(SpaceId, NotifyCap)>,
+}
+
+/// What the store cannot know and a notification's body needs (C13): who
+/// the Hub is, and the space's name and address as the Hub made them. The
+/// caller of the update that records an end gives it, together with the
+/// caps; the store makes the body from the end it records, in the same
+/// transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotifyFacts {
+    /// `server.hub_host`.
+    pub hub: String,
+    pub space_name: String,
+    /// The address the Hub made from the space's name, never an alias or a
+    /// custom domain, as in mail.
+    pub space_url: String,
+    pub caps: NotifyCaps,
+}
+
+/// A space's notification (webhooks, C12): the address and the signing
+/// secret sealed, each bound to this row and its column.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpaceNotify {
+    pub space_id: SpaceId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    /// Kept in the clear, to be shown.
+    pub host: String,
+    pub url_key_id: String,
+    pub url_ciphertext: Vec<u8>,
+    pub secret_key_id: String,
+    pub secret_ciphertext: Vec<u8>,
+    pub on: NotifyOn,
+    /// Not a reference.
+    pub set_by: Option<UserId>,
+    /// The space's owner when the row was set; counts the owner's cap
+    /// (C29).
+    pub owner_id: UserId,
+    /// Why it is suspended (C30), while it is.
+    pub suspended: Option<NotifySuspended>,
+    /// The space's wait: consecutive failures, when the next try is due,
+    /// whether the last row was given up with no delivery since (C15,
+    /// C29).
+    pub failures: i64,
+    pub next_attempt_at: Millis,
+    pub dead: bool,
+    /// Whether the receiver has answered `2xx` at least once.
+    pub delivered_once: bool,
+    pub last_outcome: Option<String>,
+    pub last_outcome_at: Option<Millis>,
+    /// Rows given up, and rows dropped to make room, since it was set.
+    pub given_up: i64,
+    pub dropped: i64,
+    /// The clock hour for which `notify.failed` or `notify.dropped` was
+    /// last recorded, and in its low bits which of the two were (see
+    /// [`NotifyTold`]); written by `tell_notify` only.
+    pub told_hour: Millis,
+}
+
+/// The events that are recorded once per space and clock hour (§4, §7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyTold {
+    /// `notify.failed`: rows given up.
+    Failed,
+    /// `notify.dropped`: rows dropped to make room.
+    Dropped,
+}
+
+impl NotifyTold {
+    /// The bit of `space_notify.told_hour` that says the event was recorded
+    /// in the hour. A clock hour is a multiple of 3,600,000, which is a
+    /// multiple of 128, so the low seven bits of the column are free.
+    pub const fn flag(self) -> i64 {
+        match self {
+            NotifyTold::Failed => 1,
+            NotifyTold::Dropped => 2,
+        }
+    }
+}
+
+/// What `put_notify` writes beside the settings of the row it stores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyWait {
+    /// The receiver is the same: its wait and its counts stay.
+    Keep,
+    /// A new address, or a suspension lifted: the wait starts over, and the
+    /// receiver is not yet proven. The counts of rows given up and dropped
+    /// stay.
+    Reset,
+}
+
+/// One notification waiting to be sent (C15). `id` is the delivery id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotifyRow {
+    pub id: DeliveryId,
+    pub created_at: Millis,
+    pub space_id: SpaceId,
+    pub event: String,
+    pub payload: String,
+    pub attempts: i64,
+}
+
+/// The caps of the notification outbox (C29). The Hub's own are
+/// [`NotifyCaps::STANDARD`]; a test lowers them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotifyCaps {
+    /// Rows one space holds.
+    pub space: i64,
+    /// Rows a dead space holds: one whose last row was given up and that
+    /// has delivered nothing since.
+    pub dead_space: i64,
+    /// Rows all the spaces of one owner hold together.
+    pub owner: i64,
+    /// Rows the Hub holds.
+    pub hub: i64,
+}
+
+impl NotifyCaps {
+    pub const STANDARD: NotifyCaps = NotifyCaps {
+        space: 100,
+        dead_space: 10,
+        owner: 1_000,
+        hub: 10_000,
+    };
+}
+
+/// What writing an outbox row came to (C29).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NotifyEnqueued {
+    /// Whether the row was written: the space has a notification and it is
+    /// not suspended.
+    pub written: bool,
+    /// The rows that were dropped to make room, oldest first, each with
+    /// the space it was of and the cap that made it go.
+    pub dropped: Vec<(SpaceId, NotifyCap)>,
+}
+
+/// Which spaces a look takes (C29): the two lanes of the sender.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyLane {
+    /// The receiver answered `2xx` once and the space has no failure since.
+    Proven,
+    /// Every other space, one that never delivered included.
+    Failing,
+}
+
+/// A space that has outbox rows and is due (C15, C16).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DueNotify {
+    pub space_id: SpaceId,
+    pub delivered_once: bool,
+    pub failures: i64,
+    pub next_attempt_at: Millis,
+}
+
+/// Which sealed value of a notification a re-sealing replaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifySealed {
+    /// The address (`url_*`).
+    Address,
+    /// The signing secret (`secret_*`).
+    Secret,
 }

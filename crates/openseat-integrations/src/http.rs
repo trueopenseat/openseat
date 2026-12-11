@@ -10,9 +10,10 @@
 //! to every redirect a download follows. A host written as an address is
 //! checked before the call, since it is never resolved.
 
+pub use reqwest::Url;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::HeaderMap;
-use reqwest::{Client, RequestBuilder, Url};
+use reqwest::{Client, RequestBuilder};
 use std::collections::BTreeSet;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -148,6 +149,62 @@ impl Answer {
     }
 }
 
+/// What a post was answered, without the answer's body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Posted {
+    pub status: u16,
+    /// The seconds of a `Retry-After` that is a number of seconds.
+    pub retry_after: Option<u64>,
+}
+
+/// Why a post got no answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PostError {
+    /// The rule of private addresses refused it, before the call or at the
+    /// connection. Holds the refusal, which names the key.
+    AddressRefused(String),
+    /// No connection could be made, or it was cut.
+    Connect(String),
+    /// No answer within [`CALL_TIMEOUT`].
+    Timeout,
+    /// The TLS handshake was refused, or the certificate was not accepted.
+    Tls(String),
+}
+
+impl PostError {
+    /// The word an event gives for the cause (§4): never the address.
+    pub fn cause(&self) -> &'static str {
+        match self {
+            PostError::AddressRefused(_) => "address_refused",
+            PostError::Connect(_) => "connect",
+            PostError::Timeout => "timeout",
+            PostError::Tls(_) => "tls",
+        }
+    }
+}
+
+fn post_error(e: reqwest::Error) -> PostError {
+    if e.is_timeout() {
+        return PostError::Timeout;
+    }
+    match unreachable(e) {
+        CallError::Refused(why) => PostError::AddressRefused(why),
+        CallError::Unreachable(text) => {
+            let lower = text.to_ascii_lowercase();
+            if lower.contains("certificate")
+                || lower.contains("tls")
+                || lower.contains("handshake")
+                || lower.contains("invalid peer")
+            {
+                PostError::Tls(text)
+            } else {
+                PostError::Connect(text)
+            }
+        }
+        CallError::TooLarge => PostError::Connect("the answer is larger than allowed".to_owned()),
+    }
+}
+
 /// How a download ended, when it did not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DownloadError {
@@ -163,12 +220,15 @@ pub enum DownloadError {
 /// Resolves a name and keeps only the addresses the Hub may connect to.
 struct Guard {
     allowed: Arc<BTreeSet<String>>,
+    /// The key an operator lists a private host under, named by the refusal.
+    key: Arc<str>,
 }
 
 impl Resolve for Guard {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().trim_end_matches('.').to_ascii_lowercase();
         let allowed = self.allowed.contains(&host);
+        let key = Arc::clone(&self.key);
         Box::pin(async move {
             let found: Vec<SocketAddr> =
                 tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
@@ -180,7 +240,7 @@ impl Resolve for Guard {
                 return Err(Box::new(io::Error::other(format!(
                     "`{host}` resolves to no address the Hub may call: a loopback, link-local \
                      or private address is used only for a host listed in \
-                     `integrations.allow_private_hosts`"
+                     `{key}`"
                 )))
                     as Box<dyn std::error::Error + Send + Sync>);
             }
@@ -193,8 +253,12 @@ impl Resolve for Guard {
 /// What the client is built from.
 #[derive(Clone, Debug, Default)]
 pub struct OutboundConfig {
-    /// `integrations.allow_private_hosts`.
+    /// `integrations.allow_private_hosts`; for the client of notifications,
+    /// `notifications.allow_private_hosts`.
     pub allow_private_hosts: Vec<String>,
+    /// The key the list above is under, as an operator writes it, which a
+    /// refusal names. `None`: `integrations.allow_private_hosts`.
+    pub private_hosts_key: Option<String>,
     /// `server.outbound_proxy`.
     pub proxy: Option<String>,
     /// The PEM text of `integrations.ca_file`.
@@ -207,6 +271,7 @@ pub struct Outbound {
     api: Client,
     download: Client,
     allowed: Arc<BTreeSet<String>>,
+    key: Arc<str>,
     proxied: bool,
 }
 
@@ -221,11 +286,15 @@ impl std::fmt::Debug for Outbound {
 
 impl Outbound {
     pub fn new(config: &OutboundConfig) -> Result<Outbound, String> {
-        let mut allowed: BTreeSet<String> = config
+        let allowed: BTreeSet<String> = config
             .allow_private_hosts
             .iter()
             .map(|h| h.to_ascii_lowercase())
             .collect();
+        // What the connector may reach: the hosts the operator listed, and the
+        // proxy itself. The proxy host is not a listed target: a notification
+        // or integration address naming it is judged like any other.
+        let mut reach = allowed.clone();
         let proxy = match &config.proxy {
             Some(url) => {
                 // The proxy itself is the operator's choice, wherever it is.
@@ -233,7 +302,7 @@ impl Outbound {
                     .ok()
                     .and_then(|u| u.host_str().map(str::to_owned))
                 {
-                    allowed.insert(host.to_ascii_lowercase());
+                    reach.insert(host.to_ascii_lowercase());
                 }
                 Some(
                     reqwest::Proxy::all(url)
@@ -243,6 +312,13 @@ impl Outbound {
             None => None,
         };
         let allowed = Arc::new(allowed);
+        let reach = Arc::new(reach);
+        let key: Arc<str> = Arc::from(
+            config
+                .private_hosts_key
+                .as_deref()
+                .unwrap_or(INTEGRATIONS_PRIVATE_KEY),
+        );
         let roots = match &config.extra_roots {
             Some(pem) => reqwest::Certificate::from_pem_bundle(pem)
                 .map_err(|e| format!("`integrations.ca_file` holds no usable certificate: {e}"))?,
@@ -254,7 +330,8 @@ impl Outbound {
                 .connect_timeout(CALL_TIMEOUT)
                 .https_only(true)
                 .dns_resolver(Arc::new(Guard {
-                    allowed: Arc::clone(&allowed),
+                    allowed: Arc::clone(&reach),
+                    key: Arc::clone(&key),
                 }))
                 .user_agent(concat!("openseat-hub/", env!("CARGO_PKG_VERSION")));
             builder = if download {
@@ -279,6 +356,7 @@ impl Outbound {
             api: build(false)?,
             download: build(true)?,
             allowed,
+            key,
             proxied: proxy.is_some(),
         })
     }
@@ -313,7 +391,7 @@ impl Outbound {
         }
         if let Ok(ip) = bare.parse::<IpAddr>() {
             if is_private(ip) {
-                return Err(private_refusal(bare));
+                return Err(self.private_refusal(bare));
             }
             return Ok(());
         }
@@ -324,7 +402,7 @@ impl Outbound {
                 .map_err(|e| CallError::Unreachable(format!("`{bare}` cannot be resolved: {e}")))?;
             for addr in found {
                 if is_private(addr.ip()) {
-                    return Err(private_refusal(bare));
+                    return Err(self.private_refusal(bare));
                 }
             }
         }
@@ -347,7 +425,7 @@ impl Outbound {
                 Err(_) => false,
             },
         };
-        private.then(|| match private_refusal(bare) {
+        private.then(|| match self.private_refusal(bare) {
             CallError::Refused(why) => why,
             other => other.to_string(),
         })
@@ -382,6 +460,44 @@ impl Outbound {
             status,
             headers,
             body,
+        })
+    }
+
+    /// Posts `body` as JSON to `url` with `headers` and reports the status,
+    /// reading none of the answer (a notification, §4). The address is
+    /// checked as for any call, and then again by the connection itself; no
+    /// redirect is followed, so a `3xx` is a status like any other; the call
+    /// ends within [`CALL_TIMEOUT`]. A `Retry-After` in seconds is reported.
+    pub async fn post_json(
+        &self,
+        url: &Url,
+        headers: &[(&str, String)],
+        body: Vec<u8>,
+    ) -> Result<Posted, PostError> {
+        self.check(url).await.map_err(|e| match e {
+            CallError::Refused(why) => PostError::AddressRefused(why),
+            other => PostError::Connect(other.to_string()),
+        })?;
+        let mut request = self
+            .request(reqwest::Method::POST, url.clone())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(
+                reqwest::header::USER_AGENT,
+                concat!("OpenSeat-Hub/", env!("CARGO_PKG_VERSION")),
+            )
+            .body(body);
+        for (name, value) in headers {
+            request = request.header(*name, value.as_str());
+        }
+        let response = request.send().await.map_err(post_error)?;
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        Ok(Posted {
+            status: response.status().as_u16(),
+            retry_after,
         })
     }
 
@@ -509,11 +625,17 @@ impl Outbound {
     }
 }
 
-fn private_refusal(host: &str) -> CallError {
-    CallError::Refused(format!(
-        "`{host}` is a loopback, link-local or private address; the Hub calls one only for a \
-         host listed in `integrations.allow_private_hosts`"
-    ))
+/// The key of the integrations' list.
+const INTEGRATIONS_PRIVATE_KEY: &str = "integrations.allow_private_hosts";
+
+impl Outbound {
+    fn private_refusal(&self, host: &str) -> CallError {
+        CallError::Refused(format!(
+            "`{host}` is a loopback, link-local or private address; the Hub calls one only for a \
+             host listed in `{}`",
+            self.key
+        ))
+    }
 }
 
 /// A reqwest error as text, without the address, so that nothing of a
@@ -527,7 +649,8 @@ fn unreachable(e: reqwest::Error) -> CallError {
         text.push_str(&inner.to_string());
         source = inner.source();
     }
-    if text.contains("integrations.allow_private_hosts") {
+    // Both keys a list of private hosts is under.
+    if text.contains("allow_private_hosts") {
         return CallError::Refused(text);
     }
     CallError::Unreachable(text)
@@ -625,6 +748,7 @@ mod tests {
         );
         Outbound::new(&OutboundConfig {
             allow_private_hosts: allow.iter().map(|h| (*h).to_owned()).collect(),
+            private_hosts_key: None,
             proxy: None,
             extra_roots: None,
         })
@@ -684,6 +808,67 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, CallError::Unreachable(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn the_proxy_host_is_not_a_listed_target() {
+        let _ = rustls::crypto::CryptoProvider::install_default(
+            rustls::crypto::ring::default_provider(),
+        );
+        let out = Outbound::new(&OutboundConfig {
+            allow_private_hosts: Vec::new(),
+            private_hosts_key: None,
+            proxy: Some("http://10.9.8.7:3128".to_owned()),
+            extra_roots: None,
+        })
+        .unwrap();
+        assert!(!out.private_allowed("10.9.8.7"));
+        let url = Url::parse("https://10.9.8.7/hook").unwrap();
+        assert!(matches!(out.check(&url).await, Err(CallError::Refused(_))));
+    }
+
+    fn notifying(allow: &[&str]) -> Outbound {
+        Outbound::new(&OutboundConfig {
+            allow_private_hosts: allow.iter().map(|h| (*h).to_owned()).collect(),
+            private_hosts_key: Some("notifications.allow_private_hosts".to_owned()),
+            proxy: None,
+            extra_roots: None,
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_refusal_names_the_key_the_client_was_made_with() {
+        // An address literal is refused before the call, a name at the
+        // connection: both name the client's own key, never the other.
+        for (out, key) in [
+            (outbound(&[]), "integrations.allow_private_hosts"),
+            (notifying(&[]), "notifications.allow_private_hosts"),
+        ] {
+            let other = if key.starts_with("notifications") {
+                "integrations.allow_private_hosts"
+            } else {
+                "notifications.allow_private_hosts"
+            };
+            for target in ["https://127.0.0.1:9/x", "https://localhost:9/x"] {
+                let url = Url::parse(target).unwrap();
+                match out.post_json(&url, &[], b"{}".to_vec()).await {
+                    Err(PostError::AddressRefused(why)) => {
+                        assert!(why.contains(key), "{target}: {why}");
+                        assert!(!why.contains(other), "{target}: {why}");
+                    }
+                    other => panic!("{target}: expected a refusal, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_post_to_a_listed_host_that_nothing_listens_on_is_a_connect_failure() {
+        let out = notifying(&["localhost"]);
+        let url = Url::parse("https://localhost:9/x").unwrap();
+        let err = out.post_json(&url, &[], b"{}".to_vec()).await.unwrap_err();
+        assert_eq!(err.cause(), "connect", "{err:?}");
     }
 
     #[test]
