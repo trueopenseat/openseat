@@ -15,7 +15,7 @@ mod common;
 use common::*;
 use openseat_deploy::janitor::{self, Janitor, MemberView, Times};
 use openseat_store::model::{DeploymentState, MemberState, NodeId};
-use openseat_store::repo::{DeploymentRepo, EventRepo, LeaseRepo, MemberRepo};
+use openseat_store::repo::{DeploymentRepo, EventRepo, LeaseRepo, MemberRepo, PlacementRepo};
 use openseat_store::testing_postgres::StoreAt;
 use openseat_types::error::ErrorCode;
 use std::sync::Arc;
@@ -735,4 +735,147 @@ async fn with_one_member_a_pass_declares_and_cleans_nothing() {
     drop(as_view);
     drop(me);
     assert!(!janitor.pass().await.held);
+}
+
+/// [C75, C95, C157, 5.2d3] The space that a member held alone is freed
+/// once the wait of §4 is over for the member on both clocks, and not
+/// before: not while its member is only silent, not when the janitor's own
+/// clock alone or the database's alone says the wait is over. A space that
+/// another member holds is not touched, and a member that left with
+/// nothing running is freed at once. The event is written once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_space_a_gone_member_held_is_freed_when_the_wait_is_over_on_both_clocks() {
+    let hub = Hub::new().await;
+    if !several_members(&hub, "the_space_a_gone_member_held_is_freed") {
+        return;
+    }
+    let store = &hub.store.inner;
+    join_member_as(store, "silent-1", "silent", false).await;
+    join_member_as(store, "fresh-1", "fresh", false).await;
+    join_member_as(store, "left-1", "left", false).await;
+    let fresh = NodeId("fresh-1".into());
+    let silent = NodeId("silent-1".into());
+    let left = NodeId("left-1".into());
+    let mut spaces = Vec::new();
+    for name in ["held", "kept", "parted"] {
+        let space = hub
+            .deployer
+            .ensure_space(&name.parse().unwrap(), "quarto", None, None, hub.user)
+            .await
+            .unwrap()
+            .0;
+        spaces.push(space.id);
+    }
+    let (held, kept, parted) = (spaces[0], spaces[1], spaces[2]);
+    assert_eq!(
+        hub.store.hold_space(held, &silent).await.unwrap(),
+        Some(silent.clone())
+    );
+    assert_eq!(
+        hub.store.hold_space(kept, &fresh).await.unwrap(),
+        Some(fresh.clone())
+    );
+    assert_eq!(
+        hub.store.hold_space(parted, &left).await.unwrap(),
+        Some(left.clone())
+    );
+    // The third member stops with nothing running: its row is cleaned.
+    assert!(store.leave_member(&left, false).await.unwrap());
+
+    let wait = times().wait();
+    let me = view();
+    let as_view: Arc<dyn MemberView> = me.clone();
+    let (at, clock) = own_clock();
+    let mut janitor = Janitor::with_clock(&hub.deployer, &as_view, times(), clock);
+
+    // The member that left with nothing running ran nothing: freed at
+    // once. The silent one is declared and cleaned and held on.
+    tokio::time::sleep(TIMEOUT + Duration::from_millis(200)).await;
+    store.beat(&fresh, None).await.unwrap();
+    let report = janitor.pass().await;
+    assert_eq!(report.declared, vec![silent.clone()], "{report:?}");
+    assert_eq!(report.freed, vec![(parted, left.clone())], "{report:?}");
+    store.beat(&fresh, None).await.unwrap();
+    let report = janitor.pass().await;
+    assert!(report.freed.is_empty(), "{report:?}");
+    assert_eq!(hub.store.holder_of(parted).await.unwrap(), None);
+    assert_eq!(
+        hub.store.holder_of(held).await.unwrap(),
+        Some(silent.clone()),
+        "a member that is gone still holds, until the wait is over"
+    );
+
+    // The janitor's own clock alone says the wait is over: nothing.
+    let mut passed = Duration::ZERO;
+    while passed < wait + Duration::from_secs(20) {
+        at.fetch_add(10_000, Ordering::SeqCst);
+        passed += Duration::from_secs(10);
+        store.beat(&fresh, None).await.unwrap();
+        let report = janitor.pass().await;
+        assert!(report.held && report.freed.is_empty(), "{report:?}");
+    }
+    assert!(janitor.waits().seen_for(&silent).unwrap() >= wait);
+    assert_eq!(
+        hub.store.holder_of(held).await.unwrap(),
+        Some(silent.clone())
+    );
+
+    // The database's clock alone says so, for a holder that counts
+    // again: nothing.
+    hub.on_the_database(
+        "UPDATE nodes SET last_beat_at = last_beat_at - 600000 WHERE id = 'silent-1'",
+    )
+    .await;
+    at.fetch_add(21_000, Ordering::SeqCst);
+    store.beat(&fresh, None).await.unwrap();
+    let report = janitor.pass().await;
+    assert!(report.held && report.freed.is_empty(), "{report:?}");
+    assert_eq!(janitor.waits().seen_for(&silent), Some(Duration::ZERO));
+    assert_eq!(
+        hub.store.holder_of(held).await.unwrap(),
+        Some(silent.clone())
+    );
+
+    // Both: the space is freed, and that one alone, once.
+    let mut passed = Duration::ZERO;
+    let mut freed = Vec::new();
+    while passed < wait + Duration::from_secs(20) {
+        at.fetch_add(10_000, Ordering::SeqCst);
+        passed += Duration::from_secs(10);
+        store.beat(&fresh, None).await.unwrap();
+        let report = janitor.pass().await;
+        assert!(
+            passed >= wait || report.freed.is_empty(),
+            "freed before the wait: {report:?}"
+        );
+        freed.extend(report.freed);
+    }
+    assert_eq!(freed, vec![(held, silent.clone())]);
+    assert_eq!(hub.store.holder_of(held).await.unwrap(), None);
+    assert_eq!(
+        hub.store.holder_of(kept).await.unwrap(),
+        Some(fresh.clone()),
+        "the space of a member that lives is not touched"
+    );
+    for space in [held, parted] {
+        let events = hub.store.list_events(Some(space), None, 20).await.unwrap();
+        let freed: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "space.holder_freed")
+            .collect();
+        assert_eq!(freed.len(), 1, "{events:?}");
+    }
+    assert!(
+        hub.store
+            .list_events(Some(kept), None, 20)
+            .await
+            .unwrap()
+            .iter()
+            .all(|event| event.kind != "space.holder_freed")
+    );
+    // Another member may hold it now.
+    assert_eq!(
+        hub.store.hold_space(held, &fresh).await.unwrap(),
+        Some(fresh)
+    );
 }
