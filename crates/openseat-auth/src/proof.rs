@@ -117,6 +117,31 @@ impl Principal {
     }
 }
 
+/// What a refusal to check a host password here says to the person who
+/// prepares a strong review (DB-30 (5)): the account cannot be proved on
+/// this connection. An error of the store or of the disk says nothing of
+/// that and keeps its own code (DB-31 (6)).
+fn host_proof_refused(e: Error) -> Error {
+    if matches!(
+        e.code,
+        ErrorCode::StorageDatabaseUnavailable
+            | ErrorCode::StorageDatabaseUnsupported
+            | ErrorCode::StorageDatabaseInUse
+            | ErrorCode::StorageNoSpace
+    ) {
+        return e;
+    }
+    Error::new(
+        ErrorCode::AuthRecentSigninRequired,
+        format!(
+            "This account proves who it is with its host password, which cannot be checked \
+             here: {} Make the change with the command line: `openseat login`, then the same \
+             command with `openseat`.",
+            e.message
+        ),
+    )
+}
+
 impl<S: Store + Clone + 'static> Auth<S> {
     /// How `user` proves who they are again on a page: by the order of
     /// the device flow's approval. A provider counts only when the
@@ -303,17 +328,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             FreshWay::HostPassword(_) => self
                 .check_host_proof_possible(user, transport)
                 .await
-                .map_err(|e| {
-                    Error::new(
-                        ErrorCode::AuthRecentSigninRequired,
-                        format!(
-                            "This account proves who it is with its host password, which cannot \
-                             be checked here: {} Make the change with the command line: \
-                             `openseat login`, then the same command with `openseat`.",
-                            e.message
-                        ),
-                    )
-                }),
+                .map_err(host_proof_refused),
             FreshWay::Password | FreshWay::Provider(_) => Ok(()),
         }
     }
@@ -459,5 +474,28 @@ impl<S: Store + Clone + 'static> Auth<S> {
             ));
         }
         self.create_connect_token(actor, new, |_, _| Ok(())).await
+    }
+}
+
+#[cfg(test)]
+mod host_proof_tests {
+    use super::*;
+    use openseat_store::repo::StoreError;
+
+    /// DB-31 (6): an error of the store is not reported as a missing
+    /// sign-in; a host that cannot check a password is.
+    #[test]
+    fn a_store_error_keeps_its_own_code_when_a_host_proof_is_checked() {
+        let down: Error = StoreError::Unavailable("down".into()).into();
+        assert_eq!(
+            host_proof_refused(down).code,
+            ErrorCode::StorageDatabaseUnavailable
+        );
+        let full: Error = StoreError::NoSpace.into();
+        assert_eq!(host_proof_refused(full).code, ErrorCode::StorageNoSpace);
+        let plain = Error::new(ErrorCode::RequestInvalid, "Host passwords need HTTPS.");
+        let refused = host_proof_refused(plain);
+        assert_eq!(refused.code, ErrorCode::AuthRecentSigninRequired);
+        assert!(refused.message.contains("Host passwords need HTTPS."));
     }
 }

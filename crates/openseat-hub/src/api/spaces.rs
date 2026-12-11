@@ -203,6 +203,7 @@ async fn space_fields(app: &App, space: model::Space, viewer: UserId) -> ApiResu
         state_detail,
         backend: space.backend,
         container_uid: None,
+        note: None,
     })
 }
 
@@ -551,6 +552,7 @@ pub async fn update(
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
     let mut space = granted.space;
+    let mut approval_note = None;
     if space.revision != revision {
         return Err(StoreError::Conflict.into());
     }
@@ -599,8 +601,9 @@ pub async fn update(
                 with.as_ref(),
             )
             .await?;
-        if let SettingsOutcome::Applied(stored) = &changed {
+        if let SettingsOutcome::Applied(stored, note) = &changed {
             space = (**stored).clone();
+            approval_note.clone_from(note);
         }
         app.space_changed(&space);
         outcome = Some(changed);
@@ -623,13 +626,13 @@ pub async fn update(
         Some(SettingsOutcome::Change(change)) => {
             Ok(accepted(&change_out(&app, change, &space.name)))
         }
-        _ => Ok(ok(&space_out(
-            &app,
-            space,
-            caller.user_id(),
-            caller.is_admin(),
-        )
-        .await?)),
+        _ => {
+            let mut out = space_out(&app, space, caller.user_id(), caller.is_admin()).await?;
+            // Stored at once with a key another person set: the owner's
+            // approval was not recorded, and the answer says so (DB-31 (3)).
+            out.note = approval_note;
+            Ok(ok(&out))
+        }
     }
 }
 

@@ -59,6 +59,10 @@ pub(crate) const MIGRATIONS: &[(i64, &str)] = &[
         27,
         include_str!("../../migrations/postgres/0027_review_proofs.sql"),
     ),
+    (
+        28,
+        include_str!("../../migrations/postgres/0028_change_note.sql"),
+    ),
 ];
 
 /// The number of the newest migration.

@@ -223,6 +223,12 @@ pub struct Space {
     /// that has none, and for every other viewer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_uid: Option<u32>,
+    /// What the answer to a change of settings says besides the space: that
+    /// the owner's approval was not recorded, because what was stored held
+    /// a key another person set (DB-31 (3)). Only the answer to such a
+    /// change carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// The detail of a space's state.
@@ -629,6 +635,7 @@ mod tests {
             unprotected: Vec::new(),
             state_detail: None,
             container_uid: None,
+            note: None,
         }
     }
 

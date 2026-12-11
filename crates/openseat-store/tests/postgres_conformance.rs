@@ -933,6 +933,15 @@ fn migration_22_is_sqlite_s_translated() {
 }
 
 #[test]
+fn migration_28_is_sqlite_s_translated() {
+    let sqlite = statements(include_str!("../migrations/sqlite/0028_change_note.sql"));
+    let postgres = statements(include_str!("../migrations/postgres/0028_change_note.sql"));
+    assert_eq!(sqlite.len(), 1, "{sqlite:#?}");
+    let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
+    assert_eq!(postgres, want);
+}
+
+#[test]
 fn migration_27_is_sqlite_s_translated() {
     let sqlite = statements(include_str!("../migrations/sqlite/0027_review_proofs.sql"));
     let postgres = statements(include_str!(
@@ -1020,7 +1029,9 @@ fn migration_18_is_sqlite_s_translated() {
 /// placement of 5.2c1, then the deadline column and the table of the
 /// spaces' rows, then the members' tables of 5.2a1, then the installation's
 /// id.
-const UNDO_20: &str = "DROP TABLE review_proofs;
+const UNDO_20: &str = "ALTER TABLE changes DROP COLUMN note;
+    DELETE FROM schema_migrations WHERE number = 28;
+    DROP TABLE review_proofs;
     DELETE FROM schema_migrations WHERE number = 27;
     DROP TABLE reviews;
     DELETE FROM schema_migrations WHERE number = 26;
@@ -1047,7 +1058,9 @@ const UNDO_20: &str = "DROP TABLE review_proofs;
 /// Undoes migrations 24, 23, 22, 21, 20, 19 and 18 on Postgres, as `UNDO_20`,
 /// `UNDO_19` and `UNDO_18` of the SQLite tests do there: what the
 /// baseline at 17 had is left.
-const UNDO_18: &str = "DROP TABLE review_proofs;
+const UNDO_18: &str = "ALTER TABLE changes DROP COLUMN note;
+    DELETE FROM schema_migrations WHERE number = 28;
+    DROP TABLE review_proofs;
     DELETE FROM schema_migrations WHERE number = 27;
     DROP TABLE reviews;
     DELETE FROM schema_migrations WHERE number = 26;
@@ -1115,7 +1128,7 @@ async fn a_populated_database_at_17_takes_migration_18() {
             .fetch_all(&mut conn)
             .await
             .unwrap();
-    assert_eq!(applied, [17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]);
+    assert_eq!(applied, [17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]);
     assert_eq!(
         store.space(space.id).await.unwrap().unwrap().name,
         space.name

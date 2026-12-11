@@ -849,6 +849,10 @@ pub struct Change {
     pub state: ChangeState,
     pub error_code: Option<ErrorCode>,
     pub finished_at: Option<Millis>,
+    /// What the change says besides an error: that the owner's approval
+    /// was not recorded (DB-31 (4)). Kept with the row, so it is read after
+    /// a restart and from another member.
+    pub note: Option<String>,
 }
 
 /// A version: a bundle with its stored plan, environment and settings.

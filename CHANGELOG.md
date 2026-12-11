@@ -8,6 +8,32 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### Order 043: fixes of the settings paths and the notes of a change (DB-31)
+
+- What a change of settings made is the settings of the revision it was
+  prepared on with its own keys, not the space as read when it starts: a key
+  another person stores between the agreement and the start is not covered by
+  the owner's approval. The approval is recorded only when the stored settings
+  are exactly what the change made; otherwise the change says so in `note`.
+- A rollback that keeps the settings no longer writes back settings read
+  before the rollout: the space is read again where it is stored, under the
+  revision check, so a key another person stored during the rollout stays; the
+  instances then follow the stored settings. A job's rollback does the same.
+- Settings stored at once (a space never deployed, a job, dispatch-only keys)
+  answer with the same note, as `note` of the space in the answer of
+  `PATCH /spaces/{name}`.
+- The note of a change is kept with the change's row, so it is read after a
+  restart and from another member. Migration 28 adds the nullable column
+  `changes.note`; a Hub of the release before ignores it.
+- A name of an access rule or an integration that a review noted by id is
+  resolved once, and the id it resolves to is compared and written in the same
+  step (`review.object_changed` when it is another).
+- An error of the store while the proof of a host account is checked when a
+  strong review is prepared keeps its own error, and is no longer reported as
+  a missing sign-in.
+- Two messages no longer hold a run of spaces. The tests of the release before
+  undo migrations 27 and 28.
+
 ### Order 042: fixes of the dashboard's browser side (DB-29 (6))
 
 - A dashboard token sent for renewal is never sent again, whatever became of

@@ -130,10 +130,42 @@ pub async fn attach(
     Path((name, integration_name)): Path<(String, String)>,
     Json(body): Json<Attach>,
 ) -> ApiResult<Response> {
+    attach_noting(app, caller, name, integration_name, body, None).await
+}
+
+/// The integration `name` stands for, which must be the one with id
+/// `noted` when a review noted it: the integration that is checked is the
+/// one the handler goes on with, so the check and the write are one step
+/// (DB-31 (5)).
+async fn integration_noted(
+    app: &App,
+    name: &str,
+    noted: Option<&str>,
+) -> ApiResult<model::Integration> {
+    let integration = super::integrations::by_name(app, name).await?;
+    if noted.is_some_and(|id| integration.id.to_string() != id) {
+        return Err(Error::new(
+            ErrorCode::ReviewObjectChanged,
+            "a name of this review stands for another integration than it did",
+        )
+        .into());
+    }
+    Ok(integration)
+}
+
+/// [`attach`] for a review, with the id of the integration the review noted.
+pub async fn attach_noting(
+    app: Arc<App>,
+    caller: Caller,
+    name: String,
+    integration_name: String,
+    body: Attach,
+    noted: Option<&str>,
+) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Viewer, Needed::Deploy).await?;
     let space = granted.space;
     let now = app.now();
-    let integration = super::integrations::by_name(&app, &integration_name).await?;
+    let integration = integration_noted(&app, &integration_name, noted).await?;
     match body.attached_as {
         AttachedAs::Service => {
             caller.require_admin()?;
@@ -275,10 +307,21 @@ pub async fn detach(
     caller: Caller,
     Path((name, integration_name)): Path<(String, String)>,
 ) -> ApiResult<Response> {
+    detach_noting(app, caller, name, integration_name, None).await
+}
+
+/// [`detach`] for a review, with the id of the integration the review noted.
+pub async fn detach_noting(
+    app: Arc<App>,
+    caller: Caller,
+    name: String,
+    integration_name: String,
+    noted: Option<&str>,
+) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Viewer, Needed::Deploy).await?;
     let space = granted.space;
     let now = app.now();
-    let integration = super::integrations::by_name(&app, &integration_name).await?;
+    let integration = integration_noted(&app, &integration_name, noted).await?;
     let Some(attachment) = app.store.attachment(space.id, integration.id).await? else {
         return Err(Error::new(
             ErrorCode::RequestNotFound,

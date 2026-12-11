@@ -2039,10 +2039,18 @@ pub async fn changes<S: Store>(store: &S) {
 
     let mut done = all[1].clone();
     done.state = ChangeState::Succeeded;
-    store
+    // What a change says besides an error is kept with its row (DB-31 (4)).
+    done.note = Some("the owner's approval was not recorded".to_owned());
+    let done = store
         .update_change(&done, ChangeState::Pending)
         .await
         .unwrap();
+    assert_eq!(
+        done.note.as_deref(),
+        Some("the owner's approval was not recorded")
+    );
+    assert_eq!(store.change(done.id).await.unwrap(), Some(done.clone()));
+    assert_eq!(store.change(all[0].id).await.unwrap().unwrap().note, None);
     let mut unfinished = vec![all[2].clone(), all[3].clone(), on_api.clone()];
     unfinished.sort_by_key(|c| c.id);
     assert_eq!(store.list_unfinished_changes().await.unwrap(), unfinished);

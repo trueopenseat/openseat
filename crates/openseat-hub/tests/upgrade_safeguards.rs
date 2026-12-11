@@ -12,6 +12,13 @@ mod types_dir;
 
 include!("common/safeguards_hub.rs");
 
+/// Undoes the twenty-eighth migration (DB-31): the note of a change goes;
+/// then [`UNDO_27`].
+const UNDO_28: [&str; 2] = [
+    "ALTER TABLE changes DROP COLUMN note",
+    "DELETE FROM schema_migrations WHERE number = 28",
+];
+
 /// Undoes the twenty-seventh migration (D3a4): the proofs of reviews go,
 /// the index before its table; then [`UNDO_26`].
 const UNDO_27: [&str; 3] = [
@@ -122,8 +129,9 @@ async fn at_migration_16(database: &Path) {
         .connect()
         .await
         .unwrap();
-    for sql in UNDO_27
+    for sql in UNDO_28
         .into_iter()
+        .chain(UNDO_27)
         .chain(UNDO_26)
         .chain(UNDO_25)
         .chain(UNDO_24)

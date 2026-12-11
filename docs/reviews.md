@@ -152,6 +152,20 @@ checking the proof alone gives.
   laid on the settings **as they then stand**, so a key that another person
   set meanwhile stays. This holds for the same change made through the API
   (`PATCH /spaces/{name}`).
+- **What a change made (DB-31 (1)).** The owner's approval of a change of
+  settings is recorded only when the stored settings are what the change made:
+  the settings of the revision it was prepared on with its own keys. A key
+  another person stored after the agreement, before the change started or
+  while the instances were replaced, is not covered: no approval is recorded
+  and the change (`note` of `GET /changes/{id}`, kept with its row, so it
+  survives a restart and is read from another member) or, where the settings
+  are stored at once, the answer (`note` of the space) says so.
+- **A rollback that keeps the settings (DB-31 (2))** does not write back the
+  settings read before the rollout: the space is read again where it is
+  stored, under the revision check, and the instances follow what is stored.
+- **A name and its id (DB-31 (5)).** A name of an access rule or an
+  integration that the review noted by id is resolved once, and that id is
+  the one compared and the one written.
 - **A secret as noted (DB-28 (2)).** What the review noted of a secret, that
   it was there or was not, is checked again in the transaction that stores it,
   so a secret made between the check and the write stops the change

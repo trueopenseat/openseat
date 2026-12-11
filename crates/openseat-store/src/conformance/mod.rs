@@ -767,6 +767,7 @@ pub fn change(of: &Space, by: &User, kind: ChangeKind) -> Change {
         state: ChangeState::Pending,
         error_code: None,
         finished_at: None,
+        note: None,
     }
 }
 

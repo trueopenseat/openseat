@@ -152,6 +152,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         27,
         include_str!("../../migrations/sqlite/0027_review_proofs.sql"),
     ),
+    (
+        28,
+        include_str!("../../migrations/sqlite/0028_change_note.sql"),
+    ),
 ];
 
 /// A store over one SQLite file.

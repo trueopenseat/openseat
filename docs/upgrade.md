@@ -719,6 +719,15 @@ restore the backup taken before the upgrade to go back. Another piece may
 also take number 27 until the pieces are merged; the one merged second
 takes the next number.
 
+### The note of a change (DB-31)
+
+One migration (the twenty-eighth, `change_note`), applied by the Hub at
+start. It adds the nullable column `changes.note`, the words a change says
+besides its error (that the owner's approval was not recorded); no row is
+rewritten, and a member of the release before, which does not know the
+column, goes on beside it. Not reversible by the Hub itself: restore the
+backup taken before the upgrade to go back.
+
 ## Moving to PostgreSQL
 
 An installation on SQLite moves to PostgreSQL with `openseat-hub db copy`

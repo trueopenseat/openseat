@@ -205,6 +205,7 @@ pub const TABLES: &[TableSpec] = &[
             col("state", Text, false),
             col("error_code", Text, false),
             col("finished_at", Integer, false),
+            col("note", Text, false),
         ],
     },
     TableSpec {

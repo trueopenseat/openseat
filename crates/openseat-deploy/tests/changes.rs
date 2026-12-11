@@ -8,7 +8,7 @@ use openseat_deploy::SettingsOutcome;
 use openseat_dispatch::InstanceState;
 use openseat_exec::fake::Behaviour;
 use openseat_store::model::{ChangeKind, ChangeState, Space, Version};
-use openseat_store::repo::{AccessRepo, DeploymentRepo};
+use openseat_store::repo::{AccessRepo, DeploymentRepo, IntegrationRepo};
 use openseat_types::error::ErrorCode;
 use openseat_types::id::InstanceId;
 use openseat_types::settings::SpaceSettings;
@@ -364,7 +364,7 @@ async fn a_title_and_self_access_go_with_settings_in_one_transaction() {
         )
         .await
         .unwrap();
-    let SettingsOutcome::Applied(stored) = outcome else {
+    let SettingsOutcome::Applied(stored, _) = outcome else {
         panic!("a dispatch-only change is applied at once: {outcome:?}");
     };
     assert_eq!(stored.revision, read.revision + 1);
@@ -400,7 +400,7 @@ async fn dispatch_settings_apply_at_once_and_restart_nothing() {
         .change_settings(space.id, hub.user, settings.clone(), Some(revision), false)
         .await
         .unwrap();
-    let SettingsOutcome::Applied(stored) = outcome else {
+    let SettingsOutcome::Applied(stored, _) = outcome else {
         panic!("a dispatch-only change is applied at once: {outcome:?}");
     };
     assert_eq!(stored.settings, settings);
@@ -539,7 +539,7 @@ async fn launch_settings_replace_instances_ready_first_and_are_kept_only_if_that
         .change_settings(empty.id, hub.user, settings.clone(), None, false)
         .await
         .unwrap();
-    assert!(matches!(outcome, SettingsOutcome::Applied(_)));
+    assert!(matches!(outcome, SettingsOutcome::Applied(..)));
     assert_eq!(hub.reload(empty.id).await.settings, settings);
 }
 
@@ -552,7 +552,6 @@ async fn rollout_with_another_writer(
     settings: SpaceSettings,
     other: impl Fn(&mut SpaceSettings),
 ) -> openseat_store::model::Change {
-    use openseat_store::repo::SpaceRepo;
     // The new instance takes several probes to be ready: the rollout lasts.
     hub.fake.push_behaviour(Behaviour::ReadyAfterProbes(3));
     let SettingsOutcome::Change(change) = hub
@@ -563,6 +562,18 @@ async fn rollout_with_another_writer(
     else {
         panic!("a launch setting is a change to follow");
     };
+    during_rollout(hub, space, &change, other).await
+}
+
+/// Lets `other` write to the stored space, as another person would, once the
+/// rollout of `change` has begun, and then lets time pass until `change`
+/// ends. Returns the change, ended.
+async fn during_rollout(
+    hub: &Hub,
+    space: &Space,
+    change: &openseat_store::model::Change,
+    other: impl Fn(&mut SpaceSettings),
+) -> openseat_store::model::Change {
     // The rollout has begun: the new spec is with the dispatcher.
     hub.until("the rollout to begin", || async {
         hub.dispatcher
@@ -570,32 +581,46 @@ async fn rollout_with_another_writer(
             .is_some_and(|status| status.changing)
     })
     .await;
+    store_another_key(hub, space, other).await;
+    run_until_ended(hub, &[change]).await;
+    hub.finish_change(change).await
+}
+
+/// Another person stores a key of the space, on the revision they read.
+async fn store_another_key(hub: &Hub, space: &Space, other: impl Fn(&mut SpaceSettings)) {
+    use openseat_store::repo::SpaceRepo;
     for _ in 0..20 {
         let mut now = hub.reload(space.id).await;
         other(&mut now.settings);
         match hub.store.update_space(&now).await {
-            Ok(_) => break,
+            Ok(_) => return,
             Err(openseat_store::repo::StoreError::Conflict) => continue,
             Err(e) => panic!("{e}"),
         }
     }
-    // The instance is ready as time passes.
+    panic!("another person's key was not stored");
+}
+
+/// Time passes, a second at a time, until every change has ended.
+async fn run_until_ended(hub: &Hub, changes: &[&openseat_store::model::Change]) {
     for _ in 0..4000 {
-        if hub
-            .store
-            .change(change.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .state
-            .is_terminal()
-        {
-            break;
+        let mut ended = true;
+        for change in changes {
+            ended &= hub
+                .store
+                .change(change.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state
+                .is_terminal();
+        }
+        if ended {
+            return;
         }
         hub.clock.advance(std::time::Duration::from_secs(1));
         hub.breathe().await;
     }
-    hub.finish_change(&change).await
 }
 
 /// DB-28 (1) and DB-29 (2): the change carries keys and their values, and
@@ -735,6 +760,185 @@ async fn the_owners_approval_is_not_recorded_for_settings_that_hold_more() {
         .change_note(&change)
         .expect("the change says so");
     assert!(note.contains("approval"), "{note}");
+}
+
+/// DB-31 (1): what a change made is worked out from the revision it was
+/// prepared on and its own keys. A key another person stores after the
+/// agreement and before the change takes the space's gate is not covered by
+/// the owner's approval: it is not recorded, and the change says so, and
+/// that survives in the change's row (DB-31 (4)).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_stored_between_the_agreement_and_the_start_is_not_approved() {
+    let hub = Hub::new().await;
+    let (space, _version) = deployed(&hub, "").await;
+    let digest = |s: &Space| openseat_deploy::approval::settings_digest(&s.settings);
+    let approved = hub.store.space_hub(space.id).await.unwrap().approved;
+    assert_eq!(approved.settings, Some(digest(&hub.reload(space.id).await)));
+
+    // A restart holds the space's gate while it rolls out.
+    hub.fake.push_behaviour(Behaviour::ReadyAfterProbes(3));
+    let restart = hub.deployer.restart(space.id, hub.user).await.unwrap();
+    hub.until("the rollout to begin", || async {
+        hub.dispatcher
+            .status(space.id)
+            .is_some_and(|status| status.changing)
+    })
+    .await;
+    // The change is agreed on the revision read now, and waits for the gate.
+    let read = hub.reload(space.id).await;
+    let mut settings = read.settings.clone();
+    settings.launch.env.insert("MINE".into(), "1".into());
+    let SettingsOutcome::Change(change) = hub
+        .deployer
+        .change_settings(space.id, hub.user, settings, Some(read.revision), false)
+        .await
+        .unwrap()
+    else {
+        panic!("a launch setting is a change to follow");
+    };
+    // Another person stores a key before the change starts.
+    store_another_key(&hub, &space, |s| s.retention.versions_kept = Some(7)).await;
+    run_until_ended(&hub, &[&restart, &change]).await;
+    let change = hub.finish_change(&change).await;
+    assert_eq!(
+        change.state,
+        ChangeState::Succeeded,
+        "{:?}",
+        hub.deployer.change_error(&change)
+    );
+    let after = hub.reload(space.id).await;
+    assert_eq!(after.settings.retention.versions_kept, Some(7));
+    assert!(after.settings.launch.env.contains_key("MINE"));
+    let kept = hub.store.space_hub(space.id).await.unwrap().approved;
+    assert_eq!(kept.settings, approved.settings, "no approval was recorded");
+    let note = hub
+        .deployer
+        .change_note(&change)
+        .expect("the change says so");
+    assert!(note.contains("approval"), "{note}");
+    // The note is in the change's row, not only in this process.
+    let row = hub.store.change(change.id).await.unwrap().unwrap();
+    assert_eq!(row.note.as_deref(), Some(note.as_str()));
+}
+
+/// DB-31 (2): a rollback that keeps the settings lays nothing back that was
+/// read before the rollout: a key another person stored meanwhile stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rollback_that_keeps_settings_keeps_a_key_stored_during_the_rollout() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    let one = project("sales", "[capacity]\nmax_instances = 2\n");
+    let two = project("sales", "[capacity]\nmax_instances = 4\n");
+    hub.deploy(space.id, &fastapi_files(&one, MAIN_PY)).await;
+    let v1 = hub.active_version(space.id).await;
+    hub.deploy(space.id, &fastapi_files(&two, "# two\n")).await;
+    hub.until("one ready instance", || async {
+        hub.instances(space.id, InstanceState::Ready).len() == 1
+    })
+    .await;
+    hub.fake.push_behaviour(Behaviour::ReadyAfterProbes(3));
+    let change = hub
+        .deployer
+        .activate_version(space.id, hub.user, 1, true)
+        .await
+        .unwrap();
+    let change = during_rollout(&hub, &space, &change, |s| {
+        s.retention.versions_kept = Some(7);
+    })
+    .await;
+    assert_eq!(
+        change.state,
+        ChangeState::Succeeded,
+        "{:?}",
+        hub.deployer.change_error(&change)
+    );
+    let stored = hub.reload(space.id).await;
+    assert_eq!(stored.active_version_id, Some(v1.id));
+    assert_eq!(
+        stored.settings.retention.versions_kept,
+        Some(7),
+        "{stored:?}"
+    );
+    assert_eq!(stored.settings.capacity.max_instances, Some(4));
+    // What runs follows what is stored.
+    hub.until("the instances to follow the stored settings", || async {
+        let wanted = hub.deployer.wanted_spec(space.id).await.unwrap().unwrap();
+        hub.dispatcher.status(space.id).unwrap().spec_hash == Some(wanted.spec_hash)
+    })
+    .await;
+}
+
+/// DB-31 (3): where settings are stored at once, the answer carries the note
+/// when the owner's approval was not recorded, and does not when it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_answer_of_settings_stored_at_once_says_when_no_approval_was_recorded() {
+    let hub = Hub::new().await;
+    let mut saw_note = false;
+    for round in 0..10 {
+        let space = hub.space(&format!("never-{round}")).await;
+        let read = hub.reload(space.id).await;
+        let mut tasks = Vec::new();
+        let start = std::sync::Arc::new(tokio::sync::Barrier::new(16));
+        for n in 0..16 {
+            let start = start.clone();
+            let deployer = hub.deployer.clone();
+            let user = hub.user;
+            let mut settings = read.settings.clone();
+            settings.launch.env.insert(format!("KEY_{n}"), "x".into());
+            let (id, revision) = (space.id, read.revision);
+            tasks.push(tokio::spawn(async move {
+                start.wait().await;
+                let outcome = deployer
+                    .change_settings(id, user, settings.clone(), Some(revision), false)
+                    .await;
+                (settings, outcome)
+            }));
+        }
+        for task in tasks {
+            let (asked, outcome) = task.await.unwrap();
+            let Ok(SettingsOutcome::Applied(stored, note)) = outcome else {
+                continue;
+            };
+            // The note is there exactly when the stored settings hold more.
+            assert_eq!(
+                note.is_none(),
+                stored.settings == asked,
+                "{note:?} {:?}",
+                stored.settings
+            );
+            if let Some(note) = note {
+                assert!(note.contains("approval"), "{note}");
+                saw_note = true;
+            }
+        }
+        if saw_note {
+            break;
+        }
+    }
+    assert!(saw_note, "no answer carried the note in ten rounds");
+
+    // Alone, a change is approved and says nothing.
+    let alone = hub.space("alone").await;
+    let mut settings = hub.reload(alone.id).await.settings;
+    settings.launch.env.insert("ONLY".into(), "1".into());
+    let SettingsOutcome::Applied(stored, note) = hub
+        .deployer
+        .change_settings(alone.id, hub.user, settings, None, false)
+        .await
+        .unwrap()
+    else {
+        panic!("nothing runs: stored at once");
+    };
+    assert_eq!(note, None);
+    assert_eq!(
+        hub.store
+            .space_hub(alone.id)
+            .await
+            .unwrap()
+            .approved
+            .settings,
+        Some(openseat_deploy::approval::settings_digest(&stored.settings))
+    );
 }
 
 /// DB-29 (1): a space that was never deployed has its settings stored as

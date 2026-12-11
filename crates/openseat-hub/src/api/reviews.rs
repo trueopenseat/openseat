@@ -1440,21 +1440,30 @@ pub async fn perform(
                 }
             }),
             Stored::Access {
-                visibility, rules, ..
-            } => super::access::put(
-                State(app.clone()),
-                caller(),
-                Path(row.space_name.clone()),
-                IfMatch(row.space_revision),
-                Json(PutAccess { visibility, rules }),
+                visibility,
+                rules,
+                noted,
+                ..
+            } => super::access::put_noting(
+                app,
+                &caller(),
+                &row.space_name,
+                row.space_revision,
+                PutAccess { visibility, rules },
+                &noted,
             )
             .await
             .map_err(|error| {
                 let error = error_of(error);
-                if error.code == ErrorCode::ConflictRevision {
-                    changed(&format!("The space {}", visible(&row.space_name)))
-                } else {
-                    error
+                match error.code {
+                    ErrorCode::ConflictRevision => {
+                        changed(&format!("The space {}", visible(&row.space_name)))
+                    }
+                    // A name now stands for another account (DB-31 (5)).
+                    ErrorCode::ReviewObjectChanged => {
+                        changed("An account a name of the review stood for")
+                    }
+                    _ => error,
                 }
             }),
             Stored::AddressAdd { value, domain } => super::addresses::add(
@@ -1486,32 +1495,51 @@ pub async fn perform(
                 integration,
                 attached_as,
                 state,
+                noted,
                 ..
-            } => super::attachments::attach(
-                State(app.clone()),
+            } => super::attachments::attach_noting(
+                app.clone(),
                 caller(),
-                Path((row.space_name.clone(), integration)),
-                Json(Attach { attached_as, state }),
+                row.space_name.clone(),
+                integration.clone(),
+                Attach { attached_as, state },
+                noted.as_ref().map(|n| n.id.as_str()),
             )
             .await
             .map_err(|error| {
                 let error = error_of(error);
-                if error.code == ErrorCode::ConflictRevision {
-                    changed(&format!(
+                match error.code {
+                    ErrorCode::ConflictRevision => changed(&format!(
                         "The state of the space {}",
                         visible(&row.space_name)
+                    )),
+                    // The name now stands for another integration (DB-31 (5)).
+                    ErrorCode::ReviewObjectChanged => changed(&format!(
+                        "The integration the name {} stood for",
+                        visible(&integration)
+                    )),
+                    _ => error,
+                }
+            }),
+            Stored::IntegrationDetach { integration, noted } => super::attachments::detach_noting(
+                app.clone(),
+                caller(),
+                row.space_name.clone(),
+                integration.clone(),
+                noted.as_ref().map(|n| n.id.as_str()),
+            )
+            .await
+            .map_err(|error| {
+                let error = error_of(error);
+                if error.code == ErrorCode::ReviewObjectChanged {
+                    changed(&format!(
+                        "The integration the name {} stood for",
+                        visible(&integration)
                     ))
                 } else {
                     error
                 }
             }),
-            Stored::IntegrationDetach { integration, .. } => super::attachments::detach(
-                State(app.clone()),
-                caller(),
-                Path((row.space_name.clone(), integration)),
-            )
-            .await
-            .map_err(error_of),
             // The state is the one the review noted, or the owner approves
             // nothing.
             Stored::OwnerApprove { state, .. } => super::attachments::approve(
