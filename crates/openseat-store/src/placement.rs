@@ -609,12 +609,12 @@ mod tests {
         let mut state = facts(1, vec![held("a", 1, 1, false)]);
         state.peers = vec![peer("a", true), peer("b", true), peer("c", true)];
         // A holds one, B and C none: A waits.
-        for waited in [0, 1, SPREAD_MS - 1] {
+        for waited in [0, 1, 29_999] {
             claimed.short_for_ms = waited;
             assert_eq!(claim(&state, &claimed).answer, Claimed::Full, "{waited}");
         }
         // After the bound any node may claim, as before.
-        claimed.short_for_ms = SPREAD_MS;
+        claimed.short_for_ms = 30_000;
         assert_eq!(claim(&state, &claimed).answer, Claimed::Yes);
         // A node that holds no more than every other claims at once.
         claimed.short_for_ms = 0;

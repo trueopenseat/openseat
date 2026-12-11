@@ -1282,6 +1282,15 @@ pub async fn the_minimum_is_spread_one_place_per_node<S: Store>(store: &S) {
     let beta = further(store, "beta", &alpha).await;
     let gamma = further(store, "gamma", &alpha).await;
     let delta = further(store, "delta", &alpha).await;
+    the_minimum_is_spread_among(store, [alpha, beta, gamma, delta]).await;
+}
+
+/// [`the_minimum_is_spread_one_place_per_node`] for four members that
+/// are `active`. A store that keeps one member at a time (SQLite) is
+/// given members its test made active by hand. The last member is made
+/// `draining` here.
+pub async fn the_minimum_is_spread_among<S: Store>(store: &S, members: [Member; 4]) {
+    let [alpha, beta, gamma, delta] = members;
     let site = a_space(store, "site").await;
     let other = a_space(store, "other").await;
     let one = VersionId::new();
