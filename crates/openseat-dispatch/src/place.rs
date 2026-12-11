@@ -185,6 +185,11 @@ pub(crate) struct Short {
 /// has been short starts again after it (C160(2)).
 const SHORT_GAP_MS: u64 = 12_000;
 
+/// This is the node's own count, from the first poll of its own that found
+/// the space short: it can start later than the cluster's real time of
+/// the space falling short (a node that has just started, or whose polls
+/// were late), and so it only delays a claim a little more (C160(2)).
+///
 /// Since when the poll has told this node, without a break longer than
 /// [`SHORT_GAP_MS`], that a space is below its minimum for the number
 /// `wanted`.

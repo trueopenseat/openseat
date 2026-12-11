@@ -855,7 +855,9 @@ The default is `"any"`, and with one node the setting does nothing.
     plain reload, which matches the first. Until the last node has reloaded,
     the nodes differ in their definitions. A node records its files only
     once they are loaded (and not when a file was skipped); if the record
-    cannot be written the reload says so and is to be made again. A start
+    cannot be written the reload says that the definitions are in use but
+    not recorded, writes no `content_types.reload_first`, and is to be made
+    again. A start
     or a join is compared with the oldest active member as before, and not
     with every active member, which would refuse each node restarted in a
     rolling change. A member
