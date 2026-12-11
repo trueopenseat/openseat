@@ -12,7 +12,7 @@ mod plain_hub;
 
 use common::Reply;
 use openseat_auth::dashboard::challenge_of;
-use openseat_store::repo::{GroupRepo, ReviewRepo, SessionRepo, UserRepo};
+use openseat_store::repo::{GroupRepo, IntegrationRepo, ReviewRepo, SessionRepo, UserRepo};
 use plain_hub::{PASSWORD, PlainHub};
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
@@ -770,4 +770,737 @@ fn free_text_in_the_words_is_made_visible() {
         text.contains("example.test\u{27e8}202e\u{27e9}gnp") || text.contains("202e"),
         "{text}"
     );
+}
+
+// ---- D4b: integrations and backends ----------------------------------------
+
+const SECRET: &str = "TOPSECRET-client-secret-1";
+
+/// The request that registers an `oauth2` integration of kind `user`, as
+/// the route takes it.
+fn corp_git(name: &str) -> Value {
+    json!({
+        "name": name, "template": "oauth2", "kind": "user",
+        "display_name": "Corp Git",
+        "authorize_url": "https://git.example.test/authorize",
+        "token_url": "https://git.example.test/token",
+        "userinfo_url": "https://git.example.test/user",
+        "client_id": "hub-client", "client_secret": SECRET, "scopes": ["read"]
+    })
+}
+
+impl World {
+    fn integration(&self, name: &str) -> Option<openseat_store::model::Integration> {
+        self.hub
+            .runtime
+            .block_on(self.hub.app.store.integration_by_name(name))
+            .unwrap()
+    }
+
+    fn secret_of(&self, name: &str) -> String {
+        let row = self.integration(name).expect("the integration");
+        self.hub
+            .app
+            .integrations
+            .client_secret(&row)
+            .unwrap()
+            .expose()
+            .to_owned()
+    }
+
+    fn make_integration(&self, name: &str) {
+        let reply = self.admin_api(
+            "POST",
+            "/api/v1/integrations",
+            Some(&corp_git(name).to_string()),
+        );
+        assert_eq!(reply.status, 201, "{}", reply.text());
+    }
+
+    fn events_of(&self, kind: &str) -> Vec<Value> {
+        let reply = self.admin_api(
+            "GET",
+            "/api/v1/events?since=1970-01-01T00:00:00Z&limit=200",
+            None,
+        );
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        reply.json()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == kind)
+            .cloned()
+            .collect()
+    }
+}
+
+#[test]
+fn an_integration_is_registered_by_a_strong_review_and_its_secret_is_never_shown_or_kept() {
+    let w = world();
+    let reply =
+        w.prepare(json!({ "kind": "integration_create", "integration": corp_git("corp-git") }));
+    assert_eq!(reply.status, 201, "{}", reply.text());
+    assert!(!reply.text().contains(SECRET), "{}", reply.text());
+    let review = reply.json();
+    assert_eq!(review["strength"], "strong");
+    assert_eq!(
+        review["object"],
+        json!({ "kind": "integration", "name": "corp-git" })
+    );
+    assert!(review.get("space").is_none(), "{review}");
+    let id = review["id"].as_str().unwrap().to_owned();
+    assert!(
+        w.integration("corp-git").is_none(),
+        "preparing makes nothing"
+    );
+    // Stored sealed, the secret in no part of the row.
+    let row = w.row(&id);
+    assert!(!row.changes.contains(SECRET), "{}", row.changes);
+    assert!(row.changes.contains("\"sealed\""), "{}", row.changes);
+    // The words say what is registered and where it points, and never the secret.
+    let page = w.page(&id);
+    assert_eq!(page.status, 200, "{}", page.text());
+    let text = page.text();
+    assert!(text.contains("change the integration"), "{text}");
+    assert!(text.contains("The integration corp-git is registered: template oauth2, kind user, client id hub-client, display name Corp Git."), "{text}");
+    assert!(text.contains("https://git.example.test/token"), "{text}");
+    assert!(text.contains("type the name of the integration"), "{text}");
+    assert!(!text.contains(SECRET), "{text}");
+    // A wrong name burns nothing.
+    assert_eq!(w.agree(&id, "corp-gi").status, 400);
+    assert!(w.integration("corp-git").is_none());
+    let done = w.agree(&id, "corp-git");
+    assert_eq!(done.status, 303, "{}", done.text());
+    assert!(!done.text().contains(SECRET));
+    assert_eq!(
+        w.secret_of("corp-git"),
+        SECRET,
+        "the sealed secret is the one given"
+    );
+    let made = w.admin_api("GET", "/api/v1/integrations/corp-git", None);
+    assert_eq!(made.status, 200);
+    assert!(!made.text().contains(SECRET), "{}", made.text());
+    // As the person: the event names the administrator.
+    let events = w.events_of("integration.created");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["actor"], "admin");
+    assert_eq!(events[0]["detail"]["integration"], "corp-git");
+    // Nothing of the secret is kept in the used review either.
+    let row = w.row(&id);
+    assert!(
+        !row.changes.contains(SECRET) && !row.changes.contains("sealed"),
+        "{}",
+        row.changes
+    );
+    assert_eq!(row.outcome.as_deref(), Some("done"));
+}
+
+#[test]
+fn an_integration_is_changed_by_a_review_that_shows_what_was_and_what_becomes() {
+    let w = world();
+    w.make_integration("corp-git");
+    let before = w.integration("corp-git").unwrap();
+    let id = w.prepared(json!({
+        "kind": "integration_update", "name": "corp-git",
+        "update": { "display_name": "Git", "client_secret": "NEWSECRET-2", "scopes": ["read", "write"] }
+    }));
+    let row = w.row(&id);
+    assert!(!row.changes.contains("NEWSECRET-2"), "{}", row.changes);
+    let text = w.page(&id).text();
+    assert!(text.contains("changes from Corp Git to Git."), "{text}");
+    assert!(
+        text.contains("The client secret of the integration corp-git"),
+        "{text}"
+    );
+    assert!(text.contains("change from read to read write."), "{text}");
+    assert!(text.contains("must be made again"), "{text}");
+    assert!(
+        !text.contains("NEWSECRET-2") && !text.contains(SECRET),
+        "{text}"
+    );
+    // Nothing is changed until it is agreed to.
+    assert_eq!(w.integration("corp-git").unwrap().display_name, "Corp Git");
+    assert_eq!(w.agree(&id, "corp-git").status, 303);
+    let after = w.integration("corp-git").unwrap();
+    assert_eq!(after.display_name, "Git");
+    assert_eq!(after.scopes, ["read", "write"]);
+    assert!(after.revision > before.revision);
+    assert_eq!(w.secret_of("corp-git"), "NEWSECRET-2");
+    let events = w.events_of("integration.updated");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["actor"], "admin");
+    assert_eq!(events[0]["detail"]["reconnect_needed"], true);
+}
+
+#[test]
+fn an_integration_is_deleted_by_a_review_that_says_what_goes_with_it() {
+    let w = world();
+    w.make_integration("corp-git");
+    let id = w.prepared(json!({ "kind": "integration_delete", "name": "corp-git" }));
+    let text = w.page(&id).text();
+    assert!(
+        text.contains("is deleted, with its 0 connection(s)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("the Git sources of spaces through it"),
+        "{text}"
+    );
+    assert!(w.integration("corp-git").is_some());
+    assert_eq!(w.agree(&id, "corp-git").status, 303);
+    assert!(w.integration("corp-git").is_none());
+    let events = w.events_of("integration.removed");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["actor"], "admin");
+}
+
+#[test]
+fn what_the_integration_routes_refuse_is_refused_when_the_review_is_prepared() {
+    let w = world();
+    w.make_integration("corp-git");
+    let refused = |change: Value, why: &str| {
+        let reply = w.prepare(change.clone());
+        assert!(
+            reply.status >= 400,
+            "{why}: {change} was prepared: {}",
+            reply.text()
+        );
+        assert!(!reply.text().contains("\"id\""), "{why}: {}", reply.text());
+        assert!(!reply.text().contains(SECRET), "{why}: {}", reply.text());
+        reply
+    };
+    let with = |edit: &dyn Fn(&mut Value)| {
+        let mut body = corp_git("other");
+        edit(&mut body);
+        json!({ "kind": "integration_create", "integration": body })
+    };
+    let taken = refused(
+        json!({ "kind": "integration_create", "integration": corp_git("corp-git") }),
+        "name taken",
+    );
+    assert_eq!(code_of(&taken), "conflict.name_taken");
+    refused(with(&|b| b["name"] = json!("Bad_Name")), "name invalid");
+    refused(with(&|b| b["client_secret"] = json!("")), "empty secret");
+    refused(with(&|b| b["client_id"] = json!("")), "empty client id");
+    refused(
+        with(&|b| {
+            b.as_object_mut().unwrap().remove("token_url");
+        }),
+        "oauth2 needs a token address",
+    );
+    refused(
+        with(&|b| b["token_url"] = json!("http://git.example.test/token")),
+        "https only",
+    );
+    refused(
+        with(&|b| b["token_url"] = json!("https://127.0.0.1/token")),
+        "no private address",
+    );
+    refused(
+        with(&|b| {
+            let o = b.as_object_mut().unwrap();
+            for k in ["authorize_url", "token_url", "userinfo_url"] {
+                o.remove(k);
+            }
+            b["template"] = json!("github");
+            b["kind"] = json!("service");
+        }),
+        "only an oauth2 integration may be a service",
+    );
+    refused(
+        with(&|b| b["scopes"] = json!(["a b"])),
+        "scope with a space",
+    );
+    refused(
+        with(&|b| {
+            b["template"] = json!("github");
+        }),
+        "github takes no addresses",
+    );
+    refused(with(&|b| b["password"] = json!("x")), "an unknown field");
+    // Update.
+    refused(
+        json!({ "kind": "integration_update", "name": "nobody", "update": { "display_name": "x" } }),
+        "no such integration",
+    );
+    refused(
+        json!({ "kind": "integration_update", "name": "corp-git", "update": {} }),
+        "nothing",
+    );
+    refused(
+        json!({ "kind": "integration_update", "name": "corp-git", "update": { "display_name": "Corp Git" } }),
+        "same name",
+    );
+    refused(
+        json!({ "kind": "integration_update", "name": "corp-git", "update": { "scopes": ["read"] } }),
+        "same scopes",
+    );
+    refused(
+        json!({ "kind": "integration_update", "name": "corp-git", "update": { "display_name": "" } }),
+        "empty display name",
+    );
+    refused(
+        json!({ "kind": "integration_update", "name": "corp-git", "update": { "client_secret": "" } }),
+        "empty secret",
+    );
+    refused(
+        json!({ "kind": "integration_update", "name": "corp-git", "update": { "scopes": ["a\"b"] } }),
+        "bad scope",
+    );
+    refused(
+        json!({ "kind": "integration_update", "name": "corp-git", "update": { "client_id": "x" } }),
+        "a field the route does not take",
+    );
+    refused(
+        json!({ "kind": "integration_delete", "name": "nobody" }),
+        "no such integration",
+    );
+    // Nothing was made, and nothing kept: no review waits.
+    assert_eq!(w.integration("corp-git").unwrap().display_name, "Corp Git");
+    assert!(w.integration("other").is_none());
+}
+
+#[test]
+fn an_integration_changed_in_between_or_made_again_refuses_its_review() {
+    let w = world();
+    w.make_integration("corp-git");
+    let changed = |id: &str, name: &str| {
+        let failed = w.agree(id, name);
+        assert_eq!(failed.status, 409, "{}", failed.text());
+        // A review that ends in failure keeps no sealed secret.
+        assert!(
+            !w.row(id).changes.contains("sealed"),
+            "{}",
+            w.row(id).changes
+        );
+        assert!(
+            failed.text().contains("changed after this review"),
+            "{}",
+            failed.text()
+        );
+        assert_eq!(
+            w.row(id)
+                .outcome
+                .as_deref()
+                .map(|o| o.split(' ').next().unwrap().to_owned()),
+            Some("review.object_changed".into())
+        );
+    };
+    // Updated meanwhile (its revision moved).
+    let id = w.prepared(json!({
+        "kind": "integration_update", "name": "corp-git", "update": { "display_name": "Git" }
+    }));
+    let reply = w.admin_api(
+        "PATCH",
+        "/api/v1/integrations/corp-git",
+        Some(r#"{"display_name":"Other"}"#),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    changed(&id, "corp-git");
+    assert_eq!(w.integration("corp-git").unwrap().display_name, "Other");
+    // A delete of an integration that was made again under the name.
+    let id = w.prepared(json!({ "kind": "integration_delete", "name": "corp-git" }));
+    assert_eq!(
+        w.admin_api("DELETE", "/api/v1/integrations/corp-git", None)
+            .status,
+        204
+    );
+    w.make_integration("corp-git");
+    changed(&id, "corp-git");
+    assert!(w.integration("corp-git").is_some());
+    // A new name taken since.
+    let id = w.prepared(json!({ "kind": "integration_create", "integration": corp_git("fresh") }));
+    w.make_integration("fresh");
+    changed(&id, "fresh");
+    assert_eq!(w.secret_of("fresh"), SECRET);
+    // A delete of one that is gone.
+    let id = w.prepared(json!({ "kind": "integration_delete", "name": "fresh" }));
+    assert_eq!(
+        w.admin_api("DELETE", "/api/v1/integrations/fresh", None)
+            .status,
+        204
+    );
+    changed(&id, "fresh");
+    // An update of one that is gone.
+    let id = w.prepared(json!({
+        "kind": "integration_update", "name": "corp-git", "update": { "display_name": "Git" }
+    }));
+    assert_eq!(
+        w.admin_api("DELETE", "/api/v1/integrations/corp-git", None)
+            .status,
+        204
+    );
+    changed(&id, "corp-git");
+}
+
+#[test]
+fn a_backend_is_stopped_and_opened_by_a_review_that_says_what_it_holds() {
+    let w = world();
+    let info = |w: &World| {
+        let reply = w.admin_api("GET", "/api/v1/admin/backends", None);
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        reply.json()[0].clone()
+    };
+    let name = info(&w)["name"].as_str().unwrap().to_owned();
+    assert_eq!(info(&w)["state"], "open");
+    assert_eq!(info(&w)["default"], true);
+    // The default backend cannot be closed, as the route says; stopping is allowed.
+    let reply = w.prepare(json!({ "kind": "backend_state", "name": name, "state": "closed" }));
+    assert_eq!(reply.status, 409, "{}", reply.text());
+    assert_eq!(code_of(&reply), "backend.is_default");
+    let id = w.prepared(json!({ "kind": "backend_state", "name": name, "state": "stopped" }));
+    let review = w.row(&id);
+    assert_eq!(review.space_name, name);
+    let text = w.page(&id).text();
+    assert!(
+        text.contains(&format!("change the backend <strong>{name}</strong>")),
+        "{text}"
+    );
+    assert!(text.contains("changes from open to stopped."), "{text}");
+    assert!(text.contains("it is the default backend"), "{text}");
+    assert!(
+        text.contains("its instances and runs are stopped"),
+        "{text}"
+    );
+    assert!(text.contains("type the name of the backend"), "{text}");
+    assert_eq!(info(&w)["state"], "open", "preparing makes nothing");
+    assert_eq!(w.agree(&id, &name).status, 303);
+    assert_eq!(info(&w)["state"], "stopped");
+    let events = w.events_of("backend.state_changed");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["actor"], "admin");
+    assert_eq!(events[0]["detail"]["to"], "stopped");
+    // Stopped again is allowed, as the route allows it: it stops again what
+    // a stop that failed in part left running, and the words say so.
+    let again = w.prepared(json!({ "kind": "backend_state", "name": name, "state": "stopped" }));
+    let text = w.page(&again).text();
+    assert!(
+        text.contains("is stopped already; this stops again what still runs"),
+        "{text}"
+    );
+    assert_eq!(w.agree(&again, &name).status, 303);
+    assert_eq!(info(&w)["state"], "stopped");
+    let id = w.prepared(json!({ "kind": "backend_state", "name": name, "state": "open" }));
+    assert_eq!(w.agree(&id, &name).status, 303);
+    assert_eq!(info(&w)["state"], "open");
+    // Any other same state is refused.
+    let reply = w.prepare(json!({ "kind": "backend_state", "name": name, "state": "open" }));
+    assert_eq!(reply.status, 400, "{}", reply.text());
+    assert!(reply.text().contains("already"), "{}", reply.text());
+}
+
+#[test]
+fn what_the_backend_route_refuses_is_refused_when_the_review_is_prepared() {
+    let w = world();
+    let name = w.admin_api("GET", "/api/v1/admin/backends", None).json()[0]["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for (change, status) in [
+        (
+            json!({ "kind": "backend_state", "name": "nowhere", "state": "stopped" }),
+            404,
+        ),
+        (
+            json!({ "kind": "backend_state", "name": name, "state": "missing" }),
+            400,
+        ),
+        (
+            json!({ "kind": "backend_state", "name": name, "state": "unknown" }),
+            400,
+        ),
+        (
+            json!({ "kind": "backend_state", "name": name, "state": "open" }),
+            400,
+        ),
+    ] {
+        let reply = w.prepare(change.clone());
+        assert!(
+            reply.status == status || (status == 404 && reply.status >= 400),
+            "{change}: {}",
+            reply.text()
+        );
+        assert!(
+            !reply.text().contains("\"id\""),
+            "{change}: {}",
+            reply.text()
+        );
+    }
+}
+
+#[test]
+fn a_backend_changed_in_between_refuses_its_review() {
+    let w = world();
+    let name = w.admin_api("GET", "/api/v1/admin/backends", None).json()[0]["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let id = w.prepared(json!({ "kind": "backend_state", "name": name, "state": "stopped" }));
+    // Another administrator stops it, and opens it again: the same state,
+    // another revision of its record.
+    for state in ["stopped", "open"] {
+        let reply = w.admin_api(
+            "POST",
+            &format!("/api/v1/admin/backends/{name}/state"),
+            Some(&json!({ "state": state }).to_string()),
+        );
+        assert_eq!(reply.status, 200, "{}", reply.text());
+    }
+    let failed = w.agree(&id, &name);
+    assert_eq!(failed.status, 409, "{}", failed.text());
+    assert!(
+        failed.text().contains("changed after this review"),
+        "{}",
+        failed.text()
+    );
+    let state = w.admin_api("GET", "/api/v1/admin/backends", None).json()[0]["state"].clone();
+    assert_eq!(state, "open", "nothing was made");
+}
+
+#[test]
+fn the_new_reviews_are_for_an_administrator_with_a_fresh_sign_in_and_for_nobody_else() {
+    let w = world();
+    w.make_integration("corp-git");
+    let _ = w.hub.person("lee", "publisher");
+    let lee = token_of(&w.hub, &w.hub.cookie_of("lee"), "lee-1");
+    let changes = [
+        json!({ "kind": "integration_create", "integration": corp_git("late") }),
+        json!({ "kind": "integration_update", "name": "corp-git", "update": { "display_name": "G" } }),
+        json!({ "kind": "integration_delete", "name": "corp-git" }),
+        json!({ "kind": "backend_state", "name": "default", "state": "stopped" }),
+    ];
+    for (n, change) in changes.iter().enumerate() {
+        let body = json!({ "changes": [change.clone()], "return_to": "/" });
+        // A publisher is refused by the role.
+        let reply = call(&w.hub, "POST", "/api/v1/reviews", &lee, Some(&body));
+        assert_eq!(reply.status, 403, "{change}: {}", reply.text());
+        assert_eq!(code_of(&reply), "auth.forbidden");
+        // An administrator who signed in 16 minutes ago, or by no proof, is
+        // asked to sign in afresh.
+        for (mark, age) in [
+            ((b'a' + 2 * n as u8) as char, Some(16 * MINUTE)),
+            ((b'b' + 2 * n as u8) as char, None),
+        ] {
+            let cookie = cookie_aged(&w.hub, "admin", mark, age);
+            let token = token_of(&w.hub, &cookie, &format!("t-{mark}"));
+            let reply = call(&w.hub, "POST", "/api/v1/reviews", &token, Some(&body));
+            assert_eq!(reply.status, 403, "{change}: {}", reply.text());
+            assert_eq!(code_of(&reply), "auth.fresh_signin_required");
+        }
+        // A token of the person's own makes no review.
+        let reply = w.hub.api(
+            "POST",
+            "/api/v1/reviews",
+            Some(&w.hub.admin),
+            Some(&body.to_string()),
+        );
+        assert_eq!(code_of(&reply), "auth.review_required");
+        // With a space, or with another change beside it, no review is made.
+        let with_space =
+            json!({ "space": "report", "changes": [change.clone()], "return_to": "/" });
+        assert!(
+            call(
+                &w.hub,
+                "POST",
+                "/api/v1/reviews",
+                &w.token,
+                Some(&with_space)
+            )
+            .status
+                >= 400
+        );
+        let two = json!({
+            "changes": [change.clone(), { "kind": "user_enable", "name": "lee" }], "return_to": "/"
+        });
+        assert!(call(&w.hub, "POST", "/api/v1/reviews", &w.token, Some(&two)).status >= 400);
+    }
+    // The routes themselves stay refused to the dashboard's token.
+    for (method, path) in [
+        ("POST", "/api/v1/integrations"),
+        ("PATCH", "/api/v1/integrations/corp-git"),
+        ("DELETE", "/api/v1/integrations/corp-git"),
+        ("POST", "/api/v1/admin/backends/default/state"),
+    ] {
+        let reply = call(&w.hub, method, path, &w.token, Some(&json!({})));
+        assert_eq!(code_of(&reply), "auth.review_required", "{method} {path}");
+    }
+    assert!(w.integration("late").is_none());
+    assert!(w.integration("corp-git").is_some());
+}
+
+#[test]
+fn the_words_of_an_integration_make_free_text_visible() {
+    let w = world();
+    let mut body = corp_git("bidi");
+    body["display_name"] = json!("Git\u{202e}gnp");
+    body["client_id"] = json!("id\u{202e}x");
+    let reply = w.prepare(json!({ "kind": "integration_create", "integration": body }));
+    assert_eq!(reply.status, 201, "{}", reply.text());
+    let id = reply.json()["id"].as_str().unwrap().to_owned();
+    let text = w.page(&id).text();
+    assert!(!text.contains('\u{202e}'), "{text}");
+    assert!(text.contains("202e"), "{text}");
+}
+
+#[test]
+fn a_review_that_expires_keeps_no_sealed_secret() {
+    let w = world();
+    w.make_integration("corp-git");
+    let create =
+        w.prepared(json!({ "kind": "integration_create", "integration": corp_git("late") }));
+    let update = w.prepared(json!({
+        "kind": "integration_update", "name": "corp-git", "update": { "client_secret": "NEWSECRET-3" }
+    }));
+    for id in [&create, &update] {
+        assert!(
+            w.row(id).changes.contains("sealed"),
+            "{}",
+            w.row(id).changes
+        );
+    }
+    let later = w.hub.app.now() + 2 * 3_600_000;
+    w.hub
+        .runtime
+        .block_on(w.hub.app.store.empty_expired_reviews(later))
+        .unwrap();
+    for id in [&create, &update] {
+        let changes = w.row(id).changes;
+        assert!(
+            !changes.contains("sealed") && !changes.contains("NEWSECRET-3"),
+            "{changes}"
+        );
+    }
+}
+
+#[test]
+fn the_delete_of_an_integration_names_its_spaces_and_is_refused_if_they_changed() {
+    use openseat_store::model::Attachment;
+    use openseat_store::repo::{IntegrationRepo as _, SpaceRepo as _};
+    use openseat_types::api::hub_socket::AttachedAs;
+    use openseat_types::project::Visibility;
+    let w = world();
+    w.make_integration("corp-git");
+    let integration = w.integration("corp-git").unwrap();
+    let admin = w.user("admin").unwrap();
+    let attach = |space: &str| {
+        let id = match w
+            .hub
+            .runtime
+            .block_on(w.hub.app.store.space_by_name(space))
+            .unwrap()
+        {
+            Some(s) => s.id,
+            None => w.hub.add_space(
+                space,
+                "admin",
+                Visibility::Private,
+                None,
+                "static",
+                plain_hub::T0 + 1,
+            ),
+        };
+        w.hub
+            .runtime
+            .block_on(w.hub.app.store.put_attachment(&Attachment {
+                space_id: id,
+                integration_id: integration.id,
+                attached_as: AttachedAs::Viewer,
+                attached_by: admin.id,
+                attached_at: 1,
+            }))
+            .unwrap();
+    };
+    attach("report");
+    let id = w.prepared(json!({ "kind": "integration_delete", "name": "corp-git" }));
+    let text = w.page(&id).text();
+    assert!(text.contains("the spaces report"), "{text}");
+    assert!(w.row(&id).changes.contains("report"));
+    // Another space is attached before the agreement: the set changed.
+    attach("notes");
+    let failed = w.agree(&id, "corp-git");
+    assert_eq!(failed.status, 409, "{}", failed.text());
+    assert!(
+        failed.text().contains("changed after this review"),
+        "{}",
+        failed.text()
+    );
+    assert!(w.integration("corp-git").is_some(), "nothing was deleted");
+    // Prepared again, the words name both, and the delete is made.
+    let again = w.prepared(json!({ "kind": "integration_delete", "name": "corp-git" }));
+    assert!(w.page(&again).text().contains("the spaces notes, report"));
+    assert_eq!(w.agree(&again, "corp-git").status, 303);
+    assert!(w.integration("corp-git").is_none());
+}
+
+#[test]
+fn an_administrator_demoted_or_disabled_before_agreeing_makes_none_of_the_integration_or_backend_changes()
+ {
+    let w = world();
+    w.make_integration("corp-git");
+    let backend = w.admin_api("GET", "/api/v1/admin/backends", None).json()[0]["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let changes = [
+        (
+            json!({ "kind": "integration_create", "integration": corp_git("late") }),
+            "late".to_owned(),
+        ),
+        (
+            json!({ "kind": "integration_update", "name": "corp-git", "update": { "display_name": "G" } }),
+            "corp-git".to_owned(),
+        ),
+        (
+            json!({ "kind": "integration_delete", "name": "corp-git" }),
+            "corp-git".to_owned(),
+        ),
+        (
+            json!({ "kind": "backend_state", "name": backend, "state": "stopped" }),
+            backend.clone(),
+        ),
+    ];
+    for (n, (change, confirm)) in changes.iter().enumerate() {
+        for (who, how) in [
+            (format!("boss{n}"), json!({ "role": "viewer" })),
+            (format!("chief{n}"), json!({ "disabled": true })),
+        ] {
+            let _ = w.hub.person(&who, "admin");
+            let cookie = w.hub.cookie_of(&who);
+            let token = token_of(&w.hub, &cookie, &format!("{who}-1"));
+            let body = json!({ "changes": [change.clone()], "return_to": "/" });
+            let made = call(&w.hub, "POST", "/api/v1/reviews", &token, Some(&body));
+            assert_eq!(made.status, 201, "{}", made.text());
+            let id = made.json()["id"].as_str().unwrap().to_owned();
+            let revision = w.user(&who).unwrap().revision.to_string();
+            let patched = common::http(
+                w.hub.port,
+                "PATCH",
+                &w.hub.host(),
+                &format!("/api/v1/users/{who}"),
+                &[
+                    ("Authorization", &format!("Bearer {}", w.hub.admin)),
+                    ("Content-Type", "application/json"),
+                    ("If-Match", &revision),
+                ],
+                Some(how.to_string().as_bytes()),
+            );
+            assert_eq!(patched.status, 200, "{}", patched.text());
+            let reply = agree(&w.hub, &cookie, &id, PASSWORD, confirm);
+            if who.starts_with("boss") {
+                assert_eq!(reply.status, 403, "{who}: {}", reply.text());
+            } else {
+                assert_eq!(reply.status, 303, "{who}: {}", reply.text());
+            }
+            // Nothing was made.
+            assert!(w.integration("late").is_none(), "{who} made late");
+            assert_eq!(
+                w.integration("corp-git").unwrap().display_name,
+                "Corp Git",
+                "{who}"
+            );
+            let state =
+                w.admin_api("GET", "/api/v1/admin/backends", None).json()[0]["state"].clone();
+            assert_eq!(state, "open", "{who} changed the backend");
+        }
+    }
 }

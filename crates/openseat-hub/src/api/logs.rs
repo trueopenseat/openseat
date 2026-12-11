@@ -9,7 +9,10 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use openseat_exec::InstanceRef;
 use openseat_exec::logs::{instance_log, tail_start};
-use openseat_types::api::logs::{EventsQuery, LogLine, LogLines, LogsQuery, SpaceEvent};
+use openseat_store::repo::SpaceRepo;
+use openseat_types::api::logs::{
+    EventsQuery, HubEvent, HubEventsQuery, LogLine, LogLines, LogsQuery, SpaceEvent,
+};
 use openseat_types::api::tokens::Needed;
 use openseat_types::api::{LogStream, MAX_LIMIT, Page, Timestamp, page_limit};
 use openseat_types::event::Event;
@@ -222,9 +225,100 @@ impl EventView {
             kind: event.kind,
             reason: event.reason,
             actor,
-            detail: event.detail,
+            detail: without_addresses(event.detail),
         }
     }
+}
+
+/// A detail with every member whose value is a client address (an IP
+/// address, with or without a port) taken out: the address a request came
+/// from stays in the database, whatever name a kind of event gave it.
+fn without_addresses(detail: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    let is_address = |v: &Value| {
+        v.as_str().is_some_and(|s| {
+            s.parse::<std::net::IpAddr>().is_ok() || s.parse::<std::net::SocketAddr>().is_ok()
+        })
+    };
+    match detail {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .filter(|(_, v)| !is_address(v))
+                .map(|(k, v)| (k, without_addresses(v)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .filter(|v| !is_address(v))
+                .map(without_addresses)
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// `GET /events`: the events of every space and the Hub's own, for an
+/// administrator, with the filters of a space's events but `follow`.
+pub async fn hub_events(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Query(query): Query<HubEventsQuery>,
+) -> ApiResult<Response> {
+    caller.require_admin()?;
+    let after = query
+        .after
+        .as_deref()
+        .map(|id| {
+            id.parse::<EventId>()
+                .map_err(|_| invalid("`after` is not the id of an event of this list."))
+        })
+        .transpose()?;
+    let since = query.since.map(Timestamp::as_millis);
+    let limit = page_limit(query.limit);
+    // Events on their way to the database are written first.
+    app.events.flush().await;
+    let mut rows = app
+        .store
+        .list_all_events_after(after, since, limit + 1)
+        .await?;
+    let more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    let next = if more {
+        rows.last().map(|e| e.id.to_string())
+    } else {
+        None
+    };
+    let mut view = EventView {
+        names: HashMap::new(),
+    };
+    let mut spaces: HashMap<SpaceId, Option<String>> = HashMap::new();
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let space = match row.space_id {
+            Some(id) => {
+                if let std::collections::hash_map::Entry::Vacant(e) = spaces.entry(id) {
+                    let name = app.store.space(id).await?.map(|s| s.name.to_string());
+                    e.insert(name);
+                }
+                spaces.get(&id).cloned().flatten()
+            }
+            None => None,
+        };
+        let space_gone = row.space_id.is_some() && space.is_none();
+        let event = view.out(&app, row).await;
+        items.push(HubEvent {
+            id: event.id,
+            at: event.at,
+            kind: event.kind,
+            reason: event.reason,
+            actor: event.actor,
+            space,
+            space_gone,
+            detail: event.detail,
+        });
+    }
+    Ok(ok(&Page { items, next }))
 }
 
 pub async fn events(

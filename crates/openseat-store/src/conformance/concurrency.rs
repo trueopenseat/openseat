@@ -1104,3 +1104,107 @@ pub async fn two_administrators_cannot_take_each_other_away<S: Store + Clone + '
     c.email = Some("c@example.org".to_owned());
     assert!(store.update_user_keeping_an_admin(&c).await.is_ok());
 }
+
+/// Two administrators, the only ones, delete each other at the same time, or
+/// one deletes the other while that one is disabled: exactly one write is
+/// made, the other is refused with `LastAdministrator`, and an enabled
+/// administrator is left. An administrator who is not the last, and a user
+/// who is not an administrator, are deleted all the same.
+pub async fn two_administrators_cannot_delete_each_other_away<S: Store + Clone + 'static>(
+    store: &S,
+) {
+    for round in 0..6 {
+        // Only these two are enabled administrators.
+        for mut other in store.list_users().await.unwrap() {
+            if other.role == crate::model::ServerRole::Admin && !other.disabled {
+                other.disabled = true;
+                store.update_user(&other).await.unwrap();
+            }
+        }
+        let mut a = user(&format!("del-admin-a-{round}"));
+        let mut b = user(&format!("del-admin-b-{round}"));
+        a.role = crate::model::ServerRole::Admin;
+        b.role = crate::model::ServerRole::Admin;
+        store.insert_user(&a).await.unwrap();
+        store.insert_user(&b).await.unwrap();
+        let first = {
+            let store = store.clone();
+            let (id, revision) = (a.id, a.revision);
+            tokio::spawn(async move { store.delete_user_keeping_an_admin(id, revision).await })
+        };
+        let second = {
+            let store = store.clone();
+            if round % 2 == 0 {
+                let (id, revision) = (b.id, b.revision);
+                tokio::spawn(async move { store.delete_user_keeping_an_admin(id, revision).await })
+            } else {
+                // The other way of taking an administrator away: disabling.
+                let mut b_out = b.clone();
+                b_out.disabled = true;
+                tokio::spawn(
+                    async move { store.update_user_keeping_an_admin(&b_out).await.map(|_| ()) },
+                )
+            }
+        };
+        let results = [first.await.unwrap(), second.await.unwrap()];
+        let won = results.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(won, 1, "round {round}: exactly one succeeds: {results:?}");
+        assert!(
+            results.iter().any(|r| matches!(
+                r,
+                Err(StoreError::LastAdministrator) | Err(StoreError::InUse)
+            )),
+            "round {round}: the other is refused: {results:?}"
+        );
+        let left = store
+            .list_users()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|u| u.role == crate::model::ServerRole::Admin && !u.disabled)
+            .count();
+        assert_eq!(left, 1, "round {round}: an enabled administrator is left");
+    }
+    // The last one alone is refused, and nothing is written.
+    let mut only = user("del-admin-only");
+    only.role = crate::model::ServerRole::Admin;
+    store.insert_user(&only).await.unwrap();
+    for mut other in store.list_users().await.unwrap() {
+        if other.id != only.id && other.role == crate::model::ServerRole::Admin && !other.disabled {
+            other.disabled = true;
+            store.update_user(&other).await.unwrap();
+        }
+    }
+    assert_eq!(
+        store
+            .delete_user_keeping_an_admin(only.id, only.revision)
+            .await,
+        Err(StoreError::LastAdministrator)
+    );
+    assert!(store.user(only.id).await.unwrap().is_some());
+    // A stale revision is a conflict, as for `delete_user`.
+    let spare = user("del-spare");
+    store.insert_user(&spare).await.unwrap();
+    assert_eq!(
+        store.delete_user_keeping_an_admin(spare.id, 99).await,
+        Err(StoreError::Conflict)
+    );
+    // Not an administrator, or not the last: deleted.
+    store
+        .delete_user_keeping_an_admin(spare.id, spare.revision)
+        .await
+        .unwrap();
+    assert!(store.user(spare.id).await.unwrap().is_none());
+    let mut second_admin = user("del-admin-second");
+    second_admin.role = crate::model::ServerRole::Admin;
+    store.insert_user(&second_admin).await.unwrap();
+    store
+        .delete_user_keeping_an_admin(second_admin.id, second_admin.revision)
+        .await
+        .unwrap();
+    // Gone already: success, as for `delete_user`.
+    store
+        .delete_user_keeping_an_admin(second_admin.id, second_admin.revision)
+        .await
+        .unwrap();
+}

@@ -134,7 +134,7 @@ the table is refused, and a test fails until a new route has a row.
 | With a `dashboard` token the API | |
 | --- | --- |
 | Answers every read the person's role allows | `GET` of spaces, runs, deployments, logs, events, versions, schedules, the person's own tokens (labels, never values), integrations, and so on. Secrets' names, never their values. |
-| Answers an administrator's reads only after a fresh sign-in | Users, groups, server status, backends, nodes, images, rebuilds. The session must have signed in by proof (the password, or a provider asked to sign the person in again) within fifteen minutes. Otherwise `403 auth.fresh_signin_required`. |
+| Answers an administrator's reads only after a fresh sign-in | Users, groups, identities, the server-wide event log, server status, backends, nodes, images, rebuilds. The session must have signed in by proof (the password, or a provider asked to sign the person in again) within fifteen minutes. Otherwise `403 auth.fresh_signin_required`. |
 | Performs | Starting a run (`POST /spaces/{name}/runs`), cancelling a run, cancelling a deployment, pausing and resuming a schedule. Each takes the one scope it needs and no other. |
 | Refuses everything else | `403 auth.review_required`, before anything is read or changed: every write to a setting, a secret, access, an address, a source, an integration, a user, a group, a backend or the mail settings; uploads; deploying; `POST /tokens`; the password. |
 
