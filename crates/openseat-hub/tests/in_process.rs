@@ -209,8 +209,10 @@ async fn every_route_of_the_api_is_mounted() {
     // variants, the five of stage 4: backends and rebuilds, and the
     // image list of stage 4.3, and the seven of the follow switch and the
     // Hub socket's attachments, and the four of the dashboard: the
-    // exchange and renewal of its token and the reviews.
-    assert_eq!(ROUTES.len(), 103);
+    // exchange and renewal of its token and the reviews, and those that
+    // came after: the confirmation of a second node, the dashboard's
+    // later reads, hooks and notifications. The list is `ROUTES`.
+    assert_eq!(ROUTES.len(), 111);
     for route in ROUTES {
         let path = concrete(route.path);
         let mut headers = vec![("content-type", "application/json")];

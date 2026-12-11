@@ -1416,6 +1416,34 @@ nodes, which is not in any release: a Hub built for one node never
 answers it. See "A user's own instance" in
 [cluster.md](./cluster.md#where-instances-run).
 
+### `node.space_elsewhere`
+
+HTTP 503. Fault: operator.
+
+The code for a request for a space kept on one node that reached a member
+which is not the space's holder, when the member cannot send the browser
+to the holder: a request that is not a page, a second arrival after the
+redirect, a space in `path` mode, or a space whose holder does not answer.
+The member starts nothing for the space. The operator checks that the
+balancer keeps browsers on a node by the cookie the Hub sets
+(`cluster.balancer_cookie`); behind a balancer whose cookie the Hub cannot
+set, such as AWS Elastic Load Balancing or Traefik, a space on one node is
+not supported, and work that must run once for the cluster belongs in a
+scheduled job. See "A space on one node" in
+[cluster.md](./cluster.md#a-space-on-one-node).
+
+### `node.unconfirmed`
+
+HTTP none. Fault: operator.
+
+The reason a second node stays `joining`: an installation is served by
+more than one node only after an administrator has confirmed it once. The
+administrator looks at the spaces with data that set no placement with
+`openseat admin nodes confirm` and confirms with
+`openseat admin nodes confirm --yes`; the node then waits only for the
+other checks of a join. See "The confirmation of a second node" in
+[cluster.md](./cluster.md#the-confirmation-of-a-second-node).
+
 ### `storage.database_moved`
 
 HTTP none. Fault: operator.
