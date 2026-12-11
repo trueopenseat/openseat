@@ -11794,6 +11794,26 @@ instance on one node.
 - Tests: the first arming answered "not going" (`jobs.rs`), the note and
   the shim's start check, two units arming at once, a hung command.
 
+### Stage 5, piece 5.2d3: a space on one node can be taken over (C75, C95, C157)
+
+- **The janitor frees the holder of a member that is gone**, after the wait
+  that it keeps for the member's runs, counted on the database's clock and
+  on its own (C95). It records `space.holder_freed`. A member that ended
+  with nothing running is freed at once. The new store call
+  `free_ended_holder` frees a space only for a member that has ended and
+  under the janitor's lease; `spaces_held_by` lists what a member holds.
+- **An instance of a space whose settings say one node has a moving
+  deadline**, as a run has: the helper arms a timer on the instance's unit
+  (the helper already took instance units), and a podman instance has a
+  `deadline` file in the Hub's socket directory, which its shim reads. The
+  node moves it on in the round it makes for runs, also for an instance that
+  ran before the space was set to `"one"`, and until it ends once one was
+  armed. The trait `Backend` has `move_instance_deadline`.
+- Tests: the store case, the janitor's, the instance deadlines on the fake
+  backend, and the backend lifecycle case. Written and not run where there
+  is no host: the instance's timer and the killed Hub on systemd, the
+  container's file on podman.
+
 ### Stage 5, piece 5.2d2, after the merge (C154)
 
 - **The helper counts the time left after it holds the unit's lock.**

@@ -2,7 +2,7 @@
 //! exit, listing and adoption.
 
 use super::{Harness, http_get, ready_check, wait_ready};
-use crate::backend::{Backend, ExitReason, InstanceRef, Status};
+use crate::backend::{Backend, DeadlineSet, ExitReason, InstanceRef, Status};
 use crate::error::Error as BackendError;
 use openseat_types::error::ErrorCode;
 use openseat_types::id::{InstanceId, SpaceId};
@@ -27,6 +27,7 @@ pub async fn run_all<B: Backend>(backend: &B, harness: &Harness) {
         moves_data_unchanged(backend, harness).await;
     }
     never_connects_through_a_link(backend, harness).await;
+    ends_an_instance_at_its_moving_deadline(backend, harness).await;
 }
 
 async fn wait_status<B: Backend>(
@@ -701,5 +702,112 @@ pub async fn never_connects_through_a_link<B: Backend>(backend: &B, harness: &Ha
     assert!(
         !accepted,
         "the decoy socket was connected to through a link"
+    );
+}
+
+/// The moving deadline of an instance has the meaning of a run's (C75, C79,
+/// C91; piece 5.2d3). A kind that says it stops at one
+/// (`moving_deadline`): an instance whose deadline comes has ended, within
+/// the stop's time of it; a deadline moved on before it comes is the new
+/// one, and the instance goes on past the first. A kind that does not say
+/// so takes a deadline and does nothing with it: the instance goes on, and
+/// the Hub, which asks nothing of such a kind, records none.
+pub async fn ends_an_instance_at_its_moving_deadline<B: Backend>(backend: &B, harness: &Harness) {
+    let moves = backend.capabilities().moving_deadline;
+    let ahead = |seconds: u64| super::runs::boot_now() + Duration::from_secs(seconds);
+    let grace = super::runs::DEADLINE_GRACE;
+    // The directory of the instance's Hub socket is where a kind that
+    // reads a deadline from a file has it; the Hub makes it before every
+    // start.
+    let start = |flags: &'static [&'static str]| async move {
+        let spec = harness.spec(flags);
+        backend
+            .hub_socket_dir(spec.space_id, &spec.instance_id)
+            .await
+            .expect("the Hub socket directory");
+        let instance = backend.start(spec).await.expect("start");
+        wait_ready(backend, &instance, READY).await;
+        instance
+    };
+
+    // A deadline that comes.
+    let instance = start(&[]).await;
+    let answer = backend
+        .move_instance_deadline(&instance, ahead(4), grace)
+        .await
+        .expect("a deadline is taken");
+    let set_at = Instant::now();
+    if moves {
+        assert_eq!(answer, DeadlineSet::Armed);
+        wait_status(
+            backend,
+            &instance,
+            Duration::from_secs(45),
+            Status::is_exited,
+        )
+        .await;
+        let took = set_at.elapsed();
+        assert!(
+            took >= Duration::from_secs(2) && took <= Duration::from_secs(30),
+            "a deadline 4 s ahead ended the instance after {took:?}"
+        );
+    } else {
+        assert_eq!(answer, DeadlineSet::NotGoing);
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(
+            backend.status(&instance).await.unwrap(),
+            Status::Running,
+            "a kind that has no moving deadline does not stop an instance at one"
+        );
+    }
+    backend
+        .stop(&instance, Duration::from_secs(5))
+        .await
+        .expect("stop");
+
+    // A deadline moved on before it comes: not stopped at the first.
+    let instance = start(&[]).await;
+    backend
+        .move_instance_deadline(&instance, ahead(4), grace)
+        .await
+        .unwrap();
+    backend
+        .move_instance_deadline(&instance, ahead(20), grace)
+        .await
+        .unwrap();
+    let moved_at = Instant::now();
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(
+        backend.status(&instance).await.unwrap(),
+        Status::Running,
+        "the instance is not stopped at the deadline that was moved on"
+    );
+    if moves {
+        wait_status(
+            backend,
+            &instance,
+            Duration::from_secs(60),
+            Status::is_exited,
+        )
+        .await;
+        let took = moved_at.elapsed();
+        assert!(
+            took >= Duration::from_secs(16) && took <= Duration::from_secs(50),
+            "a deadline 20 s ahead ended the instance after {took:?}"
+        );
+    }
+    backend
+        .stop(&instance, Duration::from_secs(5))
+        .await
+        .expect("stop");
+
+    // An instance that is not there has nothing to hold a deadline.
+    let gone = InstanceRef::new(InstanceId::new());
+    assert_eq!(
+        backend
+            .move_instance_deadline(&gone, ahead(4), grace)
+            .await
+            .unwrap(),
+        DeadlineSet::NotGoing
     );
 }

@@ -117,6 +117,10 @@ pub(crate) struct Instance {
     pub user: Option<UserId>,
     /// Its place among the nodes of a cluster (stage 5, piece 5.2c1).
     pub place: Place,
+    /// A moving deadline was armed for it by this Hub (piece 5.2d3): the
+    /// Hub moves it on until the instance ends, whatever its space says
+    /// now, or the host would stop it.
+    pub armed: bool,
 }
 
 pub(crate) fn probe_interval(readiness: &Readiness) -> Duration {
@@ -254,6 +258,7 @@ impl SpaceCore {
             ends_gently: false,
             user: bound.as_ref().map(|b| b.user),
             place: if places { Place::Asked } else { Place::None },
+            armed: false,
         };
         // Where places are asked for, the instance is starting once it
         // has one: the event is written then.
@@ -409,7 +414,11 @@ impl SpaceCore {
     /// Applies what the backend answered.
     pub(crate) fn apply(&mut self, outcome: Outcome, now: u64) {
         match outcome {
-            Outcome::Started { instance, result } => self.on_started(&instance, result, now),
+            Outcome::Started {
+                instance,
+                result,
+                armed,
+            } => self.on_started(&instance, result, armed, now),
             Outcome::Checked {
                 instance,
                 status,
@@ -431,11 +440,18 @@ impl SpaceCore {
         }
     }
 
-    fn on_started(&mut self, id: &InstanceId, result: openseat_types::Result<()>, now: u64) {
+    fn on_started(
+        &mut self,
+        id: &InstanceId,
+        result: openseat_types::Result<()>,
+        armed: bool,
+        now: u64,
+    ) {
         let Some(instance) = self.instances.get_mut(id) else {
             return;
         };
         instance.launched = true;
+        instance.armed |= armed;
         instance.next_check = now;
         if let Err(error) = result
             && instance.state == InstanceState::Starting

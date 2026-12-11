@@ -698,6 +698,14 @@ none. If its node is lost, the run is recorded `lost` with
 `may_still_run` and is never started again by itself. Runs started after
 the upgrade have the deadline.
 
+### Podman instances that are going during the upgrade (stage 5, piece 5.2d3)
+
+A Podman instance whose container an earlier release made keeps going, and
+the new Hub adopts it. It has no deadline file, so a space on one node whose
+instance was made before the upgrade has no moving deadline on it until the
+instance is replaced (a deployment, a restart). Systemd instances are given
+theirs in the first round.
+
 ### A space on one node (stage 5, piece 5.2c3)
 
 One migration (`confirm`: a column of the installation's row that records

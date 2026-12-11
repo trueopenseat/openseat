@@ -870,14 +870,37 @@ The default is `"any"`, and with one node the setting does nothing.
     one node waits (it stays queued) while no member may hold the space: no
     holder because the members are draining, have left, or are gone. A Hub
     on SQLite is its own member and holds its spaces.
-*   **A holder that is gone.** The holder of a space that is gone (declared
-    gone, or ended) is not cleared yet: the space stays on that name until
-    the departure work of pieces 5.2d3 and 5.2e1 clears it. Until then an
-    administrator who sees a gone holder frees the space by a change of its
-    `capacity.nodes` to `"any"` and back. Where the space has no setting of its own, the
-    same is done by a change of `defaults.capacity.nodes` or of the content
-    type's `nodes` to `"any"` and back, on every node (and a reload of the
-    types).
+*   **A holder that is gone.** The janitor frees the space of a holder that
+    is gone (declared gone, or ended) after the same wait that it keeps
+    before it records the runs of the member (see
+    [The runs of a member that is gone](#the-runs-of-a-member-that-is-gone)):
+    the wait is counted on the database's clock since the last heartbeat
+    and on the janitor's own since it first saw the member ended, and the
+    space is freed when both have passed. It writes the event
+    `space.holder_freed` (with the node and the space). The next node that
+    is asked for an instance or a run of the space becomes the holder, so no
+    other node starts the space before the wait has passed and one does
+    within the poll after it. A holder that left with nothing running is
+    freed at once, as there is nothing to wait for. The administrator no
+    longer frees a space by a change of `capacity.nodes`.
+*   **The deadline of an instance.** What keeps two nodes from running the
+    space while the old holder's Hub is dead or frozen is the same moving
+    deadline as a run's (see
+    [The moving deadline of a run](#the-moving-deadline-of-a-run)): an
+    instance of a space whose settings say `"one"` is given a deadline as
+    soon as it starts, on a backend that can arm one, and its node moves it
+    on in the round it makes for runs. The host stops the instance at the
+    deadline, which is before the wait of the janitor has passed. A holder
+    that is frozen beyond the wait and wakes stops its instances of the
+    space within seconds and before it is `active` again. An instance of a
+    space of `"any"` has no deadline. An instance that ran before the space
+    was set to `"one"` is given one in the next round. One that has been
+    given a deadline keeps being extended until it ends, also when the
+    space is set back to `"any"`. A Hub that is started again adopts its
+    instances without knowing whether one was armed, so an instance of a
+    space that went from `"one"` to `"any"` while the Hub was down is
+    stopped at its old deadline, at most `cluster.run_grace` later, and the
+    scaler starts it again. Only a cluster on PostgreSQL arms them.
 *   **A succession.** When a member is replaced by a start of the same name,
     the spaces it held pass to the successor.
 *   **A deployment** is made by the node that receives it, and its run (the

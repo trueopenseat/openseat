@@ -68,6 +68,10 @@ pub(crate) struct Ctx {
     /// C126(7)). Not set on a database of one Hub: the dispatcher then
     /// decides alone.
     pub placement: std::sync::OnceLock<crate::place::Placed>,
+    /// Where the first moving deadline of an instance of a space that one
+    /// node holds comes from (stage 5, piece 5.2d3, C75). Not set where
+    /// runs have no moving deadline either: on a database of one Hub.
+    pub deadline_source: std::sync::OnceLock<crate::api::DeadlineSource>,
     /// Held shared by a call of the placement that is under way, and
     /// alone by the comparison with what runs.
     pub place_ops: Arc<tokio::sync::RwLock<()>>,
@@ -101,6 +105,7 @@ impl Ctx {
             stopped: AtomicBool::new(false),
             start_gate: std::sync::OnceLock::new(),
             placement: std::sync::OnceLock::new(),
+            deadline_source: std::sync::OnceLock::new(),
             place_ops: Arc::new(tokio::sync::RwLock::new(())),
             jitter: AtomicU64::new(0),
         }
@@ -251,6 +256,8 @@ pub(crate) enum Outcome {
     Started {
         instance: InstanceId,
         result: Result<()>,
+        /// A deadline was armed for it as it started (piece 5.2d3).
+        armed: bool,
     },
     Checked {
         instance: InstanceId,
@@ -823,6 +830,32 @@ impl Drop for InFlight {
     }
 }
 
+/// Arms the first moving deadline of an instance that has just started,
+/// when its space is kept on one node and the backend stops at a deadline
+/// (C75, piece 5.2d3). Whether a deadline is armed. Nothing is armed for
+/// another space's instance, or before the Hub has sent a heartbeat.
+async fn first_deadline(ctx: &Ctx, spec: &crate::api::WantedSpec, instance: &InstanceId) -> bool {
+    if spec.settings.nodes != openseat_types::settings::Nodes::One
+        || !ctx.backend.moves_deadline(&spec.backend)
+    {
+        return false;
+    }
+    let Some((deadline, grace)) = ctx.deadline_source.get().and_then(|source| source()) else {
+        return false;
+    };
+    let target = openseat_exec::InstanceRef::new(instance.clone());
+    match ctx
+        .backend
+        .move_instance_deadline(&spec.backend, &target, deadline, grace)
+        .await
+    {
+        Ok(openseat_exec::backend::DeadlineSet::Armed) => true,
+        Ok(openseat_exec::backend::DeadlineSet::NotGoing) => false,
+        // The next round asks again and says why, if it is refused again.
+        Err(_) => false,
+    }
+}
+
 /// Makes one backend call and applies its result.
 async fn run_effect(flying: InFlight, effect: Effect) {
     let ctx = Arc::clone(&flying.ctx);
@@ -874,7 +907,15 @@ async fn run_effect(flying: InFlight, effect: Effect) {
                     Ok(built) => ctx.backend.start_on(&spec.backend, built).await.map(|_| ()),
                     Err(e) => Err(e),
                 };
-                Outcome::Started { instance, result }
+                // An instance of a space that one node holds has its first
+                // deadline as soon as it runs (C75). A deadline that is not
+                // armed now is armed by the Hub's next round.
+                let armed = result.is_ok() && first_deadline(&ctx, &spec, &instance).await;
+                Outcome::Started {
+                    instance,
+                    result,
+                    armed,
+                }
             } else if elsewhere {
                 Outcome::Elsewhere { instance }
             } else if let Some(holder) = held {

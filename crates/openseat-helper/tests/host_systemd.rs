@@ -3178,6 +3178,51 @@ fn a_run_is_stopped_at_its_moving_deadline_and_its_result_says_deadline() {
     slow.remove(&world);
 }
 
+/// [5.2d3, C75] An instance's unit is given the same moving deadline as
+/// a run's and is stopped at it: a timer for the unit, then the unit gone
+/// within a second or two of the deadline. The program makes no mark, as an
+/// instance has no result directory. Written without a booted host and not
+/// run.
+#[test]
+fn an_instance_is_stopped_at_its_moving_deadline() {
+    if !should_run() {
+        return;
+    }
+    let world = World::new(59900, None, Vec::new());
+    let (instance, _space, operation) =
+        world.instance("echo ready\nexec sleep 300\n", Network::Deny);
+    world.done(operation);
+    world.wait_for_log(&instance, "ready");
+    let unit = instance_unit(&instance);
+    let first = Instant::now();
+    let mut deadline = first + Duration::from_secs(12);
+    for _ in 0..3 {
+        deadline = Instant::now() + Duration::from_secs(12);
+        world.done(Operation::SetDeadline {
+            unit: unit.clone(),
+            deadline_ms: boot_ms() + 12_000,
+            grace_ms: 120_000,
+        });
+        assert_eq!(deadline_timers(&unit).len(), 1, "one timer for the unit");
+        std::thread::sleep(Duration::from_secs(5));
+        assert!(
+            world.status(&unit).is_some(),
+            "stopped while it was moved on"
+        );
+    }
+    let limit = Instant::now() + Duration::from_secs(60);
+    while world.status(&unit).is_some() {
+        assert!(Instant::now() < limit, "the instance was not stopped");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let late = Instant::now().saturating_duration_since(deadline);
+    assert!(
+        late <= Duration::from_secs(4),
+        "the instance ended {late:?} after its deadline"
+    );
+    assert!(deadline_timers(&unit).is_empty());
+}
+
 /// A run that ends by itself between the mark and the stop (held there by
 /// the test) keeps its own end: it finished in the moment of its deadline.
 /// A run that is stopped by the program of its deadline has the mark and

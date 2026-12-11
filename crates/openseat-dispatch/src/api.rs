@@ -573,6 +573,22 @@ pub(crate) type Registry = Mutex<HashMap<SpaceId, Arc<Shared>>>;
 /// What the dispatcher asks before it starts an instance (stage 5, C57(3)).
 pub type StartGate = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// Where the first moving deadline of an instance comes from (stage 5,
+/// piece 5.2d3, C75): the deadline on the clock that counts from boot, and
+/// `cluster.run_grace`; `None` before the Hub has sent a heartbeat.
+pub type DeadlineSource = Arc<dyn Fn() -> Option<(Duration, Duration)> + Send + Sync>;
+
+/// An instance whose moving deadline the Hub moves on (piece 5.2d3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeadlineTarget {
+    pub space: SpaceId,
+    pub instance: openseat_exec::InstanceRef,
+    /// The backend it runs on.
+    pub backend: String,
+    /// A deadline was armed for it already by this Hub.
+    pub armed: bool,
+}
+
 /// Capacity and dispatch for every space of this Hub. Cheap to clone.
 #[derive(Clone)]
 pub struct Dispatcher {
@@ -611,6 +627,60 @@ impl Dispatcher {
     /// (stage 5, C57(3)). Set once; later calls do nothing.
     pub fn gate_starts(&self, gate: StartGate) {
         let _ = self.ctx.start_gate.set(gate);
+    }
+
+    /// Says where the first deadline of an instance of a space that one
+    /// node holds comes from (C75, piece 5.2d3). Set once; later calls do
+    /// nothing. Without it no instance gets one at its start, and the
+    /// Hub's rounds give the deadlines.
+    pub fn deadlines_from(&self, source: DeadlineSource) {
+        let _ = self.ctx.deadline_source.set(source);
+    }
+
+    /// The instances this node runs that carry, or should carry, a moving
+    /// deadline (C75, piece 5.2d3): those of a space whose spec now says
+    /// one node, which takes in the instances that ran before the space
+    /// was set to one, and those a deadline was armed for, which are moved
+    /// on until they end, so that a space set back to any node does not
+    /// have them stopped by a deadline nobody moves. An instance that is
+    /// not launched yet, has ended or is being stopped is left out.
+    pub fn deadline_targets(&self) -> Vec<DeadlineTarget> {
+        let spaces: Vec<Arc<Shared>> = self.registry().values().cloned().collect();
+        let mut found: Vec<DeadlineTarget> = Vec::new();
+        for shared in spaces {
+            let core = shared.lock();
+            let one = core
+                .current
+                .as_ref()
+                .is_some_and(|spec| spec.settings.nodes == openseat_types::settings::Nodes::One);
+            for instance in core.instances.values() {
+                if !instance.launched
+                    || instance.stop_sent
+                    || instance.state.is_terminal()
+                    || !(one || instance.armed)
+                {
+                    continue;
+                }
+                found.push(DeadlineTarget {
+                    space: shared.id,
+                    instance: instance.iref.clone(),
+                    backend: instance.backend.clone(),
+                    armed: instance.armed,
+                });
+            }
+        }
+        found.sort_by(|a, b| a.instance.instance_id.cmp(&b.instance.instance_id));
+        found
+    }
+
+    /// Notes that a deadline was armed for the instance: the Hub moves it
+    /// on from now on (C75, piece 5.2d3).
+    pub fn deadline_armed(&self, space: SpaceId, instance: &InstanceId) {
+        if let Some(shared) = self.find(space) {
+            if let Some(found) = shared.lock().instances.get_mut(instance) {
+                found.armed = true;
+            }
+        }
     }
 
     fn registry(&self) -> MutexGuard<'_, HashMap<SpaceId, Arc<Shared>>> {

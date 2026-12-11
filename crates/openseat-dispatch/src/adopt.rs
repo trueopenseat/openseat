@@ -472,6 +472,10 @@ impl Dispatcher {
                     } else {
                         crate::place::Place::None
                     },
+                    // Whether a deadline was armed for it before the Hub
+                    // stopped is not known: the Hub's rounds give one to an
+                    // instance of a space that one node holds (piece 5.2d3).
+                    armed: false,
                 };
                 self.ctx.reserve(&found.backend, memory);
                 let state_text = match state {

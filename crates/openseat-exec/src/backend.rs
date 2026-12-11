@@ -1414,6 +1414,26 @@ pub trait Backend: Send + Sync + 'static {
         let _ = (run, deadline, grace);
         async { Ok(DeadlineSet::NotGoing) }
     }
+
+    /// As [`Backend::move_run_deadline`], for an instance (stage 5, piece
+    /// 5.2d3; C75): the instances of a space that one node holds carry the
+    /// moving deadline of runs, so that after the janitor's wait nothing of
+    /// the first node is still writing the space's files. It is the same
+    /// mechanism: the unit's timer on the systemd kind, the deadline file
+    /// in the instance's Hub socket directory on the podman kind. Only
+    /// [`DeadlineSet::Armed`] is proof that the host will stop it; an
+    /// instance that is not going, one whose container was made without
+    /// the means to read a deadline (an earlier release's), and a kind
+    /// that has no moving deadline all answer [`DeadlineSet::NotGoing`].
+    fn move_instance_deadline(
+        &self,
+        instance: &InstanceRef,
+        deadline: Duration,
+        grace: Duration,
+    ) -> impl Future<Output = Result<DeadlineSet>> + Send {
+        let _ = (instance, deadline, grace);
+        async { Ok(DeadlineSet::NotGoing) }
+    }
 }
 
 /// A boxed future, as the object-safe interface returns.
@@ -1485,6 +1505,12 @@ pub trait DynBackend: Send + Sync + 'static {
     fn move_run_deadline<'a>(
         &'a self,
         run: &'a RunRef,
+        deadline: Duration,
+        grace: Duration,
+    ) -> BoxFuture<'a, Result<DeadlineSet>>;
+    fn move_instance_deadline<'a>(
+        &'a self,
+        instance: &'a InstanceRef,
         deadline: Duration,
         grace: Duration,
     ) -> BoxFuture<'a, Result<DeadlineSet>>;
@@ -1633,6 +1659,16 @@ impl<T: Backend> DynBackend for T {
         grace: Duration,
     ) -> BoxFuture<'a, Result<DeadlineSet>> {
         Box::pin(Backend::move_run_deadline(self, run, deadline, grace))
+    }
+    fn move_instance_deadline<'a>(
+        &'a self,
+        instance: &'a InstanceRef,
+        deadline: Duration,
+        grace: Duration,
+    ) -> BoxFuture<'a, Result<DeadlineSet>> {
+        Box::pin(Backend::move_instance_deadline(
+            self, instance, deadline, grace,
+        ))
     }
 }
 
