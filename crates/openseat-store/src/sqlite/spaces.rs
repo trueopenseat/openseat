@@ -211,12 +211,8 @@ impl SqliteStore {
         if let Some(before) = &before
             && before.owner_id != space.owner_id
         {
-            super::notify::suspend_for_owner_change(
-                &mut **tx,
-                &space.id.to_string(),
-                space.updated_at,
-            )
-            .await?;
+            super::notify::suspend_for_owner_change(tx, &space.id.to_string(), space.updated_at)
+                .await?;
         }
         // A variant that leaves by this write is kept for seven days, as
         // one that leaves by an activation (C9, C30).
