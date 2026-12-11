@@ -138,9 +138,29 @@ const PINS: &[(&str, usize, &str)] = &[
         "0c436954c75269b79b4af8a72dc3d53268154781650a7dd65b021480df95f6a5",
     ),
     (
+        "migrations/sqlite/0026_dashboard_token.sql",
+        0,
+        "919ff142c5eda82dcaac68988364e5bb0f9536f6921de7c0eed2d7beaee14283",
+    ),
+    (
+        "migrations/sqlite/0027_reviews.sql",
+        0,
+        "771c447a0af6584e45cdcd175bc0621b9ccb72b8b4cf79398efa153755ed46f6",
+    ),
+    (
+        "migrations/sqlite/0028_review_proofs.sql",
+        0,
+        "c584648b393d07bc22b8a004a821713a445aac15b2267f0c765055408f49bdcd",
+    ),
+    (
+        "migrations/sqlite/0029_change_note.sql",
+        0,
+        "64092d5d4af912dad51b1ea7f28c48ab09ebcff754ad1b2624d525c4acc5af22",
+    ),
+    (
         "src/sqlite/accounts.rs",
         57,
-        "bd3f8099d03527a1f35a503b1636f84f8fca00a0548008f373a28e6ae3fcaa9e",
+        "bcb0e5e7d4b3c126245f73f9fa3476d109f262688f910e8dd0fa0703338c4e2a",
     ),
     (
         "src/sqlite/addresses.rs",
@@ -158,9 +178,14 @@ const PINS: &[(&str, usize, &str)] = &[
         "65b6f8c0d7bf84dc42464dc063d14a4902f265d0d234b2ec9b8bb55f95f82ac1",
     ),
     (
+        "src/sqlite/dashboard.rs",
+        11,
+        "054bfbb58fd2a8f6d1bc88b331aa175ef0f758d432096e8777cfda6d1d3b72ec",
+    ),
+    (
         "src/sqlite/deploys.rs",
         30,
-        "a372b1ef5cc5d8b00a5327d4d0ea5081b4e9c49e044e08e91d894014f61a0f5f",
+        "7eb63d315c676da1283727e107174384ec9d3850c727268573a0a139f7d204dc",
     ),
     (
         "src/sqlite/environments.rs",
@@ -243,6 +268,11 @@ const PINS: &[(&str, usize, &str)] = &[
         "92bd483355888df33d91e7089136c10ae1300a62f5536e216845681e779f01cd",
     ),
     (
+        "src/sqlite/reviews.rs",
+        10,
+        "9825cb29c3f635c116d3daff1c6cb250381d9b580b423457e3f8391ba878af99",
+    ),
+    (
         "src/sqlite/runs.rs",
         49,
         "0fef4dc91510e659e44945b4502ceda1220d35e533c37744a96268c56f1aba2b",
@@ -269,13 +299,13 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/sessions.rs",
-        18,
-        "3e0dcdc465e4946459cd7e13bc2a5378ba8cac3dbd8397bf7ccddd877df7ba74",
+        20,
+        "8be9b1b7337c8e42710eed90ea72dbdb08ab4d6c9369101f4a03bb75edcbb8b5",
     ),
     (
         "src/sqlite/spaces.rs",
-        79,
-        "3776af8234ec4304e3050c6ca5152fda8cd19fb9ccebaf527981b68339ca9cee",
+        80,
+        "201538e267195e1928626342d2f7e521d362de6317873bc291abd93147d3bf16",
     ),
     (
         "src/sqlite/variants.rs",

@@ -12,6 +12,36 @@ mod types_dir;
 
 include!("common/safeguards_hub.rs");
 
+/// Undoes the twenty-ninth migration (DB-31): the note of a change goes;
+/// then [`UNDO_28`].
+const UNDO_29: [&str; 2] = [
+    "ALTER TABLE changes DROP COLUMN note",
+    "DELETE FROM schema_migrations WHERE number = 29",
+];
+
+/// Undoes the twenty-eighth migration (D3a4): the proofs of reviews go,
+/// the index before its table; then [`UNDO_27`].
+const UNDO_28: [&str; 3] = [
+    "DROP INDEX review_proofs_session_id",
+    "DROP TABLE review_proofs",
+    "DELETE FROM schema_migrations WHERE number = 28",
+];
+
+/// Undoes the twenty-seventh migration (D3a3): the table of reviews goes;
+/// then [`UNDO_26`].
+const UNDO_27: [&str; 2] = [
+    "DROP TABLE reviews",
+    "DELETE FROM schema_migrations WHERE number = 27",
+];
+
+/// Undoes the twenty-sixth migration (D3a2): the dashboard's tables go;
+/// then [`UNDO_25`].
+const UNDO_26: [&str; 3] = [
+    "DROP TABLE dashboard_tokens",
+    "DROP TABLE dashboard_codes",
+    "DELETE FROM schema_migrations WHERE number = 26",
+];
+
 /// Undoes the twenty-fifth migration (the per-claim count of bound
 /// instances); then [`UNDO_24`].
 const UNDO_25: [&str; 1] = ["DELETE FROM schema_migrations WHERE number = 25"];
@@ -103,8 +133,12 @@ async fn at_migration_16(database: &Path) {
         .connect()
         .await
         .unwrap();
-    for sql in UNDO_25
+    for sql in UNDO_29
         .into_iter()
+        .chain(UNDO_28)
+        .chain(UNDO_27)
+        .chain(UNDO_26)
+        .chain(UNDO_25)
         .chain(UNDO_24)
         .chain(UNDO_23)
         .chain(UNDO_22)

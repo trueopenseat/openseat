@@ -67,6 +67,12 @@ codes! {
     AuthPasswordChangeRequired => "auth.password_change_required", Some(403), Caller;
     AuthForbidden => "auth.forbidden", Some(403), Caller;
     AuthOriginRefused => "auth.origin_refused", Some(403), Caller;
+    AuthReviewRequired => "auth.review_required", Some(403), Caller;
+    AuthFreshSigninRequired => "auth.fresh_signin_required", Some(403), Caller;
+    ReviewExpired => "review.expired", Some(410), Caller;
+    ReviewUsed => "review.used", Some(409), Caller;
+    ReviewObjectChanged => "review.object_changed", Some(409), Caller;
+    ReviewTooMany => "review.too_many", Some(429), Caller;
     RequestInvalid => "request.invalid", Some(400), Caller;
     SettingsInvalid => "settings.invalid", Some(400), Caller;
     SettingsReservedName => "settings.reserved_name", Some(400), Caller;
@@ -365,7 +371,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 145);
+        assert_eq!(seen.len(), 151);
     }
 
     #[test]

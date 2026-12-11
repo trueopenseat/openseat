@@ -95,6 +95,7 @@ fn change_from(row: &PgRow) -> StoreResult<Change> {
         state: word(row, "state", ChangeState::parse)?,
         error_code: parsed_opt(row, "error_code")?,
         finished_at: get(row, "finished_at")?,
+        note: get(row, "note")?,
     })
 }
 
@@ -493,8 +494,8 @@ impl DeploymentRepo for PgStore {
                 .execute(
                     sql(
                         "INSERT INTO changes (id, created_at, updated_at, revision, space_id,
-                            user_id, kind, state, error_code, finished_at)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                            user_id, kind, state, error_code, finished_at, note)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                          ON CONFLICT (id) DO NOTHING",
                     )
                     .bind(change.id.to_string())
@@ -506,7 +507,8 @@ impl DeploymentRepo for PgStore {
                     .bind(change.kind.as_str())
                     .bind(change.state.as_str())
                     .bind(change.error_code.map(|c| c.as_str()))
-                    .bind(change.finished_at),
+                    .bind(change.finished_at)
+                    .bind(change.note.as_deref()),
                 )
                 .await?;
             if changed == 0 {
@@ -557,14 +559,15 @@ impl DeploymentRepo for PgStore {
                 .optional(
                     sql(
                         "UPDATE changes SET updated_at = $1, revision = revision + 1, state = $2,
-                            error_code = $3, finished_at = $4
-                         WHERE id = $5 AND revision = $6 AND state = $7
+                            error_code = $3, finished_at = $4, note = $5
+                         WHERE id = $6 AND revision = $7 AND state = $8
                          RETURNING *",
                     )
                     .bind(change.updated_at)
                     .bind(change.state.as_str())
                     .bind(change.error_code.map(|c| c.as_str()))
                     .bind(change.finished_at)
+                    .bind(change.note.as_deref())
                     .bind(change.id.to_string())
                     .bind(change.revision)
                     .bind(expected.as_str()),

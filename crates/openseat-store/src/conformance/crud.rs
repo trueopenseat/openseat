@@ -1770,6 +1770,49 @@ pub async fn secrets<S: Store>(store: &S) {
             .await,
         Err(StoreError::NotFound)
     );
+    // A change that expects the secret to be there, or not, is checked in
+    // its own transaction (DB-28 (2)); a refusal changes nothing, not even
+    // the revisions.
+    let before = store.space(sales.id).await.unwrap().unwrap();
+    assert_eq!(
+        store
+            .change_secret_if(sales.id, &set("DB_URL", b"x"), false, T0 + 3)
+            .await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(
+        store
+            .change_secret_if(sales.id, &set("NEW_ONE", b"x"), true, T0 + 3)
+            .await,
+        Err(StoreError::Conflict)
+    );
+    let same = store.space(sales.id).await.unwrap().unwrap();
+    assert_eq!(
+        (same.secrets_revision, same.revision),
+        (before.secrets_revision, before.revision)
+    );
+    assert!(store.secret(sales.id, "NEW_ONE").await.unwrap().is_none());
+    assert_eq!(
+        store
+            .change_secret_if(sales.id, &set("NEW_ONE", b"x"), false, T0 + 3)
+            .await
+            .unwrap(),
+        before.secrets_revision + 1
+    );
+    assert_eq!(
+        store
+            .change_secret_if(
+                sales.id,
+                &SecretChange::Delete {
+                    name: "NEW_ONE".to_owned()
+                },
+                true,
+                T0 + 4
+            )
+            .await
+            .unwrap(),
+        before.secrets_revision + 2
+    );
 }
 
 pub async fn bundles_and_deployments<S: Store>(store: &S) {
@@ -2069,10 +2112,18 @@ pub async fn changes<S: Store>(store: &S) {
 
     let mut done = all[1].clone();
     done.state = ChangeState::Succeeded;
-    store
+    // What a change says besides an error is kept with its row (DB-31 (4)).
+    done.note = Some("the owner's approval was not recorded".to_owned());
+    let done = store
         .update_change(&done, ChangeState::Pending)
         .await
         .unwrap();
+    assert_eq!(
+        done.note.as_deref(),
+        Some("the owner's approval was not recorded")
+    );
+    assert_eq!(store.change(done.id).await.unwrap(), Some(done.clone()));
+    assert_eq!(store.change(all[0].id).await.unwrap().unwrap().note, None);
     let mut unfinished = vec![all[2].clone(), all[3].clone(), on_api.clone()];
     unfinished.sort_by_key(|c| c.id);
     assert_eq!(store.list_unfinished_changes().await.unwrap(), unfinished);
@@ -3412,4 +3463,463 @@ pub async fn a_deleted_version_is_never_made_active<S: Store>(store: &S) {
         assert_eq!(store.space(born.id).await.unwrap(), None);
         assert_eq!(store.space_by_name("born").await.unwrap(), None);
     }
+}
+
+/// The dashboard's codes and tokens (design `dashboard.md`, §4).
+pub async fn dashboard_tokens<S: Store>(store: &S) {
+    use crate::model::{AuthCodeId, DashboardBinding, DashboardCode, DashboardIssue, Session};
+    use openseat_types::api::tokens::TokenForm;
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let laptop = session(&ada, "d-laptop");
+    let phone = session(&ada, "d-phone");
+    store.insert_session(&laptop).await.unwrap();
+    store.insert_session(&phone).await.unwrap();
+    let code = |of: &Session, hash: &str| DashboardCode {
+        id: AuthCodeId::new(),
+        created_at: T0,
+        updated_at: T0,
+        revision: 1,
+        code_hash: hash.to_owned(),
+        challenge_hash: "challenge".to_owned(),
+        session_id: of.id,
+        expires_at: T0 + 60_000,
+        used_at: None,
+    };
+    let dashboard_token = |hash: &str| {
+        let mut t = token(&ada, hash);
+        t.form = TokenForm::Dashboard;
+        t
+    };
+
+    // A code is used once, and only before it expires.
+    let c1 = code(&laptop, "dc-1");
+    let mut stale = code(&laptop, "dc-old");
+    stale.expires_at = T0 + 10;
+    for c in [&c1, &stale, &c1] {
+        store.insert_dashboard_code(c).await.unwrap();
+    }
+    assert_eq!(store.use_dashboard_code("dc-0", T0).await.unwrap(), None);
+    assert_eq!(
+        store.use_dashboard_code("dc-old", T0 + 10).await.unwrap(),
+        None
+    );
+    let used = store
+        .use_dashboard_code("dc-1", T0 + 5)
+        .await
+        .unwrap()
+        .expect("an unused code is given out");
+    assert_eq!((used.used_at, used.revision), (Some(T0 + 5), 2));
+    assert_eq!((used.id, used.session_id), (c1.id, laptop.id));
+    assert_eq!(used.challenge_hash, "challenge");
+    assert_eq!(
+        store.use_dashboard_code("dc-1", T0 + 6).await.unwrap(),
+        None
+    );
+
+    // A token is stored with its binding, as a token of its own form.
+    let first = dashboard_token("dt-1");
+    assert_eq!(
+        store
+            .issue_dashboard_token(&first, laptop.id, None, T0)
+            .await
+            .unwrap(),
+        DashboardIssue::Issued
+    );
+    assert_eq!(
+        store.token_by_hash("dt-1").await.unwrap().unwrap().form,
+        TokenForm::Dashboard
+    );
+    assert_eq!(
+        store.dashboard_binding(first.id).await.unwrap(),
+        Some(DashboardBinding {
+            token_id: first.id,
+            session_id: laptop.id,
+            replaced_at: None
+        })
+    );
+    assert_eq!(store.dashboard_binding(TokenId::new()).await.unwrap(), None);
+
+    // A successor replaces it, once. A second successor for the same token
+    // is not stored, and neither is one for another session's token.
+    let second = dashboard_token("dt-2");
+    assert_eq!(
+        store
+            .issue_dashboard_token(&second, laptop.id, Some(first.id), T0 + 7)
+            .await
+            .unwrap(),
+        DashboardIssue::Issued
+    );
+    let binding = store.dashboard_binding(first.id).await.unwrap().unwrap();
+    assert_eq!(binding.replaced_at, Some(T0 + 7));
+    let again = dashboard_token("dt-3");
+    assert_eq!(
+        store
+            .issue_dashboard_token(&again, laptop.id, Some(first.id), T0 + 8)
+            .await
+            .unwrap(),
+        DashboardIssue::NotCurrent
+    );
+    assert_eq!(store.token_by_hash("dt-3").await.unwrap(), None);
+    assert_eq!(store.dashboard_binding(again.id).await.unwrap(), None);
+    let elsewhere = dashboard_token("dt-4");
+    assert_eq!(
+        store
+            .issue_dashboard_token(&elsewhere, phone.id, Some(second.id), T0 + 9)
+            .await
+            .unwrap(),
+        DashboardIssue::NotCurrent
+    );
+    assert_eq!(
+        store
+            .dashboard_binding(second.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .replaced_at,
+        None
+    );
+
+    // Ending a session's tokens takes the replaced ones too, and no other
+    // session's.
+    let theirs = dashboard_token("dt-5");
+    store
+        .issue_dashboard_token(&theirs, phone.id, None, T0)
+        .await
+        .unwrap();
+    assert_eq!(store.end_dashboard_tokens(laptop.id).await.unwrap(), 2);
+    assert_eq!(store.token_by_hash("dt-1").await.unwrap(), None);
+    assert_eq!(store.token_by_hash("dt-2").await.unwrap(), None);
+    assert_eq!(store.dashboard_binding(first.id).await.unwrap(), None);
+    assert_eq!(store.dashboard_binding(second.id).await.unwrap(), None);
+    assert!(store.dashboard_binding(theirs.id).await.unwrap().is_some());
+    assert_eq!(store.end_dashboard_tokens(laptop.id).await.unwrap(), 0);
+
+    // Deleting a session takes its codes, its tokens and their bindings.
+    let c2 = code(&phone, "dc-2");
+    store.insert_dashboard_code(&c2).await.unwrap();
+    store.delete_session(phone.id).await.unwrap();
+    assert_eq!(
+        store.use_dashboard_code("dc-2", T0 + 1).await.unwrap(),
+        None
+    );
+    assert_eq!(store.token_by_hash("dt-5").await.unwrap(), None);
+    assert_eq!(store.dashboard_binding(theirs.id).await.unwrap(), None);
+
+    // The clean-up: expired codes, and bindings of tokens that are gone.
+    let third = dashboard_token("dt-6");
+    store
+        .issue_dashboard_token(&third, laptop.id, None, T0)
+        .await
+        .unwrap();
+    store.delete_token(third.id).await.unwrap();
+    assert!(store.dashboard_binding(third.id).await.unwrap().is_some());
+    assert_eq!(store.delete_expired_dashboard(T0 + 9).await.unwrap(), 1);
+    assert_eq!(store.dashboard_binding(third.id).await.unwrap(), None);
+    assert_eq!(store.delete_expired_dashboard(T0 + 10).await.unwrap(), 1);
+    assert_eq!(
+        store.delete_expired_dashboard(T0 + 60_000).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        store.delete_expired_dashboard(T0 + 60_000).await.unwrap(),
+        0
+    );
+
+    // At most ten unused codes a session: the oldest goes (DB-25 (6)).
+    let cap = crate::repo::MAX_UNUSED_DASHBOARD_CODES;
+    let busy = session(&ada, "d-busy");
+    store.insert_session(&busy).await.unwrap();
+    for n in 0..cap + 2 {
+        let mut c = code(&busy, &format!("cap-{n}"));
+        c.created_at = T0 + n;
+        c.expires_at = T0 + 600_000;
+        store.insert_dashboard_code(&c).await.unwrap();
+    }
+    for n in 0..2 {
+        assert_eq!(
+            store
+                .use_dashboard_code(&format!("cap-{n}"), T0 + 100)
+                .await
+                .unwrap(),
+            None,
+            "code {n} is among the oldest and is gone"
+        );
+    }
+    for n in 2..cap + 2 {
+        assert!(
+            store
+                .use_dashboard_code(&format!("cap-{n}"), T0 + 100)
+                .await
+                .unwrap()
+                .is_some(),
+            "code {n} is among the newest ten"
+        );
+    }
+}
+
+/// Reviews (D3a3): at most so many wait for one session; a review is used
+/// once, by its own session, before it expires; it ends with its session.
+pub async fn reviews<S: Store>(store: &S) {
+    use crate::model::{Review, Session};
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let laptop = session(&ada, "r-laptop");
+    let phone = session(&ada, "r-phone");
+    store.insert_session(&laptop).await.unwrap();
+    store.insert_session(&phone).await.unwrap();
+    let space_id = SpaceId::new();
+    let review = |id: &str, of: &Session| Review {
+        id: id.to_owned(),
+        created_at: T0,
+        updated_at: T0,
+        revision: 1,
+        session_id: of.id,
+        user_id: ada.id,
+        space_id,
+        space_name: "report".to_owned(),
+        space_revision: 3,
+        return_to: "/spaces/report".to_owned(),
+        changes: "[]".to_owned(),
+        from_addr: "192.0.2.1".to_owned(),
+        expires_at: T0 + 300_000,
+        used_at: None,
+        outcome: None,
+    };
+
+    // Two wait at most; a third is not stored; another session has its own.
+    assert!(
+        store
+            .insert_review(&review("rv-1", &laptop), 2, T0)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .insert_review(&review("rv-2", &laptop), 2, T0)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .insert_review(&review("rv-3", &laptop), 2, T0)
+            .await
+            .unwrap()
+    );
+    assert!(store.review("rv-3").await.unwrap().is_none());
+    assert!(
+        store
+            .insert_review(&review("rv-4", &phone), 2, T0)
+            .await
+            .unwrap()
+    );
+    // One that expired, or was used, no longer counts as waiting.
+    let mut later = review("rv-5", &laptop);
+    later.expires_at = T0 + 600_000;
+    assert!(store.insert_review(&later, 2, T0 + 300_000).await.unwrap());
+
+    // Used once, by its own session only, and before it expires.
+    assert_eq!(
+        store.review("rv-1").await.unwrap(),
+        Some(review("rv-1", &laptop))
+    );
+    assert_eq!(
+        store.use_review("rv-1", phone.id, T0 + 1).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store.use_review("rv-0", laptop.id, T0 + 1).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .use_review("rv-2", laptop.id, T0 + 300_000)
+            .await
+            .unwrap(),
+        None
+    );
+    let used = store
+        .use_review("rv-1", laptop.id, T0 + 5)
+        .await
+        .unwrap()
+        .expect("an unused review is given out");
+    assert_eq!((used.used_at, used.revision), (Some(T0 + 5), 2));
+    assert_eq!(
+        store.use_review("rv-1", laptop.id, T0 + 6).await.unwrap(),
+        None
+    );
+    store.finish_review("rv-1", "done", T0 + 7).await.unwrap();
+    let done = store.review("rv-1").await.unwrap().unwrap();
+    assert_eq!((done.outcome.as_deref(), done.revision), (Some("done"), 3));
+
+    // Expired ones are deleted, and the others stay.
+    assert_eq!(store.delete_expired_reviews(T0 + 300_000).await.unwrap(), 3);
+    assert!(store.review("rv-2").await.unwrap().is_none());
+    assert!(store.review("rv-5").await.unwrap().is_some());
+
+    // What ran out unused is emptied at once, what waits keeps its changes
+    // (DB-26 (6)), and a second call finds nothing more.
+    let mut sealed = review("rv-sealed", &phone);
+    sealed.changes = r#"[{"kind":"secret_set","sealed":"x"}]"#.to_owned();
+    sealed.expires_at = T0 + 1_000;
+    let mut waiting = review("rv-waiting", &phone);
+    waiting.changes = sealed.changes.clone();
+    assert!(store.insert_review(&sealed, 5, T0).await.unwrap());
+    assert!(store.insert_review(&waiting, 5, T0).await.unwrap());
+    assert_eq!(store.empty_expired_reviews(T0 + 2_000).await.unwrap(), 1);
+    assert_eq!(
+        store.review("rv-sealed").await.unwrap().unwrap().changes,
+        "[]"
+    );
+    assert_eq!(
+        store.review("rv-waiting").await.unwrap().unwrap().changes,
+        waiting.changes
+    );
+    assert_eq!(store.empty_expired_reviews(T0 + 2_000).await.unwrap(), 0);
+
+    // The proof of a strong review (D3a4): for a review that waits, of this
+    // session and this user, replaced by a later one, and gone with the
+    // review or the session.
+    let mut strong = review("rv-strong", &phone);
+    strong.expires_at = T0 + 100_000;
+    assert!(store.insert_review(&strong, 9, T0).await.unwrap());
+    let other_user = user("grace");
+    store.insert_user(&other_user).await.unwrap();
+    assert!(
+        !store
+            .prove_review("rv-strong", laptop.id, ada.id, T0 + 1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .prove_review("rv-strong", phone.id, other_user.id, T0 + 1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .prove_review("rv-missing", phone.id, ada.id, T0 + 1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .prove_review("rv-strong", phone.id, ada.id, T0 + 200_000)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .review_proof("rv-strong", phone.id, ada.id)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        store
+            .prove_review("rv-strong", phone.id, ada.id, T0 + 2)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .prove_review("rv-strong", phone.id, ada.id, T0 + 3)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .review_proof("rv-strong", phone.id, ada.id)
+            .await
+            .unwrap(),
+        Some(T0 + 3)
+    );
+    // Another session or user does not see it.
+    assert_eq!(
+        store
+            .review_proof("rv-strong", laptop.id, ada.id)
+            .await
+            .unwrap(),
+        None
+    );
+    // A used review takes no proof.
+    store
+        .use_review("rv-strong", phone.id, T0 + 4)
+        .await
+        .unwrap()
+        .expect("used");
+    assert!(
+        !store
+            .prove_review("rv-strong", phone.id, ada.id, T0 + 5)
+            .await
+            .unwrap()
+    );
+    // It goes with the review, at the sweep.
+    store.delete_expired_reviews(T0 + 200_000).await.unwrap();
+    assert_eq!(
+        store
+            .review_proof("rv-strong", phone.id, ada.id)
+            .await
+            .unwrap(),
+        None
+    );
+    let mut again = review("rv-again", &phone);
+    again.expires_at = T0 + 100_000;
+    assert!(store.insert_review(&again, 9, T0).await.unwrap());
+    assert!(
+        store
+            .prove_review("rv-again", phone.id, ada.id, T0 + 1)
+            .await
+            .unwrap()
+    );
+    // A review that was used and has no outcome keeps its sealed value
+    // only until a Hub starts; one that ended, and one that waits, are left
+    // alone (DB-28).
+    let mut running = review("rv-running", &phone);
+    running.changes = sealed.changes.clone();
+    let mut ended = review("rv-ended", &phone);
+    ended.changes = sealed.changes.clone();
+    assert!(store.insert_review(&running, 9, T0).await.unwrap());
+    assert!(store.insert_review(&ended, 9, T0).await.unwrap());
+    assert!(
+        store
+            .use_review("rv-running", phone.id, T0 + 10)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .use_review("rv-ended", phone.id, T0 + 10)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    store
+        .finish_review("rv-ended", "done", T0 + 11)
+        .await
+        .unwrap();
+    assert_eq!(store.empty_running_reviews().await.unwrap(), 1);
+    assert_eq!(
+        store.review("rv-running").await.unwrap().unwrap().changes,
+        "[]"
+    );
+    assert_eq!(
+        store.review("rv-waiting").await.unwrap().unwrap().changes,
+        waiting.changes
+    );
+    assert_eq!(store.empty_running_reviews().await.unwrap(), 0);
+
+    // A review ends with its session.
+    store.delete_session(phone.id).await.unwrap();
+    assert_eq!(
+        store
+            .review_proof("rv-again", phone.id, ada.id)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(store.review("rv-4").await.unwrap().is_none());
+    assert!(store.review("rv-5").await.unwrap().is_some());
 }

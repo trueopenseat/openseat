@@ -106,6 +106,17 @@ fn at_least(subject: &Subject, space: &SpaceAccess<'_>, needed: SpaceRole) -> bo
     space_role(subject, space).is_some_and(|role| rank(role) >= rank(needed))
 }
 
+/// The subject as it would be without the `admin` role, for asking what its
+/// own access reaches (the dashboard's token needs a fresh sign-in for the
+/// rest, DB-25 (3)). Any other role is left as it is.
+pub fn without_admin_role(subject: &Subject) -> Subject {
+    let mut plain = subject.clone();
+    if plain.role == ServerRole::Admin {
+        plain.role = ServerRole::Publisher;
+    }
+    plain
+}
+
 /// Whether the visitor may open the space and see it in lists.
 pub fn may_open(who: Who<'_>, space: &SpaceAccess<'_>) -> bool {
     match (space.visibility, who) {

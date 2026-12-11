@@ -686,6 +686,67 @@ pub struct AuthCode {
     pub used_at: Option<Millis>,
 }
 
+/// The single-use code of the dashboard's exchange (design §4): good for
+/// a minute, and only with the secret whose digest it holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DashboardCode {
+    pub id: AuthCodeId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub code_hash: String,
+    /// The hash of the digest the browser sent as `challenge`.
+    pub challenge_hash: String,
+    pub session_id: SessionId,
+    pub expires_at: Millis,
+    pub used_at: Option<Millis>,
+}
+
+/// What binds a token of the `dashboard` form to a sign-in session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DashboardBinding {
+    pub token_id: TokenId,
+    pub session_id: SessionId,
+    /// Set when a renewal replaced the token.
+    pub replaced_at: Option<Millis>,
+}
+
+/// What [`crate::repo::DashboardRepo::issue_dashboard_token`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DashboardIssue {
+    /// The token was stored; the one it replaced, if any, is replaced.
+    Issued,
+    /// The token to replace was already replaced, or is not there: nothing
+    /// was stored.
+    NotCurrent,
+}
+
+/// A review (design §5): changes the dashboard's token may not make,
+/// prepared for the person of a session to read and agree to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Review {
+    pub id: String,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub session_id: SessionId,
+    pub user_id: UserId,
+    pub space_id: SpaceId,
+    pub space_name: String,
+    /// The revision the space had when the review was prepared.
+    pub space_revision: i64,
+    pub return_to: String,
+    /// The changes as JSON, with each secret's value sealed.
+    pub changes: String,
+    /// The address of the client that prepared it, as text.
+    pub from_addr: String,
+    pub expires_at: Millis,
+    pub used_at: Option<Millis>,
+    /// `done`, or the code of the error that ended the review; none while
+    /// it waits or is being made.
+    pub outcome: Option<String>,
+}
+
 /// Who an access rule names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Principal {
@@ -788,6 +849,10 @@ pub struct Change {
     pub state: ChangeState,
     pub error_code: Option<ErrorCode>,
     pub finished_at: Option<Millis>,
+    /// What the change says besides an error: that the owner's approval
+    /// was not recorded (DB-31 (4)). Kept with the row, so it is read after
+    /// a restart and from another member.
+    pub note: Option<String>,
 }
 
 /// A version: a bundle with its stored plan, environment and settings.

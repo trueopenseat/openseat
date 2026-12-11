@@ -519,6 +519,16 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// The session with this cookie value and its user, if the session is
     /// not over and the account is enabled. Counts as a use of the session.
     pub(crate) async fn live_session(&self, value: &str) -> Result<Option<(Session, User)>> {
+        self.live_session_touching(value, true).await
+    }
+
+    /// The same, and with `touch` false it does not count as use of the
+    /// session: its last-seen time and its expiry stay as they are.
+    pub(crate) async fn live_session_touching(
+        &self,
+        value: &str,
+        touch: bool,
+    ) -> Result<Option<(Session, User)>> {
         // Anything else cannot be a session value; do not hash a megabyte.
         if value.len() != 43 {
             return Ok(None);
@@ -536,7 +546,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let Some(user) = user.filter(|u| !u.disabled) else {
             return Ok(None);
         };
-        if now - session.last_seen_at >= TOUCH_INTERVAL {
+        if touch && now - session.last_seen_at >= TOUCH_INTERVAL {
             let expires_at = session_expiry(
                 session.created_at,
                 now,

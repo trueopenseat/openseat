@@ -41,8 +41,8 @@ use openseat_store::postgres::{
     Fault, Migrations, Password, PgSettings, PgStore, Point, TlsMode, UNIQUE_KEYS,
 };
 use openseat_store::repo::{
-    EnvironmentRepo, EventRepo, GroupRepo, HostAccountRepo, LeaseRepo, ProviderRepo, SamlRepo,
-    SessionRepo, SpaceRepo, StoreError, TokenRepo, UserRepo, VariantRepo,
+    DashboardRepo, EnvironmentRepo, EventRepo, GroupRepo, HostAccountRepo, LeaseRepo, ProviderRepo,
+    ReviewRepo, SamlRepo, SessionRepo, SpaceRepo, StoreError, TokenRepo, UserRepo, VariantRepo,
 };
 use openseat_store::sqlite::SqliteStore;
 use openseat_store::{LeaseTiming, lease_clock};
@@ -372,6 +372,8 @@ cases! {
     crud_login_attempts => conformance::crud::login_attempts,
     crud_reserved_login_attempts => conformance::crud::reserved_login_attempts,
     crud_sessions => conformance::crud::sessions,
+    crud_dashboard_tokens => conformance::crud::dashboard_tokens,
+    crud_reviews => conformance::crud::reviews,
     crud_access_rules => conformance::crud::access_rules,
     crud_secrets => conformance::crud::secrets,
     crud_bundles_and_deployments => conformance::crud::bundles_and_deployments,
@@ -935,6 +937,54 @@ fn migration_22_is_sqlite_s_translated() {
 }
 
 #[test]
+fn migration_29_is_sqlite_s_translated() {
+    let sqlite = statements(include_str!("../migrations/sqlite/0029_change_note.sql"));
+    let postgres = statements(include_str!("../migrations/postgres/0029_change_note.sql"));
+    assert_eq!(sqlite.len(), 1, "{sqlite:#?}");
+    let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
+    assert_eq!(postgres, want);
+}
+
+#[test]
+fn migration_28_is_sqlite_s_translated() {
+    let sqlite = statements(include_str!("../migrations/sqlite/0028_review_proofs.sql"));
+    let postgres = statements(include_str!(
+        "../migrations/postgres/0028_review_proofs.sql"
+    ));
+    assert_eq!(sqlite.len(), 2, "{sqlite:#?}");
+    assert!(sqlite[0].ends_with(") STRICT"));
+    let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
+    assert_eq!(postgres, want);
+    assert!(postgres.iter().all(|s| !s.contains("STRICT")));
+}
+
+#[test]
+fn migration_27_is_sqlite_s_translated() {
+    let sqlite = statements(include_str!("../migrations/sqlite/0027_reviews.sql"));
+    let postgres = statements(include_str!("../migrations/postgres/0027_reviews.sql"));
+    assert_eq!(sqlite.len(), 2, "{sqlite:#?}");
+    assert!(sqlite[0].ends_with(") STRICT"));
+    let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
+    assert_eq!(postgres, want);
+    assert!(postgres.iter().all(|s| !s.contains("STRICT")));
+}
+
+#[test]
+fn migration_26_is_sqlite_s_translated() {
+    let sqlite = statements(include_str!(
+        "../migrations/sqlite/0026_dashboard_token.sql"
+    ));
+    let postgres = statements(include_str!(
+        "../migrations/postgres/0026_dashboard_token.sql"
+    ));
+    assert_eq!(sqlite.len(), 4, "{sqlite:#?}");
+    assert_eq!(sqlite.iter().filter(|s| s.ends_with(") STRICT")).count(), 2);
+    let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
+    assert_eq!(postgres, want);
+    assert!(postgres.iter().all(|s| !s.contains("STRICT")));
+}
+
+#[test]
 fn migration_24_is_sqlite_s_translated() {
     let sqlite = statements(include_str!("../migrations/sqlite/0024_claims.sql"));
     let postgres = statements(include_str!("../migrations/postgres/0024_claims.sql"));
@@ -978,11 +1028,22 @@ fn migration_18_is_sqlite_s_translated() {
     assert!(postgres.iter().all(|s| !s.contains("STRICT")));
 }
 
-/// Undoes migrations 25, 24, 23, 22, 21 and 20 on Postgres: the tables of
-/// placement of 5.2c1 first, then the deadline column and the table of
+/// Undoes migrations 29 to 20 on Postgres: the note of a change, the proofs
+/// of reviews, the table of reviews, the tables of the dashboard's token,
+/// the count of bound instances of 5.2c2, the claims of 5.2b2, then the
+/// tables of placement of 5.2c1, then the deadline column and the table of
 /// the spaces' rows, then the members' tables of 5.2a1, then the
 /// installation's id.
-const UNDO_20: &str = "DELETE FROM schema_migrations WHERE number = 25;
+const UNDO_20: &str = "ALTER TABLE changes DROP COLUMN note;
+    DELETE FROM schema_migrations WHERE number = 29;
+    DROP TABLE review_proofs;
+    DELETE FROM schema_migrations WHERE number = 28;
+    DROP TABLE reviews;
+    DELETE FROM schema_migrations WHERE number = 27;
+    DROP TABLE dashboard_tokens;
+    DROP TABLE dashboard_codes;
+    DELETE FROM schema_migrations WHERE number = 26;
+    DELETE FROM schema_migrations WHERE number = 25;
     DROP TABLE cache_claims;
     DROP TABLE old_trees;
     DROP TABLE environment_builds;
@@ -1003,7 +1064,16 @@ const UNDO_20: &str = "DELETE FROM schema_migrations WHERE number = 25;
 /// Undoes migrations 25, 24, 23, 22, 21, 20, 19 and 18 on Postgres, as `UNDO_20`,
 /// `UNDO_19` and `UNDO_18` of the SQLite tests do there: what the
 /// baseline at 17 had is left.
-const UNDO_18: &str = "DELETE FROM schema_migrations WHERE number = 25;
+const UNDO_18: &str = "ALTER TABLE changes DROP COLUMN note;
+    DELETE FROM schema_migrations WHERE number = 29;
+    DROP TABLE review_proofs;
+    DELETE FROM schema_migrations WHERE number = 28;
+    DROP TABLE reviews;
+    DELETE FROM schema_migrations WHERE number = 27;
+    DROP TABLE dashboard_tokens;
+    DROP TABLE dashboard_codes;
+    DELETE FROM schema_migrations WHERE number = 26;
+    DELETE FROM schema_migrations WHERE number = 25;
     DROP TABLE cache_claims;
     DROP TABLE old_trees;
     DROP TABLE environment_builds;
@@ -1065,7 +1135,10 @@ async fn a_populated_database_at_17_takes_migration_18() {
             .fetch_all(&mut conn)
             .await
             .unwrap();
-    assert_eq!(applied, [17, 18, 19, 20, 21, 22, 23, 24, 25]);
+    assert_eq!(
+        applied,
+        [17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
+    );
     assert_eq!(
         store.space(space.id).await.unwrap().unwrap().name,
         space.name
@@ -1599,6 +1672,18 @@ const WRITE_METHODS: &[&str] = &[
     "insert_auth_code",
     "use_auth_code",
     "delete_expired_auth_codes",
+    "insert_dashboard_code",
+    "use_dashboard_code",
+    "issue_dashboard_token",
+    "end_dashboard_tokens",
+    "delete_expired_dashboard",
+    "insert_review",
+    "use_review",
+    "prove_review",
+    "finish_review",
+    "empty_expired_reviews",
+    "empty_running_reviews",
+    "delete_expired_reviews",
     "record_provider",
     "insert_device_code",
     "start_device_code",
@@ -1648,6 +1733,7 @@ const WRITE_METHODS: &[&str] = &[
     "delete_access_rule",
     "replace_access_rules",
     "change_secret",
+    "change_secret_if",
     "change_secrets",
     "insert_address",
     "delete_address",
@@ -1881,6 +1967,73 @@ async fn call(store: &PgStore, method: &str) {
         }
         "use_auth_code" => ignore(store.use_auth_code(&random_hex(), NOW).await.unwrap()),
         "delete_expired_auth_codes" => ignore(store.delete_expired_auth_codes(NOW).await.unwrap()),
+        "insert_dashboard_code" => store
+            .insert_dashboard_code(&openseat_store::model::DashboardCode {
+                id: AuthCodeId::new(),
+                created_at: NOW,
+                updated_at: NOW,
+                revision: 1,
+                code_hash: random_hex(),
+                challenge_hash: random_hex(),
+                session_id: s.id,
+                expires_at: NOW + 60_000,
+                used_at: None,
+            })
+            .await
+            .unwrap(),
+        "use_dashboard_code" => ignore(store.use_dashboard_code(&random_hex(), NOW).await.unwrap()),
+        "issue_dashboard_token" => {
+            let mut t = token(&owner, &random_hex());
+            t.form = TokenForm::Dashboard;
+            ignore(
+                store
+                    .issue_dashboard_token(&t, s.id, None, NOW)
+                    .await
+                    .unwrap(),
+            )
+        }
+        "end_dashboard_tokens" => ignore(store.end_dashboard_tokens(s.id).await.unwrap()),
+        "delete_expired_dashboard" => ignore(store.delete_expired_dashboard(NOW).await.unwrap()),
+        "insert_review" => ignore(
+            store
+                .insert_review(
+                    &openseat_store::model::Review {
+                        id: random_hex(),
+                        created_at: NOW,
+                        updated_at: NOW,
+                        revision: 1,
+                        session_id: s.id,
+                        user_id: owner.id,
+                        space_id: openseat_types::id::SpaceId::new(),
+                        space_name: "x".to_owned(),
+                        space_revision: 1,
+                        return_to: "/".to_owned(),
+                        changes: "[]".to_owned(),
+                        from_addr: "192.0.2.1".to_owned(),
+                        expires_at: NOW + 1,
+                        used_at: None,
+                        outcome: None,
+                    },
+                    5,
+                    NOW,
+                )
+                .await
+                .unwrap(),
+        ),
+        "use_review" => ignore(store.use_review(&random_hex(), s.id, NOW).await.unwrap()),
+        "prove_review" => ignore(
+            store
+                .prove_review(&random_hex(), s.id, s.user_id, NOW)
+                .await
+                .unwrap(),
+        ),
+        "finish_review" => store
+            .finish_review(&random_hex(), "done", NOW)
+            .await
+            .unwrap(),
+        "empty_expired_reviews" => ignore(store.empty_expired_reviews(NOW).await.unwrap()),
+        "empty_running_reviews" => ignore(store.empty_running_reviews().await.unwrap()),
+        "delete_expired_reviews" => ignore(store.delete_expired_reviews(NOW).await.unwrap()),
         "record_provider" => ignore(
             store
                 .record_provider(&random_hex(), "https://issuer.example", NOW)
@@ -2366,6 +2519,249 @@ async fn deleted_sessions_are_locked_before_their_content_sessions_go() {
         }
     })
     .await;
+}
+
+/// A dashboard code of `of`'s, for the races below.
+fn dashboard_code_of(of: &Session, hash: &str) -> openseat_store::model::DashboardCode {
+    openseat_store::model::DashboardCode {
+        id: AuthCodeId::new(),
+        created_at: NOW,
+        updated_at: NOW,
+        revision: 1,
+        code_hash: hash.to_owned(),
+        challenge_hash: "challenge".to_owned(),
+        session_id: of.id,
+        expires_at: NOW + 60_000,
+        used_at: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renewal_does_not_outlive_the_end_of_the_session_s_tokens() {
+    // DB-25 (2): making a token and ending the tokens take the session's
+    // row first, so a renewal either comes before the end (and its
+    // successor goes with the rest) or finds nothing to renew.
+    both_ways(|store, guarded| async move {
+        let u = user("u");
+        store.insert_user(&u).await.unwrap();
+        let s = session(&u, "s");
+        store.insert_session(&s).await.unwrap();
+        let mut first = token(&u, "dt-1");
+        first.form = TokenForm::Dashboard;
+        store
+            .issue_dashboard_token(&first, s.id, None, NOW)
+            .await
+            .unwrap();
+        if !guarded {
+            store.without_guard("end_dashboard_tokens");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        let mut next = token(&u, "dt-2");
+        next.form = TokenForm::Dashboard;
+        let (ended, renewed, waited) = race(
+            &store,
+            "end_dashboard_tokens",
+            Point::AfterGuard,
+            async move { a.end_dashboard_tokens(s.id).await },
+            async move {
+                b.issue_dashboard_token(&next, s.id, Some(first.id), NOW)
+                    .await
+            },
+        )
+        .await;
+        ended.unwrap();
+        renewed.unwrap();
+        let live = store.token_by_hash("dt-2").await.unwrap().is_some();
+        assert_eq!(waited, guarded);
+        if guarded {
+            assert!(!live, "the renewal came after the end and left a token");
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_end_of_the_tokens_sees_the_successor_of_a_renewal_that_began_before_it() {
+    // DB-25 (2): the renewal has replaced the old token (and holds its
+    // row) when the ending starts. Without the session's row taken first
+    // the ending waits for the old token's row, then goes on with the
+    // tokens it saw, and the successor, made meanwhile, stays. With it the
+    // ending comes after the renewal and ends the successor too.
+    both_ways(|store, guarded| async move {
+        let u = user("u");
+        store.insert_user(&u).await.unwrap();
+        let s = session(&u, "s");
+        store.insert_session(&s).await.unwrap();
+        let mut first = token(&u, "dt-1");
+        first.form = TokenForm::Dashboard;
+        store
+            .issue_dashboard_token(&first, s.id, None, NOW)
+            .await
+            .unwrap();
+        if !guarded {
+            store.without_guard("end_dashboard_tokens");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        let mut next = token(&u, "dt-2");
+        next.form = TokenForm::Dashboard;
+        let (renewed, ended, _) = race(
+            &store,
+            "issue_dashboard_token",
+            Point::AfterStatement(1),
+            async move {
+                a.issue_dashboard_token(&next, s.id, Some(first.id), NOW)
+                    .await
+            },
+            async move { b.end_dashboard_tokens(s.id).await },
+        )
+        .await;
+        renewed.unwrap();
+        ended.unwrap();
+        let live = store.token_by_hash("dt-2").await.unwrap().is_some();
+        assert_eq!(
+            live, !guarded,
+            "the successor of a renewal that began before the ending outlives it only without the lock"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_keeps_ten_unused_codes_under_many_callers_at_once() {
+    // DB-27 (4): making a code takes the session's row, so the limit of
+    // ten holds when many codes are made at once.
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    let u = user("u");
+    store.insert_user(&u).await.unwrap();
+    let s = session(&u, "s");
+    store.insert_session(&s).await.unwrap();
+    for round in 0..3 {
+        let mut tasks = Vec::new();
+        for n in 0..24 {
+            let (store, s) = (store.clone(), s.clone());
+            tasks.push(tokio::spawn(async move {
+                store
+                    .insert_dashboard_code(&dashboard_code_of(&s, &format!("dc-{round}-{n}")))
+                    .await
+                    .unwrap();
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let mut usable = 0;
+        for r in 0..=round {
+            for n in 0..24 {
+                if store
+                    .use_dashboard_code(&format!("dc-{r}-{n}"), NOW + 1)
+                    .await
+                    .unwrap()
+                    .is_some()
+                {
+                    usable += 1;
+                }
+            }
+        }
+        assert_eq!(usable, 10, "round {round}: ten codes, no more");
+    }
+}
+
+/// A review of `of`'s, for the races below.
+fn review_of(of: &Session, user: &User, id: &str) -> openseat_store::model::Review {
+    openseat_store::model::Review {
+        id: id.to_owned(),
+        created_at: NOW,
+        updated_at: NOW,
+        revision: 1,
+        session_id: of.id,
+        user_id: user.id,
+        space_id: openseat_types::id::SpaceId::new(),
+        space_name: "report".to_owned(),
+        space_revision: 1,
+        return_to: "/".to_owned(),
+        changes: "[]".to_owned(),
+        from_addr: "192.0.2.1".to_owned(),
+        expires_at: NOW + 300_000,
+        used_at: None,
+        outcome: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_review_is_used_once_and_five_wait_at_most_under_many_callers() {
+    // DB-26 (9) of the order: one statement decides each.
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    let u = user("u");
+    store.insert_user(&u).await.unwrap();
+    let s = session(&u, "s");
+    store.insert_session(&s).await.unwrap();
+    assert!(
+        store
+            .insert_review(&review_of(&s, &u, "rv-once"), 5, NOW)
+            .await
+            .unwrap()
+    );
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let store = store.clone();
+        let id = s.id;
+        tasks.push(tokio::spawn(async move {
+            store.use_review("rv-once", id, NOW + 1).await.unwrap()
+        }));
+    }
+    let mut won = 0;
+    for task in tasks {
+        if task.await.unwrap().is_some() {
+            won += 1;
+        }
+    }
+    assert_eq!(won, 1);
+    // Twenty callers ask to leave a review waiting: five get one.
+    let mut tasks = Vec::new();
+    for n in 0..20 {
+        let (store, row) = (store.clone(), review_of(&s, &u, &format!("rv-{n}")));
+        tasks.push(tokio::spawn(async move {
+            store.insert_review(&row, 5, NOW + 2).await.unwrap()
+        }));
+    }
+    let mut stored = 0;
+    for task in tasks {
+        if task.await.unwrap() {
+            stored += 1;
+        }
+    }
+    assert_eq!(stored, 5);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dashboard_code_is_used_by_one_caller() {
+    // DB-25 (2): of two callers with one code exactly one gets it.
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    let u = user("u");
+    store.insert_user(&u).await.unwrap();
+    let s = session(&u, "s");
+    store.insert_session(&s).await.unwrap();
+    store
+        .insert_dashboard_code(&dashboard_code_of(&s, "dc-race"))
+        .await
+        .unwrap();
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let store = store.clone();
+        tasks.push(tokio::spawn(async move {
+            store.use_dashboard_code("dc-race", NOW + 1).await.unwrap()
+        }));
+    }
+    let mut won = 0;
+    for task in tasks {
+        if task.await.unwrap().is_some() {
+            won += 1;
+        }
+    }
+    assert_eq!(won, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -87,6 +87,7 @@ fn change_from(row: &SqliteRow) -> StoreResult<Change> {
         state: word(row, "state", ChangeState::parse)?,
         error_code: parsed_opt(row, "error_code")?,
         finished_at: get(row, "finished_at")?,
+        note: get(row, "note")?,
     })
 }
 
@@ -497,8 +498,8 @@ impl DeploymentRepo for SqliteStore {
         let changed = execute(
             sqlx::query(
                 "INSERT INTO changes (id, created_at, updated_at, revision, space_id, user_id,
-                    kind, state, error_code, finished_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    kind, state, error_code, finished_at, note)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT (id) DO NOTHING",
             )
             .bind(change.id.to_string())
@@ -510,7 +511,8 @@ impl DeploymentRepo for SqliteStore {
             .bind(change.kind.as_str())
             .bind(change.state.as_str())
             .bind(change.error_code.map(|c| c.as_str()))
-            .bind(change.finished_at),
+            .bind(change.finished_at)
+            .bind(change.note.as_deref()),
             &self.writer,
         )
         .await?;
@@ -554,13 +556,14 @@ impl DeploymentRepo for SqliteStore {
         let changed = execute(
             sqlx::query(
                 "UPDATE changes SET updated_at = ?, revision = revision + 1, state = ?,
-                    error_code = ?, finished_at = ?
+                    error_code = ?, finished_at = ?, note = ?
                  WHERE id = ? AND revision = ? AND state = ?",
             )
             .bind(change.updated_at)
             .bind(change.state.as_str())
             .bind(change.error_code.map(|c| c.as_str()))
             .bind(change.finished_at)
+            .bind(change.note.as_deref())
             .bind(change.id.to_string())
             .bind(change.revision)
             .bind(expected.as_str()),

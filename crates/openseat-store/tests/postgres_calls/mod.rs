@@ -130,6 +130,21 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
                 .await
                 .unwrap(),
         ),
+        "change_secret_if" => ignore(
+            store
+                .change_secret_if(
+                    sp.id,
+                    &SecretChange::Set {
+                        name: "TOKEN".to_owned(),
+                        key_id: "k1".to_owned(),
+                        ciphertext: vec![1, 2, 3],
+                    },
+                    false,
+                    NOW,
+                )
+                .await
+                .unwrap(),
+        ),
         "change_secrets" => ignore(store.change_secrets(sp.id, &[], NOW).await.unwrap()),
         "insert_address" => ignore(
             store

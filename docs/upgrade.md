@@ -345,6 +345,14 @@ What happens, and what the test checks:
     `openseat db copy` leaves them out, and deleting a space removes its
     rows. The way back is the backup taken before the upgrade: a Hub of
     an earlier release refuses a schema with the twenty-third migration.
+
+    The dashboard's token (piece D3a2) adds a migration, `0026_dashboard_token.sql`, with the tables
+    `dashboard_codes` and `dashboard_tokens`. They hold the one-time codes of
+    the dashboard's exchange (a minute) and what binds each dashboard token to
+    its sign-in session. It changes no row. `openseat db copy` carries
+    them like sessions. The way back is the backup
+    taken before the upgrade: a Hub of an earlier release refuses the schema.
+
     The twenty-fifth migration, `0025_bound_count.sql` (stage 5), adds
     the column `count` to `bound_instances`: how many instances of the
     user's own the node runs. Every existing row gets 1. The way back is
@@ -706,6 +714,32 @@ Connect's tokens now asks for the password again, or a sign-in again at a
 provider that is set, in place of a sign-in at most 15 minutes old. A plain
 `openseat login` now asks for the password again, or a browser session at
 most five minutes old.
+
+### Reviews (dashboard D3a3)
+
+One migration (the twenty-seventh, `reviews`), applied by the Hub at start. A
+review row holds the changes the dashboard prepared, with a secret's value
+sealed under the Hub's key. Rows are removed an hour after they end. The
+migration is not reversible by the Hub itself; to go back, restore the
+backup taken before the upgrade. Nothing else changes for a Hub with the
+dashboard off.
+
+### Strong reviews (dashboard D3a4)
+
+One migration (the twenty-eighth, `review_proofs`), applied by the Hub at
+start. It holds the sign-ins again that a person made at a provider for one
+review, for five minutes; rows go with their review. It adds a table and
+changes none. Like the others it is not reversible by the Hub itself:
+restore the backup taken before the upgrade to go back.
+
+### The note of a change (DB-31)
+
+One migration (the twenty-ninth, `change_note`), applied by the Hub at
+start. It adds the nullable column `changes.note`, the words a change says
+besides its error (that the owner's approval was not recorded); no row is
+rewritten, and a member of the release before, which does not know the
+column, goes on beside it. Not reversible by the Hub itself: restore the
+backup taken before the upgrade to go back.
 
 ## Moving to PostgreSQL
 

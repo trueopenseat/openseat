@@ -157,6 +157,12 @@ pub async fn callback(
         Ok(CallbackOutcome::DeviceApproved(approved)) => {
             super::device::approved(&app, &ctx, &approved)
         }
+        // The sign-in again was for one review: back to its page, where the
+        // proof is read (D3a4).
+        Ok(CallbackOutcome::ReviewProved { review }) => redirect(
+            StatusCode::SEE_OTHER,
+            &crate::api::reviews::page_path(&review),
+        ),
         Err(error) => failed(&app, &ctx, &error, "/"),
     };
     // The flow is over, however it ended: its cookie works once.

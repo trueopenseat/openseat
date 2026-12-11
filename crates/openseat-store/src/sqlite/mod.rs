@@ -5,6 +5,7 @@ mod accounts;
 mod addresses;
 mod backends;
 pub mod copy;
+mod dashboard;
 mod deploys;
 mod environments;
 mod events;
@@ -21,6 +22,7 @@ mod placement;
 mod providers;
 mod rebuilds;
 mod remains;
+mod reviews;
 mod runs;
 mod safeguards;
 mod saml;
@@ -144,6 +146,19 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (
         25,
         include_str!("../../migrations/sqlite/0025_bound_count.sql"),
+    ),
+    (
+        26,
+        include_str!("../../migrations/sqlite/0026_dashboard_token.sql"),
+    ),
+    (27, include_str!("../../migrations/sqlite/0027_reviews.sql")),
+    (
+        28,
+        include_str!("../../migrations/sqlite/0028_review_proofs.sql"),
+    ),
+    (
+        29,
+        include_str!("../../migrations/sqlite/0029_change_note.sql"),
     ),
 ];
 
