@@ -593,7 +593,7 @@ pub struct Membership {
     name: String,
     platform: String,
     /// What this node records for the likeness of §6 (piece 5.2b3).
-    fingerprints: BTreeMap<String, String>,
+    fingerprints: Mutex<BTreeMap<String, String>>,
     node_timeout: Duration,
     wait: Duration,
     lock: RuntimeLock,
@@ -748,7 +748,7 @@ impl Membership {
             base: store.clone(),
             name: facts.name,
             platform: facts.platform,
-            fingerprints,
+            fingerprints: Mutex::new(fingerprints),
             node_timeout,
             wait,
             lock: facts.lock,
@@ -890,11 +890,84 @@ impl Membership {
                 reference.name
             );
         }
-        let found = crate::likeness::differences(&self.fingerprints, &reference.fingerprints);
+        let found =
+            crate::likeness::differences(&locked(&self.fingerprints), &reference.fingerprints);
         match crate::likeness::mismatch_text(&found, &reference.name) {
             Some(text) => Err(Refusal::new(ErrorCode::NodeMismatch, text)),
             None => Ok(()),
         }
+    }
+
+    /// A `content-types reload` (C158(1)): the definitions on disk now are
+    /// compared with those the other active members recorded, and a
+    /// difference refuses the reload, with `node.mismatch` naming the
+    /// item. Where the others have the same, or this node is alone, the
+    /// reload may go on and this node records what it now has. To change
+    /// the definitions of a cluster, the other nodes are stopped, the
+    /// files changed on every node, one node reloads, and the others
+    /// start again (each is compared when it joins). Nothing is compared
+    /// on SQLite.
+    pub async fn content_types_alike(&self, config: &HubConfig) -> Result<(), Refusal> {
+        if self.kind != DatabaseKind::Postgres {
+            return Ok(());
+        }
+        let own = {
+            let config = config.clone();
+            crate::shared::once(move || -> Result<Option<String>, String> {
+                let keys = openseat_secrets::Keys::load(&config.server.keys_dir)
+                    .map_err(|e| format!("the keys cannot be read: {e}"))?;
+                Ok(crate::likeness::content_types_fingerprint(&config, &keys))
+            })
+            .await
+            .map_err(|_| "the keys directory did not answer".to_owned())
+            .and_then(|found| found)
+        }
+        .map_err(|why| Refusal::new(ErrorCode::StorageDatabaseUnavailable, why))?;
+        let Some(own) = own else {
+            return Ok(());
+        };
+        let (id, _) = self.own_row().await?;
+        let rows = self.base.members().await.map_err(|e| {
+            Refusal::new(
+                ErrorCode::StorageDatabaseUnavailable,
+                format!("the members could not be read to compare the definitions: {e}"),
+            )
+        })?;
+        if let Some(reference) = reference_of(&rows, Some(&id))
+            && let Some(theirs) = reference.fingerprints.get(crate::likeness::CONTENT_TYPES)
+            && *theirs != own
+        {
+            return Err(Refusal::new(
+                ErrorCode::NodeMismatch,
+                format!(
+                    "the content type definitions here are not like the cluster's in `{}`: the \
+                     active node `{}`, which has been a member longest, has others. Definition \
+                     files must be identical on every node; change them on every node, with the \
+                     other nodes stopped, and reload on one",
+                    crate::likeness::CONTENT_TYPES,
+                    reference.name
+                ),
+            ));
+        }
+        // What this node has now is what it records.
+        let all = {
+            let mut mine = locked(&self.fingerprints);
+            if mine.get(crate::likeness::CONTENT_TYPES) == Some(&own) {
+                return Ok(());
+            }
+            mine.insert(crate::likeness::CONTENT_TYPES.to_owned(), own);
+            mine.clone()
+        };
+        let hold = self.hold.lock().await;
+        if let Some(hold) = hold.as_ref()
+            && let Err(e) = hold
+                .store()
+                .record_member_fingerprints(hold.id(), &all)
+                .await
+        {
+            tracing::warn!("the fingerprints of the definitions could not be recorded: {e}");
+        }
+        Ok(())
     }
 
     /// The checks of the shared directory before this member becomes
@@ -1406,12 +1479,13 @@ impl Membership {
             (steps.cancel)(&earlier);
         }
         // Step 2: a new member row, and a new handle.
+        let mine = locked(&self.fingerprints).clone();
         let joined = join_as(
             &self.base,
             Own {
                 name: &self.name,
                 platform: &self.platform,
-                fingerprints: &self.fingerprints,
+                fingerprints: &mine,
             },
             &self.mark,
             self.node_timeout,

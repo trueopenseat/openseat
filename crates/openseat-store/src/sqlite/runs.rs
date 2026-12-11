@@ -501,10 +501,16 @@ impl RunRepo for SqliteStore {
             .map_err(map_error)?
             .flatten()
         };
-        if let Some(holder) = holder
-            && holder != node.as_str()
+        if let Some(holder) = &holder
+            && holder.as_str() != node.as_str()
         {
-            return Ok(Taken::HeldBy(NodeId(holder)));
+            return Ok(Taken::HeldBy(NodeId(holder.clone())));
+        }
+        // A member that may hold no place (a draining one) takes no run
+        // of a one-node space that has no holder (C158(3)): the run
+        // waits for one that may.
+        if gate.one && holder.is_none() {
+            return Ok(Taken::NoRoom);
         }
         // A take whose answer was lost was made (C41, C129(3)).
         if let Some(stored) = fetch_opt(

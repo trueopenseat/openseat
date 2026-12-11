@@ -632,6 +632,11 @@ where
         )
         .await;
         boxed(
+            placement::the_confirmation_counts_a_draining_member_that_runs_a_user_s_own_instance,
+            &open().await,
+        )
+        .await;
+        boxed(
             placement::two_members_stamping_places_anew_stay_under_the_maximum,
             &open().await,
         )

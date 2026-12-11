@@ -67,13 +67,13 @@ pub fn fingerprints(
         json(&config.cluster.balancer_cookie),
     );
     // Whether a space is limited to one node is decided alike on every
-    // node (C157): the installation's default, and the `nodes` that the
-    // operator's content types give.
+    // node (C157): the installation's default, and the operator's content
+    // type definitions as a whole (C158(1)).
     put(
         "defaults.capacity.nodes",
         json(&config.defaults.capacity.nodes),
     );
-    put("content_types.nodes", content_type_nodes(config));
+    put(CONTENT_TYPES, content_type_files(config));
     // The kind of the shared file system, and for NFS its major version.
     let (kind, major) = match mount {
         Some(mount) => (mount_kind_text(mount.kind.clone()), mount.nfs_major),
@@ -116,53 +116,38 @@ pub fn fingerprints(
     found
 }
 
-/// What the operator's content type files say of `nodes`: for each file
-/// that sets it, the file's name and the values it sets. The definitions
-/// are not evaluated here (the Hub's own process is never the first to
-/// evaluate a text); a file is read for the places where `nodes` is
-/// assigned a text, and a file that does not mention it counts for
-/// nothing. A directory that cannot be read holds none.
-fn content_type_nodes(config: &HubConfig) -> String {
-    let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
+/// The name of the item for the operator's content type definitions.
+pub const CONTENT_TYPES: &str = "content_types.files";
+
+/// The operator's content type definitions as the likeness sees them
+/// (C158(1)): each file's name and a digest of its whole text, so that
+/// whatever a definition sets, by a text or by an expression, is the
+/// same on every node. The definitions are not evaluated here (the
+/// Hub's own process is never the first to evaluate a text). A file that
+/// cannot be read counts by its name alone; a directory that cannot be
+/// read holds none.
+fn content_type_files(config: &HubConfig) -> String {
+    use sha2::{Digest, Sha256};
+    let mut found: BTreeMap<String, String> = BTreeMap::new();
     if let Ok(files) = crate::content_dir::read(&config.content_types.dir) {
         for file in files {
-            if let Ok(text) = &file.text {
-                let values = nodes_assigned(text);
-                if !values.is_empty() {
-                    found.insert(file.file_name, values);
-                }
-            }
+            let digest = match &file.text {
+                Ok(text) => Sha256::digest(text.as_bytes())
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>(),
+                Err(_) => String::from("unreadable"),
+            };
+            found.insert(file.file_name, digest);
         }
     }
     json(&found)
 }
 
-/// The texts that `nodes = "..."` assigns in a definition, in order.
-fn nodes_assigned(text: &str) -> Vec<String> {
-    let mut values = Vec::new();
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or("");
-        let mut rest = line;
-        while let Some(at) = rest.find("nodes") {
-            let before = rest[..at].chars().next_back();
-            let after = &rest[at + "nodes".len()..];
-            rest = after;
-            if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
-                continue;
-            }
-            let Some(after) = after.trim_start().strip_prefix('=') else {
-                continue;
-            };
-            let after = after.trim_start();
-            let Some(quote) = after.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
-                continue;
-            };
-            if let Some(end) = after[1..].find(quote) {
-                values.push(after[1..1 + end].to_owned());
-            }
-        }
-    }
-    values
+/// The fingerprint of this node's content type definitions, for the
+/// comparison at a reload.
+pub fn content_types_fingerprint(config: &HubConfig, keys: &Keys) -> Option<String> {
+    keys.likeness_of(CONTENT_TYPES, &content_type_files(config))
 }
 
 /// The items in which `own` differs from `cluster`, enforced first, each
@@ -620,22 +605,6 @@ mod tests {
         assert_eq!(
             one, two,
             "the range is the backend's alone, and a process backend has none"
-        );
-    }
-
-    /// [C157] What a definition sets as `nodes` is read from its text;
-    /// a word that only ends in it, a comment and a value that is no text
-    /// are not.
-    #[test]
-    fn the_nodes_a_definition_sets_are_read_from_its_text() {
-        assert_eq!(
-            nodes_assigned("defaults = capacity(nodes = \"one\")\nx = other_nodes = \"any\""),
-            vec!["one".to_owned()]
-        );
-        assert!(nodes_assigned("# nodes = \"one\"\nnodes = 3\n").is_empty());
-        assert_eq!(
-            nodes_assigned("capacity(nodes='any', slots = 1)"),
-            vec!["any".to_owned()]
         );
     }
 }

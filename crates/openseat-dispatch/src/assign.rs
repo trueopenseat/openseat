@@ -97,6 +97,23 @@ impl SpaceCore {
         }
     }
 
+    /// A one-node space of a cluster has a start under way whose place
+    /// is not yet answered (C158(2)).
+    pub(crate) fn claim_unanswered(&self) -> bool {
+        use crate::place::Place;
+        self.ctx.placement.get().is_some()
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|s| s.settings.nodes == openseat_types::settings::Nodes::One)
+            && !self.page_demand.is_empty()
+            && !self.instances.values().any(|i| {
+                i.generation == self.generation
+                    && i.state == InstanceState::Starting
+                    && matches!(i.place, Place::Held(_))
+            })
+    }
+
     /// The refusal of a space that another node holds (C75, C98), while
     /// the last claim said so.
     pub(crate) fn held_refusal(&self, now: u64) -> Option<Refusal> {

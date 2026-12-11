@@ -220,12 +220,14 @@ async fn a_node_that_differs_in_what_must_be_equal_stays_joining_and_a_shown_dif
             .await
             .contains("`defaults.capacity.nodes`")
     );
-    // ... and so is the `nodes` of an operator's content type.
+    // ... and so are the operator's content type definitions as a whole
+    // (C158(1)): one that sets `nodes` by an expression is no less
+    // different than one that sets it by a text.
     let types = dir.path().join("types");
     std::fs::create_dir(&types).unwrap();
     std::fs::write(
         types.join("alone.star"),
-        "def plan(ctx):\n    return service_plan(defaults = capacity(nodes = \"one\"))\n",
+        "def plan(ctx):\n    return service_plan(defaults = capacity(nodes = pick()))\n",
     )
     .unwrap();
     let member = join(
@@ -240,7 +242,7 @@ async fn a_node_that_differs_in_what_must_be_equal_stays_joining_and_a_shown_dif
         "ubuntu 24.04 x86_64",
     )
     .await;
-    assert!(refusal_of(&member).await.contains("`content_types.nodes`"));
+    assert!(refusal_of(&member).await.contains("`content_types.files`"));
 
     // The data directory's path: another path is refused.
     let mut moved = first_config.clone();
@@ -270,4 +272,69 @@ async fn a_node_that_differs_in_what_must_be_equal_stays_joining_and_a_shown_dif
     )
     .await;
     shown.check_alike().await.unwrap();
+}
+
+/// [C158(1)] A `content-types reload` compares the definitions on disk with
+/// the cluster's: it is refused where another active member recorded
+/// others, and allowed where they are the same or none is another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_of_definitions_that_differ_from_the_cluster_s_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = StoreAt::new(&dir.path().join("hub.db")).await;
+    if matches!(at, StoreAt::Sqlite(_)) {
+        eprintln!("OPENSEAT_TEST_POSTGRES names no server: the likeness test did not run");
+        return;
+    }
+    let types = dir.path().join("types");
+    std::fs::create_dir(&types).unwrap();
+    std::fs::write(
+        types.join("alone.star"),
+        "def plan(ctx):\n    return None\n",
+    )
+    .unwrap();
+    let with_types = config(
+        dir.path(),
+        "keys",
+        &format!("[content_types]\ndir = \"{}\"\n", types.display()),
+    );
+    let first = join(
+        &at.open(0).await.unwrap(),
+        &with_types,
+        dir.path(),
+        "first",
+        "ubuntu 24.04 x86_64",
+    )
+    .await;
+    first.check_alike().await.unwrap();
+    first.activate().await.unwrap();
+    // Alone: whatever is on disk is the cluster's.
+    first.content_types_alike(&with_types).await.unwrap();
+
+    let second = join(
+        &at.open(0).await.unwrap(),
+        &with_types,
+        dir.path(),
+        "second",
+        "ubuntu 24.04 x86_64",
+    )
+    .await;
+    second.check_alike().await.unwrap();
+    second.activate().await.unwrap();
+    // Unchanged: alike.
+    second.content_types_alike(&with_types).await.unwrap();
+
+    // A file changed on this node only (or on every node, before any has
+    // reloaded): refused, naming the item, and the other node says the
+    // same.
+    std::fs::write(types.join("alone.star"), "def plan(ctx):\n    return 1\n").unwrap();
+    let refusal = second
+        .content_types_alike(&with_types)
+        .await
+        .expect_err("the reload was allowed");
+    assert_eq!(refusal.code, ErrorCode::NodeMismatch, "{refusal:?}");
+    assert!(
+        refusal.message.contains("`content_types.files`"),
+        "{refusal:?}"
+    );
+    assert!(first.content_types_alike(&with_types).await.is_err());
 }

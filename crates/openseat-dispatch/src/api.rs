@@ -25,6 +25,11 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
+/// How long a first page request waits for the claim's answer.
+const FIRST_PAGE_MS: u64 = 1_000;
+/// How often it looks.
+const FIRST_PAGE_STEP: Duration = Duration::from_millis(20);
+
 /// Makes the spec of one new instance of a space.
 ///
 /// The deployer knows everything about a version except what differs
@@ -790,6 +795,9 @@ impl Dispatcher {
         let attempt = shared.lock().acquire(&request, asked);
         shared.poke();
         let (mut rx, waiter, timeout) = match attempt {
+            crate::assign::Attempt::Done(Acquired::Wait(first)) => {
+                return self.hold_first_page(&shared, &request, first).await;
+            }
             crate::assign::Attempt::Done(answer) => {
                 if matches!(answer, Acquired::Granted(_)) {
                     self.record_wait(&shared, Duration::ZERO);
@@ -829,6 +837,32 @@ impl Dispatcher {
             Some(Err(refusal)) => Acquired::AtCapacity(refusal),
             None => Acquired::AtCapacity(shared.lock().capacity_refusal()),
         }
+    }
+
+    /// A page request that would get the starting page at a node that is
+    /// to ask for a place first (a one-node space, C158(2)) waits for the
+    /// claim's answer, at most `FIRST_PAGE_MS`: when another node holds
+    /// the space it is told so at once, and not on its next request. The
+    /// wait ends as soon as the place is held.
+    async fn hold_first_page(&self, shared: &Shared, request: &Request, first: Wait) -> Acquired {
+        let started = self.ctx.clock.now();
+        let mut answer = Acquired::Wait(first);
+        while shared.lock().claim_unanswered()
+            && self.ctx.clock.now().saturating_sub(started) < FIRST_PAGE_MS
+        {
+            self.ctx.clock.sleep(FIRST_PAGE_STEP).await;
+            let now = self.ctx.clock.now();
+            let again = shared.lock().acquire(request, now);
+            shared.poke();
+            match again {
+                crate::assign::Attempt::Done(Acquired::Wait(wait)) => {
+                    answer = Acquired::Wait(wait);
+                }
+                crate::assign::Attempt::Done(other) => return other,
+                crate::assign::Attempt::Queued { .. } => break,
+            }
+        }
+        answer
     }
 
     fn record_wait(&self, shared: &Shared, waited: Duration) {

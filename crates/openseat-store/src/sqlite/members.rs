@@ -125,12 +125,17 @@ const UNFINISHED_OF: &str = "SELECT 1 AS named
 const STATE_OF: &str = "SELECT state, seen_by FROM nodes WHERE id = ?1";
 
 /// A member that is active, or that drains and still runs instances
-/// (C157): the confirmation of a second node counts both.
+/// (C157, C158(4)): the confirmation of a second node counts both, and
+/// users' own instances are instances.
 const OTHER_ACTIVE: &str = "SELECT 1 AS active FROM nodes
     WHERE id <> ?1
       AND (state = 'active'
-           OR (state = 'draining' AND EXISTS (SELECT 1 FROM placement_entries e
-                                              WHERE e.owner_id = nodes.id AND e.count > 0)))
+           OR (state = 'draining'
+               AND (EXISTS (SELECT 1 FROM placement_entries e
+                            WHERE e.owner_kind = 'node' AND e.owner_id = nodes.id
+                              AND e.count > 0)
+                    OR EXISTS (SELECT 1 FROM bound_instances b
+                               WHERE b.node_id = nodes.id))))
     LIMIT 1";
 
 const CONFIRMED: &str = "SELECT confirmed_at FROM installation LIMIT 1";

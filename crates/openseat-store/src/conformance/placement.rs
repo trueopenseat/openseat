@@ -2189,3 +2189,34 @@ pub async fn the_confirmation_counts_a_draining_member_that_runs_instances<S: St
         "nothing runs on the draining member any more"
     );
 }
+
+/// [C158(4)] A draining member that runs only users' own instances still
+/// counts for the confirmation of a second node.
+pub async fn the_confirmation_counts_a_draining_member_that_runs_a_user_s_own_instance<S: Store>(
+    store: &S,
+) {
+    let alpha = first(store, "alpha").await;
+    let site = a_space(store, "site").await;
+    let version = VersionId::new();
+    let ada = UserId::new();
+    let own = PlaceClaim {
+        user: Some(ada),
+        ..asked(&alpha, site, version, 0, (4, 0), ClaimReason::Demand)
+    };
+    assert_eq!(store.claim_place(&own).await.unwrap(), Claimed::Yes);
+    assert!(store.drain_member(&alpha.id, None).await.unwrap());
+    let beta = joined(store, "beta").await;
+    assert_eq!(
+        store.activate_member(&beta.id).await.unwrap(),
+        MemberActivated::Unconfirmed,
+        "the draining member still runs a user's own instance"
+    );
+    store
+        .release_place(&alpha.id, site, version, 0, Some(ada))
+        .await
+        .unwrap();
+    assert_ne!(
+        store.activate_member(&beta.id).await.unwrap(),
+        MemberActivated::Unconfirmed
+    );
+}

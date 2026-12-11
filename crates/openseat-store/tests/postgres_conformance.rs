@@ -589,6 +589,8 @@ cases! {
         conformance::placement::a_claim_that_does_not_ask_for_one_node_keeps_the_holder_and_a_draining_member_is_not_named,
     placement_the_confirmation_counts_a_draining_member_that_runs_instances =>
         conformance::placement::the_confirmation_counts_a_draining_member_that_runs_instances,
+    placement_the_confirmation_counts_a_draining_member_that_runs_a_user_s_own_instance =>
+        conformance::placement::the_confirmation_counts_a_draining_member_that_runs_a_user_s_own_instance,
     placement_the_confirmation_is_recorded_once =>
         conformance::placement::the_confirmation_is_recorded_once,
     placement_another_member_s_claim_is_refused_with_the_holder =>

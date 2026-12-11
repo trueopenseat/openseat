@@ -97,6 +97,12 @@ pub async fn check(
 /// deployment.
 pub async fn reload(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
     caller.require_admin()?;
+    // In a cluster the definitions are alike on every node (C158(1)).
+    if let Some(member) = app.holding.member()
+        && let Err(refusal) = member.content_types_alike(&app.config).await
+    {
+        return Err(openseat_types::Error::new(refusal.code, refusal.message).into());
+    }
     let response = match content_dir::load(&app).await {
         Ok(response) => response,
         // The directory as a whole cannot be used: the definitions in
