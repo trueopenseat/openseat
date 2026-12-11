@@ -279,6 +279,7 @@ async fn space_fields(
         state_detail,
         backend: space.backend,
         container_uid: None,
+        note: None,
         nodes,
     })
 }
@@ -481,6 +482,16 @@ pub async fn list_for(
         if !access::may_open(Who::User(&subject), &access) {
             continue;
         }
+        // The dashboard's token of an administrator without a fresh sign-in
+        // sees the spaces it has access to by its own account, and the
+        // public ones, not the rest (DB-25 (3)).
+        if p.is_dashboard()
+            && access::may_administer(&subject)
+            && !p.has_fresh_dashboard_sign_in(app.now())
+            && !access::may_open(Who::User(&access::without_admin_role(&subject)), &access)
+        {
+            continue;
+        }
         // `role=collaborator`: only spaces the caller may deploy to.
         if query.role == Some(RoleFilter::Collaborator) && !access::may_deploy(&subject, &access) {
             continue;
@@ -623,6 +634,7 @@ pub async fn update(
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
     let mut space = granted.space;
+    let mut approval_note = None;
     if space.revision != revision {
         return Err(StoreError::Conflict.into());
     }
@@ -671,8 +683,9 @@ pub async fn update(
                 with.as_ref(),
             )
             .await?;
-        if let SettingsOutcome::Applied(stored) = &changed {
+        if let SettingsOutcome::Applied(stored, note) = &changed {
             space = (**stored).clone();
+            approval_note.clone_from(note);
         }
         app.space_changed(&space);
         outcome = Some(changed);
@@ -695,14 +708,13 @@ pub async fn update(
         Some(SettingsOutcome::Change(change)) => {
             Ok(accepted(&change_out(&app, change, &space.name)))
         }
-        _ => Ok(ok(&space_out(
-            &app,
-            space,
-            caller.user_id(),
-            caller.is_admin(),
-            true,
-        )
-        .await?)),
+        _ => {
+            let mut out = space_out(&app, space, caller.user_id(), caller.is_admin(), true).await?;
+            // Stored at once with a key another person set: the owner's
+            // approval was not recorded, and the answer says so (DB-31 (3)).
+            out.note = approval_note;
+            Ok(ok(&out))
+        }
     }
 }
 

@@ -889,6 +889,98 @@ Decisions DB-19 to DB-22. Not yet read by a second person.
     the dashboard off. Firefox and WebKit have not run the policy; that is
     owed before the dashboard's code is released (DB-21).
 
+## The dashboard's token (dashboard, piece D3a2, 2026-12-10)
+
+Decisions DB-17 to DB-24, design `dashboard.md` §4 and §8. Not yet read by a
+second person. The document that says what the token is and does:
+[dashboard-token.md](./dashboard-token.md).
+
+*   **What the token can reach.** One table, `api/dashboard_table.rs`, lists
+    every route of the API with a rule: open, read, administrator's read,
+    allowed (with the one scope it takes) or refused. `Caller` looks the
+    request up (method and the path template the router matched) before a
+    handler runs, and gives the request the scopes of its rule alone. A
+    route that is not in the table is refused, so a route added later and
+    forgotten is out of reach. A test reads the router's source and fails
+    for a mounted route with no row, and for a row with no route; further
+    tests fix the five actions the table allows and that nothing that is
+    not a `GET` is a read.
+*   **Defence in depth, apart from the table.** `Auth::make_token` refuses a
+    dashboard principal (`auth.review_required`), whatever route led there;
+    the password route refuses one; `insert_token_of` never makes the form;
+    the lookup for API extensions refuses its value with or without the
+    extension's mark; the principal has no `session`, `signed_in_at` or
+    `session_signed_in_at`, so every rule that asks for a sign-in in person
+    or a fresh proof fails for it.
+*   **The exchange.** The code is 43 characters of base64url from the
+    system's random source, stored as a hash, good for one minute and one
+    use; the use is one statement that decides who gets it. It is bound to
+    a digest of a secret that never left the dashboard's page; the secret is
+    checked in constant time against the stored hash of the digest. A
+    wrong secret uses the code up. The redirect goes to the configured
+    dashboard origin only: no parameter names a place. The code travels in
+    the fragment, with `no-referrer` and `no-store`. The page makes a row
+    on `GET`; a stranger can make rows (a minute each) but cannot read the
+    code, which goes to the dashboard's address; this is the same shape as
+    `/auth/authorize` (D3a1's review of `GET` pages).
+*   **The exchange on the origin rule.** The dashboard's call for a token
+    carries `Sec-Fetch-Site: same-site` and no cookie, which `origin::check`
+    would refuse; `POST /api/v1/auth/dashboard-token` is exempt, like the
+    SAML response address. It changes nothing without a code and its
+    secret, and takes no cookie into account. A test sends it from a
+    stranger's origin: the answer carries no permission for that origin, and
+    the code is used up.
+*   **Binding to the session.** Every use looks the binding up and the
+    session with it, so the end of a session ends its tokens at once,
+    without waiting for the cache: deleting a session (sign-out, "sign out
+    the others", the idle and total limits, a changed password, the
+    sweep) deletes its codes, its bindings and their tokens in the same
+    transaction on both databases. A disabled user, and one who must change
+    the password, stop at the next look-up of the user (the access cache's
+    delay, as for any token) and at once for a renewal. The token's life is
+    cut to its session's end. Renewal reads the session without touching
+    it.
+*   **A copy.** A replaced token stays in the database, marked, until it
+    expires, and is accepted for 30 seconds after its replacement (a second
+    tab, a call in flight). A second renewal of one token, within the 30
+    seconds or as the loser of a race, is use of a replaced token (DB-27
+    (3)); so is any use after the 30 seconds. It ends every dashboard token
+    of the session and records `dashboard.token_reused` (the user, the
+    address, a count; never a value). The sweep leaves a dashboard token's
+    row while its session lives (DB-27 (1)), and a stream opened with a
+    token already replaced ends with that token's 30 seconds and ends
+    nothing else (DB-27 (2)). Making a code takes the session's row too (DB-27
+    (4)), after the lock order of `delete_user`: a deadlock there is retried
+    (`40P01`). The replacement is one statement that decides, so two
+    renewals of one token make one successor. On PostgreSQL making a token
+    and ending the tokens take the session's row first (kind O), so a
+    renewal cannot leave a live successor of an ended session. A followed
+    stream keeps the token it was opened with while the session lives and
+    the user is enabled. `GET /auth/dashboard` makes a row (at most ten
+    unused codes a session, the oldest goes) and is no use of the session.
+    With the dashboard off nothing is made, renewed or accepted. The
+    exchange is exempt from the origin rule only without a cookie. The
+    password exchange does not take a dashboard token as its known browser.
+*   **Administrators.** The administrator's reads need `signed_in_at` of
+    the bound session within fifteen minutes: the password checked at
+    sign-in, or a provider asked again. A session from an ordinary
+    provider sign-in has none, so such an administrator reads nothing of
+    the server until the browser signs in afresh (Q50, `fresh_sign_in`).
+    The scope `admin` is given only for the request of such a read; the
+    table refuses every administrator's write.
+    An administrator who reaches a space only by the role, not as owner or by
+    a grant, needs the same fresh sign-in for its reads and its changes; the
+    list leaves such spaces out without it.
+*   **What is left.** The dashboard's pages, which hold the token in memory
+    (D3b); the review pages (D3a3). Firefox and WebKit have not run the exchange (DB-21).
+*   **Tests.** `tests/dashboard_token.rs` (the exchange through the pages
+    and the API, the table over every row, the never-list, administrators'
+    reads, the copy and its event, the end with the session by sign-out,
+    "sign out the others", a disabled user and a changed password), the
+    unit tests of `openseat-auth` (`dashboard_tests.rs`: the code, the
+    secret, a renewal that is no activity, the end with the session) and
+    the store's conformance for both databases (`dashboard_tokens`).
+
 ## The password and tokens pages (dashboard D2a, 2026-12-09)
 
 The piece was written and tested by its author. This section records what
@@ -1025,6 +1117,155 @@ session approved), and leaves every API and Connect token.
 *   The "someone else signed in" check is tested for `oidc` only.
 *   A provider that really honours `prompt=login`, `max_age=0` and
     `ForceAuthn` was not run; the tests use a stand-in provider.
+
+## Reviews (dashboard, piece D3a3, 2026-12-10)
+
+The dashboard's token cannot change a setting or a secret (the table of
+`dashboard_table.rs`). A review lets a person agree to such a change in a
+page the dashboard does not write; the Hub then makes it as the person.
+
+*   **Who prepares.** Only the dashboard's token, and only for a space
+    where the person has a role that may make the change; a person with no
+    role gets the refusal the ordinary route gives. The change is data
+    (names and values), and is checked as the ordinary route checks it
+    when it is prepared and again when it is made.
+*   **What has words.** Settings of the first strength (a fixed list in
+    `key_strength`) and secrets. A setting of the higher strengths, and
+    any other kind of change, gets `auth.review_required` and no review: a
+    test walks the table. A new setting is not on the list until someone
+    puts it there.
+*   **The page.** `GET /auth/review/<id>` shows the Hub's words, never a
+    string of the dashboard's (the space name and a secret's name are
+    checked, and odd characters are made visible). `POST` decides. Both read
+    the session cookie; the page is of the Hub's own host, with the Hub's
+    policy, no script, `no-store`. It is a changing page: it is in
+    `WEB_ROUTES` and `changing_pages`, so the origin and marking tests run
+    over it. `return_to` is a short path under the dashboard's origin, which
+    the Hub puts after the configured origin and nothing else.
+*   **The session.** A review belongs to the session of the token that
+    prepared it, and another session's cookie gets `not_found`. It is
+    deleted with the session in the same transaction (both databases).
+*   **One use.** The use is one statement that decides who gets the review
+    and marks it, so two presses make the changes once; the other gets
+    `review.used`.
+*   **A short life.** Five minutes to agree; the row is kept an hour more
+    and the sweep removes it. A press after the five minutes makes nothing.
+*   **What is stored is what is shown (DB-26 (1)).** A review stores only the
+    keys that change, with their new values: a key sent at its current
+    value (a strong one too, such as `launch.command`) is neither shown nor
+    stored, so it cannot put a value back over another person's change.
+*   **The revision (DB-26 (2)).** All the settings of a review are **one**
+    update, made on the revision the review noted; the update's own
+    transaction is the check, so a space that another person changed meanwhile
+    refuses the review (`review.object_changed`) and nothing of the settings
+    is made. Two changes of one setting or one secret in a review are
+    refused when it is prepared (DB-26 (4)).
+*   **Secrets (DB-26 (3)).** A review notes whether the space had each
+    secret it touches; at Confirm a difference refuses the whole review
+    before any change. The secrets are then made in order, each as an
+    ordinary change with its own event. `done` means the Hub holds the
+    change; an instance takes a secret as the deployer replaces it.
+*   **Part way (DB-26 (5)).** If a change is refused after others were made,
+    the review is `failed`, and the page and the answer say how many of how
+    many were made (`changes_made`, `changes_total`) and which.
+*   **Secrets sealed (DB-26 (6)).** A secret's value is sealed in the row with
+    the Hub's key at prepare time. The row's changes are emptied when the
+    review ends with whatever outcome, and when it runs out unused: a timer
+    at its end, every read of it after its time, and the sweep. A review
+    that was used and not finished is `running`, a state of its own.
+*   **Dashboard off (DB-26 (7)).** No review is shown, confirmed or read. The
+    page names the space by name, kind and id (DB-26 (8)). That a
+    double-click can move the window under the pointer is a standing risk
+    (DB-26 (9)).
+*   **Sealed values.** `Debug` of a change shows no value; no
+    event, log line or answer has it.
+*   **Strong secrets, the owner's approval, names and ids (DB-30).** Adding
+    or replacing a secret is a strong review (a secret reaches the instance
+    as an environment variable, as `launch.env` does); removing one is not.
+    The owner's approval is worked out when the review is prepared (a state
+    that is not the current one is refused), shown in words (the parts that
+    changed since the last approval, by whom, the version's number, the
+    names) and refused at the agreement if the state moved. Access rules and
+    integrations are noted by id and shown by name, kind and id; a name that
+    stands for another id at the agreement refuses the review. A proof by
+    password is recorded as `review.proved` as a proof at a provider is. An
+    account whose proof cannot be checked on the request's transport is
+    refused when the review is prepared. The typed name of the space is
+    compared as typed.
+*   **Settings are stored as keys everywhere (DB-29).** No path of the
+    deployer writes whole settings. The merged settings are checked against
+    the plan in the write and refused as a conflict when they are not valid;
+    a rollout that stored a key another person set meanwhile brings the
+    instances to the stored settings; the owner's approval is recorded only
+    for settings that hold what the change made and nothing more.
+*   **No sign-in.** A review reads the session and writes nothing to it, and
+    makes no token: no `signed_in_at` is set, so a change that needs a
+    fresh sign-in still needs one. A test shows it (DB-5).
+*   **At most five** reviews wait for a session, decided under an advisory
+    lock on PostgreSQL.
+*   **What is left.** The strong kind (D3a4), the words for other changes,
+    the dashboard's own pages (D3b). Firefox and WebKit have not run the
+    page. A review that is half made (one change failed) is not undone.
+*   **Tests.** `tests/reviews.rs`, the unit tests of `api/reviews.rs`, the
+    store's conformance (`crud::reviews`), `hub_marking`, `dashboard_serving`
+    and `dashboard_token`.
+
+## Reviews, the strong kind (dashboard, piece D3a4, 2026-12-10)
+
+Written by the author of the code, not reviewed: the reviewer of D3a4 reads
+this section against the code.
+
+*   **What has words (DB-26).** `key_strength` and the table test of
+    `api/reviews.rs`: every route of the dashboard's token that the table
+    refuses has a row (words and strength, or the reason it has none), and
+    every key of the settings is first-strength, strong, or refused by name.
+    A kind added to `ReviewChange` stops the test compiling.
+*   **The proof.** `Auth::prove_for_review` gives a `ReviewProof` and
+    nothing else gives one. `perform` takes `Option<&ReviewProof>` and makes
+    a strong review only with it; the handlers that ask for a sign-in in
+    person (`require_recent_sign_in`) are called with a copy of the
+    principal (`with_review_proof`) whose sign-in counts as now. The session
+    row and the tokens are never written (DB-5); a test reads the session
+    before and after, and asks for a change that needs a sign-in in person
+    with the person's own token afterwards.
+*   **Password.** Checked on the page with the same checks as the other
+    pages (rate limit, host password only over a safe transport). The proof
+    is checked before the review is used.
+*   **Provider.** The sign-in again reuses `Reauthentication`: its `device`
+    string is `review:<id>`, so a waiting SAML row needs no new column. At
+    the callback the Hub requires the same checks as the device approval
+    (the provider asks again, signed in just now, the same account, the same
+    person in the browser), and then writes one row of `review_proofs`
+    (migration 28: review, session, user, time) if the review is the
+    session's own, unused and unexpired. The page reads it within five
+    minutes. Rows go with the review, the session and the sweep.
+*   **The deliberate act.** The person types the space's name; compared
+    exactly with the review's. It stops a press the person did not mean; it
+    is not a defence against a person who is being deceived about the words,
+    which are the Hub's own.
+*   **The space as shown.** A strong review is made only if the space's
+    revision is the one noted; settings and access are made with `If-Match` on
+    it, and a review holds only one of the two.
+*   **Not tested here.** A provider that really asks again was not run (a
+    stand-in does); Firefox and WebKit have not run the page; an integration
+    attached through a review was tried by its words and its table row, not
+    against a running integration.
+### Fixes of the reading of order 038 (DB-28)
+
+*   **Settings by keys.** `SettingsPatch` (types) is the set of keys that
+    differ and their new values; the deployer's `Work::Settings` carries it,
+    and `store_patch` lays it on the space as read in the write's
+    transaction, repeating on a conflict. A test changes other keys during
+    the rollout of a launch setting on the path with an active version.
+*   **Secrets.** `change_secret_if` checks, after the space's row is locked,
+    that the secret is there or not as noted; a mismatch is `Conflict` and the
+    transaction (revisions included) is undone. Both databases; a conformance
+    test.
+*   **The timer.** `empty_when_over` empties the reviews that have run out at
+    that time, none other. `empty_running_reviews` at start empties a used,
+    unended review; a Hub that is making one holds its changes in memory.
+*   **Begun.** A change the deployer accepted (`202`) is `begun`, not made; the
+    review ends `begun` and the page says so.
 
 ## The helper's request `set_deadline` (stage 5, piece 5.2d2, 2026-12-10)
 

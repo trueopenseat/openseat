@@ -20,6 +20,7 @@ mod accounts;
 mod addresses;
 mod backends;
 pub mod copy;
+mod dashboard;
 mod deploys;
 mod environments;
 mod events;
@@ -39,6 +40,7 @@ mod providers;
 mod rebuilds;
 mod remains;
 mod report;
+mod reviews;
 mod runs;
 mod saml;
 mod schedules;
@@ -920,6 +922,11 @@ pub const UNIQUE_KEYS: &[(&str, UniqueMeans)] = &[
     ("container_uids_space_id_key", UniqueMeans::NameTaken),
     ("content_sessions_pkey", UniqueMeans::NameTaken),
     ("content_sessions_value_hash_key", UniqueMeans::NameTaken),
+    ("dashboard_codes_pkey", UniqueMeans::NameTaken),
+    ("dashboard_codes_code_hash_key", UniqueMeans::NameTaken),
+    ("dashboard_tokens_pkey", UniqueMeans::NameTaken),
+    ("reviews_pkey", UniqueMeans::NameTaken),
+    ("review_proofs_pkey", UniqueMeans::NameTaken),
     ("deployments_pkey", UniqueMeans::NameTaken),
     ("device_codes_pkey", UniqueMeans::NameTaken),
     ("device_codes_device_code_hash_key", UniqueMeans::NameTaken),

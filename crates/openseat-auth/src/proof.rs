@@ -13,9 +13,32 @@ use crate::{Auth, Principal};
 use openseat_store::model::{Millis, User};
 use openseat_store::repo::Store;
 use openseat_types::event::Event;
-use openseat_types::id::UserId;
+use openseat_types::id::{SessionId, UserId};
 use openseat_types::{Error, ErrorCode, Result};
 use std::net::IpAddr;
+
+/// The value that [`Auth::prove_for_review`] alone makes: the person has
+/// proved who they are for one review. It is spent by
+/// [`Principal::with_review_proof`] while that review is performed. It is
+/// not stored and changes no session or token (DB-5).
+#[derive(Debug)]
+pub struct ReviewProof(());
+
+impl Principal {
+    /// A copy of this principal for the one performance of a strong review:
+    /// its sign-in counts as recent for the handlers that ask for a recent
+    /// sign-in. Nothing is written: the session and the tokens keep their
+    /// own "signed in at" (DB-5).
+    pub fn with_review_proof(&self, _proof: &ReviewProof, now: Millis) -> Principal {
+        let mut copy = self.clone();
+        copy.signed_in_at = Some(now);
+        copy
+    }
+}
+
+/// What `device` of a [`crate::flow::Reauthentication`] begins with when
+/// the sign-in again is for a review, which follows it (D3a4).
+pub const REVIEW_PREFIX: &str = "review:";
 
 /// How old a proof may be: five minutes.
 pub const FRESH_PROOF: Millis = crate::device::FRESH_SIGN_IN;
@@ -41,6 +64,18 @@ pub enum FreshWay {
 #[derive(Debug)]
 pub struct FreshProof {
     user: UserId,
+}
+
+/// What an account that cannot prove a fresh sign-in on a page is told
+/// (W-9): the stronger changes are made with the command line.
+pub fn cannot_prove_words() -> Error {
+    Error::new(
+        ErrorCode::AuthRecentSigninRequired,
+        "This account cannot prove a fresh sign-in on a page, so a change of this kind \
+         cannot be made in the browser. Make it with the command line: `openseat login`, \
+         then the same command with `openseat` (for example `openseat access`, \
+         `openseat addresses` or `openseat integrations`).",
+    )
 }
 
 impl Principal {
@@ -80,6 +115,31 @@ impl Principal {
              password again, or use `openseat tokens create` after `openseat login`.",
         ))
     }
+}
+
+/// What a refusal to check a host password here says to the person who
+/// prepares a strong review (DB-30 (5)): the account cannot be proved on
+/// this connection. An error of the store or of the disk says nothing of
+/// that and keeps its own code (DB-31 (6)).
+fn host_proof_refused(e: Error) -> Error {
+    if matches!(
+        e.code,
+        ErrorCode::StorageDatabaseUnavailable
+            | ErrorCode::StorageDatabaseUnsupported
+            | ErrorCode::StorageDatabaseInUse
+            | ErrorCode::StorageNoSpace
+    ) {
+        return e;
+    }
+    Error::new(
+        ErrorCode::AuthRecentSigninRequired,
+        format!(
+            "This account proves who it is with its host password, which cannot be checked \
+             here: {} Make the change with the command line: `openseat login`, then the same \
+             command with `openseat`.",
+            e.message
+        ),
+    )
 }
 
 impl<S: Store + Clone + 'static> Auth<S> {
@@ -178,6 +238,198 @@ impl<S: Store + Clone + 'static> Auth<S> {
         self.make_token(actor, new).await
     }
 
+    /// Sends the person to sign in again at their provider, for the one
+    /// review `review_id` (D3a4). The answer is no sign-in of the session
+    /// (DB-5): it is recorded for the review alone, by
+    /// [`Auth::prove_review_after_reauthentication`].
+    pub async fn begin_review_reauthentication(
+        &self,
+        user: &User,
+        review_id: &str,
+        return_to: &str,
+        client_addr: IpAddr,
+    ) -> Result<crate::accounts::ProviderStart> {
+        self.begin_reauthentication(
+            user,
+            format!("{REVIEW_PREFIX}{review_id}"),
+            return_to,
+            client_addr,
+        )
+        .await
+    }
+
+    /// The end of that sign-in again: records the proof for the review, if
+    /// the provider says the person signed in just now, as the account that
+    /// asked, in the session that prepared the review. Gives the review's
+    /// id. Nothing about the session or a token changes.
+    pub(crate) async fn prove_review_after_reauthentication(
+        &self,
+        provider: &crate::provider::External,
+        identity: &crate::provider::ExternalIdentity,
+        reauth: &crate::flow::Reauthentication,
+        signed_in: Option<User>,
+        session: Option<SessionId>,
+    ) -> Result<String> {
+        let refused = |why: &str| Error::new(ErrorCode::AuthForbidden, why.to_owned());
+        let (user, _) = self
+            .checked_reauthentication(provider, identity, reauth, signed_in, "the review's page")
+            .await?;
+        let gone = || {
+            refused(
+                "This review was agreed to already, or has run out. Nothing was proved; \
+                 prepare the change again.",
+            )
+        };
+        let id = reauth
+            .device
+            .strip_prefix(REVIEW_PREFIX)
+            .ok_or_else(gone)?
+            .to_owned();
+        let row = self
+            .inner
+            .store
+            .review(&id)
+            .await
+            .map_err(crate::db)?
+            .ok_or_else(gone)?;
+        if row.user_id != user.id || session.is_some_and(|s| s != row.session_id) {
+            return Err(refused(
+                "This review was prepared in another session or by another account. \
+                 Nothing was proved.",
+            ));
+        }
+        if !self
+            .inner
+            .store
+            .prove_review(&id, row.session_id, user.id, self.now())
+            .await
+            .map_err(crate::db)?
+        {
+            return Err(gone());
+        }
+        let mut event = Event::new("review.proved", self.now()).actor(user.id, None);
+        event.detail = serde_json::json!({ "user": user.name, "review": id });
+        self.record(event);
+        Ok(id)
+    }
+
+    /// Whether `user` can give the proof of a strong review on a page at
+    /// all, from a request that came by `transport`: refused now, when the
+    /// review is prepared, and not at the button (W-9, DB-30 (5)). An
+    /// account that proves with its host password needs a host provider
+    /// that works and a connection that may carry a password.
+    pub async fn check_can_prove_for_review(
+        &self,
+        user: &User,
+        transport: Transport,
+    ) -> Result<()> {
+        match self.fresh_way(user).await? {
+            FreshWay::Cannot => Err(cannot_prove_words()),
+            FreshWay::HostPassword(_) => self
+                .check_host_proof_possible(user, transport)
+                .await
+                .map_err(host_proof_refused),
+            FreshWay::Password | FreshWay::Provider(_) => Ok(()),
+        }
+    }
+
+    /// Checks the proof of the person who agrees to a **strong** review
+    /// (D3a4), on the review's page: the password typed on the page, or the
+    /// sign-in again at the provider that was recorded for this review at
+    /// most five minutes ago. It never reads or writes the session's or a
+    /// token's "signed in at" (DB-5), and one proof is for one review: it
+    /// names the review's id, the session and the user.
+    pub async fn prove_for_review(
+        &self,
+        actor: &Principal,
+        review_id: &str,
+        password: Option<&str>,
+        client_addr: IpAddr,
+        transport: Transport,
+    ) -> Result<ReviewProof> {
+        let Some(session) = actor.session else {
+            return Err(Error::new(
+                ErrorCode::AuthForbidden,
+                "Only a person signed in with a browser proves who they are again here.",
+            ));
+        };
+        let password = password.filter(|p| !p.is_empty());
+        let again = |what: &str| {
+            Error::new(
+                ErrorCode::AuthInvalidCredentials,
+                format!("Type {what} again to go on."),
+            )
+        };
+        let mut by = "provider";
+        match self.fresh_way(&actor.user).await? {
+            FreshWay::Password => {
+                by = "password";
+                let password = password.ok_or_else(|| again("your password"))?;
+                let user = self
+                    .check_password(&actor.user.name, password, client_addr)
+                    .await?;
+                if user.id != actor.user.id {
+                    return Err(again("your password"));
+                }
+            }
+            FreshWay::HostPassword(_) => {
+                by = "host_password";
+                let password =
+                    password.ok_or_else(|| again("the password of your host account"))?;
+                self.check_host_password_again(
+                    &actor.user,
+                    password,
+                    client_addr,
+                    transport,
+                    Some(session),
+                )
+                .await?;
+            }
+            FreshWay::Provider(_) => {
+                let now = self.now();
+                let proved = self
+                    .inner
+                    .store
+                    .review_proof(review_id, session, actor.user.id)
+                    .await
+                    .map_err(crate::db)?;
+                if !proved.is_some_and(|at| at <= now + crate::MINUTE && now - at <= FRESH_PROOF) {
+                    return Err(Error::new(
+                        ErrorCode::AuthRecentSigninRequired,
+                        "Sign in again at your provider for this change, then press the \
+                         button within five minutes.",
+                    ));
+                }
+            }
+            FreshWay::Cannot => return Err(cannot_prove_words()),
+        }
+        // A proof at a provider is recorded where the provider's answer
+        // is taken; one by password is recorded here (DB-30 (4)).
+        if by != "provider" {
+            let mut event = Event::new("review.proved", self.now()).actor(actor.user.id, None);
+            event.detail =
+                serde_json::json!({ "user": actor.user.name, "review": review_id, "by": by });
+            self.record(event);
+        }
+        Ok(ReviewProof(()))
+    }
+
+    /// Whether the actor's user signed in again at the provider for this
+    /// review in the last five minutes, in this session.
+    pub async fn has_review_proof(&self, actor: &Principal, review_id: &str) -> bool {
+        let Some(session) = actor.session else {
+            return false;
+        };
+        let now = self.now();
+        matches!(
+            self.inner
+                .store
+                .review_proof(review_id, session, actor.user.id)
+                .await,
+            Ok(Some(at)) if at <= now + crate::MINUTE && now - at <= FRESH_PROOF
+        )
+    }
+
     /// Ends every session of the actor's user but the one the request came
     /// with. API tokens stay.
     pub async fn sign_out_other_sessions(&self, actor: &Principal) -> Result<()> {
@@ -223,5 +475,28 @@ impl<S: Store + Clone + 'static> Auth<S> {
             ));
         }
         self.create_connect_token(actor, new, |_, _| Ok(())).await
+    }
+}
+
+#[cfg(test)]
+mod host_proof_tests {
+    use super::*;
+    use openseat_store::repo::StoreError;
+
+    /// DB-31 (6): an error of the store is not reported as a missing
+    /// sign-in; a host that cannot check a password is.
+    #[test]
+    fn a_store_error_keeps_its_own_code_when_a_host_proof_is_checked() {
+        let down: Error = StoreError::Unavailable("down".into()).into();
+        assert_eq!(
+            host_proof_refused(down).code,
+            ErrorCode::StorageDatabaseUnavailable
+        );
+        let full: Error = StoreError::NoSpace.into();
+        assert_eq!(host_proof_refused(full).code, ErrorCode::StorageNoSpace);
+        let plain = Error::new(ErrorCode::RequestInvalid, "Host passwords need HTTPS.");
+        let refused = host_proof_refused(plain);
+        assert_eq!(refused.code, ErrorCode::AuthRecentSigninRequired);
+        assert!(refused.message.contains("Host passwords need HTTPS."));
     }
 }

@@ -151,6 +151,16 @@ fn a_hub_on_the_sqlite_database_of_the_release_before_serves_at_its_first_start(
                 .await
                 .unwrap();
             for undo in [
+                "ALTER TABLE changes DROP COLUMN note",
+                "DELETE FROM schema_migrations WHERE number = 29",
+                "DROP INDEX review_proofs_session_id",
+                "DROP TABLE review_proofs",
+                "DELETE FROM schema_migrations WHERE number = 28",
+                "DROP TABLE reviews",
+                "DELETE FROM schema_migrations WHERE number = 27",
+                "DROP TABLE dashboard_tokens",
+                "DROP TABLE dashboard_codes",
+                "DELETE FROM schema_migrations WHERE number = 26",
                 "DELETE FROM schema_migrations WHERE number = 25",
                 "DROP TABLE cache_claims",
                 "DROP TABLE old_trees",

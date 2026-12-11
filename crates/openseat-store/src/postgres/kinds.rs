@@ -6,8 +6,8 @@
 //! fails for a write method that this table leaves out.
 
 use super::{
-    accounts, backends, environments, events, hub_socket, images, integrations, leases, members,
-    providers, rebuilds, remains, runs, saml, schedules, sessions, spaces,
+    accounts, backends, dashboard, environments, events, hub_socket, images, integrations, leases,
+    members, providers, rebuilds, remains, reviews, runs, saml, schedules, sessions, spaces,
 };
 
 /// How a transaction keeps its decision at READ COMMITTED (§1, P8).
@@ -119,6 +119,40 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Guard::First(sessions::USE_AUTH_CODE),
     ),
     ("delete_expired_auth_codes", Kind::R, Guard::None),
+    // dashboard.rs. Making a code, making a token and ending the tokens lock
+    // the session's row first. The user's row is locked before the session's
+    // by `delete_user`, and a token's insert takes a share of the user's
+    // row after it: the two orders can meet, and the database ends one of
+    // them with 40P01, which `with_retry` runs again.
+    (
+        "insert_dashboard_code",
+        Kind::O,
+        Guard::First(sessions::LOCK_SESSION),
+    ),
+    (
+        "use_dashboard_code",
+        Kind::R,
+        Guard::First(dashboard::USE_DASHBOARD_CODE),
+    ),
+    (
+        "issue_dashboard_token",
+        Kind::O,
+        Guard::First(sessions::LOCK_SESSION),
+    ),
+    (
+        "end_dashboard_tokens",
+        Kind::O,
+        Guard::First(sessions::LOCK_SESSION),
+    ),
+    ("delete_expired_dashboard", Kind::R, Guard::None),
+    // reviews.rs
+    ("insert_review", Kind::R, Guard::None),
+    ("use_review", Kind::R, Guard::First(reviews::USE_REVIEW)),
+    ("finish_review", Kind::R, Guard::None),
+    ("prove_review", Kind::R, Guard::None),
+    ("empty_expired_reviews", Kind::R, Guard::None),
+    ("empty_running_reviews", Kind::R, Guard::None),
+    ("delete_expired_reviews", Kind::R, Guard::None),
     // providers.rs
     (
         "record_provider",
@@ -264,6 +298,11 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     // A change of secrets writes the space's number too: the space's row
     // is locked before the placement row (stage 5, piece 5.2c2).
     ("change_secret", Kind::S, Guard::First(spaces::LOCK_SPACE)),
+    (
+        "change_secret_if",
+        Kind::S,
+        Guard::First(spaces::LOCK_SPACE),
+    ),
     ("change_secrets", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     (
         "allocate_container_uid",

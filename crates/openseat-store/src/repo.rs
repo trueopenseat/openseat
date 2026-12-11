@@ -15,13 +15,14 @@
 use crate::model::EndedDeployment;
 use crate::model::{
     AccessRule, Address, AddressAdded, Approved, Attachment, AttemptPolicy, AuthCode, Bundle,
-    Change, ChangeState, Connection, ContentSession, Deployment, DeploymentSource, DeploymentState,
-    DeviceCode, DeviceCodeId, DevicePoll, DeviceStart, DeviceStartLimit, EndWrites, EndedRun,
-    Environment, EnvironmentState, Firing, ForeignBundle, Grant, Group, Identity, IdentityId,
-    Integration, Lease, LoginAttempt, LoginReservation, LoginReservations, MailCount, Millis,
-    OutboxRow, Output, Principal, ProviderRecord, Run, SamlCaps, SamlFinish, SamlRequest,
-    ScheduleRow, SealedTokens, Secret, SecretChange, Session, Source, Space, SpaceHub, SpaceMail,
-    StrayUnit, Token, User, Version,
+    Change, ChangeState, Connection, ContentSession, DashboardBinding, DashboardCode,
+    DashboardIssue, Deployment, DeploymentSource, DeploymentState, DeviceCode, DeviceCodeId,
+    DevicePoll, DeviceStart, DeviceStartLimit, EndWrites, EndedRun, Environment, EnvironmentState,
+    Firing, ForeignBundle, Grant, Group, Identity, IdentityId, Integration, Lease, LoginAttempt,
+    LoginReservation, LoginReservations, MailCount, Millis, OutboxRow, Output, Principal,
+    ProviderRecord, Review, Run, SamlCaps, SamlFinish, SamlRequest, ScheduleRow, SealedTokens,
+    Secret, SecretChange, Session, Source, Space, SpaceHub, SpaceMail, StrayUnit, Token, User,
+    Version,
 };
 use crate::model::{Activated, GoneVariant, PurgedVariant, Remain};
 use crate::model::{Admitted, Ended, RunGate, TakeGate, Taken};
@@ -503,7 +504,9 @@ pub trait TokenRepo: Send + Sync {
     /// is stored, in any state, or was: revoked, purged after its expiry,
     /// or deleted with its user.
     fn connect_key_known(&self, hash: &str) -> impl Future<Output = StoreResult<bool>> + Send;
-    /// Deletes tokens that expired at or before `now`. Returns how many.
+    /// Deletes tokens that expired at or before `now`, except those of the
+    /// dashboard, whose rows go with their session (DB-27 (1)): a followed
+    /// stream holds a token past its expiry. Returns how many.
     fn delete_expired_tokens(&self, now: Millis) -> impl Future<Output = StoreResult<u64>> + Send;
 
     fn login_attempt(
@@ -630,6 +633,121 @@ pub trait SessionRepo: Send + Sync {
     fn delete_expired_auth_codes(
         &self,
         now: Millis,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+}
+
+/// The most unused codes of the dashboard's exchange a session holds; a
+/// new one makes the oldest go (DB-25 (6)).
+pub const MAX_UNUSED_DASHBOARD_CODES: i64 = 10;
+
+/// The dashboard's token (design §4): the codes of its exchange and the
+/// binding of each token to a sign-in session. A token itself is a row of
+/// `tokens` of the form `dashboard`. Deleting a session deletes its codes,
+/// its bindings and their tokens (see [`SessionRepo::delete_session`]).
+pub trait DashboardRepo: Send + Sync {
+    fn insert_dashboard_code(
+        &self,
+        code: &DashboardCode,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Uses the code: marks it used at `now` if it exists, is unused and
+    /// has not expired, and returns it. Of several callers exactly one gets
+    /// the code.
+    fn use_dashboard_code(
+        &self,
+        code_hash: &str,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Option<DashboardCode>>> + Send;
+    /// Stores `token`, bound to `session`. With `replaces`, in one step
+    /// first marks that token replaced at `now`, only if it is bound to the
+    /// same session and not yet replaced; if it is not, stores nothing and
+    /// answers [`DashboardIssue::NotCurrent`].
+    fn issue_dashboard_token(
+        &self,
+        token: &Token,
+        session: SessionId,
+        replaces: Option<TokenId>,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<DashboardIssue>> + Send;
+    fn dashboard_binding(
+        &self,
+        token: TokenId,
+    ) -> impl Future<Output = StoreResult<Option<DashboardBinding>>> + Send;
+    /// Deletes every dashboard token of the session, replaced or not, with
+    /// its binding. Returns how many tokens.
+    fn end_dashboard_tokens(
+        &self,
+        session: SessionId,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+    /// Deletes codes that expired at or before `now`, and bindings whose
+    /// token is gone. Returns how many rows.
+    fn delete_expired_dashboard(
+        &self,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+}
+
+/// Reviews (design §5). Deleting a session deletes its reviews (see
+/// [`SessionRepo::delete_session`]).
+pub trait ReviewRepo: Send + Sync {
+    /// Stores the review, unless its session already has `max_waiting`
+    /// reviews that wait (unused and not expired at `now`). Returns whether
+    /// it was stored.
+    fn insert_review(
+        &self,
+        review: &Review,
+        max_waiting: i64,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    fn review(&self, id: &str) -> impl Future<Output = StoreResult<Option<Review>>> + Send;
+    /// Uses the review: marks it used at `now` if it exists, belongs to
+    /// `session`, is unused and has not expired, and returns it. Of several
+    /// callers exactly one gets it.
+    fn use_review(
+        &self,
+        id: &str,
+        session: SessionId,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Option<Review>>> + Send;
+    /// Records how a used review ended, and empties its changes: a secret's
+    /// sealed value does not stay in the row.
+    fn finish_review(
+        &self,
+        id: &str,
+        outcome: &str,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Records that the person proved who they are again for the review
+    /// `id` at `now`: only for a review that waits, of this session and this
+    /// user. Not a sign-in of the session (DB-5). Returns whether it was
+    /// recorded.
+    fn prove_review(
+        &self,
+        id: &str,
+        session: SessionId,
+        user: UserId,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// When the proof of the review `id` was made, if it was made for this
+    /// session and this user.
+    fn review_proof(
+        &self,
+        id: &str,
+        session: SessionId,
+        user: UserId,
+    ) -> impl Future<Output = StoreResult<Option<Millis>>> + Send;
+    /// Empties the changes of reviews that ran out unused at or before
+    /// `now`, so a sealed value does not outlive its review (DB-26 (6)).
+    /// Returns how many.
+    fn empty_expired_reviews(&self, now: Millis) -> impl Future<Output = StoreResult<u64>> + Send;
+    /// Empties the changes of reviews that were used and have no outcome:
+    /// a Hub that stopped meanwhile leaves a sealed value in such a row
+    /// (DB-28). A Hub that is making one holds its changes in memory, so
+    /// this takes nothing from it. Returns how many.
+    fn empty_running_reviews(&self) -> impl Future<Output = StoreResult<u64>> + Send;
+    /// Deletes reviews that expired at or before `before`. Returns how many.
+    fn delete_expired_reviews(
+        &self,
+        before: Millis,
     ) -> impl Future<Output = StoreResult<u64>> + Send;
 }
 
@@ -844,6 +962,17 @@ pub trait AccessRepo: Send + Sync {
         &self,
         space: SpaceId,
         change: &SecretChange,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<i64>> + Send;
+    /// [`AccessRepo::change_secret`] that also requires the secret to be
+    /// there (`present`) or not to be there, as the **same transaction**
+    /// finds it: [`StoreError::Conflict`] and nothing changed otherwise
+    /// (DB-28 (2)).
+    fn change_secret_if(
+        &self,
+        space: SpaceId,
+        change: &SecretChange,
+        present: bool,
         now: Millis,
     ) -> impl Future<Output = StoreResult<i64>> + Send;
     /// Applies several changes as one, as [`AccessRepo::change_secret`]
@@ -2866,6 +2995,8 @@ pub trait Store:
     + ProviderRepo
     + TokenRepo
     + SessionRepo
+    + DashboardRepo
+    + ReviewRepo
     + SpaceRepo
     + ForeignBundleRepo
     + AddressRepo
@@ -2896,6 +3027,8 @@ impl<T> Store for T where
         + ProviderRepo
         + TokenRepo
         + SessionRepo
+        + DashboardRepo
+        + ReviewRepo
         + SpaceRepo
         + ForeignBundleRepo
         + AddressRepo

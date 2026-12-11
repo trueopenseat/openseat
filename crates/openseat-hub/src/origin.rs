@@ -24,7 +24,8 @@
 //! not look at: no `GET` of the Hub's pages changes anything a user could
 //! have refused (`docs/security-review.md`).
 //!
-//! One address is exempt by design: `POST /auth/saml/<id>/acs`, where a
+//! Two addresses are exempt by design: `POST /api/v1/auth/dashboard-token`
+//! (see [`is_dashboard_exchange`]) and `POST /auth/saml/<id>/acs`, where a
 //! SAML provider's page posts its response from the provider's own origin
 //! (stage 3c, §1.5). What binds that post to a browser is the sign-in's
 //! own cookie and the signed response, not the origin.
@@ -55,12 +56,22 @@ pub fn is_saml_acs(path: &str) -> bool {
         .is_some_and(|id| !id.is_empty() && !id.contains('/'))
 }
 
+/// Whether `path` is the dashboard's exchange of a code for a token. It
+/// takes no cookie and gives nothing without the secret that never left the
+/// dashboard's page, and the browser of the dashboard sends it with
+/// `Sec-Fetch-Site: same-site`, which the rule would refuse.
+pub fn is_dashboard_exchange(path: &str) -> bool {
+    path == openseat_types::api::auth::DASHBOARD_TOKEN.path
+}
+
 /// Applies the rule to one request for the Hub host. `own` lists the
 /// origins that are the Hub's: the configured one, and the one this
 /// request was addressed to.
 ///
 /// * `GET`, `HEAD` and `OPTIONS` pass.
 /// * `POST` to a SAML assertion consumer address ([`is_saml_acs`]) passes.
+/// * `POST` to the dashboard's exchange ([`is_dashboard_exchange`]) passes
+///   when it carries no cookie (DB-25 (7)).
 /// * A bearer token without any cookie passes: that is a client of the
 ///   API, not a browser on someone's page.
 /// * A `Sec-Fetch-Site` header, if there is one, must say `same-origin`.
@@ -75,7 +86,11 @@ pub fn check(
     headers: &HeaderMap,
     own: &[String],
 ) -> Result<(), Error> {
-    if is_safe(method) || (*method == Method::POST && is_saml_acs(path)) {
+    if is_safe(method)
+        || (*method == Method::POST
+            && (is_saml_acs(path)
+                || (is_dashboard_exchange(path) && !headers.contains_key(header::COOKIE))))
+    {
         return Ok(());
     }
     let has_cookie = headers.contains_key(header::COOKIE);
@@ -359,5 +374,27 @@ mod tests {
             let err = check(&Method::POST, path, &provider, &own()).unwrap_err();
             assert_eq!(err.code, ErrorCode::AuthOriginRefused, "{path}");
         }
+    }
+
+    #[test]
+    fn only_the_exchange_of_the_dashboard_is_exempt() {
+        let exchange = "/api/v1/auth/dashboard-token";
+        assert!(is_dashboard_exchange(exchange));
+        assert!(!is_dashboard_exchange("/api/v1/auth/dashboard-token/renew"));
+        assert!(!is_dashboard_exchange("/api/v1/auth/token"));
+        let page = headers(&[
+            ("origin", "https://dashboard.example.com"),
+            ("sec-fetch-site", "same-site"),
+        ]);
+        assert!(check(&Method::POST, exchange, &page, &own()).is_ok());
+        assert!(
+            check(
+                &Method::POST,
+                "/api/v1/auth/dashboard-token/renew",
+                &page,
+                &own()
+            )
+            .is_err()
+        );
     }
 }

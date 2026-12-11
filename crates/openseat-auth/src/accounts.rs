@@ -100,6 +100,10 @@ pub enum CallbackOutcome {
     /// The person signed in again, and with that approved a device code
     /// that asked for the `admin` scope.
     DeviceApproved(Approved),
+    /// The person signed in again at the provider for one review (D3a4).
+    /// Nothing of the session or of any token changed (DB-5): the proof is
+    /// the review's. The browser goes back to the review's page.
+    ReviewProved { review: String },
 }
 
 /// The user name of an account created from a provider's value: lower
@@ -502,10 +506,21 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 })
             }
             Some(reauth) => {
-                let signed_in = match callback.session {
-                    Some(value) => self.live_session(value).await?.map(|(_, user)| user),
+                let live = match callback.session {
+                    Some(value) => self.live_session(value).await?,
                     None => None,
                 };
+                if reauth.device.starts_with(crate::proof::REVIEW_PREFIX) {
+                    let session = live.as_ref().map(|(session, _)| session.id);
+                    let signed_in = live.map(|(_, user)| user);
+                    return self
+                        .prove_review_after_reauthentication(
+                            provider, &identity, reauth, signed_in, session,
+                        )
+                        .await
+                        .map(|review| CallbackOutcome::ReviewProved { review });
+                }
+                let signed_in = live.map(|(_, user)| user);
                 self.approve_after_reauthentication(
                     provider,
                     &identity,

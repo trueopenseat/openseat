@@ -639,7 +639,8 @@ impl TokenRepo for SqliteStore {
 
     async fn delete_expired_tokens(&self, now: Millis) -> StoreResult<u64> {
         execute(
-            sqlx::query("DELETE FROM tokens WHERE expires_at <= ?").bind(now),
+            sqlx::query("DELETE FROM tokens WHERE expires_at <= ? AND form <> 'dashboard'")
+                .bind(now),
             &self.writer,
         )
         .await

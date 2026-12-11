@@ -28,7 +28,7 @@ fn role_in(role: SpaceRole) -> StoredRole {
     }
 }
 
-async fn access_out(
+pub(super) async fn access_out(
     app: &App,
     space: &model::Space,
     rules: Vec<model::AccessRule>,
@@ -80,8 +80,31 @@ pub async fn put(
     IfMatch(revision): IfMatch,
     Json(body): Json<PutAccess>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Deploy).await?;
-    check_visibility(&app, body.visibility)?;
+    put_noting(&app, &caller, &name, revision, body, &[]).await
+}
+
+fn principal_id(principal: &Principal) -> String {
+    match principal {
+        Principal::User(id) => id.to_string(),
+        Principal::Group(id) => id.to_string(),
+    }
+}
+
+/// [`put`] for a review: each name of a rule that the review noted by id is
+/// resolved once, and the id it resolves to is compared with the noted one
+/// and is the one written, so that the check and the write are one step
+/// (DB-31 (5)). A name that now stands for another id is refused with
+/// `review.object_changed` and nothing is written.
+pub async fn put_noting(
+    app: &Arc<App>,
+    caller: &Caller,
+    name: &str,
+    revision: i64,
+    body: PutAccess,
+    noted: &[super::reviews::Noted],
+) -> ApiResult<Response> {
+    let granted = space_for(app, &caller.p, name, Role::Owner, Needed::Deploy).await?;
+    check_visibility(app, body.visibility)?;
     // A space with one instance per user cannot be opened to visitors
     // who are not signed in.
     app.deployer
@@ -101,6 +124,17 @@ pub async fn put(
                 .await?
                 .map(|g| Principal::Group(g.id)),
         };
+        if let Some(n) = noted
+            .iter()
+            .find(|n| n.kind == rule.principal_kind && n.name == rule.principal)
+            && principal.as_ref().map(principal_id).as_deref() != Some(n.id.as_str())
+        {
+            return Err(openseat_types::error::Error::new(
+                openseat_types::error::ErrorCode::ReviewObjectChanged,
+                "a name of this review stands for another account than it did",
+            )
+            .into());
+        }
         let Some(principal) = principal else {
             return Err(invalid(format!(
                 "There is no {} `{}`; a rule names an existing user or group.",
@@ -126,5 +160,5 @@ pub async fn put(
         .await?;
     app.space_changed(&space);
     let stored = app.store.list_access_rules(space.id).await?;
-    Ok(ok(&access_out(&app, &space, stored).await?))
+    Ok(ok(&access_out(app, &space, stored).await?))
 }

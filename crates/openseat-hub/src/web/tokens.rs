@@ -73,6 +73,9 @@ fn listed(listed: Result<&[Token], &Error>, now: i64) -> String {
         let kind = match token.form {
             TokenForm::Hub => "The Hub's own",
             TokenForm::Connect => "For Posit Connect's clients",
+            // Not listed: the dashboard's token lives ten minutes and the
+            // list leaves it out (`Auth::list_tokens`).
+            TokenForm::Dashboard => "The dashboard's",
         };
         out.push_str(&format!(
             "<dl><dt>Label</dt><dd>{}</dd><dt>Kind</dt><dd>{kind}</dd>\
