@@ -125,6 +125,17 @@ fn admin(hub: &mut Hub) -> String {
     hub.token("admin")
 }
 
+/// The administrator's confirmation that a second node may join (C98).
+fn confirm_several_nodes(hub: &Hub, token: &str) {
+    let reply = hub.api(
+        "POST",
+        "/api/v1/admin/nodes/confirmation",
+        Some(token),
+        None,
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+}
+
 fn create_user(hub: &Hub, token: &str, name: &str) -> (Reply, Duration) {
     let started = Instant::now();
     let reply = hub.api(
@@ -326,6 +337,8 @@ fn a_second_hub_of_another_name_waits_then_refuses_and_a_clean_stop_lets_it_in_a
     first.start();
     let mut second = named(hub_on(&db, server.port, ""), "b");
     if cfg!(feature = "cluster-preview") {
+        let token = admin(&mut first);
+        confirm_several_nodes(&first, &token);
         let mut second = beside(second, &first);
         second.start();
         let live = live_members(&db);
@@ -729,6 +742,7 @@ fn three_nodes_on_one_database_are_all_active_and_each_lists_the_three() {
     let mut a = named(hub_on(&db, server.port, ""), "a");
     own_runtime_dir(&a);
     let token = admin(&mut a);
+    confirm_several_nodes(&a, &token);
     let mut b = beside(named(hub_on(&db, server.port, ""), "b"), &a);
     let mut c = beside(named(hub_on(&db, server.port, ""), "c"), &a);
     b.start();

@@ -1779,6 +1779,9 @@ const WRITE_METHODS: &[&str] = &[
     "make_place",
     "raise_wanted",
     "set_own_entries",
+    "hold_space",
+    "free_space",
+    "confirm_several_nodes",
 ];
 
 const POLICY: AttemptPolicy = AttemptPolicy {

@@ -2941,10 +2941,7 @@ impl<S: Store + 'static> Deployer<S> {
             if attempt > 0 {
                 // Another member may be writing the space's row: a
                 // moment, so that the tries are not all within it.
-                inner
-                    .clock
-                    .sleep(std::time::Duration::from_millis(50 * attempt as u64))
-                    .await;
+                tokio::time::sleep(std::time::Duration::from_millis(50 * attempt as u64)).await;
             }
             let mut space = self.space(space_id).await?;
             // An attempt before whose commit landed after it was read
