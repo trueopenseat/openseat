@@ -75,7 +75,10 @@ const BOUND_COUNTED: &str = "SELECT b.node_id FROM bound_instances b
 
 /// The members that are active, with what they publish: the claimant of a
 /// minimum is compared with those among them that have the spec (C160(2)).
-/// A draining member is not `active`.
+/// A draining member is not `active`. The published texts are read as
+/// text and parsed by `rules::has_spec`, not in SQL: a text that is not
+/// JSON must not fail a claim, and a claim reads them only when the spread
+/// may refuse it (`Facts::spread_matters`).
 const ACTIVE_PEERS: &str = "SELECT n.id AS node_id, b.published
     FROM nodes n LEFT JOIN node_beats b ON b.node_id = n.id
     WHERE n.state = 'active'

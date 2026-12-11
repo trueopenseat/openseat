@@ -179,6 +179,8 @@ pub async fn poll_once(dispatcher: &Dispatcher, store: &HubStore, respec: &Respe
             return;
         }
     };
+    let still_short: Vec<SpaceId> = below.iter().map(|space| space.space).collect();
+    dispatcher.minimum_met_except(&still_short);
     for space in below {
         match dispatcher.below_minimum(space.space, space.wanted, space.missing) {
             Noted::Waits => {}

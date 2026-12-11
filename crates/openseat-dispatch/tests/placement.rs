@@ -673,6 +673,69 @@ async fn a_node_that_holds_more_waits_thirty_seconds_for_the_others() {
     assert_eq!(minimum(&places).last(), Some(&Claimed::Yes));
 }
 
+/// [C160(2)] A space that is below its minimum again, a few seconds
+/// after the minimum was met, is spread anew: the node's count of how
+/// long it has been short is forgotten when its poll finds the minimum
+/// met, and does not run on from the earlier shortage.
+#[tokio::test]
+async fn a_minimum_met_and_lost_again_is_spread_anew() {
+    let places = Places::default();
+    let app = service(4).tune(|s| s.capacity.min_instances = Some(3));
+    let hub = Hub::new();
+    let node = hub.join(&places, None);
+    let second = places.node(std::sync::Arc::new(|| 0));
+    let third = places.node(std::sync::Arc::new(|| 0));
+    wanted(&hub, &app, "h1").await;
+    let poll = |missing: u32| {
+        assert_eq!(hub.d.below_minimum(app.space, 0, missing), Noted::Waits);
+    };
+    // The first poll takes a place; the next five are refused, as the
+    // others hold none.
+    poll(3);
+    hub.advance(Duration::from_millis(1200)).await;
+    hub.run(Duration::from_millis(3800)).await;
+    assert_eq!(places.of(&node.id, app.space), 1);
+    for _ in 0..5 {
+        poll(2);
+        hub.advance(Duration::from_millis(1200)).await;
+        hub.run(Duration::from_millis(3800)).await;
+    }
+    assert_eq!(places.of(&node.id, app.space), 1);
+    // The others take theirs: the minimum is met, and the next poll of
+    // this node does not find the space short.
+    for other in [&second, &third] {
+        let answer = other
+            .claim_after(
+                app.space,
+                app.version,
+                0,
+                limits(4, 3),
+                ClaimReason::Minimum,
+                None,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer, Claimed::Yes);
+    }
+    hub.d.minimum_met_except(&[]);
+    hub.run(secs(3)).await;
+    // One of them is lost, a few seconds later: the node holds more than
+    // the member that lost its place, and waits again.
+    places.clean(&second.id);
+    poll(1);
+    hub.advance(Duration::from_millis(1200)).await;
+    assert_eq!(places.of(&node.id, app.space), 1);
+    assert_eq!(
+        claims(&places)
+            .into_iter()
+            .filter(|(reason, _)| *reason == ClaimReason::Minimum)
+            .last()
+            .map(|(_, answer)| answer),
+        Some(Claimed::Full)
+    );
+}
+
 /// The comparison subtracts what the node holds and does not run, and
 /// adds nothing.
 #[tokio::test]

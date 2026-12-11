@@ -572,6 +572,18 @@ impl Dispatcher {
         self.short_of(space, wanted, ClaimReason::Minimum)
     }
 
+    /// Told by the Hub's poll which spaces it found below their minimum
+    /// this time: the node's count of how long each other space has been
+    /// short is forgotten, so that a space that falls short again starts
+    /// it anew (C160(2)).
+    pub fn minimum_met_except(&self, still_short: &[SpaceId]) {
+        for shared in self.all_spaces() {
+            if !still_short.contains(&shared.id) {
+                shared.lock().short_seen = None;
+            }
+        }
+    }
+
     /// Told by the Hub's poll that the free slots the nodes of the
     /// cluster publish for `space`, counted for the number `wanted`,
     /// sum to less than its `spare_slots` setting (stage 5, piece

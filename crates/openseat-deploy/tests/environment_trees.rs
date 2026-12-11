@@ -1503,7 +1503,10 @@ impl openseat_types::ports::Placement for StorePort {
 /// a node that has no spec of the space, or one built from another number,
 /// gets the spec again from the deployer.
 async fn poll(hub: &Hub) {
-    for below in hub.store.below_minimum().await.unwrap() {
+    let all = hub.store.below_minimum().await.unwrap();
+    let still_short: Vec<_> = all.iter().map(|below| below.space).collect();
+    hub.dispatcher.minimum_met_except(&still_short);
+    for below in all {
         match hub
             .dispatcher
             .below_minimum(below.space, below.wanted, below.missing)

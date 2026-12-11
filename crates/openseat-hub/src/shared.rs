@@ -314,8 +314,10 @@ impl Published {
     }
 
     /// The published value as it is stored with a heartbeat: at most
-    /// 256 KB. A node with more to say leaves its spaces out; what it can
-    /// start and what it cannot start stay.
+    /// 256 KB. A node with more to say leaves its `specs` out first, which
+    /// only spreads a minimum less well, and its spaces next if the value
+    /// is still too large; what it can start and what it cannot start
+    /// stay.
     pub fn text(&self) -> String {
         let write = |published: &Published| {
             serde_json::to_string(published).unwrap_or_else(|_| "{}".to_owned())
@@ -323,6 +325,13 @@ impl Published {
         let text = write(self);
         if text.len() <= PUBLISHED_MAX_BYTES {
             return text;
+        }
+        let without_specs = write(&Published {
+            specs: Vec::new(),
+            ..self.clone()
+        });
+        if without_specs.len() <= PUBLISHED_MAX_BYTES {
+            return without_specs;
         }
         write(&Published {
             spaces: Vec::new(),
@@ -1993,6 +2002,30 @@ mod tests {
         assert_eq!(Published::read(Some(&text)), published);
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["specs"], serde_json::json!([space.to_string()]));
+    }
+
+    /// [C160(2)] A value over the cap because of `specs` loses `specs`
+    /// and keeps the spaces, which `spare_once` and `admin nodes` read.
+    #[test]
+    fn a_published_value_over_the_cap_because_of_specs_keeps_its_spaces() {
+        let space = SpaceId::new();
+        let published = Published {
+            spaces: vec![SpacePublished {
+                space,
+                versions: vec![(VersionId::new(), 1)],
+                free_slots: 2,
+            }],
+            specs: (0..15_000).map(|_| SpaceId::new()).collect(),
+            can_start: true,
+            ..Published::default()
+        };
+        assert!(serde_json::to_string(&published).unwrap().len() > PUBLISHED_MAX_BYTES);
+        let text = published.text();
+        assert!(text.len() <= PUBLISHED_MAX_BYTES, "{} bytes", text.len());
+        let read = Published::read(Some(&text));
+        assert!(read.specs.is_empty());
+        assert_eq!(read.spaces, published.spaces);
+        assert!(read.can_start);
     }
 
     #[test]
