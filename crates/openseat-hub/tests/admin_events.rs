@@ -185,3 +185,78 @@ fn only_an_administrator_with_the_admin_scope_reads_it() {
     let reply = hub.api("GET", "/api/v1/events", None, None);
     assert_eq!(reply.status, 401, "{}", reply.text());
 }
+
+#[test]
+fn an_administrator_s_token_without_the_admin_scope_does_not_read_it() {
+    let hub = PlainHub::start("");
+    let made = hub.api(
+        "POST",
+        "/api/v1/tokens",
+        Some(&hub.admin),
+        Some(r#"{"label":"r","scopes":["read"]}"#),
+    );
+    assert_eq!(made.status, 201, "{}", made.text());
+    let read_only = made.json()["value"].as_str().unwrap().to_owned();
+    let reply = hub.api("GET", "/api/v1/events", Some(&read_only), None);
+    assert_eq!(reply.status, 403, "{}", reply.text());
+    assert_eq!(reply.json()["code"], "auth.forbidden");
+    // The same person's token with every scope reads it.
+    assert_eq!(
+        hub.api("GET", "/api/v1/events", Some(&hub.admin), None)
+            .status,
+        200
+    );
+}
+
+#[test]
+fn no_client_address_is_shown_and_an_event_of_a_deleted_space_says_so() {
+    let hub = PlainHub::start("");
+    let id = hub.add_space(
+        "report",
+        "admin",
+        Visibility::Private,
+        None,
+        "static",
+        plain_hub::T0 + 1,
+    );
+    let gone = SpaceId::new();
+    let mut own = made("t.hub", 1_000, None);
+    own.detail = serde_json::json!({
+        "label": "laptop", "from": "203.0.113.9",
+        "nested": { "peer": "198.51.100.7:4433", "list": ["192.0.2.1", "kept"] },
+        "state": "open",
+    });
+    let mut stated = made("t.state", 2_000, Some(id));
+    stated.detail = serde_json::json!({ "from": "open", "to": "stopped" });
+    put(&hub, &[own, stated, made("t.gone", 3_000, Some(gone))]);
+    let body = hub
+        .api("GET", "/api/v1/events", Some(&hub.admin), None)
+        .json();
+    let text = body.to_string();
+    for address in ["203.0.113.9", "198.51.100.7", "192.0.2.1"] {
+        assert!(!text.contains(address), "{address} shown: {text}");
+    }
+    let find = |kind: &str| {
+        body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == kind)
+            .unwrap_or_else(|| panic!("{kind} in {text}"))
+            .clone()
+    };
+    let own = find("t.hub");
+    assert_eq!(own["detail"]["label"], "laptop");
+    assert_eq!(own["detail"]["state"], "open");
+    assert_eq!(own["detail"]["nested"]["list"], serde_json::json!(["kept"]));
+    assert_eq!(own["space_gone"], false);
+    // A word that is not an address stays, whatever its name.
+    let stated = find("t.state");
+    assert_eq!(stated["detail"]["from"], "open");
+    assert_eq!(stated["space"], "report");
+    assert_eq!(stated["space_gone"], false);
+    // A deleted space is told apart from the Hub's own events.
+    let gone = find("t.gone");
+    assert!(gone["space"].is_null());
+    assert_eq!(gone["space_gone"], true);
+}

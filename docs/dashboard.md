@@ -151,25 +151,38 @@ made with `openseat admin users`.
 ## The server's parts
 
 Beside **Users** and **Groups**, an administrator's **Administration** has
-these screens. Their reads need the same fresh sign-in.
+these screens. The reads of **Backends**, **Nodes**, **Images**, **Events** and
+**Status** need the same fresh sign-in as the users do (an administrator's
+reads). **Integrations** and **Content types** (and the interpreters on it) are
+plain reads of the Hub and need none; their changes are reviews all the same.
 
-*   **Integrations.** The list (name, template, kind, scopes, state). **Register**
+*   **Integrations.** The list (name, display name, template, kind, client id, scopes, redirect address). **Register**
     takes a template (GitHub, GitLab or a generic OAuth 2 provider, one form
     each), a name, a display name, the client id and the client secret, and for
     OAuth 2 the endpoints; **Change** takes a display name, scopes or a new
     secret; **Delete** says what goes with it. Each makes a strong review. The
     secret is typed on the dashboard once, sealed in the review, and shown
-    nowhere: not in the words, not on the Hub's page, not in a list. The
+    nowhere: not in the words, not on the Hub's page, not in a list. **Delete**
+    names the spaces whose attachment, grants or Git source go with it; if that
+    set has changed when the review is agreed to, the Hub refuses
+    (`review.object_changed`). The
     number of connections is not on the list, because the dashboard's token
     reads integrations as an ordinary read.
 *   **Backends.** The list, and **Stop**, **Open** or **Close** for each, as a
     strong review that says what the backend holds (spaces, instances). The
     default backend cannot be closed: the Hub refuses it when the review is
-    prepared.
+    prepared. Stopping a backend that is stopped already is allowed: it stops
+    again what a stop that failed in part left running. If a step after the state
+    was written fails, the review page says the state was written and the stop
+    is incomplete, and what to do (prepare a stop again, or `openseat admin
+    backends`).
 *   **Nodes, Images, Content types, Status.** Read-only. Nodes are not changed
     from the dashboard because the Hub has no route that confirms one.
 *   **Events.** The Hub's event log, oldest first, over a window (the last 24
-    hours by default) with a search over what is loaded, and **Load more**.
+    hours by default) with a search over what is loaded, and **Load more**. A
+    client address is never shown in an event's detail, and an event of a space
+    that has been deleted says "A space since deleted" (`space_gone`) where the
+    Hub's own events show no space.
 
 **Not here.** Caches have no API and are left out. Rebuilding images and
 reloading, detecting and checking a content type stay with the command line

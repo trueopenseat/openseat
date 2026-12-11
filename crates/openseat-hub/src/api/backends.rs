@@ -29,7 +29,7 @@ pub async fn set_state(
     Json(body): Json<SetBackendState>,
 ) -> ApiResult<Response> {
     caller.require_admin()?;
-    let info = apply_state(&app, &name, body.state, caller.user_id()).await?;
+    let info = apply_state(&app, &name, body.state, caller.user_id(), None).await?;
     Ok(ok(&info))
 }
 
@@ -40,15 +40,23 @@ pub(super) async fn apply_state(
     name: &str,
     state: BackendState,
     by: openseat_types::id::UserId,
+    expect: Option<(i64, BackendState)>,
 ) -> Result<BackendInfo, ApiError> {
-    app.deployer.set_backend_state(name, state, by).await?;
+    let made = app
+        .deployer
+        .set_backend_state_expecting(name, state, by, expect)
+        .await;
     // A space's pages answer from its backend's state: forget what is
-    // cached about every space on it.
-    for space in app.store.spaces_on(name).await? {
-        app.resolver.invalidate_space(space);
-        app.auth.cache().invalidate(space);
+    // cached about every space on it, also when a step of the change failed
+    // after the state was written.
+    if let Ok(spaces) = app.store.spaces_on(name).await {
+        for space in spaces {
+            app.resolver.invalidate_space(space);
+            app.auth.cache().invalidate(space);
+        }
     }
     app.resolver.invalidate_all();
+    made?;
     Ok(backend_infos(app)
         .await?
         .into_iter()

@@ -301,6 +301,19 @@ impl<S: Store + 'static> Deployer<S> {
         to: BackendState,
         by: UserId,
     ) -> Result<BackendRow> {
+        self.set_backend_state_expecting(name, to, by, None).await
+    }
+
+    /// [`Self::set_backend_state`], refused with `review.object_changed`
+    /// when the row, read under the backend's lock, is not the revision and
+    /// state `expect` names (a review's).
+    pub async fn set_backend_state_expecting(
+        &self,
+        name: &str,
+        to: BackendState,
+        by: UserId,
+        expect: Option<(i64, BackendState)>,
+    ) -> Result<BackendRow> {
         let inner = &self.inner;
         self.check_backend_state(name, to)?;
         let not_found = || {
@@ -331,6 +344,17 @@ impl<S: Store + 'static> Deployer<S> {
         else {
             return Err(not_found());
         };
+        if let Some((revision, state)) = expect
+            && (before.revision != revision || before.state != state)
+        {
+            return Err(Error::new(
+                ErrorCode::ReviewObjectChanged,
+                format!(
+                    "The backend `{name}` changed after this review was prepared, so the review \
+                     makes nothing of what it shows. Prepare the change again."
+                ),
+            ));
+        }
         let now = self.now();
         let stored = inner
             .backends

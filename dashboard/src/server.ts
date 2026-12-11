@@ -103,7 +103,7 @@ function integrationActions(i: IntegrationRow, at: string, message: HTMLElement)
         update.display_name = valueOf(display);
       }
       const wanted = scopesOf(scopes);
-      if (wanted.join(" ") !== i.scopes.join(" ")) {
+      if (wanted.slice().sort().join(" ") !== i.scopes.slice().sort().join(" ")) {
         update.scopes = wanted;
       }
       const given = (secret as HTMLInputElement).value;
@@ -538,6 +538,7 @@ interface HubEventData {
   reason?: string | null;
   actor?: string | null;
   space?: string | null;
+  space_gone?: boolean;
   detail: unknown;
 }
 
@@ -632,7 +633,7 @@ function eventsTable(rows: HubEventData[]): HTMLElement {
     rows.map((e) => [
       when(e.at),
       bdi(e.kind),
-      e.space === null || e.space === undefined ? "" : bdi(e.space),
+      e.space === null || e.space === undefined ? (e.space_gone === true ? "A space since deleted" : "") : bdi(e.space),
       e.actor === null || e.actor === undefined ? "The Hub" : bdi(e.actor),
       e.reason === null || e.reason === undefined ? "" : bdi(e.reason),
       e.detail === null || e.detail === undefined ? "" : h("code", null, visible(cut(JSON.stringify(e.detail), 300))),

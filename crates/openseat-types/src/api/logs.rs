@@ -160,6 +160,10 @@ pub struct HubEvent {
     pub reason: Option<ErrorCode>,
     pub actor: Option<String>,
     pub space: Option<String>,
+    /// The event concerns a space that has been deleted since: `space` is
+    /// then empty, as for an event of the Hub's own, and this says which.
+    #[serde(default)]
+    pub space_gone: bool,
     pub detail: serde_json::Value,
 }
 

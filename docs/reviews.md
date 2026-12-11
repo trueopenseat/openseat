@@ -135,7 +135,12 @@ when the review ends; the words never include it. At the agreement the Hub
 refuses `review.object_changed` for an integration that was deleted, made
 again or changed (another id or revision) and for a backend whose revision or
 state is no longer the one noted. A stop that half-fails after the state is
-written is reported as a failed review, as the route does.
+written is reported as a failed review that says the state was written and the
+stop is incomplete; a stop of a backend that is stopped already may be reviewed
+again (as the route allows), and the caches of its spaces are forgotten also
+when a step failed. The backend's revision and state are checked under its own
+lock. A delete of an integration names the spaces that have it attached or a
+Git source through it, and is refused when that set has changed.
 
 ### Reviews of accounts and groups
 

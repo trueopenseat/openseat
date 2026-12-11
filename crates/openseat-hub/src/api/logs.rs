@@ -224,8 +224,36 @@ impl EventView {
             kind: event.kind,
             reason: event.reason,
             actor,
-            detail: event.detail,
+            detail: without_addresses(event.detail),
         }
+    }
+}
+
+/// A detail with every member whose value is a client address (an IP
+/// address, with or without a port) taken out: the address a request came
+/// from stays in the database, whatever name a kind of event gave it.
+fn without_addresses(detail: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    let is_address = |v: &Value| {
+        v.as_str().is_some_and(|s| {
+            s.parse::<std::net::IpAddr>().is_ok() || s.parse::<std::net::SocketAddr>().is_ok()
+        })
+    };
+    match detail {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .filter(|(_, v)| !is_address(v))
+                .map(|(k, v)| (k, without_addresses(v)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .filter(|v| !is_address(v))
+                .map(without_addresses)
+                .collect(),
+        ),
+        other => other,
     }
 }
 
@@ -276,6 +304,7 @@ pub async fn hub_events(
             }
             None => None,
         };
+        let space_gone = row.space_id.is_some() && space.is_none();
         let event = view.out(&app, row).await;
         items.push(HubEvent {
             id: event.id,
@@ -284,6 +313,7 @@ pub async fn hub_events(
             reason: event.reason,
             actor: event.actor,
             space,
+            space_gone,
             detail: event.detail,
         });
     }

@@ -278,6 +278,10 @@ pub enum Stored {
         template: Template,
         integration_kind: IntegrationKind,
         connections: u64,
+        /// The names of the spaces attached to it or with a Git source
+        /// through it, as noted.
+        #[serde(default)]
+        spaces: Vec<String>,
     },
     /// A backend's state set, on the revision of its record; the number of
     /// spaces it has and of instances it runs are those of the preparation.
@@ -1996,6 +2000,7 @@ async fn create_admin(
                     template: known.template,
                     integration_kind: known.kind,
                     connections: app.store.count_connections(known.id).await?,
+                    spaces: spaces_using(app, known.id).await?,
                 },
                 name.clone(),
                 known.revision,
@@ -2019,7 +2024,9 @@ async fn create_admin(
                         ),
                     )
                 })?;
-            if row.state == *state {
+            // Stopping again is allowed, as the route allows it: it stops
+            // what a stop that failed in part left running.
+            if row.state == *state && *state != BackendState::Stopped {
                 return Err(bad(format!(
                     "The backend {} is {} already.",
                     visible(name),
@@ -2131,6 +2138,14 @@ async fn perform_admin(
             .ok()
             .flatten()
             .filter(|u| u.id.to_string() == id && u.revision == revision)
+    }
+    // Whatever the kind, only an administrator makes these, as the person
+    // is now (the role may have changed since the review was prepared).
+    if !rules::may_administer(&person.subject()) {
+        return Err(Error::new(
+            ErrorCode::AuthForbidden,
+            "Only an administrator may make this change, and this account no longer is one.",
+        ));
     }
     match change {
         Stored::UserCreate { name, email, role } => {
@@ -2316,11 +2331,23 @@ async fn perform_admin(
             Ok(Done::Made)
         }
         Stored::IntegrationDelete {
-            name, id, revision, ..
+            name,
+            id,
+            revision,
+            spaces,
+            ..
         } => {
             let noted = id
                 .parse::<openseat_types::id::IntegrationId>()
                 .map_err(|_| changed(&format!("The integration {}", visible(name))))?;
+            // Attachments and sources do not move the integration's
+            // revision: the spaces that lose them are compared by name.
+            if spaces_using(app, noted).await? != *spaces {
+                return Err(changed(&format!(
+                    "The spaces that use the integration {}",
+                    visible(name)
+                )));
+            }
             super::integrations::delete_expecting(
                 app,
                 &Caller::of_person(person, ctx),
@@ -2345,18 +2372,28 @@ async fn perform_admin(
             state,
             ..
         } => {
-            let backend = |_: &str| changed(&format!("The backend {}", visible(name)));
-            // The record as the review noted it: the same state, the same
-            // revision.
-            app.store
-                .backends()
-                .await?
-                .into_iter()
-                .find(|b| b.name == *name && b.revision == *revision && b.state == *was)
-                .ok_or_else(|| backend(""))?;
-            super::backends::apply_state(app, name, *state, person.user.id)
-                .await
-                .map_err(error_of)?;
+            // The record as the review noted it (the same state, the same
+            // revision) is checked under the backend's own lock.
+            super::backends::apply_state(
+                app,
+                name,
+                *state,
+                person.user.id,
+                Some((*revision, *was)),
+            )
+            .await
+            .map_err(|e| {
+                // A step that failed after the state was written: say so.
+                let written =
+                    e.0.detail
+                        .as_ref()
+                        .is_some_and(|d| d.get("state").is_some());
+                let mut e = error_of(e);
+                if written {
+                    e = e.with_detail(serde_json::json!({ "state_written": true }));
+                }
+                e
+            })?;
             Ok(Done::Made)
         }
         _ => {
@@ -2757,16 +2794,30 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
                 template,
                 integration_kind,
                 connections,
+                spaces,
                 ..
             } => lines.push(format!(
                 "The integration {} (id {}; template: {}; kind: {}) is deleted, with its {} \
-                 connection(s), the attachments of spaces to it and the Git sources of spaces \
-                 through it. The service is asked to revoke the tokens of each connection.",
+                 connection(s), the attachments of spaces to it, the grants given for them and \
+                 the Git sources of spaces through it: {}. The service is asked to revoke the \
+                 tokens of each connection.",
                 visible(name),
                 visible(id),
                 template.as_str(),
                 integration_kind.as_str(),
-                connections
+                connections,
+                if spaces.is_empty() {
+                    "no space uses it".to_owned()
+                } else {
+                    format!(
+                        "the spaces {}",
+                        spaces
+                            .iter()
+                            .map(|n| visible(n))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
             )),
             Stored::BackendState {
                 name,
@@ -2778,12 +2829,20 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
                 instances,
                 ..
             } => {
-                lines.push(format!(
-                    "The state of the backend {} changes from {} to {}.",
-                    visible(name),
-                    was.as_str(),
-                    state.as_str()
-                ));
+                lines.push(if was == state {
+                    format!(
+                        "The backend {} is {} already; this stops again what still runs on it.",
+                        visible(name),
+                        state.as_str()
+                    )
+                } else {
+                    format!(
+                        "The state of the backend {} changes from {} to {}.",
+                        visible(name),
+                        was.as_str(),
+                        state.as_str()
+                    )
+                });
                 lines.push(format!(
                     "It has {spaces} space(s) and runs {instances} instance(s) now{}{}.",
                     if *default {
@@ -2818,6 +2877,64 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
         }
     }
     lines
+}
+
+/// What a change of an account, group, integration or backend that failed
+/// made: nothing, unless a backend's state was written and a step after it
+/// failed.
+fn admin_failure(error: Error, words: Vec<String>) -> Failed {
+    let written = error
+        .detail
+        .as_ref()
+        .is_some_and(|d| d.get("state_written").is_some());
+    if written {
+        Failed {
+            made: vec!["The state of the backend was written.".to_owned()],
+            begun: Vec::new(),
+            left: vec![
+                "The change is incomplete: the instances and runs may still run, or the \
+                 instances of its spaces are not all given back. Prepare a review to stop the \
+                 backend again (a stopped backend can be stopped again), or use `openseat \
+                 admin backends`."
+                    .to_owned(),
+            ],
+            error,
+        }
+    } else {
+        Failed {
+            made: Vec::new(),
+            begun: Vec::new(),
+            left: words,
+            error,
+        }
+    }
+}
+
+/// The names of the spaces that have the integration attached or a Git
+/// source through it, sorted.
+async fn spaces_using(
+    app: &App,
+    id: openseat_types::id::IntegrationId,
+) -> Result<Vec<String>, Error> {
+    let mut names = Vec::new();
+    for space in app.store.list_spaces().await? {
+        let attached = app
+            .store
+            .attachments(space.id)
+            .await?
+            .iter()
+            .any(|a| a.integration_id == id);
+        let sourced = app
+            .store
+            .source(space.id)
+            .await?
+            .is_some_and(|s| s.integration_id == id);
+        if attached || sourced {
+            names.push(space.name.to_string());
+        }
+    }
+    names.sort();
+    Ok(names)
 }
 
 fn scopes_text(scopes: &[String]) -> String {
@@ -3111,12 +3228,7 @@ pub async fn perform(
     if stored.len() == 1 && stored[0].object().is_some() {
         return perform_admin(app, person, ctx, row, &stored[0])
             .await
-            .map_err(|error| Failed {
-                made: Vec::new(),
-                begun: Vec::new(),
-                left: lines.concat(),
-                error,
-            });
+            .map_err(|error| admin_failure(error, lines.concat()));
     }
     let stopped = |error: Error, _made: usize| stopped_with(error, &[]);
     let changed = |what: &str| {
@@ -4138,6 +4250,31 @@ mod tests {
     }
 
     #[test]
+    fn a_backend_whose_state_was_written_and_stop_failed_is_reported_as_incomplete() {
+        let half = Error::new(
+            ErrorCode::RequestInvalid,
+            "the backend `b` is stopped, but 1 step failed",
+        )
+        .with_detail(serde_json::json!({ "state_written": true }));
+        let failed = admin_failure(half, vec!["The state changes.".into()]);
+        let text = failed.lines();
+        assert!(
+            text.contains("The state of the backend was written."),
+            "{text}"
+        );
+        assert!(text.contains("The change is incomplete"), "{text}");
+        assert!(text.contains("openseat admin backends"), "{text}");
+        let plain = admin_failure(
+            Error::new(ErrorCode::RequestInvalid, "no"),
+            vec!["The state changes.".into()],
+        );
+        assert_eq!(
+            plain.lines(),
+            "Made before it stopped: nothing. Not made: The state changes."
+        );
+    }
+
+    #[test]
     fn the_words_of_an_integration_and_a_backend_show_no_secret_and_name_what_changes() {
         let one = |change: Stored| words(&[change]).join(" ");
         let created = one(Stored::IntegrationCreate {
@@ -4183,10 +4320,12 @@ mod tests {
                 template: Template::Github,
                 integration_kind: IntegrationKind::User,
                 connections: 2,
+                spaces: vec!["docs".into(), "report".into()],
             }),
             "The integration github (id i1; template: github; kind: user) is deleted, with its \
-             2 connection(s), the attachments of spaces to it and the Git sources of spaces \
-             through it. The service is asked to revoke the tokens of each connection."
+             2 connection(s), the attachments of spaces to it, the grants given for them and \
+             the Git sources of spaces through it: the spaces docs, report. The service is \
+             asked to revoke the tokens of each connection."
         );
         let backend = one(Stored::BackendState {
             name: "default".into(),
@@ -4377,6 +4516,7 @@ mod tests {
                         template: Template::Github,
                         integration_kind: IntegrationKind::User,
                         connections: 0,
+                        spaces: Vec::new(),
                     },
                     "backend_state" => Stored::BackendState {
                         name: "b".into(),
