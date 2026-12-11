@@ -349,9 +349,20 @@ fn a_secret_changed_on_one_node_is_in_new_instances_on_every_node_within_ten_sec
     deploy(&cluster, 3, 3, "one", false);
     // An instance on every node, which answers without the secret.
     for index in 0..NODES {
-        eventually("an instance on the node", Duration::from_secs(120), || {
-            ask(cluster.node(index), &token).1 == "one -"
-        });
+        let mut last = (0, String::new());
+        let started = Instant::now();
+        while last.1 != "one -" {
+            assert!(
+                started.elapsed() < Duration::from_secs(120),
+                "timed out waiting for an instance on node {index}: the last answer was {} {:?}; \
+                 places: {:?}",
+                last.0,
+                last.1.chars().take(200).collect::<String>(),
+                places(&cluster)
+            );
+            last = ask(cluster.node(index), &token);
+            std::thread::sleep(Duration::from_millis(250));
+        }
     }
     let set = cluster.cli(
         "admin",

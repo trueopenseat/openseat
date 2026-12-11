@@ -733,6 +733,61 @@ fn thirty_browsers_reach_the_holder_by_their_second_request_and_stay() {
     );
     assert_eq!(owners(&cluster), vec![held.clone()]);
 
+    // A burst: after another pause with no visitors, ten browsers arrive
+    // at once. The same holds for each: the holder by the second request
+    // at the latest, never sent on twice in a row, and it stays.
+    std::thread::sleep(Duration::from_secs(3));
+    let burst: Vec<_> = (0..10).map(|_| balancer.browser_at(&host)).collect();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = burst
+            .into_iter()
+            .enumerate()
+            .map(|(number, mut browser)| {
+                let (balancer, token) = (&balancer, &token);
+                scope.spawn(move || {
+                    // Ten at once exceed what the holder's instance takes
+                    // at once, and it answers "starting" for the ones
+                    // beyond (not a matter of where they went): what is
+                    // asked is that each is at the holder by its second
+                    // request, and then served.
+                    let mut statuses = vec![page_through(&mut browser, token, "/")];
+                    if statuses[0].status == 307 {
+                        statuses.push(page_through(&mut browser, token, "/"));
+                    }
+                    let seen: Vec<u16> = statuses.iter().map(|reply| reply.status).collect();
+                    assert_ne!(
+                        statuses.last().unwrap().status,
+                        307,
+                        "burst browser {number} was sent on twice in a row: {seen:?}"
+                    );
+                    assert_eq!(
+                        balancer.node_of(&browser),
+                        Some(held_index),
+                        "burst browser {number} did not reach the holder by its second request: {seen:?} {}",
+                        statuses.last().unwrap().text()
+                    );
+                    let began = Instant::now();
+                    while page_through(&mut browser, token, "/").status != 200 {
+                        assert!(
+                            began.elapsed() < Duration::from_secs(60),
+                            "burst browser {number}: no answer from the holder"
+                        );
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                    for _ in 0..5 {
+                        let again = page_through(&mut browser, token, "/");
+                        assert_eq!(again.status, 200, "burst browser {number}: {}", again.text());
+                        assert_eq!(balancer.node_of(&browser), Some(held_index));
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    });
+    assert_eq!(owners(&cluster), vec![held.clone()]);
+
     // A balancer that ignores its cookie: a browser sent on is sent to
     // the next node, and a second arrival at a node that is not the
     // holder is answered `503`, not sent on again.
