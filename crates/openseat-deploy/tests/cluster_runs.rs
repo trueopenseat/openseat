@@ -13,7 +13,7 @@ use common::*;
 use openseat_deploy::{DeployConfig, RunLimits};
 use openseat_exec::fake::{Call, RunBehaviour};
 use openseat_store::model::{NodeId, Run, Space};
-use openseat_store::repo::{MemberRepo, RunRepo};
+use openseat_store::repo::{DeploymentRepo, MemberRepo, PlacementRepo, RunRepo};
 use openseat_types::api::runs::RunState;
 use openseat_types::error::ErrorCode;
 use openseat_types::id::RunId;
@@ -725,4 +725,166 @@ async fn each_member_sweeps_the_run_directories_of_its_own_runs() {
     assert!(!dir(run.id).exists());
     assert!(dir(unknown).exists());
     assert_eq!(removals_of(&one, run.id), 2, "no backend was asked");
+}
+
+/// Makes `id` an active member beside the others: on a host of its own, the installation confirmed and the member seen.
+async fn join_beside(hub: &Hub, id: &str, ino: u64) {
+    use openseat_store::model::{HostMark, JoinRule, Joined, NewMember, Release};
+    let store = &hub.store.inner;
+    let node = NodeId(id.to_owned());
+    let joined = store
+        .join_member(
+            &NewMember {
+                id: node.clone(),
+                name: id.to_owned(),
+                release: Release {
+                    text: "test".to_owned(),
+                    serial: openseat_types::release::SERIAL,
+                },
+                platform: "test".to_owned(),
+                fingerprints: std::collections::BTreeMap::new(),
+                host: HostMark {
+                    boot_id: format!("host-{ino}"),
+                    lock_dev: 0,
+                    lock_ino: ino,
+                    pid: std::process::id(),
+                    process_started: 0,
+                },
+                proof: "test".to_owned(),
+            },
+            &JoinRule {
+                node_timeout: Duration::from_secs(30),
+                alone: false,
+                succeeds: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(joined, Joined::Member(_)), "{joined:?}");
+    store.confirm_several_nodes(hub.user).await.unwrap();
+    assert!(
+        store
+            .witness_member(&node, &NodeId("node-1".to_owned()))
+            .await
+            .unwrap()
+    );
+    store.activate_member(&node).await.unwrap();
+}
+
+/// [5.2c3, M1] The run of a rollback that another member queued is taken
+/// by the holder of the space and by no other member, though the version
+/// it renders is in the database (a rollback's target always is); the
+/// node that asked ends its wait by the run's row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rollback_run_is_taken_by_the_holder_only_and_its_asker_follows_the_row() {
+    let (one, two) = two(RunLimits::default()).await;
+    if matches!(
+        *one.host.at,
+        openseat_store::testing_postgres::StoreAt::Sqlite(_)
+    ) {
+        eprintln!("skipped: SQLite admits one member; the test needs OPENSEAT_TEST_POSTGRES");
+        return;
+    }
+    // The holder is a member whose deployer does not run yet.
+    let three = Hub::on(one.host.clone(), member("node-3", RunLimits::default()));
+    join_beside(&one, "node-3", 3).await;
+    let space = one
+        .deployer
+        .ensure_space(&"report".parse().unwrap(), "quarto", None, None, one.user)
+        .await
+        .unwrap()
+        .0;
+    let project = "schema_version = 1\n\n[space]\nname = \"report\"\ntype = \"quarto\"\n\n\
+                   [capacity]\nnodes = \"one\"\n"
+        .to_owned();
+    for text in ["# One\n", "# Two\n"] {
+        one.fake
+            .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", text)]));
+        one.deploy(
+            space.id,
+            &[("openseat.toml", &project), ("report.qmd", text)],
+        )
+        .await;
+    }
+    let holder = NodeId("node-3".to_owned());
+    if let Some(named) = one.store.holder_of(space.id).await.unwrap() {
+        one.store.free_space(space.id, &named).await.unwrap();
+    }
+    assert_eq!(
+        one.store.hold_space(space.id, &holder).await.unwrap(),
+        Some(holder.clone())
+    );
+    // The first version's output is gone, so that the rollback renders.
+    let first = one
+        .store
+        .list_versions(space.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|version| version.number == 1)
+        .unwrap();
+    for output in one.store.list_outputs(space.id).await.unwrap() {
+        if output.version_id == first.id {
+            let dir = one.layout.output(space.id, output.id);
+            let _ = std::process::Command::new("chmod")
+                .args(["-R", "u+w"])
+                .arg(&dir)
+                .status();
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+    one.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "back")]));
+    let change = one
+        .deployer
+        .activate_version(space.id, one.user, 1, true)
+        .await
+        .unwrap();
+    // Nobody but the holder may take it, and the holder is not running.
+    for _ in 0..12 {
+        tick(&one).await;
+        tick(&two).await;
+    }
+    let queued = one.store.list_unfinished_runs_of(space.id).await.unwrap();
+    assert!(!queued.is_empty(), "the rollback queued no run");
+    assert!(
+        queued
+            .iter()
+            .all(|run| run.state == RunState::Queued && run.node_id == "node-1"),
+        "a member that does not hold the space took the run: {queued:?}"
+    );
+    assert!(
+        !one.store
+            .change(change.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+            .is_terminal()
+    );
+    // The holder starts: it takes the run, and the asker is told its end.
+    three.deployer.start_runner();
+    one.until("the rollback to end", || async {
+        tick(&one).await;
+        tick(&two).await;
+        tick(&three).await;
+        one.store
+            .change(change.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+            .is_terminal()
+    })
+    .await;
+    one.succeeded(&change).await;
+    let runs = one.store.list_runs(space.id, None, 50).await.unwrap();
+    let rollbacks: Vec<_> = runs
+        .iter()
+        .filter(|run| run.trigger == openseat_types::api::runs::RunTrigger::Rollback)
+        .collect();
+    assert!(!rollbacks.is_empty(), "{runs:?}");
+    for run in rollbacks {
+        assert_eq!(run.node_id, "node-3", "taken by the holder: {run:?}");
+    }
 }
