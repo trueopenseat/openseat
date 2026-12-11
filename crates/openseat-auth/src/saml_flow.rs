@@ -445,6 +445,17 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     .map_err(db)?,
             )?;
             let signed_in = self.approving_user(&reauth, post.session).await?;
+            if reauth.device.starts_with(crate::proof::DASHBOARD_PREFIX) {
+                return self
+                    .prove_dashboard_after_reauthentication(
+                        provider, identity, &reauth, signed_in, None,
+                    )
+                    .await
+                    .map(|()| CallbackOutcome::DashboardProved {
+                        return_to: row.return_to.clone(),
+                    })
+                    .map_err(Failure::Error);
+            }
             if reauth.device.starts_with(crate::proof::REVIEW_PREFIX) {
                 return self
                     .prove_review_after_reauthentication(

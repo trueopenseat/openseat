@@ -94,6 +94,7 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     // sessions.rs
     ("insert_session", Kind::R, Guard::None),
     ("touch_session", Kind::R, Guard::None),
+    ("prove_session", Kind::R, Guard::None),
     (
         "delete_session",
         Kind::P,

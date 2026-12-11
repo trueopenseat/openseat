@@ -797,6 +797,7 @@ forward! {
         fn sessions_of_user(user: UserId) -> StoreResult<Vec<Session>>;
         fn session_by_hash(value_hash: &str) -> StoreResult<Option<Session>>;
         fn touch_session(id: SessionId, last_seen_at: Millis, expires_at: Millis) -> StoreResult<()>;
+        fn prove_session(id: SessionId, user: UserId, at: Millis) -> StoreResult<bool>;
         fn delete_session(id: SessionId) -> StoreResult<()>;
         fn delete_sessions_of_user(user: UserId, keep: Option<SessionId>) -> StoreResult<u64>;
         fn delete_expired_sessions(now: Millis) -> StoreResult<u64>;

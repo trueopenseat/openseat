@@ -1663,6 +1663,7 @@ const WRITE_METHODS: &[&str] = &[
     "delete_passed_login_attempts",
     "insert_session",
     "touch_session",
+    "prove_session",
     "delete_session",
     "delete_sessions_of_user",
     "delete_expired_sessions",
@@ -1931,6 +1932,7 @@ async fn call(store: &PgStore, method: &str) {
             .await
             .unwrap(),
         "touch_session" => store.touch_session(s.id, NOW + 1, NOW + 2).await.unwrap(),
+        "prove_session" => ignore(store.prove_session(s.id, s.user_id, NOW).await.unwrap()),
         "delete_session" => store.delete_session(s.id).await.unwrap(),
         "delete_sessions_of_user" => {
             ignore(store.delete_sessions_of_user(owner.id, None).await.unwrap())

@@ -145,17 +145,17 @@ const PINS: &[(&str, usize, &str)] = &[
     (
         "migrations/sqlite/0027_reviews.sql",
         0,
-        "771c447a0af6584e45cdcd175bc0621b9ccb72b8b4cf79398efa153755ed46f6",
+        "bc3a1a9ade0a610c69762c5d68b6164be0e91230f74dac878de44fd813518353",
     ),
     (
         "migrations/sqlite/0028_review_proofs.sql",
         0,
-        "c584648b393d07bc22b8a004a821713a445aac15b2267f0c765055408f49bdcd",
+        "aabb6a2fc12d17ccd4e3e0145d82b7489d6a6b1e0252046436b7dcaabc507773",
     ),
     (
         "migrations/sqlite/0029_change_note.sql",
         0,
-        "64092d5d4af912dad51b1ea7f28c48ab09ebcff754ad1b2624d525c4acc5af22",
+        "e705e0d7323644e385ca280a8dc2caf5e579cb64e4ca219c025c04c0b700418a",
     ),
     (
         "src/sqlite/accounts.rs",
@@ -299,8 +299,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/sessions.rs",
-        20,
-        "8be9b1b7337c8e42710eed90ea72dbdb08ab4d6c9369101f4a03bb75edcbb8b5",
+        21,
+        "985f9bf7691549eefab5cea2fd7860fa8269007ed2114bbf779cde69910a698f",
     ),
     (
         "src/sqlite/spaces.rs",

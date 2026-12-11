@@ -210,6 +210,23 @@ impl SessionRepo for SqliteStore {
         Ok(())
     }
 
+    async fn prove_session(&self, id: SessionId, user: UserId, at: Millis) -> StoreResult<bool> {
+        // The time only moves forward: of two proofs that arrive out of
+        // order, the later one stays.
+        let matched = execute(
+            sqlx::query(
+                "UPDATE sessions SET signed_in_at = max(coalesce(signed_in_at, ?1), ?1)
+                 WHERE id = ?2 AND user_id = ?3",
+            )
+            .bind(at)
+            .bind(id.to_string())
+            .bind(user.to_string()),
+            &self.writer,
+        )
+        .await?;
+        Ok(matched == 1)
+    }
+
     async fn delete_session(&self, id: SessionId) -> StoreResult<()> {
         self.delete_sessions(Sessions::One(id)).await?;
         Ok(())

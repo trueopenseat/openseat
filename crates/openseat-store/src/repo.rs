@@ -572,6 +572,17 @@ pub trait SessionRepo: Send + Sync {
         last_seen_at: Millis,
         expires_at: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Records that the person of this session proved who they are at
+    /// `at` (the password checked, or a provider asked again): the
+    /// session's `signed_in_at` moves forward to it, never back. The
+    /// session, its tokens and its revision stay. `false` when the user
+    /// has no such session.
+    fn prove_session(
+        &self,
+        id: SessionId,
+        user: UserId,
+        at: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
     /// Deletes a session with its content sessions and codes. Does nothing
     /// if it does not exist.
     fn delete_session(&self, id: SessionId) -> impl Future<Output = StoreResult<()>> + Send;
