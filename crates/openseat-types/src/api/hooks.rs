@@ -1,13 +1,39 @@
 //! Webhooks of a space (design `webhooks.md`): run hooks and push hooks,
-//! and the notification a space's owner sets. This file holds the types;
-//! the routes that answer and take them come with the pieces that build
-//! them (W2 to W4), so that no route is declared here that the Hub does
-//! not serve.
+//! and the notification a space's owner sets. This file holds the types
+//! and the routes of the pieces that are built (W4: the notification); the
+//! routes of the others come with the pieces that build them (W2, W3), so
+//! that no route is declared here that the Hub does not serve.
 
-use super::Timestamp;
+use super::{Method, Route, Timestamp};
 use crate::id::{HookId, SpaceId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
+
+/// `GET /spaces/{name}/notify`. `collaborator`, scope `read`. Answers `200`
+/// with [`NotifySettings`] (the host only), or `404` `notify.not_set`.
+pub const NOTIFY_GET: Route = Route::new(Method::Get, "/api/v1/spaces/{name}/notify");
+
+/// `PUT /spaces/{name}/notify`. `owner`, scope `deploy`. Takes `If-Match`
+/// with the `revision` read, `0` when none is set. Body [`SetNotify`];
+/// answers `200` with [`NotifySettings`] and, when the signing secret is
+/// new, `secret`, once. Refused with `409` `notify.disabled`, `400`
+/// `notify.address_invalid`, `notify.host_not_allowed` or
+/// `notify.address_refused`, and `409` `conflict.revision`.
+pub const NOTIFY_PUT: Route =
+    Route::new(Method::Put, "/api/v1/spaces/{name}/notify").with_if_match();
+
+/// `POST /spaces/{name}/notify/rotate`. `owner`, scope `deploy`. Answers
+/// `200` with [`NotifySettings`] and the new `secret`, once; `404`
+/// `notify.not_set`.
+pub const NOTIFY_ROTATE: Route = Route::new(Method::Post, "/api/v1/spaces/{name}/notify/rotate");
+
+/// `POST /spaces/{name}/notify/test`. `owner`, scope `deploy`. Writes one
+/// delivery of the event `test`; answers `202`.
+pub const NOTIFY_TEST: Route = Route::new(Method::Post, "/api/v1/spaces/{name}/notify/test");
+
+/// `DELETE /spaces/{name}/notify`. `owner`, scope `deploy`. Answers `204`;
+/// the space's waiting rows are deleted.
+pub const NOTIFY_DELETE: Route = Route::new(Method::Delete, "/api/v1/spaces/{name}/notify");
 
 /// The most run hooks a space has (C18).
 pub const MAX_RUN_HOOKS: u32 = 10;

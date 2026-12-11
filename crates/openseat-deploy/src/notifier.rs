@@ -22,12 +22,13 @@ use openseat_secrets::{notify_secret_binding, notify_url_binding};
 use openseat_store::StoreResult;
 use openseat_store::model::{
     Deployment, DeploymentState, DueNotify, Millis, NotifyCaps, NotifyFacts, NotifyRow, NotifyTold,
-    Proves, SpaceNotify,
+    NotifyWait, Proves, SpaceNotify,
 };
 use openseat_store::repo::Store;
-use openseat_types::api::hooks::NotifyCap;
-use openseat_types::error::Result;
-use openseat_types::id::SpaceId;
+use openseat_types::api::Timestamp;
+use openseat_types::api::hooks::{NOTIFY_SECRET_PREFIX, NotifyCap, NotifyOn, NotifySettings};
+use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::id::{SpaceId, UserId};
 use openseat_types::ports::{NotifyAnswer, NotifyPost, NotifyPoster};
 use serde_json::json;
 use sha2::Sha256;
@@ -486,6 +487,233 @@ impl<S: Store + 'static> Deployer<S> {
         }
     }
 
+    /// The space's notification as the API shows it: the host only.
+    pub async fn notify_settings(&self, space: SpaceId) -> Result<NotifySettings> {
+        let stored = self.inner.store.notify(space).await?.ok_or_else(not_set)?;
+        self.notify_view(stored, None).await
+    }
+
+    async fn notify_view(
+        &self,
+        stored: SpaceNotify,
+        secret: Option<String>,
+    ) -> Result<NotifySettings> {
+        let set_by = match stored.set_by {
+            Some(id) => self.inner.store.user(id).await?.map(|u| u.name),
+            None => None,
+        };
+        Ok(NotifySettings {
+            host: stored.host,
+            on: stored.on,
+            set_by,
+            revision: stored.revision,
+            suspended: stored.suspended,
+            last_outcome: stored.last_outcome,
+            last_outcome_at: stored.last_outcome_at.map(Timestamp::from_millis),
+            given_up: stored.given_up,
+            dropped: stored.dropped,
+            secret,
+        })
+    }
+
+    fn refuse_when_off(&self) -> Result<()> {
+        if self.notifications_on() {
+            return Ok(());
+        }
+        Err(Error::new(
+            ErrorCode::NotifyDisabled,
+            "notifications are off on this Hub: the operator sets `notifications.enabled` to \
+             `true` in `hub.toml`",
+        ))
+    }
+
+    /// The signing secret of a notification: `oshn_` and 32 random bytes.
+    fn new_notify_secret() -> Result<String> {
+        let random = openseat_secrets::random_token().map_err(|e| {
+            Error::new(
+                ErrorCode::StorageDatabaseUnavailable,
+                format!("a secret could not be made: {e}"),
+            )
+        })?;
+        Ok(format!("{NOTIFY_SECRET_PREFIX}{random}"))
+    }
+
+    /// Sets the notification of `space`: `address` is checked by the caller
+    /// (`https`, a host name, the rules of the Hub's lists). `revision` is
+    /// the one the caller read, 0 for none. The address being the stored
+    /// one, only `on` changes and the secret stays, except for a suspended
+    /// notification, where every set makes a new secret (C30); another
+    /// address makes a new secret and starts the space's wait over. The
+    /// answer holds the secret when a new one was made.
+    pub async fn set_notify(
+        &self,
+        space: &openseat_store::model::Space,
+        actor: UserId,
+        revision: i64,
+        address: &NotifyAddress,
+        on: NotifyOn,
+    ) -> Result<NotifySettings> {
+        self.refuse_when_off()?;
+        let store = &self.inner.store;
+        let existing = store.notify(space.id).await?;
+        let current = existing.as_ref().map_or(0, |n| n.revision);
+        if current != revision {
+            return Err(Error::new(
+                ErrorCode::ConflictRevision,
+                "the notification was changed since it was read. Read it again and send the \
+                 revision you read.",
+            ));
+        }
+        let id = space.id.to_string();
+        let same_address = match &existing {
+            Some(row) if row.suspended.is_none() => self
+                .inner
+                .sealer
+                .open(
+                    &row.url_key_id,
+                    &row.url_ciphertext,
+                    &notify_url_binding(&id),
+                )
+                .is_ok_and(|open| open.as_slice() == address.url.as_bytes()),
+            _ => false,
+        };
+        let now = self.now();
+        let sealer = &self.inner.sealer;
+        let seal = |plain: &[u8], binding: Vec<u8>| {
+            sealer.seal(plain, &binding).map_err(|e| {
+                Error::new(
+                    ErrorCode::StorageDatabaseUnavailable,
+                    format!("a notification could not be sealed: {e}"),
+                )
+            })
+        };
+        let (row, secret, wait) = match existing {
+            Some(row) if same_address => {
+                let mut row = row;
+                row.on = on;
+                row.set_by = Some(actor);
+                row.updated_at = now;
+                (row, None, NotifyWait::Keep)
+            }
+            existing => {
+                let secret = Self::new_notify_secret()?;
+                let (url_key_id, url_ciphertext) =
+                    seal(address.url.as_bytes(), notify_url_binding(&id))?;
+                let (secret_key_id, secret_ciphertext) =
+                    seal(secret.as_bytes(), notify_secret_binding(&id))?;
+                let replaced = existing.is_some();
+                let mut row = existing.unwrap_or_else(|| fresh_notify(space.id, now));
+                row.host.clone_from(&address.host);
+                row.url_key_id = url_key_id;
+                row.url_ciphertext = url_ciphertext;
+                row.secret_key_id = secret_key_id;
+                row.secret_ciphertext = secret_ciphertext;
+                row.on = on;
+                row.set_by = Some(actor);
+                row.owner_id = space.owner_id;
+                row.suspended = None;
+                row.updated_at = now;
+                if replaced {
+                    self.event(
+                        "notify.secret_rotated",
+                        space.id,
+                        Some(actor),
+                        None,
+                        json!({}),
+                    );
+                }
+                (row, Some(secret), NotifyWait::Reset)
+            }
+        };
+        let stored = store.put_notify(&row, revision, wait).await?;
+        self.event(
+            "notify.set",
+            space.id,
+            Some(actor),
+            None,
+            json!({"host": stored.host, "on": stored.on.as_str()}),
+        );
+        self.notify_view(stored, secret).await
+    }
+
+    /// A new signing secret for the space's notification, shown once.
+    pub async fn rotate_notify(&self, space: SpaceId, actor: UserId) -> Result<NotifySettings> {
+        self.refuse_when_off()?;
+        let store = &self.inner.store;
+        let mut row = store.notify(space).await?.ok_or_else(not_set)?;
+        if row.suspended.is_some() {
+            return Err(suspended_error());
+        }
+        let secret = Self::new_notify_secret()?;
+        let (key_id, ciphertext) = self
+            .inner
+            .sealer
+            .seal(
+                secret.as_bytes(),
+                &notify_secret_binding(&space.to_string()),
+            )
+            .map_err(|e| {
+                Error::new(
+                    ErrorCode::StorageDatabaseUnavailable,
+                    format!("a notification could not be sealed: {e}"),
+                )
+            })?;
+        row.secret_key_id = key_id;
+        row.secret_ciphertext = ciphertext;
+        row.set_by = Some(actor);
+        row.updated_at = self.now();
+        let revision = row.revision;
+        let stored = store.put_notify(&row, revision, NotifyWait::Keep).await?;
+        self.event("notify.secret_rotated", space, Some(actor), None, json!({}));
+        self.notify_view(stored, Some(secret)).await
+    }
+
+    /// Writes one delivery of the event `test` for the space.
+    pub async fn test_notify(&self, space: SpaceId) -> Result<()> {
+        self.refuse_when_off()?;
+        let row = self.inner.store.notify(space).await?.ok_or_else(not_set)?;
+        if row.suspended.is_some() {
+            return Err(suspended_error());
+        }
+        let Some(facts) = self.notify_facts(space, true).await else {
+            return Err(not_set());
+        };
+        let enqueued = self
+            .inner
+            .store
+            .enqueue_notify_test(space, &facts, self.now())
+            .await?;
+        self.notify_dropped(space, &enqueued.dropped).await;
+        Ok(())
+    }
+
+    /// Removes the notification and the space's waiting rows.
+    pub async fn clear_notify(&self, space: SpaceId, actor: UserId) -> Result<()> {
+        if !self.inner.store.clear_notify(space, None).await? {
+            return Err(not_set());
+        }
+        self.event("notify.cleared", space, Some(actor), None, json!({}));
+        Ok(())
+    }
+
+    /// Records `notify.suspended` for a space whose owner changed from
+    /// `from` to `to`, when it has a notification. The store suspended it in
+    /// the change's own transaction (C30); the caller of the change says so
+    /// here once the change is written.
+    pub async fn notify_owner_changed(&self, space: SpaceId, from: UserId, to: UserId) {
+        match self.inner.store.notify(space).await {
+            Ok(Some(row)) if row.suspended.is_some() => self.event(
+                "notify.suspended",
+                space,
+                None,
+                None,
+                json!({"reason": "owner_changed", "from": from.to_string(), "to": to.to_string()}),
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(%space, "a notification could not be read: {e}"),
+        }
+    }
+
     /// The call for `row`, as it is sent now: the address and the secret
     /// opened, and a signature made at this moment. `None` when either
     /// cannot be opened.
@@ -521,6 +749,57 @@ impl<S: Store + 'static> Deployer<S> {
             body,
         })
     }
+}
+
+fn not_set() -> Error {
+    Error::new(
+        ErrorCode::NotifyNotSet,
+        "this space has no notification. Set one with `openseat notify --url <address>`",
+    )
+}
+
+fn suspended_error() -> Error {
+    Error::new(
+        ErrorCode::NotifyNotSet,
+        "this space's notification is suspended because its owner changed. The new owner sets \
+         an address again with `openseat notify --url <address>`, which makes a new secret, or \
+         clears it",
+    )
+}
+
+/// An empty row for a notification that is set for the first time.
+fn fresh_notify(space: SpaceId, now: Millis) -> SpaceNotify {
+    SpaceNotify {
+        space_id: space,
+        created_at: now,
+        updated_at: now,
+        revision: 0,
+        host: String::new(),
+        url_key_id: String::new(),
+        url_ciphertext: Vec::new(),
+        secret_key_id: String::new(),
+        secret_ciphertext: Vec::new(),
+        on: NotifyOn::Failure,
+        set_by: None,
+        owner_id: UserId::new(),
+        suspended: None,
+        failures: 0,
+        next_attempt_at: 0,
+        dead: false,
+        delivered_once: false,
+        last_outcome: None,
+        last_outcome_at: None,
+        given_up: 0,
+        dropped: 0,
+        told_hour: 0,
+    }
+}
+
+/// An address a notification may be set to, as the Hub checked it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotifyAddress {
+    pub url: String,
+    pub host: String,
 }
 
 #[cfg(test)]

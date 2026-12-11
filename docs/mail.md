@@ -292,6 +292,9 @@ openseat account mail off
     space's name and the result.
 *   The reason is the role, or "the owner of <space> listed this address".
 
+A program is told about the same ends by a notification, which calls an
+address with a signed message: see [notifications.md](./notifications.md).
+
 ## For recipients: switching mail off
 
 ```bash

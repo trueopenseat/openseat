@@ -26,6 +26,7 @@ pub mod logs;
 pub mod mail;
 pub mod meta;
 pub mod nodes;
+pub mod notify;
 pub mod operator_types;
 pub mod rebuilds;
 pub mod reviews;
@@ -790,7 +791,7 @@ pub fn router(app: Arc<App>) -> Router {
         access as t_access, addresses as t_addresses, admin as t_admin, auth as t_auth,
         bundles as t_bundles, changes as t_changes, content_types as t_types,
         deployments as t_deployments, device as t_device, foreign_bundles as t_foreign,
-        groups as t_groups, hub_socket as t_hub, identities as t_identities,
+        groups as t_groups, hooks as t_hooks, hub_socket as t_hub, identities as t_identities,
         instances as t_instances, integrations as t_integrations, interpreters as t_interpreters,
         logs as t_logs, mail as t_mail, meta as t_meta, params as t_params, runs as t_runs,
         schedules as t_schedules, secrets as t_secrets, sources as t_sources, spaces as t_spaces,
@@ -913,6 +914,11 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_mail::PUT, mail::put)
         .mount(&t_mail::ME, mail::me)
         .mount(&t_mail::TEST, mail::test)
+        .mount(&t_hooks::NOTIFY_GET, notify::get)
+        .mount(&t_hooks::NOTIFY_PUT, notify::put)
+        .mount(&t_hooks::NOTIFY_ROTATE, notify::rotate)
+        .mount(&t_hooks::NOTIFY_TEST, notify::test)
+        .mount(&t_hooks::NOTIFY_DELETE, notify::delete)
         .mount(&t_types::RELOAD, operator_types::reload)
         .route(
             t_types::CHECK.path,

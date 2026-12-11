@@ -8,6 +8,36 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### Webhooks W4: notifications
+
+- A space's owner can set a notification: `openseat notify -s <space> --url
+  <https address> --on failure|always`, with `--rotate-secret`, `--test` and
+  `--clear`, and `GET`, `PUT`, `POST .../rotate`, `POST .../test` and `DELETE`
+  of `/api/v1/spaces/{name}/notify`. The Hub calls the address when a run
+  ends (the runs mail is about) and when a deployment succeeds or fails, with
+  a body of codes, ids and times, signed with HMAC-SHA-256 over
+  `<seconds>.<body>` in `X-OpenSeat-Signature`, and an `X-OpenSeat-Delivery`
+  id for dropping a second copy. The signing secret (`oshn_...`) is shown
+  once. See [docs/notifications.md](./docs/notifications.md).
+- New keys `notifications.enabled` (default `false`), `notifications.allow_hosts`
+  and `notifications.allow_private_hosts`; all three are items of the node
+  likeness check. While `enabled` is `false` nothing is written or sent and
+  setting one is `409` `notify.disabled`. `openseat-hub check` reports the
+  section and warns when notifications are on with `server.outbound_proxy` set.
+- The row of a call is written by the store in the transaction of the end it
+  reports (`end_run`, `end_run_as`, and new `end_deployment` and
+  `end_deployment_proving`), with the caps of the outbox. The sender runs under
+  the `scheduler` lease: by space, one call of a space at a time, four calls at
+  once of which two are kept for proven spaces, the space's wait of 1, 5, 30
+  minutes and then 2 hours (or a `Retry-After` of at most 2 hours), no
+  redirect followed, ten seconds a call, and a call given up after 24 hours
+  (`expired`). New events `notify.set`, `notify.secret_rotated`,
+  `notify.cleared`, `notify.suspended`, and `notify.failed` and
+  `notify.dropped` once per space and hour.
+- The `Outbound` client of the integrations takes the key its refusal names,
+  and a `post_json` for these calls; the sender depends on a `NotifyPoster`
+  port, which the Hub implements over it.
+
 ### Webhooks W1: the store and the types of hooks and notifications
 
 - Migration 31 (`hooks`, on SQLite and PostgreSQL; 30 is piece 5.2c3's)

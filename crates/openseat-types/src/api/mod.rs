@@ -866,6 +866,12 @@ pub const ROUTES: &[Route] = &[
     hub_socket::APPROVE,
     hub_socket::MY_GRANTS,
     hub_socket::WITHDRAW_GRANT,
+    // Webhooks, W4.
+    hooks::NOTIFY_GET,
+    hooks::NOTIFY_PUT,
+    hooks::NOTIFY_ROTATE,
+    hooks::NOTIFY_TEST,
+    hooks::NOTIFY_DELETE,
 ];
 
 #[cfg(test)]
@@ -911,7 +917,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 104);
+        assert_eq!(ROUTES.len(), 109);
     }
 
     #[test]
@@ -924,7 +930,8 @@ mod tests {
                 &access::PUT,
                 &users::UPDATE,
                 &groups::PUT,
-                &mail::PUT
+                &mail::PUT,
+                &hooks::NOTIFY_PUT
             ]
         );
     }

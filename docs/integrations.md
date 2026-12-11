@@ -144,6 +144,7 @@ are and reported; their users connect again.
 | Polling | A space that follows its source asks where its ref points once every `sources.poll_interval`, with the source owner's token and under every rule of this table. After an answer `403` or `429` nothing is asked with that connection for as long as `Retry-After` says, at most a day, or for an hour. See [deploy-from-git.md](deploy-from-git.md#following-a-branch). |
 | Proxy | `server.outbound_proxy`, if set; the proxy's own host is allowed. See below. |
 | Redirects | Not followed, except by a download. |
+| Notifications | The calls of [notifications.md](./notifications.md) are made with this client and these rules, but with their own `notifications.allow_private_hosts`, and their refusal names that key. |
 | Certificates | The system's authorities, and those in `integrations.ca_file`. The authorities of `ca_file` are trusted for every call to every service, not only the hosts in `allow_private_hosts`: list only an authority you trust for that. |
 
 **Behind a proxy** the Hub cannot see the address the proxy connects to. It

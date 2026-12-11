@@ -62,7 +62,7 @@ pub use config::{
 pub use deploy_log::{DeployLog, DeployLogs, LogFollower, LogRecord};
 pub use deployment::{EndedWork, RecoveryReport, StartupSpecs};
 pub use follower::{FollowParts, FollowReport, HEAD_DEADLINE, MAX_FETCHES, MAX_TRIES};
-pub use notifier::{NotifyParts, NotifyReport};
+pub use notifier::{NotifyAddress, NotifyParts, NotifyReport};
 pub use outbox::{Compose, ComposeFollow, FOLLOW_FAILURES_PER_HOUR, MailParts, OutboxReport};
 pub use output::OutputIndex;
 pub use records::StoreRecords;
