@@ -422,7 +422,7 @@ fn a_user_s_own_instance_is_on_one_node_and_a_second_node_says_where() {
 /// member, the one the change named, and the space has a holder.
 #[test]
 fn a_space_changed_to_one_node_is_on_one_node_within_two_minutes() {
-    let Some((cluster, token, _types)) = three_nodes("a_space_changed_to_one_node") else {
+    let Some((cluster, _token, _types)) = three_nodes("a_space_changed_to_one_node") else {
         return;
     };
     deploy(&cluster, 3, 3, "one", false);

@@ -29,7 +29,10 @@ const HOST: &str = "sales.apps.example.com";
 #[tokio::test]
 async fn a_page_is_sent_to_the_holder_with_the_balancer_cookie() {
     let hub = held_hub(named()).await;
-    let reply = get(HOST, "/report?year=2026").browser().send(hub.addr).await;
+    let reply = get(HOST, "/report?year=2026")
+        .browser()
+        .send(hub.addr)
+        .await;
     assert_eq!(reply.status, 307, "{}", reply.text());
     assert_eq!(
         reply.header("location"),
@@ -59,7 +62,10 @@ async fn forwarded_headers_change_neither_the_address_nor_the_cookie() {
         .send(hub.addr)
         .await;
     assert_eq!(reply.status, 307, "{}", reply.text());
-    assert_eq!(reply.header("location"), Some("https://sales.apps.example.com/x"));
+    assert_eq!(
+        reply.header("location"),
+        Some("https://sales.apps.example.com/x")
+    );
     assert_eq!(
         reply.set_cookie(COOKIE),
         Some("SERVERID=node-b; Path=/; Secure; HttpOnly; SameSite=Lax")

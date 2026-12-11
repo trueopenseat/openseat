@@ -771,10 +771,7 @@ pub async fn a_user_s_own_instance<S: Store>(store: &S) {
         unplaced: 1,
         ..runs(0)
     };
-    store
-        .set_own_entries(&alpha.id, &[unplaced])
-        .await
-        .unwrap();
+    store.set_own_entries(&alpha.id, &[unplaced]).await.unwrap();
     assert_eq!(store.entries_of(site).await.unwrap(), Vec::new());
     assert_eq!(
         store.bound_instance(site, ada).await.unwrap(),

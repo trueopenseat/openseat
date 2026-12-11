@@ -683,7 +683,11 @@ fn sets_cookie_named(value: &[u8], name: Option<&str>) -> bool {
         return false;
     };
     let pair = value.split(|&b| b == b';').next().unwrap_or(value);
-    let set = pair.split(|&b| b == b'=').next().unwrap_or(pair).trim_ascii();
+    let set = pair
+        .split(|&b| b == b'=')
+        .next()
+        .unwrap_or(pair)
+        .trim_ascii();
     let set = String::from_utf8_lossy(set);
     let set = set
         .strip_prefix("__Host-")

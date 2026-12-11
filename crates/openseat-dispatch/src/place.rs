@@ -588,8 +588,9 @@ impl Dispatcher {
         // No call is half applied while this is held.
         let _alone = Arc::clone(&ctx.place_ops).write_owned().await;
         let spaces: Vec<Arc<Shared>> = self.all_spaces();
-        let mut running: BTreeMap<(SpaceId, VersionId, i64, Option<UserId>), (u32, u32)> =
-            BTreeMap::new();
+        // Places held, and instances of users that run without one.
+        type Key = (SpaceId, VersionId, i64, Option<UserId>);
+        let mut running: BTreeMap<Key, (u32, u32)> = BTreeMap::new();
         for shared in &spaces {
             let core = shared.lock();
             for instance in core.instances.values() {
@@ -620,14 +621,16 @@ impl Dispatcher {
         }
         let running: Vec<RunningPlaces> = running
             .into_iter()
-            .map(|((space, version, wanted, user), (count, unplaced))| RunningPlaces {
-                space,
-                version,
-                wanted,
-                user,
-                count,
-                unplaced,
-            })
+            .map(
+                |((space, version, wanted, user), (count, unplaced))| RunningPlaces {
+                    space,
+                    version,
+                    wanted,
+                    user,
+                    count,
+                    unplaced,
+                },
+            )
             .collect();
         let dropped = timed(ctx, COMPARE_LIMIT, placed.placement.compare(&running))
             .await
@@ -1112,7 +1115,7 @@ impl SpaceCore {
                 // stopped, and the event says why (52c1b-fix L5).
                 Answered::Elsewhere(why) => {
                     if self.stop(&instance, why.cause(), now) {
-                        stopped_event(self, why, &[instance.clone()], version);
+                        stopped_event(self, why, std::slice::from_ref(&instance), version);
                     }
                 }
                 Answered::Refused | Answered::Over(_) => {}

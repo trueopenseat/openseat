@@ -769,10 +769,12 @@ impl Cluster {
     /// [`Cluster::first_admin_unconfirmed`].
     pub fn first_admin(&self, index: usize) -> String {
         let token = self.first_admin_unconfirmed(index);
-        let confirmed = self
-            .node(index)
-            .api()
-            .request("POST", "/api/v1/admin/nodes/confirmation", Some(&token), Some("{}"));
+        let confirmed = self.node(index).api().request(
+            "POST",
+            "/api/v1/admin/nodes/confirmation",
+            Some(&token),
+            Some("{}"),
+        );
         assert_eq!(confirmed.status, 200, "{}", confirmed.text());
         token
     }

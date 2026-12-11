@@ -89,7 +89,6 @@ class Server(socketserver.ThreadingUnixStreamServer):
 Server(sys.argv[1], Handler).serve_forever()
 "#;
 
-
 /// `nodes` nodes with the `[cluster]` times and the cookie's name, and a
 /// directory of content types; none is started. `None` where the test
 /// cannot run.
@@ -217,12 +216,7 @@ fn holder(cluster: &Cluster) -> Option<String> {
 }
 
 /// A request for the space to `node`, as a browser (`page`) or not.
-fn ask(
-    node: &cluster::Node,
-    token: &str,
-    page: bool,
-    cookie: Option<&str>,
-) -> common::Reply {
+fn ask(node: &cluster::Node, token: &str, page: bool, cookie: Option<&str>) -> common::Reply {
     let bearer = format!("Bearer {token}");
     let mut headers = vec![("Authorization", bearer.as_str())];
     if page {
@@ -234,7 +228,14 @@ fn ask(
     if let Some(cookie) = cookie {
         headers.push(("Cookie", cookie));
     }
-    common::http(node.port(), "GET", &node.space_host(SPACE), "/", &headers, None)
+    common::http(
+        node.port(),
+        "GET",
+        &node.space_host(SPACE),
+        "/",
+        &headers,
+        None,
+    )
 }
 
 /// Visitors at the nodes until [`Load::stop`].
@@ -330,7 +331,11 @@ fn a_space_on_one_node_holds_entries_of_one_member_and_the_others_say_where() {
     // a node that does not hold the space is refused, not sent again.
     let again = ask(other, &token, true, Some("openseat_elsewhere=1"));
     assert_eq!(again.status, 503, "{}", again.text());
-    assert!(again.text().contains("held by the node"), "{}", again.text());
+    assert!(
+        again.text().contains("held by the node"),
+        "{}",
+        again.text()
+    );
     assert_eq!(again.header("x-openseat-held-by"), Some(held.as_str()));
     // A request that is not a page: `503` with the holder's name.
     let api = ask(other, &token, false, None);
@@ -357,7 +362,8 @@ fn a_deployment_sent_to_a_node_that_is_not_the_holder_is_run_by_the_holder() {
     };
     let dir = cluster.dir().join("projects").join("doc");
     std::fs::create_dir_all(&dir).unwrap();
-    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/output-script");
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/output-script");
     for file in ["build.sh", "notes.txt"] {
         std::fs::copy(fixtures.join(file), dir.join(file)).unwrap();
     }
@@ -439,13 +445,19 @@ fn a_second_node_waits_for_the_confirmation_and_a_third_is_not_asked_again() {
     eventually(
         "the second node to say it waits for the confirmation",
         Duration::from_secs(60),
-        || cluster.node(1).log().contains("node.unconfirmed")
-            || cluster.node(1).log().contains("confirm"),
+        || {
+            cluster.node(1).log().contains("node.unconfirmed")
+                || cluster.node(1).log().contains("confirm")
+        },
     );
     // Without `--yes` nothing is changed.
     let listed = cluster.cli("admin", None, &["admin", "nodes", "confirm"], None);
     assert_eq!(listed.code, 0, "{}", listed.all());
-    assert!(listed.stdout.contains("Nothing was changed"), "{}", listed.all());
+    assert!(
+        listed.stdout.contains("Nothing was changed"),
+        "{}",
+        listed.all()
+    );
     std::thread::sleep(Duration::from_secs(4));
     assert_eq!(state_of(&second).as_deref(), Some("joining"));
     // With `--yes` it is recorded, and the node becomes active.
@@ -465,5 +477,9 @@ fn a_second_node_waits_for_the_confirmation_and_a_third_is_not_asked_again() {
         || state_of(&third).as_deref() == Some("active"),
     );
     let again = cluster.cli("admin", None, &["admin", "nodes", "confirm"], None);
-    assert!(again.stdout.contains("Already confirmed"), "{}", again.all());
+    assert!(
+        again.stdout.contains("Already confirmed"),
+        "{}",
+        again.all()
+    );
 }

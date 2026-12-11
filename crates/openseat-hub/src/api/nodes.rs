@@ -11,7 +11,8 @@ use openseat_store::model::{Beat, EndedWhy, Member, MemberState, Millis};
 use openseat_store::repo::MemberRepo;
 use openseat_types::api::Timestamp;
 use openseat_types::api::nodes::{
-    Confirmation, ConfirmationSpace, NodeDifference, NodeEnded, NodeLikeness, NodeState, NodeStatus, NodeStorage, NodesResponse,
+    Confirmation, ConfirmationSpace, NodeDifference, NodeEnded, NodeLikeness, NodeState,
+    NodeStatus, NodeStorage, NodesResponse,
 };
 use std::sync::Arc;
 
@@ -169,8 +170,8 @@ pub async fn list(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Resp
 
 /// The spaces that have data and set no `capacity.nodes` (C98).
 async fn unset_with_data(app: &App) -> ApiResult<Vec<ConfirmationSpace>> {
-    use openseat_store::repo::SpaceRepo;
     use openseat_store::model::SpaceKind;
+    use openseat_store::repo::SpaceRepo;
     let mut found = Vec::new();
     for space in app.store.list_spaces().await? {
         if space.kind != SpaceKind::Service || space.settings.capacity.nodes.is_some() {
@@ -178,7 +179,11 @@ async fn unset_with_data(app: &App) -> ApiResult<Vec<ConfirmationSpace>> {
         }
         // A space whose data cannot be looked at is listed: the
         // administrator is told more rather than less.
-        let empty = app.backends.space_data_empty(space.id).await.unwrap_or(false);
+        let empty = app
+            .backends
+            .space_data_empty(space.id)
+            .await
+            .unwrap_or(false);
         if !empty {
             found.push(ConfirmationSpace {
                 name: space.name.to_string(),
@@ -291,14 +296,35 @@ mod tests {
         let before = r#"{"storage":"answers"}"#;
         let now = 1_000_000;
         let rows = vec![
-            (member("fresh", 1, MemberState::Active, &[]), beat(now - 1_000, Some(&two))),
-            (member("idle", 2, MemberState::Active, &[]), beat(now - 1_000, Some(none))),
-            (member("old", 3, MemberState::Active, &[]), beat(now - 600_000, Some(&two))),
-            (member("early", 4, MemberState::Active, &[]), beat(now - 1_000, Some(before))),
-            (member("nothing", 5, MemberState::Active, &[]), beat(now - 1_000, None)),
+            (
+                member("fresh", 1, MemberState::Active, &[]),
+                beat(now - 1_000, Some(&two)),
+            ),
+            (
+                member("idle", 2, MemberState::Active, &[]),
+                beat(now - 1_000, Some(none)),
+            ),
+            (
+                member("old", 3, MemberState::Active, &[]),
+                beat(now - 600_000, Some(&two)),
+            ),
+            (
+                member("early", 4, MemberState::Active, &[]),
+                beat(now - 1_000, Some(before)),
+            ),
+            (
+                member("nothing", 5, MemberState::Active, &[]),
+                beat(now - 1_000, None),
+            ),
         ];
         let nodes = listed(rows, now, None);
-        let of = |name: &str| nodes.iter().find(|node| node.name == name).unwrap().instances;
+        let of = |name: &str| {
+            nodes
+                .iter()
+                .find(|node| node.name == name)
+                .unwrap()
+                .instances
+        };
         assert_eq!(of("fresh"), Some(2));
         assert_eq!(of("idle"), Some(0));
         assert_eq!(of("old"), None);

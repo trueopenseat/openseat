@@ -1250,7 +1250,11 @@ async fn a_rejoin_that_finds_the_row_on_another_node_stops_its_own_instance() {
     assert_eq!(compared.stopped, vec![instance.clone()]);
     let over = h.events.of("space.user_elsewhere");
     assert_eq!(over.len(), 1);
-    assert_eq!(h.events.count("space.over_limit"), 0, "[52c2 L6] not over the limit");
+    assert_eq!(
+        h.events.count("space.over_limit"),
+        0,
+        "[52c2 L6] not over the limit"
+    );
     assert_eq!(over[0].detail["instances"][0], instance.as_str());
     assert_eq!(
         h.events.last_cause("instance.stopping").as_deref(),
@@ -1646,7 +1650,11 @@ async fn a_starting_instance_counts_for_its_slots_in_what_the_node_publishes() {
 async fn a_refused_reclaim_is_told_apart_by_its_kind() {
     for (claims, cause, event) in [
         (Claims::Held, "space_elsewhere", "space.held_elsewhere"),
-        (Claims::UserElsewhere, "session_elsewhere", "space.user_elsewhere"),
+        (
+            Claims::UserElsewhere,
+            "session_elsewhere",
+            "space.user_elsewhere",
+        ),
         (Claims::Full, "over_limit", "space.over_limit"),
     ] {
         let (_places, h, _node, _app, _instance) = kept_by_a_visitor_then(claims).await;
@@ -1657,7 +1665,11 @@ async fn a_refused_reclaim_is_told_apart_by_its_kind() {
             Some(cause),
             "{claims:?}"
         );
-        for other in ["space.over_limit", "space.held_elsewhere", "space.user_elsewhere"] {
+        for other in [
+            "space.over_limit",
+            "space.held_elsewhere",
+            "space.user_elsewhere",
+        ] {
             if other != event {
                 assert_eq!(h.events.count(other), 0, "{claims:?} {other}");
             }
