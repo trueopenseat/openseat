@@ -934,6 +934,24 @@ impl SpaceCore {
         self.refuse_held(now);
         self.rollout_output(id, Vec::new());
         self.forget(id);
+        // The space is another node's: what this node still runs of it
+        // is stopped, as for any change, and says why (C75). Its places
+        // are given back as each instance ends.
+        let others: Vec<(InstanceId, VersionId)> = self
+            .instances
+            .values()
+            .filter(|other| !other.state.is_terminal())
+            .map(|other| (other.id.clone(), other.version_id))
+            .collect();
+        let mut stopped: BTreeMap<VersionId, Vec<InstanceId>> = BTreeMap::new();
+        for (other, version) in others {
+            if self.stop(&other, Why::Held.cause(), now) {
+                stopped.entry(version).or_default().push(other);
+            }
+        }
+        for (version, ids) in stopped {
+            stopped_event(self, Why::Held, &ids, version);
+        }
     }
 
     /// A user's own instance got no place: the row of that user among

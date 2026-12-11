@@ -1499,3 +1499,37 @@ async fn a_start_refused_as_held_is_answered_with_the_holder() {
     assert_eq!(refusal.holder.as_deref(), Some("name-of-the-holder"));
     assert_eq!(h.events.count("instance.crashed"), 0);
 }
+
+/// [C75] A start refused because another node holds the space stops what
+/// this node still runs of it, and the event says why; the instance that
+/// was refused never ran.
+#[tokio::test]
+async fn a_start_refused_as_held_stops_what_the_node_still_runs_of_the_space() {
+    let places = Places::default();
+    let h = Hub::new();
+    let _node = h.join(&places, None);
+    let app = service(4);
+    wanted(&h, &app, "h1").await;
+    // One visitor keeps the one slot of the one instance there is.
+    let first = asking(&h, &app);
+    h.run(secs(3)).await;
+    let Acquired::Granted(lease) = first.await.unwrap() else {
+        panic!("the first visitor got no slot");
+    };
+    assert_eq!(h.in_state(app.space, InstanceState::Ready).len(), 1);
+    // Another node now holds the space; the next visitor needs a start.
+    places.claims(Claims::Held);
+    let second = asking(&h, &app);
+    h.run(secs(3)).await;
+    let Acquired::AtCapacity(refusal) = second.await.unwrap() else {
+        panic!("the second visitor was not refused");
+    };
+    assert_eq!(refusal.code, ErrorCode::NodeSpaceElsewhere);
+    h.settle().await;
+    assert_eq!(h.events.of("space.held_elsewhere").len(), 1);
+    assert_eq!(
+        h.events.last_cause("instance.stopping").as_deref(),
+        Some("space_elsewhere")
+    );
+    drop(lease);
+}

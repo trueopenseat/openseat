@@ -416,3 +416,48 @@ fn a_user_s_own_instance_is_on_one_node_and_a_second_node_says_where() {
     // The first node goes on serving the user.
     assert_eq!(ask(cluster.node(0), &token).1, "one -");
 }
+
+/// [5.2c3, C75] A space changed to `capacity.nodes = "one"` while three
+/// nodes hold instances of it: within two minutes the entries are of one
+/// member, the one the change named, and the space has a holder.
+#[test]
+fn a_space_changed_to_one_node_is_on_one_node_within_two_minutes() {
+    let Some((cluster, token, _types)) = three_nodes("a_space_changed_to_one_node") else {
+        return;
+    };
+    deploy(&cluster, 3, 3, "one", false);
+    eventually(
+        "three places held by at least two nodes",
+        Duration::from_secs(120),
+        || all_places(&cluster) == 3 && places(&cluster).len() >= 2,
+    );
+    let dir = project(&cluster);
+    let file = dir.join("openseat.toml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(
+        &file,
+        text.replace("[capacity]\n", "[capacity]\nnodes = \"one\"\n"),
+    )
+    .unwrap();
+    let deployed = cluster.cli("admin", Some(&dir), &["deploy"], None);
+    assert_eq!(deployed.code, 0, "{}", deployed.all());
+    let changed = Instant::now();
+    eventually(
+        "the entries to be of one member",
+        Duration::from_secs(120),
+        || places(&cluster).len() <= 1 && places_behind(&cluster) == 0,
+    );
+    assert!(changed.elapsed() < Duration::from_secs(120));
+    let holder = cluster.database().sql(&format!(
+        "SELECT n.name AS node FROM space_placement p \
+         JOIN spaces s ON s.id = p.space_id \
+         JOIN nodes n ON n.id = p.holder WHERE s.name = '{SPACE}'"
+    ));
+    assert_eq!(holder.len(), 1, "the space has no holder");
+    let held = holder[0]["node"].as_str().unwrap();
+    assert!(
+        places(&cluster).keys().all(|node| node == held),
+        "{:?} against the holder {held}",
+        places(&cluster)
+    );
+}
