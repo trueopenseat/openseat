@@ -733,6 +733,25 @@ impl AccessRepo for PgStore {
             std::slice::from_ref(change),
             now,
             true,
+            None,
+        )
+        .await
+    }
+
+    async fn change_secret_if(
+        &self,
+        space: SpaceId,
+        change: &SecretChange,
+        present: bool,
+        now: Millis,
+    ) -> StoreResult<i64> {
+        self.secret_changes(
+            "change_secret_if",
+            space,
+            std::slice::from_ref(change),
+            now,
+            true,
+            Some(present),
         )
         .await
     }
@@ -743,7 +762,7 @@ impl AccessRepo for PgStore {
         changes: &[SecretChange],
         now: Millis,
     ) -> StoreResult<i64> {
-        self.secret_changes("change_secrets", space, changes, now, false)
+        self.secret_changes("change_secrets", space, changes, now, false, None)
             .await
     }
 }
@@ -758,6 +777,7 @@ impl PgStore {
         changes: &[SecretChange],
         now: Millis,
         strict: bool,
+        expect: Option<bool>,
     ) -> StoreResult<i64> {
         let space = space.to_string();
         with_retry!(self, method, |tx| {
@@ -776,6 +796,25 @@ impl PgStore {
             else {
                 return Err(StoreError::NotFound.into());
             };
+            // What the caller was shown of the secret, checked after the
+            // space's row is locked, in this transaction (DB-28 (2)).
+            if let Some(present) = expect {
+                let name = match &changes[0] {
+                    SecretChange::Set { name, .. } | SecretChange::Delete { name } => name,
+                };
+                let found = tx
+                    .optional(
+                        sql("SELECT 1 AS one FROM secrets WHERE space_id = $1 AND name = $2")
+                            .bind(&space)
+                            .bind(name),
+                        |_| Ok(()),
+                    )
+                    .await?
+                    .is_some();
+                if found != present {
+                    return Err(StoreError::Conflict.into());
+                }
+            }
             for change in changes {
                 match change {
                     SecretChange::Set {

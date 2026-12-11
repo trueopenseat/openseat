@@ -138,14 +138,34 @@ const PINS: &[(&str, usize, &str)] = &[
         "0c436954c75269b79b4af8a72dc3d53268154781650a7dd65b021480df95f6a5",
     ),
     (
-        "migrations/sqlite/0026_confirm.sql",
+        "migrations/sqlite/0026_dashboard_token.sql",
         0,
-        "0470dd3349766fc9968d8f0286579c1d23d35ebb7fbcf737e01a3ec7651818c2",
+        "919ff142c5eda82dcaac68988364e5bb0f9536f6921de7c0eed2d7beaee14283",
+    ),
+    (
+        "migrations/sqlite/0027_reviews.sql",
+        0,
+        "bc3a1a9ade0a610c69762c5d68b6164be0e91230f74dac878de44fd813518353",
+    ),
+    (
+        "migrations/sqlite/0028_review_proofs.sql",
+        0,
+        "aabb6a2fc12d17ccd4e3e0145d82b7489d6a6b1e0252046436b7dcaabc507773",
+    ),
+    (
+        "migrations/sqlite/0029_change_note.sql",
+        0,
+        "e705e0d7323644e385ca280a8dc2caf5e579cb64e4ca219c025c04c0b700418a",
+    ),
+    (
+        "migrations/sqlite/0030_confirm.sql",
+        0,
+        "970f37a21bbc9d1c75b19bf9e66bf1612864f4249eced7f61198d2d8a6b06eae",
     ),
     (
         "src/sqlite/accounts.rs",
         57,
-        "bd3f8099d03527a1f35a503b1636f84f8fca00a0548008f373a28e6ae3fcaa9e",
+        "bcb0e5e7d4b3c126245f73f9fa3476d109f262688f910e8dd0fa0703338c4e2a",
     ),
     (
         "src/sqlite/addresses.rs",
@@ -163,9 +183,14 @@ const PINS: &[(&str, usize, &str)] = &[
         "65b6f8c0d7bf84dc42464dc063d14a4902f265d0d234b2ec9b8bb55f95f82ac1",
     ),
     (
+        "src/sqlite/dashboard.rs",
+        11,
+        "054bfbb58fd2a8f6d1bc88b331aa175ef0f758d432096e8777cfda6d1d3b72ec",
+    ),
+    (
         "src/sqlite/deploys.rs",
         30,
-        "a372b1ef5cc5d8b00a5327d4d0ea5081b4e9c49e044e08e91d894014f61a0f5f",
+        "7eb63d315c676da1283727e107174384ec9d3850c727268573a0a139f7d204dc",
     ),
     (
         "src/sqlite/environments.rs",
@@ -229,8 +254,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/placement.rs",
-        41,
-        "dcb02bcb1e706f9cd6663228319db7a32c4a43984db5fea03a98806b58199b27",
+        42,
+        "f38f68d37041c986c8ba39615efbe36f9a81b9e7dd861e05c6859368083fd6cf",
     ),
     (
         "src/sqlite/providers.rs",
@@ -246,6 +271,11 @@ const PINS: &[(&str, usize, &str)] = &[
         "src/sqlite/remains.rs",
         13,
         "92bd483355888df33d91e7089136c10ae1300a62f5536e216845681e779f01cd",
+    ),
+    (
+        "src/sqlite/reviews.rs",
+        10,
+        "9825cb29c3f635c116d3daff1c6cb250381d9b580b423457e3f8391ba878af99",
     ),
     (
         "src/sqlite/runs.rs",
@@ -274,13 +304,13 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/sessions.rs",
-        18,
-        "3e0dcdc465e4946459cd7e13bc2a5378ba8cac3dbd8397bf7ccddd877df7ba74",
+        20,
+        "8be9b1b7337c8e42710eed90ea72dbdb08ab4d6c9369101f4a03bb75edcbb8b5",
     ),
     (
         "src/sqlite/spaces.rs",
-        79,
-        "3776af8234ec4304e3050c6ca5152fda8cd19fb9ccebaf527981b68339ca9cee",
+        80,
+        "201538e267195e1928626342d2f7e521d362de6317873bc291abd93147d3bf16",
     ),
     (
         "src/sqlite/variants.rs",

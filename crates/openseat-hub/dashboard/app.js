@@ -1,4 +1,1083 @@
-// A placeholder. The dashboard's own code is added here by a later piece,
-// as built files listed in src/dashboard.rs.
 "use strict";
-document.getElementById("app").setAttribute("data-ready", "true");
+const TAGS = [
+    "a", "bdi", "button", "code", "dd", "details", "div", "dl", "dt", "h1", "h2", "h3",
+    "header", "input", "label", "li", "main", "nav", "ol", "p", "pre", "section", "span",
+    "summary", "table", "tbody", "td", "th", "thead", "tr", "ul",
+];
+const ATTRIBUTES = [
+    "aria-busy", "aria-current", "aria-label", "aria-live", "aria-selected", "class", "disabled",
+    "hidden", "href", "id", "open", "placeholder", "rel", "role", "scope", "tabindex", "title",
+    "type", "value", "data-state",
+];
+const ADDRESSES = new Set(["http:", "https:"]);
+function checkedHref(href) {
+    if (href.startsWith("#/") || href === "#main") {
+        return href;
+    }
+    let url;
+    try {
+        url = new URL(href);
+    }
+    catch {
+        return null;
+    }
+    if (url.protocol !== "https:" && !(url.protocol === "http:" && localTestPage() && isLocalTest(url.hostname))) {
+        return null;
+    }
+    if (url.username !== "" || url.password !== "") {
+        return null;
+    }
+    return url.href;
+}
+function localTestPage() {
+    return isLocalTest(new URL(document.baseURI).hostname);
+}
+function isLocalTest(host) {
+    return host === "localhost" || host.endsWith(".test") || host.endsWith(".localhost");
+}
+function h(tag, attrs, ...kids) {
+    if (!TAGS.includes(tag)) {
+        throw new Error("a tag that is not on the list");
+    }
+    const el = document.createElement(tag);
+    if (attrs !== null) {
+        for (const name of ATTRIBUTES) {
+            const value = attrs[name];
+            if (value === undefined || value === false) {
+                continue;
+            }
+            if (value === true) {
+                el.setAttribute(name, "");
+            }
+            else if (name === "href") {
+                const checked = checkedHref(value);
+                if (checked !== null) {
+                    el.setAttribute("href", checked);
+                    if (!checked.startsWith("#")) {
+                        el.setAttribute("rel", "noreferrer noopener");
+                    }
+                }
+            }
+            else if (name !== "rel") {
+                el.setAttribute(name, value);
+            }
+        }
+    }
+    append(el, kids);
+    return el;
+}
+function append(parent, kids) {
+    for (const kid of kids) {
+        if (kid === null || kid === undefined) {
+            continue;
+        }
+        parent.appendChild(typeof kid === "string" ? document.createTextNode(kid) : kid);
+    }
+}
+function mount(parent, ...kids) {
+    const nodes = [];
+    for (const kid of kids) {
+        if (kid !== null && kid !== undefined) {
+            nodes.push(typeof kid === "string" ? document.createTextNode(kid) : kid);
+        }
+    }
+    parent.replaceChildren(...nodes);
+}
+function on(el, handlers) {
+    if (handlers.click) {
+        el.addEventListener("click", handlers.click);
+    }
+    if (handlers.input) {
+        el.addEventListener("input", handlers.input);
+    }
+    return el;
+}
+function route(...parts) {
+    return "#/" + parts.map((part) => encodeURIComponent(part)).join("/");
+}
+function link(href, ...kids) {
+    return h("a", { href }, ...kids);
+}
+function addressLink(address) {
+    const checked = checkedHref(address);
+    if (checked === null || checked.startsWith("#") || !ADDRESSES.has(new URL(checked).protocol)) {
+        return null;
+    }
+    return link(checked, "Open ", bdi(new URL(checked).host));
+}
+function bdi(text) {
+    return h("bdi", null, visible(cut(text, 200)));
+}
+function add(parent, kid) {
+    append(parent, [kid]);
+}
+function focusHeading() {
+    const heading = document.querySelector("h1");
+    if (heading instanceof HTMLElement) {
+        heading.setAttribute("tabindex", "-1");
+        heading.focus();
+    }
+}
+function whenTheRouteChanges(run) {
+    window.addEventListener("hashchange", run);
+}
+const MARKS = {
+    0x09: "␉",
+    0x1b: "␛",
+    0x7f: "␡",
+};
+function mark(code) {
+    const named = MARKS[code];
+    if (named !== undefined) {
+        return named;
+    }
+    if (code < 0x20) {
+        return String.fromCharCode(0x2400 + code);
+    }
+    return "⟨" + code.toString(16) + "⟩";
+}
+function isBidiOrControl(code) {
+    return (code < 0x20 ||
+        (code >= 0x7f && code <= 0x9f) ||
+        code === 0x061c ||
+        code === 0x200e ||
+        code === 0x200f ||
+        (code >= 0x202a && code <= 0x202e) ||
+        (code >= 0x2066 && code <= 0x2069));
+}
+function visible(text) {
+    let out = "";
+    for (const ch of text) {
+        const code = ch.codePointAt(0) ?? 0;
+        out += isBidiOrControl(code) ? mark(code) : ch;
+    }
+    return out;
+}
+function cut(text, max) {
+    const chars = Array.from(text);
+    return chars.length <= max ? text : chars.slice(0, max).join("") + "…";
+}
+const TIME = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})/;
+function when(stamp) {
+    if (stamp === null || stamp === undefined) {
+        return "";
+    }
+    const m = TIME.exec(stamp);
+    return m === null ? visible(cut(stamp, 40)) : (m[1] ?? "") + " " + (m[2] ?? "") + " UTC";
+}
+function spaceStateWords(state) {
+    switch (state) {
+        case "not_deployed":
+            return "Nothing is deployed yet.";
+        case "idle":
+            return "Deployed. No instance runs; one starts on the next request.";
+        case "starting":
+            return "The first instance is starting.";
+        case "serving":
+            return "Serving.";
+        case "at_capacity":
+            return "Every slot is in use and no further instance may start.";
+        case "crash_loop":
+            return "Instances keep crashing. The Hub tries again later.";
+        case "platform_changed":
+            return "Its environment was built for another platform. Deploy it again.";
+        default:
+            return visible(cut(state.replace(/_/g, " "), 40));
+    }
+}
+function words(state) {
+    return visible(cut(state.replace(/_/g, " "), 40));
+}
+const RENEW_BEFORE_MS = 120_000;
+const MAX_FRAME_BYTES = 1_000_000;
+const ASSUMED_LIFE_MS = 300_000;
+let token = null;
+let endsAt = 0;
+let sentForRenewal = null;
+let renewing = null;
+let hubOrigin = "";
+function setHubOrigin(origin) {
+    hubOrigin = origin;
+}
+function getHubOrigin() {
+    return hubOrigin;
+}
+function haveToken() {
+    return token !== null;
+}
+function lifeOf(response, answer) {
+    if (typeof answer.expires_in === "number" && Number.isFinite(answer.expires_in)) {
+        return Math.max(0, answer.expires_in * 1000);
+    }
+    const date = response.headers.get("Date");
+    if (date !== null && typeof answer.expires_at === "string") {
+        const hubNow = Date.parse(date);
+        const hubEnd = Date.parse(answer.expires_at);
+        if (!Number.isNaN(hubNow) && !Number.isNaN(hubEnd)) {
+            return Math.max(0, hubEnd - hubNow);
+        }
+    }
+    return ASSUMED_LIFE_MS;
+}
+function setToken(value, life, arrived) {
+    token = value;
+    endsAt = arrived + life;
+}
+function forgetToken() {
+    token = null;
+    endsAt = 0;
+    sentForRenewal = null;
+}
+function failure(status, body) {
+    const parsed = (body ?? {});
+    return {
+        status,
+        code: typeof parsed.code === "string" ? parsed.code : "",
+        message: typeof parsed.message === "string" ? parsed.message : "The request failed.",
+    };
+}
+async function readBody(response) {
+    let text;
+    try {
+        text = await response.text();
+    }
+    catch {
+        return null;
+    }
+    if (text === "") {
+        return null;
+    }
+    try {
+        return JSON.parse(text);
+    }
+    catch {
+        return null;
+    }
+}
+function renew() {
+    if (renewing !== null) {
+        return renewing;
+    }
+    const current = token;
+    const run = async () => {
+        if (current === null) {
+            return;
+        }
+        if (current === sentForRenewal) {
+            forgetToken();
+            throw failure(401, null);
+        }
+        sentForRenewal = current;
+        let response;
+        try {
+            response = await fetch(hubOrigin + "/api/v1/auth/dashboard-token/renew", {
+                method: "POST",
+                credentials: "omit",
+                headers: { Authorization: "Bearer " + current },
+            });
+        }
+        catch {
+            forgetToken();
+            throw failure(0, null);
+        }
+        const arrived = performance.now();
+        const body = await readBody(response);
+        if (!response.ok) {
+            forgetToken();
+            throw failure(response.status, body);
+        }
+        const answer = (body ?? {});
+        if (typeof answer.token !== "string") {
+            forgetToken();
+            throw failure(response.status, null);
+        }
+        setToken(answer.token, lifeOf(response, answer), arrived);
+    };
+    renewing = run().finally(() => {
+        renewing = null;
+    });
+    return renewing;
+}
+async function fresh() {
+    if (renewing !== null) {
+        await renewing;
+    }
+    else if (token !== null && performance.now() > endsAt - RENEW_BEFORE_MS) {
+        await renew();
+    }
+    if (token === null) {
+        throw failure(401, null);
+    }
+    return token;
+}
+async function call(path) {
+    let bearer;
+    try {
+        bearer = await fresh();
+    }
+    catch (e) {
+        return unauthenticated(e);
+    }
+    const response = await fetch(hubOrigin + path, {
+        method: "GET",
+        credentials: "omit",
+        headers: { Authorization: "Bearer " + bearer },
+    });
+    const body = await readBody(response);
+    if (response.status === 401) {
+        return unauthenticated(failure(401, body));
+    }
+    if (!response.ok) {
+        throw failure(response.status, body);
+    }
+    onCallSucceeded();
+    return body;
+}
+function unauthenticated(e) {
+    forgetToken();
+    onUnauthenticated();
+    if (e.status === 401) {
+        throw e;
+    }
+    throw failure(401, null);
+}
+async function follow(path, signal, onFrame) {
+    let bearer;
+    try {
+        bearer = await fresh();
+    }
+    catch (e) {
+        return unauthenticated(e);
+    }
+    const response = await fetch(hubOrigin + path, {
+        method: "GET",
+        credentials: "omit",
+        headers: { Authorization: "Bearer " + bearer, Accept: "text/event-stream" },
+        signal,
+    });
+    if (!response.ok || response.body === null) {
+        const body = await readBody(response);
+        if (response.status === 401) {
+            unauthenticated(failure(401, body));
+        }
+        throw failure(response.status, body);
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done) {
+            return;
+        }
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n?/g, "\n");
+        if (buffer.length > MAX_FRAME_BYTES) {
+            throw failure(0, null);
+        }
+        let end = buffer.indexOf("\n\n");
+        while (end >= 0) {
+            const frame = parseFrame(buffer.slice(0, end));
+            buffer = buffer.slice(end + 2);
+            if (frame !== null) {
+                onFrame(frame);
+            }
+            end = buffer.indexOf("\n\n");
+        }
+    }
+}
+function parseFrame(block) {
+    let event = "message";
+    let id = null;
+    const data = [];
+    for (const line of block.split("\n")) {
+        if (line === "" || line.startsWith(":")) {
+            continue;
+        }
+        const colon = line.indexOf(":");
+        const field = colon < 0 ? line : line.slice(0, colon);
+        let value = colon < 0 ? "" : line.slice(colon + 1);
+        if (value.startsWith(" ")) {
+            value = value.slice(1);
+        }
+        if (field === "event") {
+            event = value;
+        }
+        else if (field === "data") {
+            data.push(value);
+        }
+        else if (field === "id") {
+            id = value;
+        }
+    }
+    return data.length === 0 ? null : { event, data: data.join("\n"), id };
+}
+function itemsOf(answer) {
+    return Array.isArray(answer) ? answer : answer.items;
+}
+async function exchangeCode(code, secret) {
+    let response;
+    try {
+        response = await fetch(hubOrigin + "/api/v1/auth/dashboard-token", {
+            method: "POST",
+            credentials: "omit",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ code, secret }),
+        });
+    }
+    catch {
+        return false;
+    }
+    const arrived = performance.now();
+    if (!response.ok) {
+        return false;
+    }
+    const body = (await readBody(response));
+    if (body === null || typeof body !== "object" || typeof body.token !== "string") {
+        return false;
+    }
+    setToken(body.token, lifeOf(response, body), arrived);
+    return true;
+}
+const PENDING = "openseat.dashboard.pending";
+const ATTEMPTS = "openseat.dashboard.attempts";
+const MAX_ATTEMPTS = 3;
+const TRIP_LIMIT_MS = 5 * 60_000;
+const SECRET_FORM = /^[A-Za-z0-9_-]{43}$/;
+const ROUTE_FORM = /^#\/[A-Za-z0-9._~%\/-]{0,300}$/;
+function base64url(bytes) {
+    let text = "";
+    for (const b of bytes) {
+        text += String.fromCharCode(b);
+    }
+    return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function randomText() {
+    const bytes = new Uint8Array(32);
+    crypto.getRandomValues(bytes);
+    return base64url(bytes);
+}
+async function digestOf(secret) {
+    const bytes = new TextEncoder().encode(secret);
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    return base64url(new Uint8Array(digest));
+}
+function codeFromFragment() {
+    const fragment = window.location.hash.replace(/^#\/?/, "");
+    if (!fragment.includes("code=")) {
+        return null;
+    }
+    const params = new URLSearchParams(fragment);
+    const code = params.get("code");
+    const state = params.get("state");
+    return code !== null && state !== null ? { code, state } : null;
+}
+function stored(key) {
+    try {
+        return window.sessionStorage.getItem(key);
+    }
+    catch {
+        return null;
+    }
+}
+function store(key, value) {
+    try {
+        window.sessionStorage.setItem(key, value);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+function unstore(key) {
+    try {
+        window.sessionStorage.removeItem(key);
+    }
+    catch {
+    }
+}
+function recent(made) {
+    if (typeof made !== "number") {
+        return false;
+    }
+    const age = Date.now() - made;
+    return age >= 0 && age <= TRIP_LIMIT_MS;
+}
+function attemptsMade() {
+    const text = stored(ATTEMPTS);
+    if (text === null) {
+        return 0;
+    }
+    try {
+        const record = JSON.parse(text);
+        return typeof record.n === "number" && recent(record.made) ? record.n : 0;
+    }
+    catch {
+        return 0;
+    }
+}
+function dropStaleTrip() {
+    const text = stored(PENDING);
+    if (text !== null) {
+        let made = null;
+        try {
+            made = JSON.parse(text).made;
+        }
+        catch {
+            made = null;
+        }
+        if (!recent(made)) {
+            unstore(PENDING);
+        }
+    }
+    if (stored(ATTEMPTS) !== null && attemptsMade() === 0) {
+        unstore(ATTEMPTS);
+    }
+}
+let trip = null;
+function goThroughTheHub() {
+    if (trip === null) {
+        trip = makeTrip().then((going) => {
+            if (!going) {
+                trip = null;
+            }
+            return going;
+        });
+    }
+    return trip;
+}
+async function makeTrip() {
+    const tried = attemptsMade();
+    if (tried >= MAX_ATTEMPTS) {
+        return false;
+    }
+    const secret = randomText();
+    const state = randomText().slice(0, 22);
+    const at = window.location.hash;
+    const kept = store(ATTEMPTS, JSON.stringify({ n: tried + 1, made: Date.now() })) &&
+        store(PENDING, JSON.stringify({ secret, state, at: ROUTE_FORM.test(at) ? at : "#/", made: Date.now() }));
+    if (!kept) {
+        return false;
+    }
+    const challenge = await digestOf(secret);
+    const query = new URLSearchParams({ challenge, state });
+    window.location.assign(getHubOrigin() + "/auth/dashboard?" + query.toString());
+    return true;
+}
+async function exchange(code, state) {
+    const text = stored(PENDING);
+    unstore(PENDING);
+    let pending = {};
+    if (text !== null) {
+        try {
+            pending = JSON.parse(text);
+        }
+        catch {
+            pending = {};
+        }
+    }
+    const at = typeof pending.at === "string" && ROUTE_FORM.test(pending.at) ? pending.at : "#/";
+    window.history.replaceState(null, "", window.location.pathname + at);
+    if (typeof pending.secret !== "string" ||
+        !SECRET_FORM.test(pending.secret) ||
+        pending.state !== state ||
+        !recent(pending.made)) {
+        return false;
+    }
+    return exchangeCode(code, pending.secret);
+}
+function clearAttempts() {
+    unstore(ATTEMPTS);
+    unstore(PENDING);
+    trip = null;
+}
+let proven = false;
+function onCallSucceeded() {
+    if (!proven) {
+        proven = true;
+        clearAttempts();
+    }
+}
+function routeParts() {
+    const path = window.location.hash.replace(/^#\/?/, "");
+    if (path === "") {
+        return [];
+    }
+    try {
+        return path.split("/").map((p) => decodeURIComponent(p));
+    }
+    catch {
+        return null;
+    }
+}
+function forgetSession() {
+    forgetToken();
+    clearAttempts();
+}
+function onUnauthenticated() {
+    void goThroughTheHub().then((going) => {
+        if (!going) {
+            problem("The Hub did not give the dashboard a sign-in. Try again.", true);
+        }
+    });
+}
+const MAX_LINES = 2000;
+const LINE_CUT = 1000;
+let stopCurrent = null;
+let screenCount = 0;
+function stale(mine) {
+    return mine !== screenCount;
+}
+function root() {
+    const el = document.getElementById("view");
+    if (el === null) {
+        throw new Error("the page has no place for a screen");
+    }
+    return el;
+}
+function failureText(e) {
+    const f = e;
+    if (f.code === "auth.fresh_signin_required") {
+        return "This needs a fresh sign-in. Sign in again at the Hub, then reload this screen.";
+    }
+    if (f.code === "auth.review_required") {
+        return "This change needs a review; not built in this screen yet.";
+    }
+    if (typeof f.status === "number" && typeof f.message === "string") {
+        const code = f.code ? " (" + visible(cut(f.code, 60)) + ")" : "";
+        return visible(cut(f.message, 400)) + code;
+    }
+    return "Something went wrong.";
+}
+function failed(e) {
+    const again = e.code === "auth.fresh_signin_required"
+        ? [" ", link(getHubOrigin() + "/auth/account/tokens", "Sign in again at the Hub")]
+        : [];
+    return h("p", { role: "alert", class: "problem" }, failureText(e), ...again);
+}
+function table(head, rows) {
+    return h("div", { class: "scroll", role: "region", "aria-label": "Table", tabindex: "0" }, h("table", null, h("thead", null, h("tr", null, ...head.map((name) => h("th", { scope: "col" }, name)))), h("tbody", null, ...rows.map((cells) => h("tr", null, ...cells.map((cell) => h("td", null, cell)))))));
+}
+function stateMark(state) {
+    return h("span", { class: "state", "data-state": state }, words(state));
+}
+async function listScreen(mine) {
+    const view = root();
+    mount(view, h("h1", null, "Spaces"), h("p", { "aria-busy": "true" }, "Loading."));
+    const rows = [];
+    let next = null;
+    const more = h("button", { type: "button", hidden: true }, "Load more");
+    const holder = h("div", null);
+    const draw = () => {
+        const body = rows.length === 0 ? h("p", null, "You have no spaces.") : spacesTable(rows);
+        mount(holder, body);
+        more.hidden = next === null;
+    };
+    on(more, {
+        click: () => {
+            void page();
+        },
+    });
+    const page = async () => {
+        try {
+            const after = next === null ? "" : "&after=" + encodeURIComponent(next);
+            const answer = await call("/api/v1/spaces?limit=50" + after);
+            if (stale(mine)) {
+                return;
+            }
+            rows.push(...answer.items);
+            next = answer.next;
+            draw();
+        }
+        catch (e) {
+            if (!stale(mine)) {
+                mount(holder, failed(e));
+            }
+        }
+    };
+    mount(view, h("h1", null, "Spaces"), holder, more);
+    await page();
+}
+function spacesTable(rows) {
+    return table(["Name", "Title", "State", "Your role", "Address"], rows.map((s) => [
+        link(route("spaces", s.name), bdi(s.name)),
+        s.title === null ? "" : bdi(s.title),
+        stateMark(s.state),
+        s.my_role ? words(s.my_role) : "",
+        addressLink(s.url),
+    ]));
+}
+const TABS = [
+    ["status", "Status"],
+    ["versions", "Versions"],
+    ["deployments", "Deployments"],
+    ["logs", "Logs"],
+];
+async function spaceScreen(mine, name, tab, id) {
+    const view = root();
+    mount(view, h("p", { "aria-busy": "true" }, "Loading."));
+    let space;
+    try {
+        space = await call("/api/v1/spaces/" + encodeURIComponent(name));
+    }
+    catch (e) {
+        if (!stale(mine)) {
+            mount(view, link(route(), "All spaces"), failed(e));
+        }
+        return;
+    }
+    if (stale(mine)) {
+        return;
+    }
+    const body = h("div", { id: "tab" });
+    const tabs = h("nav", { "aria-label": "Parts of the space" }, h("ul", { class: "tabs" }, ...TABS.map(([key, label]) => h("li", null, h("a", { href: route("spaces", name, key), "aria-current": key === tab ? "page" : false }, label)))));
+    mount(view, link(route(), "All spaces"), h("h1", null, bdi(space.name)), h("p", null, stateMark(space.state), " ", spaceStateWords(space.state), " ", addressLink(space.url)), tabs, body);
+    switch (tab) {
+        case "versions":
+            await versionsTab(mine, body, name);
+            break;
+        case "deployments":
+            if (id === null) {
+                await deploymentsTab(mine, body, name);
+            }
+            else {
+                await deploymentTab(mine, body, name, id);
+            }
+            break;
+        case "logs":
+            logsTab(mine, body, name);
+            break;
+        default:
+            await statusTab(mine, body, space, name);
+    }
+}
+async function statusTab(mine, body, space, name) {
+    const facts = h("dl", null, h("dt", null, "Owner"), h("dd", null, bdi(space.owner)), h("dt", null, "Title"), h("dd", null, space.title === null ? "None" : bdi(space.title)), h("dt", null, "Type"), h("dd", null, space.type === "" ? "None yet" : bdi(space.type)), h("dt", null, "Visible to"), h("dd", null, words(space.visibility)), h("dt", null, "Active version"), h("dd", null, space.active_version === null ? "None" : String(space.active_version)), h("dt", null, "Last changed"), h("dd", null, when(space.updated_at)));
+    mount(body, facts, h("h2", null, "Instances"), h("p", { "aria-busy": "true" }, "Loading."));
+    try {
+        const answer = await call("/api/v1/spaces/" + encodeURIComponent(name) + "/instances");
+        if (stale(mine)) {
+            return;
+        }
+        const rows = itemsOf(answer);
+        const counts = new Map();
+        for (const i of rows) {
+            const key = "Version " + String(i.version) + ", " + words(i.state);
+            counts.set(key, (counts.get(key) ?? 0) + 1);
+        }
+        const summary = rows.length === 0
+            ? h("p", null, "No instance runs.")
+            : h("ul", null, ...Array.from(counts, ([label, n]) => h("li", null, String(n) + " × " + label)));
+        mount(body, facts, h("h2", null, "Instances"), summary, rows.length === 0
+            ? null
+            : table(["Version", "State", "Slots in use", "Started"], rows.map((i) => [
+                String(i.version),
+                stateMark(i.state),
+                String(i.slots_in_use) + " of " + String(i.slots),
+                when(i.started_at),
+            ])));
+    }
+    catch (e) {
+        if (!stale(mine)) {
+            mount(body, facts, h("h2", null, "Instances"), failed(e));
+        }
+    }
+}
+async function versionsTab(mine, body, name) {
+    mount(body, h("h2", null, "Versions"), h("p", { "aria-busy": "true" }, "Loading."));
+    try {
+        const answer = await call("/api/v1/spaces/" + encodeURIComponent(name) + "/versions");
+        if (stale(mine)) {
+            return;
+        }
+        const rows = itemsOf(answer);
+        mount(body, h("h2", null, "Versions"), rows.length === 0
+            ? h("p", null, "No version yet.")
+            : table(["Number", "Serving", "Made", "How", "Source", "Interpreter"], rows.map((v) => [
+                String(v.number),
+                v.active ? "Serving" : "",
+                when(v.created_at),
+                words(v.trigger),
+                v.source ? bdi(sourceText(v.source)) : "",
+                v.interpreter_version === null ? "" : bdi(v.interpreter_version),
+            ])));
+    }
+    catch (e) {
+        if (!stale(mine)) {
+            mount(body, h("h2", null, "Versions"), failed(e));
+        }
+    }
+}
+function sourceText(source) {
+    const commit = source.commit === undefined ? "" : source.commit.slice(0, 12);
+    return [source.repository, source.ref, commit].filter((p) => p).join(" ");
+}
+async function deploymentsTab(mine, body, name) {
+    mount(body, h("h2", null, "Deployments"), h("p", { "aria-busy": "true" }, "Loading."));
+    try {
+        const answer = await call("/api/v1/spaces/" + encodeURIComponent(name) + "/deployments");
+        if (stale(mine)) {
+            return;
+        }
+        const rows = itemsOf(answer);
+        mount(body, h("h2", null, "Deployments"), rows.length === 0
+            ? h("p", null, "No deployment yet.")
+            : table(["Started", "State", "Phase", "Version", "By", "Ended", "Log"], rows.map((d) => [
+                when(d.created_at),
+                stateMark(d.state),
+                d.phase === null ? "" : words(d.phase),
+                d.version === null ? "" : String(d.version),
+                bdi(d.user),
+                when(d.finished_at),
+                link(route("spaces", name, "deployments", d.id), "Open"),
+            ])));
+    }
+    catch (e) {
+        if (!stale(mine)) {
+            mount(body, h("h2", null, "Deployments"), failed(e));
+        }
+    }
+}
+async function deploymentTab(mine, body, name, id) {
+    if (stale(mine)) {
+        return;
+    }
+    const back = link(route("spaces", name, "deployments"), "All deployments");
+    const phases = h("ol", { class: "phases" });
+    const log = h("pre", { class: "log", tabindex: "0", "aria-label": "Deployment log" });
+    const result = h("p", { "aria-live": "polite" }, "Following the log.");
+    mount(body, back, h("h2", null, "Deployment"), result, h("h3", null, "Phases"), phases, h("h3", null, "Log"), log);
+    const controller = new AbortController();
+    stopCurrent = () => controller.abort();
+    const lines = logView(log, MAX_LINES, null);
+    try {
+        await follow("/api/v1/deployments/" + encodeURIComponent(id) + "/log?follow=true", controller.signal, (frame) => {
+            let data;
+            try {
+                data = JSON.parse(frame.data);
+            }
+            catch {
+                return;
+            }
+            if (frame.event === "phase" && data.name !== undefined) {
+                add(phases, h("li", null, words(data.name) + ": " + words(data.status ?? "")));
+            }
+            else if (frame.event === "line" && typeof data.text === "string") {
+                lines.push(lineText(data.text));
+            }
+            else if (frame.event === "result") {
+                const why = data.error?.message ? " " + visible(cut(data.error.message, 400)) : "";
+                mount(result, "Ended: " + words(data.state ?? "") + "." + why);
+            }
+        });
+        if (result.textContent === "Following the log.") {
+            mount(result, "The log has ended.");
+        }
+    }
+    catch (e) {
+        if (!controller.signal.aborted) {
+            mount(result, failureText(e));
+        }
+    }
+}
+function logView(pre, cap, empty) {
+    const lines = [];
+    let waiting = [];
+    let scheduled = false;
+    let needle = "";
+    const matches = (line) => needle === "" || line.includes(needle);
+    const showEmpty = () => {
+        if (empty !== null) {
+            empty.hidden = pre.childNodes.length > 0;
+        }
+    };
+    const flush = () => {
+        scheduled = false;
+        const batch = waiting;
+        waiting = [];
+        for (const line of batch) {
+            if (matches(line)) {
+                add(pre, line + "\n");
+            }
+        }
+        while (pre.childNodes.length > cap && pre.firstChild !== null) {
+            pre.firstChild.remove();
+        }
+        showEmpty();
+    };
+    showEmpty();
+    return {
+        push(line) {
+            lines.push(line);
+            if (lines.length > cap) {
+                lines.shift();
+            }
+            waiting.push(line);
+            if (waiting.length > cap) {
+                waiting.splice(0, waiting.length - cap);
+            }
+            if (!scheduled) {
+                scheduled = true;
+                window.requestAnimationFrame(flush);
+            }
+        },
+        filter(text) {
+            needle = text;
+            waiting = [];
+            mount(pre, ...lines.filter(matches).slice(-cap).map((line) => line + "\n"));
+            showEmpty();
+        },
+    };
+}
+function lineText(text) {
+    return visible(cut(text, LINE_CUT));
+}
+function logsTab(mine, body, name) {
+    if (stale(mine)) {
+        return;
+    }
+    const log = h("pre", { class: "log", tabindex: "0", "aria-label": "Instance log" });
+    const note = h("p", { "aria-live": "polite" }, "Connecting.");
+    const search = h("input", { type: "text", id: "search", placeholder: "Text to find", "aria-label": "Find in the loaded lines" });
+    const empty = h("p", null, "Nothing to show.");
+    const lines = logView(log, MAX_LINES, empty);
+    on(search, {
+        input: () => {
+            lines.filter(search.value);
+        },
+    });
+    const controller = new AbortController();
+    stopCurrent = () => controller.abort();
+    const stop = on(h("button", { type: "button" }, "Stop following"), {
+        click: () => controller.abort(),
+    });
+    mount(body, h("h2", null, "Logs"), h("p", null, h("label", null, "Find in the lines loaded ", search), " ", stop), note, empty, log);
+    const run = async () => {
+        try {
+            mount(note, "Following. The newest " + String(MAX_LINES) + " lines are kept.");
+            await follow("/api/v1/spaces/" + encodeURIComponent(name) + "/logs?follow=true&limit=200", controller.signal, (frame) => {
+                if (frame.event !== "line") {
+                    return;
+                }
+                let data;
+                try {
+                    data = JSON.parse(frame.data);
+                }
+                catch {
+                    return;
+                }
+                lines.push(when(data.at) + " " + words(data.stream) + " " + lineText(data.text));
+            });
+            mount(note, "The stream ended.");
+        }
+        catch (e) {
+            mount(note, controller.signal.aborted ? "Stopped following." : failureText(e));
+        }
+    };
+    void run();
+}
+function notFound() {
+    mount(root(), h("h1", null, "Not found"), h("p", null, "There is no such screen. "), link(route(), "All spaces"));
+}
+async function show() {
+    screenCount += 1;
+    const mine = screenCount;
+    if (stopCurrent !== null) {
+        stopCurrent();
+        stopCurrent = null;
+    }
+    const parts = routeParts();
+    if (parts === null) {
+        notFound();
+        focusHeading();
+        return;
+    }
+    const [first, name, tab, id] = parts;
+    if (first === "spaces" && name !== undefined) {
+        await spaceScreen(mine, name, tab ?? "status", id ?? null);
+    }
+    else {
+        await listScreen(mine);
+    }
+    if (!stale(mine)) {
+        focusHeading();
+    }
+}
+function hubFromPage() {
+    const meta = document.querySelector('meta[name="openseat-hub"]');
+    const content = meta === null ? null : meta.getAttribute("content");
+    if (content === null) {
+        return null;
+    }
+    try {
+        const url = new URL(content);
+        return url.origin === content ? content : null;
+    }
+    catch {
+        return null;
+    }
+}
+function frame(user) {
+    const app = document.getElementById("app");
+    if (app === null) {
+        return;
+    }
+    mount(app, h("header", { class: "top" }, h("a", { href: "#main", class: "skip" }, "Skip to the content"), link(route(), "Open Seat"), h("nav", { "aria-label": "The dashboard" }, h("ul", { class: "bar" }, h("li", null, "Signed in as ", bdi(user)), h("li", null, link(getHubOrigin() + "/auth/account", "Account pages")), h("li", null, on(link(getHubOrigin() + "/", "Sign out at the Hub"), { click: () => forgetSession() }))))), h("main", { id: "main" }, h("div", { id: "view" })));
+}
+function problem(text, retry) {
+    const app = document.getElementById("app");
+    if (app === null) {
+        return;
+    }
+    clearAttempts();
+    mount(app, h("main", { id: "main" }, h("h1", null, "Open Seat dashboard"), h("p", { role: "alert", class: "problem" }, text), retry
+        ? on(h("button", { type: "button" }, "Sign in again"), {
+            click: () => {
+                void goThroughTheHub();
+            },
+        })
+        : null));
+}
+async function start() {
+    const origin = hubFromPage();
+    if (origin === null) {
+        problem("The page does not say where the Hub is.", false);
+        return;
+    }
+    if (!window.isSecureContext) {
+        problem("The dashboard needs a secure connection (https) to sign in.", false);
+        return;
+    }
+    setHubOrigin(origin);
+    dropStaleTrip();
+    const back = codeFromFragment();
+    if (back !== null) {
+        const worked = await exchange(back.code, back.state);
+        if (!worked) {
+            problem("The sign-in did not complete.", true);
+            return;
+        }
+    }
+    if (!haveToken()) {
+        const going = await goThroughTheHub();
+        if (!going) {
+            problem("The Hub did not give the dashboard a sign-in. Try again.", true);
+        }
+        return;
+    }
+    let me;
+    try {
+        me = await call("/api/v1/users/me");
+    }
+    catch (e) {
+        if (e.status !== 401) {
+            problem(failureText(e), true);
+        }
+        return;
+    }
+    frame(me.name);
+    whenTheRouteChanges(() => {
+        void show();
+    });
+    await show();
+}
+void start();

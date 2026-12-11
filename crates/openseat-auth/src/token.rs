@@ -167,6 +167,12 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let value = match form {
             TokenForm::Hub => format!("{TOKEN_PREFIX}{}", random_value()?),
             TokenForm::Connect => openseat_secrets::random_connect_token().map_err(internal)?,
+            // Only the dashboard's exchange makes one (`crate::dashboard`).
+            TokenForm::Dashboard => {
+                return Err(invalid(
+                    "A token of the `dashboard` form is made only by the dashboard's exchange.",
+                ));
+            }
         };
         let token = Token {
             id: TokenId::new(),
@@ -216,6 +222,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
     }
 
     pub(crate) async fn make_token(&self, actor: &Principal, new: NewToken) -> Result<IssuedToken> {
+        // Whatever the route, the dashboard's token makes no other token.
+        if actor.is_dashboard() {
+            return Err(crate::dashboard::review_required());
+        }
         let now = self.now();
         let label = new.label.trim();
         if label.is_empty() || label.len() > MAX_LABEL_BYTES || label.chars().any(is_invisible) {
@@ -412,7 +422,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
             ));
         }
         let tokens = self.inner.store.list_tokens(Some(user)).await.map_err(db)?;
-        Ok(tokens.into_iter().filter(|t| !is_change_token(t)).collect())
+        Ok(tokens
+            .into_iter()
+            .filter(|t| !is_change_token(t) && t.form != TokenForm::Dashboard)
+            .collect())
     }
 
     /// Revokes a token: the actor's own, or any as an administrator. The

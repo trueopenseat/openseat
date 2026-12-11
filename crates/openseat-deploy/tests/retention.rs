@@ -164,7 +164,7 @@ async fn the_active_version_is_never_removed() {
         .change_settings(space.id, hub.user, settings, None, false)
         .await
         .unwrap();
-    assert!(matches!(outcome, SettingsOutcome::Applied(_)));
+    assert!(matches!(outcome, SettingsOutcome::Applied(..)));
 
     let report = hub.deployer.run_once(hub.now() + 40 * DAY).await;
     assert!(report.errors.is_empty(), "{:?}", report.errors);

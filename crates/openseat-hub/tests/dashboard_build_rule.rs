@@ -1,0 +1,798 @@
+//! The build rule for foreign text (design `dashboard.md` §6, decisions
+//! DB-20 and DB-29 (6), C8): the dashboard's code puts text on the page only
+//! through its text-only constructor (`dashboard/src/dom.ts`). This test
+//! reads the TypeScript and the file the Hub serves, and fails on any call
+//! that makes markup, an address, a style or an event handler from text, or
+//! that leaves the places a call may be made. It needs no browser, no Node and
+//! no network.
+//!
+//! The source is cut into tokens (comments dropped, strings, templates and
+//! regular expressions each one token), so that spacing, line breaks and
+//! comments between the parts of a call change nothing. The rule then
+//! forbids: bare words (`eval`, `Function`, `Reflect`, `setTimeout`,
+//! anything with `HTML` in it...), forms (`document.write`, `Object.assign`,
+//! the assignment of `.href`, `.src`, `.action`...), computed member access by
+//! a string or a template or a concatenation outside `dom.ts`, and the
+//! concatenation of two literals (a name cannot be built to dodge a word).
+//!
+//! The rule has its own tests: a table of evasions, each of which is refused,
+//! and the real sources, which pass.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+fn dashboard_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dashboard")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Ident,
+    Number,
+    /// A string or a template, quotes included.
+    Str,
+    Regex,
+    Punct,
+}
+
+#[derive(Clone, Debug)]
+struct Tok {
+    kind: Kind,
+    text: String,
+}
+
+fn is_ident_start(c: char) -> bool {
+    c.is_alphabetic() || c == '_' || c == '$'
+}
+
+fn is_ident_part(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// Words after which a `/` starts a regular expression, not a division.
+const BEFORE_REGEX: &[&str] = &[
+    "return", "typeof", "case", "in", "of", "void", "delete", "throw", "else", "do", "yield",
+    "await", "new",
+];
+
+fn regex_allowed(prev: Option<&Tok>) -> bool {
+    match prev {
+        None => true,
+        Some(t) => match t.kind {
+            Kind::Ident => BEFORE_REGEX.contains(&t.text.as_str()),
+            Kind::Number | Kind::Str | Kind::Regex => false,
+            Kind::Punct => !matches!(t.text.as_str(), ")" | "]"),
+        },
+    }
+}
+
+/// The end (exclusive) of the template literal that starts at `start` (a
+/// backtick), with `${ ... }` parts, which may hold strings and templates.
+fn template_end(chars: &[char], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 2,
+            '`' => return i + 1,
+            '$' if chars.get(i + 1) == Some(&'{') => {
+                i += 2;
+                let mut depth = 1;
+                while i < chars.len() && depth > 0 {
+                    match chars[i] {
+                        '{' => depth += 1,
+                        '}' => depth -= 1,
+                        '"' | '\'' => i = quoted_end(chars, i) - 1,
+                        '`' => i = template_end(chars, i) - 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    chars.len()
+}
+
+/// The end (exclusive) of the string that starts at `start` with a quote. A
+/// line break ends it (a string cannot span lines without a backslash).
+fn quoted_end(chars: &[char], start: usize) -> usize {
+    let quote = chars[start];
+    let mut i = start + 1;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 2,
+            c if c == quote => return i + 1,
+            '\n' => return i,
+            _ => i += 1,
+        }
+    }
+    chars.len()
+}
+
+fn regex_end(chars: &[char], start: usize) -> usize {
+    let mut i = start + 1;
+    let mut class = false;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 1,
+            '[' => class = true,
+            ']' => class = false,
+            '/' if !class => {
+                i += 1;
+                while i < chars.len() && is_ident_part(chars[i]) {
+                    i += 1;
+                }
+                return i;
+            }
+            '\n' => return i,
+            _ => {}
+        }
+        i += 1;
+    }
+    chars.len()
+}
+
+/// The tokens of a source, without comments and white space.
+fn lex(source: &str) -> Vec<Tok> {
+    let chars: Vec<char> = source.chars().collect();
+    let mut out: Vec<Tok> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let start = i;
+        let kind = if c.is_whitespace() {
+            i += 1;
+            continue;
+        } else if c == '/' && chars.get(i + 1) == Some(&'/') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i += 2;
+            continue;
+        } else if is_ident_start(c) {
+            while i < chars.len() && is_ident_part(chars[i]) {
+                i += 1;
+            }
+            Kind::Ident
+        } else if c.is_ascii_digit() {
+            while i < chars.len() && (is_ident_part(chars[i]) || chars[i] == '.') {
+                i += 1;
+            }
+            Kind::Number
+        } else if c == '"' || c == '\'' {
+            i = quoted_end(&chars, i);
+            Kind::Str
+        } else if c == '`' {
+            i = template_end(&chars, i);
+            Kind::Str
+        } else if c == '/' && regex_allowed(out.last()) {
+            i = regex_end(&chars, i);
+            Kind::Regex
+        } else {
+            i += 1;
+            Kind::Punct
+        };
+        let end = i.min(chars.len());
+        out.push(Tok {
+            kind,
+            text: chars[start..end].iter().collect(),
+        });
+    }
+    out
+}
+
+/// The code with its tokens one space apart: no comment, no run of white
+/// space, whatever the source had between its parts.
+fn code_of(source: &str) -> String {
+    lex(source)
+        .iter()
+        .map(|t| t.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The code with no white space between tokens at all, for the forms
+/// (`document.write`, `createElement(`) that must be found however they are
+/// spaced.
+fn squashed(tokens: &[Tok]) -> String {
+    tokens.iter().map(|t| t.text.as_str()).collect()
+}
+
+/// Words that may not appear anywhere in the dashboard, as code or inside a
+/// string: each a way to make markup, code, an address or a handler from
+/// text, or to reach one by another name.
+const WORDS: &[&str] = &[
+    "eval",
+    "Function",
+    "Reflect",
+    "constructor",
+    "__proto__",
+    "defineProperty",
+    "defineProperties",
+    "setPrototypeOf",
+    "setAttributeNS",
+    "setAttributeNode",
+    "setAttributeNodeNS",
+    "createAttribute",
+    "createElementNS",
+    "insertAdjacentElement",
+    "insertAdjacentText",
+    "createContextualFragment",
+    "DOMParser",
+    "srcdoc",
+    "setTimeout",
+    "setInterval",
+    "setImmediate",
+    "importScripts",
+    "Worker",
+    "SharedWorker",
+    "serviceWorker",
+    "XMLHttpRequest",
+    "WebSocket",
+    "EventSource",
+    "sendBeacon",
+    "localStorage",
+    "postMessage",
+    "cssText",
+    "adoptedStyleSheets",
+    "formAction",
+];
+
+/// A word with `HTML` in it is a way to make markup (`innerHTML`,
+/// `outerHTML`, `insertAdjacentHTML`, `setHTMLUnsafe`, `createHTMLDocument`),
+/// except the names of the types of elements.
+const HTML_TYPES: &[&str] = &["HTMLElement", "HTMLInputElement", "HTMLButtonElement"];
+
+/// Forms that may not appear, whatever the spacing between their parts (the
+/// code is compared with no white space; it is lower case for these).
+const FORMS: &[&str] = &[
+    "document.write",
+    "object.assign",
+    "document.cookie",
+    "document.domain",
+    "window.open",
+    "import(",
+    ".style",
+    "javascript:",
+    "<script",
+    "<iframe",
+    "location.href",
+    "location.replace",
+    "location.host",
+];
+
+/// Names that may not be assigned to as a member (`x.href = ...`, `x.src +=
+/// ...`), anywhere: an address or a document is set by the constructor, which
+/// checks it. `location` may not be assigned to at all.
+const ASSIGNED: &[&str] = &[
+    "href",
+    "src",
+    "action",
+    "formAction",
+    "srcdoc",
+    "srcset",
+    "host",
+    "location",
+];
+
+/// What only one file may do (compared with no white space).
+const ONLY_IN: &[(&str, &[&str])] = &[
+    (
+        "dom.ts",
+        &[
+            "createElement(",
+            "setAttribute(",
+            "createTextNode(",
+            "appendChild(",
+            "replaceChildren(",
+            "addEventListener(",
+        ],
+    ),
+    ("api.ts", &["fetch("]),
+    (
+        "session.ts",
+        &[
+            "location.assign(",
+            "sessionStorage",
+            "history.replaceState(",
+            "location.hash",
+            "location.pathname",
+        ],
+    ),
+];
+
+/// The words of a token: a name, or the names inside a string.
+fn words_of(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !is_ident_part(c))
+        .filter(|w| !w.is_empty())
+}
+
+/// Whether an assignment operator (`=`, `+=`, `||=`, `??=`...) starts at
+/// `i`, and not a comparison (`==`) or an arrow (`=>`).
+fn assignment_at(tokens: &[Tok], i: usize) -> bool {
+    let mut j = i;
+    let mut ops = 0;
+    while let Some(t) = tokens.get(j) {
+        if t.kind == Kind::Punct
+            && matches!(
+                t.text.as_str(),
+                "+" | "-" | "*" | "/" | "%" | "|" | "&" | "^" | "?" | "<" | ">"
+            )
+        {
+            j += 1;
+            ops += 1;
+            if ops > 3 {
+                return false;
+            }
+        } else {
+            break;
+        }
+    }
+    match (tokens.get(j), tokens.get(j + 1)) {
+        (Some(eq), next) if eq.kind == Kind::Punct && eq.text == "=" => {
+            !matches!(next, Some(n) if n.kind == Kind::Punct && (n.text == "=" || n.text == ">"))
+        }
+        _ => false,
+    }
+}
+
+/// `onclick`, `onerror`: `on` and at least one lower case letter.
+fn is_handler_name(name: &str) -> bool {
+    name.len() > 2 && name.starts_with("on") && name[2..].chars().all(|c| c.is_ascii_lowercase())
+}
+
+/// A handler set by name: `x.onclick = ...`, or `onclick="..."` in text.
+fn sets_a_handler(tokens: &[Tok]) -> bool {
+    for (i, t) in tokens.iter().enumerate() {
+        match t.kind {
+            Kind::Ident => {
+                if is_handler_name(&t.text) && assignment_at(tokens, i + 1) {
+                    return true;
+                }
+            }
+            Kind::Str => {
+                let inner = t.text.trim_matches(['\'', '"', '`']);
+                let words: Vec<&str> = inner.split_whitespace().collect();
+                for (k, w) in words.iter().enumerate() {
+                    let name_end = w.find(|c: char| !c.is_ascii_lowercase()).unwrap_or(w.len());
+                    let (name, rest) = w.split_at(name_end);
+                    let equals = rest.starts_with('=')
+                        || (rest.is_empty()
+                            && words.get(k + 1).is_some_and(|n| n.starts_with('=')));
+                    if is_handler_name(name) && equals {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Computed member access by a string, a template or a concatenation:
+/// `x["a"]`, `x["in" + "ner"]`, `x[`a${b}`]`, `x?.["a"]`. An index that
+/// holds no string (`a[i + 1]`) is an array's; a `[` after an operator or a
+/// keyword is an array literal.
+fn computed_access(tokens: &[Tok]) -> bool {
+    for (i, t) in tokens.iter().enumerate() {
+        if t.kind != Kind::Punct || t.text != "[" || i == 0 {
+            continue;
+        }
+        let prev = &tokens[i - 1];
+        let indexing = match prev.kind {
+            Kind::Ident => !BEFORE_REGEX.contains(&prev.text.as_str()),
+            Kind::Str | Kind::Number | Kind::Regex => true,
+            Kind::Punct => matches!(prev.text.as_str(), ")" | "]" | "."),
+        };
+        if !indexing {
+            continue;
+        }
+        let mut depth = 0;
+        for inner in &tokens[i..] {
+            if inner.kind == Kind::Punct {
+                match inner.text.as_str() {
+                    "[" | "(" | "{" => depth += 1,
+                    "]" | ")" | "}" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            } else if inner.kind == Kind::Str {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Two literals joined by `+`: a name built to dodge a word.
+fn joins_literals(tokens: &[Tok]) -> bool {
+    tokens.windows(3).any(|w| {
+        w[0].kind == Kind::Str
+            && w[1].kind == Kind::Punct
+            && w[1].text == "+"
+            && w[2].kind == Kind::Str
+    })
+}
+
+/// What no file may hold, whichever it is (the served file included).
+fn common_violations(file: &str, tokens: &[Tok]) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut seen = BTreeSet::new();
+    for t in tokens {
+        if t.kind == Kind::Number || t.kind == Kind::Punct {
+            continue;
+        }
+        for word in words_of(&t.text) {
+            let bad =
+                WORDS.contains(&word) || (word.contains("HTML") && !HTML_TYPES.contains(&word));
+            if bad && seen.insert(word.to_owned()) {
+                found.push(format!("{file}: the word `{word}`"));
+            }
+        }
+    }
+    let flat = squashed(tokens).to_lowercase();
+    for form in FORMS {
+        if flat.contains(form) {
+            found.push(format!("{file}: `{form}`"));
+        }
+    }
+    for (i, t) in tokens.iter().enumerate() {
+        if t.kind != Kind::Ident || !ASSIGNED.contains(&t.text.as_str()) {
+            continue;
+        }
+        let member = i > 0 && tokens[i - 1].kind == Kind::Punct && tokens[i - 1].text == ".";
+        if (member || t.text == "location") && assignment_at(tokens, i + 1) {
+            found.push(format!("{file}: `{}` is assigned to", t.text));
+        }
+    }
+    if sets_a_handler(tokens) {
+        found.push(format!("{file}: an event handler set by name"));
+    }
+    found
+}
+
+/// What no file but the constructor may hold.
+fn member_violations(file: &str, tokens: &[Tok]) -> Vec<String> {
+    let mut found = Vec::new();
+    if computed_access(tokens) {
+        found.push(format!("{file}: computed member access by a string"));
+    }
+    if joins_literals(tokens) {
+        found.push(format!("{file}: two literals joined by `+`"));
+    }
+    found
+}
+
+fn violations(file: &str, source: &str) -> Vec<String> {
+    let tokens = lex(source);
+    let mut found = common_violations(file, &tokens);
+    if file != "dom.ts" {
+        found.extend(member_violations(file, &tokens));
+    }
+    let flat = squashed(&tokens);
+    for (only, words) in ONLY_IN {
+        if file != *only {
+            for word in *words {
+                if flat.contains(word) {
+                    found.push(format!("{file}: `{word}` is for {only} alone"));
+                }
+            }
+        }
+    }
+    found
+}
+
+fn sources() -> Vec<(String, String)> {
+    let dir = dashboard_dir().join("src");
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&dir).expect("dashboard/src") {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "ts") {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            out.push((name, std::fs::read_to_string(&path).unwrap()));
+        }
+    }
+    out.sort();
+    assert!(
+        out.len() >= 6,
+        "{:?}",
+        out.iter().map(|o| &o.0).collect::<Vec<_>>()
+    );
+    out
+}
+
+/// The names in a `const NAME = [ ... ] as const;` list of `dom.ts`.
+fn list_of(dom: &str, name: &str) -> BTreeSet<String> {
+    let code = code_of(dom);
+    let start = code
+        .find(&format!("const {name} = ["))
+        .unwrap_or_else(|| panic!("dom.ts has no {name}"));
+    let rest = &code[start..];
+    let end = rest.find("] as const").expect("the list ends");
+    rest[..end]
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn no_file_of_the_dashboard_makes_markup_or_acts_on_text() {
+    let mut all = Vec::new();
+    for (name, text) in sources() {
+        all.extend(violations(&name, &text));
+    }
+    assert!(
+        all.is_empty(),
+        "the build rule is broken:\n{}",
+        all.join("\n")
+    );
+}
+
+#[test]
+fn the_file_the_hub_serves_has_the_same_clean_code_and_one_constructor() {
+    let built =
+        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dashboard/app.js"))
+            .unwrap();
+    // The served file is every source in one: the rules that do not depend on
+    // the file apply to it whole.
+    let tokens = lex(&built);
+    let mut found = common_violations("app.js", &tokens);
+    found.extend(member_violations("app.js", &tokens));
+    assert!(found.is_empty(), "{}", found.join("\n"));
+    // The calls that make nodes are the ones of dom.ts, no more.
+    let dom = sources().into_iter().find(|s| s.0 == "dom.ts").unwrap().1;
+    let (code, dom_code) = (squashed(&tokens), squashed(&lex(&dom)));
+    for call in ["createElement(", "setAttribute(", "createTextNode("] {
+        assert_eq!(
+            code.matches(call).count(),
+            dom_code.matches(call).count(),
+            "{call}"
+        );
+    }
+}
+
+#[test]
+fn the_constructor_has_a_fixed_list_of_tags_and_attributes() {
+    let dom = sources().into_iter().find(|s| s.0 == "dom.ts").unwrap().1;
+    let tags = list_of(&dom, "TAGS");
+    for never in [
+        "script", "style", "iframe", "frame", "object", "embed", "form", "img", "svg", "math",
+        "link", "meta", "base", "template", "audio", "video", "source", "textarea", "select",
+    ] {
+        assert!(!tags.contains(never), "the tag {never} is on the list");
+    }
+    assert!(
+        tags.contains("a") && tags.contains("div") && tags.len() < 40,
+        "{tags:?}"
+    );
+    let attributes = list_of(&dom, "ATTRIBUTES");
+    let allowed: BTreeSet<&str> = [
+        "aria-busy",
+        "aria-current",
+        "aria-label",
+        "aria-live",
+        "aria-selected",
+        "class",
+        "disabled",
+        "hidden",
+        "href",
+        "id",
+        "open",
+        "placeholder",
+        "rel",
+        "role",
+        "scope",
+        "tabindex",
+        "title",
+        "type",
+        "value",
+        "data-state",
+    ]
+    .into_iter()
+    .collect();
+    for name in &attributes {
+        assert!(
+            allowed.contains(name.as_str()),
+            "the attribute {name} is not allowed"
+        );
+        assert!(
+            !name.starts_with("on")
+                && !matches!(
+                    name.as_str(),
+                    "style" | "src" | "srcdoc" | "action" | "formaction"
+                )
+        );
+    }
+    // A link is made through the check of its address, and only there.
+    assert!(squashed(&lex(&dom)).contains("checkedHref(value)"));
+}
+
+/// Ways to make markup, code, an address or a handler from text, written to
+/// get past a list of words. Each is refused, in a file that has no leave to
+/// make nodes.
+const EVASIONS: &[&str] = &[
+    // The first seven of the review.
+    r#"el["inner"+"HTML"]=x"#,
+    r#"Reflect.set(el,"innerHTML",x)"#,
+    r#"el.setAttributeNS(null,"href",x)"#,
+    r#"Object.assign(el,{onclick:f})"#,
+    r#"(0,eval)(x)"#,
+    r#"setTimeout (s)"#,
+    r#"a.href  = x"#,
+    // The plain forms.
+    "el.innerHTML = text;",
+    "el.outerHTML = x",
+    "el.insertAdjacentHTML('beforeend', x)",
+    "el.insertAdjacentHTML\n  ('beforeend', x)",
+    "el . innerHTML = x",
+    "document.write(x)",
+    "document\n  .write(x)",
+    "document . writeln(x)",
+    "range.createContextualFragment(x)",
+    "iframe.srcdoc = x",
+    "eval(x)",
+    "eval (x)",
+    "new Function('return 1')",
+    "new (Function)('return 1')",
+    "setTimeout('x()', 1)",
+    "globalThis.setInterval ('x()', 1)",
+    "a.href = text",
+    "a.href\n=\ntext",
+    "a.href += text",
+    "a.href ||= text",
+    "img.src = text",
+    "img.src  =  text",
+    "form.action = text",
+    "btn.formAction = text",
+    "el.style.color = 'red'",
+    "el . style . color = 'red'",
+    "el.onclick = f",
+    "el.onclick  =  f",
+    "el.onerror\n= f",
+    "const s = 'onerror = x'",
+    "const s = '<img onerror=x>'; const t = 'onload=\"x()\"'",
+    "el.setAttribute('href', x)",
+    "el.setAttribute ('href', x)",
+    "el.setAttributeNode(a)",
+    "document.createAttribute('onclick')",
+    "document.createElement('div')",
+    "document . createElement ('div')",
+    "parent.appendChild(n)",
+    "window.location.assign(x)",
+    "window.location . assign (x)",
+    "location = x",
+    "window.location = x",
+    "location.href = x",
+    "fetch(x)",
+    "fetch (x)",
+    "window.sessionStorage.getItem(x)",
+    "localStorage.setItem(a, b)",
+    "document.cookie = x",
+    "window.open(x)",
+    "const u = 'javascript:alert(1)'",
+    "const u = 'JavaScript:alert(1)'",
+    "new Worker(x)",
+    "import('x')",
+    "import ('x')",
+    "new WebSocket(x)",
+    "const t = '<script>'",
+    // Words built from parts, or reached by name.
+    r#"el["innerHTML"] = x"#,
+    r#"el['innerHTML'] = x"#,
+    r#"el[`innerHTML`] = x"#,
+    r#"el[`inner${"HTML"}`] = x"#,
+    r#"el["inner" + k] = x"#,
+    r#"el[k + "HTML"] = x"#,
+    r#"el?.["onclick"] = f"#,
+    r#"window["ev"+"al"](x)"#,
+    r#"window["location"] = x"#,
+    r#"el[("inner" + "HTML")] = x"#,
+    r#"const k = "innerHT" + "ML"; el[k] = x"#,
+    r#"const k = `innerHT` + `ML`; el[k] = x"#,
+    r#"Object.defineProperty(el, "innerHTML", { set: f })"#,
+    r#"Object.defineProperty(el, "on" + "click", { value: f })"#,
+    r#"Object . assign (el, { onclick: f })"#,
+    r#"(() => {}).constructor("alert(1)")()"#,
+    r#"x.__proto__.y = 1"#,
+    r#"Reflect . apply(f, null, [])"#,
+    r#"new DOMParser().parseFromString(x, "text/html")"#,
+    r#"document.implementation.createHTMLDocument(x)"#,
+    r#"el.setHTMLUnsafe(x)"#,
+    r#"el.setHTML(x)"#,
+    r#"const HTML = 1"#,
+    r#"navigator.sendBeacon(u, d)"#,
+    r#"new XMLHttpRequest()"#,
+    "el.onclick=f",
+    "el.onclick   = f",
+];
+
+/// What the real sources hold, written the ways the rule must not refuse.
+const FINE: &[&str] = &[
+    "const row = rows[i + 1]; const c = counts.get(key) ?? 0; chars[0]",
+    "const TABS: [string, string][] = [[\"status\", \"Status\"], [\"logs\", \"Logs\"]];",
+    "function f() { return [\"a\", \"b\"]; }",
+    "const x = [\"a\"].map((s) => s); for (const [a, b] of [[\"x\", \"y\"]]) { f(a, b); }",
+    "if (a.href == b || a.href === c || a.href != d) { f(); }",
+    "const f = (x) => x; el.hidden = true; el.value = x; a.hash = y",
+    "const m: { [code: number]: string } = {}; const n = m[code];",
+    "x = a / b / c; const r = s.replace(/\\//g, '_').replace(/['\"]/g, '');",
+    "const html = 'a'; const t = el instanceof HTMLElement; const i = el as HTMLInputElement;",
+    "// el.innerHTML = x\n/* eval(x) */ const ok = 1;",
+    "const label = \"Sign out at the Hub\"; const words = \"on click\";",
+    "const on = 1; a == b; f => g; c.online",
+    "el.textContent = `line ${n}`; const u = `${a}/${b}`;",
+];
+
+#[test]
+fn each_evasion_is_refused() {
+    for source in EVASIONS {
+        assert!(
+            !violations("a.ts", source).is_empty(),
+            "not refused: {source}"
+        );
+    }
+    // The same forms are refused in each file that has leave for some calls,
+    // as far as the form is not that file's own.
+    for source in [
+        r#"el["inner"+"HTML"]=x"#,
+        "Reflect.set(el,'innerHTML',x)",
+        "(0,eval)(x)",
+        "setTimeout (s)",
+        "a.href  = x",
+        "Object.assign(el,{onclick:f})",
+    ] {
+        for file in ["api.ts", "session.ts", "screens.ts", "main.ts", "text.ts"] {
+            assert!(!violations(file, source).is_empty(), "{file}: {source}");
+        }
+    }
+    // The served file is judged by the same words.
+    for source in EVASIONS.iter().take(7) {
+        let tokens = lex(source);
+        let mut found = common_violations("app.js", &tokens);
+        found.extend(member_violations("app.js", &tokens));
+        assert!(!found.is_empty(), "app.js: not refused: {source}");
+    }
+}
+
+#[test]
+fn what_the_sources_hold_is_not_refused() {
+    for source in FINE {
+        let found = violations("a.ts", source);
+        assert!(found.is_empty(), "{source}: {found:?}");
+    }
+    // The places a call may be made are not found.
+    assert!(violations("dom.ts", "document.createElement(tag)").is_empty());
+    assert!(violations("dom.ts", "el.setAttribute(name, value)").is_empty());
+    assert!(violations("api.ts", "await fetch(url)").is_empty());
+    assert!(violations("session.ts", "window.location.assign(x)").is_empty());
+    // A word in a string is a word on the page, and in a string a comment
+    // does not start.
+    assert!(!violations("a.ts", "x = '/* eval(x) */'; eval(y)").is_empty());
+    assert!(!violations("a.ts", "const s = \"//\"; el.innerHTML = s").is_empty());
+}
+
+#[test]
+fn the_first_screen_fits_the_size_the_design_gives_it() {
+    // Design §9: at most 200 KB compressed. The files as they are, without
+    // compression, are the stricter count and are far below it.
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dashboard");
+    let mut total = 0;
+    for name in ["app.js", "app.css", "index.html"] {
+        total += std::fs::metadata(dir.join(name)).unwrap().len();
+    }
+    assert!(total < 200 * 1024, "{total} bytes");
+}

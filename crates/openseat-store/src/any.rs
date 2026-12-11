@@ -31,7 +31,10 @@ use crate::model::{
 use crate::model::{
     BelowMinimum, Claimed, Dropped, Entry, PlaceClaim, PlacementRow, Restamped, RunningPlaces,
 };
-use crate::model::{CacheClaim, ClaimEnd, EnvironmentClaim, EnvironmentClaimed, OldTree};
+use crate::model::{
+    CacheClaim, ClaimEnd, DashboardBinding, DashboardCode, DashboardIssue, EnvironmentClaim,
+    EnvironmentClaimed, OldTree, Review,
+};
 #[cfg(feature = "postgres")]
 use crate::postgres::{HubLease, MembersRule, PgMemberHold, PgStore};
 use crate::repo::*;
@@ -843,6 +846,7 @@ forward! {
         fn secret(space: SpaceId, name: &str) -> StoreResult<Option<Secret>>;
         fn list_secrets(space: SpaceId) -> StoreResult<Vec<Secret>>;
         fn change_secret(space: SpaceId, change: &SecretChange, now: Millis) -> StoreResult<i64>;
+        fn change_secret_if(space: SpaceId, change: &SecretChange, present: bool, now: Millis) -> StoreResult<i64>;
         fn change_secrets(space: SpaceId, changes: &[SecretChange], now: Millis) -> StoreResult<i64>;
     }
     DeploymentRepo {
@@ -1090,6 +1094,25 @@ forward! {
         fn versions_stored() -> StoreResult<bool>;
         fn forget_images(backend: &str, on_host: &[String]) -> StoreResult<u64>;
         fn images_needed() -> StoreResult<Vec<String>>;
+    }
+    DashboardRepo {
+        fn insert_dashboard_code(code: &DashboardCode) -> StoreResult<()>;
+        fn use_dashboard_code(code_hash: &str, now: Millis) -> StoreResult<Option<DashboardCode>>;
+        fn issue_dashboard_token(token: &Token, session: SessionId, replaces: Option<TokenId>, now: Millis) -> StoreResult<DashboardIssue>;
+        fn dashboard_binding(token: TokenId) -> StoreResult<Option<DashboardBinding>>;
+        fn end_dashboard_tokens(session: SessionId) -> StoreResult<u64>;
+        fn delete_expired_dashboard(now: Millis) -> StoreResult<u64>;
+    }
+    ReviewRepo {
+        fn insert_review(review: &Review, max_waiting: i64, now: Millis) -> StoreResult<bool>;
+        fn review(id: &str) -> StoreResult<Option<Review>>;
+        fn use_review(id: &str, session: SessionId, now: Millis) -> StoreResult<Option<Review>>;
+        fn finish_review(id: &str, outcome: &str, now: Millis) -> StoreResult<()>;
+        fn prove_review(id: &str, session: SessionId, user: UserId, now: Millis) -> StoreResult<bool>;
+        fn review_proof(id: &str, session: SessionId, user: UserId) -> StoreResult<Option<Millis>>;
+        fn empty_expired_reviews(now: Millis) -> StoreResult<u64>;
+        fn empty_running_reviews() -> StoreResult<u64>;
+        fn delete_expired_reviews(before: Millis) -> StoreResult<u64>;
     }
     RemainsRepo {
         fn delete_space_leaving(id: SpaceId, revision: i64, remains: &[Remain], event: &Event) -> StoreResult<bool>;

@@ -223,6 +223,12 @@ pub struct Space {
     /// that has none, and for every other viewer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_uid: Option<u32>,
+    /// What the answer to a change of settings says besides the space: that
+    /// the owner's approval was not recorded, because what was stored held
+    /// a key another person set (DB-31 (3)). Only the answer to such a
+    /// change carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// What the nodes of the cluster publish of the space (stage 5,
     /// piece 5.2c2): per node, the instances it runs of each version, its
     /// free slots, whether it can start more, and the versions it cannot
@@ -661,6 +667,7 @@ mod tests {
             unprotected: Vec::new(),
             state_detail: None,
             container_uid: None,
+            note: None,
             nodes: Vec::new(),
         }
     }
@@ -991,6 +998,7 @@ mod tests {
             kind: ChangeKind::Settings,
             state: ChangeState::Starting,
             error: None,
+            note: None,
             created_at: ts("2026-11-29T12:00:00Z"),
             finished_at: None,
         };

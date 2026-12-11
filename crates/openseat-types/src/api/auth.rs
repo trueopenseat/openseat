@@ -17,6 +17,63 @@ pub const PASSWORD: Route = Route::new(Method::Post, "/api/v1/auth/password");
 /// What every token value begins with.
 pub const TOKEN_PREFIX: &str = "ost_";
 
+/// `POST /auth/dashboard-token`. Needs no token. Body
+/// [`DashboardTokenRequest`]: the one-time code the Hub gave the browser
+/// and the secret whose digest the browser sent with it. Answers `200`
+/// with [`DashboardTokenResponse`].
+pub const DASHBOARD_TOKEN: Route = Route::new(Method::Post, "/api/v1/auth/dashboard-token");
+
+/// `POST /auth/dashboard-token/renew`. The caller presents its current
+/// dashboard token as the bearer token; answers `200` with
+/// [`DashboardTokenResponse`], whose token replaces the one presented.
+pub const DASHBOARD_RENEW: Route = Route::new(Method::Post, "/api/v1/auth/dashboard-token/renew");
+
+/// What every value of a dashboard token begins with, so that the server
+/// tells it from other tokens without a look-up.
+pub const DASHBOARD_TOKEN_PREFIX: &str = "osd_";
+
+/// The length of the digest of a dashboard secret, and of the secret and
+/// the code: 43 characters of base64url, the form of a SHA-256 digest.
+pub const DASHBOARD_VALUE_LEN: usize = 43;
+
+/// How long a dashboard token lives, in seconds (design: ten minutes).
+pub const DASHBOARD_TOKEN_SECS: u64 = 600;
+
+/// How long the code of the dashboard's exchange is good, in seconds.
+pub const DASHBOARD_CODE_SECS: u64 = 60;
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardTokenRequest {
+    /// The one-time code from the address the Hub sent the browser back to.
+    pub code: String,
+    /// The secret whose digest (SHA-256, base64url without padding) was
+    /// the `challenge` of the first step.
+    pub secret: String,
+}
+
+impl std::fmt::Debug for DashboardTokenRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DashboardTokenRequest")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DashboardTokenResponse {
+    /// The token value. It is not shown again.
+    pub token: String,
+    pub expires_at: Timestamp,
+}
+
+impl std::fmt::Debug for DashboardTokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DashboardTokenResponse")
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What every change token begins with, so that the server can tell it from
 /// a token without a lookup.
 pub const CHANGE_TOKEN_PREFIX: &str = "osc_";

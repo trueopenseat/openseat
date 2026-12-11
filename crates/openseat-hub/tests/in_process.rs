@@ -208,8 +208,9 @@ async fn every_route_of_the_api_is_mounted() {
     // and interpreters, the parameters of stage 3d, the list of
     // variants, the five of stage 4: backends and rebuilds, and the
     // image list of stage 4.3, and the seven of the follow switch and the
-    // Hub socket's attachments.
-    assert_eq!(ROUTES.len(), 99);
+    // Hub socket's attachments, and the four of the dashboard: the
+    // exchange and renewal of its token and the reviews.
+    assert_eq!(ROUTES.len(), 103);
     for route in ROUTES {
         let path = concrete(route.path);
         let mut headers = vec![("content-type", "application/json")];
@@ -426,6 +427,11 @@ async fn nothing_but_meta_and_sign_in_answers_without_a_credential() {
             openseat_types::api::meta::GET.path,
             // Takes a user name and password in its body instead.
             openseat_types::api::auth::TOKEN.path,
+            // The dashboard's exchange of a code for a token: the code
+            // in its body is the credential. Both answer 404 where the
+            // dashboard is not enabled, as in this fixture.
+            openseat_types::api::auth::DASHBOARD_TOKEN.path,
+            openseat_types::api::auth::DASHBOARD_RENEW.path,
             // The CLI's sign-in through the browser: the caller has no
             // credential yet, and the device code is one.
             openseat_types::api::device::START.path,
@@ -1466,6 +1472,8 @@ async fn the_api_refuses_the_session_cookie_which_only_the_pages_take() {
         let open = [
             openseat_types::api::meta::GET.path,
             openseat_types::api::auth::TOKEN.path,
+            openseat_types::api::auth::DASHBOARD_TOKEN.path,
+            openseat_types::api::auth::DASHBOARD_RENEW.path,
             openseat_types::api::device::START.path,
             openseat_types::api::device::TOKEN.path,
         ]

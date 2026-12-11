@@ -1,0 +1,13 @@
+-- Migration 29: what a change says besides its error (DB-31 (4)).
+--
+-- It follows migration 28 of the proofs (D3a4). The PostgreSQL twin of this file has the same
+-- number and is its translation (the test `migration_29_is_sqlite_s_translated`).
+--
+-- The note says, for a change of settings, that the owner's approval was
+-- not recorded because what was stored held a key another person set. It
+-- lived in the memory of the process that made the change; it is now kept
+-- with the change's row, so that it is read after a restart and from
+-- another member. A row written before this migration, and a row a member
+-- of the release before writes beside it, has none: NULL says so, and the
+-- column is nullable with no default, so no row is rewritten.
+ALTER TABLE changes ADD COLUMN note TEXT;

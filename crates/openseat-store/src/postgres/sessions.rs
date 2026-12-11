@@ -154,6 +154,18 @@ macro_rules! delete_sessions {
             tx.execute(sql(DELETE_CODES_OF).bind(&ids)).await?;
             tx.execute(sql(DELETE_CONTENT_SESSIONS_OF).bind(&ids))
                 .await?;
+            // The dashboard's tokens end with their session. After the
+            // statements the races of the tests pause between.
+            tx.execute(sql(super::dashboard::DELETE_DASHBOARD_TOKENS_OF).bind(&ids))
+                .await?;
+            tx.execute(sql(super::dashboard::DELETE_DASHBOARD_BINDINGS_OF).bind(&ids))
+                .await?;
+            tx.execute(sql(super::dashboard::DELETE_DASHBOARD_CODES_OF).bind(&ids))
+                .await?;
+            tx.execute(sql(super::reviews::DELETE_REVIEWS_OF).bind(&ids))
+                .await?;
+            tx.execute(sql(super::reviews::DELETE_REVIEW_PROOFS_OF).bind(&ids))
+                .await?;
             let deleted = tx.execute(sql(DELETE_SESSIONS).bind(&ids)).await?;
             Ok(End::Commit(deleted))
         })

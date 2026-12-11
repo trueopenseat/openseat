@@ -155,6 +155,10 @@ pub enum TokenForm {
     #[default]
     Hub,
     Connect,
+    /// The dashboard's token: bound to a sign-in session, ten minutes,
+    /// replaced by renewal; it may do only what the table of the API says
+    /// (`auth/dashboard-token`). It is never made by `POST /tokens`.
+    Dashboard,
 }
 
 impl TokenForm {
@@ -162,6 +166,7 @@ impl TokenForm {
         match self {
             TokenForm::Hub => "hub",
             TokenForm::Connect => "connect",
+            TokenForm::Dashboard => "dashboard",
         }
     }
 
@@ -184,7 +189,10 @@ impl FromStr for TokenForm {
         match s {
             "hub" => Ok(TokenForm::Hub),
             "connect" => Ok(TokenForm::Connect),
-            _ => Err(format!("`{s}` is not a token form; use `hub` or `connect`")),
+            "dashboard" => Ok(TokenForm::Dashboard),
+            _ => Err(format!(
+                "`{s}` is not a token form; use `hub`, `connect` or `dashboard`"
+            )),
         }
     }
 }

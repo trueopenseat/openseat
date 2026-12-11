@@ -608,6 +608,15 @@ SQL
         pg_sql <<'SQL' || fail "the schema could not be put back to migration 20"
 ALTER TABLE openseat.installation DROP COLUMN confirmed_by;
 ALTER TABLE openseat.installation DROP COLUMN confirmed_at;
+DELETE FROM openseat.schema_migrations WHERE number = 30;
+ALTER TABLE openseat.changes DROP COLUMN note;
+DELETE FROM openseat.schema_migrations WHERE number = 29;
+DROP TABLE openseat.review_proofs;
+DELETE FROM openseat.schema_migrations WHERE number = 28;
+DROP TABLE openseat.reviews;
+DELETE FROM openseat.schema_migrations WHERE number = 27;
+DROP TABLE openseat.dashboard_tokens;
+DROP TABLE openseat.dashboard_codes;
 DELETE FROM openseat.schema_migrations WHERE number = 26;
 DELETE FROM openseat.schema_migrations WHERE number = 25;
 DROP TABLE openseat.bound_instances;

@@ -29,7 +29,7 @@ use tokio_rustls::rustls::server::{ClientHello, ResolvesServerCert};
 use tokio_rustls::rustls::sign::CertifiedKey;
 
 /// The page. `{{name}}` stands for the address of the file `name` of
-/// [`FILES`], which has its hash in it.
+/// [`FILES`], which has its hash in it; `{{hub_origin}}` for the Hub's origin.
 const PAGE: &str = include_str!("../dashboard/index.html");
 
 /// A file of the dashboard that is part of the binary.
@@ -41,8 +41,8 @@ struct Source {
     bytes: &'static [u8],
 }
 
-/// The files the page loads. A later piece adds the files its build makes
-/// here, and their names to the page; nothing else changes.
+/// The files the page loads: what `dashboard/build.mjs` makes from the
+/// TypeScript in `dashboard/src/` (see `docs/dashboard-build.md`).
 const FILES: &[Source] = &[
     Source {
         name: "app.js",
@@ -296,9 +296,15 @@ impl Served {
                 },
             );
         }
+        let hub_origin = crate::config::hub_origin(config);
+        // The page says where the Hub is, as an origin the config made.
+        page = page.replace(
+            "{{hub_origin}}",
+            &hub_origin.replace('&', "&amp;").replace('"', "&quot;"),
+        );
         Served {
             host: host.to_owned(),
-            policy: policy(&crate::config::hub_origin(config)),
+            policy: policy(&hub_origin),
             origin,
             page,
             files,
@@ -612,6 +618,8 @@ mod tests {
             assert!(page.contains(&placeholder), "{}", source.name);
             page = page.replace(&placeholder, &hashed_path(source.name, source.bytes));
         }
+        assert!(page.contains("{{hub_origin}}"));
+        page = page.replace("{{hub_origin}}", "https://hub.test");
         assert!(!page.contains("{{"), "{page}");
         assert!(!page.contains("<script>") && !page.contains("style="));
     }

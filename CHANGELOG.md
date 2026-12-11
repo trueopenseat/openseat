@@ -8,6 +8,91 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### Order 043: fixes of the settings paths and the notes of a change (DB-31)
+
+- What a change of settings made is the settings of the revision it was
+  prepared on with its own keys, not the space as read when it starts: a key
+  another person stores between the agreement and the start is not covered by
+  the owner's approval. The approval is recorded only when the stored settings
+  are exactly what the change made; otherwise the change says so in `note`.
+- A rollback that keeps the settings no longer writes back settings read
+  before the rollout: the space is read again where it is stored, under the
+  revision check, so a key another person stored during the rollout stays; the
+  instances then follow the stored settings. A job's rollback does the same.
+- Settings stored at once (a space never deployed, a job, dispatch-only keys)
+  answer with the same note, as `note` of the space in the answer of
+  `PATCH /spaces/{name}`.
+- The note of a change is kept with the change's row, so it is read after a
+  restart and from another member. Migration 29 adds the nullable column
+  `changes.note`; a Hub of the release before ignores it.
+- A name of an access rule or an integration that a review noted by id is
+  resolved once, and the id it resolves to is compared and written in the same
+  step (`review.object_changed` when it is another).
+- An error of the store while the proof of a host account is checked when a
+  strong review is prepared keeps its own error, and is no longer reported as
+  a missing sign-in.
+- Ending a session on the sessions page, or all the others, ends that
+  session's dashboard tokens (DB-32 (3)); a test goes through
+  `sign_out_own_session` and `sign_out_other_sessions`.
+- Two messages no longer hold a run of spaces. The tests of the release before
+  undo migrations 28 and 29.
+
+### Order 042: fixes of the dashboard's browser side (DB-29 (6))
+
+- A dashboard token sent for renewal is never sent again, whatever became of
+  the answer: after any failure it is forgotten and the browser goes back
+  through the Hub once. A followed stream does the same. A token's life is
+  counted from the arrival of its answer on the page's own clock.
+- One trip through the Hub at a time; the guard against a loop is cleared by
+  the first call that works, not by the exchange. The secret kept for a trip
+  is in session storage for five minutes at most and is removed when the trip
+  ends or, if abandoned, on the next load.
+- A log is appended a text node per line and drawn once a frame; a screen that
+  waited while the person moved on no longer draws over the new one.
+- The build rule reads tokens, not substrings, and has a table of evasions.
+- Smaller: an address with invalid text is a "not found" screen; a body that
+  is not JSON fails the exchange; "Sign out at the Hub" links to the Hub's
+  front page; `http` links to local hosts only from a local page; the skip
+  link works; the words for `auth.fresh_signin_required` and
+  `auth.review_required`.
+
+### Piece D3a4: the strong kind of review
+
+- A review has a strength. Reviews of access, addresses, integrations, the
+  owner's approval, the deletion of a space, the launch command and its
+  environment, the network, the identity of a space and what it passes on are
+  **strong**: they are agreed to with the password again (or a sign-in again
+  at a provider that asks again, for that review), and the name of the space
+  typed. Neither makes a session or a token recently signed in. An account
+  that cannot prove itself again is told the CLI command. Migration 28
+  adds the table `review_proofs`.
+### Order 041: fixes after three reviews (DB-29, DB-30)
+
+- No path of the deployer writes whole settings: a space never deployed and a
+  change that applies at once lay their keys on the settings as they stand.
+  The merged settings are checked in the write (a merge that is not valid is
+  refused as `conflict.revision`); after a rollout that stored another
+  person's key, the instances are brought to the stored settings; the owner's
+  approval is recorded only when the stored settings are what this change
+  made (a change says so in `note`). The settings patch carries a variant's
+  parameters of any shape and empty variant tables.
+- Adding or replacing a secret is a strong review. The owner's approval is
+  shown in words and refused when the state moved; access rules and
+  integrations are noted by id; `review.proved` is recorded for password
+  proofs; an account whose proof cannot be checked is refused when the review
+  is prepared; the typed space name is compared as typed. The page counts
+  lines, not changes.
+
+### Order 040: fixes of reviews (DB-28)
+
+- A change of a space's settings is carried as the keys that change; they are
+  laid on the settings as they stand where they are stored, so another
+  person's change during a rollout stays (the API's own change too).
+- A secret that a review noted as there, or not, is checked again in the
+  transaction that stores it.
+- A review that ran out is emptied alone; one with no changes left cannot be
+  confirmed; one left running is emptied when a Hub starts.
+- A review whose changes the deployer only began ends `begun`, not `done`.
 ### Upgrade of the package, and `check` as root
 
 - An upgrade of the package replaces the helper. Before, a helper that was
@@ -10784,6 +10869,38 @@ gives none and the dispatcher decides alone, as before.
   table. Not in this change: the dashboard's code, its token and sign-in
   (D3a2), and the count's display to administrators.
 
+### Dashboard, piece D3a2: the dashboard's token
+
+- New token form `dashboard` (values begin with `osd_`). The dashboard
+  gets one by the exchange of a space's content session: it keeps a secret,
+  sends the browser to `GET /auth/dashboard?challenge=<digest>&state=...`,
+  and the Hub, for a signed-in browser, redirects to the dashboard's address
+  with a one-time code in the fragment (a minute, one use). The dashboard
+  gives `POST /api/v1/auth/dashboard-token` the code and the secret. With
+  the dashboard off the page answers 404.
+- The token lives ten minutes and never past its sign-in session, and is
+  bound to it: sign-out, "sign out the others", the end of the session, a
+  changed password and a disabled account end it. `POST
+  /api/v1/auth/dashboard-token/renew` gives a successor, which replaces it,
+  without counting as activity of the session. A replaced token that is used
+  again ends every dashboard token of its session and records the event
+  `dashboard.token_reused`.
+- What the token may do is one table of the API
+  (`api/dashboard_table.rs`): every read the person's role allows; an
+  administrator's reads only after a sign-in by proof within fifteen
+  minutes (`403 auth.fresh_signin_required`); starting and cancelling runs,
+  cancelling deployments, pausing and resuming schedules; everything else
+  `403 auth.review_required`. A route with no row is refused, and a test
+  fails until it has one. The token makes no token, changes no password and
+  is accepted by no API extension.
+- New error codes `auth.review_required` and `auth.fresh_signin_required`.
+  `ROUTES` now holds 101 routes. The exchange's `POST` is exempt from the
+  origin rule, like the SAML response address.
+- Migration 24 (the next free number at merge time), tables
+  `dashboard_codes` and `dashboard_tokens`; `db copy` carries them. New
+  document [docs/dashboard-token.md](./docs/dashboard-token.md). Not in this
+  change: reviews and their page (D3a3), the dashboard's pages (D3b).
+
 ### Dashboard, piece D2a: the password and tokens pages
 
 - Two pages of the Hub, beside `/auth/account`, with no script:
@@ -11261,6 +11378,74 @@ instance on one node.
   sealing of secrets, connections, grants, sources,
   `insert_version`, `delete_version` and `insert_address` do not raise
   the number. L6 and L7 have no test of their own.
+
+### Dashboard, piece D3a3: reviews
+
+- New table `reviews` (migration 27) on both databases, with its conformance test and copy spec. A
+  review is the person's agreement to a change that the dashboard's token
+  may not make by itself.
+- `POST /api/v1/reviews` (by the dashboard's token) prepares a review of
+  settings of the first strength (*Confirm*) and of secrets, as data;
+  `GET /api/v1/reviews/{id}` reads it. New error codes `review.expired`
+  (410), `review.used` (409), `review.object_changed` (409) and
+  `review.too_many` (429).
+- The page `/auth/review/<id>` on the Hub's host shows the change in the
+  Hub's words. Agreeing makes the changes as the person, by their session,
+  through the ordinary handlers, on the revision the review noted, and
+  redirects to the dashboard.
+- A review is used once, lives five minutes, belongs to its session, ends
+  with it (at most five wait), and never makes a session or a token
+  "recently signed in". The value of a secret is sealed in the row.
+- Every other change keeps `auth.review_required`; no review can be made for
+  it (the strong kind and the other words come in D3a4).
+- Docs: `docs/reviews.md`; the security review; the upgrade note.
+- Tests: `tests/reviews.rs` (12), unit tests of the words and the limits,
+  the store's conformance on both databases; the table of the dashboard's
+  token lists the two routes.
+
+### Dashboard, piece D3b: the first screens
+
+- The dashboard's own code: TypeScript in `dashboard/src/`, no library, built
+  by `dashboard/build.mjs` with `tsc` (one pinned tool, `npm ci
+  --ignore-scripts`) into the three files in `crates/openseat-hub/dashboard/`
+  that the Hub embeds and serves at `dashboard.host`. The page names the
+  Hub through a `<meta>` the Hub fills in.
+- The shell: sign-in by the exchange of D3a2 (secret kept for the round
+  trip only; the token in memory only), renewal with calls queued while it
+  runs, sign-out (forgets the token and goes to the Hub).
+- Read-only screens: the list of spaces and a space's page with status
+  (instances), versions, deployments (one deployment's log followed) and logs
+  (followed, searched in what is loaded). Foreign text is shown as text;
+  control characters and characters that turn text round are made visible.
+- The build rule for foreign text (DB-20) is a test:
+  `tests/dashboard_build_rule.rs`, with tests of its own.
+- Chromium test `tests/e2e_dashboard_browser.rs`: the exchange, the screens, a
+  title with markup shown as text, renewal, 320 pixels wide, probes of the
+  page's policy started from the page. Firefox and WebKit have not run.
+- Docs: `docs/dashboard-build.md`.
+
+
+### Dashboard, D3a2 and D3a3: changed after their review (DB-26, DB-27)
+
+- The sweep no longer deletes the row of a dashboard token while its
+  session lives, so a followed stream does not end ten minutes after it
+  was opened. A stream opened with an already replaced token ends with that
+  token's 30 seconds. A second renewal of one token, within the 30 seconds
+  or as the loser of a race, ends every dashboard token of the session and
+  records `dashboard.token_reused`. Making a code takes the session's row
+  (PostgreSQL), so the limit of ten holds under load.
+- A review stores and makes what its page shows: only the settings that
+  change, with their new values, as one update on the revision it noted (a
+  strong key at its current value is no longer stored). It notes the secret
+  names the space had and refuses at Confirm if they differ; two changes of
+  one key or secret are refused; a review that stopped part way says how
+  many changes were made (`changes_made`, `changes_total`); a review used
+  and not finished is `running`; a sealed value is emptied when the review
+  runs out; with the dashboard off no review is shown, confirmed or read;
+  the page names the space by name, kind and id.
+- Store: `empty_expired_reviews`. Tests: `reviews.rs` (22),
+  `dashboard_token.rs` (20), the store's conformance on both databases and
+  two races on PostgreSQL.
 
 ### Stage 5, piece 5.2d2, the fix round: what the review found (C141)
 

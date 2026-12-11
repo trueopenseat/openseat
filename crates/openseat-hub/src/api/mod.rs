@@ -11,6 +11,7 @@ pub mod backends;
 pub mod bundles;
 pub mod changes;
 pub mod content_types;
+pub mod dashboard_table;
 pub mod deployments;
 pub mod device;
 pub mod follow;
@@ -27,6 +28,7 @@ pub mod meta;
 pub mod nodes;
 pub mod operator_types;
 pub mod rebuilds;
+pub mod reviews;
 pub mod runs;
 pub mod schedules;
 pub mod secrets;
@@ -230,28 +232,61 @@ pub struct Again {
     token: String,
     inner: bool,
     client: IpAddr,
+    /// When the dashboard's token the request came with had been replaced
+    /// already, if it had (DB-27 (2)).
+    opened_replaced: Option<openseat_store::model::Millis>,
 }
 
 impl Again {
+    /// The check of a stream that was opened with the bearer `token`, for
+    /// a test of the Hub (a stream is not opened by hand).
+    #[doc(hidden)]
+    pub fn for_token(token: &str) -> Again {
+        Again {
+            token: token.to_owned(),
+            inner: false,
+            client: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            opened_replaced: None,
+        }
+    }
+
     pub async fn run(&self, app: &App) -> openseat_types::Result<Principal> {
         if self.inner {
             app.auth
                 .authenticate_key(&self.token, true, Some(self.client))
                 .await
         } else {
-            app.auth
-                .authenticate_bearer(&self.token, Some(self.client))
-                .await
+            let p = app
+                .auth
+                .authenticate_bearer_again(&self.token, Some(self.client), self.opened_replaced)
+                .await?;
+            if p.is_dashboard() {
+                refuse_with_dashboard_off(app)
+                    .map_err(|e| openseat_types::Error::new(e.0.code, e.0.message))?;
+            }
+            Ok(p)
         }
     }
 }
 
 impl Caller {
+    /// A caller that is the person themselves, by their session, for what
+    /// the Hub does for them after they agreed to it on a page of its own.
+    pub(crate) fn of_person(p: Principal, ctx: Ctx) -> Self {
+        Self {
+            p,
+            ctx,
+            token: String::new(),
+            inner: false,
+        }
+    }
+
     pub fn again_later(&self) -> Again {
         Again {
             token: self.token.clone(),
             inner: self.inner,
             client: self.ctx.client,
+            opened_replaced: self.p.dashboard.and_then(|d| d.replaced_at),
         }
     }
 
@@ -392,6 +427,11 @@ impl FromRequestParts<Arc<App>> for Caller {
             }
             None => authenticated(app, &parts.headers, &ctx).await?,
         };
+        let mut p = p;
+        if p.is_dashboard() {
+            refuse_with_dashboard_off(app)?;
+            apply_dashboard_table(&mut p, parts, app.auth.now())?;
+        }
         let token = token.to_owned();
         Ok(Caller {
             p,
@@ -400,6 +440,62 @@ impl FromRequestParts<Arc<App>> for Caller {
             inner,
         })
     }
+}
+
+/// With `dashboard.enabled` off no token of the dashboard is made, renewed
+/// or accepted (DB-25 (4)): one that is left from before is as good as
+/// none.
+pub(crate) fn refuse_with_dashboard_off(app: &App) -> ApiResult<()> {
+    if crate::dashboard::origin(&app.config).is_none() {
+        return Err(Error::new(
+            ErrorCode::AuthInvalidCredentials,
+            "This Hub has no dashboard, so the token of one is not valid.",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// What a request with a token of the `dashboard` form may do: the table
+/// in [`dashboard_table`]. A refused request is refused before its handler
+/// runs. What is allowed runs with the scopes of its rule alone: the
+/// token's own never include more.
+fn apply_dashboard_table(p: &mut Principal, parts: &Parts, now: i64) -> ApiResult<()> {
+    use dashboard_table::Rule;
+    use openseat_types::api::tokens::TokenScope;
+    let template = parts
+        .extensions
+        .get::<axum::extract::MatchedPath>()
+        .map_or("", |m| m.as_str());
+    let mut scopes = vec![TokenScope::Read];
+    match dashboard_table::rule_of(parts.method.as_str(), template) {
+        Rule::Open | Rule::Read => {}
+        Rule::Allow(Needed::Run) => scopes.push(TokenScope::RUN),
+        Rule::Allow(Needed::Deploy) => scopes.push(TokenScope::DEPLOY),
+        Rule::Allow(Needed::Read) => {}
+        Rule::Allow(Needed::Admin) | Rule::Refuse => {
+            return Err(openseat_auth::dashboard::review_required().into());
+        }
+        Rule::AdminRead => {
+            // An administrator's read: only for a session that signed in by
+            // proof a short while ago (C7). Anyone else is answered as
+            // their role says, which for these routes is a refusal.
+            if rules::may_administer(&p.subject()) {
+                if !p.has_fresh_dashboard_sign_in(now) {
+                    return Err(Error::new(
+                        ErrorCode::AuthFreshSigninRequired,
+                        "An administrator's reads need a sign-in within the last 15 minutes, \
+                         with the password or the provider asked again. Sign in again, and \
+                         the dashboard goes on.",
+                    )
+                    .into());
+                }
+                scopes.push(TokenScope::Admin);
+            }
+        }
+    }
+    p.scopes = Some(scopes);
+    Ok(())
 }
 
 /// A JSON request body. An empty body reads as `{}`.
@@ -538,6 +634,30 @@ async fn grant(
     if !rules::may_open(rules::Who::User(&subject), &access) {
         return Err(not_found("space with this name"));
     }
+    // What an administrator reaches in a space by the role alone, and by no
+    // access of their own, needs the fresh sign-in of C7 when the token is
+    // the dashboard's: reads and changes alike (DB-25 (3)).
+    if p.is_dashboard()
+        && rules::may_administer(&subject)
+        && !p.has_fresh_dashboard_sign_in(app.now())
+    {
+        let plain = rules::without_admin_role(&subject);
+        let by_own_access = rules::may_open(rules::Who::User(&plain), &access)
+            && match role {
+                Role::Viewer => true,
+                Role::Collaborator => rules::may_deploy(&plain, &access),
+                Role::Owner => rules::may_manage_access(&plain, &access),
+            };
+        if !by_own_access {
+            return Err(Error::new(
+                ErrorCode::AuthFreshSigninRequired,
+                "An administrator reaches a space that is not their own, or shared with them, \
+                 only after a sign-in within the last 15 minutes, with the password or the \
+                 provider asked again. Sign in again, and the dashboard goes on.",
+            )
+            .into());
+        }
+    }
     let allowed = match role {
         Role::Viewer => true,
         Role::Collaborator => rules::may_deploy(&subject, &access),
@@ -664,6 +784,10 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_meta::GET, meta::get)
         .mount(&t_auth::TOKEN, auth::token)
         .mount(&t_auth::PASSWORD, auth::password)
+        .mount(&t_auth::DASHBOARD_TOKEN, auth::dashboard_token)
+        .mount(&t_auth::DASHBOARD_RENEW, auth::dashboard_renew)
+        .mount(&types::reviews::CREATE, reviews::create)
+        .mount(&types::reviews::GET, reviews::get)
         .mount(&t_device::START, device::start)
         .mount(&t_device::TOKEN, device::token)
         .mount(&t_users::ME, users::me)

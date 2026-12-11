@@ -1,0 +1,29 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM"],
+    "module": "None",
+    "moduleDetection": "legacy",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "exactOptionalPropertyTypes": true,
+    "outFile": "out/app.js",
+    "rootDir": "src",
+    "ignoreDeprecations": "6.0",
+    "removeComments": true,
+    "newLine": "lf",
+    "types": []
+  },
+  "files": [
+    "src/dom.ts",
+    "src/text.ts",
+    "src/api.ts",
+    "src/session.ts",
+    "src/screens.ts",
+    "src/main.ts"
+  ]
+}
