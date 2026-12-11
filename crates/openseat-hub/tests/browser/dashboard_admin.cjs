@@ -104,6 +104,9 @@ run([], async (browser, out, step) => {
   await page.getByRole('row', { name: /dora.*Enabled/ }).waitFor();
   step('a user is disabled and enabled');
   out.own_row = await page.getByRole('row', { name: /^admin/ }).innerText();
+  // DB-37: no button in the person's own row, other rows keep theirs.
+  out.own_row_buttons = await page.getByRole('row', { name: /^admin/ }).getByRole('button').count();
+  out.other_row_buttons = await page.getByRole('row', { name: /^dora/ }).getByRole('button').count();
 
   // ---- groups --------------------------------------------------------------
   await page.getByRole('link', { name: 'Groups', exact: true }).click();

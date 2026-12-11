@@ -2805,13 +2805,15 @@ pub trait NotifyRepo: Send + Sync {
         wait: NotifyWait,
     ) -> impl Future<Output = StoreResult<SpaceNotify>> + Send;
     /// Removes the notification and the space's waiting rows, in one
-    /// transaction, if `expected` is the stored revision (`None`: any).
-    /// Returns whether there was one; [`StoreError::Conflict`] on another
-    /// revision.
+    /// transaction, if `expected` is the stored revision and `created_at`
+    /// together (`None`: any): revisions start again at 1 when one is set
+    /// after a clear, so the revision alone cannot tell a new notification
+    /// from the one a reader saw. Returns whether there was one;
+    /// [`StoreError::Conflict`] on another.
     fn clear_notify(
         &self,
         space: SpaceId,
-        expected: Option<i64>,
+        expected: Option<(i64, Millis)>,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
     /// Writes one outbox row for `space` and makes room for it by the caps
     /// of C29, all in one transaction: nothing is written, and nothing

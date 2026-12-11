@@ -7,7 +7,8 @@
 //!
 //! A second test drives the screens of a job space (D3c1): its runs, its
 //! schedule, its parameters and variants. A third drives the stage 3 parts of
-//! a space's page (D3c2): its addresses, its Git source and its mail.
+//! a space's page (D3c2): its addresses, its Git source and its mail. A
+//! fourth drives its Notifications part (webhooks, W5a).
 //!
 //! Needs Node with Playwright and its Chromium, as `e2e_browser.rs` does.
 //! Without them the test fails; `OPENSEAT_SKIP_BROWSER_TESTS=1` skips it and
@@ -718,6 +719,221 @@ fn the_dashboard_shows_addresses_a_source_and_mail_and_changes_them_by_reviews()
     }
 }
 
+/// A made-up address whose path stands for the part of an address that is a
+/// secret: no page may show it.
+const NOTIFY_URL: &str = "https://127.0.0.1:9/hooks/pathsecret0123456789";
+
+#[test]
+fn the_dashboard_shows_a_notification_by_its_host_and_the_owner_clears_it_by_a_review() {
+    use openseat_store::model::{Space, SpaceKind, SpaceRole};
+    use openseat_store::repo::{SpaceRepo, UserRepo};
+    use openseat_types::id::SpaceId;
+    use openseat_types::settings::SpaceSettings;
+    if skipped() {
+        return;
+    }
+    require_playwright();
+    let nightly = |hub: &PlainHub| {
+        hub.runtime.block_on(async {
+            let owner = hub.app.store.user_by_name("alice").await.unwrap().unwrap();
+            let space = Space {
+                id: SpaceId::new(),
+                created_at: plain_hub::T0,
+                updated_at: plain_hub::T0 + 1,
+                revision: 1,
+                name: "nightly".parse().unwrap(),
+                content_type: "script".to_owned(),
+                kind: SpaceKind::Job,
+                title: None,
+                external: None,
+                owner_id: owner.id,
+                visibility: Visibility::Private,
+                settings: SpaceSettings::default(),
+                active_version_id: None,
+                secrets_revision: 0,
+                node_id: "node-1".to_owned(),
+                backend: None,
+            };
+            hub.app.store.insert_space(&space).await.unwrap();
+            space.id
+        })
+    };
+    let hub = PlainHub::start(&format!(
+        "{ON}[notifications]\nenabled = true\nallow_private_hosts = [\"127.0.0.1\"]\n"
+    ));
+    let alice = hub.person("alice", "publisher");
+    let bob = hub.person("bob", "publisher");
+    let carol = hub.person("carol", "publisher");
+    let id = nightly(&hub);
+    hub.grant_user(id, "bob", SpaceRole::Collaborator);
+    hub.grant_user(id, "carol", SpaceRole::Viewer);
+    // The owner sets it with the command line's own call.
+    let set = common::http(
+        hub.port,
+        "PUT",
+        &hub.host(),
+        "/api/v1/spaces/nightly/notify",
+        &[
+            ("Authorization", &format!("Bearer {}", alice.token)),
+            ("Content-Type", "application/json"),
+            ("If-Match", "0"),
+        ],
+        Some(
+            json!({ "url": NOTIFY_URL, "on": "always" })
+                .to_string()
+                .as_bytes(),
+        ),
+    );
+    assert_eq!(set.status, 200, "{}", set.text());
+    let secret = set.json()["secret"].as_str().unwrap().to_owned();
+    let seen = drive(
+        "dashboard_notify.cjs",
+        &json!({
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "owner": alice.cookie,
+            "collaborator": bob.cookie,
+            "viewer": carol.cookie,
+            "space": "nightly",
+        }),
+        String::new,
+    );
+    eprintln!("browser: Chromium {}", seen["browser"]);
+    assert_eq!(seen["ok"], true, "{seen:#}");
+    let text = |key: &str| seen[key].as_str().unwrap_or_default().to_owned();
+    let names = |key: &str| -> Vec<String> {
+        seen[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect()
+    };
+    // A viewer has no such tab, and an address that leads to it shows the status.
+    assert!(
+        !names("viewer_tabs").contains(&"Notifications".to_owned()),
+        "{seen}"
+    );
+    assert!(!text("viewer_address_text").contains("Posts to"), "{seen}");
+    // A collaborator reads the host and the state, has no button, and is told
+    // who clears it.
+    assert!(
+        names("collaborator_tabs").contains(&"Notifications".to_owned()),
+        "{seen}"
+    );
+    let read = text("collaborator_text");
+    assert!(
+        read.contains("127.0.0.1")
+            && read.contains("Active")
+            && read.contains("whatever the outcome")
+            && read.contains("Nothing yet")
+            && read.contains("Only the owner of the space clears its notification."),
+        "{read}"
+    );
+    assert_eq!(seen["collaborator_buttons"], json!([]), "{seen}");
+    // The owner has the button, and the commands for what the page does not do.
+    let read = text("owner_text");
+    assert!(
+        read.contains("127.0.0.1")
+            && read.contains("openseat notify -s nightly --url")
+            && read.contains("--rotate-secret")
+            && read.contains("--test"),
+        "{read}"
+    );
+    assert_eq!(
+        seen["owner_buttons"],
+        json!(["Clear the notification"]),
+        "{seen}"
+    );
+    // Neither the address, nor its path, nor the secret is on any page.
+    for key in [
+        "owner_text",
+        "collaborator_text",
+        "owner_html",
+        "clear_review",
+        "after_clear",
+    ] {
+        let page = text(key);
+        assert!(
+            !page.contains("pathsecret") && !page.contains(&secret) && !page.contains("oshn_"),
+            "{key}: {page}"
+        );
+    }
+    // Clear is a review of the first strength in words that name the space and the host.
+    let review = text("clear_review");
+    assert!(
+        review.contains("The notification of the space nightly to 127.0.0.1 is cleared.")
+            && !review.contains("password"),
+        "{review}"
+    );
+    assert!(
+        text("after_clear").contains("The space has no notification."),
+        "{seen}"
+    );
+    let gone = common::http(
+        hub.port,
+        "GET",
+        &hub.host(),
+        "/api/v1/spaces/nightly/notify",
+        &[("Authorization", &format!("Bearer {}", alice.token))],
+        None,
+    );
+    assert_eq!(gone.status, 404, "{}", gone.text());
+    // Nothing but a review, and the token's own exchange, was asked of the Hub.
+    for post in seen["posts"].as_array().unwrap() {
+        let post = post.as_str().unwrap();
+        assert!(
+            post == "POST /api/v1/reviews"
+                || post.ends_with("/dashboard-token")
+                || post.ends_with("/dashboard-token/renew"),
+            "{post}"
+        );
+    }
+    assert!(seen["overflow_at_320"].as_i64().unwrap() <= 0, "{seen}");
+    assert_eq!(seen["final_storage"], "{}", "{seen}");
+    for error in seen["console_errors"].as_array().unwrap() {
+        assert!(
+            error
+                .as_str()
+                .unwrap()
+                .starts_with("Failed to load resource: the server responded with a status of 4"),
+            "{error}"
+        );
+    }
+
+    // A Hub with notifications off says so; nothing is set.
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    nightly(&hub);
+    let seen = drive(
+        "dashboard_notify.cjs",
+        &json!({
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "owner": alice.cookie,
+            "collaborator": "",
+            "viewer": "",
+            "space": "nightly",
+            "mode": "off",
+        }),
+        String::new,
+    );
+    assert_eq!(seen["ok"], true, "{seen:#}");
+    let off = text_of(&seen, "off_text");
+    assert!(
+        off.contains("Notifications are off on this Hub")
+            && off.contains("notifications.enabled")
+            && off.contains("The space has no notification.")
+            && off.contains("openseat notify -s nightly --url"),
+        "{off}"
+    );
+    assert_eq!(seen["off_buttons"], json!([]), "{seen}");
+}
+
+fn text_of(seen: &serde_json::Value, key: &str) -> String {
+    seen[key].as_str().unwrap_or_default().to_owned()
+}
+
 /// A session of `name` that signed in `age` ago by proof, with its cookie.
 fn cookie_aged(hub: &PlainHub, name: &str, age: i64) -> String {
     use openseat_auth::session::CookieKind;
@@ -829,6 +1045,12 @@ fn the_dashboard_asks_an_administrator_to_sign_in_again_and_changes_users_and_gr
     assert!(!text("users_after_fresh").contains(&otp), "{seen}");
     assert!(!text("final_storage").contains(&otp), "{seen}");
     assert!(text("own_row").contains("Your account"), "{seen}");
+    assert!(
+        text("own_row").contains("Another administrator disables, demotes or deletes it"),
+        "{seen}"
+    );
+    assert_eq!(seen["own_row_buttons"], 0, "{seen}");
+    assert!(seen["other_row_buttons"].as_i64().unwrap() >= 3, "{seen}");
     assert_eq!(seen["refused_here"], true, "{seen}");
     assert_eq!(seen["other_links"], 0, "{seen}");
     // Nothing but reviews, and the token's own exchange, was asked of the Hub.
@@ -1154,6 +1376,14 @@ fn the_dashboard_shows_a_space_the_tabs_of_its_kind_and_a_viewer_its_runs_and_lo
         !viewer.contains(&"Schedule".to_owned()) && viewer.contains(&"Parameters".to_owned()),
         "{seen}"
     );
+    // The notification is for collaborators and owners, of a service too.
+    assert!(!viewer.contains(&"Notifications".to_owned()), "{seen}");
+    for kind in ["service", "document", "script"] {
+        assert!(
+            tabs_of(&seen, kind).contains(&"Notifications".to_owned()),
+            "{kind}: {seen}"
+        );
+    }
     // The Parameters tab says the declarations are not for a viewer, shows the
     // variants, and has no button.
     assert!(

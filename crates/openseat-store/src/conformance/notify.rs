@@ -147,13 +147,25 @@ pub async fn a_notification_is_set_and_cleared<S: Store>(store: &S) {
         .enqueue_notify(report.id, "run.ended", "{}", T0 + 20, &NotifyCaps::STANDARD)
         .await
         .unwrap();
+    let made = store.notify(report.id).await.unwrap().unwrap().created_at;
     assert_eq!(
-        store.clear_notify(report.id, Some(1)).await,
+        store.clear_notify(report.id, Some((1, made))).await,
+        Err(StoreError::Conflict)
+    );
+    // The right revision of another notification (one set after a clear
+    // starts again at 1, and may be at 3 again) is a conflict too.
+    assert_eq!(
+        store.clear_notify(report.id, Some((3, made + 1))).await,
         Err(StoreError::Conflict)
     );
     assert_eq!(store.notify_rows(report.id).await.unwrap().len(), 1);
     // Clearing takes the waiting rows with it, once.
-    assert!(store.clear_notify(report.id, Some(3)).await.unwrap());
+    assert!(
+        store
+            .clear_notify(report.id, Some((3, made)))
+            .await
+            .unwrap()
+    );
     assert_eq!(store.notify(report.id).await.unwrap(), None);
     assert!(store.notify_rows(report.id).await.unwrap().is_empty());
     assert!(!store.clear_notify(report.id, None).await.unwrap());

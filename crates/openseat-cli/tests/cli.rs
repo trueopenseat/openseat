@@ -2131,6 +2131,40 @@ fn admin_commands_send_the_request_types() {
     assert!(mock.calls("DELETE", "/api/v1/users/bob").is_empty());
 }
 
+/// DB-37: the Hub refuses an administrator's change to their own account
+/// with `user.self_lockout`; the command prints the code and who can do it.
+#[test]
+fn an_administrator_who_locks_themselves_out_is_told_to_ask_another_administrator() {
+    let mock = Mock::start(move |r| {
+        if r.is("PATCH", "/api/v1/users/root") || r.is("DELETE", "/api/v1/users/root") {
+            let body = ErrorBody::from(Error::new(
+                ErrorCode::UserSelfLockout,
+                "An administrator cannot disable, demote or delete their own account.",
+            ));
+            return Some(Reply::Json(409, serde_json::to_value(body).unwrap()));
+        }
+        r.is("GET", "/api/v1/users/root")
+            .then(|| {
+                let mut root = user();
+                root.name = "root".into();
+                root.role = ServerRole::Admin;
+                json(200, &root)
+            })
+            .flatten()
+    });
+    let home = Home::new();
+    for args in [
+        &["admin", "users", "update", "root", "--disable"][..],
+        &["admin", "users", "update", "root", "--role", "viewer"][..],
+        &["admin", "users", "delete", "root", "--yes"][..],
+    ] {
+        let ran = run(home.signed_in(&mock).args(args), "");
+        assert_eq!(ran.code, 1, "{args:?}: {ran:#?}");
+        assert!(ran.stderr.contains("user.self_lockout"), "{ran:#?}");
+        assert!(ran.stderr.contains("Ask another administrator"), "{ran:#?}");
+    }
+}
+
 #[test]
 fn a_token_for_connect_s_clients_is_asked_for_with_its_form() {
     use openseat_types::api::Page;

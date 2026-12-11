@@ -1167,7 +1167,7 @@ async fn roles_scopes_revisions_and_limits_are_enforced() {
     )
     .await;
     assert_eq!(gone.status, StatusCode::NOT_FOUND);
-    // The last administrator cannot be removed.
+    // No one removes their own account, the last administrator least of all.
     let last = send(
         &fixture,
         "DELETE",
@@ -1177,7 +1177,133 @@ async fn roles_scopes_revisions_and_limits_are_enforced() {
         Body::empty(),
     )
     .await;
-    assert_eq!(last.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        (last.status, last.error.as_deref()),
+        (StatusCode::CONFLICT, Some("user.self_lockout"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_administrator_cannot_disable_demote_or_delete_themselves_whoever_else_is_one() {
+    let fixture = fixture().await;
+    let admin = fixture.admin.as_str();
+    let change = |token: &str, name: &str, revision: i64, body: serde_json::Value| {
+        let (fixture, token, name) = (&fixture, token.to_owned(), name.to_owned());
+        async move {
+            send(
+                fixture,
+                "PATCH",
+                &format!("/api/v1/users/{name}"),
+                Some(&token),
+                &[("if-match", &revision.to_string())],
+                body.to_string(),
+            )
+            .await
+        }
+    };
+    let revision_of = |token: &str, name: &str| {
+        let (fixture, token, name) = (&fixture, token.to_owned(), name.to_owned());
+        async move {
+            send(
+                fixture,
+                "GET",
+                &format!("/api/v1/users/{name}"),
+                Some(&token),
+                &[],
+                Body::empty(),
+            )
+            .await
+            .json()["revision"]
+                .as_i64()
+                .unwrap()
+        }
+    };
+    let own = |answer: &Answer| (answer.status, answer.error.clone());
+    let refused = (StatusCode::CONFLICT, Some("user.self_lockout".to_owned()));
+    // Alone, and then with a second administrator: the same refusals.
+    for round in 0..2 {
+        if round == 1 {
+            let made = json(
+                &fixture,
+                "POST",
+                "/api/v1/users",
+                admin,
+                serde_json::json!({"name": "boss", "role": "admin"}),
+            )
+            .await;
+            assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+        }
+        for body in [
+            serde_json::json!({"disabled": true}),
+            serde_json::json!({"role": "viewer"}),
+            serde_json::json!({"role": "publisher", "email": "a@example.com"}),
+        ] {
+            let revision = revision_of(admin, "admin").await;
+            let answer = change(admin, "admin", revision, body.clone()).await;
+            assert_eq!(own(&answer), refused, "{body}");
+        }
+        let gone = send(
+            &fixture,
+            "DELETE",
+            "/api/v1/users/admin",
+            Some(admin),
+            &[],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(own(&gone), refused);
+    }
+    // Nothing was written: the account is still an enabled administrator,
+    // and what stays allowed is allowed: the same role, one's own email.
+    let revision = revision_of(admin, "admin").await;
+    let kept = change(
+        admin,
+        "admin",
+        revision,
+        serde_json::json!({"role": "admin", "disabled": false, "email": "a@example.com"}),
+    )
+    .await;
+    assert_eq!(kept.status, StatusCode::OK, "{:?}", kept.json());
+    assert_eq!(kept.json()["role"], "admin");
+    assert_eq!(kept.json()["disabled"], false);
+    // The same changes to the other administrator work.
+    let revision = revision_of(admin, "boss").await;
+    let demoted = change(
+        admin,
+        "boss",
+        revision,
+        serde_json::json!({"role": "viewer"}),
+    )
+    .await;
+    assert_eq!(demoted.status, StatusCode::OK, "{:?}", demoted.json());
+    let revision = revision_of(admin, "boss").await;
+    let promoted = change(
+        admin,
+        "boss",
+        revision,
+        serde_json::json!({"role": "admin"}),
+    )
+    .await;
+    assert_eq!(promoted.status, StatusCode::OK, "{:?}", promoted.json());
+    let revision = revision_of(admin, "boss").await;
+    let disabled = change(
+        admin,
+        "boss",
+        revision,
+        serde_json::json!({"disabled": true}),
+    )
+    .await;
+    assert_eq!(disabled.status, StatusCode::OK, "{:?}", disabled.json());
+    let deleted = send(
+        &fixture,
+        "DELETE",
+        "/api/v1/users/boss",
+        Some(admin),
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
