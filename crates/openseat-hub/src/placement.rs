@@ -207,46 +207,76 @@ pub async fn compare_once(dispatcher: &Dispatcher) {
 }
 
 /// Stops, at once and without draining, the instances this node runs of a
-/// space that another member holds (C75, C95, piece 5.2d3). A node that was
-/// declared gone and woke may run what another node took over; it must stop
-/// it before it is active, and the comparison of places cannot, as it
-/// writes and a joining member may not. A space with no holder, or this
-/// member as its holder, is left alone. Answers how many were stopped.
+/// space that this member does not hold, and waits until they are over
+/// (C75, C95, piece 5.2d3). A node that was declared gone and woke may run
+/// what another node took over; it must stop it before it is active, and
+/// the comparison of places cannot, as it writes and a joining member may
+/// not. The holder row decides, for every space that has an instance here:
+/// another member holds it, or nobody does and the space is one on a node
+/// by this node's spec, or the holder cannot be read and it is. An
+/// instance of a space this member holds, or of a space that is not one on
+/// a node and has no holder, stays. Answers `Err(how many)` when instances
+/// are still going after the limit.
 pub async fn stop_held_elsewhere(
     dispatcher: &Dispatcher,
     store: &HubStore,
     me: &openseat_store::model::NodeId,
-) -> usize {
-    let mut stopped = 0;
-    let mut elsewhere: std::collections::BTreeMap<SpaceId, bool> =
-        std::collections::BTreeMap::new();
-    for (space, instance) in dispatcher.one_node_instances() {
-        let other = match elsewhere.get(&space) {
-            Some(known) => *known,
-            None => match store.holder_of(space).await {
-                Ok(holder) => {
-                    let other = holder.is_some_and(|holder| holder != *me);
-                    elsewhere.insert(space, other);
-                    other
-                }
-                Err(e) => {
-                    tracing::warn!(%space, "the holder of the space cannot be read now: {e}");
-                    continue;
-                }
-            },
+) -> std::result::Result<(), usize> {
+    let mut keeps: std::collections::BTreeMap<SpaceId, bool> = std::collections::BTreeMap::new();
+    let mut stopping = Vec::new();
+    for (space, instance, one) in dispatcher.live_instances_with_nodes() {
+        let keep = match keeps.get(&space) {
+            Some(keep) => *keep,
+            None => {
+                let keep = match store.holder_of(space).await {
+                    Ok(Some(holder)) => holder == *me,
+                    Ok(None) => !one,
+                    Err(e) => {
+                        tracing::warn!(%space, "the holder of the space cannot be read now: {e}");
+                        false
+                    }
+                };
+                keeps.insert(space, keep);
+                keep
+            }
         };
-        if other && dispatcher.stop_instance(space, &instance).is_ok() {
-            stopped += 1;
+        if !keep {
+            let _ = dispatcher.stop_instance(space, &instance);
+            stopping.push((space, instance));
         }
     }
-    if stopped > 0 {
-        tracing::warn!(
-            stopped,
-            "instances of spaces that another node holds were stopped"
-        );
+    if stopping.is_empty() {
+        return Ok(());
     }
-    stopped
+    tracing::warn!(
+        stopped = stopping.len(),
+        "instances of spaces this member does not hold were stopped"
+    );
+    let started = std::time::Instant::now();
+    loop {
+        let left = stopping
+            .iter()
+            .filter(|(space, instance)| {
+                dispatcher.status(*space).is_some_and(|status| {
+                    status
+                        .instances
+                        .iter()
+                        .any(|i| i.id == *instance && !i.state.is_terminal())
+                })
+            })
+            .count();
+        if left == 0 {
+            return Ok(());
+        }
+        if started.elapsed() >= STOP_WAIT {
+            return Err(left);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
+
+/// How long a rejoin waits for the instances it stopped to be over.
+const STOP_WAIT: Duration = Duration::from_secs(30);
 
 /// One look at the free slots the nodes publish for the spaces this node
 /// has instances of (stage 5, piece 5.2c2): where they sum to less than

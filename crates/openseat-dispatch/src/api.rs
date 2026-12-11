@@ -637,6 +637,31 @@ impl Dispatcher {
         let _ = self.ctx.deadline_source.set(source);
     }
 
+    /// Lets an instance of a space on one node run with no deadline, as the
+    /// builds that test clusters do on a backend that has none. A release
+    /// never calls it: its nodes fail closed (C141(1), piece 5.2d3).
+    pub fn allow_one_node_without_deadline(&self) {
+        self.ctx
+            .one_without_deadline
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Stops, at once, an instance of a space on one node that has no
+    /// deadline and cannot be given one (C141(1), piece 5.2d3). Where places
+    /// are asked for among nodes and the exception for tests is not set;
+    /// otherwise nothing is done. Whether it was stopped.
+    pub fn stop_unarmed(&self, space: SpaceId, instance: &InstanceId) -> bool {
+        if self.ctx.placement.get().is_none()
+            || self
+                .ctx
+                .one_without_deadline
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return false;
+        }
+        self.stop_instance(space, instance).is_ok()
+    }
+
     /// The instances this node runs that carry, or should carry, a moving
     /// deadline (C75, piece 5.2d3): those of a space whose spec now says
     /// one node, which takes in the instances that ran before the space
@@ -673,10 +698,11 @@ impl Dispatcher {
         found
     }
 
-    /// The instances of the spaces whose spec says one node that go and are
-    /// not being stopped (C75, piece 5.2d3): what a node that rejoined
-    /// compares with the holder before it is active again.
-    pub fn one_node_instances(&self) -> Vec<(SpaceId, InstanceId)> {
+    /// The instances of this node that are not over, with whether the
+    /// space's spec as this node has it says one node (C75, piece 5.2d3).
+    /// What a node that rejoined compares with the holder before it is
+    /// active again. The spec may be old: the holder row is what decides.
+    pub fn live_instances_with_nodes(&self) -> Vec<(SpaceId, InstanceId, bool)> {
         let spaces: Vec<Arc<Shared>> = self.registry().values().cloned().collect();
         let mut found = Vec::new();
         for shared in spaces {
@@ -685,12 +711,9 @@ impl Dispatcher {
                 .current
                 .as_ref()
                 .is_some_and(|spec| spec.settings.nodes == openseat_types::settings::Nodes::One);
-            if !one {
-                continue;
-            }
             for instance in core.instances.values() {
-                if !instance.stop_sent && !instance.state.is_terminal() {
-                    found.push((shared.id, instance.id.clone()));
+                if !instance.state.is_terminal() {
+                    found.push((shared.id, instance.id.clone(), one));
                 }
             }
         }

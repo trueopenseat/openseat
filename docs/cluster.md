@@ -879,8 +879,10 @@ The default is `"any"`, and with one node the setting does nothing.
     space is freed when both have passed. It writes the event
     `space.holder_freed` (with the node and the space). The next node that
     is asked for an instance or a run of the space becomes the holder, so no
-    other node starts the space before the wait has passed and one does
-    within the poll after it. A holder that left with nothing running is
+    other node starts the space before the wait has passed. With
+    `min_instances` above 0 a node starts it within the poll after the
+    holder is freed; with `min_instances` 0 the space stays without a holder
+    and without instances until a request or a run asks for it. A holder that left with nothing running is
     freed at once, as there is nothing to wait for. The administrator no
     longer frees a space by a change of `capacity.nodes`.
 *   **The deadline of an instance.** What keeps two nodes from running the
@@ -893,9 +895,30 @@ The default is `"any"`, and with one node the setting does nothing.
     deadline, which is before the wait of the janitor has passed. A holder
     that is frozen beyond the wait and wakes stops its instances of the
     space within seconds and before it is `active` again: while it joins
-    as a new member it reads the holder, and stops at once each instance of a
-    space that another member holds. An instance of a
-    space of `"any"` has no deadline. An instance that ran before the space
+    as a new member it reads the holder of every space it has an instance
+    of, stops at once each instance of a space that another member holds,
+    or that nobody holds and is on one node (also where the holder cannot
+    be read), and waits up to 30 seconds for them to be over; if they are
+    not, the node does not become active and leaves. An instance of a
+    space of `"any"` has no deadline.
+*   **A backend that cannot arm a deadline cannot serve a space on one node
+    in a cluster.** Where nodes share a database, an instance of a space on
+    one node that has no deadline could run on after another node took the
+    space, so the node fails closed: on a backend that cannot stop an
+    instance at a deadline (the `process` kind, a `systemd` host whose
+    helper does not say it can arm one, a podman container made without a
+    Hub socket directory) no instance of such a space is started and no
+    place is claimed, so the node does not hold the space; an instance whose
+    first deadline is not armed is stopped at once and counted a failed
+    start; an instance found without one (adopted, or started before the
+    node had a heartbeat) is stopped in the Hub's next round. The deadline
+    of a podman instance is written before its container is made. On
+    systemd the helper arms the timer in a request after the unit starts:
+    for the moment between the start and the answer, normally under a
+    second, the unit has no timer, and a Hub that dies exactly then leaves
+    the unit without one until the janitor's wait has passed and another node
+    claims the space; this window is not closed in this release. On SQLite
+    (one Hub) nothing of this applies. An instance that ran before the space
     was set to `"one"` is given one in the next round. One that has been
     given a deadline keeps being extended until it ends, also when the
     space is set back to `"any"`. A Hub that is started again adopts its

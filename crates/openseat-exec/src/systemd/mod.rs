@@ -1336,7 +1336,6 @@ impl SystemdBackend {
         })
     }
 
-    /// The unit's Hub socket directory, if the Hub made one for it.
     /// Asks the helper to arm the deadline of `unit`: the answer says
     /// whether a timer holds it (C91, C151(1)).
     fn arm_unit(
@@ -1377,6 +1376,7 @@ impl SystemdBackend {
         }
     }
 
+    /// The unit's Hub socket directory, if the Hub made one for it.
     fn existing_hub_socket_dir(&self, instance: &InstanceId) -> Option<PathBuf> {
         let dir = self.layout.hub_socket_dir(instance);
         std::fs::symlink_metadata(&dir)

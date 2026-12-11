@@ -75,6 +75,8 @@ pub struct HeldInstance {
     pub space: SpaceId,
     pub instance: InstanceRef,
     pub backend: String,
+    /// A deadline was armed for it before.
+    pub armed: bool,
 }
 
 /// What one round did.
@@ -159,8 +161,26 @@ impl<S: Store> Deployer<S> {
                 space: target.space,
                 instance: target.instance,
                 backend: target.backend,
+                armed: target.armed,
             })
             .collect()
+    }
+
+    /// Stops the instances of spaces on one node that run on a backend that
+    /// cannot arm a deadline and were never armed: they fail closed (C141(1)).
+    /// Returns how many were stopped.
+    pub fn stop_unarmable_instances(&self) -> usize {
+        self.inner
+            .dispatcher
+            .deadline_targets()
+            .into_iter()
+            .filter(|target| !target.armed && !self.inner.backends.moves_deadline(&target.backend))
+            .filter(|target| {
+                self.inner
+                    .dispatcher
+                    .stop_unarmed(target.space, &target.instance.instance_id)
+            })
+            .count()
     }
 
     /// The runs this member still has going, with the backend of their
@@ -289,6 +309,7 @@ impl<S: Store> Deployer<S> {
             }
         })
         .await;
+        self.stop_unarmable_instances();
         let instances = self.instances_to_extend();
         let backends = Arc::clone(&self.inner.backends);
         let dispatcher = self.inner.dispatcher.clone();
@@ -298,6 +319,7 @@ impl<S: Store> Deployer<S> {
             let space = held.space;
             let target = held.instance.clone();
             let name = held.backend.clone();
+            let was_armed = held.armed;
             async move {
                 match backends
                     .move_instance_deadline(&name, &target, deadline, grace)
@@ -307,9 +329,20 @@ impl<S: Store> Deployer<S> {
                         dispatcher.deadline_armed(space, &target.instance_id);
                         Ok(())
                     }
-                    // Not going, or over: nothing holds a deadline, and
-                    // nothing is claimed. The next round asks again.
-                    Ok(DeadlineSet::NotGoing) => Ok(()),
+                    // Not going, or over: nothing holds a deadline. One
+                    // that never had one is stopped, as it must not run
+                    // on without (C141(1)); the scaler starts another,
+                    // which is armed as it starts.
+                    Ok(DeadlineSet::NotGoing) => {
+                        if !was_armed && dispatcher.stop_unarmed(space, &target.instance_id) {
+                            tracing::warn!(
+                                instance = %target.instance_id.as_str(),
+                                "an instance of a space on one node had no deadline and cannot \
+                                 be given one: it was stopped"
+                            );
+                        }
+                        Ok(())
+                    }
                     Err(error) => {
                         tracing::warn!(
                             instance = %target.instance_id.as_str(),

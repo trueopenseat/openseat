@@ -368,6 +368,15 @@ impl DynBackend for SocketBackend {
     ) -> BoxFuture<'a, Result<openseat_exec::backend::DeadlineSet>> {
         self.inner.move_instance_deadline(instance, deadline, grace)
     }
+
+    fn deadline_before_start(
+        &self,
+        instance: &openseat_types::id::InstanceId,
+        deadline: Duration,
+        grace: Duration,
+    ) {
+        self.inner.deadline_before_start(instance, deadline, grace)
+    }
 }
 
 /// Environments are the wrapped backend's: nothing of a socket is in them.

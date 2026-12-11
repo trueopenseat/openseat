@@ -463,6 +463,9 @@ pub struct PodmanBackend {
     state: Mutex<State>,
     live: Mutex<Option<Arc<Live>>>,
     lifetimes: Mutex<Lifetimes>,
+    /// The first deadlines the Hub named for instances it is about to
+    /// start; the start writes the file before the container is made (C75).
+    first_deadlines: Mutex<BTreeMap<String, Duration>>,
     establishing: tokio::sync::Mutex<()>,
     housekeeping: tokio::sync::Mutex<()>,
     /// What keeps the keep tag of each image id a start chose or the pass
@@ -629,6 +632,7 @@ impl PodmanBackend {
             }),
             live: Mutex::new(None),
             lifetimes: Mutex::new(Lifetimes::default()),
+            first_deadlines: Mutex::new(BTreeMap::new()),
             establishing: tokio::sync::Mutex::new(()),
             housekeeping: tokio::sync::Mutex::new(()),
             keeps: Mutex::new(BTreeMap::new()),
@@ -2056,6 +2060,11 @@ impl PodmanBackend {
         // The Hub's socket, bound by the Hub before the start: given to
         // the space alone (C91, C134(7)), adoption included.
         let socket_dir = self.host.trees.run_h.join(&id);
+        let first_deadline = self
+            .first_deadlines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
         let given = {
             let socket_dir = socket_dir.clone();
             maint::blocking(move || -> std::io::Result<bool> {
@@ -2067,6 +2076,11 @@ impl PodmanBackend {
                 }
                 // This container's shim reads the deadline file (C153(1)).
                 std::fs::write(socket_dir.join(runs::DEADLINE_NOTE), b"")?;
+                // The first deadline is there before the container is: an
+                // instance of a space on one node never runs without one.
+                if let Some(deadline) = first_deadline {
+                    runs::write_moving_deadline(&socket_dir, deadline)?;
+                }
                 Ok(true)
             })
             .await
@@ -3856,6 +3870,14 @@ impl Backend for PodmanBackend {
         let _ = grace;
         let dir = self.host.trees.run_h.join(instance.instance_id.as_str());
         self.write_deadline_in(dir, deadline)
+    }
+
+    fn deadline_before_start(&self, instance: &InstanceId, deadline: Duration, grace: Duration) {
+        let _ = grace;
+        self.first_deadlines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(instance.to_string(), deadline);
     }
 
     async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {

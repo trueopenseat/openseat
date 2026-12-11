@@ -1077,6 +1077,11 @@ impl Node {
     }
 
     fn with_env(&self, command: &mut Command) {
+        // The harness has only the process backend, which has no moving
+        // deadline: a space on one node would be refused on it (C141(1)).
+        // The tests of the holder's logic allow it; a test of the refusal
+        // sets the variable to the empty text.
+        command.env("OPENSEAT_PREVIEW_ONE_NODE_WITHOUT_DEADLINE", "1");
         for (name, value) in self.env.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             command.env(name, value);
         }

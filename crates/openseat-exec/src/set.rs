@@ -637,6 +637,22 @@ impl Backends {
             .await
     }
 
+    /// Tells the backend `name` the first deadline of an instance before
+    /// its start (C75, piece 5.2d3).
+    pub fn deadline_before_start(
+        &self,
+        name: &str,
+        instance: &openseat_types::id::InstanceId,
+        deadline: Duration,
+        grace: Duration,
+    ) {
+        if let Some(named) = self.get(name) {
+            named
+                .backend
+                .deadline_before_start(instance, deadline, grace);
+        }
+    }
+
     pub fn default_name(&self) -> &str {
         &self.default
     }

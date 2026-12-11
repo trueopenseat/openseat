@@ -1434,6 +1434,15 @@ pub trait Backend: Send + Sync + 'static {
         let _ = (instance, deadline, grace);
         async { Ok(DeadlineSet::NotGoing) }
     }
+
+    /// Tells the backend, before it is asked to start the instance, the
+    /// first deadline the instance is to carry (C75, piece 5.2d3): a kind
+    /// that can make it part of the start does, so that an instance never
+    /// runs for a moment without one. A kind that cannot ignores it, and
+    /// the Hub arms the deadline after the start.
+    fn deadline_before_start(&self, instance: &InstanceId, deadline: Duration, grace: Duration) {
+        let _ = (instance, deadline, grace);
+    }
 }
 
 /// A boxed future, as the object-safe interface returns.
@@ -1514,6 +1523,7 @@ pub trait DynBackend: Send + Sync + 'static {
         deadline: Duration,
         grace: Duration,
     ) -> BoxFuture<'a, Result<DeadlineSet>>;
+    fn deadline_before_start(&self, instance: &InstanceId, deadline: Duration, grace: Duration);
 }
 
 impl<T: Backend> DynBackend for T {
@@ -1669,6 +1679,9 @@ impl<T: Backend> DynBackend for T {
         Box::pin(Backend::move_instance_deadline(
             self, instance, deadline, grace,
         ))
+    }
+    fn deadline_before_start(&self, instance: &InstanceId, deadline: Duration, grace: Duration) {
+        Backend::deadline_before_start(self, instance, deadline, grace)
     }
 }
 

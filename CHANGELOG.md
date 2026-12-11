@@ -11850,6 +11850,15 @@ instance on one node.
   space that another member holds**, in the step of its rejoin that comes
   before it is `active`, with no drain. The comparison of places cannot do it
   there, as a joining member writes none.
+- **Fix round (H1, H2, M1, M2).** A space on one node fails closed where
+  nodes share a database: a backend that cannot stop an instance at a
+  deadline never starts it and claims no place; an instance whose first
+  deadline is not armed is stopped; one found without one is stopped in the
+  next round. A podman instance has its deadline file before its container
+  is made. A node that rejoins reads the holder of every space it has an
+  instance of, stops what it does not hold (also where nobody holds the
+  space, or the holder cannot be read), and waits for the stop; if that
+  fails it does not become active.
 - Tests: the store case, the janitor's, the instance deadlines on the fake
   backend, and the backend lifecycle case. Written and not run where there
   is no host: the instance's timer and the killed Hub on systemd, the

@@ -72,6 +72,9 @@ pub(crate) struct Ctx {
     /// node holds comes from (stage 5, piece 5.2d3, C75). Not set where
     /// runs have no moving deadline either: on a database of one Hub.
     pub deadline_source: std::sync::OnceLock<crate::api::DeadlineSource>,
+    /// Set by a build for testing clusters: an instance of a space on one
+    /// node may then run without a deadline. Never set by a release.
+    pub one_without_deadline: AtomicBool,
     /// Held shared by a call of the placement that is under way, and
     /// alone by the comparison with what runs.
     pub place_ops: Arc<tokio::sync::RwLock<()>>,
@@ -106,6 +109,7 @@ impl Ctx {
             start_gate: std::sync::OnceLock::new(),
             placement: std::sync::OnceLock::new(),
             deadline_source: std::sync::OnceLock::new(),
+            one_without_deadline: AtomicBool::new(false),
             place_ops: Arc::new(tokio::sync::RwLock::new(())),
             jitter: AtomicU64::new(0),
         }
@@ -856,6 +860,50 @@ async fn first_deadline(ctx: &Ctx, spec: &crate::api::WantedSpec, instance: &Ins
     }
 }
 
+/// Whether an instance of this space must carry a deadline from its start:
+/// a space kept on one node, where places are asked for among the nodes of a
+/// cluster (C75, C141(1), piece 5.2d3). Such an instance is never left
+/// running without one, because another node may claim the space after the
+/// wait.
+fn must_be_armed(ctx: &Ctx, spec: &crate::api::WantedSpec) -> bool {
+    spec.settings.nodes == openseat_types::settings::Nodes::One
+        && ctx.placement.get().is_some()
+        && !ctx.one_without_deadline.load(Ordering::SeqCst)
+}
+
+/// The refusal of a start that could not carry a deadline: nothing is
+/// started and no place is claimed, so the node does not hold the space.
+/// A backend that cannot arm one cannot serve a space on one node in a
+/// cluster (fails closed).
+fn cannot_hold_alone(ctx: &Ctx, spec: &crate::api::WantedSpec) -> Option<openseat_types::Error> {
+    if !must_be_armed(ctx, spec) {
+        return None;
+    }
+    let refuse = |message: &str| {
+        openseat_exec::error::mark_not_started(openseat_types::Error::new(
+            ErrorCode::BackendRuntimeUnavailable,
+            message,
+        ))
+    };
+    if !ctx.backend.moves_deadline(&spec.backend) {
+        return Some(refuse(
+            "the backend cannot stop an instance at a deadline, so it cannot serve a space on \
+             one node in a cluster",
+        ));
+    }
+    if ctx
+        .deadline_source
+        .get()
+        .and_then(|source| source())
+        .is_none()
+    {
+        return Some(refuse(
+            "no deadline can be given to the instance of a space on one node yet",
+        ));
+    }
+    None
+}
+
 /// Makes one backend call and applies its result.
 async fn run_effect(flying: InFlight, effect: Effect) {
     let ctx = Arc::clone(&flying.ctx);
@@ -874,7 +922,14 @@ async fn run_effect(flying: InFlight, effect: Effect) {
             started_at,
             bound,
             reason,
-        } => {
+        } => 'start: {
+            if let Some(error) = cannot_hold_alone(&ctx, &spec) {
+                break 'start Outcome::Started {
+                    instance,
+                    result: Err(error),
+                    armed: false,
+                };
+            }
             // The place first, where places are asked for: the backend
             // is asked only for an instance that has one.
             let mut held = None;
@@ -903,14 +958,36 @@ async fn run_effect(flying: InFlight, effect: Effect) {
                 // The place is held from here; the start is not made
                 // under the guard.
                 place_guard = None;
-                let result = match build_spec(&spec, shared.id, &instance, started_at, bound) {
+                // A kind that can makes the first deadline part of the
+                // start (podman writes its file before the container is).
+                if must_be_armed(&ctx, &spec)
+                    && let Some((deadline, grace)) =
+                        ctx.deadline_source.get().and_then(|source| source())
+                {
+                    ctx.backend
+                        .deadline_before_start(&spec.backend, &instance, deadline, grace);
+                }
+                let mut result = match build_spec(&spec, shared.id, &instance, started_at, bound) {
                     Ok(built) => ctx.backend.start_on(&spec.backend, built).await.map(|_| ()),
                     Err(e) => Err(e),
                 };
                 // An instance of a space that one node holds has its first
-                // deadline as soon as it runs (C75). A deadline that is not
-                // armed now is armed by the Hub's next round.
+                // deadline as soon as it runs (C75). Where the space must be
+                // armed, an instance whose arming is not answered `Armed`
+                // is stopped at once: it fails closed (C141(1)).
                 let armed = result.is_ok() && first_deadline(&ctx, &spec, &instance).await;
+                if result.is_ok() && !armed && must_be_armed(&ctx, &spec) {
+                    let target = openseat_exec::InstanceRef::new(instance.clone());
+                    let _ = ctx
+                        .backend
+                        .stop(&target, spec.settings.stop_grace.as_std())
+                        .await;
+                    result = Err(openseat_types::Error::new(
+                        ErrorCode::BackendRuntimeUnavailable,
+                        "the instance of a space on one node could not be given a deadline, \
+                         and was stopped",
+                    ));
+                }
                 Outcome::Started {
                     instance,
                     result,
