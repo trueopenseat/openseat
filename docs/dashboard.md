@@ -20,8 +20,9 @@ its own, has none), and where the API
 refuses all the same, its code and message are shown. The server's list of
 features (`GET /meta`) is empty on this release, so no part is hidden by it.
 A viewer of a script or a document sees its Runs, which the Hub lets
-viewers read, and not its Schedule or Parameters, which only collaborators and
-owners read; where the API refuses a part all the same, the part shows the
+viewers read, and its Parameters part with the variants only (the declared
+parameters are shown to collaborators and owners), and not its Schedule, which
+only collaborators and owners read; where the API refuses a part all the same, the part shows the
 refusal's message.
 
 ### Runs
@@ -34,7 +35,9 @@ a page. **Open** shows one run: its state, version, exit code, the reason it
 did not succeed, the values it ran with, and its log, followed until it ends.
 
 **Start a run** asks for a run now. A document takes no values for one run,
-so its form has the button alone; its variants (Parameters) render with
+so its form has the button alone (the dashboard knows the document types
+`quarto`, `rmarkdown` and `static`; a document type an operator defines shows
+value fields, and the Hub refuses them with `params.use_variant`); its variants (Parameters) render with
 values. For a script, if the active version declares
 parameters, the form has a field for each, with its type and, where it has
 them, its choices; a field left empty takes the default, and a value is sent

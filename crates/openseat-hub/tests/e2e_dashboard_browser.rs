@@ -390,7 +390,7 @@ fn the_dashboard_shows_runs_a_schedule_parameters_and_variants_and_changes_a_sch
         .collect();
     assert!(shown.contains(&"Runs"), "{seen}");
     assert!(
-        !shown.contains(&"Schedule") && !shown.contains(&"Parameters"),
+        shown.contains(&"Parameters") && !shown.contains(&"Schedule"),
         "{seen}"
     );
 
@@ -1146,14 +1146,22 @@ fn the_dashboard_shows_a_space_the_tabs_of_its_kind_and_a_viewer_its_runs_and_lo
         text("owner_script_run").contains("key = private-value"),
         "{seen}"
     );
-    // A viewer of a script has the Runs tab and not the two others, sees the
+    // A viewer of a script has the Runs and Parameters tabs and not Schedule, sees the
     // run and its log, and no button and no value.
     let viewer = tabs("viewer_tabs");
     assert!(viewer.contains(&"Runs".to_owned()), "{seen}");
     assert!(
-        !viewer.contains(&"Schedule".to_owned()) && !viewer.contains(&"Parameters".to_owned()),
+        !viewer.contains(&"Schedule".to_owned()) && viewer.contains(&"Parameters".to_owned()),
         "{seen}"
     );
+    // The Parameters tab says the declarations are not for a viewer, shows the
+    // variants, and has no button.
+    assert!(
+        text("viewer_params").contains("shown to its collaborators and owners")
+            && text("viewer_params").contains("Variants"),
+        "{seen}"
+    );
+    assert_eq!(seen["viewer_params_buttons"], json!([]), "{seen}");
     assert!(text("viewer_runs").contains("succeeded"), "{seen}");
     assert_eq!(seen["viewer_runs_buttons"], json!([]), "{seen}");
     assert_eq!(seen["viewer_run_buttons"], json!([]), "{seen}");

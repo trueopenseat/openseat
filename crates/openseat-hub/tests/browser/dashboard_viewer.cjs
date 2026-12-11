@@ -81,6 +81,12 @@ run([], async (browser, out, step) => {
   await viewer.page.getByText('the last line').waitFor();
   out.viewer_run = await viewer.page.evaluate(() => document.getElementById('tab').innerText);
   out.viewer_run_buttons = await buttons(viewer.page);
+  // Its Parameters tab shows the variants and asks for no declaration.
+  await viewer.page.getByRole('link', { name: 'Parameters', exact: true }).click();
+  await viewer.page.getByRole('heading', { name: 'Parameters', level: 2 }).waitFor();
+  await idle(viewer.page);
+  out.viewer_params = await viewer.page.evaluate(() => document.getElementById('tab').innerText);
+  out.viewer_params_buttons = await buttons(viewer.page);
   // The tabs it is not shown are no screens of its either.
   await viewer.page.goto(input.dashboard + '/#/spaces/' + input.script + '/schedule');
   await viewer.page.getByRole('heading', { name: input.script, level: 1 }).waitFor();

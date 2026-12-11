@@ -191,19 +191,19 @@ function isDocument(space: SpaceRow): boolean {
 }
 
 // The tabs a space shows (DB-36): those of its kind, for what its caller may
-// read. A service has no runs, schedule or parameters. A job has its runs,
-// which every viewer reads; its schedule and its parameters are read by
-// collaborators and owners only, so a viewer is not shown tabs that can only
-// lead to a refusal.
+// read. A service has no runs, schedule or parameters. A job has its runs and
+// its variants (with Parameters), which every viewer reads; its schedule is
+// read by collaborators and owners only, so a viewer is not shown a tab that
+// can only lead to a refusal.
 function tabsOf(space: SpaceRow): [string, string][] {
   const job = space.kind === "job";
   const maker = mayRun(space);
   return TABS.filter(([key]) => {
     switch (key) {
       case "runs":
+      case "params":
         return job;
       case "schedule":
-      case "params":
         return job && maker;
       default:
         return true;

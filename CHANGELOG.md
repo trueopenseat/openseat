@@ -13,11 +13,20 @@ See the status and the known limitations in the [README](./README.md).
 - A space's viewers may read its runs and their logs: `GET /spaces/{name}/runs`,
   `GET /runs/{id}` and `GET /runs/{id}/log`, followed too. They see a run
   without its `params`; starting and cancelling a run stay with collaborators
-  and owners. A script that prints secrets to its log shows them to its
-  viewers.
+  and owners. A viewer also gets neutral words in place of a failure's
+  talk of the backend or node, and does not see the runs of deployments and
+  rollbacks. An administrator's dashboard token with no fresh sign-in is
+  taken for a viewer, not a collaborator, on a space of `all_users` or
+  `public` visibility (also in `GET /spaces/{name}`'s nodes). A script that
+  prints secrets to its log shows them to all its viewers: for `all_users`
+  visibility every signed-in account, for `public` everyone.
 - The dashboard shows a space only the parts of its kind: a service has no
   Runs, Schedule or Parameters; a document's Start a run has no value fields;
-  a viewer sees the Runs part, read only, and neither Schedule nor Parameters.
+  a viewer sees the Runs part, read only, and a Parameters part with the
+  variants only (the declarations are for collaborators); no Schedule. A
+  document type an operator defines that serves output is not known to the
+  dashboard: it shows value fields, and the Hub refuses them with
+  `params.use_variant`.
 
 ### Dashboard D4b: integrations, backends, the event log and the server's parts
 

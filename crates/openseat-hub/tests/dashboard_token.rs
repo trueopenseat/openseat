@@ -1199,6 +1199,229 @@ fn a_viewer_reads_the_runs_and_the_logs_of_a_space_without_their_values() {
     }
 }
 
+type RunPlan = Box<dyn FnOnce(&mut openseat_store::model::Run)>;
+
+/// Puts a version and runs into a space, straight into the store: `plan`
+/// says what each run is like.
+fn seed_runs(
+    hub: &PlainHub,
+    space: openseat_types::id::SpaceId,
+    plans: Vec<RunPlan>,
+) -> Vec<openseat_types::id::RunId> {
+    use openseat_store::conformance::{bundle, runs, version};
+    use openseat_store::repo::{DeploymentRepo, RunRepo, SpaceRepo, UserRepo};
+    hub.runtime.block_on(async {
+        let space = hub.app.store.space(space).await.unwrap().unwrap();
+        let owner = hub.app.store.user_by_name("alice").await.unwrap().unwrap();
+        let bundle = bundle(&space, &"d".repeat(64));
+        hub.app.store.insert_bundle(&bundle).await.unwrap();
+        let made = version(&bundle);
+        hub.app.store.insert_version(&made).await.unwrap();
+        let mut ids = Vec::new();
+        for plan in plans {
+            let mut run = runs::run(&made, &owner);
+            plan(&mut run);
+            hub.app.store.insert_run(&run).await.unwrap();
+            ids.push(run.id);
+        }
+        ids
+    })
+}
+
+/// DB-36 and its review: a viewer, and an administrator's token with no fresh
+/// sign-in, read a run without its values and without the words about the
+/// backend, and never the runs of a deployment; a collaborator and a fresh
+/// administrator read all of it.
+#[test]
+fn a_viewer_and_a_stale_administrator_read_a_run_without_its_values_its_backend_and_deployments() {
+    use openseat_store::model::SpaceRole;
+    use openseat_types::api::runs::{RunState, RunTrigger};
+    use openseat_types::project::Visibility;
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    let bob = hub.person("bob", "publisher");
+    let id = hub.add_space(
+        "open",
+        "alice",
+        Visibility::AllUsers,
+        None,
+        "script-bash",
+        plain_hub::T0 + 1,
+    );
+    hub.grant_user(id, "bob", SpaceRole::Viewer);
+    let ended = |run: &mut openseat_store::model::Run| {
+        run.state = RunState::Failed;
+        run.finished_at = Some(plain_hub::T0 + 3);
+        run.params = Some(
+            serde_json::json!({"key": "private-value"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+    };
+    let ids = seed_runs(
+        &hub,
+        id,
+        vec![
+            Box::new(move |run| {
+                ended(run);
+                run.reason = Some(openseat_types::ErrorCode::BackendRuntimeRefused);
+                run.message = Some("the backend docker-7 on node-2 refuses".to_owned());
+            }),
+            Box::new(move |run| {
+                ended(run);
+                run.reason = Some(openseat_types::ErrorCode::RunTimedOut);
+                run.message = Some("the run ran longer than its limit".to_owned());
+            }),
+            Box::new(|run| {
+                run.state = RunState::Succeeded;
+                run.trigger = RunTrigger::Deploy;
+            }),
+        ],
+    );
+    let (backend_run, timeout_run, deploy_run) = (ids[0], ids[1], ids[2]);
+    let stale = token_of(&hub, &unproven_cookie(&hub, "admin"));
+    let fresh = token_of(&hub, &hub.admin_person().cookie);
+    let viewer = token_of(&hub, &bob.cookie);
+    let owner = token_of(&hub, &alice.cookie);
+    let list = "/api/v1/spaces/open/runs";
+    for (who, token) in [("viewer", &viewer), ("stale administrator", &stale)] {
+        // The list has no run of a deployment; no value; no backend.
+        let reply = call(&hub, "GET", list, token);
+        assert_eq!(reply.status, 200, "{who}: {}", reply.text());
+        let items = reply.json()["items"].as_array().unwrap().clone();
+        assert_eq!(items.len(), 2, "{who}: {}", reply.text());
+        assert!(!reply.text().contains("private-value"), "{who}");
+        assert!(
+            !reply.text().contains("docker-7"),
+            "{who}: {}",
+            reply.text()
+        );
+        assert!(!reply.text().contains("node-2"), "{who}");
+        assert!(reply.text().contains("longer than its limit"), "{who}");
+        let one = call(&hub, "GET", &format!("/api/v1/runs/{backend_run}"), token);
+        assert_eq!(one.status, 200, "{who}: {}", one.text());
+        assert!(one.json()["params"].is_null(), "{who}");
+        assert_eq!(one.json()["reason"], "backend.runtime_refused", "{who}");
+        assert!(!one.text().contains("docker-7"), "{who}: {}", one.text());
+        // A run of a deployment is not found.
+        for path in [
+            format!("/api/v1/runs/{deploy_run}"),
+            format!("/api/v1/runs/{deploy_run}/log"),
+            format!("/api/v1/runs/{deploy_run}/log?follow=true"),
+        ] {
+            let reply = call(&hub, "GET", &path, token);
+            assert_eq!(reply.status, 404, "{who} {path}: {}", reply.text());
+        }
+        // The end of a log, in the words a viewer may have.
+        let log = call(
+            &hub,
+            "GET",
+            &format!("/api/v1/runs/{backend_run}/log"),
+            token,
+        );
+        assert_eq!(log.status, 200, "{who}");
+        assert!(!log.text().contains("docker-7"), "{who}: {}", log.text());
+        let log = call(
+            &hub,
+            "GET",
+            &format!("/api/v1/runs/{timeout_run}/log"),
+            token,
+        );
+        assert!(log.text().contains("longer than its limit"), "{who}");
+    }
+    for (who, token) in [("owner", &owner), ("fresh administrator", &fresh)] {
+        let reply = call(&hub, "GET", list, token);
+        assert_eq!(reply.json()["items"].as_array().unwrap().len(), 3, "{who}");
+        let one = call(&hub, "GET", &format!("/api/v1/runs/{backend_run}"), token);
+        assert_eq!(one.json()["params"]["key"], "private-value", "{who}");
+        assert!(one.text().contains("docker-7"), "{who}: {}", one.text());
+        let reply = call(&hub, "GET", &format!("/api/v1/runs/{deploy_run}"), token);
+        assert_eq!(reply.status, 200, "{who}: {}", reply.text());
+    }
+    // The space's own answer: no node for a stale administrator or a viewer.
+    for token in [&stale, &viewer] {
+        let reply = call(&hub, "GET", "/api/v1/spaces/open", token);
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        assert!(reply.json()["nodes"].is_null(), "{}", reply.text());
+    }
+}
+
+/// A viewer follows the log of a run that goes on past the access recheck,
+/// and the stream ends once the viewer has no access to the space.
+#[test]
+fn a_viewer_follows_a_running_log_past_the_recheck_and_the_stream_ends_with_the_access() {
+    use openseat_store::model::SpaceRole;
+    use openseat_store::repo::{AccessRepo, SpaceRepo, UserRepo};
+    use openseat_types::api::runs::RunState;
+    use openseat_types::project::Visibility;
+    use std::io::{Read, Write};
+    let hub = PlainHub::start(&format!("{ON}\n[access]\ncache_ttl = \"1s\"\n"));
+    hub.person("alice", "publisher");
+    let bob = hub.person("bob", "publisher");
+    let id = hub.add_space(
+        "going",
+        "alice",
+        Visibility::Private,
+        None,
+        "script-bash",
+        plain_hub::T0 + 1,
+    );
+    hub.grant_user(id, "bob", SpaceRole::Viewer);
+    let ids = seed_runs(
+        &hub,
+        id,
+        vec![Box::new(|run| {
+            run.state = RunState::Running;
+            run.started_at = Some(plain_hub::T0 + 2);
+        })],
+    );
+    hub.runtime.block_on(async {
+        let log = openseat_exec::runs::run_log(&hub.app.layout, ids[0]);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, "still going\n").unwrap();
+    });
+    let token = token_of(&hub, &bob.cookie);
+    let user = user_id(&hub, "bob");
+    let mut stream = std::net::TcpStream::connect(("localhost", hub.port)).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_millis(300)))
+        .unwrap();
+    let request = format!(
+        "GET /api/v1/runs/{}/log?follow=true HTTP/1.1\r\nHost: {}\r\n\
+         Authorization: Bearer {token}\r\nOrigin: {}\r\nSec-Fetch-Site: same-site\r\n\r\n",
+        ids[0],
+        hub.host(),
+        dash_origin(&hub)
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    wait_for_follows(&hub, user, 1, 10);
+    // Several rechecks pass (the interval is a second): the viewer's stream
+    // stays, and has the line.
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    assert_eq!(hub.app.follows.count(user), 1);
+    let mut got = Vec::new();
+    let mut buffer = [0u8; 4096];
+    while let Ok(n) = stream.read(&mut buffer) {
+        if n == 0 {
+            break;
+        }
+        got.extend_from_slice(&buffer[..n]);
+    }
+    assert!(String::from_utf8_lossy(&got).contains("still going"));
+    // The space is made private to them: the stream ends.
+    hub.runtime.block_on(async {
+        let space = hub.app.store.space(id).await.unwrap().unwrap();
+        let bob = hub.app.store.user_by_name("bob").await.unwrap().unwrap();
+        hub.app
+            .store
+            .delete_access_rule(space.id, openseat_store::model::Principal::User(bob.id))
+            .await
+            .unwrap();
+    });
+    wait_for_follows(&hub, user, 0, 20);
+}
+
 #[test]
 fn a_token_of_the_read_scope_lists_the_addresses_of_its_owner_and_no_other_person_s() {
     use openseat_store::model::SpaceRole;

@@ -102,17 +102,21 @@ directory. [cli.md](./cli.md#openseat-run) has the details.
 
 `--follow` and `--wait` exit with the program's exit code when the run
 failed with one, with 0 when it succeeded, and with 1 for every other end.
-Starting and cancelling a run are for the space's collaborators and owners.
-The space's viewers may read its runs and their logs (`openseat runs`,
-`openseat runs show`, `openseat runs log`, followed too, and the dashboard's
-Runs part), but not the values a run was given. A script that prints secrets
-to its log shows them to everyone who may view the space: keep secrets out of
-what a script prints.
-
-They report the run they started. A retry is another run; `openseat runs`
+Both report the run they started. A retry is another run; `openseat runs`
 shows it.
 
 Pressing Ctrl-C while following stops the following, not the run.
+
+Starting and cancelling a run are for the space's collaborators and owners.
+The space's viewers may read its runs and their logs (`openseat runs`,
+`openseat runs show`, `openseat runs log`, followed too, and the dashboard's
+Runs part), but not the values a run was given, the words about the backend
+or the node a run failed on (they get a neutral sentence), or the runs of
+deployments and rollbacks, which belong to the deployments. "Viewers" are
+whoever may open the space: for a space whose visibility is `all_users`, every
+signed-in account, and for a `public` space, everyone. A script that prints
+secrets to its log shows them to all of them: keep secrets out of what a
+script prints.
 
 The run that a deployment or a rollback makes (the render of a document) is
 a step of that deployment. To cancel it takes what a deployment takes: the

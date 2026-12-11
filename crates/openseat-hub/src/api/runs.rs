@@ -10,7 +10,6 @@ use crate::state::App;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
-use openseat_auth::access::{self, SpaceAccess};
 use openseat_exec::runs::run_log;
 use openseat_store::model;
 use openseat_store::repo::{DeploymentRepo, RunRepo};
@@ -185,7 +184,7 @@ pub async fn list(
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Viewer, Needed::Read).await?;
-    let sees_params = may_see_params(&caller, &granted);
+    let full = sees_in_full(&app, &caller, &granted);
     let limit = page_limit(query.limit);
     let before = match &query.after {
         Some(after) => Some(
@@ -209,23 +208,44 @@ pub async fn list(
     };
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
+        if !full && belongs_to_a_deployment(&row) {
+            continue;
+        }
         let mut run = run_out(&app, row, &granted.space.name).await?;
-        if !sees_params {
-            run.params = None;
+        if !full {
+            for_viewer(&mut run);
         }
         items.push(run);
     }
     Ok(ok(&Page { items, next }))
 }
 
-/// Whether the caller may see the values a run was given (DB-36): a
-/// collaborator or an owner of the space. A viewer reads the run without
-/// them.
-fn may_see_params(caller: &Caller, granted: &super::Granted) -> bool {
-    access::may_deploy(
-        &caller.p.subject(),
-        &SpaceAccess::of(&granted.space, &granted.rules),
-    )
+/// Whether the caller sees a run in full (DB-36): a collaborator or an
+/// owner of the space. A viewer reads the run without the values it was
+/// given, without the words about the backend or the node, and not at all
+/// the runs of deployments and rollbacks, which belong to the deployments.
+fn sees_in_full(app: &App, caller: &Caller, granted: &super::Granted) -> bool {
+    super::acts_as_collaborator(app, &caller.p, granted)
+}
+
+/// What a viewer is not shown of a run's end.
+const NEUTRAL: &str = "The run did not end as expected. A collaborator of the space can say why.";
+
+fn viewer_message(reason: Option<ErrorCode>, message: Option<String>) -> Option<String> {
+    match (reason, message) {
+        (Some(code), Some(_)) if !code.as_str().starts_with("run.") => Some(NEUTRAL.to_owned()),
+        (_, message) => message,
+    }
+}
+
+fn belongs_to_a_deployment(run: &model::Run) -> bool {
+    matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
+}
+
+/// A run as a viewer sees it.
+fn for_viewer(run: &mut Run) {
+    run.params = None;
+    run.message = viewer_message(run.reason, run.message.take());
 }
 
 /// The run with this id, if the caller has the role in its space.
@@ -262,9 +282,13 @@ pub async fn get(
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
     let (run, granted) = find(&app, &caller, &id, Role::Viewer, Needed::Read).await?;
+    let full = sees_in_full(&app, &caller, &granted);
+    if !full && belongs_to_a_deployment(&run) {
+        return Err(not_found("run with this id"));
+    }
     let mut out = run_out(&app, run, &granted.space.name).await?;
-    if !may_see_params(&caller, &granted) {
-        out.params = None;
+    if !full {
+        for_viewer(&mut out);
     }
     Ok(ok(&out))
 }
@@ -427,12 +451,16 @@ impl LogReader {
     }
 }
 
-fn result_of(run: &model::Run) -> RunLogEvent {
+fn result_of(run: &model::Run, full: bool) -> RunLogEvent {
     RunLogEvent::Result(RunResultEvent {
         state: run.state,
         reason: run.reason,
         exit_code: run.exit_code,
-        message: run.message.clone(),
+        message: if full {
+            run.message.clone()
+        } else {
+            viewer_message(run.reason, run.message.clone())
+        },
     })
 }
 
@@ -443,7 +471,11 @@ pub async fn log(
     Query(query): Query<DeploymentLogQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let (run, _) = find(&app, &caller, &id, Role::Viewer, Needed::Read).await?;
+    let (run, granted) = find(&app, &caller, &id, Role::Viewer, Needed::Read).await?;
+    let full = sees_in_full(&app, &caller, &granted);
+    if !full && belongs_to_a_deployment(&run) {
+        return Err(not_found("run with this id"));
+    }
     // A client that reconnects says where it was; the stream goes on
     // from there.
     let offset = sse::last_event_id(&headers)
@@ -461,7 +493,7 @@ pub async fn log(
         return Ok(sse::stream(move |sender: Sender| async move {
             let over = run.state.is_terminal();
             if reader.drain(&sender, over).await && over {
-                let _ = sender.send(&result_of(&run).to_frame()).await;
+                let _ = sender.send(&result_of(&run, full).to_frame()).await;
             }
         }));
     }
@@ -487,7 +519,7 @@ pub async fn log(
                     return;
                 }
                 if over {
-                    let _ = sender.send(&result_of(&now).to_frame()).await;
+                    let _ = sender.send(&result_of(&now, full).to_frame()).await;
                     return;
                 }
                 if sender

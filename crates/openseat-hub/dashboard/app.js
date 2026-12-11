@@ -776,9 +776,9 @@ function tabsOf(space) {
     return TABS.filter(([key]) => {
         switch (key) {
             case "runs":
+            case "params":
                 return job;
             case "schedule":
-            case "params":
                 return job && maker;
             default:
                 return true;
@@ -1520,6 +1520,10 @@ async function paramsTab(mine, body, space, name) {
     const message = h("p", { "aria-live": "polite" });
     mount(body, h("h2", null, "Parameters"), declared, h("h2", null, "Variants"), message, variants, h("p", null, "The parameters a document declares and its variants are written in the project file (", h("code", null, "[params]"), " and ", h("code", null, "[variants.<name>]"), ") and change with a deployment: edit the file, then run ", h("code", null, "openseat deploy"), ". Values for one run are given when you start it, on the Runs screen."));
     const drawParams = async () => {
+        if (!mayRun(space)) {
+            mount(declared, h("p", null, "The parameters a space declares are shown to its collaborators and owners."));
+            return;
+        }
         try {
             const answer = await call(base + "/params");
             if (stale(mine)) {
