@@ -1099,6 +1099,106 @@ fn every_read_of_the_table_asks_only_the_read_scope_and_still_checks_the_role() 
     }
 }
 
+/// DB-36: a viewer of a space reads its runs and their logs, followed too,
+/// and sees no values; starting and cancelling stay with collaborators.
+#[test]
+fn a_viewer_reads_the_runs_and_the_logs_of_a_space_without_their_values() {
+    use openseat_store::conformance::{bundle, runs, version};
+    use openseat_store::model::SpaceRole;
+    use openseat_store::repo::{DeploymentRepo, RunRepo, SpaceRepo, UserRepo};
+    use openseat_types::api::runs::RunState;
+    use openseat_types::project::Visibility;
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    let bob = hub.person("bob", "publisher");
+    let carol = hub.person("carol", "publisher");
+    let dave = hub.person("dave", "publisher");
+    let id = hub.add_space(
+        "nightly",
+        "alice",
+        Visibility::Private,
+        None,
+        "script-bash",
+        plain_hub::T0 + 1,
+    );
+    hub.grant_user(id, "bob", SpaceRole::Viewer);
+    hub.grant_user(id, "carol", SpaceRole::Collaborator);
+    let run_id = hub.runtime.block_on(async {
+        let space = hub.app.store.space(id).await.unwrap().unwrap();
+        let owner = hub.app.store.user_by_name("alice").await.unwrap().unwrap();
+        let bundle = bundle(&space, &"a".repeat(64));
+        hub.app.store.insert_bundle(&bundle).await.unwrap();
+        let made = version(&bundle);
+        hub.app.store.insert_version(&made).await.unwrap();
+        let mut run = runs::run(&made, &owner);
+        run.state = RunState::Succeeded;
+        run.exit_code = Some(0);
+        run.started_at = Some(plain_hub::T0 + 2);
+        run.finished_at = Some(plain_hub::T0 + 3);
+        run.params = Some(
+            serde_json::json!({"key": "private-value"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        hub.app.store.insert_run(&run).await.unwrap();
+        let log = openseat_exec::runs::run_log(&hub.app.layout, run.id);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, "the first line\nthe last line\n").unwrap();
+        run.id
+    });
+    let (alice, bob, carol, dave) = (
+        token_of(&hub, &alice.cookie),
+        token_of(&hub, &bob.cookie),
+        token_of(&hub, &carol.cookie),
+        token_of(&hub, &dave.cookie),
+    );
+    let list = "/api/v1/spaces/nightly/runs";
+    let one = format!("/api/v1/runs/{run_id}");
+    let log = format!("/api/v1/runs/{run_id}/log");
+    let followed = format!("{log}?follow=true");
+    // Collaborators and the owner see the values; a viewer sees the run
+    // without them, in the list and alone.
+    for token in [&alice, &carol] {
+        let reply = call(&hub, "GET", list, token);
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        assert_eq!(reply.json()["items"][0]["params"]["key"], "private-value");
+        let reply = call(&hub, "GET", &one, token);
+        assert_eq!(reply.json()["params"]["key"], "private-value");
+    }
+    let reply = call(&hub, "GET", list, &bob);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(reply.json()["items"].as_array().unwrap().len(), 1);
+    assert_eq!(reply.json()["items"][0]["state"], "succeeded");
+    assert!(reply.json()["items"][0]["params"].is_null());
+    assert!(!reply.text().contains("private-value"), "{}", reply.text());
+    let reply = call(&hub, "GET", &one, &bob);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(reply.json()["state"], "succeeded");
+    assert!(reply.json()["params"].is_null());
+    assert!(!reply.text().contains("private-value"), "{}", reply.text());
+    // The log, as it is and followed.
+    for path in [&log, &followed] {
+        let reply = call(&hub, "GET", path, &bob);
+        assert_eq!(reply.status, 200, "{path}: {}", reply.text());
+        let text = reply.text();
+        assert!(text.contains("the first line"), "{path}: {text}");
+        assert!(text.contains("the last line"), "{path}: {text}");
+        assert!(text.contains("succeeded"), "{path}: {text}");
+    }
+    // A viewer starts and cancels nothing.
+    for (method, path) in [("POST", list.to_owned()), ("POST", format!("{one}/cancel"))] {
+        let reply = call(&hub, method, &path, &bob);
+        assert_eq!(reply.status, 403, "{path}: {}", reply.text());
+        assert_eq!(error_code(&reply), "auth.forbidden", "{path}");
+    }
+    // Who may not open the space does not find it.
+    for path in [list, one.as_str(), log.as_str(), followed.as_str()] {
+        let reply = call(&hub, "GET", path, &dave);
+        assert_eq!(reply.status, 404, "{path}: {}", reply.text());
+    }
+}
+
 #[test]
 fn a_token_of_the_read_scope_lists_the_addresses_of_its_owner_and_no_other_person_s() {
     use openseat_store::model::SpaceRole;
