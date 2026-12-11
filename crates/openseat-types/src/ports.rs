@@ -605,6 +605,10 @@ pub struct RunningPlaces {
     pub wanted: i64,
     pub user: Option<UserId>,
     pub count: u32,
+    /// Instances of that user that run without a place: they are in no
+    /// entry, and count only towards the user's row, which is not
+    /// freed under them (C155(2)).
+    pub unplaced: u32,
 }
 
 /// What a comparison found running without a place: `lacking` instances

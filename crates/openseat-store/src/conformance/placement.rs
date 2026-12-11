@@ -613,6 +613,7 @@ pub async fn the_comparison_subtracts_and_adds_nothing<S: Store>(store: &S) {
         wanted: 0,
         user: None,
         count,
+        unplaced: 0,
     };
     // As the entries say: no change.
     let before = (revision(store, site).await, revision(store, other).await);
@@ -731,6 +732,7 @@ pub async fn a_user_s_own_instance<S: Store>(store: &S) {
         wanted: 0,
         user: Some(ada),
         count,
+        unplaced: 0,
     };
     assert_eq!(
         store.set_own_entries(&alpha.id, &[runs(1)]).await.unwrap(),
@@ -754,6 +756,30 @@ pub async fn a_user_s_own_instance<S: Store>(store: &S) {
     assert_eq!(
         store.bound_instance(site, ada).await.unwrap(),
         Some(alpha.id.clone())
+    );
+    assert_eq!(
+        store.set_own_entries(&alpha.id, &[]).await.unwrap(),
+        Vec::new()
+    );
+    assert_eq!(store.bound_instance(site, ada).await.unwrap(), None);
+    // An instance of the user that runs without a place keeps the row:
+    // the entry goes with the comparison, and the row stays while the
+    // instance runs (C155(2)).
+    assert_eq!(store.claim_place(&own).await.unwrap(), Claimed::Yes);
+    let unplaced = RunningPlaces {
+        count: 0,
+        unplaced: 1,
+        ..runs(0)
+    };
+    store
+        .set_own_entries(&alpha.id, &[unplaced])
+        .await
+        .unwrap();
+    assert_eq!(store.entries_of(site).await.unwrap(), Vec::new());
+    assert_eq!(
+        store.bound_instance(site, ada).await.unwrap(),
+        Some(alpha.id.clone()),
+        "the row of a user whose instance runs without a place was freed"
     );
     assert_eq!(
         store.set_own_entries(&alpha.id, &[]).await.unwrap(),

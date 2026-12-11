@@ -85,6 +85,7 @@ async fn the_hub_s_placement_asks_the_store_for_its_member_s_places() {
         wanted,
         user: None,
         count: 3,
+        unplaced: 0,
     }];
     let dropped = port.compare(&running).await.unwrap();
     assert_eq!(dropped.len(), 1);

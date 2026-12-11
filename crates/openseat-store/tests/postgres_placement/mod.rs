@@ -630,6 +630,7 @@ async fn a_comparison_that_changes_nothing_keeps_no_row() {
         wanted: 0,
         user: None,
         count: 1,
+        unplaced: 0,
     }];
     let dropped = store.set_own_entries(&member.id, &runs).await.unwrap();
     assert_eq!(dropped.len(), 1);

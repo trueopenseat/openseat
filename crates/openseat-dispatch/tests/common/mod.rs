@@ -1164,7 +1164,7 @@ impl Placement for NodePlaces {
                 let run: u32 = running
                     .iter()
                     .filter(|r| r.space == space && r.user == Some(user))
-                    .map(|r| r.count)
+                    .map(|r| r.count + r.unplaced)
                     .sum();
                 if run == 0 {
                     inner.bound.remove(&(space, user));

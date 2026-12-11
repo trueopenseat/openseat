@@ -588,33 +588,45 @@ impl Dispatcher {
         // No call is half applied while this is held.
         let _alone = Arc::clone(&ctx.place_ops).write_owned().await;
         let spaces: Vec<Arc<Shared>> = self.all_spaces();
-        let mut running: BTreeMap<(SpaceId, VersionId, i64, Option<UserId>), u32> = BTreeMap::new();
+        let mut running: BTreeMap<(SpaceId, VersionId, i64, Option<UserId>), (u32, u32)> =
+            BTreeMap::new();
         for shared in &spaces {
             let core = shared.lock();
             for instance in core.instances.values() {
                 if let Place::Held(wanted) = instance.place {
-                    *running
+                    running
                         .entry((shared.id, instance.version_id, wanted, instance.user))
-                        .or_default() += 1;
+                        .or_default()
+                        .0 += 1;
+                } else if instance.user.is_some() && !instance.state.is_terminal() {
+                    // It runs without a place: its user's row stays
+                    // (C155(2)).
+                    let wanted = core.spec_of(instance).map_or(0, |spec| spec.wanted);
+                    running
+                        .entry((shared.id, instance.version_id, wanted, instance.user))
+                        .or_default()
+                        .1 += 1;
                 }
             }
             // A place that was given up and is not yet given back is
             // still in the store's entry: it counts as running, or the
             // comparison would take it off a second time (C131(2)).
             for ((version, wanted, user), owed) in &core.backs_owed {
-                *running
+                running
                     .entry((shared.id, *version, *wanted, *user))
-                    .or_default() += *owed;
+                    .or_default()
+                    .0 += *owed;
             }
         }
         let running: Vec<RunningPlaces> = running
             .into_iter()
-            .map(|((space, version, wanted, user), count)| RunningPlaces {
+            .map(|((space, version, wanted, user), (count, unplaced))| RunningPlaces {
                 space,
                 version,
                 wanted,
                 user,
                 count,
+                unplaced,
             })
             .collect();
         let dropped = timed(ctx, COMPARE_LIMIT, placed.placement.compare(&running))
@@ -1129,6 +1141,17 @@ impl SpaceCore {
                 // number, and the others, which stay at the old one, are
                 // stopped as for any place the cluster has no room for.
                 Answered::Over(left) => {
+                    // Give-backs still queued at the old number are
+                    // among the places that stay behind: they free
+                    // that many of them, and only the rest is stopped
+                    // (C155(1)).
+                    let owed: u32 = self
+                        .backs_owed
+                        .iter()
+                        .filter(|((v, w, _), _)| *v == version && *w == from)
+                        .map(|(_, n)| *n)
+                        .sum();
+                    let left = left.saturating_sub(owed);
                     let mut behind: Vec<(std::cmp::Reverse<u32>, i64, InstanceId)> = self
                         .instances
                         .values()

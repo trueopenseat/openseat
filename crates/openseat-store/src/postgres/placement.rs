@@ -874,7 +874,8 @@ impl PlacementRepo for PgStore {
                 .entry((places.version, places.wanted))
                 .or_default() += i64::from(places.count);
             if let Some(user) = places.user {
-                *space.users.entry(user).or_default() += i64::from(places.count);
+                *space.users.entry(user).or_default() +=
+                    i64::from(places.count) + i64::from(places.unplaced);
             }
         }
         let held: Vec<SpaceId> = self

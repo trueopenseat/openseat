@@ -912,6 +912,94 @@ async fn kept_by_a_visitor_then(claims: Claims) -> (Places, Hub, NodePlaces, App
     (places, h, node, app, instance)
 }
 
+/// [C155(2)] An instance that runs without a place still counts for its
+/// user in the comparison: the row of the user is not freed under it, and
+/// another node cannot bind the user while it runs. Such an instance is
+/// one adopted from an earlier spec, which has no place of its own.
+#[tokio::test]
+async fn the_comparison_keeps_the_row_of_a_user_whose_instance_runs_without_a_place() {
+    let places = Places::default();
+    let first = Hub::new();
+    let app = per_user(4);
+    wanted(&first, &app, "h1").await;
+    let anna = Person::new("anna");
+    let waiting = asking_for(&first, &app, &anna);
+    first.run(secs(2)).await;
+    let Acquired::Granted(lease) = waiting.await.unwrap() else {
+        panic!("the user's instance was not started");
+    };
+    let instance = lease.instance_id().clone();
+    drop(lease);
+    first.d.shutdown();
+    first.settle().await;
+    first.clock.advance(secs(20));
+
+    // A Hub that starts over the same backend, with a spec of its own: the
+    // instance is of an earlier one, and has no place. The store has the
+    // row of the user from before.
+    let h = Hub::over(
+        first.backend.clone(),
+        first.clock.clone(),
+        openseat_dispatch::DispatchOptions::default(),
+    );
+    let node = h.join(&places, None);
+    assert_eq!(
+        node.claim(
+            app.space,
+            app.version,
+            0,
+            limits(4, 0),
+            ClaimReason::Demand,
+            Some(anna.user)
+        )
+        .await
+        .unwrap(),
+        Claimed::Yes
+    );
+    h.d.adopt(vec![(app.space, app.spec("h2"))]).await.unwrap();
+    h.settle().await;
+    assert!(
+        h.instances(app.space).iter().any(|i| i.id == instance),
+        "the earlier instance was adopted"
+    );
+    // The next claim is not answered, so only the comparison acts.
+    places.claims(Claims::Fail);
+    h.d.compare_places().await.unwrap();
+    assert_eq!(
+        places.bound_of(app.space, anna.user),
+        Some(node.id.clone()),
+        "the row of the user was freed under a running instance"
+    );
+}
+
+/// [C155(3)] An instance started for a user is never asked about: the
+/// question whether an idle instance may be stopped, and the reclaim that
+/// can answer stale after it, are made for instances of the scaler, which
+/// are of no user. An idle instance of a user ends with its place and its
+/// row given back together.
+#[tokio::test]
+async fn an_idle_instance_of_a_user_is_not_asked_about_and_frees_its_row_with_its_place() {
+    let places = Places::default();
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    let app = per_user(4);
+    wanted(&h, &app, "h1").await;
+    let anna = Person::new("anna");
+    let waiting = asking_for(&h, &app, &anna);
+    h.run(secs(2)).await;
+    let Acquired::Granted(lease) = waiting.await.unwrap() else {
+        panic!("the user's instance was not started");
+    };
+    drop(lease);
+    h.run(secs(30)).await;
+    assert_eq!(
+        count(&places, |asked| matches!(asked, Asked::Shrink { .. })),
+        0
+    );
+    assert_eq!(places.of(&node.id, app.space), 0);
+    assert_eq!(places.bound_of(app.space, anna.user), None);
+}
+
 /// [C139(2)] The claim that asks again for the place of an instance that
 /// took work is refused: the maximum is the cluster's, so the instance is
 /// stopped, with the cause `over_limit` and the event `space.over_limit`.
@@ -1447,6 +1535,82 @@ async fn a_place_stamped_anew_stays_under_the_maximum() {
         h.in_state(app.space, InstanceState::Ready),
         vec![kept],
         "the busy instance was kept"
+    );
+    drop(busy);
+}
+
+/// [C155(1)] When the store moves fewer places than were asked, what stays
+/// behind is divided over the instances that hold a place and the
+/// give-backs still queued at the old number: a give-back queued frees one
+/// of the places that stay behind, so no instance is stopped for it.
+#[tokio::test]
+async fn a_queued_give_back_frees_a_place_that_stayed_at_the_old_number() {
+    let places = Places::default();
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    let app = service(2);
+    wanted(&h, &app, "h1").await;
+    let first = asking(&h, &app);
+    h.run(secs(1)).await;
+    let Acquired::Granted(busy) = first.await.unwrap() else {
+        panic!("the first instance was not started");
+    };
+    let second = asking(&h, &app);
+    h.run(secs(1)).await;
+    let Acquired::Granted(idle) = second.await.unwrap() else {
+        panic!("the second instance was not started");
+    };
+    let (kept, ended) = (busy.instance_id().clone(), idle.instance_id().clone());
+    drop(idle);
+    assert_eq!(places.of(&node.id, app.space), 2);
+    assert_eq!(places.raise(app.space), 1);
+    let other = places.node(std::sync::Arc::new(|| 0));
+    other
+        .claim(
+            app.space,
+            app.version,
+            1,
+            limits(2, 0),
+            ClaimReason::Demand,
+            None,
+        )
+        .await
+        .unwrap();
+    // The store does not answer for a while: the stamp anew is asked, and
+    // the idle instance ends, so its give-back is queued behind it.
+    places.answer(Answers::Held);
+    let spin = || async {
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+    };
+    let mut spec = app.spec("h1");
+    spec.wanted = 1;
+    let change = h.d.set_spec(app.space, spec, Gate::ReadyFirst);
+    spin().await;
+    h.d.stop_instance(app.space, &ended).unwrap();
+    spin().await;
+    assert_eq!(h.d.backs_owed(app.space), 1);
+    places.release();
+    spin().await;
+    change.wait().await.unwrap();
+    h.run(secs(4)).await;
+    assert_eq!(
+        count(&places, |asked| *asked
+            == Asked::Restamp {
+                from: 0,
+                to: 1,
+                answer: true,
+                left: 1
+            }),
+        1,
+        "the stamp anew did not leave a place behind"
+    );
+    assert_eq!(h.events.count("space.over_limit"), 0);
+    assert_eq!(
+        h.in_state(app.space, InstanceState::Ready),
+        vec![kept],
+        "the busy instance was stopped for a place that was given back"
     );
     drop(busy);
 }
