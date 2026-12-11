@@ -180,6 +180,7 @@ const TABS: [string, string][] = [
   ["addresses", "Addresses"],
   ["source", "Source"],
   ["mail", "Mail"],
+  ["notify", "Notifications"],
 ];
 
 // The content types whose runs publish a document: a run of one takes no
@@ -194,7 +195,8 @@ function isDocument(space: SpaceRow): boolean {
 // read. A service has no runs, schedule or parameters. A job has its runs and
 // its variants (with Parameters), which every viewer reads; its schedule is
 // read by collaborators and owners only, so a viewer is not shown a tab that
-// can only lead to a refusal.
+// can only lead to a refusal; so is the notification of a space, whatever its
+// kind (a service has its deployments).
 function tabsOf(space: SpaceRow): [string, string][] {
   const job = space.kind === "job";
   const maker = mayRun(space);
@@ -205,6 +207,8 @@ function tabsOf(space: SpaceRow): [string, string][] {
         return job;
       case "schedule":
         return job && maker;
+      case "notify":
+        return maker;
       default:
         return true;
     }
@@ -247,7 +251,7 @@ async function spaceScreen(mine: number, name: string, tab: string, id: string |
   const body = h("div", { id: "tab" });
   const shown = tabsOf(space);
   // A tab the space does not show is no screen of it: the status is.
-  if (!shown.some(([key]) => key === tab) && ["runs", "schedule", "params"].includes(tab)) {
+  if (!shown.some(([key]) => key === tab) && ["runs", "schedule", "params", "notify"].includes(tab)) {
     tab = "status";
     id = null;
   }
@@ -317,6 +321,9 @@ async function spaceScreen(mine: number, name: string, tab: string, id: string |
       break;
     case "mail":
       await mailTab(mine, body, space, name);
+      break;
+    case "notify":
+      await notifyTab(mine, body, space, name);
       break;
     default:
       await statusTab(mine, body, space, name);

@@ -36,6 +36,7 @@ dashboard's token, and no review can be made for it.
 | `source_clear` | The source that goes, and that the space can no longer be deployed from it | Confirm |
 | `source_unfollow` | That the space stops following its source, which stays for deployments by hand | Confirm |
 | `mail_set` | Whom a run that succeeds and a run that fails are mailed to, each list as old and new | Confirm |
+| `notify_clear` | The space and the host its notification posts to (never the address), that the Hub stops telling that host of the ends of the space's runs and deployments, and that the calls waiting are deleted | Confirm |
 
 Settings of the first strength are `capacity.*`, `retention.*`,
 `session.session_idle_timeout`, `session.session_confirm_timeout`,
@@ -110,6 +111,13 @@ Hub's key, and the row's changes are emptied once the review ends.
   longer parses is not refused: the route clears it, and the words show the
   text as stored. Pausing and
   resuming are not reviewed: the dashboard's token does them itself.
+- A space's notification is cleared once in a review (`notify_clear`), beside
+  any other change, since it is stored apart from the settings. It is the owner's to clear, as the route is: a
+  collaborator or a viewer is refused when they prepare it. The Hub refuses at
+  once a space with none (`notify.not_set`); at the agreement it refuses the
+  review (`review.object_changed`) if the notification is gone or changed (its
+  host or its revision) since the words were written. It works on a Hub with
+  notifications off, as the route does.
 - The deletion of a space is the only change of its review.
 - The access of a space, and its settings (with `self_access`), are two
   reviews: each is made on the revision the review noted.

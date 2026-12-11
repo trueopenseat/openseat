@@ -765,6 +765,7 @@ const TABS = [
     ["addresses", "Addresses"],
     ["source", "Source"],
     ["mail", "Mail"],
+    ["notify", "Notifications"],
 ];
 const DOCUMENT_TYPES = ["quarto", "rmarkdown", "static"];
 function isDocument(space) {
@@ -780,6 +781,8 @@ function tabsOf(space) {
                 return job;
             case "schedule":
                 return job && maker;
+            case "notify":
+                return maker;
             default:
                 return true;
         }
@@ -817,7 +820,7 @@ async function spaceScreen(mine, name, tab, id) {
     }
     const body = h("div", { id: "tab" });
     const shown = tabsOf(space);
-    if (!shown.some(([key]) => key === tab) && ["runs", "schedule", "params"].includes(tab)) {
+    if (!shown.some(([key]) => key === tab) && ["runs", "schedule", "params", "notify"].includes(tab)) {
         tab = "status";
         id = null;
     }
@@ -860,6 +863,9 @@ async function spaceScreen(mine, name, tab, id) {
             break;
         case "mail":
             await mailTab(mine, body, space, name);
+            break;
+        case "notify":
+            await notifyTab(mine, body, space, name);
             break;
         default:
             await statusTab(mine, body, space, name);
@@ -1818,6 +1824,97 @@ function mailForm(name, at, data, message) {
         },
     });
     return h("details", null, h("summary", null, "Change the mail settings"), h("p", null, "Separate the entries with commas. Empty lists mail nobody. You agree to the change on a page of the Hub."), h("div", { class: "field" }, h("label", null, "Mailed when a run succeeds ", success)), h("div", { class: "field" }, h("label", null, "Mailed when a run fails ", failure)), h("p", null, review));
+}
+function suspendedWords(reason) {
+    switch (reason) {
+        case "owner_changed":
+            return "the owner of the space changed. The new owner sets it again, which makes a new signing secret";
+        default:
+            return words(reason);
+    }
+}
+function outcomeWords(outcome) {
+    switch (outcome) {
+        case "connect":
+            return "no connection";
+        case "timeout":
+            return "no answer in time";
+        case "tls":
+            return "the secure connection was refused";
+        case "address_refused":
+            return "the address is refused by the Hub's rule for addresses";
+        case "redirect":
+            return "the receiver answered with a redirect, which is not followed";
+        case "expired":
+            return "given up after 24 hours";
+        default:
+            return visible(cut(outcome, 40));
+    }
+}
+function count(n, one, many) {
+    return String(n) + " " + (n === 1 ? one : many);
+}
+async function notificationsAreOff() {
+    try {
+        const meta = await call("/api/v1/meta");
+        return !(meta.features ?? []).includes("notifications");
+    }
+    catch {
+        return false;
+    }
+}
+function commandBlock(lines) {
+    return h("pre", { class: "log" }, h("code", null, lines.join("\n")));
+}
+function notifyCommands(name, set) {
+    const space = visible(cut(name, 100));
+    return h("div", null, h("p", null, set
+        ? "Setting a new address, a new signing secret and a test delivery are done with the command line, because each shows a secret once, and the dashboard never sees one:"
+        : "A notification is set with the command line, because it shows a signing secret once, and the dashboard never sees one:"), commandBlock(set
+        ? [
+            "openseat notify -s " + space + " --url <https address> --on failure",
+            "openseat notify -s " + space + " --rotate-secret",
+            "openseat notify -s " + space + " --test",
+        ]
+        : ["openseat notify -s " + space + " --url <https address> --on failure"]));
+}
+async function notifyTab(mine, body, space, name) {
+    const path = "/api/v1/spaces/" + encodeURIComponent(name) + "/notify";
+    const at = route("spaces", name, "notify");
+    const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
+    const message = h("p", { "aria-live": "polite" });
+    mount(body, h("h2", null, "Notifications"), holder, message);
+    const [off, shown] = await Promise.all([
+        notificationsAreOff(),
+        call(path).then((data) => ({ data }), (e) => ({ error: e })),
+    ]);
+    if (stale(mine)) {
+        return;
+    }
+    const offNote = off
+        ? h("p", { class: "note" }, "Notifications are off on this Hub: the operator turns them on with ", h("code", null, "notifications.enabled"), ". Nothing is sent, and a notification cannot be set until then.")
+        : null;
+    if ("error" in shown) {
+        if (shown.error.code === "notify.not_set") {
+            mount(holder, offNote, h("p", null, "The space has no notification. When a run or a deployment of it ends, nobody is told."), notifyCommands(name, false));
+        }
+        else {
+            mount(holder, failed(shown.error));
+        }
+        return;
+    }
+    const data = shown.data;
+    mount(holder, offNote, h("dl", null, h("dt", null, "Posts to"), h("dd", null, bdi(data.host), " (the address itself is never shown)"), h("dt", null, "Told when"), h("dd", null, data.on === "always" ? "A run or a deployment ends, whatever the outcome" : "A run or a deployment ends in failure"), h("dt", null, "State"), h("dd", null, data.suspended
+        ? "Suspended: " + suspendedWords(data.suspended) + ". Nothing is sent meanwhile."
+        : "Active"), h("dt", null, "Set by"), h("dd", null, data.set_by ? bdi(data.set_by) : "An account that is gone"), h("dt", null, "Last delivery"), h("dd", null, data.last_outcome
+        ? outcomeWords(data.last_outcome) + (data.last_outcome_at ? ", " : "")
+        : "Nothing yet", data.last_outcome && data.last_outcome_at ? when(data.last_outcome_at) : null), h("dt", null, "Given up"), h("dd", null, count(data.given_up, "notification", "notifications") + " (the receiver did not take them)"), h("dt", null, "Dropped"), h("dd", null, count(data.dropped, "notification", "notifications") + " (to make room for newer ones)")), isOwner(space)
+        ? h("div", { class: "actions" }, on(h("button", { type: "button" }, "Clear the notification"), {
+            click: () => {
+                void reviewChange(name, { kind: "notify_clear" }, at, message);
+            },
+        }))
+        : h("p", null, "Only the owner of the space clears its notification."), notifyCommands(name, true));
 }
 const ROLES = ["admin", "publisher", "viewer"];
 function roleWords(role) {

@@ -9,16 +9,18 @@ undone.
 ## A space's page
 
 A space's page has a part for each of: Status, Versions, Deployments, Logs,
-Runs, Schedule, Parameters, Addresses, Source and Mail, of which it shows the
-parts of the space's kind: a service has no Runs, Schedule or Parameters; a
-script or a document has them. Every part has an address of its own
+Runs, Schedule, Parameters, Addresses, Source, Mail and Notifications, of which
+it shows the parts of the space's kind: a service has no Runs, Schedule or
+Parameters; a script or a document has them. Notifications is shown to
+collaborators and owners of a space of any kind, and not to a viewer. Every part has an address of its own
 (`#/spaces/<name>/runs`), so that it can be linked and reloaded. The page
 shows what the API answers for the signed-in person, and does nothing the API
 would refuse them: a button is shown only to a collaborator or an owner of the space (a
 space seen only through its visibility, or by an administrator with no role of
 its own, has none), and where the API
 refuses all the same, its code and message are shown. The server's list of
-features (`GET /meta`) is empty on this release, so no part is hidden by it.
+features (`GET /meta`) holds `notifications` when the operator turned them on, which
+the Notifications part uses to say that they are off; no part is hidden by it.
 A viewer of a script or a document sees its Runs, which the Hub lets
 viewers read, and its Parameters part with the variants only (the declared
 parameters are shown to collaborators and owners), and not its Schedule, which
@@ -111,6 +113,26 @@ each list as old and new. A variant's own mail settings are shown and changed
 with the command line. A Hub with no mail server, a service, and an address
 outside the allowed domains are refused when the review is prepared.
 
+### Notifications
+
+The one address the Hub tells when a run or a deployment of the space ends (see
+[notifications.md](notifications.md)). Collaborators and the owner see it; a
+viewer is shown no such part. The part shows the **host** the Hub posts to, and
+never the address or the signing secret: neither is in what the API answers. It
+shows what the notification is told (`failure` or `always`), whether it is active
+or suspended (when the owner of the space changed, the new owner sets it again),
+who set it, the last delivery and when, and the counts of calls given up and
+dropped. The owner has **Clear the notification**, a review of the first strength
+that names the space and the host, and makes the same change as
+`openseat notify --clear` (`DELETE /spaces/{name}/notify`, which needs the owner
+of the space) and records `notify.cleared`; a collaborator is told that only the
+owner clears it. **Setting** a notification, **making a new secret** and **asking
+for a test delivery** are not done here, because each shows a secret once and the
+dashboard never sees one; the part shows the commands (`openseat notify -s
+<space> --url ...`, `--rotate-secret`, `--test`). When notifications are off on
+the Hub (`notifications.enabled`), the part says so: a stored notification is
+still shown and Clear still works, and nothing is sent.
+
 ## Administration
 
 An administrator sees **Administration** in the frame, with **Users** and
@@ -202,7 +224,7 @@ reloading, detecting and checking a content type stay with the command line
 ## Owed
 
 *   **Reviews, for the other screens.** The screens of a space make a review
-    only for a schedule, addresses, a source and mail. A change of a setting, a secret, access or
+    only for a schedule, addresses, a source, mail and the clearing of a notification. A change of a setting, a secret, access or
     an integration still shows "This change needs a review, which this screen
     does not make"; the Hub has words for them, and the screens for them (and
     for rolling back) are not built. The Hub's own page of a review returns to
