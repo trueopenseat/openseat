@@ -11,7 +11,7 @@ use openseat_store::model::{Beat, EndedWhy, Member, MemberState, Millis};
 use openseat_store::repo::MemberRepo;
 use openseat_types::api::Timestamp;
 use openseat_types::api::nodes::{
-    NodeDifference, NodeEnded, NodeLikeness, NodeState, NodeStatus, NodeStorage, NodesResponse,
+    Confirmation, ConfirmationSpace, NodeDifference, NodeEnded, NodeLikeness, NodeState, NodeStatus, NodeStorage, NodesResponse,
 };
 use std::sync::Arc;
 
@@ -152,6 +152,63 @@ pub async fn list(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Resp
     let this = app.holding.member().map(|member| member.id());
     let nodes = listed(rows, now, this.as_ref().map(|id| id.as_str()));
     Ok(ok(&NodesResponse { nodes }))
+}
+
+/// The spaces that have data and set no `capacity.nodes` (C98).
+async fn unset_with_data(app: &App) -> ApiResult<Vec<ConfirmationSpace>> {
+    use openseat_store::repo::SpaceRepo;
+    use openseat_store::model::SpaceKind;
+    let mut found = Vec::new();
+    for space in app.store.list_spaces().await? {
+        if space.kind != SpaceKind::Service || space.settings.capacity.nodes.is_some() {
+            continue;
+        }
+        // A space whose data cannot be looked at is listed: the
+        // administrator is told more rather than less.
+        let empty = app.backends.space_data_empty(space.id).await.unwrap_or(false);
+        if !empty {
+            found.push(ConfirmationSpace {
+                name: space.name.to_string(),
+                backend: space.backend.clone(),
+            });
+        }
+    }
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(found)
+}
+
+async fn confirmation_of(app: &App) -> ApiResult<Response> {
+    let confirmed_at = app.store.confirmation().await?.map(Timestamp::from_millis);
+    let spaces = if confirmed_at.is_some() {
+        Vec::new()
+    } else {
+        unset_with_data(app).await?
+    };
+    Ok(ok(&Confirmation {
+        confirmed_at,
+        spaces,
+    }))
+}
+
+/// `GET /admin/nodes/confirmation`.
+pub async fn confirmation(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
+    caller.require_admin()?;
+    confirmation_of(&app).await
+}
+
+/// `POST /admin/nodes/confirmation`: records it, once.
+pub async fn confirm(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
+    caller.require_admin()?;
+    if app.store.confirm_several_nodes(caller.user_id()).await? {
+        let _ = crate::membership::record_node_event(
+            &app.store,
+            "node.confirmed",
+            "",
+            &caller.user_id().to_string(),
+        )
+        .await;
+    }
+    confirmation_of(&app).await
 }
 
 #[cfg(test)]

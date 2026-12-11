@@ -761,7 +761,24 @@ impl Cluster {
     /// Makes the first administrator through the node `index`, which
     /// must not run yet, starts the node and signs the administrator in
     /// with the CLI as the profile `admin`. The administrator's token.
+    ///
+    /// The administrator confirms at once that the installation's spaces
+    /// may run on several nodes (C98, C112(7)): the feature
+    /// `cluster-preview` does not skip the confirmation, the harness
+    /// gives it through the API. A test of the question itself uses
+    /// [`Cluster::first_admin_unconfirmed`].
     pub fn first_admin(&self, index: usize) -> String {
+        let token = self.first_admin_unconfirmed(index);
+        let confirmed = self
+            .node(index)
+            .api()
+            .request("POST", "/api/v1/admin/nodes/confirmation", Some(&token), Some("{}"));
+        assert_eq!(confirmed.status, 200, "{}", confirmed.text());
+        token
+    }
+
+    /// [`Cluster::first_admin`] without the confirmation of C98.
+    pub fn first_admin_unconfirmed(&self, index: usize) -> String {
         let node = self.node(index);
         let otp = node.operator(&["init-admin"]).ok().stdout.trim().to_owned();
         node.start();
