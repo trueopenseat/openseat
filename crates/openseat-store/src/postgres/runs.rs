@@ -891,6 +891,9 @@ impl PgStore {
                 super::variants::cancel_other_refresh(tx, space, space.updated_at).await?;
             let refresh = super::variants::insert_refresh(tx, refresh).await?;
             let kept = super::spaces::kept_columns(tx, space.id).await?;
+            // An activation changes what a spec is built from: the
+            // space's number moves with the write (stage 5, piece 5.2c2).
+            super::placement::raise_in(tx, &id).await?;
             Ok(End::Commit(Activated {
                 space: Space {
                     revision: space.revision + 1,

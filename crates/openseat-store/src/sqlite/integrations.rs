@@ -21,6 +21,25 @@ fn to_json<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_string(value).expect("plain values serialise to JSON")
 }
 
+/// Raises the number of every space that has the integration attached, in
+/// the caller's transaction: an integration changed (stage 5, piece
+/// 5.2c2).
+async fn raise_attached(conn: &mut sqlx::SqliteConnection, integration: &str) -> StoreResult<()> {
+    let spaces = fetch_list(
+        sqlx::query(
+            "SELECT space_id FROM space_integrations WHERE integration_id = ? ORDER BY space_id",
+        )
+        .bind(integration.to_owned()),
+        &mut *conn,
+        |row| get::<String>(row, "space_id"),
+    )
+    .await?;
+    for space in &spaces {
+        super::placement::raise_in(conn, space).await?;
+    }
+    Ok(())
+}
+
 fn integration_from(row: &SqliteRow) -> StoreResult<Integration> {
     let endpoints: Option<String> = get(row, "endpoints")?;
     let endpoints = match endpoints {
@@ -242,6 +261,7 @@ impl IntegrationRepo for SqliteStore {
             )
             .await?;
         }
+        raise_attached(&mut tx, &i.id.to_string()).await?;
         tx.commit().await.map_err(map_error)?;
         stored.ok_or(StoreError::NotFound)
     }
@@ -249,6 +269,9 @@ impl IntegrationRepo for SqliteStore {
     async fn delete_integration(&self, id: IntegrationId) -> StoreResult<Vec<Connection>> {
         let id = id.to_string();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        // The spaces that have it attached now, before they are detached
+        // below: their numbers move with the write.
+        raise_attached(&mut tx, &id).await?;
         let connections = fetch_list(
             sqlx::query("SELECT * FROM connections WHERE integration_id = ?").bind(&id),
             &mut *tx,

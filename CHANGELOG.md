@@ -11132,6 +11132,107 @@ The round answers decision C142 of the specification (the review
   directory, and gives the first node of the attribute-times test the
   same kind of file system as the second.
 
+### Stage 5, piece 5.2c2: changes, what the nodes publish, and a user's own instance (C126, C131, C143)
+
+With round b of 5.2c1 a node asks the database for places. This piece
+makes a change of a space reach every node that has instances of it,
+lets the nodes tell each other what they run, and keeps a user's own
+instance on one node.
+
+- **The store.** Every write that changes what an instance's
+  specification is built from raises the space's `wanted` number in its
+  own transaction, and writes the space's minimum when the space's own
+  settings set one: a version made active, a change of settings, a
+  secret set or removed, an attachment or an integration changed, a
+  backend assigned, the primary address. A conformance case for each of
+  these fails when the number stays. `make_place` makes a row that is
+  absent and leaves one that is there as it is, whatever its minimum:
+  the deployer reads the number through it and writes no minimum
+  (C143, L3). `unbind_user` deletes the row of a user's own instance
+  when it names the node, and changes no entry.
+- **The deployer.** `converge` replaces `respec`. It builds the
+  specification again when the node can start the space's active
+  version. A node that lacks what the version needs keeps the instances
+  it runs, records the event `node.version_unavailable` once for the
+  version, and publishes the version among those it cannot start.
+  `converge_once` reads the numbers of the spaces the node has
+  instances of in one statement, every `cluster.poll_interval`, and
+  converges those that moved; `start_converging` starts that task.
+- **The dispatcher.** A start for a user claims its place with that
+  user. `Claimed::UserElsewhere` tells that user's waiters with
+  `node.session_elsewhere`, starts nothing, and leaves every other user
+  alone; in the comparison it is a refusal, and the instance is stopped
+  with `space.over_limit`. The row of a user goes when the instance has
+  stopped or did not start without its place being given back with the
+  user, and only when no other instance of that user is alive on the
+  node; a deletion that got no answer is asked for again after 10
+  seconds, unless the user has an instance on the node again. A place
+  asked for again after a scaling down that was answered is
+  `Place::Asked` until the answer comes, so the comparison asks for no
+  second place (C143, L4). A claim refused as stale is no refusal for
+  want of room: the instance keeps running without a place, and the
+  next comparison asks again (C143, L5). An instance stopped for want
+  of a specification is not named by `space.over_limit` (C143, L6), and
+  the comparison's second block records one event for each version it
+  stops instances of (C143, L7).
+- **What a node publishes.** `Published` has `spaces`, `can_start` and
+  `unavailable`. With every heartbeat a node publishes, for each space
+  it has instances of, the instances counted per version and the free
+  slots of its ready instances; whether it can still start an instance
+  within its host limits; and the versions it cannot start. A published
+  value is at most 256 KB: a node with more to say leaves its spaces
+  out. Readers ignore a value older than three heartbeats and a member
+  that is not `active`.
+- **The Hub.** `spare_once` adds the free slots the nodes publish for
+  each space the node has instances of; where they sum to less than the
+  space's `spare_slots`, the node may add an instance, as for a request
+  that waits. The answer of the space in the API has `nodes`, and the
+  space's page a section "On the nodes", with what each node publishes
+  of the space. `Publisher` adds to a published value before each
+  heartbeat, from memory only. `openseat admin nodes` shows, per node,
+  the number of instances it published (C126(8)).
+- **Tests.** The store's conformance cases of placement on both
+  databases: a row made and left alone, a raise that writes the
+  minimum, one case for each write that raises the number, and in
+  `a_user_s_own_instance` and `the_members_share_one_maximum` the
+  deletion of a user's row without a place given back. The dispatcher's
+  `tests/placement.rs`: a user's row is bound until the instance ends,
+  a user whose row names another node is told so, a rejoin that finds
+  the row on another node stops its own instance, an instance stopped
+  for the limit leaves no row, a comparison while a reclaim is queued
+  asks for no second place, a reclaim refused as stale leaves the
+  instance running. The Hub's `tests/cluster_changes.rs`, which the
+  `cluster` job of CI builds and runs: a change of version under load
+  never passes twice the maximum, a secret changed on one node is in
+  new instances on every node within ten seconds, a user's own instance
+  is on one node and a second node says where. The Hub's unit test of a
+  published value over 256 KB. `cluster_limits.rs`: the comment of the
+  rejoin test's last assertion says only what the assertion shows, and
+  it asserts that the three places are held (C143, L1, L2). The
+  deployer's `tests/converge.rs`: a node that lacks what the version
+  needs keeps the instance it runs, records the event once and
+  publishes the version among those it cannot start; when the need is
+  met the list empties and nothing restarts.
+- **Documents.** `docs/cluster.md`: a change, a node that lacks what
+  the version needs, a node that is cut off, what each node publishes,
+  spare slots, where the instances run, a user's own instance.
+  `docs/troubleshooting.md`: `node.session_elsewhere`. The help of
+  `--force` of `secrets set` and `secrets unset` says that a node cut
+  off keeps the old value in its instances.
+- **Not as the plan's lines say.** The plan's table of files does not
+  name `openseat-types/src/api/spaces.rs`, `openseat-store`,
+  `openseat-cli/src/cmd/space.rs`, `.github/workflows/ci.yml` or
+  `tests/cluster_changes.rs`, and `unbind_user` is a store method the
+  plan does not name. The count of instances in `admin nodes`, which
+  C126(8) leaves to this piece, is in `openseat-hub/src/api/nodes.rs`,
+  `openseat-types/src/api/nodes.rs` and `openseat-cli/src/cmd/admin.rs`. An owner changed is treated as an attachment
+  changed. The bulk assignments of a backend to spaces that have none
+  yet (`assign_unassigned`, `assign_before_first_start`) do not raise
+  the number: such a space has no instance. The
+  sealing of secrets, connections, grants, sources,
+  `insert_version`, `delete_version` and `insert_address` do not raise
+  the number. L6 and L7 have no test of their own.
+
 ### Stage 5, piece 5.2d2, the fix round: what the review found (C141)
 
 - **A run has a deadline from its start, or is recorded as having none**
@@ -11241,3 +11342,34 @@ The round answers decision C142 of the specification (the review
   seconds. A timer's second is the sum of the clock and what is left,
   rounded up as one, so it never fires before the deadline. A command
   whose wait failed is killed and reaped.
+
+### Stage 5, piece 5.2c2, fix round (C144, C126, C131, C148 to C152)
+
+- **A change under way is left alone.** The poll of the Hub no longer
+  restarts the convergence of a space whose change under way already has
+  the stored number, and a stale callback is not sent for it. A candidate
+  that needs longer than the poll interval takes over, and the command
+  that made the change is answered done, not replaced.
+- **The deployer reads the number before the settings** (C126(1)): a
+  write between the two reads leaves a specification whose number is
+  older than its contents, never the other way.
+- **A place stamped anew checks the maximum** (C131(5)), in both
+  databases: only what fits moves to the new number; the instances that
+  do not fit are stopped as `over_limit`, those in use last. A change
+  that restarts nothing on two nodes leaves no more than the maximum.
+- **A user's own instance is counted per claim in the store**
+  (C131(6)). Migration `0025_bound_count.sql` adds the column `count` to
+  `bound_instances`. A claim adds one, a release or shrink takes one
+  away, the row goes at zero, and `set_own_entries` puts the rows right.
+  The dispatcher's list of releases owed is gone, and with it
+  `Placement::unbind` and the store call `unbind_user`; `shrink` takes
+  the user, `restamp` takes the maximum and answers `Restamped`.
+- **What `lacks()` reads of the shared directory goes through the
+  guarded calls**, as does the platform check of the set of
+  instances. It looks for the tree the environment serves, named by its
+  claim, and not for the bare key: a node that ran a version had said
+  that it lacked it, and no node made up the minimum of the space.
+- **The status per node of a space is for collaborators and above**
+  (the `nodes` field of the space in the API), as the web page shows it.
+- A version that is no longer active loses its entry of unavailable
+  versions when a space converges.

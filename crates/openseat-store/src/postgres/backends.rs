@@ -448,13 +448,19 @@ impl BackendRepo for PgStore {
     async fn record_space_backend(&self, space: SpaceId, name: &str) -> StoreResult<String> {
         let space = space.to_string();
         with_retry!(self, "record_space_backend", |tx| {
-            // The space's row decides: the first backend recorded stays.
-            tx.execute(
-                sql("UPDATE spaces SET backend = $1 WHERE id = $2 AND backend IS NULL")
-                    .bind(name)
-                    .bind(&space),
-            )
-            .await?;
+            // The space's guard first, as every transaction that writes
+            // what a spec is built from takes it before the placement row
+            // (stage 5, piece 5.2c2). The row decides after it: the first
+            // backend recorded stays.
+            tx.guard_row(sql(super::spaces::LOCK_SPACE).bind(&space))
+                .await?;
+            let written = tx
+                .execute(
+                    sql("UPDATE spaces SET backend = $1 WHERE id = $2 AND backend IS NULL")
+                        .bind(name)
+                        .bind(&space),
+                )
+                .await?;
             let recorded = tx
                 .optional(
                     sql("SELECT backend FROM spaces WHERE id = $1").bind(&space),
@@ -465,6 +471,11 @@ impl BackendRepo for PgStore {
                 .ok_or_else(|| {
                     StoreError::Unavailable("the backend of a space was not written".to_owned())
                 })?;
+            if written > 0 {
+                // A backend assigned (stage 5, piece 5.2c2). One that
+                // was there already changes nothing.
+                super::placement::raise_in(tx, &space).await?;
+            }
             Ok(End::Commit(recorded))
         })
     }
@@ -472,6 +483,11 @@ impl BackendRepo for PgStore {
     async fn set_space_backend(&self, space: SpaceId, from: &str, to: &str) -> StoreResult<()> {
         let space = space.to_string();
         with_retry!(self, "set_space_backend", |tx| {
+            // The space's guard first, as every transaction that writes
+            // what a spec is built from takes it before the placement row
+            // (stage 5, piece 5.2c2).
+            tx.guard_row(sql(super::spaces::LOCK_SPACE).bind(&space))
+                .await?;
             let changed = tx
                 .execute(
                     sql("UPDATE spaces SET backend = $1 WHERE id = $2 AND backend = $3")
@@ -488,6 +504,8 @@ impl BackendRepo for PgStore {
                 }
                 .into());
             }
+            // A backend assigned (stage 5, piece 5.2c2).
+            super::placement::raise_in(tx, &space).await?;
             Ok(End::Commit(()))
         })
     }
@@ -519,6 +537,9 @@ impl BackendRepo for PgStore {
             }
             // A refusal of the update rolls back the backend's change too.
             let stored = super::spaces::update_space_in(tx, space).await?;
+            // The activation and the backend's change in one write: the
+            // space's number moves with it (stage 5, piece 5.2c2).
+            super::placement::raise_in(tx, &id).await?;
             Ok(End::Commit(stored))
         })
     }

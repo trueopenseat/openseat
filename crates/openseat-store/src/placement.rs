@@ -4,6 +4,19 @@
 //! and write what is decided here, so that both decide alike.
 
 use crate::model::{ClaimReason, Claimed, MemberState, NodeId, PlaceClaim};
+use crate::repo::{StoreError, StoreResult};
+use openseat_types::settings::SpaceSettings;
+
+/// The minimum a space's own settings set (`capacity.min_instances`),
+/// from the JSON of its row; `None` when it sets none. The store does not
+/// know the installation's defaults: a write that changes a spec raises
+/// the space's number and writes this minimum when the space sets one,
+/// and leaves the row's minimum alone when it does not (C126(1), C139(1)).
+pub(crate) fn own_minimum(settings: &str) -> StoreResult<Option<i64>> {
+    let parsed: SpaceSettings = serde_json::from_str(settings)
+        .map_err(|_| StoreError::Unavailable(format!("{} `settings`", crate::repo::CORRUPT)))?;
+    Ok(parsed.capacity.min_instances.map(i64::from))
+}
 
 /// The space's row of `space_placement`, as far as the rules read it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,6 +186,45 @@ pub(crate) fn shrink(
     answered(Shrunk::Subtract)
 }
 
+/// What a place stamped anew decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stamped {
+    /// `to` is not the row's number, or the space has no row.
+    Stale,
+    /// `moved` places go to `to`, and `left` stay at `from`.
+    Moved { moved: i64, left: i64 },
+}
+
+/// Decides how many of the places `node` has of `version` at `from` may
+/// be stamped with `to` (C131(5)): as a claim for demand, no more than
+/// the maximum `max` may be at `to` afterwards, counting the entries of
+/// every member. What does not fit stays, and is stopped by its node.
+pub(crate) fn restamp(
+    facts: &Facts,
+    node: &str,
+    version: &str,
+    from: i64,
+    to: i64,
+    max: u32,
+) -> Stamped {
+    let Some(row) = facts.row else {
+        return Stamped::Stale;
+    };
+    if row.wanted != to {
+        return Stamped::Stale;
+    }
+    let have = facts.own(node, version, from);
+    if from == to || have < 1 {
+        return Stamped::Moved { moved: 0, left: 0 };
+    }
+    let room = (i64::from(max) - facts.at(to)).max(0);
+    let moved = have.min(room);
+    Stamped::Moved {
+        moved,
+        left: have - moved,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,6 +333,46 @@ mod tests {
         );
         elsewhere.bound = Some("a".to_owned());
         assert_eq!(claim(&elsewhere, &demand).answer, Claimed::Yes);
+    }
+
+    #[test]
+    fn a_place_stamped_anew_stays_under_the_maximum() {
+        let now = |held| facts(1, held);
+        // Room for all of them.
+        let room = now(vec![held("a", 0, 2, false), held("b", 1, 1, false)]);
+        assert_eq!(
+            restamp(&room, "a", "v", 0, 1, 4),
+            Stamped::Moved { moved: 2, left: 0 }
+        );
+        // The other member has four at the new number already.
+        let full = now(vec![held("a", 0, 4, false), held("b", 1, 4, false)]);
+        assert_eq!(
+            restamp(&full, "a", "v", 0, 1, 4),
+            Stamped::Moved { moved: 0, left: 4 }
+        );
+        // Part of them fit.
+        let part = now(vec![held("a", 0, 4, false), held("b", 1, 3, false)]);
+        assert_eq!(
+            restamp(&part, "a", "v", 0, 1, 4),
+            Stamped::Moved { moved: 1, left: 3 }
+        );
+        // The node's own entries at the new number count.
+        let own = now(vec![held("a", 0, 2, false), held("a", 1, 3, false)]);
+        assert_eq!(
+            restamp(&own, "a", "v", 0, 1, 4),
+            Stamped::Moved { moved: 1, left: 1 }
+        );
+        // A number that is not the row's, a node with nothing at the old
+        // number, and a move to the same number change nothing.
+        assert_eq!(restamp(&room, "a", "v", 0, 2, 4), Stamped::Stale);
+        assert_eq!(
+            restamp(&room, "c", "v", 0, 1, 4),
+            Stamped::Moved { moved: 0, left: 0 }
+        );
+        assert_eq!(
+            restamp(&room, "a", "v", 1, 1, 4),
+            Stamped::Moved { moved: 0, left: 0 }
+        );
     }
 
     #[test]

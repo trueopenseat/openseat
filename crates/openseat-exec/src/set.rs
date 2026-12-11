@@ -1727,7 +1727,18 @@ impl Backends {
     pub async fn platform_changed(&self, key: &str) -> Result<Option<bool>> {
         match self.records.environment(key).await? {
             None => Ok(None),
-            Some(name) => Ok(self.named(&name)?.backend.platform_changed(key)),
+            Some(name) => {
+                // The kind reads the environment's record from the data
+                // directory: in a guarded call that is awaited, so that
+                // no thread of the runtime waits on it (C144(5)).
+                let backend = Arc::clone(&self.named(&name)?.backend);
+                let key = key.to_owned();
+                openseat_types::shared::files::call(move || Ok(backend.platform_changed(&key)))
+                    .await
+                    .map_err(|e| {
+                        crate::backend::io_error("cannot read the environment's record", &e)
+                    })
+            }
         }
     }
 

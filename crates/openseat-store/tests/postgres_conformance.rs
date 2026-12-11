@@ -582,6 +582,10 @@ cases! {
         conformance::placement::the_maximum_and_a_stale_number,
     placement_a_new_number_for_the_same_instances =>
         conformance::placement::a_new_number_for_the_same_instances,
+    placement_a_place_stamped_anew_stays_under_the_maximum_of_one_member =>
+        conformance::placement::a_place_stamped_anew_stays_under_the_maximum_of_one_member,
+    placement_two_members_stamping_places_anew_stay_under_the_maximum =>
+        conformance::placement::two_members_stamping_places_anew_stay_under_the_maximum,
     placement_the_minimum => conformance::placement::the_minimum,
     placement_the_comparison_subtracts_and_adds_nothing =>
         conformance::placement::the_comparison_subtracts_and_adds_nothing,
@@ -974,11 +978,12 @@ fn migration_18_is_sqlite_s_translated() {
     assert!(postgres.iter().all(|s| !s.contains("STRICT")));
 }
 
-/// Undoes migrations 24, 23, 22, 21 and 20 on Postgres: the tables of
+/// Undoes migrations 25, 24, 23, 22, 21 and 20 on Postgres: the tables of
 /// placement of 5.2c1 first, then the deadline column and the table of
 /// the spaces' rows, then the members' tables of 5.2a1, then the
 /// installation's id.
-const UNDO_20: &str = "DROP TABLE cache_claims;
+const UNDO_20: &str = "DELETE FROM schema_migrations WHERE number = 25;
+    DROP TABLE cache_claims;
     DROP TABLE old_trees;
     DROP TABLE environment_builds;
     DROP TABLE environment_claims;
@@ -995,10 +1000,11 @@ const UNDO_20: &str = "DROP TABLE cache_claims;
     DROP TABLE installation;
     DELETE FROM schema_migrations WHERE number = 20;";
 
-/// Undoes migrations 24, 23, 22, 21, 20, 19 and 18 on Postgres, as `UNDO_20`,
+/// Undoes migrations 25, 24, 23, 22, 21, 20, 19 and 18 on Postgres, as `UNDO_20`,
 /// `UNDO_19` and `UNDO_18` of the SQLite tests do there: what the
 /// baseline at 17 had is left.
-const UNDO_18: &str = "DROP TABLE cache_claims;
+const UNDO_18: &str = "DELETE FROM schema_migrations WHERE number = 25;
+    DROP TABLE cache_claims;
     DROP TABLE old_trees;
     DROP TABLE environment_builds;
     DROP TABLE environment_claims;
@@ -1059,7 +1065,7 @@ async fn a_populated_database_at_17_takes_migration_18() {
             .fetch_all(&mut conn)
             .await
             .unwrap();
-    assert_eq!(applied, [17, 18, 19, 20, 21, 22, 23, 24]);
+    assert_eq!(applied, [17, 18, 19, 20, 21, 22, 23, 24, 25]);
     assert_eq!(
         store.space(space.id).await.unwrap().unwrap().name,
         space.name
@@ -1747,6 +1753,7 @@ const WRITE_METHODS: &[&str] = &[
     "shrink_place",
     "restamp_place",
     "declare_place",
+    "make_place",
     "raise_wanted",
     "set_own_entries",
 ];

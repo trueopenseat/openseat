@@ -12,9 +12,9 @@
 use super::{Query, SqliteStore, execute, fetch_list, fetch_opt, get, map_error, parsed, word};
 use crate::model::{
     BelowMinimum, Claimed, Dropped, Entry, MemberState, NodeId, PlaceClaim, PlacementRow,
-    RunningPlaces,
+    Restamped, RunningPlaces,
 };
-use crate::placement::{self as rules, Facts, Held, Row, Shrunk};
+use crate::placement::{self as rules, Facts, Held, Row, Shrunk, Stamped};
 use crate::repo::{PlacementRepo, StoreError, StoreResult};
 use openseat_types::id::{SpaceId, UserId, VersionId};
 use sqlx::SqliteConnection;
@@ -59,21 +59,45 @@ const BOUND_COUNTED: &str = "SELECT b.node_id FROM bound_instances b
 const BOUND: &str = "SELECT node_id FROM bound_instances
     WHERE space_id = ?1 AND user_id = ?2";
 
-const BIND: &str = "INSERT INTO bound_instances (space_id, user_id, node_id)
-    VALUES (?1, ?2, ?3)
-    ON CONFLICT (space_id, user_id) DO UPDATE SET node_id = excluded.node_id";
+/// A claim for the user's own instance adds one to the row's count when
+/// the row is the node's, and replaces a row that names another member
+/// (one that is not counted, or ended) with a count of one (C131(6)).
+const BIND: &str = "INSERT INTO bound_instances (space_id, user_id, node_id, count)
+    VALUES (?1, ?2, ?3, 1)
+    ON CONFLICT (space_id, user_id) DO UPDATE SET
+        count = CASE WHEN bound_instances.node_id = excluded.node_id
+                     THEN bound_instances.count + 1 ELSE 1 END,
+        node_id = excluded.node_id";
 
-const UNBIND: &str = "DELETE FROM bound_instances
+/// Takes one from the count of the node's row of the user.
+const UNBIND_ONE: &str = "UPDATE bound_instances SET count = count - 1
     WHERE space_id = ?1 AND user_id = ?2 AND node_id = ?3";
+
+/// Sets the count of the node's row of the user.
+const SET_BOUND_COUNT: &str = "UPDATE bound_instances SET count = ?4
+    WHERE space_id = ?1 AND user_id = ?2 AND node_id = ?3";
+
+/// Removes the node's row of the user once it has no count left.
+const UNBIND_EMPTY: &str = "DELETE FROM bound_instances
+    WHERE space_id = ?1 AND user_id = ?2 AND node_id = ?3 AND count <= 0";
+
+/// The rows of the node's users in the space `?1`, with their counts.
+const BOUND_OF_NODE_IN_SPACE: &str = "SELECT user_id, count FROM bound_instances
+    WHERE space_id = ?1 AND node_id = ?2 ORDER BY user_id";
 
 const SET_MINIMUM: &str = "UPDATE space_placement SET minimum = ?2 WHERE space_id = ?1";
 
 const BUMP: &str = "UPDATE space_placement SET revision = revision + 1 WHERE space_id = ?1";
 
+/// Raises the space's number and writes `?2` as its minimum when it is
+/// given; without one the row's minimum stays as it is.
 const RAISE: &str = "UPDATE space_placement
-    SET wanted = wanted + 1, minimum = ?2, revision = revision + 1
+    SET wanted = wanted + 1, minimum = COALESCE(?2, minimum), revision = revision + 1
     WHERE space_id = ?1
     RETURNING wanted";
+
+/// The space's own settings.
+const SETTINGS_OF_SPACE: &str = "SELECT settings FROM spaces WHERE id = ?1";
 
 /// Adds `?5` to the entry of the member `?2`, made if absent.
 const ADD: &str = "INSERT INTO placement_entries
@@ -102,8 +126,11 @@ const OWN_OF_SPACE: &str = "SELECT space_id, owner_id, version_id, wanted, count
     WHERE space_id = ?1 AND owner_kind = 'node' AND owner_id = ?2
     ORDER BY version_id, wanted";
 
-const SPACES_OF_OWNER: &str = "SELECT DISTINCT space_id FROM placement_entries
-    WHERE owner_kind = 'node' AND owner_id = ?1 ORDER BY space_id";
+/// The spaces in which the member has places or a user's row.
+const SPACES_OF_OWNER: &str = "SELECT space_id FROM placement_entries
+    WHERE owner_kind = 'node' AND owner_id = ?1
+    UNION SELECT space_id FROM bound_instances WHERE node_id = ?1
+    ORDER BY space_id";
 
 const ENTRIES_OF: &str = "SELECT space_id, owner_id, version_id, wanted, count
     FROM placement_entries WHERE space_id = ?1
@@ -199,6 +226,32 @@ pub(super) async fn delete_of_space(conn: &mut SqliteConnection, space: &str) ->
         execute(q(text).bind(space.to_owned()), &mut *conn).await?;
     }
     Ok(())
+}
+
+/// Raises the `wanted` number of `space` in the caller's transaction and
+/// writes the minimum the space's own settings set, when it sets one
+/// (stage 5, piece 5.2c2): every write that changes what a spec is built
+/// from calls this, so that the number moves with the write and not
+/// after it. The placement row is made when it is absent. The new number;
+/// `None` when the space does not exist, and nothing is made for it.
+pub(super) async fn raise_in(conn: &mut SqliteConnection, space: &str) -> StoreResult<Option<i64>> {
+    let Some(settings) = fetch_opt(
+        q(SETTINGS_OF_SPACE).bind(space.to_owned()),
+        &mut *conn,
+        |row| get::<String>(row, "settings"),
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let minimum = rules::own_minimum(&settings)?;
+    execute(q(PLACE_PLACEMENT).bind(space.to_owned()), &mut *conn).await?;
+    fetch_opt(
+        q(RAISE).bind(space.to_owned()).bind(minimum),
+        &mut *conn,
+        |row| get::<i64>(row, "wanted"),
+    )
+    .await
 }
 
 /// Removes the entries of an ended member and the rows of its users'
@@ -323,6 +376,27 @@ async fn set_count(
     Ok(())
 }
 
+/// Takes one from the count of the node's row of the user, and removes
+/// the row at zero. Whether the node had the row.
+async fn unbind_one(
+    conn: &mut SqliteConnection,
+    node: &str,
+    space: &str,
+    user: &str,
+) -> StoreResult<bool> {
+    let bind = |text: &'static str| {
+        q(text)
+            .bind(space.to_owned())
+            .bind(user.to_owned())
+            .bind(node.to_owned())
+    };
+    let had = execute(bind(UNBIND_ONE), &mut *conn).await? > 0;
+    if had {
+        execute(bind(UNBIND_EMPTY), &mut *conn).await?;
+    }
+    Ok(had)
+}
+
 async fn own_count(conn: &mut SqliteConnection, key: (&str, &str, &str, i64)) -> StoreResult<i64> {
     let (space, node, version, wanted) = key;
     Ok(fetch_opt(
@@ -336,6 +410,14 @@ async fn own_count(conn: &mut SqliteConnection, key: (&str, &str, &str, i64)) ->
     )
     .await?
     .unwrap_or(0))
+}
+
+/// What a member runs of one space: its places by version and number,
+/// and its users' own instances by user.
+#[derive(Default)]
+struct Running {
+    places: BTreeMap<(VersionId, i64), i64>,
+    users: BTreeMap<UserId, i64>,
 }
 
 impl PlacementRepo for SqliteStore {
@@ -393,15 +475,7 @@ impl PlacementRepo for SqliteStore {
             set_count(&mut tx, key, have - 1).await?;
         }
         if let Some(user) = user {
-            changed |= execute(
-                q(UNBIND)
-                    .bind(space.clone())
-                    .bind(user.to_string())
-                    .bind(node.as_str().to_owned()),
-                &mut *tx,
-            )
-            .await?
-                > 0;
+            changed |= unbind_one(&mut tx, node.as_str(), &space, &user.to_string()).await?;
         }
         if !changed {
             return Ok(());
@@ -417,6 +491,7 @@ impl PlacementRepo for SqliteStore {
         version: VersionId,
         wanted: i64,
         min: u32,
+        user: Option<UserId>,
     ) -> StoreResult<bool> {
         let (space, version) = (space.to_string(), version.to_string());
         let key = (space.as_str(), node.as_str(), version.as_str(), wanted);
@@ -433,6 +508,9 @@ impl PlacementRepo for SqliteStore {
         if verdict.answer == Shrunk::Subtract {
             let have = facts.own(node.as_str(), &version, wanted);
             set_count(&mut tx, key, have - 1).await?;
+            if let Some(user) = user {
+                unbind_one(&mut tx, node.as_str(), &space, &user.to_string()).await?;
+            }
         }
         bump(&mut tx, &space).await?;
         tx.commit().await.map_err(map_error)?;
@@ -446,32 +524,36 @@ impl PlacementRepo for SqliteStore {
         version: VersionId,
         from: i64,
         to: i64,
-    ) -> StoreResult<bool> {
+        max: u32,
+    ) -> StoreResult<Restamped> {
         let (space, version) = (space.to_string(), version.to_string());
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         let facts = facts(&mut tx, &space, node.as_str(), None).await?;
-        if facts.row.is_none_or(|row| row.wanted != to) {
-            return Ok(false);
+        let (moved, left) = match rules::restamp(&facts, node.as_str(), &version, from, to, max) {
+            Stamped::Stale => return Ok(Restamped::Stale),
+            Stamped::Moved { moved, left } => (moved, left),
+        };
+        let answer = Restamped::Moved {
+            left: u32::try_from(left).unwrap_or(u32::MAX),
+        };
+        if moved < 1 {
+            return Ok(answer);
         }
         let key = (space.as_str(), node.as_str(), version.as_str(), from);
-        let have = own_count(&mut tx, key).await?;
-        if from == to || have < 1 {
-            return Ok(true);
-        }
-        set_count(&mut tx, key, 0).await?;
+        set_count(&mut tx, key, left).await?;
         execute(
             q(ADD)
                 .bind(space.clone())
                 .bind(node.as_str().to_owned())
                 .bind(version.clone())
                 .bind(to)
-                .bind(have),
+                .bind(moved),
             &mut *tx,
         )
         .await?;
         bump(&mut tx, &space).await?;
         tx.commit().await.map_err(map_error)?;
-        Ok(true)
+        Ok(answer)
     }
 
     async fn declare_place(&self, space: SpaceId, wanted: i64, min: u32) -> StoreResult<i64> {
@@ -490,6 +572,19 @@ impl PlacementRepo for SqliteStore {
             bump(&mut tx, &space).await?;
         }
         // The row may be new: it is kept either way.
+        tx.commit().await.map_err(map_error)?;
+        Ok(row.wanted)
+    }
+
+    async fn make_place(&self, space: SpaceId) -> StoreResult<i64> {
+        let space = space.to_string();
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let facts = facts(&mut tx, &space, "", None).await?;
+        let Some(row) = facts.row else {
+            return Ok(0);
+        };
+        // The row may be new: it is kept. One that was there is left as
+        // it is, whatever its minimum.
         tx.commit().await.map_err(map_error)?;
         Ok(row.wanted)
     }
@@ -516,13 +611,16 @@ impl PlacementRepo for SqliteStore {
         node: &NodeId,
         running: &[RunningPlaces],
     ) -> StoreResult<Vec<Dropped>> {
-        let mut by_space: BTreeMap<SpaceId, BTreeMap<(VersionId, i64), i64>> = BTreeMap::new();
+        let mut by_space: BTreeMap<SpaceId, Running> = BTreeMap::new();
         for places in running {
-            *by_space
-                .entry(places.space)
-                .or_default()
+            let space = by_space.entry(places.space).or_default();
+            *space
+                .places
                 .entry((places.version, places.wanted))
                 .or_default() += i64::from(places.count);
+            if let Some(user) = places.user {
+                *space.users.entry(user).or_default() += i64::from(places.count);
+            }
         }
         let held: Vec<SpaceId> = fetch_list(
             q(SPACES_OF_OWNER).bind(node.as_str().to_owned()),
@@ -534,7 +632,11 @@ impl PlacementRepo for SqliteStore {
             by_space.entry(space).or_default();
         }
         let mut dropped = Vec::new();
-        for (space, runs) in by_space {
+        for (space, running) in by_space {
+            let Running {
+                places: runs,
+                users,
+            } = running;
             let text = space.to_string();
             let mut tx = self.writer.begin().await.map_err(map_error)?;
             let own = fetch_list(
@@ -562,6 +664,31 @@ impl PlacementRepo for SqliteStore {
                     changed = true;
                 }
                 have.insert(key, count.min(runs_now));
+            }
+            // The rows of the node's users are put right with the entries
+            // (C131(6)): a count above what the node runs of the user's
+            // own instances is lowered to it, and the row goes at zero.
+            let bound = fetch_list(
+                q(BOUND_OF_NODE_IN_SPACE)
+                    .bind(text.clone())
+                    .bind(node.as_str().to_owned()),
+                &mut *tx,
+                |row| Ok((parsed::<UserId>(row, "user_id")?, get::<i64>(row, "count")?)),
+            )
+            .await?;
+            for (user, count) in bound {
+                let runs_now = users.get(&user).copied().unwrap_or(0);
+                if count > runs_now {
+                    let bind = |text_of: &'static str| {
+                        q(text_of)
+                            .bind(text.clone())
+                            .bind(user.to_string())
+                            .bind(node.as_str().to_owned())
+                    };
+                    execute(bind(SET_BOUND_COUNT).bind(runs_now), &mut *tx).await?;
+                    execute(bind(UNBIND_EMPTY), &mut *tx).await?;
+                    changed = true;
+                }
             }
             for ((version, wanted), runs_now) in runs {
                 let lacking = runs_now - have.get(&(version, wanted)).copied().unwrap_or(0);

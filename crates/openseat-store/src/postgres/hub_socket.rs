@@ -13,8 +13,8 @@ use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::id::{GrantId, IntegrationId, SpaceId, UserId};
 use sqlx::postgres::PgRow;
 
-/// The first statement of `update_title_settings_and_self_access`: the
-/// space's compare-and-set, which locks its row (kind R).
+/// The compare-and-set of `update_title_settings_and_self_access`, under
+/// the space's guard (kind S).
 pub(crate) const UPDATE_TITLE_AND_SETTINGS: &str =
     "UPDATE spaces SET updated_at = $1, revision = revision + 1, title = $2, settings = $3
      WHERE id = $4 AND revision = $5";
@@ -145,6 +145,8 @@ impl PgStore {
                 .bind(a.attached_at),
             )
             .await?;
+            // An attachment changed (stage 5, piece 5.2c2).
+            super::placement::raise_in(tx, &space).await?;
             Ok(End::Commit(()))
         })
     }
@@ -174,6 +176,10 @@ impl PgStore {
                     .bind(&integration),
                 )
                 .await?;
+            if removed > 0 {
+                // An attachment changed (stage 5, piece 5.2c2).
+                super::placement::raise_in(tx, &space).await?;
+            }
             Ok(End::Commit(removed > 0))
         })
     }
@@ -182,17 +188,31 @@ impl PgStore {
         let space = space.to_string();
         with_retry!(self, "owner_changed", |tx| {
             tx.guard_row(sql(LOCK_SPACE).bind(&space)).await?;
-            for text in [
-                "DELETE FROM grants WHERE space_id = $1",
-                "DELETE FROM space_integrations WHERE space_id = $1 AND attached_as = 'owner'",
-                "UPDATE space_hub SET approved_version_id = NULL, approved_settings = NULL,
+            tx.execute(sql("DELETE FROM grants WHERE space_id = $1").bind(&space))
+                .await?;
+            let removed = tx
+                .execute(
+                    sql("DELETE FROM space_integrations
+                         WHERE space_id = $1 AND attached_as = 'owner'")
+                    .bind(&space),
+                )
+                .await?;
+            tx.execute(
+                sql(
+                    "UPDATE space_hub SET approved_version_id = NULL, approved_settings = NULL,
                     approved_secrets_revision = NULL, approved_by = NULL,
                     approved_version_at = NULL, approved_settings_at = NULL,
                     approved_secrets_at = NULL, approved_backend = NULL,
                     revision = revision + 1
                  WHERE space_id = $1",
-            ] {
-                tx.execute(sql(text).bind(&space)).await?;
+                )
+                .bind(&space),
+            )
+            .await?;
+            if removed > 0 {
+                // The owner's attachments are gone: an attachment changed
+                // (stage 5, piece 5.2c2).
+                super::placement::raise_in(tx, &space).await?;
             }
             Ok(End::Commit(()))
         })
@@ -353,6 +373,10 @@ impl PgStore {
     ) -> StoreResult<Space> {
         let id = space.id.to_string();
         with_retry!(self, "update_title_settings_and_self_access", |tx| {
+            // The space's guard first, as every transaction that writes
+            // what a spec is built from takes it before the placement row
+            // (stage 5, piece 5.2c2).
+            tx.guard_row(sql(LOCK_SPACE).bind(&id)).await?;
             let changed = tx
                 .execute(
                     sql(UPDATE_TITLE_AND_SETTINGS)
@@ -382,6 +406,9 @@ impl PgStore {
                 .await?;
             }
             let kept = super::spaces::kept_columns(tx, space.id).await?;
+            // The space's settings are written: its number moves with the
+            // write (stage 5, piece 5.2c2).
+            super::placement::raise_in(tx, &id).await?;
             Ok(End::Commit(Space {
                 revision: space.revision + 1,
                 backend: kept.backend,

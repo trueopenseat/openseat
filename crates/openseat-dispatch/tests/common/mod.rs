@@ -638,7 +638,7 @@ impl Hub {
 
 use openseat_types::id::{NodeId, UserId};
 use openseat_types::ports::{
-    ClaimReason, Claimed, Dropped, PlaceLimits, Placement, PortFuture, RunningPlaces,
+    ClaimReason, Claimed, Dropped, PlaceLimits, Placement, PortFuture, Restamped, RunningPlaces,
 };
 
 /// How the claims of a `Places` are answered, apart from its other calls.
@@ -648,6 +648,8 @@ pub enum Claims {
     ByTheRules,
     /// Every claim is refused as full.
     Full,
+    /// Every claim is refused as stale, with the row's number.
+    Stale,
     /// Every claim fails, as while the database cannot be reached.
     Fail,
 }
@@ -673,11 +675,14 @@ pub enum Asked {
         node: NodeId,
         wanted: i64,
         reason: ClaimReason,
+        /// The user the instance is started for, if any (piece 5.2c2).
+        user: Option<UserId>,
         answer: Claimed,
     },
     GiveBack {
         node: NodeId,
         wanted: i64,
+        user: Option<UserId>,
     },
     Shrink {
         node: NodeId,
@@ -686,7 +691,10 @@ pub enum Asked {
     Restamp {
         from: i64,
         to: i64,
+        /// The number was the row's.
         answer: bool,
+        /// The places that did not fit under the maximum (C131(5)).
+        left: u32,
     },
     Declare {
         wanted: i64,
@@ -709,9 +717,25 @@ struct PlacesInner {
     asked: Vec<Asked>,
     /// The most current entries a space had after any claim.
     peak: BTreeMap<SpaceId, u32>,
+    /// Whose each user's own instance is, and how many claims it has, by
+    /// space and user (piece 5.2c2, C131(6)).
+    bound: BTreeMap<(SpaceId, UserId), (NodeId, u32)>,
 }
 
 impl PlacesInner {
+    /// Takes one from the count of `node`'s row of `user`, and removes
+    /// the row at zero.
+    fn unbind_one(&mut self, space: SpaceId, user: UserId, node: &NodeId) {
+        if let Some(row) = self.bound.get_mut(&(space, user))
+            && &row.0 == node
+        {
+            row.1 = row.1.saturating_sub(1);
+            if row.1 == 0 {
+                self.bound.remove(&(space, user));
+            }
+        }
+    }
+
     fn current(&self, space: SpaceId) -> u32 {
         let wanted = self.wanted.get(&space).copied().unwrap_or(0);
         self.entries
@@ -821,12 +845,35 @@ impl Places {
         self.lock().asked.clone()
     }
 
+    /// The row of `user` in `space`: whose their own instance is.
+    pub fn bound_of(&self, space: SpaceId, user: UserId) -> Option<NodeId> {
+        self.lock()
+            .bound
+            .get(&(space, user))
+            .map(|(node, _)| node.clone())
+    }
+
+    /// How many claims the row of `user` in `space` has.
+    pub fn bound_count(&self, space: SpaceId, user: UserId) -> u32 {
+        self.lock()
+            .bound
+            .get(&(space, user))
+            .map_or(0, |(_, count)| *count)
+    }
+
+    /// Puts the row of `user` in `space` on `node`, as a start on
+    /// another node does.
+    pub fn bind(&self, space: SpaceId, user: UserId, node: &NodeId) {
+        self.lock().bound.insert((space, user), (node.clone(), 1));
+    }
+
     /// Removes the entries of `node`, as the cleaning of a member that
     /// was declared gone does.
     pub fn clean(&self, node: &NodeId) {
-        self.lock()
-            .entries
-            .retain(|(_, n, ..), _| n != node.as_str());
+        let mut inner = self.lock();
+        inner.entries.retain(|(_, n, ..), _| n != node.as_str());
+        // The rows of its users' own instances go with it.
+        inner.bound.retain(|_, (n, _)| n != node);
     }
 }
 
@@ -870,7 +917,7 @@ impl Placement for NodePlaces {
         wanted: i64,
         limits: PlaceLimits,
         reason: ClaimReason,
-        _user: Option<UserId>,
+        user: Option<UserId>,
     ) -> PortFuture<'a, Result<Claimed>> {
         Box::pin(async move {
             self.seen.lock().unwrap().push((self.starts)());
@@ -883,10 +930,23 @@ impl Placement for NodePlaces {
                 ));
             }
             let row = inner.wanted.get(&space).copied().unwrap_or(0);
+            // The user's row on another node is answered before there is
+            // any question of room.
+            let elsewhere = user.and_then(|user| {
+                inner
+                    .bound
+                    .get(&(space, user))
+                    .filter(|(other, _)| *other != self.id)
+                    .map(|(other, _)| other.clone())
+            });
             let answer = if inner.claims == Claims::Full {
                 Claimed::Full
-            } else if wanted != row {
+            } else if inner.claims == Claims::Stale || wanted != row {
+                // The test says that every claim is stale, or the number
+                // the claim was made for is not the row's.
                 Claimed::Stale { wanted: row }
+            } else if let Some(other) = elsewhere {
+                Claimed::UserElsewhere(other)
             } else {
                 inner.minimum.insert(space, limits.min);
                 let (current, all) = (inner.current(space), inner.all(space));
@@ -903,6 +963,15 @@ impl Placement for NodePlaces {
                         .entries
                         .entry((space, self.id.as_str().to_owned(), version, wanted))
                         .or_default() += 1;
+                    if let Some(user) = user {
+                        // The row is bound with the entry, and counted
+                        // per claim.
+                        let row = inner
+                            .bound
+                            .entry((space, user))
+                            .or_insert((self.id.clone(), 0));
+                        row.1 += 1;
+                    }
                     let now = inner.current(space);
                     let peak = inner.peak.entry(space).or_default();
                     *peak = (*peak).max(now);
@@ -915,6 +984,7 @@ impl Placement for NodePlaces {
                 node: self.id.clone(),
                 wanted,
                 reason,
+                user,
                 answer: answer.clone(),
             });
             Ok(answer)
@@ -926,7 +996,7 @@ impl Placement for NodePlaces {
         space: SpaceId,
         version: VersionId,
         wanted: i64,
-        _user: Option<UserId>,
+        user: Option<UserId>,
     ) -> PortFuture<'a, Result<()>> {
         Box::pin(async move {
             self.reached().await?;
@@ -938,9 +1008,13 @@ impl Placement for NodePlaces {
                     inner.entries.remove(&key);
                 }
             }
+            if let Some(user) = user {
+                inner.unbind_one(space, user, &self.id);
+            }
             inner.asked.push(Asked::GiveBack {
                 node: self.id.clone(),
                 wanted,
+                user,
             });
             Ok(())
         })
@@ -952,6 +1026,7 @@ impl Placement for NodePlaces {
         version: VersionId,
         wanted: i64,
         min: u32,
+        user: Option<UserId>,
     ) -> PortFuture<'a, Result<bool>> {
         Box::pin(async move {
             self.reached().await?;
@@ -972,6 +1047,9 @@ impl Placement for NodePlaces {
                 } else {
                     inner.entries.insert(key, have - 1);
                 }
+                if let Some(user) = user {
+                    inner.unbind_one(space, user, &self.id);
+                }
                 true
             };
             inner.asked.push(Asked::Shrink {
@@ -988,20 +1066,48 @@ impl Placement for NodePlaces {
         version: VersionId,
         from: i64,
         to: i64,
-    ) -> PortFuture<'a, Result<bool>> {
+        max: u32,
+    ) -> PortFuture<'a, Result<Restamped>> {
         Box::pin(async move {
             self.reached().await?;
             let mut inner = self.places.lock();
             let row = inner.wanted.get(&space).copied().unwrap_or(0);
             let answer = to == row;
+            let mut left = 0;
             if answer && from != to {
                 let node = self.id.as_str().to_owned();
-                if let Some(count) = inner.entries.remove(&(space, node.clone(), version, from)) {
-                    *inner.entries.entry((space, node, version, to)).or_default() += count;
+                // What fits under the maximum is moved, as the store
+                // does (C131(5)); the entries at the new number count.
+                let at_to: u32 = inner
+                    .entries
+                    .iter()
+                    .filter(|((s, _, _, w), _)| *s == space && *w == to)
+                    .map(|(_, count)| *count)
+                    .sum();
+                let key = (space, node.clone(), version, from);
+                let have = inner.entries.get(&key).copied().unwrap_or(0);
+                let moved = have.min(max.saturating_sub(at_to));
+                left = have - moved;
+                if moved > 0 {
+                    if left == 0 {
+                        inner.entries.remove(&key);
+                    } else {
+                        inner.entries.insert(key, left);
+                    }
+                    *inner.entries.entry((space, node, version, to)).or_default() += moved;
                 }
             }
-            inner.asked.push(Asked::Restamp { from, to, answer });
-            Ok(answer)
+            inner.asked.push(Asked::Restamp {
+                from,
+                to,
+                answer,
+                left,
+            });
+            Ok(if answer {
+                Restamped::Moved { left }
+            } else {
+                Restamped::Stale
+            })
         })
     }
 
@@ -1035,6 +1141,27 @@ impl Placement for NodePlaces {
                     .map(|r| r.count)
                     .sum::<u32>()
             };
+            // The rows of the node's users are lowered to what it runs.
+            let rows: Vec<_> = inner
+                .bound
+                .iter()
+                .filter(|(_, (n, _))| n == &self.id)
+                .map(|((space, user), (_, count))| (*space, *user, *count))
+                .collect();
+            for (space, user, count) in rows {
+                let run: u32 = running
+                    .iter()
+                    .filter(|r| r.space == space && r.user == Some(user))
+                    .map(|r| r.count)
+                    .sum();
+                if run == 0 {
+                    inner.bound.remove(&(space, user));
+                } else if count > run
+                    && let Some(row) = inner.bound.get_mut(&(space, user))
+                {
+                    row.1 = run;
+                }
+            }
             // What is held and does not run is subtracted.
             for key in own {
                 let run = runs(key.0, key.2, key.3);

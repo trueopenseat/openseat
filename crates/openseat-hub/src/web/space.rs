@@ -165,6 +165,32 @@ async fn details(app: &App, space: &model::Space) -> String {
         "<dt>Active version</dt><dd>{}</dd></dl>",
         escape(&active)
     ));
+    // Where the instances of the space run among the nodes of a cluster
+    // (stage 5, piece 5.2c2).
+    let nodes = crate::api::spaces::space_nodes(app, space.id, space.active_version_id).await;
+    if !nodes.is_empty() {
+        out.push_str("<section><h2>On the nodes</h2><ul>");
+        for node in &nodes {
+            let versions = if node.versions.is_empty() {
+                "no instance".to_owned()
+            } else {
+                node.versions
+                    .iter()
+                    .map(|v| format!("{} of version {}", v.instances, v.version_id))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let mut line = format!("{}: {}", escape(&node.node), escape(&versions));
+            if !node.unavailable.is_empty() {
+                line.push_str("; cannot start the active version here");
+            }
+            if !node.can_start {
+                line.push_str("; at its limit of instances");
+            }
+            out.push_str(&format!("<li>{line}</li>"));
+        }
+        out.push_str("</ul></section>");
+    }
     let deployments = app
         .store
         .list_deployments(space.id, None, DEPLOYMENTS_SHOWN)

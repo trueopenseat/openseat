@@ -534,7 +534,8 @@ fn schema_version(db: &TestDatabase) -> i64 {
 fn back_to_the_release_before(db: &TestDatabase) {
     as_administrator(
         db,
-        "DROP TABLE cache_claims;
+        "DELETE FROM schema_migrations WHERE number = 25;
+         DROP TABLE cache_claims;
          DROP TABLE old_trees;
          DROP TABLE environment_builds;
          DROP TABLE environment_claims;

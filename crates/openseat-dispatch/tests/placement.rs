@@ -15,6 +15,7 @@ use openseat_exec::fake::Behaviour;
 use openseat_types::error::{Error, ErrorCode};
 use openseat_types::id::{ContentSessionId, InstanceId, UserId};
 use openseat_types::ports::{ClaimReason, Claimed, PlaceLimits, Placement};
+use openseat_types::settings::Identity;
 use openseat_types::units;
 use std::time::Duration;
 use tokio::task::JoinHandle;
@@ -339,7 +340,8 @@ async fn a_stale_number_is_asked_again_and_a_new_number_restarts_nothing() {
             == Asked::Restamp {
                 from: 1,
                 to: 2,
-                answer: true
+                answer: true,
+                left: 0
             }),
         1
     );
@@ -967,4 +969,479 @@ async fn a_place_given_up_and_not_yet_given_back_is_counted_until_the_store_answ
     h.run(secs(2)).await;
     assert_eq!(places.of(&node.id, app.space), 0);
     assert_eq!(h.d.backs_owed(app.space), 0, "it counts after the answer");
+}
+
+/// A signed-in person with one browser.
+struct Person {
+    user: UserId,
+    name: &'static str,
+}
+
+impl Person {
+    fn new(name: &'static str) -> Self {
+        Self {
+            user: UserId::new(),
+            name,
+        }
+    }
+
+    fn known(&self, mut request: Request) -> Request {
+        request.user = Some(self.user);
+        request.user_name = Some(self.name.to_owned());
+        request.content_session = Some(ContentSessionId::new());
+        request
+    }
+
+    fn held(&self) -> Request {
+        self.known(Request::held())
+    }
+
+    fn page(&self) -> Request {
+        self.known(Request::page())
+    }
+}
+
+/// An application with one instance per user, whose instances take one
+/// request each, at most `max`.
+fn per_user(max: u32) -> App {
+    App::request().tune(|s| {
+        s.session.identity = Some(Identity::Start);
+        s.capacity.slots_per_instance = Some(1);
+        s.capacity.max_instances = Some(max);
+        s.capacity.idle_timeout = Some(units::Duration::from_secs(10));
+        s.capacity.wait_timeout = Some(units::Duration::from_secs(2));
+    })
+}
+
+/// A user's request that waits for its instance, in a task.
+fn asking_for(h: &Hub, app: &App, person: &Person) -> JoinHandle<Acquired> {
+    let (d, space, request) = (h.d.clone(), app.space, person.held());
+    tokio::spawn(async move { d.acquire(space, request).await })
+}
+
+/// The users the give-backs were made for, in order.
+fn given_back_for(places: &Places) -> Vec<Option<UserId>> {
+    places
+        .asked()
+        .into_iter()
+        .filter_map(|asked| match asked {
+            Asked::GiveBack { user, .. } => Some(user),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The users the claims were made for, in order.
+fn claimed_for(places: &Places) -> Vec<Option<UserId>> {
+    places
+        .asked()
+        .into_iter()
+        .filter_map(|asked| match asked {
+            Asked::Claim { user, .. } => Some(user),
+            _ => None,
+        })
+        .collect()
+}
+
+/// [5.2c2] The place of a user's own instance is claimed with that
+/// user: their row among the nodes is bound with it, and freed when the
+/// instance ends.
+#[tokio::test]
+async fn a_user_s_own_instance_binds_that_user_s_row_until_it_ends() {
+    let places = Places::default();
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    let app = per_user(4);
+    wanted(&h, &app, "h1").await;
+    let anna = Person::new("anna");
+    let waiting = asking_for(&h, &app, &anna);
+    h.run(secs(2)).await;
+    let Acquired::Granted(lease) = waiting.await.unwrap() else {
+        panic!("the user's instance was not started");
+    };
+    let instance = lease.instance_id().clone();
+    assert_eq!(places.bound_of(app.space, anna.user), Some(node.id.clone()));
+    assert_eq!(places.of(&node.id, app.space), 1);
+    assert_eq!(claimed_for(&places), vec![Some(anna.user)]);
+
+    // It ends: the place is given back with the user, and the row is free.
+    drop(lease);
+    h.d.stop_instance(app.space, &instance).unwrap();
+    h.run(secs(3)).await;
+    assert_eq!(places.of(&node.id, app.space), 0);
+    assert_eq!(given_back_for(&places), vec![Some(anna.user)]);
+    assert_eq!(places.bound_of(app.space, anna.user), None);
+
+    // The user may have an instance again.
+    let waiting = asking_for(&h, &app, &anna);
+    h.run(secs(2)).await;
+    assert!(matches!(waiting.await.unwrap(), Acquired::Granted(_)));
+    assert_eq!(places.bound_of(app.space, anna.user), Some(node.id.clone()));
+}
+
+/// [5.2c2] A user whose row names another node is told so with
+/// `node.session_elsewhere`; nobody else is held up, and the row of the
+/// other node is left alone.
+#[tokio::test]
+async fn a_user_whose_row_names_another_node_is_told_so_and_nobody_else_waits() {
+    let places = Places::default();
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    let app = per_user(4);
+    wanted(&h, &app, "h1").await;
+    let other = places.node(std::sync::Arc::new(|| 0));
+    let anna = Person::new("anna");
+    let ben = Person::new("ben");
+    places.bind(app.space, anna.user, &other.id);
+
+    let waiting = asking_for(&h, &app, &anna);
+    h.run(secs(2)).await;
+    let Acquired::AtCapacity(refusal) = waiting.await.unwrap() else {
+        panic!("the request was not refused");
+    };
+    assert_eq!(refusal.code, ErrorCode::NodeSessionElsewhere);
+    assert_eq!(h.starts(), 0, "the backend was asked");
+    assert_eq!(places.of(&node.id, app.space), 0);
+    assert_eq!(
+        places.bound_of(app.space, anna.user),
+        Some(other.id.clone())
+    );
+
+    // Nobody else is held up: Ben is served at once.
+    let waiting = asking_for(&h, &app, &ben);
+    h.run(secs(2)).await;
+    assert!(matches!(waiting.await.unwrap(), Acquired::Granted(_)));
+    assert_eq!(places.bound_of(app.space, ben.user), Some(node.id.clone()));
+
+    // A browser of Anna's on the starting page hears it at its next request.
+    assert!(matches!(
+        h.d.acquire(app.space, anna.page()).await,
+        Acquired::Wait(_)
+    ));
+    h.settle().await;
+    let Acquired::AtCapacity(refusal) = h.d.acquire(app.space, anna.page()).await else {
+        panic!("the page was not refused");
+    };
+    assert_eq!(refusal.code, ErrorCode::NodeSessionElsewhere);
+    assert_eq!(
+        places.bound_of(app.space, anna.user),
+        Some(other.id.clone())
+    );
+}
+
+/// [5.2c2] A node that rejoins and finds the user's row on another node
+/// stops its own instance of that user; the row of the other node is
+/// left alone.
+#[tokio::test]
+async fn a_rejoin_that_finds_the_row_on_another_node_stops_its_own_instance() {
+    let places = Places::default();
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    let app = per_user(4);
+    wanted(&h, &app, "h1").await;
+    let anna = Person::new("anna");
+    let waiting = asking_for(&h, &app, &anna);
+    h.run(secs(2)).await;
+    let Acquired::Granted(lease) = waiting.await.unwrap() else {
+        panic!("the user's instance was not started");
+    };
+    let instance = lease.instance_id().clone();
+    assert_eq!(places.bound_of(app.space, anna.user), Some(node.id.clone()));
+
+    // The node was declared gone and its places were cleaned; the user's
+    // instance was started on another node meanwhile.
+    places.clean(&node.id);
+    let other = places.node(std::sync::Arc::new(|| 0));
+    places.bind(app.space, anna.user, &other.id);
+    let compared = h.d.compare_places().await.unwrap();
+    h.settle().await;
+    assert_eq!(compared.stopped, vec![instance.clone()]);
+    let over = h.events.of("space.over_limit");
+    assert_eq!(over.len(), 1);
+    assert_eq!(over[0].detail["instances"][0], instance.as_str());
+    assert_eq!(
+        h.events.last_cause("instance.stopping").as_deref(),
+        Some("over_limit")
+    );
+    // The stopped instance had no place to give back, and the row of the
+    // other node is left as it is.
+    h.run(secs(3)).await;
+    assert_eq!(h.live(app.space), Vec::new());
+    assert_eq!(places.of(&node.id, app.space), 0);
+    assert_eq!(given_back_for(&places), Vec::new());
+    assert_eq!(
+        places.bound_of(app.space, anna.user),
+        Some(other.id.clone())
+    );
+    drop(lease);
+}
+
+/// [5.2c2, C131(6)] An instance stopped for the limit, whose place the
+/// store took off, leaves no row of its user on the node: the next
+/// comparison puts the row's count right, and the user may start again on
+/// any node.
+#[tokio::test]
+async fn an_instance_stopped_for_the_limit_leaves_no_row_of_its_user() {
+    let places = Places::default();
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    let app = per_user(4);
+    wanted(&h, &app, "h1").await;
+    let anna = Person::new("anna");
+    let waiting = asking_for(&h, &app, &anna);
+    h.run(secs(2)).await;
+    let Acquired::Granted(lease) = waiting.await.unwrap() else {
+        panic!("the user's instance was not started");
+    };
+    let instance = lease.instance_id().clone();
+
+    // The store has no place for the instance any more, and no room for a
+    // new claim; the row of the user is still the node's.
+    places.clean(&node.id);
+    places.bind(app.space, anna.user, &node.id);
+    places.claims(Claims::Full);
+    let compared = h.d.compare_places().await.unwrap();
+    h.settle().await;
+    assert_eq!(compared.stopped, vec![instance.clone()]);
+    h.run(secs(3)).await;
+    assert_eq!(h.live(app.space), Vec::new());
+    assert_eq!(places.of(&node.id, app.space), 0);
+    assert_eq!(given_back_for(&places), Vec::new());
+    // The comparison after it lowers the row's count to what runs.
+    places.claims(Claims::ByTheRules);
+    h.d.compare_places().await.unwrap();
+    assert_eq!(places.bound_of(app.space, anna.user), None);
+    drop(lease);
+}
+
+/// [C143, L4] A comparison that waits for the place lock while a
+/// scale-down question is answered asks for no second place for the
+/// instance whose reclaim is queued.
+#[tokio::test]
+async fn a_comparison_while_a_reclaim_is_queued_asks_for_no_second_place() {
+    let places = Places::default();
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    let app = service(4).tune(|s| {
+        s.capacity.min_instances = Some(1);
+        s.capacity.idle_timeout = Some(units::Duration::from_secs(10));
+    });
+    let instance = deployed(&h, &app, "h1").await;
+    // Another node has an instance of the space, so the answer will be
+    // yes: this one may go.
+    let other = places.node(std::sync::Arc::new(|| 0));
+    assert_eq!(
+        other
+            .claim(
+                app.space,
+                app.version,
+                0,
+                limits(4, 1),
+                ClaimReason::Demand,
+                None
+            )
+            .await
+            .unwrap(),
+        Claimed::Yes
+    );
+    h.run(secs(9)).await;
+    // The question that comes at ten seconds is held. While it is open
+    // nothing settles, so time is moved by hand.
+    places.answer(Answers::Held);
+    let spin = || async {
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+    };
+    for _ in 0..2 {
+        h.clock.advance(secs(1));
+        h.d.poke_all();
+        spin().await;
+    }
+    assert!(!h.d.is_quiet(), "the question was not asked");
+    let waiting = asking(&h, &app);
+    spin().await;
+    let Acquired::Granted(lease) = waiting.await.unwrap() else {
+        panic!("the visitor was not granted");
+    };
+    std::mem::forget(lease);
+    // The claims made so far: the other node's one. This node may add
+    // one only: the reclaim.
+    let before = claims(&places).len();
+    // The comparison waits for the place lock; then the question is
+    // answered yes, and the reclaim is queued behind the comparison.
+    let d = h.d.clone();
+    let compared = tokio::spawn(async move { d.compare_places().await });
+    spin().await;
+    places.release();
+    spin().await;
+    h.clock.advance(secs(1));
+    h.d.poke_all();
+    let report = compared.await.unwrap().unwrap();
+    h.settle().await;
+    assert_eq!((report.claimed, report.stopped), (Vec::new(), Vec::new()));
+    // One claim was made for the instance: the reclaim.
+    let made = claims(&places);
+    assert_eq!(made.len(), before + 1, "{made:?}");
+    assert_eq!(made.last(), Some(&(ClaimReason::Demand, Claimed::Yes)));
+    assert_eq!(places.of(&node.id, app.space), 1);
+    assert_eq!(
+        h.in_state(app.space, InstanceState::Ready),
+        vec![instance],
+        "the instance was not drained under its visitor"
+    );
+}
+
+/// [C143, L5] A reclaim refused as stale is no refusal for want of room:
+/// the instance keeps running without a place, and the next comparison
+/// asks for one again.
+#[tokio::test]
+async fn a_reclaim_refused_as_stale_leaves_the_instance_running() {
+    let (places, h, node, app, instance) = kept_by_a_visitor_then(Claims::Stale).await;
+    h.settle().await;
+    assert_eq!(
+        h.in_state(app.space, InstanceState::Ready),
+        vec![instance.clone()]
+    );
+    assert_eq!(places.of(&node.id, app.space), 0);
+    assert_eq!(h.events.count("space.over_limit"), 0);
+    assert_eq!(h.events.count("instance.stopping"), 0);
+    places.claims(Claims::ByTheRules);
+    let compared = h.d.compare_places().await.unwrap();
+    assert_eq!(compared.claimed, vec![instance]);
+    assert_eq!(places.of(&node.id, app.space), 1);
+}
+
+/// [C144(1)] A change under way for the stored number is not stale: the
+/// space is numbered by what it works to, the Hub's poll does not ask for
+/// the change again, and a claim of the spec in use that is refused for
+/// the number the change is for does not call for it either. A candidate
+/// that needs longer than a poll takes over, and the command that made
+/// the change is answered done, not replaced.
+#[tokio::test]
+async fn a_change_under_way_for_the_stored_number_is_left_alone() {
+    let places = Places::default();
+    let h = Hub::new();
+    let app = service(4);
+    let node = h.join(&places, Some((&app, "h2")));
+    let first = deployed(&h, &app, "h1").await;
+    assert_eq!(h.d.numbered_spaces(), vec![(app.space, 0)]);
+    // The space's spec changes, and its number with it. The candidate
+    // needs several probes.
+    assert_eq!(places.raise(app.space), 1);
+    h.fake.push_behaviour(Behaviour::ReadyAfterProbes(8));
+    let mut spec = app.spec("h2");
+    spec.wanted = 1;
+    let change = h.d.set_spec(app.space, spec, Gate::ReadyFirst);
+    h.run(secs(3)).await;
+    assert_eq!(h.in_state(app.space, InstanceState::Starting).len(), 1);
+    // What the poll asks: the number is the one the change is for.
+    assert_eq!(h.d.numbered_spaces(), vec![(app.space, 1)]);
+    assert_eq!(h.d.below_minimum(app.space, 1, 1), Noted::Waits);
+    assert_eq!(h.d.below_minimum(app.space, 2, 1), Noted::Stale);
+    // Demand for a second instance of the spec in use is refused as stale
+    // by the store, which has the new number; that does not build the spec
+    // again.
+    let busy = h.lease(app.space, Request::held()).await;
+    let waiting = asking(&h, &app);
+    h.run(secs(3)).await;
+    assert!(
+        claims(&places)
+            .iter()
+            .any(|(reason, answer)| *reason == ClaimReason::Demand
+                && *answer == Claimed::Stale { wanted: 1 }),
+        "{:?}",
+        claims(&places)
+    );
+    assert_eq!(
+        h.in_state(app.space, InstanceState::Starting).len(),
+        1,
+        "the change was replaced"
+    );
+    drop(busy);
+    h.run(secs(10)).await;
+    change.wait().await.expect("the change took over");
+    assert_eq!(h.d.numbered_spaces(), vec![(app.space, 1)]);
+    let ready = h.in_state(app.space, InstanceState::Ready);
+    assert!(!ready.is_empty() && !ready.contains(&first), "{ready:?}");
+    assert_eq!(places.current(app.space), places.of(&node.id, app.space));
+    drop(waiting);
+}
+
+/// [C131(5), C144(3)] A place stamped anew stays under the maximum: of
+/// the places a node has at the old number, no more than fit are moved,
+/// counting what the other nodes have at the new one; the instances that
+/// did not fit are stopped, the busy ones kept.
+#[tokio::test]
+async fn a_place_stamped_anew_stays_under_the_maximum() {
+    let places = Places::default();
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    let app = service(2);
+    wanted(&h, &app, "h1").await;
+    let first = asking(&h, &app);
+    h.run(secs(1)).await;
+    let Acquired::Granted(busy) = first.await.unwrap() else {
+        panic!("the first instance was not started");
+    };
+    let second = asking(&h, &app);
+    h.run(secs(1)).await;
+    let Acquired::Granted(idle) = second.await.unwrap() else {
+        panic!("the second instance was not started");
+    };
+    let (kept, left) = (busy.instance_id().clone(), idle.instance_id().clone());
+    drop(idle);
+    assert_eq!(places.of(&node.id, app.space), 2);
+
+    // A change that restarts nothing: the number moves on, and another
+    // node has an instance at the new one before this node stamps its own.
+    assert_eq!(places.raise(app.space), 1);
+    let other = places.node(std::sync::Arc::new(|| 0));
+    assert_eq!(
+        other
+            .claim(
+                app.space,
+                app.version,
+                1,
+                limits(2, 0),
+                ClaimReason::Demand,
+                None
+            )
+            .await
+            .unwrap(),
+        Claimed::Yes
+    );
+    let mut spec = app.spec("h1");
+    spec.wanted = 1;
+    h.d.set_spec(app.space, spec, Gate::ReadyFirst)
+        .wait()
+        .await
+        .unwrap();
+    h.run(secs(4)).await;
+    assert_eq!(
+        count(&places, |asked| *asked
+            == Asked::Restamp {
+                from: 0,
+                to: 1,
+                answer: true,
+                left: 1
+            }),
+        1
+    );
+    assert_eq!(
+        places.current(app.space),
+        2,
+        "no more than the maximum at the new number"
+    );
+    assert_eq!(places.all(app.space), 2);
+    assert_eq!(places.of(&node.id, app.space), 1);
+    let over = h.events.of("space.over_limit");
+    assert_eq!(over.len(), 1);
+    assert_eq!(over[0].detail["instances"][0], left.as_str());
+    assert_eq!(
+        h.in_state(app.space, InstanceState::Ready),
+        vec![kept],
+        "the busy instance was kept"
+    );
+    drop(busy);
 }
