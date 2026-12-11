@@ -406,8 +406,9 @@ or reads another keys directory, and it is refused. `rotate-keys` runs
 only while every member is ended, and the keys directory is shared, so
 no node should be ahead of the others.
 
-Not compared yet: `cluster.balancer_cookie`, which comes with the
-setting itself.
+`cluster.balancer_cookie` is compared too, and must be equal on every node:
+a node that names another cookie than the others would send a browser to a
+node the balancer does not read it for.
 
 ## The data directory of a member
 
@@ -805,16 +806,86 @@ stopped or cut off from the database.
 *   Whether a node's backends can arm a deadline is one of the items in
     which nodes are compared (see [Nodes must be alike](#nodes-must-be-alike)).
 
+## A space on one node
+
+A space whose data cannot be shared by two nodes (a SQLite file of its own,
+a counter in memory, a lock file) is kept on one node with
+`capacity.nodes = "one"` (see [project-file.md](./project-file.md#capacity)).
+The default is `"any"`, and with one node the setting does nothing.
+
+*   **The holder.** The first node that takes an instance or a run of the
+    space writes its name into the space's row in the database as the
+    holder. Every instance and run of the space is on the holder. Another
+    node that is asked for one answers `node.space_elsewhere` (the holder's
+    name is in the event `space.held_elsewhere`), and stops what it still
+    runs of the space.
+*   **Changing a space to `"one"`.** Where the space has instances on
+    several nodes, the holder becomes the node with the most instances, the
+    lowest node id when they are equal. The instances of the others end
+    within the poll of the nodes (a few seconds, two minutes at most) and are
+    not started again. A change back to `"any"` frees the holder.
+*   **A succession.** When a member is replaced by a start of the same name,
+    the spaces it held pass to the successor.
+*   **A deployment** is made by the node that receives it, and its run (the
+    render of a project, a build) goes to the holder of the space: the
+    holder runs it, and the node that took the command waits for it.
+*   **A browser that reaches another node.** With `content.mode =
+    "subdomain"` and a request for a page (a `GET` that accepts HTML), the
+    node does not answer `503`. It sends the browser to the same address
+    with a cookie that names the holder, and a balancer that keeps a
+    browser on a node by that cookie sends the second request to the
+    holder. The cookie is named by `cluster.balancer_cookie`; it has no
+    domain, the path `/`, and is `Secure`, `HttpOnly` and `SameSite=Lax`
+    (without `Secure` only where `server.allow_insecure_cookies` is on).
+    The address is the one the node routed the request by, never a
+    forwarded header. Without the key, or in the `host` and `same-origin`
+    modes, or for a request that is not a page, the answer is `503` with
+    `node.space_elsewhere` and the holder's name in the header
+    `X-Openseat-Held-By`.
+*   **A balancer that does not read the cookie.** The redirect sets a second
+    cookie, `openseat_elsewhere`, for ten seconds on the Hub's own host. A
+    browser that arrives again with it gets `503`, not another redirect, so
+    that the redirects do not loop.
+*   **The application's own cookie of that name.** A `Set-Cookie` of the
+    application that names the balancer cookie is removed from its
+    response in both content modes: an application cannot move its
+    viewers between nodes.
+
+`openseat-hub check` warns of such a space when content is addressed by
+path (`host` or `same-origin`) and more than one node is a member.
+
+**What is not proven.** The redirect is tested with a stand-in balancer
+that reads the cookie. A real HAProxy or nginx is first proven in piece
+5.2e2; until then a balancer set up for it should be tried before a space
+depends on it.
+
+### The confirmation of a second node
+
+A space that keeps data a second node cannot share, and sets no `capacity.nodes`, would run on two
+nodes at once when a second node joins. The second member therefore stays
+`joining`, with the cause `node.unconfirmed`, until an administrator
+confirms once for the installation:
+
+    openseat admin nodes confirm          # lists the spaces with data that set no value
+    openseat admin nodes confirm --yes    # confirms
+
+`openseat admin nodes` shows the state. The confirmation is recorded in
+the database (`GET` and `POST /api/v1/admin/nodes/confirmation`) and is
+asked once; a third node is not asked. Set `capacity.nodes` on the spaces it
+names first, or confirm knowing that they will run on every node.
+
 ## `[cluster]`
 
-Three keys set how nodes watch each other. They are used only with
+Four keys set how nodes watch each other. They are used only with
 PostgreSQL, and every node of one database must have the same values.
 See [`[cluster]`](./configuration.md#cluster). `node_timeout` is the
 age of a heartbeat at which the janitor, or a start of the same name on
 another boot, declares a silent member gone. `run_grace` sets how long a
 command that needs the database alone waits after the last heartbeat of
 a member that went silent, and how long the janitor waits before it
-records that member's runs as `lost`.
+records that member's runs as `lost`. `balancer_cookie` (optional) names
+the cookie the balancer in front of the nodes keeps a browser on a node by;
+see [A space on one node](#a-space-on-one-node).
 
 ## What must not be done
 

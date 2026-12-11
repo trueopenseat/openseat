@@ -30,6 +30,35 @@ See the status and the known limitations in the [README](./README.md).
   helper's peer check is unchanged. The pages that tell operators to run
   `check` say so.
 
+### Piece 5.2c3 of stage 5: a space on one node
+
+- New setting `capacity.nodes` (`"any"` or `"one"`, also under `defaults`).
+  A space on `"one"` has a holder among the members, written by its first
+  claim or run and named from the most instances when the setting changes;
+  every instance and run of it is on the holder. Another node answers
+  `node.space_elsewhere`, stops what it still runs of the space, and sends a
+  browser (`subdomain` mode, a page `GET`) to the holder with the cookie
+  `cluster.balancer_cookie` (no domain, `Secure`, `HttpOnly`,
+  `SameSite=Lax`, address taken from the routed host); a second arrival
+  with the short loop cookie `openseat_elsewhere` gets `503`. Every other
+  case is `503` with the holder in `X-Openseat-Held-By`. The proxy removes
+  an application's `Set-Cookie` of the balancer cookie in both content modes.
+- New key `cluster.balancer_cookie`, compared between nodes. A deployment's
+  run goes to the holder. `check` warns of such a space in a path mode with
+  several members.
+- The second member of an installation stays `joining` with
+  `node.unconfirmed` until `openseat admin nodes confirm --yes` (API
+  `GET`/`POST /api/v1/admin/nodes/confirmation`). Migration `confirm`.
+- A node that has no spec of a space the database says is active asks for
+  it and makes a request wait.
+- The Lows of C155 and C144 that were left: a shrinking give-back count at
+  the old number, a user's instance without a place keeps its row in the
+  comparison, versions of a deleted space leave the list of those a node
+  cannot start, an integration attached while it is deleted, the kinds
+  table, `spare_slots` counts a starting instance, the published value is
+  read part by part, and the instance count of `admin nodes` needs a fresh
+  heartbeat.
+
 ### Dashboard D2b: the sessions page (order 034, DB-32)
 
 - `/auth/account/sessions` lists the user's own browser sessions: when each

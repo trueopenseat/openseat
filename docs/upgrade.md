@@ -690,6 +690,23 @@ none. If its node is lost, the run is recorded `lost` with
 `may_still_run` and is never started again by itself. Runs started after
 the upgrade have the deadline.
 
+### A space on one node (stage 5, piece 5.2c3)
+
+One migration (`confirm`: a column of the installation's row that records
+the confirmation of a second node). The setting `capacity.nodes` (`"any"`
+by default, also under `defaults`) and the key `cluster.balancer_cookie` are
+new. With one node nothing changes. Before a second node joins an
+installation, the second member waits as `joining` with `node.unconfirmed`
+until `openseat admin nodes confirm --yes` is run; set `capacity.nodes =
+"one"` first on every space whose data cannot be shared between nodes. A
+node that is stopped and one that is older than this release must not run
+beside a node of it: nodes are compared and a different release is refused
+as before. A node that does not hold a space sends a browser to the holder
+with a cookie named by `cluster.balancer_cookie` in the `subdomain` mode;
+that this works behind a real balancer is not proven until piece 5.2e2.
+The application's own `Set-Cookie` of that name is removed from its
+responses.
+
 ### Provider setting `fresh_sign_in` (dashboard D2a)
 
 No migration. One rule for which provider may be asked to sign a person in
