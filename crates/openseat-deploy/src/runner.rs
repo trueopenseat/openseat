@@ -508,7 +508,11 @@ fn will_retry(run: &Run, ending: &Ending, retries: Option<u32>) -> bool {
         // A deployment's render fails the deployment; a refresh leaves the
         // variant's earlier output until the next firing or activation
         // (C34).
-        RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Refresh => false,
+        // `Unknown` is never stored; if it were met, nothing is repeated
+        // on a guess.
+        RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Refresh | RunTrigger::Unknown => {
+            false
+        }
     };
     let retried = match run.reason {
         Some(ErrorCode::RunFailed | ErrorCode::RunLost) => true,
@@ -4619,14 +4623,16 @@ impl<S: Store + 'static> Deployer<S> {
     ) -> bool {
         let mut published = false;
         if let Some(output) = &output
-            && matches!(
-                run.trigger,
+            && match run.trigger {
                 RunTrigger::Api
-                    | RunTrigger::Retry
-                    | RunTrigger::SelfAccess
-                    | RunTrigger::Schedule
-                    | RunTrigger::Refresh
-            )
+                | RunTrigger::Retry
+                | RunTrigger::SelfAccess
+                | RunTrigger::Schedule
+                | RunTrigger::Refresh => true,
+                // A deployment's render is published by the deployment;
+                // `Unknown` is never stored.
+                RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Unknown => false,
+            }
         {
             // The store does not publish the output of a run whose row says
             // cancelled; `record_end_of` then ends it cancelled.

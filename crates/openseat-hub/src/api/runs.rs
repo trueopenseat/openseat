@@ -264,7 +264,9 @@ pub async fn cancel(
     // to make the deployment fail, which takes the scope a deployment
     // takes. A token that may only start and cancel runs may not.
     let (run, space) = find_for(&app, &caller, &id, |run| match run.trigger {
-        RunTrigger::Deploy | RunTrigger::Rollback => Needed::Deploy,
+        // `Unknown` is never stored; were one met, it takes the strongest
+        // scope rather than the weakest.
+        RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Unknown => Needed::Deploy,
         RunTrigger::Api
         | RunTrigger::Retry
         | RunTrigger::SelfAccess

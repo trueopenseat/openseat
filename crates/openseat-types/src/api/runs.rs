@@ -144,9 +144,15 @@ pub enum RunTrigger {
     /// The render of a variant that a version's activation queues (stage
     /// 3d, C18). Never tried again (C34).
     Refresh,
+    /// A value this program does not know, from a newer Hub: a client
+    /// reads it instead of failing. The Hub never stores or sends it, and
+    /// [`RunTrigger::parse`] never returns it.
+    #[serde(other)]
+    Unknown,
 }
 
 impl RunTrigger {
+    /// Every trigger the Hub writes.
     pub const ALL: [RunTrigger; 7] = [
         RunTrigger::Api,
         RunTrigger::Deploy,
@@ -166,6 +172,7 @@ impl RunTrigger {
             RunTrigger::SelfAccess => "self",
             RunTrigger::Schedule => "schedule",
             RunTrigger::Refresh => "refresh",
+            RunTrigger::Unknown => "unknown",
         }
     }
 
@@ -392,6 +399,33 @@ mod tests {
         // Other keys of the body are not what this looks at.
         let nested = br#"{"params": {"a": {"b": 1, "b": 2}}}"#;
         assert_eq!(param_named_twice(nested), None);
+    }
+
+    #[test]
+    fn a_trigger_of_a_newer_hub_is_read_and_never_parsed() {
+        let trigger: RunTrigger = serde_json::from_value(json!("webhook")).unwrap();
+        assert_eq!(trigger, RunTrigger::Unknown);
+        assert_eq!(trigger.as_str(), "unknown");
+        assert_eq!(serde_json::to_value(trigger).unwrap(), json!("unknown"));
+        // What the store reads back from a row is refused, not mapped.
+        assert_eq!(RunTrigger::parse("webhook"), None);
+        assert_eq!(RunTrigger::parse("unknown"), None);
+        assert!(!RunTrigger::ALL.contains(&RunTrigger::Unknown));
+        for known in RunTrigger::ALL {
+            assert_eq!(RunTrigger::parse(known.as_str()), Some(known));
+        }
+        // A whole run of a newer Hub is read.
+        let id = RunId::new();
+        let run: Run = serde_json::from_value(json!({
+            "id": id.to_string(), "space": "intake", "version": 1,
+            "trigger": "webhook", "retry_of": null, "attempt": 1,
+            "requested_by": null, "state": "queued", "exit_code": null,
+            "reason": null, "output_id": null,
+            "created_at": "1970-01-01T00:00:00.000Z",
+            "started_at": null, "finished_at": null
+        }))
+        .unwrap();
+        assert_eq!(run.trigger, RunTrigger::Unknown);
     }
 
     #[test]

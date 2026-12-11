@@ -8,6 +8,18 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### Webhooks W0b: a run of a newer trigger is read as `unknown`
+
+- New `RunTrigger::Unknown` (`#[serde(other)]`): a client of this release reads
+  a run whose trigger it does not know, from a newer Hub, instead of failing to
+  read the whole list. `openseat runs` shows it as `unknown`. The Hub never
+  stores or sends it, it is not among `RunTrigger::ALL`, and the store still
+  refuses a stored word it does not know. Every place that decides by the
+  trigger names it (a run of an unknown trigger is not retried, published or
+  mailed, and needs the `deploy` scope to cancel). It ships one release before
+  the `webhook` trigger, so that a CLI of this release or later can list a
+  space's runs once one has come through a hook; an older CLI cannot.
+
 ### Dashboard D4b: integrations, backends, the event log and the server's parts
 
 - The dashboard's **Administration** gains **Integrations**, **Backends**,
