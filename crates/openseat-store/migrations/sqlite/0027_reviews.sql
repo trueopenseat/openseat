@@ -1,7 +1,7 @@
--- Migration 26: reviews (D3a3; design `dashboard.md`, §5).
+-- Migration 27: reviews (D3a3; design `dashboard.md`, §5).
 --
 -- It follows migration 26 of the dashboard's token (D3a2), which follows
--- migration 24 of the claims (5.2b2). The Postgres twin of this file has the
+-- migration 25 (5.2c2). The Postgres twin of this file has the
 -- same number and is its translation (the test
 -- `migration_27_is_sqlite_s_translated`).
 --

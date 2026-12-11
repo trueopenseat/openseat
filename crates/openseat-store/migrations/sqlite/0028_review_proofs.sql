@@ -1,4 +1,4 @@
--- Migration 27: the proof of a strong review (D3a4; design `dashboard.md`, §5,
+-- Migration 28: the proof of a strong review (D3a4; design `dashboard.md`, §5,
 -- DB-5, DB-24, DB-26).
 --
 -- It follows migration 27 of the reviews (D3a3). The Postgres twin of this

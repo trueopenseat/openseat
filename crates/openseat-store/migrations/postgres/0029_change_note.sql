@@ -1,4 +1,4 @@
--- Migration 28: what a change says besides its error (DB-31 (4)).
+-- Migration 29: what a change says besides its error (DB-31 (4)).
 --
 -- The twin of `migrations/sqlite/0029_change_note.sql`; the test
 -- `migration_29_is_sqlite_s_translated` compares the two files.

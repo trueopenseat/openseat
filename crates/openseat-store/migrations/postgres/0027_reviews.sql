@@ -1,4 +1,4 @@
--- Migration 26: reviews (D3a3; design `dashboard.md`, §5).
+-- Migration 27: reviews (D3a3; design `dashboard.md`, §5).
 --
 -- It follows migration 26 of the dashboard's token (D3a2). The twin of the
 -- SQLite file of the same number, translated (the test
