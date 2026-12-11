@@ -2557,7 +2557,11 @@ fn a_notification_is_cleared_by_a_review_of_the_first_strength_in_words() {
         !page.contains("pathsecret") && !page.contains("oshn_") && !page.contains("https://127"),
         "{page}"
     );
-    assert_eq!(w.api_of("GET", "/api/v1/spaces/nightly/notify", None).status, 200);
+    assert_eq!(
+        w.api_of("GET", "/api/v1/spaces/nightly/notify", None)
+            .status,
+        200
+    );
     assert_eq!(w.events_of_nightly("notify.cleared"), 0);
     assert_eq!(agree(&w.hub, &w.alice.cookie, &id).status, 303);
     let after = w.api_of("GET", "/api/v1/spaces/nightly/notify", None);
@@ -2637,7 +2641,11 @@ fn an_administrator_without_a_fresh_sign_in_cannot_prepare_the_clearing_of_anoth
     let reply = call(&w.hub, "POST", "/api/v1/reviews", &stale, Some(&body));
     assert_eq!(reply.status, 403, "{}", reply.text());
     assert_eq!(code_of(&reply), "auth.fresh_signin_required");
-    assert_eq!(w.api_of("GET", "/api/v1/spaces/nightly/notify", None).status, 200);
+    assert_eq!(
+        w.api_of("GET", "/api/v1/spaces/nightly/notify", None)
+            .status,
+        200
+    );
     // With a fresh sign-in they may, as on any space.
     let fresh = token_of(&w.hub, &w.hub.admin_person().cookie);
     let reply = call(&w.hub, "POST", "/api/v1/reviews", &fresh, Some(&body));

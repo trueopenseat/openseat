@@ -4085,7 +4085,10 @@ mod tests {
                 "t_hooks::NOTIFY_TEST",
                 none("a test delivery is asked for with `openseat notify`"),
             ),
-            ("t_hooks::NOTIFY_DELETE", Words::Of(Confirm, &["notify_clear"])),
+            (
+                "t_hooks::NOTIFY_DELETE",
+                Words::Of(Confirm, &["notify_clear"]),
+            ),
         ]
     }
 

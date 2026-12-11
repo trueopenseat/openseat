@@ -778,7 +778,11 @@ fn the_dashboard_shows_a_notification_by_its_host_and_the_owner_clears_it_by_a_r
             ("Content-Type", "application/json"),
             ("If-Match", "0"),
         ],
-        Some(json!({ "url": NOTIFY_URL, "on": "always" }).to_string().as_bytes()),
+        Some(
+            json!({ "url": NOTIFY_URL, "on": "always" })
+                .to_string()
+                .as_bytes(),
+        ),
     );
     assert_eq!(set.status, 200, "{}", set.text());
     let secret = set.json()["secret"].as_str().unwrap().to_owned();
@@ -810,10 +814,7 @@ fn the_dashboard_shows_a_notification_by_its_host_and_the_owner_clears_it_by_a_r
         !names("viewer_tabs").contains(&"Notifications".to_owned()),
         "{seen}"
     );
-    assert!(
-        !text("viewer_address_text").contains("Posts to"),
-        "{seen}"
-    );
+    assert!(!text("viewer_address_text").contains("Posts to"), "{seen}");
     // A collaborator reads the host and the state, has no button, and is told
     // who clears it.
     assert!(
@@ -845,7 +846,13 @@ fn the_dashboard_shows_a_notification_by_its_host_and_the_owner_clears_it_by_a_r
         "{seen}"
     );
     // Neither the address, nor its path, nor the secret is on any page.
-    for key in ["owner_text", "collaborator_text", "owner_html", "clear_review", "after_clear"] {
+    for key in [
+        "owner_text",
+        "collaborator_text",
+        "owner_html",
+        "clear_review",
+        "after_clear",
+    ] {
         let page = text(key);
         assert!(
             !page.contains("pathsecret") && !page.contains(&secret) && !page.contains("oshn_"),
