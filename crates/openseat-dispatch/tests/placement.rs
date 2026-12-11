@@ -744,7 +744,7 @@ async fn a_minimum_met_and_lost_again_is_spread_anew() {
         claims(&places)
             .into_iter()
             .filter(|(reason, _)| *reason == ClaimReason::Minimum)
-            .last()
+            .next_back()
             .map(|(_, answer)| answer),
         Some(Claimed::Full)
     );
