@@ -792,7 +792,7 @@ async fn source_set_stored(
     space: &openseat_store::model::Space,
     asked: SetSource,
 ) -> Result<Stored, super::ApiError> {
-    let integration = super::sources::check_set(app, caller, space, &asked).await?;
+    let integration = super::sources::check_set(app, caller, space, &asked, None).await?;
     let was = source_facts(app, space).await?;
     let now = SourceFacts {
         integration: integration.name.clone(),
@@ -1265,6 +1265,31 @@ pub async fn create(
              other change is made on the revision the review noted, which a schedule moves",
         )
         .into());
+    }
+    // An integration attached as the owner's and a followed source cannot
+    // be: the attachment is made before the source change in a review, so a
+    // review that holds both would make the first and be refused at the
+    // second, or the first would be refused by a source that follows. Refused
+    // here, before anything is shown.
+    let owner_attach = integrations.iter().any(|c| {
+        matches!(
+            c,
+            Stored::IntegrationAttach {
+                attached_as: AttachedAs::Owner,
+                ..
+            }
+        )
+    });
+    if owner_attach && let Some(change) = &source {
+        let following_now = match change {
+            Stored::SourceSet { follow, .. } if *follow => true,
+            Stored::SourceSet { was, .. } => was.as_ref().is_some_and(|w| w.follow),
+            Stored::SourceClear { was } | Stored::SourceUnfollow { was } => was.follow,
+            _ => false,
+        };
+        if following_now {
+            return Err(super::sources::follow_owner_integration(&space.name));
+        }
     }
     let mut stored = Vec::new();
     if !updates.is_empty() {
@@ -2166,21 +2191,36 @@ pub async fn perform(
                 git_ref,
                 path,
                 follow,
+                noted,
                 ..
-            } => super::sources::put(
-                State(app.clone()),
-                caller(),
-                Path(row.space_name.clone()),
-                Json(SetSource {
-                    integration,
-                    repository,
-                    git_ref,
-                    path,
-                    follow,
-                }),
-            )
-            .await
-            .map_err(error_of),
+            } => {
+                let name = integration.clone();
+                super::sources::put_noting(
+                    app.clone(),
+                    caller(),
+                    row.space_name.clone(),
+                    SetSource {
+                        integration,
+                        repository,
+                        git_ref,
+                        path,
+                        follow,
+                    },
+                    noted.as_ref().map(|n| n.id.as_str()),
+                )
+                .await
+                .map_err(|error| {
+                    let error = error_of(error);
+                    if error.code == ErrorCode::ReviewObjectChanged {
+                        changed(&format!(
+                            "The integration the name {} stood for",
+                            visible(&name)
+                        ))
+                    } else {
+                        error
+                    }
+                })
+            }
             Stored::SourceClear { .. } => {
                 super::sources::delete(State(app.clone()), caller(), Path(row.space_name.clone()))
                     .await
@@ -2644,8 +2684,7 @@ mod tests {
              (to nobody now). A run that fails, times out or is lost is mailed to owner, \
              a@example.com\\u{202e} (to owner now)."
         );
-        // The strongest change sets the strength: a source set is strong, the
-        // rest of its kind are not.
+        // Odd characters in a source are written out.
         let mut hostile = source_facts_of();
         hostile.repository = "a/b\u{202e}".into();
         assert!(!words(&[Stored::SourceClear { was: hostile }])[0].contains('\u{202e}'));

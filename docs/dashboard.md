@@ -74,7 +74,7 @@ them. **Add an address** (an alias, or a custom domain), **Take off** and
 **Make primary** are each a strong review ([reviews.md](reviews.md)): the Hub's
 page says what changes, and asks for your password (or a sign-in again at your
 provider) and the name of the space typed before its button works. The address
-list is a read the dashboard's token may make with the scope `read`.
+list is a read the dashboard's token makes with the scope `read` (DB-35).
 
 ### Source
 

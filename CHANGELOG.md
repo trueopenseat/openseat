@@ -29,9 +29,16 @@ See the status and the known limitations in the [README](./README.md).
   and are not stored in the space's settings, so they may go beside any other
   change. The table of refused routes now has words for `PUT`/`DELETE` of the
   source, `DELETE` of its following and `PUT` of the mail settings.
-- `GET /spaces/{name}/addresses` needs the scope `read` (it was `deploy`), so
-  that the dashboard's token, which answers every read the role allows, can
-  show them. The owner role is still needed.
+- `GET /spaces/{name}/addresses` and `GET /spaces/{name}/access` need the scope
+  `read` (they were `deploy`), by DB-35: every read the dashboard's token's table
+  lists asks the read scope, which is all the token has for a read. The owner
+  role is still needed. A test asks every read of the table with a token of the
+  read scope.
+- A review that holds an integration attached as the owner's and a source that
+  is followed (or is followed now) is refused when it is prepared
+  (`source.follow_owner_integration`): the attachment is made first, and the
+  source change would be refused after it. A source is set through the route's
+  handler with the integration's id the review noted.
 - Tests: the table, strengths and words (unit); two review programs; a third
   browser test (`e2e_dashboard_browser`).
 

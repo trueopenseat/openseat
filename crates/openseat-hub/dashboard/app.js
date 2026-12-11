@@ -1596,10 +1596,6 @@ async function addressesTab(mine, body, space, name) {
     const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
     const message = h("p", { "aria-live": "polite" });
     mount(body, h("h2", null, "Addresses"), holder, message);
-    if (space.my_role === "collaborator" || space.my_role === "viewer") {
-        mount(holder, h("p", null, "Only the owner of the space sees and changes its addresses."));
-        return;
-    }
     try {
         const rows = await call("/api/v1/spaces/" + encodeURIComponent(name) + "/addresses");
         if (stale(mine)) {

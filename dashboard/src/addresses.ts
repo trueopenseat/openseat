@@ -42,12 +42,6 @@ async function addressesTab(mine: number, body: HTMLElement, space: SpaceRow, na
   const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
   const message = h("p", { "aria-live": "polite" });
   mount(body, h("h2", null, "Addresses"), holder, message);
-  // The API shows addresses to the owner alone; a collaborator or a viewer is
-  // told so without asking it.
-  if (space.my_role === "collaborator" || space.my_role === "viewer") {
-    mount(holder, h("p", null, "Only the owner of the space sees and changes its addresses."));
-    return;
-  }
   try {
     const rows = await call<AddressData[]>("/api/v1/spaces/" + encodeURIComponent(name) + "/addresses");
     if (stale(mine)) {

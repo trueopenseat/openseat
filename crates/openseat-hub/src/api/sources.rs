@@ -94,14 +94,17 @@ fn invalid_source(why: String) -> super::ApiError {
 /// a source set checks when it is prepared): the integration is a GitHub or
 /// GitLab one of kind `user`, the parts of the source are valid, the
 /// caller has a working connection, and `follow` is allowed. Answers the
-/// integration. The sign-in in person is not checked here.
+/// integration, which must be the one with id `noted` when a review noted it
+/// (the check and the write are one step, DB-31 (5)). The sign-in in person
+/// is not checked here.
 pub(crate) async fn check_set(
     app: &App,
     caller: &Caller,
     space: &Space,
     body: &SetSource,
+    noted: Option<&str>,
 ) -> ApiResult<model::Integration> {
-    let integration = super::integrations::by_name(app, &body.integration).await?;
+    let integration = super::attachments::integration_noted(app, &body.integration, noted).await?;
     if !integration.template.offers_sources() || integration.kind != IntegrationKind::User {
         return Err(Error::new(
             ErrorCode::IntegrationKindMismatch,
@@ -159,12 +162,23 @@ pub async fn put(
     Path(name): Path<String>,
     Json(body): Json<SetSource>,
 ) -> ApiResult<Response> {
+    put_noting(app, caller, name, body, None).await
+}
+
+/// [`put`] for a review, with the id of the integration the review noted.
+pub async fn put_noting(
+    app: Arc<App>,
+    caller: Caller,
+    name: String,
+    body: SetSource,
+    noted: Option<&str>,
+) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
     let now = app.now();
     // A stolen automation token must not be able to point a space at
     // another repository (B14).
     caller.p.require_recent_sign_in(now)?;
-    let integration = check_set(&app, &caller, &granted.space, &body).await?;
+    let integration = check_set(&app, &caller, &granted.space, &body, noted).await?;
     let source = model::Source {
         space_id: granted.space.id,
         created_at: now,

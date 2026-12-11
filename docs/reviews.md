@@ -85,8 +85,12 @@ Hub's key, and the row's changes are emptied once the review ends.
   (`review.object_changed`) if the source or the mail lists are no longer
   what the words gave as old, or if the integration's name stands for another
   one. A source is set by the person's own sign-in, which a strong review's
-  proof stands for, as for the command line; following is then recorded as
-  from this person's account. Mail is the owner's to set, a source a
+  proof stands for, as for the command line. A strong `source_set` with
+  `follow` records that person's sign-in in person, as the route does, so that
+  following does not stop at once with `owner_inactive`; the session and the
+  token are not made "recently signed in" (DB-5). A review that holds an
+  integration attached as the owner's beside a source that is followed, or is
+  followed now, is refused when it is prepared: the attachment is made first. Mail is the owner's to set, a source a
   collaborator's. A variant's own mail settings have no words and are
   changed with the client.
 

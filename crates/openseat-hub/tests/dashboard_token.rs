@@ -1046,3 +1046,93 @@ fn a_stream_of_an_administrator_ends_when_fifteen_minutes_have_passed_since_the_
     wait_for_follows(&hub, admin, 1, 10);
     wait_for_follows(&hub, admin, 0, 20);
 }
+
+/// DB-35: every read of the table asks the read scope, which is all the
+/// dashboard's token has for a read; and the person's role is still checked.
+#[test]
+fn every_read_of_the_table_asks_only_the_read_scope_and_still_checks_the_role() {
+    use openseat_store::model::SpaceRole;
+    use openseat_types::project::Visibility;
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    let bob = hub.person("bob", "publisher");
+    let id = hub.add_space(
+        "report",
+        "alice",
+        Visibility::Private,
+        None,
+        "static",
+        plain_hub::T0 + 1,
+    );
+    hub.grant_user(id, "bob", SpaceRole::Viewer);
+    let mine = token_of(&hub, &alice.cookie);
+    let theirs = token_of(&hub, &bob.cookie);
+    let mut asked = 0;
+    for e in table().iter().filter(|e| e.rule == Rule::Read) {
+        let path = concrete(&e.route.path.replace("{name}", "report"));
+        let reply = call(&hub, e.route.method.as_str(), &path, &mine);
+        // The scope is no reason to refuse the owner of a space: what is
+        // refused is another thing (a missing id, a role the route needs).
+        assert!(
+            !reply.text().contains("scopes do not cover"),
+            "GET {path} asks a scope the dashboard's token has not: {}",
+            reply.text()
+        );
+        asked += 1;
+    }
+    assert!(asked > 25, "{asked}");
+    // The role is still checked: a viewer is refused the owner's reads, by the
+    // role and not by the scope.
+    for path in [
+        "/api/v1/spaces/report/addresses",
+        "/api/v1/spaces/report/access",
+    ] {
+        let owner = call(&hub, "GET", path, &mine);
+        assert_eq!(owner.status, 200, "{path}: {}", owner.text());
+        let viewer = call(&hub, "GET", path, &theirs);
+        assert_eq!(viewer.status, 403, "{path}: {}", viewer.text());
+        assert!(!viewer.text().contains("scopes do not cover"), "{path}");
+    }
+}
+
+#[test]
+fn a_token_of_the_read_scope_lists_the_addresses_of_its_owner_and_no_other_person_s() {
+    use openseat_store::model::SpaceRole;
+    use openseat_types::project::Visibility;
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    let bob = hub.person("bob", "publisher");
+    let id = hub.add_space(
+        "report",
+        "alice",
+        Visibility::Private,
+        None,
+        "static",
+        plain_hub::T0 + 1,
+    );
+    hub.grant_user(id, "bob", SpaceRole::Collaborator);
+    let read = |who: &plain_hub::Person| {
+        let made = hub.api(
+            "POST",
+            "/api/v1/tokens",
+            Some(&who.token),
+            Some(r#"{"label":"r","scopes":["read"]}"#),
+        );
+        assert_eq!(made.status, 201, "{}", made.text());
+        made.json()["value"].as_str().unwrap().to_owned()
+    };
+    let (a, b) = (read(&alice), read(&bob));
+    let listed = hub.api("GET", "/api/v1/spaces/report/addresses", Some(&a), None);
+    assert_eq!(listed.status, 200, "{}", listed.text());
+    assert_eq!(listed.json()[0]["value"], "report");
+    let refused = hub.api("GET", "/api/v1/spaces/report/addresses", Some(&b), None);
+    assert_eq!(refused.status, 403, "{}", refused.text());
+    // Adding one still asks the deploy scope.
+    let added = hub.api(
+        "POST",
+        "/api/v1/spaces/report/addresses",
+        Some(&a),
+        Some(r#"{"value":"report-two"}"#),
+    );
+    assert_eq!(added.status, 403, "{}", added.text());
+}

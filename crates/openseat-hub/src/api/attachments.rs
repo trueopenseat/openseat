@@ -137,7 +137,7 @@ pub async fn attach(
 /// `noted` when a review noted it: the integration that is checked is the
 /// one the handler goes on with, so the check and the write are one step
 /// (DB-31 (5)).
-async fn integration_noted(
+pub(crate) async fn integration_noted(
     app: &App,
     name: &str,
     noted: Option<&str>,
