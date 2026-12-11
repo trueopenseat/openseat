@@ -29,6 +29,7 @@ pub mod likeness;
 pub mod listener;
 pub mod membership;
 pub mod mounts;
+pub mod notify;
 pub mod origin;
 pub mod placement;
 pub mod rotate_keys;

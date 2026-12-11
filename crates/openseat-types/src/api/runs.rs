@@ -3,7 +3,7 @@
 use super::deployments::LineEvent;
 use super::{Method, Route, SseFrame, Timestamp, path};
 use crate::error::ErrorCode;
-use crate::id::{OutputId, RunId, SpaceName};
+use crate::id::{HookId, OutputId, RunId, SpaceName};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value as Json};
 
@@ -144,9 +144,15 @@ pub enum RunTrigger {
     /// The render of a variant that a version's activation queues (stage
     /// 3d, C18). Never tried again (C34).
     Refresh,
+    /// A value this program does not know, from a newer Hub: a client
+    /// reads it instead of failing. The Hub never stores or sends it, and
+    /// [`RunTrigger::parse`] never returns it.
+    #[serde(other)]
+    Unknown,
 }
 
 impl RunTrigger {
+    /// Every trigger the Hub writes.
     pub const ALL: [RunTrigger; 7] = [
         RunTrigger::Api,
         RunTrigger::Deploy,
@@ -166,6 +172,7 @@ impl RunTrigger {
             RunTrigger::SelfAccess => "self",
             RunTrigger::Schedule => "schedule",
             RunTrigger::Refresh => "refresh",
+            RunTrigger::Unknown => "unknown",
         }
     }
 
@@ -299,6 +306,10 @@ pub struct Run {
     /// The variant the run renders; `None` for the default rendering.
     #[serde(default)]
     pub variant: Option<String>,
+    /// The hook the run came through (webhooks, C3); absent for a run that
+    /// did not. A column only in this release: no run has one yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_id: Option<HookId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -395,6 +406,33 @@ mod tests {
     }
 
     #[test]
+    fn a_trigger_of_a_newer_hub_is_read_and_never_parsed() {
+        let trigger: RunTrigger = serde_json::from_value(json!("webhook")).unwrap();
+        assert_eq!(trigger, RunTrigger::Unknown);
+        assert_eq!(trigger.as_str(), "unknown");
+        assert_eq!(serde_json::to_value(trigger).unwrap(), json!("unknown"));
+        // What the store reads back from a row is refused, not mapped.
+        assert_eq!(RunTrigger::parse("webhook"), None);
+        assert_eq!(RunTrigger::parse("unknown"), None);
+        assert!(!RunTrigger::ALL.contains(&RunTrigger::Unknown));
+        for known in RunTrigger::ALL {
+            assert_eq!(RunTrigger::parse(known.as_str()), Some(known));
+        }
+        // A whole run of a newer Hub is read.
+        let id = RunId::new();
+        let run: Run = serde_json::from_value(json!({
+            "id": id.to_string(), "space": "intake", "version": 1,
+            "trigger": "webhook", "retry_of": null, "attempt": 1,
+            "requested_by": null, "state": "queued", "exit_code": null,
+            "reason": null, "output_id": null,
+            "created_at": "1970-01-01T00:00:00.000Z",
+            "started_at": null, "finished_at": null
+        }))
+        .unwrap();
+        assert_eq!(run.trigger, RunTrigger::Unknown);
+    }
+
+    #[test]
     fn a_run_has_the_shape_of_the_specification() {
         crate::api::testing::refuses_unknown::<OutputsQuery>(
             json!({"variant": "apac", "limit": 5}),
@@ -424,6 +462,7 @@ mod tests {
                     .clone(),
             ),
             variant: None,
+            hook_id: None,
         };
         let value = serde_json::to_value(&run).unwrap();
         assert_eq!(

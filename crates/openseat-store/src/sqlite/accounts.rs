@@ -6,8 +6,8 @@ use super::{
     repeated_insert, unmatched,
 };
 use crate::model::{
-    AttemptPolicy, Group, Identity, IdentityId, LoginAttempt, LoginReservation, Millis, ServerRole,
-    Token, User,
+    AttemptPolicy, DeletedCredentials, Group, Identity, IdentityId, LoginAttempt, LoginReservation,
+    Millis, ServerRole, Token, User,
 };
 use crate::repo::{GroupRepo, StoreError, StoreResult, TokenRepo, UserRepo};
 use openseat_types::id::{EventId, GroupId, TokenId, UserId};
@@ -246,6 +246,10 @@ impl SqliteStore {
              WHERE session_id IN (SELECT id FROM sessions WHERE user_id = ?)",
             "DELETE FROM sessions WHERE user_id = ?",
             "DELETE FROM tokens WHERE user_id = ?",
+            // The run hooks of the account go with its tokens (webhooks,
+            // C21): a run hook is a token of its creator. A push hook acts
+            // as nobody and stays.
+            "DELETE FROM space_hooks WHERE created_by = ? AND kind = 'run'",
             "DELETE FROM group_members WHERE user_id = ?",
             "DELETE FROM identities WHERE user_id = ?",
             "DELETE FROM device_codes WHERE user_id = ?",
@@ -691,12 +695,31 @@ impl TokenRepo for SqliteStore {
         Ok(())
     }
 
-    async fn delete_tokens_of_user(&self, user: UserId) -> StoreResult<u64> {
-        execute(
-            sqlx::query("DELETE FROM tokens WHERE user_id = ?").bind(user.to_string()),
-            &self.writer,
+    async fn delete_credentials_of_user(&self, user: UserId) -> StoreResult<DeletedCredentials> {
+        let id = user.to_string();
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let hooks = fetch_list(
+            sqlx::query(
+                "SELECT * FROM space_hooks WHERE created_by = ? AND kind = 'run'
+                 ORDER BY space_id, label, id",
+            )
+            .bind(&id),
+            &mut *tx,
+            super::hooks::hook_from,
         )
-        .await
+        .await?;
+        execute(
+            sqlx::query("DELETE FROM space_hooks WHERE created_by = ? AND kind = 'run'").bind(&id),
+            &mut *tx,
+        )
+        .await?;
+        let tokens = execute(
+            sqlx::query("DELETE FROM tokens WHERE user_id = ?").bind(&id),
+            &mut *tx,
+        )
+        .await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(DeletedCredentials { tokens, hooks })
     }
 
     async fn connect_key_known(&self, hash: &str) -> StoreResult<bool> {

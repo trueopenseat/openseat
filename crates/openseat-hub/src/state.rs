@@ -84,6 +84,9 @@ pub struct App {
     pub integrations: Arc<openseat_integrations::Integrations<HubStore>>,
     /// The mail server, when `[email]` sets one that can be used.
     pub mail: Option<Arc<openseat_mail::Smtp>>,
+    /// The client and the lists of notifications, when
+    /// `notifications.enabled` is set (webhooks, W4).
+    pub notifications: Option<Arc<crate::notify::Notifications>>,
     /// The protections each backend's probes last decided (stage 4).
     pub safeguards: Arc<crate::safeguards::Decided>,
     /// What makes the database this Hub's: the `hub` lease on PostgreSQL,

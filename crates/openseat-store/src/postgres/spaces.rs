@@ -307,6 +307,14 @@ pub(super) async fn update_space_in(tx: &mut Tx<'_>, space: &Space) -> TxResult<
         .into());
     }
     super::schedules::sync_schedule(tx, space).await?;
+    // A change of owner suspends the space's notification and deletes its
+    // waiting rows, in this transaction, under the space's guard
+    // (webhooks, C30).
+    if let Some(before) = &before
+        && before.owner_id != space.owner_id
+    {
+        super::notify::suspend_for_owner_change(tx, &id, space.updated_at).await?;
+    }
     // A variant that leaves by this write is kept for seven days, as
     // one that leaves by an activation (C9, C30).
     if let Some(before) = &before {
@@ -479,6 +487,9 @@ impl SpaceRepo for PgStore {
                 "DELETE FROM schedules WHERE space_id = $1",
                 "DELETE FROM space_mail WHERE space_id = $1",
                 "DELETE FROM mail_outbox WHERE space_id = $1",
+                "DELETE FROM space_hooks WHERE space_id = $1",
+                "DELETE FROM notify_outbox WHERE space_id = $1",
+                "DELETE FROM space_notify WHERE space_id = $1",
                 "DELETE FROM mail_counts WHERE space_id = $1",
                 "DELETE FROM foreign_bundles WHERE space_id = $1",
                 "DELETE FROM variant_outputs WHERE space_id = $1",
@@ -930,6 +941,9 @@ pub(crate) async fn delete_cascade_in(
         "DELETE FROM schedules WHERE space_id = $1",
         "DELETE FROM space_mail WHERE space_id = $1",
         "DELETE FROM mail_outbox WHERE space_id = $1",
+        "DELETE FROM space_hooks WHERE space_id = $1",
+        "DELETE FROM notify_outbox WHERE space_id = $1",
+        "DELETE FROM space_notify WHERE space_id = $1",
         "DELETE FROM mail_counts WHERE space_id = $1",
         "DELETE FROM foreign_bundles WHERE space_id = $1",
         "DELETE FROM changes WHERE space_id = $1",

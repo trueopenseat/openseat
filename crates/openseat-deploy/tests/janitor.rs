@@ -297,6 +297,47 @@ async fn a_silent_member_with_a_deployment(hub: &Hub) -> openseat_types::id::Dep
     deployment
 }
 
+/// A deployment that the cleaning after a declared-gone member failed has
+/// no row for the space's notification yet: the writer of the owed end
+/// writes it, once, in this pass and not again in a later one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_ended_by_the_cleaning_of_a_gone_member_tells_the_notification_once() {
+    use openseat_store::repo::NotifyRepo;
+    let hub = Hub::new().await;
+    if !several_members(
+        &hub,
+        "a_deployment_ended_by_the_cleaning_tells_the_notification",
+    ) {
+        return;
+    }
+    hub.notifications_on();
+    let deployment = a_silent_member_with_a_deployment(&hub).await;
+    let space = hub
+        .store
+        .deployment(deployment)
+        .await
+        .unwrap()
+        .unwrap()
+        .space_id;
+    hub.notify_always(space).await;
+    let me = view();
+    let as_view: Arc<dyn MemberView> = me.clone();
+    let (_, clock) = own_clock();
+    let mut janitor = Janitor::with_clock(&hub.deployer, &as_view, times(), clock);
+    let report = janitor.pass().await;
+    assert_eq!(report.ends, vec![deployment], "{report:?}");
+    let rows = hub.store.notify_rows(space).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].event, "deployment.ended");
+    hub.store
+        .inner
+        .beat(&NodeId("fresh-1".into()), None)
+        .await
+        .unwrap();
+    janitor.pass().await;
+    assert_eq!(hub.store.notify_rows(space).await.unwrap().len(), 1);
+}
+
 /// [C125(2)] Without a shared data directory the janitor's node has no
 /// log of the other node's deployment. It writes what is in the
 /// database, the event `deployment.failed`, and makes no log file. The

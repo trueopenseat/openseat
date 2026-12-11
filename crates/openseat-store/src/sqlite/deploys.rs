@@ -5,11 +5,14 @@ use super::{
     repeated_insert, unmatched, word,
 };
 use crate::model::{
-    Bundle, Change, ChangeKind, ChangeState, Deployment, DeploymentState, Millis, Version,
+    Bundle, Change, ChangeKind, ChangeState, Deployment, DeploymentEnd, DeploymentState, Millis,
+    NotifyFacts, Version,
 };
+use crate::notify_body::{deployment_ended, text, wants_deployment};
 use crate::repo::{DeploymentRepo, StoreError, StoreResult};
 use openseat_types::Fault;
 use openseat_types::api::deployments::DeploymentTrigger;
+use openseat_types::api::hooks::{NotifyCap, NotifyEvent};
 use openseat_types::id::{BundleId, ChangeId, DeploymentId, SpaceId, VersionId};
 use sqlx::sqlite::SqliteRow;
 
@@ -52,7 +55,7 @@ fn bundle_from(row: &SqliteRow) -> StoreResult<Bundle> {
     })
 }
 
-fn deployment_from(row: &SqliteRow) -> StoreResult<Deployment> {
+pub(super) fn deployment_from(row: &SqliteRow) -> StoreResult<Deployment> {
     Ok(Deployment {
         id: parsed(row, "id")?,
         created_at: get(row, "created_at")?,
@@ -163,6 +166,142 @@ impl SqliteStore {
         )
         .await
     }
+}
+
+/// The proof of a deployment that succeeded (C149, C150): in the caller's
+/// transaction, which has written the end.
+async fn prove_in(
+    tx: &mut sqlx::SqliteConnection,
+    deployment: &Deployment,
+    proves: &crate::model::Proves<'_>,
+) -> StoreResult<()> {
+    if deployment.state == DeploymentState::Succeeded {
+        let environment = proves.environment.to_string();
+        let claim = fetch_opt(
+            sqlx::query(
+                "SELECT tree, proved_tree FROM environment_claims WHERE environment_id = ?",
+            )
+            .bind(&environment),
+            &mut *tx,
+            |row| {
+                Ok((
+                    get::<Option<String>>(row, "tree")?,
+                    get::<Option<String>>(row, "proved_tree")?,
+                ))
+            },
+        )
+        .await?;
+        // A proof never goes back: a deployment that ends after a newer
+        // tree was proved writes its end alone (C150(1)).
+        if let Some((current, proved)) = claim
+            && proves.proves_now(current.as_deref(), proved.as_deref())
+        {
+            execute(
+                sqlx::query(
+                    "UPDATE environment_claims SET proved_tree = ? WHERE environment_id = ?",
+                )
+                .bind(proves.tree)
+                .bind(&environment),
+                &mut *tx,
+            )
+            .await?;
+            if let Some(before) = proved {
+                // The tree that stops being the proved one counts its
+                // grace from now, not from the rebuild that made it old
+                // (C150(3)).
+                if current.as_deref() != Some(before.as_str()) {
+                    execute(
+                        sqlx::query(
+                            "INSERT INTO old_trees (name, environment_id, became_old_at)
+                             VALUES (?, ?, ?)
+                             ON CONFLICT (name) DO UPDATE
+                             SET became_old_at = excluded.became_old_at",
+                        )
+                        .bind(before)
+                        .bind(&environment)
+                        .bind(deployment.updated_at),
+                        &mut *tx,
+                    )
+                    .await?;
+                }
+                // The other spaces that use the environment follow the
+                // new tree; a space with a deployment under way is not
+                // raised, its candidate was numbered with the old minimum
+                // (C150(5)).
+                execute(
+                    sqlx::query(&format!(
+                        "UPDATE space_placement SET wanted = wanted + 1, revision = revision + 1
+                         WHERE space_id <> ?
+                           AND space_id IN (SELECT space_id FROM versions
+                                            WHERE environment_id = ?)
+                           AND NOT EXISTS (SELECT 1 FROM deployments d
+                                           WHERE d.space_id = space_placement.space_id
+                                             AND NOT d.{DEPLOYMENT_OVER})"
+                    ))
+                    .bind(deployment.space_id.to_string())
+                    .bind(&environment),
+                    &mut *tx,
+                )
+                .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The notification of a deployment's end (C14): written, in the
+/// transaction of the end, for a deployment that succeeded or failed and
+/// that the space's notification wants.
+pub(super) async fn notify_in(
+    tx: &mut sqlx::SqliteConnection,
+    stored: &Deployment,
+    facts: &NotifyFacts,
+    once: bool,
+) -> StoreResult<Vec<(SpaceId, NotifyCap)>> {
+    if !matches!(
+        stored.state,
+        DeploymentState::Succeeded | DeploymentState::Failed
+    ) {
+        return Ok(Vec::new());
+    }
+    // The end is marked as told, in this transaction. A sweep's end is told
+    // by whoever writes its log, and only if no one marked it before: the one
+    // conditional statement says so, whoever else is writing the same end.
+    let marked = execute(
+        sqlx::query(if once {
+            "UPDATE deployments SET notify_written = 1 WHERE id = ? AND notify_written = 0"
+        } else {
+            "UPDATE deployments SET notify_written = 1 WHERE id = ?"
+        })
+        .bind(stored.id.to_string()),
+        &mut *tx,
+    )
+    .await?;
+    if once && marked == 0 {
+        return Ok(Vec::new());
+    }
+    // The number of the version the deployment made, kept with the body.
+    let version: Option<i64> = match stored.version_id {
+        Some(version) => sqlx::query_scalar("SELECT number FROM versions WHERE id = ?")
+            .bind(version.to_string())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_error)?,
+        None => None,
+    };
+    let enqueued = super::notify::enqueue_made_in(
+        tx,
+        stored.space_id,
+        NotifyEvent::DeploymentEnded.as_str(),
+        stored.finished_at.unwrap_or(stored.updated_at),
+        &facts.caps,
+        |notify, delivery| {
+            wants_deployment(notify.on, stored.state)
+                .then(|| text(&deployment_ended(delivery, facts, stored, version)))
+        },
+    )
+    .await?;
+    Ok(enqueued.dropped)
 }
 
 impl DeploymentRepo for SqliteStore {
@@ -419,79 +558,29 @@ impl DeploymentRepo for SqliteStore {
             return Err(unmatched(stored));
         }
         let stored = stored.ok_or(StoreError::NotFound)?;
-        if deployment.state == DeploymentState::Succeeded {
-            let environment = proves.environment.to_string();
-            let claim = fetch_opt(
-                sqlx::query(
-                    "SELECT tree, proved_tree FROM environment_claims WHERE environment_id = ?",
-                )
-                .bind(&environment),
-                &mut *tx,
-                |row| {
-                    Ok((
-                        get::<Option<String>>(row, "tree")?,
-                        get::<Option<String>>(row, "proved_tree")?,
-                    ))
-                },
-            )
-            .await?;
-            // A proof never goes back: a deployment that ends after a newer
-            // tree was proved writes its end alone (C150(1)).
-            if let Some((current, proved)) = claim
-                && proves.proves_now(current.as_deref(), proved.as_deref())
-            {
-                execute(
-                    sqlx::query(
-                        "UPDATE environment_claims SET proved_tree = ? WHERE environment_id = ?",
-                    )
-                    .bind(proves.tree)
-                    .bind(&environment),
-                    &mut *tx,
-                )
-                .await?;
-                if let Some(before) = proved {
-                    // The tree that stops being the proved one counts its
-                    // grace from now, not from the rebuild that made it old
-                    // (C150(3)).
-                    if current.as_deref() != Some(before.as_str()) {
-                        execute(
-                            sqlx::query(
-                                "INSERT INTO old_trees (name, environment_id, became_old_at)
-                                 VALUES (?, ?, ?)
-                                 ON CONFLICT (name) DO UPDATE
-                                 SET became_old_at = excluded.became_old_at",
-                            )
-                            .bind(before)
-                            .bind(&environment)
-                            .bind(deployment.updated_at),
-                            &mut *tx,
-                        )
-                        .await?;
-                    }
-                    // The other spaces that use the environment follow the
-                    // new tree; a space with a deployment under way is not
-                    // raised, its candidate was numbered with the old minimum
-                    // (C150(5)).
-                    execute(
-                        sqlx::query(&format!(
-                            "UPDATE space_placement SET wanted = wanted + 1, revision = revision + 1
-                             WHERE space_id <> ?
-                               AND space_id IN (SELECT space_id FROM versions
-                                                WHERE environment_id = ?)
-                               AND NOT EXISTS (SELECT 1 FROM deployments d
-                                               WHERE d.space_id = space_placement.space_id
-                                                 AND NOT d.{DEPLOYMENT_OVER})"
-                        ))
-                        .bind(deployment.space_id.to_string())
-                        .bind(&environment),
-                        &mut *tx,
-                    )
-                    .await?;
-                }
-            }
-        }
+        prove_in(&mut tx, deployment, proves).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(stored)
+    }
+
+    async fn end_deployment(
+        &self,
+        deployment: &Deployment,
+        expected: DeploymentState,
+        notify: &NotifyFacts,
+    ) -> StoreResult<DeploymentEnd> {
+        self.end_in(deployment, expected, None, notify).await
+    }
+
+    async fn end_deployment_proving(
+        &self,
+        deployment: &Deployment,
+        expected: DeploymentState,
+        proves: &crate::model::Proves<'_>,
+        notify: &NotifyFacts,
+    ) -> StoreResult<DeploymentEnd> {
+        self.end_in(deployment, expected, Some(proves), notify)
+            .await
     }
 
     async fn insert_change(&self, change: &Change) -> StoreResult<()> {
@@ -688,5 +777,57 @@ impl DeploymentRepo for SqliteStore {
         )
         .await?;
         tx.commit().await.map_err(map_error)
+    }
+}
+
+impl SqliteStore {
+    /// `update_deployment` or `update_deployment_proving`, and in the same
+    /// transaction the notification of the end (C14, C15).
+    async fn end_in(
+        &self,
+        deployment: &Deployment,
+        expected: DeploymentState,
+        proves: Option<&crate::model::Proves<'_>>,
+        notify: &NotifyFacts,
+    ) -> StoreResult<DeploymentEnd> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let changed = execute(
+            sqlx::query(
+                "UPDATE deployments SET updated_at = ?, revision = revision + 1, state = ?,
+                    error_code = ?, fault = ?, version_id = ?, finished_at = ?, bundle_id = ?
+                 WHERE id = ? AND revision = ? AND state = ?",
+            )
+            .bind(deployment.updated_at)
+            .bind(deployment.state.as_str())
+            .bind(deployment.error_code.map(|c| c.as_str()))
+            .bind(deployment.fault.map(fault_text))
+            .bind(deployment.version_id.map(|v| v.to_string()))
+            .bind(deployment.finished_at)
+            .bind(deployment.bundle_id.map(|b| b.to_string()))
+            .bind(deployment.id.to_string())
+            .bind(deployment.revision)
+            .bind(expected.as_str()),
+            &mut *tx,
+        )
+        .await?;
+        let stored = fetch_opt(
+            sqlx::query("SELECT * FROM deployments WHERE id = ?").bind(deployment.id.to_string()),
+            &mut *tx,
+            deployment_from,
+        )
+        .await?;
+        if changed == 0 {
+            return Err(unmatched(stored));
+        }
+        let stored = stored.ok_or(StoreError::NotFound)?;
+        if let Some(proves) = proves {
+            prove_in(&mut tx, deployment, proves).await?;
+        }
+        let notify_dropped = notify_in(&mut tx, &stored, notify, false).await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(DeploymentEnd {
+            deployment: stored,
+            notify_dropped,
+        })
     }
 }

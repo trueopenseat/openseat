@@ -273,6 +273,19 @@ github = ["codeload.github.com"]
 # A GitLab server's own host is always allowed.
 gitlab = []
 
+[notifications]
+# The signed message the Hub posts to the address a space's owner sets,
+# when a run or a deployment ends. Off until the operator turns it on.
+# See docs/notifications.md.
+enabled = false
+# When not empty, the only hosts an owner may set, matched exactly. Empty:
+# any public host.
+allow_hosts = []
+# Hosts a notification may reach although they are, or resolve to, a
+# loopback, link-local or private address. A list of its own: the one of
+# [integrations] does not count here.
+allow_private_hosts = []
+
 [email]
 # The SMTP server the Hub sends mail through. Mail is off without a host.
 # See docs/mail.md.

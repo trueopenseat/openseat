@@ -101,6 +101,7 @@ pub async fn run_out(app: &App, run: model::Run, space: &SpaceName) -> ApiResult
         scheduled_for: run.scheduled_for.map(Timestamp::from_millis),
         params: run.params,
         variant: (!run.variant.is_empty()).then_some(run.variant),
+        hook_id: run.hook_id,
     })
 }
 
@@ -303,7 +304,9 @@ pub async fn cancel(
     // takes. A token that may only start and cancel runs may not.
     let (run, granted) = find_for(&app, &caller, &id, Role::Collaborator, |run| {
         match run.trigger {
-            RunTrigger::Deploy | RunTrigger::Rollback => Needed::Deploy,
+            // `Unknown` is never stored; were one met, it takes the
+            // strongest scope rather than the weakest.
+            RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Unknown => Needed::Deploy,
             RunTrigger::Api
             | RunTrigger::Retry
             | RunTrigger::SelfAccess

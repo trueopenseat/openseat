@@ -7,8 +7,10 @@ use crate::model::{
     EndWrites, Ended, EndedRun, MailCount, MailKind, Millis, NodeId, OUTBOX_PER_SPACE, OutboxRow,
     Run, SpaceMail, User,
 };
+use crate::notify_body::{run_ended, text, wants_run};
 use crate::repo::{MailRepo, StoreError, StoreResult};
 use openseat_types::ErrorCode;
+use openseat_types::api::hooks::NotifyEvent;
 use openseat_types::api::runs::RunState;
 use openseat_types::event::Event;
 use openseat_types::id::{DeploymentId, MailId, RunId, SpaceId, UserId};
@@ -226,6 +228,29 @@ impl PgStore {
             {
                 unwritten = enqueue(tx, &stored, kind, stored.updated_at).await?;
             }
+            // The notification of the same end, in the same transaction
+            // (C14, C15): not for a run that is tried again. The caps are
+            // counted without a lock of the space, as the mail outbox's
+            // are: concurrent ends of one space may pass a cap by their
+            // number (webhooks, §10).
+            let mut notify_dropped = Vec::new();
+            if retry.is_none()
+                && let Some(facts) = &writes.notify
+            {
+                let enqueued = super::notify::enqueue_made_in(
+                    tx,
+                    stored.space_id,
+                    NotifyEvent::RunEnded.as_str(),
+                    stored.updated_at,
+                    &facts.caps,
+                    |notify, delivery| {
+                        wants_run(notify.on, stored.state)
+                            .then(|| text(&run_ended(delivery, facts, &stored)))
+                    },
+                )
+                .await?;
+                notify_dropped = enqueued.dropped;
+            }
             if let Some(event) = event
                 && let Some(space) = event.space_id
             {
@@ -253,6 +278,7 @@ impl PgStore {
                 run: stored,
                 retry,
                 unwritten,
+                notify_dropped,
             })))
         })
     }

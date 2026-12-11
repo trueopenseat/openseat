@@ -691,6 +691,21 @@ with bursts of 20 per socket, five times that per space) are fixed.
 GitHub's addresses for the Hub's own tests. It is not for production, and
 `openseat-hub check` warns when it is set.
 
+## `[notifications]`
+
+The signed message the Hub posts to the address a space's owner sets, when a
+run or a deployment ends. See [notifications.md](./notifications.md).
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `enabled` | boolean | `false` | Whether notifications may be set and are sent. With `false`, setting one is refused with `notify.disabled`, nothing is written to the outbox and nothing is sent; settings that exist are kept and work again when it is `true`. |
+| `allow_hosts` | list of host names | `[]` | When not empty, the only hosts a notification may be set to, matched exactly. Empty: any public host. |
+| `allow_private_hosts` | list of host names | `[]` | Hosts that a notification may reach although they are, or resolve to, loopback, link-local or private addresses. A list of its own: `integrations.allow_private_hosts` does not count for notifications, because any space's owner chooses the address of a notification and only an administrator chooses an integration's. |
+
+A node of a cluster whose `notifications.enabled`, `notifications.allow_hosts`
+or `notifications.allow_private_hosts` differs from the cluster's stays
+`joining` with `node.mismatch` naming the key.
+
 ## `[sources]`
 
 Following a branch of a space's Git source

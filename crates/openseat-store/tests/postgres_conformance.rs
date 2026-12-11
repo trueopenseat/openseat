@@ -803,6 +803,7 @@ async fn a_retry_refused_by_any_error_leaves_the_end_and_its_mail() {
             &EndWrites {
                 mail: Some(MailKind::Failure),
                 retry: Some(retry.clone()),
+                notify: None,
             },
         )
         .await
@@ -914,8 +915,14 @@ fn statements(text: &str) -> Vec<String> {
 /// A SQLite statement as the Postgres twins write it (C102): `STRICT`
 /// out, integers `bigint`, texts `text COLLATE "C"`.
 fn translated(sqlite: &str) -> String {
+    // A reference is deferrable on Postgres, as the baseline's are, so that
+    // a copy may write the rows in the order of the tables' names.
     sqlite
         .replace(") STRICT", ")")
+        .replace(
+            "REFERENCES spaces (id)",
+            "REFERENCES spaces (id) DEFERRABLE INITIALLY IMMEDIATE",
+        )
         .split(' ')
         .map(|word| {
             let (head, tail) = word
@@ -924,6 +931,7 @@ fn translated(sqlite: &str) -> String {
             match head {
                 "INTEGER" => format!("bigint{tail}"),
                 "TEXT" => format!("text COLLATE \"C\"{tail}"),
+                "BLOB" => format!("bytea{tail}"),
                 _ => word.to_owned(),
             }
         })
@@ -962,6 +970,30 @@ fn migration_22_is_sqlite_s_translated() {
         })
         .collect();
     assert_eq!(postgres, want);
+}
+
+#[test]
+fn migration_32_is_sqlite_s_translated() {
+    let sqlite = statements(include_str!(
+        "../migrations/sqlite/0032_deployment_told.sql"
+    ));
+    let postgres = statements(include_str!(
+        "../migrations/postgres/0032_deployment_told.sql"
+    ));
+    assert_eq!(sqlite.len(), 2, "{sqlite:#?}");
+    let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
+    assert_eq!(postgres, want);
+}
+
+#[test]
+fn migration_31_is_sqlite_s_translated() {
+    let sqlite = statements(include_str!("../migrations/sqlite/0031_hooks.sql"));
+    let postgres = statements(include_str!("../migrations/postgres/0031_hooks.sql"));
+    assert_eq!(sqlite.len(), 13, "{sqlite:#?}");
+    assert!(sqlite[0].ends_with(") STRICT"));
+    let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
+    assert_eq!(postgres, want);
+    assert!(postgres.iter().all(|s| !s.contains("STRICT")));
 }
 
 #[test]
@@ -1062,7 +1094,16 @@ fn migration_18_is_sqlite_s_translated() {
 /// tables of placement of 5.2c1, then the deadline column and the table of
 /// the spaces' rows, then the members' tables of 5.2a1, then the
 /// installation's id.
-const UNDO_20: &str = "ALTER TABLE installation DROP COLUMN confirmed_by;
+const UNDO_20: &str = "ALTER TABLE deployments DROP COLUMN notify_written;
+    DELETE FROM schema_migrations WHERE number = 32;
+    DROP TABLE notify_outbox;
+    DROP TABLE space_notify;
+    ALTER TABLE sources DROP COLUMN early_polled_at;
+    ALTER TABLE sources DROP COLUMN poll_requested_at;
+    ALTER TABLE runs DROP COLUMN hook_id;
+    DROP TABLE space_hooks;
+    DELETE FROM schema_migrations WHERE number = 31;
+    ALTER TABLE installation DROP COLUMN confirmed_by;
     ALTER TABLE installation DROP COLUMN confirmed_at;
     DELETE FROM schema_migrations WHERE number = 30;
     ALTER TABLE changes DROP COLUMN note;
@@ -1095,7 +1136,16 @@ const UNDO_20: &str = "ALTER TABLE installation DROP COLUMN confirmed_by;
 /// Undoes migrations 30 to 18 on Postgres, as `UNDO_20`,
 /// `UNDO_19` and `UNDO_18` of the SQLite tests do there: what the
 /// baseline at 17 had is left.
-const UNDO_18: &str = "ALTER TABLE installation DROP COLUMN confirmed_by;
+const UNDO_18: &str = "ALTER TABLE deployments DROP COLUMN notify_written;
+    DELETE FROM schema_migrations WHERE number = 32;
+    DROP TABLE notify_outbox;
+    DROP TABLE space_notify;
+    ALTER TABLE sources DROP COLUMN early_polled_at;
+    ALTER TABLE sources DROP COLUMN poll_requested_at;
+    ALTER TABLE runs DROP COLUMN hook_id;
+    DROP TABLE space_hooks;
+    DELETE FROM schema_migrations WHERE number = 31;
+    ALTER TABLE installation DROP COLUMN confirmed_by;
     ALTER TABLE installation DROP COLUMN confirmed_at;
     DELETE FROM schema_migrations WHERE number = 30;
     ALTER TABLE changes DROP COLUMN note;
@@ -1171,7 +1221,9 @@ async fn a_populated_database_at_17_takes_migration_18() {
             .unwrap();
     assert_eq!(
         applied,
-        [17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+        [
+            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
+        ]
     );
     assert_eq!(
         store.space(space.id).await.unwrap().unwrap().name,
@@ -1229,7 +1281,7 @@ async fn the_trigger_retires_a_connect_token_s_hash_in_the_store_s_schema() {
     let hub = token(&owner, "hub-hash");
     store.insert_token(&connect).await.unwrap();
     store.insert_token(&hub).await.unwrap();
-    store.delete_tokens_of_user(owner.id).await.unwrap();
+    store.delete_credentials_of_user(owner.id).await.unwrap();
     assert!(store.connect_key_known("connect-hash").await.unwrap());
     assert!(!store.connect_key_known("hub-hash").await.unwrap());
     let mut conn = case.admin().await;
@@ -1691,7 +1743,26 @@ const WRITE_METHODS: &[&str] = &[
     "insert_token",
     "touch_token",
     "delete_token",
-    "delete_tokens_of_user",
+    "delete_credentials_of_user",
+    "insert_hook",
+    "rotate_hook",
+    "delete_hook",
+    "count_hook_call",
+    "record_hook_outcome",
+    "tell_hook_expiring",
+    "request_poll",
+    "claim_early_poll",
+    "reseal_hook",
+    "put_notify",
+    "clear_notify",
+    "enqueue_notify",
+    "enqueue_notify_test",
+    "tell_notify",
+    "notify_delivered",
+    "notify_retry",
+    "notify_give_up",
+    "give_up_old_notify_rows",
+    "reseal_notify",
     "delete_expired_tokens",
     "put_login_attempt",
     "reserve_login_attempt",
@@ -1780,6 +1851,9 @@ const WRITE_METHODS: &[&str] = &[
     "lock_space",
     "update_deployment",
     "update_deployment_proving",
+    "end_deployment",
+    "enqueue_deployment_notify",
+    "end_deployment_proving",
     "insert_change",
     "update_change",
     "insert_version",
@@ -1944,7 +2018,9 @@ async fn call(store: &PgStore, method: &str) {
             .unwrap(),
         "touch_token" => store.touch_token(TokenId::new(), NOW).await.unwrap(),
         "delete_token" => store.delete_token(TokenId::new()).await.unwrap(),
-        "delete_tokens_of_user" => ignore(store.delete_tokens_of_user(owner.id).await.unwrap()),
+        "delete_credentials_of_user" => {
+            ignore(store.delete_credentials_of_user(owner.id).await.unwrap())
+        }
         "delete_expired_tokens" => ignore(store.delete_expired_tokens(NOW).await.unwrap()),
         "put_login_attempt" => ignore(
             store

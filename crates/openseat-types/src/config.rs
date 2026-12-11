@@ -1891,6 +1891,30 @@ pub struct IntegrationsConfig {
     pub testing: IntegrationsTesting,
 }
 
+/// The `[notifications]` table (webhooks, C11): the Hub's calls to the
+/// address a space's owner sets, when a run or a deployment ends.
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotificationsConfig {
+    /// Whether notifications may be set and are sent. Off: nothing is
+    /// written to the outbox and nothing is sent; settings are kept.
+    pub enabled: bool,
+    /// When not empty, the only hosts a notification may be set to,
+    /// matched exactly. Empty: any public host.
+    pub allow_hosts: Vec<String>,
+    /// Hosts that a notification may reach although they are, or resolve
+    /// to, a loopback, link-local or private address. A list of its own:
+    /// `integrations.allow_private_hosts` is the operator's trust in a
+    /// service the Hub calls with tokens, and does not count here.
+    pub allow_private_hosts: Vec<String>,
+}
+
+impl NotificationsConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// `[integrations.testing]`: never for production.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -2059,6 +2083,10 @@ pub struct HubConfig {
     pub telemetry: TelemetryConfig,
     pub auth: AuthSection,
     pub integrations: IntegrationsConfig,
+    /// Off without the table (webhooks, C11). Not written out at its
+    /// defaults.
+    #[serde(skip_serializing_if = "NotificationsConfig::is_default")]
+    pub notifications: NotificationsConfig,
     pub email: EmailConfig,
     pub sources: SourcesConfig,
     pub extensions: ExtensionsConfig,
@@ -2109,6 +2137,7 @@ impl Default for HubConfig {
             telemetry: TelemetryConfig::default(),
             auth: AuthSection::default(),
             integrations: IntegrationsConfig::default(),
+            notifications: NotificationsConfig::default(),
             email: EmailConfig::default(),
             sources: SourcesConfig::default(),
             extensions: ExtensionsConfig::default(),
@@ -2369,6 +2398,7 @@ impl HubConfig {
         self.validate_rest()?;
         self.validate_auth()?;
         self.validate_integrations()?;
+        self.validate_notifications()?;
         self.validate_email()?;
         self.validate_sources()?;
         self.validate_backends()?;
@@ -2513,6 +2543,26 @@ impl HubConfig {
             "\"none\" is accepted only for a server on this machine (localhost or a loopback \
              address); use \"starttls\" or \"tls\"",
         )
+    }
+
+    fn validate_notifications(&self) -> Check {
+        let n = &self.notifications;
+        for (key, hosts) in [
+            ("notifications.allow_hosts", &n.allow_hosts),
+            ("notifications.allow_private_hosts", &n.allow_private_hosts),
+        ] {
+            for host in hosts {
+                ensure(
+                    is_host_name(host),
+                    key,
+                    &format!(
+                        "`{host}` must be a host name in lower case, without a scheme, port or \
+                         path"
+                    ),
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn validate_integrations(&self) -> Check {
@@ -4626,6 +4676,51 @@ path = "/usr/bin/python3.12"
         assert!(
             HubConfig::parse(&format!(
                 "{}\n[extensions.posit]\nenabled = true\n",
+                minimal()
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn notifications_are_off_and_their_hosts_are_host_names() {
+        let config = HubConfig::parse(minimal()).unwrap();
+        assert!(!config.notifications.enabled);
+        assert!(config.notifications.allow_hosts.is_empty());
+        assert!(config.notifications.allow_private_hosts.is_empty());
+        // Not written out at its defaults, written out when set.
+        assert!(
+            !toml::to_string(&config)
+                .unwrap()
+                .contains("[notifications]")
+        );
+        let on = HubConfig::parse(&format!(
+            "{}\n[notifications]\nenabled = true\nallow_hosts = [\"alerts.example.com\"]\n\
+             allow_private_hosts = [\"chat.internal\"]\n",
+            minimal()
+        ))
+        .unwrap();
+        assert!(on.notifications.enabled);
+        assert_eq!(on.notifications.allow_hosts, ["alerts.example.com"]);
+        assert_eq!(on.notifications.allow_private_hosts, ["chat.internal"]);
+        for key in ["allow_hosts", "allow_private_hosts"] {
+            for bad in [
+                "https://alerts.example.com",
+                "Alerts.example.com",
+                "a.example.com:8443",
+            ] {
+                let err = HubConfig::parse(&format!(
+                    "{}\n[notifications]\n{key} = [\"{bad}\"]\n",
+                    minimal()
+                ))
+                .unwrap_err()
+                .to_string();
+                assert!(err.contains(&format!("notifications.{key}")), "{err}");
+            }
+        }
+        assert!(
+            HubConfig::parse(&format!(
+                "{}\n[notifications]\nenabled = true\nverbose = 1\n",
                 minimal()
             ))
             .is_err()
