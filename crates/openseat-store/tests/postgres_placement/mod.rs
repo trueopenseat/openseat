@@ -113,7 +113,7 @@ fn total(entries: &[Entry]) -> u32 {
 /// Calls the write method `method` of placement once, on rows it makes
 /// first. False for a method that is not one of them.
 pub async fn call(store: &PgStore, method: &str) -> bool {
-    const METHODS: [&str; 10] = [
+    const METHODS: [&str; 11] = [
         "claim_place",
         "release_place",
         "shrink_place",
@@ -124,6 +124,7 @@ pub async fn call(store: &PgStore, method: &str) -> bool {
         "set_own_entries",
         "hold_space",
         "free_space",
+        "free_ended_holder",
     ];
     if !METHODS.contains(&method) {
         return false;
@@ -170,6 +171,16 @@ pub async fn call(store: &PgStore, method: &str) -> bool {
         ),
         "hold_space" => drop(store.hold_space(space, id).await.unwrap()),
         "free_space" => drop(store.free_space(space, id).await.unwrap()),
+        "free_ended_holder" => {
+            let Leased::Held(lease) = store
+                .hold_lease("janitor", id, Duration::from_secs(60))
+                .await
+                .unwrap()
+            else {
+                panic!("the lease was not given");
+            };
+            let _ = store.free_ended_holder(space, id, &lease).await.unwrap();
+        }
         _ => unreachable!(),
     }
     true
@@ -193,6 +204,7 @@ async fn the_placement_row_is_locked_first_and_after_the_space_s_own() {
         "set_own_entries",
         "hold_space",
         "free_space",
+        "free_ended_holder",
     ] {
         assert!(call(&store, method).await);
         store.record(false);

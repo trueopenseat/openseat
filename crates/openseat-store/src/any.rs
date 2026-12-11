@@ -1200,5 +1200,7 @@ forward! {
         fn hold_space(space: SpaceId, node: &NodeId) -> StoreResult<Option<NodeId>>;
         fn free_space(space: SpaceId, node: &NodeId) -> StoreResult<bool>;
         fn holder_of(space: SpaceId) -> StoreResult<Option<NodeId>>;
+        fn spaces_held_by(node: &NodeId) -> StoreResult<Vec<SpaceId>>;
+        fn free_ended_holder(space: SpaceId, node: &NodeId, lease: &LeaseHeld) -> StoreResult<bool>;
     }
 }

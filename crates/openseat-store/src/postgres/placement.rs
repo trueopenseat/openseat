@@ -15,11 +15,13 @@
 //! succession changes the entries of the member it ends, so it locks them
 //! before it takes that member's lock alone (C115(2)).
 
+use super::events::INSERT_EVENTS;
+use super::leases::named_lease_lost;
 use super::tx::{COUNTER_GONE, End, Tx, TxError, TxResult};
 use super::{PgStore, get, parsed, sql, word};
 use crate::model::{
-    BelowMinimum, Claimed, Dropped, Entry, MemberState, NodeId, PlaceClaim, PlacementRow,
-    Restamped, RunningPlaces,
+    BelowMinimum, Claimed, Dropped, Entry, LeaseHeld, MemberState, NodeId, PlaceClaim,
+    PlacementRow, Restamped, RunningPlaces,
 };
 use crate::placement::{self as rules, Facts, Held, HolderWrite, Row, Shrunk, Stamped};
 use crate::repo::{PlacementRepo, StoreError, StoreResult};
@@ -41,6 +43,15 @@ const CLEAR_HOLDER: &str = "UPDATE space_placement SET holder = NULL WHERE space
 
 const FREE_HOLDER: &str =
     "UPDATE space_placement SET holder = NULL WHERE space_id = $1 AND holder = $2";
+
+/// The spaces a member holds, in the order of their ids.
+const SPACES_HELD_BY: &str =
+    "SELECT space_id FROM space_placement WHERE holder = $1 ORDER BY space_id";
+
+/// The name of an ended member: the holder is freed only for one.
+const ENDED_NAME: &str = "SELECT name FROM nodes WHERE id = $1 AND ended_at IS NOT NULL";
+
+const FREED_NOW: &str = "SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS now";
 
 const SPACE_EXISTS: &str = "SELECT 1 AS found FROM spaces WHERE id = $1";
 
@@ -1001,6 +1012,62 @@ impl PlacementRepo for PgStore {
             .await?
             .flatten()
             .map(NodeId))
+    }
+
+    async fn spaces_held_by(&self, node: &NodeId) -> StoreResult<Vec<SpaceId>> {
+        self.fetch_list(sql(SPACES_HELD_BY).bind(node.as_str()), |row| {
+            parsed(row, "space_id")
+        })
+        .await
+    }
+
+    async fn free_ended_holder(
+        &self,
+        space: SpaceId,
+        node: &NodeId,
+        lease: &LeaseHeld,
+    ) -> StoreResult<bool> {
+        let space = space.to_string();
+        with_retry!(self, "free_ended_holder", |tx| {
+            tx.guard_placement(&space).await?;
+            let name: Option<String> = tx
+                .optional(sql(ENDED_NAME).bind(node.as_str()), |row| get(row, "name"))
+                .await?;
+            let freed = match name {
+                Some(_) => {
+                    tx.execute(sql(FREE_HOLDER).bind(&space).bind(node.as_str()))
+                        .await?
+                        > 0
+                }
+                None => false,
+            };
+            if freed {
+                tx.execute(sql(BUMP).bind(&space)).await?;
+                let now = tx
+                    .one(sql(FREED_NOW), |row| get::<i64, _>(row, "now"))
+                    .await?;
+                let detail = serde_json::json!({
+                    "node": node.as_str(),
+                    "name": name,
+                });
+                tx.execute(
+                    sql(INSERT_EVENTS)
+                        .bind(vec![openseat_types::id::EventId::new().to_string()])
+                        .bind(vec![now])
+                        .bind(vec![Some(space.clone())])
+                        .bind(vec![None::<String>])
+                        .bind(vec!["space.holder_freed".to_owned()])
+                        .bind(vec![None::<String>])
+                        .bind(vec![detail.to_string()])
+                        .bind(vec![None::<String>]),
+                )
+                .await?;
+            }
+            if !tx.lease_held(lease).await? {
+                return Err(named_lease_lost(&lease.name).into());
+            }
+            Ok(End::Commit(freed))
+        })
     }
 
     async fn bound_instance(&self, space: SpaceId, user: UserId) -> StoreResult<Option<NodeId>> {

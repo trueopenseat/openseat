@@ -15,8 +15,8 @@
 
 use super::{Query, SqliteStore, execute, fetch_list, fetch_opt, get, map_error, parsed, word};
 use crate::model::{
-    BelowMinimum, Claimed, Dropped, Entry, MemberState, NodeId, PlaceClaim, PlacementRow,
-    Restamped, RunningPlaces,
+    BelowMinimum, Claimed, Dropped, Entry, LeaseHeld, MemberState, NodeId, PlaceClaim,
+    PlacementRow, Restamped, RunningPlaces,
 };
 use crate::placement::{self as rules, Facts, Held, HolderWrite, Row, Shrunk, Stamped};
 use crate::repo::{PlacementRepo, StoreError, StoreResult};
@@ -114,6 +114,17 @@ const BOUND_OF_NODE_IN_SPACE: &str = "SELECT user_id, count FROM bound_instances
     WHERE space_id = ?1 AND node_id = ?2 ORDER BY user_id";
 
 const SET_MINIMUM: &str = "UPDATE space_placement SET minimum = ?2 WHERE space_id = ?1";
+
+/// The spaces a member holds, in the order of their ids.
+const SPACES_HELD_BY: &str =
+    "SELECT space_id FROM space_placement WHERE holder = ?1 ORDER BY space_id";
+
+/// The name of an ended member: the holder is freed only for one.
+const ENDED_NAME: &str = "SELECT name FROM nodes WHERE id = ?1 AND ended_at IS NOT NULL";
+
+const HOLDER_FREED_EVENT: &str = "INSERT INTO events (id, created_at, space_id, actor_id, kind,
+        reason, detail, source_addr)
+    VALUES (?1, ?2, ?3, NULL, 'space.holder_freed', NULL, ?4, NULL)";
 
 const BUMP: &str = "UPDATE space_placement SET revision = revision + 1 WHERE space_id = ?1";
 
@@ -922,6 +933,63 @@ impl PlacementRepo for SqliteStore {
             .flatten()
             .map(NodeId),
         )
+    }
+
+    async fn spaces_held_by(&self, node: &NodeId) -> StoreResult<Vec<SpaceId>> {
+        fetch_list(
+            q(SPACES_HELD_BY).bind(node.as_str().to_owned()),
+            &self.readers,
+            |row| parsed(row, "space_id"),
+        )
+        .await
+    }
+
+    async fn free_ended_holder(
+        &self,
+        space: SpaceId,
+        node: &NodeId,
+        lease: &LeaseHeld,
+    ) -> StoreResult<bool> {
+        let space = space.to_string();
+        let now = super::members::now_ms();
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let name = fetch_opt(
+            q(ENDED_NAME).bind(node.as_str().to_owned()),
+            &mut *tx,
+            |row| get::<String>(row, "name"),
+        )
+        .await?;
+        let freed = match &name {
+            Some(_) => {
+                execute(
+                    q(FREE_HOLDER)
+                        .bind(space.clone())
+                        .bind(node.as_str().to_owned()),
+                    &mut *tx,
+                )
+                .await?
+                    > 0
+            }
+            None => false,
+        };
+        if freed {
+            bump(&mut tx, &space).await?;
+            let detail = serde_json::json!({ "node": node.as_str(), "name": name });
+            execute(
+                q(HOLDER_FREED_EVENT)
+                    .bind(openseat_types::id::EventId::new().to_string())
+                    .bind(now)
+                    .bind(space.clone())
+                    .bind(detail.to_string()),
+                &mut *tx,
+            )
+            .await?;
+        }
+        if !super::members::lease_held(&mut tx, lease, now).await? {
+            return Err(super::members::lease_lost(&lease.name));
+        }
+        tx.commit().await.map_err(map_error)?;
+        Ok(freed)
     }
 
     async fn bound_instance(&self, space: SpaceId, user: UserId) -> StoreResult<Option<NodeId>> {

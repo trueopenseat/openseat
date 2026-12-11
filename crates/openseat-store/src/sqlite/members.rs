@@ -214,7 +214,7 @@ const DROP_LEASE: &str = "UPDATE leases SET expires_at = ?4, updated_at = ?4,
     WHERE name = ?1 AND holder = ?2 AND fencing = ?3 AND expires_at > ?4";
 
 /// The host's clock, in ms.
-fn now_ms() -> Millis {
+pub(super) fn now_ms() -> Millis {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| {
@@ -422,7 +422,7 @@ async fn clean_on(
     })
 }
 
-async fn lease_held(
+pub(super) async fn lease_held(
     conn: &mut SqliteConnection,
     lease: &LeaseHeld,
     now: Millis,
@@ -440,7 +440,7 @@ async fn lease_held(
     .is_some())
 }
 
-fn lease_lost(name: &str) -> StoreError {
+pub(super) fn lease_lost(name: &str) -> StoreError {
     StoreError::Unavailable(format!(
         "the lease `{name}` is no longer held by this member: nothing was committed"
     ))

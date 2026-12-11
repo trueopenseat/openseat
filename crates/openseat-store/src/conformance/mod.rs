@@ -756,6 +756,11 @@ where
         .await;
         boxed(placement::entries_of_ended_members, &open().await).await;
         boxed(
+            placement::an_ended_holder_is_freed_under_the_janitor_s_lease,
+            &open().await,
+        )
+        .await;
+        boxed(
             claims::a_cleaned_member_lets_go_of_its_claims,
             &open().await,
         )
