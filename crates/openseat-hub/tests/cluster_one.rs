@@ -637,6 +637,21 @@ fn thirty_browsers_reach_the_holder_by_their_second_request_and_stay() {
     let host = at_balancer(&cluster, SPACE);
     let roam = at_balancer(&cluster, "roam");
 
+    // Every node knows the space (a node builds the specification of a
+    // space it has not heard of within the poll of the nodes), and then
+    // none has been asked for a while: the first page of each browser is
+    // at a node with no answer of its claim to go by.
+    eventually(
+        "every node to know the space",
+        Duration::from_secs(150),
+        || {
+            (0..3).all(|node| {
+                let status = ask(cluster.node(node), &token, true, None).status;
+                status == 200 || status == 307
+            })
+        },
+    );
+    std::thread::sleep(Duration::from_secs(3));
     // No visitors are kept at the nodes: a node that has not been asked
     // for the space holds the first page for the claim's answer (C158(2)),
     // and the browser is sent on at once.
@@ -647,16 +662,29 @@ fn thirty_browsers_reach_the_holder_by_their_second_request_and_stay() {
         // space: it is sent on, once, with the balancer's cookie. The
         // holder is reached by the second request at the latest, and the
         // browser is never sent on twice in a row.
+        let began = Instant::now();
         let mut statuses = vec![page_through(browser, &token, "/")];
+        let first_took = began.elapsed();
         if statuses[0].status == 307 {
             sent_on += 1;
             statuses.push(page_through(browser, &token, "/"));
         }
         let seen: Vec<u16> = statuses.iter().map(|reply| reply.status).collect();
+        if statuses.last().unwrap().status != 200 {
+            let direct: Vec<u16> = (0..3)
+                .map(|node| ask(cluster.node(node), &token, true, None).status)
+                .collect();
+            panic!(
+                "browser {number} did not reach the holder by its second request: {seen:?} \
+                 (the first took {first_took:?}; the holder is node {held_index}; a page at \
+                 each node now: {direct:?}) {}",
+                statuses.last().unwrap().text()
+            );
+        }
         assert_eq!(
             statuses.last().unwrap().status,
             200,
-            "browser {number} did not reach the holder by its second request: {seen:?} {}",
+            "browser {number} did not reach the holder by its second request: {seen:?} (the first took {first_took:?}) {}",
             statuses.last().unwrap().text()
         );
         assert_eq!(

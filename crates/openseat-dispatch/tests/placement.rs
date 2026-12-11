@@ -1764,6 +1764,17 @@ async fn the_first_page_of_a_one_node_space_waits_for_the_claim() {
     };
     assert_eq!(refusal.code, ErrorCode::NodeSpaceElsewhere);
     assert_eq!(refusal.holder.as_deref(), Some("name-of-the-holder"));
+    // Within the belief of the answer, the next page is told at once; after
+    // it, the claim is asked again and the page waits for that answer too.
+    for pause in [1, 5, 5] {
+        h.run(secs(pause)).await;
+        let page = asking_a_page(&h, &app);
+        h.run(secs(3)).await;
+        let Acquired::AtCapacity(refusal) = page.await.unwrap() else {
+            panic!("a later page was not told who holds the space (after {pause} s)");
+        };
+        assert_eq!(refusal.code, ErrorCode::NodeSpaceElsewhere);
+    }
 
     // Not kept on one node: the starting page, at once.
     let places = Places::default();
