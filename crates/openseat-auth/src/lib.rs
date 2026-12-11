@@ -255,6 +255,16 @@ impl Principal {
         self.dashboard.is_some()
     }
 
+    /// Whether the credential is a sign-in session whose person proved who
+    /// they are within fifteen minutes (design, C7): what a dashboard token
+    /// bound to it would have.
+    pub fn has_fresh_session_sign_in(&self, now: Millis) -> bool {
+        self.session.is_some()
+            && self
+                .session_signed_in_at
+                .is_some_and(|at| at <= now + MINUTE && now - at <= dashboard::FRESH_SIGN_IN)
+    }
+
     /// Whether the dashboard's session signed in by proof within fifteen
     /// minutes (design, C7). False for any other credential.
     pub fn has_fresh_dashboard_sign_in(&self, now: Millis) -> bool {

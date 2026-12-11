@@ -77,11 +77,10 @@ function root(): HTMLElement {
 function failureText(e: unknown): string {
   const f = e as Partial<ApiFailure>;
   // Two refusals of the dashboard's token that are no fault of the request.
-  // The Hub has no page that signs the person in again and sends them back
-  // here (its "sign in again" is a form on the tokens page, which returns to
-  // that page), so the words say what to do.
+  // An administrator's read needs a sign-in within the last 15 minutes: the
+  // Hub's page that asks again sends the browser back to this screen.
   if (f.code === "auth.fresh_signin_required") {
-    return "This needs a fresh sign-in. Sign in again at the Hub, then reload this screen.";
+    return "This needs a sign-in within the last 15 minutes. Sign in again, and you come back to this screen.";
   }
   if (f.code === "auth.review_required") {
     return "This change needs a review, which this screen does not make.";
@@ -94,10 +93,7 @@ function failureText(e: unknown): string {
 }
 
 function failed(e: unknown): HTMLElement {
-  const again =
-    (e as Partial<ApiFailure>).code === "auth.fresh_signin_required"
-      ? [" ", link(getHubOrigin() + "/auth/account/tokens", "Sign in again at the Hub")]
-      : [];
+  const again = (e as Partial<ApiFailure>).code === "auth.fresh_signin_required" ? [" ", freshSignInButton()] : [];
   return h("p", { role: "alert", class: "problem" }, failureText(e), ...again);
 }
 
@@ -613,7 +609,9 @@ async function show(): Promise<void> {
     return;
   }
   const [first, name, tab, id] = parts;
-  if (first === "spaces" && name !== undefined) {
+  if (first === "admin") {
+    await adminScreen(mine, name ?? "users");
+  } else if (first === "spaces" && name !== undefined) {
     await spaceScreen(mine, name, tab ?? "status", id ?? null);
   } else {
     await listScreen(mine);

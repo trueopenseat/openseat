@@ -123,9 +123,9 @@ let trip: Promise<boolean> | null = null;
 // Sends the browser to the Hub to sign in (if it must) and come back with a
 // code. Gives up (answers false) after a few tries in one tab, so that a Hub
 // that keeps sending it back cannot make a loop.
-function goThroughTheHub(): Promise<boolean> {
+function goThroughTheHub(path: string = "/auth/dashboard"): Promise<boolean> {
   if (trip === null) {
-    trip = makeTrip().then((going) => {
+    trip = makeTrip(path).then((going) => {
       if (!going) {
         trip = null;
       }
@@ -135,7 +135,10 @@ function goThroughTheHub(): Promise<boolean> {
   return trip;
 }
 
-async function makeTrip(): Promise<boolean> {
+// `path` is the Hub's page the browser starts at: the one that gives a code, or
+// the one that asks the person to sign in again first (`/auth/dashboard/fresh`)
+// and then gives it; the way back is the same.
+async function makeTrip(path: string): Promise<boolean> {
   const tried = attemptsMade();
   if (tried >= MAX_ATTEMPTS) {
     return false;
@@ -154,7 +157,7 @@ async function makeTrip(): Promise<boolean> {
   }
   const challenge = await digestOf(secret);
   const query = new URLSearchParams({ challenge, state });
-  window.location.assign(getHubOrigin() + "/auth/dashboard?" + query.toString());
+  window.location.assign(getHubOrigin() + path + "?" + query.toString());
   return true;
 }
 

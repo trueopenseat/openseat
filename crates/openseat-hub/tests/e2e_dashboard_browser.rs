@@ -709,3 +709,139 @@ fn the_dashboard_shows_addresses_a_source_and_mail_and_changes_them_by_reviews()
         );
     }
 }
+
+/// A session of `name` that signed in `age` ago by proof, with its cookie.
+fn cookie_aged(hub: &PlainHub, name: &str, age: i64) -> String {
+    use openseat_auth::session::CookieKind;
+    use openseat_store::model::Session;
+    use openseat_store::repo::{SessionRepo, UserRepo};
+    use openseat_types::id::SessionId;
+    let value = "o".repeat(43);
+    hub.runtime.block_on(async {
+        let user = hub.app.store.user_by_name(name).await.unwrap().unwrap();
+        let now = hub.app.now();
+        let session = Session {
+            id: SessionId::new(),
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            user_id: user.id,
+            value_hash: openseat_secrets::token_hash(&value),
+            expires_at: now + 3_600_000,
+            last_seen_at: now,
+            signed_in_at: Some(now - age),
+            not_after: None,
+        };
+        hub.app.store.insert_session(&session).await.unwrap();
+        let cookie = hub
+            .app
+            .auth
+            .cookies()
+            .set(CookieKind::Session, &value, false)
+            .unwrap();
+        cookie.split(';').next().unwrap().to_owned()
+    })
+}
+
+#[test]
+fn the_dashboard_asks_an_administrator_to_sign_in_again_and_changes_users_and_groups_by_reviews() {
+    if skipped() {
+        return;
+    }
+    require_playwright();
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    // The administrator's session signed in twenty minutes ago.
+    let cookie = cookie_aged(&hub, "admin", 20 * 60_000);
+    let seen = drive(
+        "dashboard_admin.cjs",
+        &json!({
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "cookie": cookie,
+            "other": alice.cookie,
+            "password": plain_hub::PASSWORD,
+        }),
+        String::new,
+    );
+    eprintln!("browser: Chromium {}", seen["browser"]);
+    assert_eq!(seen["ok"], true, "{seen:#}");
+    let text = |key: &str| seen[key].as_str().unwrap_or_default().to_owned();
+    // An old sign-in is asked for again, on the Hub's page, and the browser
+    // comes back to the same screen.
+    assert!(
+        text("stale_screen").contains("within the last 15 minutes"),
+        "{seen}"
+    );
+    assert!(
+        text("fresh_page").contains("Type your password again"),
+        "{seen}"
+    );
+    assert!(text("after_fresh_url").contains("#/admin/users"), "{seen}");
+    assert!(text("users_after_fresh").contains("admin"), "{seen}");
+    // The reviews say what they do, name an account or a group, and ask for
+    // the password and the name.
+    for (key, words, named) in [
+        (
+            "create_review",
+            "The account dora is created with the role viewer",
+            "account",
+        ),
+        ("role_review", "changes from viewer to publisher", "account"),
+        (
+            "disable_review",
+            "is disabled: it cannot sign in",
+            "account",
+        ),
+        (
+            "enable_review",
+            "is enabled: it can sign in again",
+            "account",
+        ),
+        (
+            "group_review",
+            "The group crew is created with the members dora",
+            "group",
+        ),
+        ("remove_review", "loses dora (id", "group"),
+        ("delete_review", "is deleted, with its memberships", "group"),
+    ] {
+        let page = text(key);
+        assert!(page.contains(words), "{key}: {seen}");
+        assert!(
+            page.contains(&format!("type the name of the {named}")),
+            "{key}: {seen}"
+        );
+        assert!(page.contains("Type your password again"), "{key}: {seen}");
+    }
+    // The one-time password is on the Hub's page and nowhere else.
+    let otp = text("one_time_password");
+    assert!(otp.len() >= 12, "{seen}");
+    assert!(text("created_page").contains(&otp), "{seen}");
+    assert!(!text("users_after_fresh").contains(&otp), "{seen}");
+    assert!(!text("final_storage").contains(&otp), "{seen}");
+    assert!(text("own_row").contains("Your account"), "{seen}");
+    assert_eq!(seen["refused_here"], true, "{seen}");
+    assert_eq!(seen["other_links"], 0, "{seen}");
+    // Nothing but reviews, and the token's own exchange, was asked of the Hub.
+    for post in seen["posts"].as_array().unwrap() {
+        let post = post.as_str().unwrap();
+        assert!(
+            post == "POST /api/v1/reviews"
+                || post.ends_with("/dashboard-token")
+                || post.ends_with("/dashboard-token/renew"),
+            "{post}"
+        );
+    }
+    assert!(seen["overflow_at_320"].as_i64().unwrap() <= 0, "{seen}");
+    assert_eq!(seen["final_storage"], "{}", "{seen}");
+    for error in seen["console_errors"].as_array().unwrap() {
+        assert!(
+            error
+                .as_str()
+                .unwrap()
+                .starts_with("Failed to load resource: the server responded with a status of 4"),
+            "{error}"
+        );
+    }
+}

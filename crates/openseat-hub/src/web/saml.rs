@@ -166,6 +166,12 @@ pub async fn acs(
             StatusCode::SEE_OTHER,
             &crate::api::reviews::page_path(&review),
         ),
+        // The sign-in again was for the dashboard's reads of an
+        // administrator: the proof is on the session, and the exchange of
+        // the dashboard's code goes on (D4a).
+        Ok(CallbackOutcome::DashboardProved { return_to }) => {
+            redirect(StatusCode::SEE_OTHER, &safe_return(&return_to))
+        }
         Err(error) => {
             if let Some(metrics) = &app.metrics {
                 metrics.sign_in_attempt(&id, outcome(Err(error.code)));

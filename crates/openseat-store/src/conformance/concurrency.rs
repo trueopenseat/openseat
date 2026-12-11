@@ -1046,3 +1046,61 @@ pub async fn version_numbers_round_after_round<S: Store + Clone + 'static>(store
     assert_eq!(newest.len() as i64, highest);
     assert_eq!(newest[0].number, highest);
 }
+
+/// Two administrators, the only ones, each disable the other at the same
+/// time: exactly one write is made, the other is refused with `InUse`, and an
+/// enabled administrator is left. Run again with a demotion for a disabling.
+pub async fn two_administrators_cannot_take_each_other_away<S: Store + Clone + 'static>(store: &S) {
+    for round in 0..6 {
+        // Only these two are enabled administrators.
+        for mut other in store.list_users().await.unwrap() {
+            if other.role == crate::model::ServerRole::Admin && !other.disabled {
+                other.disabled = true;
+                store.update_user(&other).await.unwrap();
+            }
+        }
+        let mut a = user(&format!("admin-a-{round}"));
+        let mut b = user(&format!("admin-b-{round}"));
+        a.role = crate::model::ServerRole::Admin;
+        b.role = crate::model::ServerRole::Admin;
+        store.insert_user(&a).await.unwrap();
+        store.insert_user(&b).await.unwrap();
+        let (mut a_out, mut b_out) = (a.clone(), b.clone());
+        if round % 2 == 0 {
+            a_out.disabled = true;
+            b_out.disabled = true;
+        } else {
+            a_out.role = crate::model::ServerRole::Viewer;
+            b_out.role = crate::model::ServerRole::Viewer;
+        }
+        let first = {
+            let store = store.clone();
+            tokio::spawn(async move { store.update_user_keeping_an_admin(&a_out).await })
+        };
+        let second = {
+            let store = store.clone();
+            tokio::spawn(async move { store.update_user_keeping_an_admin(&b_out).await })
+        };
+        let results = [first.await.unwrap(), second.await.unwrap()];
+        let won = results.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(won, 1, "exactly one succeeds: {results:?}");
+        assert!(
+            results.contains(&Err(StoreError::InUse)),
+            "the other is refused: {results:?}"
+        );
+        let left = store
+            .list_users()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|u| u.role == crate::model::ServerRole::Admin && !u.disabled)
+            .count();
+        assert_eq!(left, 1, "an enabled administrator is left");
+    }
+    // A change that does not take an administrator away is not held up.
+    let mut c = user("admin-c");
+    c.role = crate::model::ServerRole::Admin;
+    store.insert_user(&c).await.unwrap();
+    c.email = Some("c@example.org".to_owned());
+    assert!(store.update_user_keeping_an_admin(&c).await.is_ok());
+}

@@ -158,7 +158,10 @@ pub async fn update(
     }
     let mut otp = None;
     if body.reset_password {
-        let reset = app.auth.reset_password(&caller.p, user.id).await?;
+        let reset = app
+            .auth
+            .reset_password(&caller.p, user.id, user.revision)
+            .await?;
         user = reset.user;
         otp = Some(reset.password);
     }
