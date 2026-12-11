@@ -1,6 +1,6 @@
 //! `space_notify` and `notify_outbox` (webhooks, §4, §10).
 
-use super::spaces::{LOCK_SPACE, space_exists};
+use super::spaces::LOCK_SPACE;
 use super::tx::{End, Tx, TxResult};
 use super::{PgStore, corrupt, get, parsed, parsed_opt, sql, word};
 use crate::model::{
@@ -218,8 +218,19 @@ impl NotifyRepo for PgStore {
             // The revision compared is that of a row that may not exist:
             // two first writes at once would both see none.
             tx.guard_row(sql(LOCK_SPACE).bind(&id)).await?;
-            if !space_exists(tx, &id).await? {
+            let Some(owner) = tx
+                .optional(
+                    sql("SELECT owner_id FROM spaces WHERE id = $1").bind(&id),
+                    |row| get::<String, _>(row, "owner_id"),
+                )
+                .await?
+            else {
                 return Err(StoreError::NotFound.into());
+            };
+            // The owner the row is written for is the space's, under the
+            // guard: a transfer made meanwhile is a conflict (C30).
+            if owner != notify.owner_id.to_string() {
+                return Err(StoreError::Conflict.into());
             }
             let current = tx
                 .optional(sql(NOTIFY).bind(&id), notify_from)
@@ -359,11 +370,29 @@ impl NotifyRepo for PgStore {
     async fn notify_delivered(
         &self,
         space: SpaceId,
+        revision: i64,
         row: DeliveryId,
         outcome: &str,
         now: Millis,
     ) -> StoreResult<bool> {
         with_retry!(self, "notify_delivered", |tx| {
+            // The row is held at the revision the sender read: a record that
+            // comes after a change of the receiver finds another revision and
+            // writes nothing (C15).
+            let held = tx
+                .optional(
+                    sql(
+                        "SELECT 1 FROM space_notify WHERE space_id = $1 AND revision = $2
+                         FOR UPDATE",
+                    )
+                    .bind(space.to_string())
+                    .bind(revision),
+                    |_| Ok(()),
+                )
+                .await?;
+            if held.is_none() {
+                return Ok(End::Commit(false));
+            }
             let deleted = tx
                 .execute(
                     sql("DELETE FROM notify_outbox WHERE id = $1 AND space_id = $2")
@@ -389,12 +418,30 @@ impl NotifyRepo for PgStore {
     async fn notify_retry(
         &self,
         space: SpaceId,
+        revision: i64,
         row: DeliveryId,
         next_attempt_at: Millis,
         outcome: &str,
         now: Millis,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<bool> {
         with_retry!(self, "notify_retry", |tx| {
+            // The row is held at the revision the sender read: a record that
+            // comes after a change of the receiver finds another revision and
+            // writes nothing (C15).
+            let held = tx
+                .optional(
+                    sql(
+                        "SELECT 1 FROM space_notify WHERE space_id = $1 AND revision = $2
+                         FOR UPDATE",
+                    )
+                    .bind(space.to_string())
+                    .bind(revision),
+                    |_| Ok(()),
+                )
+                .await?;
+            if held.is_none() {
+                return Ok(End::Commit(false));
+            }
             tx.execute(
                 sql("UPDATE notify_outbox SET attempts = attempts + 1
                      WHERE id = $1 AND space_id = $2")
@@ -414,19 +461,37 @@ impl NotifyRepo for PgStore {
                 .bind(space.to_string()),
             )
             .await?;
-            Ok(End::Commit(()))
+            Ok(End::Commit(true))
         })
     }
 
     async fn notify_give_up(
         &self,
         space: SpaceId,
+        revision: i64,
         row: DeliveryId,
         next_attempt_at: Millis,
         outcome: &str,
         now: Millis,
     ) -> StoreResult<bool> {
         with_retry!(self, "notify_give_up", |tx| {
+            // The row is held at the revision the sender read: a record that
+            // comes after a change of the receiver finds another revision and
+            // writes nothing (C15).
+            let held = tx
+                .optional(
+                    sql(
+                        "SELECT 1 FROM space_notify WHERE space_id = $1 AND revision = $2
+                         FOR UPDATE",
+                    )
+                    .bind(space.to_string())
+                    .bind(revision),
+                    |_| Ok(()),
+                )
+                .await?;
+            if held.is_none() {
+                return Ok(End::Commit(false));
+            }
             let deleted = tx
                 .execute(
                     sql("DELETE FROM notify_outbox WHERE id = $1 AND space_id = $2")

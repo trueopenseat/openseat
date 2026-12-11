@@ -316,6 +316,22 @@ pub async fn calls_are_counted_by_the_hour<S: Store>(store: &S) {
     );
     let stored = store.hook(hook.id).await.unwrap().unwrap();
     assert_eq!((stored.window_hour, stored.window_count), (hour + HOUR, 1));
+    // A call counted for an hour before the window's is in the window: the
+    // count does not start over and the window does not go back.
+    assert_eq!(
+        store.count_hook_call(hook.id, hour, 3).await.unwrap(),
+        HookCounted::Counted { count: 2 }
+    );
+    let stored = store.hook(hook.id).await.unwrap().unwrap();
+    assert_eq!((stored.window_hour, stored.window_count), (hour + HOUR, 2));
+    assert_eq!(
+        store.count_hook_call(hook.id, hour, 3).await.unwrap(),
+        HookCounted::Counted { count: 3 }
+    );
+    assert_eq!(
+        store.count_hook_call(hook.id, hour, 3).await.unwrap(),
+        HookCounted::AtLimit
+    );
     assert_eq!(
         store.count_hook_call(HookId::new(), hour, 3).await.unwrap(),
         HookCounted::NoHook

@@ -757,6 +757,11 @@ impl RunRepo for SqliteStore {
             return Err(StoreError::Conflict);
         }
         super::schedules::sync_schedule(&mut tx, space).await?;
+        // An activation that writes another owner suspends the notification
+        // like any change of owner (webhooks, C30).
+        if before.owner_id != space.owner_id {
+            super::notify::suspend_for_owner_change(&mut tx, &id, space.updated_at).await?;
+        }
         let moved = super::variants::gone_and_returned(&mut tx, &before, space).await?;
         drop_changed_variants(&mut tx, space, space.updated_at).await?;
         if previous != output {

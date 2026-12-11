@@ -214,10 +214,10 @@ impl HookRepo for PgStore {
             let counted = tx
                 .optional(
                     sql("UPDATE space_hooks SET
-                            window_count = CASE WHEN window_hour <> $1 THEN 1
+                            window_count = CASE WHEN window_hour < $1 THEN 1
                                            ELSE window_count + 1 END,
-                            window_hour = $1
-                         WHERE id = $2 AND $3 > 0 AND (window_hour <> $1 OR window_count < $3)
+                            window_hour = GREATEST(window_hour, $1::bigint)
+                         WHERE id = $2 AND $3 > 0 AND (window_hour < $1 OR window_count < $3)
                          RETURNING window_count")
                     .bind(hour)
                     .bind(id.to_string())

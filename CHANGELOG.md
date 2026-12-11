@@ -10,7 +10,7 @@ See the status and the known limitations in the [README](./README.md).
 
 ### Webhooks W1: the store and the types of hooks and notifications
 
-- Migration 31 (`hooks`, on SQLite and PostgreSQL; 30 is left to another piece)
+- Migration 31 (`hooks`, on SQLite and PostgreSQL; 30 is piece 5.2c3's)
   adds the tables `space_hooks`, `space_notify` and `notify_outbox`, the column
   `runs.hook_id`, and the columns `sources.poll_requested_at` and
   `sources.early_polled_at`. The two poll marks are outside `sources.revision`:
@@ -23,8 +23,15 @@ See the status and the known limitations in the [README](./README.md).
   (at most once a minute), and a notification with its outbox and the caps of
   the outbox (a space, a dead space, an owner, the Hub; the oldest row goes and
   is counted). A change of a space's owner suspends its notification and
-  deletes its waiting rows in the same transaction. The rows of a space go
-  with it.
+  deletes its waiting rows in the same transaction, also when the owner is
+  written by an activation; a notification is written only for the owner the
+  space has under its guard (`Conflict` otherwise). The rows of a space go
+  with it. When the owner's cap of the outbox is hit, the oldest row of the
+  owner's fullest space is dropped (and counted on that space), not the
+  oldest of the space that was written to. The three records of a send
+  (`notify_delivered`, `notify_retry`, `notify_give_up`) take the revision of
+  the notification the sender read and write nothing for another one. The
+  hourly count of a hook starts over only for a later hour.
 - `delete_tokens_of_user` is now `delete_credentials_of_user`: a user's tokens
   and run hooks go in one transaction and the hooks are returned. Deleting a
   user deletes the user's run hooks too; push hooks belong to their space.
@@ -40,9 +47,12 @@ See the status and the known limitations in the [README](./README.md).
   a run whose trigger it does not know, from a newer Hub, instead of failing to
   read the whole list. `openseat runs` shows it as `unknown`. The Hub never
   stores or sends it, it is not among `RunTrigger::ALL`, and the store still
-  refuses a stored word it does not know. Every place that decides by the
-  trigger names it (a run of an unknown trigger is not retried, published or
-  mailed, and needs the `deploy` scope to cancel). It ships one release before
+  refuses a stored word it does not know. The places that match on the
+  trigger name it where it matters (a run of an unknown trigger is not
+  retried, published or mailed, and needs the `deploy` scope to cancel); the
+  gate of a taken run (`take_gate`) and the `matches!` tests keep their `_`
+  or `matches!` form, which is safe for a never-stored `Unknown`. The piece that
+  adds `Webhook` names it in every `match` (C24). It ships one release before
   the `webhook` trigger, so that a CLI of this release or later can list a
   space's runs once one has come through a hook; an older CLI cannot.
 

@@ -231,13 +231,18 @@ impl NotifyRepo for SqliteStore {
     ) -> StoreResult<SpaceNotify> {
         let id = notify.space_id.to_string();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
-        let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM spaces WHERE id = ?")
+        let owner: Option<String> = sqlx::query_scalar("SELECT owner_id FROM spaces WHERE id = ?")
             .bind(&id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(map_error)?;
-        if exists.is_none() {
+        let Some(owner) = owner else {
             return Err(StoreError::NotFound);
+        };
+        // The owner the row is written for is the space's: a transfer made
+        // meanwhile is a conflict (C30).
+        if owner != notify.owner_id.to_string() {
+            return Err(StoreError::Conflict);
         }
         let current: Option<i64> =
             sqlx::query_scalar("SELECT revision FROM space_notify WHERE space_id = ?")
@@ -390,11 +395,22 @@ impl NotifyRepo for SqliteStore {
     async fn notify_delivered(
         &self,
         space: SpaceId,
+        revision: i64,
         row: DeliveryId,
         outcome: &str,
         now: Millis,
     ) -> StoreResult<bool> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let held: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM space_notify WHERE space_id = ? AND revision = ?")
+                .bind(space.to_string())
+                .bind(revision)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_error)?;
+        if held.is_none() {
+            return Ok(false);
+        }
         let deleted = execute(
             sqlx::query("DELETE FROM notify_outbox WHERE id = ? AND space_id = ?")
                 .bind(row.to_string())
@@ -421,12 +437,23 @@ impl NotifyRepo for SqliteStore {
     async fn notify_retry(
         &self,
         space: SpaceId,
+        revision: i64,
         row: DeliveryId,
         next_attempt_at: Millis,
         outcome: &str,
         now: Millis,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<bool> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let held: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM space_notify WHERE space_id = ? AND revision = ?")
+                .bind(space.to_string())
+                .bind(revision)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_error)?;
+        if held.is_none() {
+            return Ok(false);
+        }
         execute(
             sqlx::query(
                 "UPDATE notify_outbox SET attempts = attempts + 1 WHERE id = ? AND space_id = ?",
@@ -450,18 +477,29 @@ impl NotifyRepo for SqliteStore {
         )
         .await?;
         tx.commit().await.map_err(map_error)?;
-        Ok(())
+        Ok(true)
     }
 
     async fn notify_give_up(
         &self,
         space: SpaceId,
+        revision: i64,
         row: DeliveryId,
         next_attempt_at: Millis,
         outcome: &str,
         now: Millis,
     ) -> StoreResult<bool> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let held: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM space_notify WHERE space_id = ? AND revision = ?")
+                .bind(space.to_string())
+                .bind(revision)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_error)?;
+        if held.is_none() {
+            return Ok(false);
+        }
         let deleted = execute(
             sqlx::query("DELETE FROM notify_outbox WHERE id = ? AND space_id = ?")
                 .bind(row.to_string())

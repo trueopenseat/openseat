@@ -202,6 +202,21 @@ where
     .await;
     boxed(notify::the_rows_of_a_space_go_with_it, &open().await).await;
     boxed(notify::sealed_values_are_sealed_again, &open().await).await;
+    boxed(
+        notify::a_late_record_does_not_touch_a_new_receiver,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::a_notification_is_written_for_the_spaces_owner,
+        &open().await,
+    )
+    .await;
+    boxed(
+        notify::an_activation_that_changes_the_owner_suspends_the_notification,
+        &open().await,
+    )
+    .await;
     boxed(crud::environments, &open().await).await;
     boxed(integrations::integrations_and_connections, &open().await).await;
     boxed(integrations::sources_and_removal, &open().await).await;

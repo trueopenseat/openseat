@@ -1082,9 +1082,9 @@ forward! {
         fn enqueue_notify(space: SpaceId, event: &str, payload: &str, now: Millis, caps: &NotifyCaps) -> StoreResult<NotifyEnqueued>;
         fn notify_rows(space: SpaceId) -> StoreResult<Vec<NotifyRow>>;
         fn due_notify_spaces(now: Millis, limit: u32) -> StoreResult<Vec<DueNotify>>;
-        fn notify_delivered(space: SpaceId, row: DeliveryId, outcome: &str, now: Millis) -> StoreResult<bool>;
-        fn notify_retry(space: SpaceId, row: DeliveryId, next_attempt_at: Millis, outcome: &str, now: Millis) -> StoreResult<()>;
-        fn notify_give_up(space: SpaceId, row: DeliveryId, next_attempt_at: Millis, outcome: &str, now: Millis) -> StoreResult<bool>;
+        fn notify_delivered(space: SpaceId, revision: i64, row: DeliveryId, outcome: &str, now: Millis) -> StoreResult<bool>;
+        fn notify_retry(space: SpaceId, revision: i64, row: DeliveryId, next_attempt_at: Millis, outcome: &str, now: Millis) -> StoreResult<bool>;
+        fn notify_give_up(space: SpaceId, revision: i64, row: DeliveryId, next_attempt_at: Millis, outcome: &str, now: Millis) -> StoreResult<bool>;
         fn give_up_old_notify_rows(written_before: Millis, outcome: &str, now: Millis) -> StoreResult<Vec<(SpaceId, i64)>>;
         fn sealed_notifications() -> StoreResult<Vec<SpaceNotify>>;
         fn reseal_notify(space: SpaceId, which: NotifySealed, old_key_id: &str, key_id: &str, ciphertext: &[u8]) -> StoreResult<bool>;

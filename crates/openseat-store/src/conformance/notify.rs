@@ -99,11 +99,11 @@ pub async fn a_notification_is_set_and_cleared<S: Store>(store: &S) {
     assert!(row.written);
     let id = store.notify_rows(report.id).await.unwrap()[0].id;
     store
-        .notify_retry(report.id, id, T0 + 500, "timeout", T0 + 2)
+        .notify_retry(report.id, 1, id, T0 + 500, "timeout", T0 + 2)
         .await
         .unwrap();
     store
-        .notify_give_up(report.id, id, T0 + 900, "gone", T0 + 3)
+        .notify_give_up(report.id, 1, id, T0 + 900, "gone", T0 + 3)
         .await
         .unwrap();
     let waiting = store.notify(report.id).await.unwrap().unwrap();
@@ -255,7 +255,7 @@ pub async fn the_outbox_keeps_its_caps<S: Store>(store: &S) {
     assert!(one.written);
     let row = store.notify_rows(c.id).await.unwrap()[0].id;
     store
-        .notify_give_up(c.id, row, T0 + 200, "gone", T0 + 101)
+        .notify_give_up(c.id, 1, row, T0 + 200, "gone", T0 + 101)
         .await
         .unwrap();
     assert!(store.notify(c.id).await.unwrap().unwrap().dead);
@@ -304,7 +304,7 @@ pub async fn rows_are_delivered_retried_and_given_up<S: Store>(store: &S) {
     assert_eq!(rows.len(), 2);
     assert!(rows[0].created_at <= rows[1].created_at);
     store
-        .notify_retry(a.id, rows[0].id, T0 + 60_000, "timeout", T0 + 11)
+        .notify_retry(a.id, 1, rows[0].id, T0 + 60_000, "timeout", T0 + 11)
         .await
         .unwrap();
     let waiting = store.notify(a.id).await.unwrap().unwrap();
@@ -323,13 +323,13 @@ pub async fn rows_are_delivered_retried_and_given_up<S: Store>(store: &S) {
     // A delivery deletes its row, once, and proves the space.
     assert!(
         store
-            .notify_delivered(a.id, rows[0].id, "200", T0 + 12)
+            .notify_delivered(a.id, 1, rows[0].id, "200", T0 + 12)
             .await
             .unwrap()
     );
     assert!(
         !store
-            .notify_delivered(a.id, rows[0].id, "200", T0 + 13)
+            .notify_delivered(a.id, 1, rows[0].id, "200", T0 + 13)
             .await
             .unwrap()
     );
@@ -345,13 +345,13 @@ pub async fn rows_are_delivered_retried_and_given_up<S: Store>(store: &S) {
     let last = store.notify_rows(a.id).await.unwrap()[0].id;
     assert!(
         !store
-            .notify_give_up(b.id, last, T0 + 5, "gone", T0 + 14)
+            .notify_give_up(b.id, 1, last, T0 + 5, "gone", T0 + 14)
             .await
             .unwrap()
     );
     assert!(
         store
-            .notify_give_up(a.id, last, T0 + 90_000, "gone", T0 + 15)
+            .notify_give_up(a.id, 1, last, T0 + 90_000, "gone", T0 + 15)
             .await
             .unwrap()
     );
@@ -555,4 +555,104 @@ pub async fn sealed_values_are_sealed_again<S: Store>(store: &S) {
             .unwrap()
     );
     let _ = DeliveryId::new();
+}
+
+pub async fn a_late_record_does_not_touch_a_new_receiver<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let (a, put) = notified(store, "a", &ada).await;
+    store
+        .enqueue_notify(a.id, "run.ended", "{}", T0 + 1, &NotifyCaps::STANDARD)
+        .await
+        .unwrap();
+    let row = store.notify_rows(a.id).await.unwrap()[0].id;
+    // The receiver is changed after the sender read the row at `put`.
+    let mut changed = notify_of(&a, &ada);
+    changed.host = "new.example.com".to_owned();
+    let new = store
+        .put_notify(&changed, put.revision, NotifyWait::Reset)
+        .await
+        .unwrap();
+    let old = put.revision;
+    assert!(
+        !store
+            .notify_give_up(a.id, old, row, T0 + 100, "gone", T0 + 2)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .notify_retry(a.id, old, row, T0 + 100, "timeout", T0 + 3)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .notify_delivered(a.id, old, row, "200", T0 + 4)
+            .await
+            .unwrap()
+    );
+    let after = store.notify(a.id).await.unwrap().unwrap();
+    assert_eq!(after, new, "nothing of the new receiver was written");
+    let rows = store.notify_rows(a.id).await.unwrap();
+    assert_eq!((rows.len(), rows[0].attempts), (1, 0));
+    // At the revision it has, the records are written.
+    assert!(
+        store
+            .notify_retry(a.id, new.revision, row, T0 + 100, "timeout", T0 + 5)
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.notify(a.id).await.unwrap().unwrap().failures, 1);
+}
+
+pub async fn a_notification_is_written_for_the_spaces_owner<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let bob = user("bob");
+    store.insert_user(&bob).await.unwrap();
+    let report = space("report", &ada);
+    store.insert_space(&report).await.unwrap();
+    // The first write was made for the owner the space had; the space was
+    // given to bob meanwhile.
+    let for_ada = notify_of(&report, &ada);
+    let mut moved = store.space(report.id).await.unwrap().unwrap();
+    moved.owner_id = bob.id;
+    moved.updated_at = T0 + 1;
+    store.update_space(&moved).await.unwrap();
+    assert_eq!(
+        store.put_notify(&for_ada, 0, NotifyWait::Keep).await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(store.notify(report.id).await.unwrap(), None);
+    let for_bob = notify_of(&moved, &bob);
+    store
+        .put_notify(&for_bob, 0, NotifyWait::Keep)
+        .await
+        .unwrap();
+    // An update for another owner is refused too.
+    assert_eq!(
+        store.put_notify(&for_ada, 1, NotifyWait::Keep).await,
+        Err(StoreError::Conflict)
+    );
+}
+
+pub async fn an_activation_that_changes_the_owner_suspends_the_notification<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let bob = user("bob");
+    store.insert_user(&bob).await.unwrap();
+    let (a, put) = notified(store, "a", &ada).await;
+    store
+        .enqueue_notify(a.id, "run.ended", "{}", T0 + 1, &NotifyCaps::STANDARD)
+        .await
+        .unwrap();
+    let mut moved = store.space(a.id).await.unwrap().unwrap();
+    moved.owner_id = bob.id;
+    moved.updated_at = T0 + 2;
+    store.activate_job_version(&moved, None).await.unwrap();
+    let after = store.notify(a.id).await.unwrap().unwrap();
+    assert_eq!(after.suspended, Some(NotifySuspended::OwnerChanged));
+    assert_eq!(after.revision, put.revision + 1);
+    assert!(store.notify_rows(a.id).await.unwrap().is_empty());
 }

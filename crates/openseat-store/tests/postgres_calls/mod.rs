@@ -463,17 +463,19 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
                 ),
                 "notify_delivered" => ignore(
                     store
-                        .notify_delivered(sp.id, row, "200", NOW)
+                        .notify_delivered(sp.id, 1, row, "200", NOW)
                         .await
                         .unwrap(),
                 ),
-                "notify_retry" => store
-                    .notify_retry(sp.id, row, NOW, "timeout", NOW)
-                    .await
-                    .unwrap(),
+                "notify_retry" => ignore(
+                    store
+                        .notify_retry(sp.id, 1, row, NOW, "timeout", NOW)
+                        .await
+                        .unwrap(),
+                ),
                 "notify_give_up" => ignore(
                     store
-                        .notify_give_up(sp.id, row, NOW, "gone", NOW)
+                        .notify_give_up(sp.id, 1, row, NOW, "gone", NOW)
                         .await
                         .unwrap(),
                 ),

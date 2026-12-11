@@ -218,9 +218,9 @@ impl HookRepo for SqliteStore {
     ) -> StoreResult<HookCounted> {
         let counted: Option<i64> = sqlx::query_scalar(
             "UPDATE space_hooks SET
-                window_count = CASE WHEN window_hour <> ?1 THEN 1 ELSE window_count + 1 END,
-                window_hour = ?1
-             WHERE id = ?2 AND ?3 > 0 AND (window_hour <> ?1 OR window_count < ?3)
+                window_count = CASE WHEN window_hour < ?1 THEN 1 ELSE window_count + 1 END,
+                window_hour = MAX(window_hour, ?1)
+             WHERE id = ?2 AND ?3 > 0 AND (window_hour < ?1 OR window_count < ?3)
              RETURNING window_count",
         )
         .bind(hour)

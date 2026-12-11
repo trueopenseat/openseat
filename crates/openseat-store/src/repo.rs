@@ -2736,7 +2736,11 @@ pub trait NotifyRepo: Send + Sync {
     /// Otherwise, while the space, its owner or the Hub holds `caps` rows,
     /// the oldest row of the space (the space's own cap, or the dead
     /// space's), or of the owner's or the Hub's space that holds the most,
-    /// is dropped and counted on that space's notification.
+    /// is dropped and counted on that space's notification. The owner's cap
+    /// drops from the owner's fullest space, which is not always the space
+    /// written to: a busy space does not push out the rows of a quiet one of
+    /// the same owner only because it wrote last (a choice of W1 where the
+    /// design says "the oldest row"; ties go to the oldest row).
     fn enqueue_notify(
         &self,
         space: SpaceId,
@@ -2758,6 +2762,11 @@ pub trait NotifyRepo: Send + Sync {
         now: Millis,
         limit: u32,
     ) -> impl Future<Output = StoreResult<Vec<DueNotify>>> + Send;
+    /// The three records of a send (`notify_delivered`, `notify_retry`,
+    /// `notify_give_up`) take the revision of the notification the sender read
+    /// and write nothing, answering `false`, when it is another one now: a late
+    /// record cannot mark a new receiver dead or proven.
+    ///
     /// A delivered row (C15): deletes it by id, and sets the space's
     /// `failures` and `dead` to 0, `delivered_once` to 1, the next try due
     /// at once and the last outcome. The space's wait is written whether or
@@ -2766,6 +2775,7 @@ pub trait NotifyRepo: Send + Sync {
     fn notify_delivered(
         &self,
         space: SpaceId,
+        revision: i64,
         row: DeliveryId,
         outcome: &str,
         now: Millis,
@@ -2775,11 +2785,12 @@ pub trait NotifyRepo: Send + Sync {
     fn notify_retry(
         &self,
         space: SpaceId,
+        revision: i64,
         row: DeliveryId,
         next_attempt_at: Millis,
         outcome: &str,
         now: Millis,
-    ) -> impl Future<Output = StoreResult<()>> + Send;
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
     /// A row given up: deletes it, and adds one to the space's `given_up`
     /// and `failures`, marks it `dead`, sets `next_attempt_at` and the last
     /// outcome. The space's wait is written whether or not the row was
@@ -2787,6 +2798,7 @@ pub trait NotifyRepo: Send + Sync {
     fn notify_give_up(
         &self,
         space: SpaceId,
+        revision: i64,
         row: DeliveryId,
         next_attempt_at: Millis,
         outcome: &str,

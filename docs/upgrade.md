@@ -743,8 +743,7 @@ backup taken before the upgrade to go back.
 
 ### Hooks and notifications (webhooks W1)
 
-One migration (the thirty-first, `hooks`; number 30 is left to another
-piece), applied by the Hub at start. It adds the tables `space_hooks` (the
+One migration (the thirty-first, `hooks`; number 30 is piece 5.2c3's), applied by the Hub at start. It adds the tables `space_hooks` (the
 hooks of a space), `space_notify` (a space's notification) and
 `notify_outbox` (notifications still to be sent), the column `runs.hook_id`,
 and the columns `sources.poll_requested_at` and `sources.early_polled_at`.

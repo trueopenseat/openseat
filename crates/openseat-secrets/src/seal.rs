@@ -160,8 +160,49 @@ pub fn row_binding(table: &str, row_id: &str, column: &str) -> Vec<u8> {
     out
 }
 
+/// The table and columns of the sealed values of webhooks, named once for
+/// every place that seals or opens them (rotate-keys, and the sealers of
+/// the push hook and of the notification).
+pub const HOOK_TABLE: &str = "space_hooks";
+pub const HOOK_SECRET_COLUMN: &str = "secret";
+pub const NOTIFY_TABLE: &str = "space_notify";
+pub const NOTIFY_URL_COLUMN: &str = "url";
+pub const NOTIFY_SECRET_COLUMN: &str = "secret";
+
+/// The binding of a push hook's secret, by the hook's id.
+pub fn hook_secret_binding(hook_id: &str) -> Vec<u8> {
+    row_binding(HOOK_TABLE, hook_id, HOOK_SECRET_COLUMN)
+}
+
+/// The binding of a notification's address, by its space's id.
+pub fn notify_url_binding(space_id: &str) -> Vec<u8> {
+    row_binding(NOTIFY_TABLE, space_id, NOTIFY_URL_COLUMN)
+}
+
+/// The binding of a notification's signing secret, by its space's id.
+pub fn notify_secret_binding(space_id: &str) -> Vec<u8> {
+    row_binding(NOTIFY_TABLE, space_id, NOTIFY_SECRET_COLUMN)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_bindings_of_webhooks_are_those_of_their_row_and_column() {
+        assert_eq!(
+            hook_secret_binding("h"),
+            row_binding("space_hooks", "h", "secret")
+        );
+        assert_eq!(
+            notify_url_binding("s"),
+            row_binding("space_notify", "s", "url")
+        );
+        assert_eq!(
+            notify_secret_binding("s"),
+            row_binding("space_notify", "s", "secret")
+        );
+        assert_ne!(notify_url_binding("s"), notify_secret_binding("s"));
+    }
+
     use super::*;
     use crate::Keys;
     use std::collections::HashSet;

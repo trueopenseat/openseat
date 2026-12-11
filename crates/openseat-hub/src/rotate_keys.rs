@@ -4,7 +4,9 @@
 //! addresses and secrets. Run while the Hub is stopped.
 
 use crate::config;
-use openseat_secrets::{Keys, row_binding, secret_binding};
+use openseat_secrets::{
+    Keys, hook_secret_binding, notify_secret_binding, notify_url_binding, secret_binding,
+};
 use openseat_store::HubStore;
 use openseat_store::model::NotifySealed;
 use openseat_store::repo::{HookRepo, IntegrationRepo, NotifyRepo};
@@ -62,7 +64,7 @@ async fn rotate(config: &HubConfig, store: &HubStore) -> Result<String, String> 
         if *old == current {
             continue;
         }
-        let binding = row_binding("space_hooks", &hook.id.to_string(), "secret");
+        let binding = hook_secret_binding(&hook.id.to_string());
         let plain = sealer
             .open(old, sealed, &binding)
             .map_err(|e| format!("the secret of a hook cannot be opened: {e}"))?;
@@ -86,16 +88,16 @@ async fn rotate(config: &HubConfig, store: &HubStore) -> Result<String, String> 
         .map_err(|e| e.to_string())?
     {
         let space = notify.space_id.to_string();
-        for (which, column, old, sealed) in [
+        for (which, binding, old, sealed) in [
             (
                 NotifySealed::Address,
-                "url",
+                notify_url_binding(&space),
                 &notify.url_key_id,
                 &notify.url_ciphertext,
             ),
             (
                 NotifySealed::Secret,
-                "secret",
+                notify_secret_binding(&space),
                 &notify.secret_key_id,
                 &notify.secret_ciphertext,
             ),
@@ -103,7 +105,6 @@ async fn rotate(config: &HubConfig, store: &HubStore) -> Result<String, String> 
             if *old == current {
                 continue;
             }
-            let binding = row_binding("space_notify", &space, column);
             let plain = sealer
                 .open(old, sealed, &binding)
                 .map_err(|e| format!("a notification cannot be opened: {e}"))?;
