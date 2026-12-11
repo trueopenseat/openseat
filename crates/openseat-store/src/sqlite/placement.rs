@@ -40,6 +40,9 @@ const SET_HOLDER: &str = "UPDATE space_placement SET holder = ?2 WHERE space_id 
 const FREE_HOLDER: &str =
     "UPDATE space_placement SET holder = NULL WHERE space_id = ?1 AND holder = ?2";
 
+/// The spaces the earlier member held are the successor's (C83, C100).
+const MOVE_HELD: &str = "UPDATE space_placement SET holder = ?2 WHERE holder = ?1";
+
 const CLEAR_HOLDER: &str = "UPDATE space_placement SET holder = NULL WHERE space_id = ?1";
 
 const SPACE_EXISTS: &str = "SELECT 1 AS found FROM spaces WHERE id = ?1";
@@ -310,7 +313,7 @@ pub(super) async fn move_member(
     from: &str,
     to: &str,
 ) -> StoreResult<()> {
-    for text in [MOVE_ENTRIES, MOVE_BOUND] {
+    for text in [MOVE_ENTRIES, MOVE_BOUND, MOVE_HELD] {
         execute(
             q(text).bind(from.to_owned()).bind(to.to_owned()),
             &mut *conn,

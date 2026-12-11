@@ -954,6 +954,39 @@ pub async fn the_succession_moves_the_places<S: Store>(store: &S) {
     );
 }
 
+/// The succession gives the spaces the earlier member held to its
+/// successor, and no other (C83, C100).
+pub async fn the_succession_moves_the_held_spaces<S: Store>(store: &S) {
+    let earlier = first(store, "alpha").await;
+    // A fresh member is not taken for a stale one by the join below.
+    store.beat(&earlier.id, None).await.unwrap();
+    let other = further(store, "beta", &earlier).await;
+    let site = a_space(store, "site").await;
+    let kept = a_space(store, "kept").await;
+    assert_eq!(
+        store.hold_space(site, &earlier.id).await.unwrap(),
+        Some(earlier.id.clone())
+    );
+    assert_eq!(
+        store.hold_space(kept, &other.id).await.unwrap(),
+        Some(other.id.clone())
+    );
+    let mut new = new_member("alpha");
+    new.host.pid = 4712;
+    let succeeding = JoinRule {
+        succeeds: Some(earlier.id.clone()),
+        ..rule()
+    };
+    let Joined::Member(successor) = store.join_member(&new, &succeeding).await.unwrap() else {
+        panic!("the successor joins");
+    };
+    assert_eq!(
+        store.holder_of(site).await.unwrap(),
+        Some(successor.id.clone())
+    );
+    assert_eq!(store.holder_of(kept).await.unwrap(), Some(other.id.clone()));
+}
+
 // ---------------------------------------------------------------------
 // Several members.
 

@@ -192,6 +192,13 @@ const MOVE_ENTRIES: &str = "UPDATE placement_entries SET owner_id = $2
     WHERE owner_kind = 'node' AND owner_id = $1";
 const MOVE_BOUND: &str = "UPDATE bound_instances SET node_id = $2 WHERE node_id = $1";
 
+/// The spaces the earlier member held are the successor's (C83, C100);
+/// the rows are locked in the order of their ids, as every writer of
+/// several placement rows does.
+const MOVE_HELD: &str = "UPDATE space_placement SET holder = $2
+    WHERE space_id IN (SELECT space_id FROM space_placement WHERE holder = $1
+                       ORDER BY space_id FOR UPDATE)";
+
 const PLACES_OF_OWNER: &str = "SELECT COALESCE(SUM(count), 0)::bigint AS places
     FROM placement_entries WHERE owner_kind = 'node' AND owner_id = $1";
 const DELETE_ENTRIES_OF_OWNER: &str = "DELETE FROM placement_entries
@@ -399,6 +406,7 @@ pub(crate) async fn lock_of_member_in(tx: &mut Tx<'_>, node: &str) -> TxResult<(
 pub(crate) async fn move_member_in(tx: &mut Tx<'_>, from: &str, to: &str) -> TxResult<()> {
     tx.execute(sql(MOVE_ENTRIES).bind(from).bind(to)).await?;
     tx.execute(sql(MOVE_BOUND).bind(from).bind(to)).await?;
+    tx.execute(sql(MOVE_HELD).bind(from).bind(to)).await?;
     Ok(())
 }
 

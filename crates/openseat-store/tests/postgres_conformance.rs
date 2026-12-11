@@ -609,6 +609,8 @@ cases! {
     placement_a_member_that_leaves => conformance::placement::a_member_that_leaves,
     placement_the_succession_moves_the_places =>
         conformance::placement::the_succession_moves_the_places,
+    placement_the_succession_moves_the_held_spaces =>
+        conformance::placement::the_succession_moves_the_held_spaces,
     placement_one_of_two_scales_down => conformance::placement::one_of_two_scales_down,
     placement_the_members_share_one_maximum =>
         conformance::placement::the_members_share_one_maximum,

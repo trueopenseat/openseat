@@ -621,6 +621,11 @@ where
         .await;
         boxed(placement::the_members_share_one_maximum, &open().await).await;
         boxed(
+            placement::the_succession_moves_the_held_spaces,
+            &open().await,
+        )
+        .await;
+        boxed(
             placement::a_draining_member_counts_for_no_minimum,
             &open().await,
         )
