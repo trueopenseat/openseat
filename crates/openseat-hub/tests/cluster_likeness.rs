@@ -319,13 +319,12 @@ async fn a_reload_of_definitions_that_differ_from_the_cluster_s_is_refused() {
     )
     .await;
     second.check_alike().await.unwrap();
-    second.activate().await.unwrap();
     // Unchanged: alike.
     second.content_types_alike(&with_types).await.unwrap();
 
     // A file changed on this node only (or on every node, before any has
-    // reloaded): refused, naming the item, and the other node says the
-    // same.
+    // reloaded): refused, naming the item. The first node is compared
+    // with the active members that are not itself: there is none.
     std::fs::write(types.join("alone.star"), "def plan(ctx):\n    return 1\n").unwrap();
     let refusal = second
         .content_types_alike(&with_types)
@@ -336,5 +335,5 @@ async fn a_reload_of_definitions_that_differ_from_the_cluster_s_is_refused() {
         refusal.message.contains("`content_types.files`"),
         "{refusal:?}"
     );
-    assert!(first.content_types_alike(&with_types).await.is_err());
+    first.content_types_alike(&with_types).await.unwrap();
 }
