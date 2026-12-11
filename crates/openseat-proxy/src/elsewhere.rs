@@ -44,6 +44,9 @@ pub struct Arrival<'a> {
     pub holder: &'a str,
     /// The request carried the loop cookie.
     pub looped: bool,
+    /// Whether the Hub's addresses are `https`: the cookies are `Secure`.
+    /// Only a Hub that allows insecure cookies (development) says no.
+    pub secure: bool,
 }
 
 /// The answer.
@@ -82,15 +85,20 @@ pub fn answer(arrival: &Arrival<'_>) -> Answer {
     {
         return Answer::Refuse;
     }
+    let (scheme, secure) = if arrival.secure {
+        ("https", " Secure;")
+    } else {
+        ("http", "")
+    };
     Answer::Redirect {
-        location: format!("https://{}{}", arrival.host, arrival.target),
+        location: format!("{scheme}://{}{}", arrival.host, arrival.target),
         cookies: vec![
             format!(
-                "{name}={}; Path=/; Secure; HttpOnly; SameSite=Lax",
+                "{name}={}; Path=/;{secure} HttpOnly; SameSite=Lax",
                 arrival.holder
             ),
             format!(
-                "{LOOP_COOKIE}=1; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={LOOP_SECONDS}"
+                "{LOOP_COOKIE}=1; Path=/;{secure} HttpOnly; SameSite=Lax; Max-Age={LOOP_SECONDS}"
             ),
         ],
     }
@@ -122,6 +130,7 @@ mod tests {
             target: "/report?year=2026",
             holder: "node-b",
             looped: false,
+            secure: true,
         }
     }
 
@@ -137,6 +146,17 @@ mod tests {
         );
         assert!(cookies[1].starts_with("openseat_elsewhere=1;"));
         assert!(!cookies[0].to_ascii_lowercase().contains("domain"));
+    }
+
+    #[test]
+    fn a_hub_with_insecure_cookies_sends_to_http_and_sets_no_secure_cookie() {
+        let mut a = arrival();
+        a.secure = false;
+        let Answer::Redirect { location, cookies } = answer(&a) else {
+            panic!("not a redirect");
+        };
+        assert!(location.starts_with("http://"));
+        assert!(cookies.iter().all(|c| !c.contains("Secure")), "{cookies:?}");
     }
 
     #[test]

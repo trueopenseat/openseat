@@ -523,6 +523,7 @@ impl ProxyService {
                     .into();
             }
         };
+        let host_of_request = host.clone();
         let forwarded = forward::forwarded(
             request.headers(),
             conn.peer.ip(),
@@ -880,11 +881,21 @@ impl ProxyService {
                 {
                     // Another node holds the space (C75, C98, C110). The
                     // address is the space's own host, never a header.
-                    let host = if at_domain {
+                    let mut host = if at_domain {
                         label.clone()
                     } else {
                         format!("{label}.{}", inner.config.content_domain)
                     };
+                    // The port the browser used, from the request's own
+                    // `Host`, and only when that names the same host.
+                    if let Some((_, port)) = host_of_request.rsplit_once(':')
+                        && !port.is_empty()
+                        && port.bytes().all(|b| b.is_ascii_digit())
+                        && resolve::normalize_host(&host_of_request)
+                            == resolve::normalize_host(&host)
+                    {
+                        host = format!("{host}:{port}");
+                    }
                     let target = request
                         .uri()
                         .path_and_query()
@@ -898,6 +909,7 @@ impl ProxyService {
                         target: &target,
                         holder: &holder,
                         looped: elsewhere::is_looped(request.headers()),
+                        secure: !inner.config.allow_insecure_cookies,
                     });
                     return self.held_elsewhere(rq, refusal, &holder, answered).into();
                 }

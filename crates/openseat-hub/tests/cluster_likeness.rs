@@ -188,6 +188,23 @@ async fn a_node_that_differs_in_what_must_be_equal_stays_joining_and_a_shown_dif
     .await;
     assert!(refusal_of(&member).await.contains("`cluster.node_timeout`"));
 
+    // The name of the balancer's cookie (C110): another name is refused.
+    let mut renamed_cookie = first_config.clone();
+    renamed_cookie.cluster.balancer_cookie = Some("SERVERID".to_owned());
+    let member = join(
+        &at.open(0).await.unwrap(),
+        &renamed_cookie,
+        dir.path(),
+        "cookie",
+        "ubuntu 24.04 x86_64",
+    )
+    .await;
+    assert!(
+        refusal_of(&member)
+            .await
+            .contains("`cluster.balancer_cookie`")
+    );
+
     // The data directory's path: another path is refused.
     let mut moved = first_config.clone();
     moved.server.data_dir = dir.path().join("elsewhere");

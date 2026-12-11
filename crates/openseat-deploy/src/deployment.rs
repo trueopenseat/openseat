@@ -2854,29 +2854,41 @@ impl<S: Store + 'static> Deployer<S> {
             .get(&run.content_type)
             .map(|t| t.definition_version)
             .unwrap_or_default();
-        let version = inner
+        // A version that was stored for the holder's run of its render
+        // (C102) is the one that becomes active.
+        let early = inner
             .store
-            .insert_version(&Version {
-                id: started.version_id,
-                created_at: self.now(),
-                space_id,
-                bundle_id: run
-                    .row
-                    .bundle_id
-                    .ok_or_else(|| internal("the deployment has no bundle"))?,
-                number: started.number,
-                plan: planned.plan.clone(),
-                plan_version: PLAN_VERSION,
-                definition_version: definition,
-                environment_id: restored.environment_id,
-                interpreter_version: restored.interpreter_version(),
-                interpreter_path: restored.interpreter_path(),
-                settings: started.settings.clone(),
-                params: planned.params.clone(),
-                backend: Some(restored.backend.clone()),
-                image_id: planned.image.as_ref().map(|row| row.image_id.clone()),
-            })
-            .await?;
+            .version(started.version_id)
+            .await?
+            .filter(|stored| stored.space_id == space_id);
+        let version = match early {
+            Some(stored) => stored,
+            None => {
+                inner
+                    .store
+                    .insert_version(&Version {
+                        id: started.version_id,
+                        created_at: self.now(),
+                        space_id,
+                        bundle_id: run
+                            .row
+                            .bundle_id
+                            .ok_or_else(|| internal("the deployment has no bundle"))?,
+                        number: started.number,
+                        plan: planned.plan.clone(),
+                        plan_version: PLAN_VERSION,
+                        definition_version: definition,
+                        environment_id: restored.environment_id,
+                        interpreter_version: restored.interpreter_version(),
+                        interpreter_path: restored.interpreter_path(),
+                        settings: started.settings.clone(),
+                        params: planned.params.clone(),
+                        backend: Some(restored.backend.clone()),
+                        image_id: planned.image.as_ref().map(|row| row.image_id.clone()),
+                    })
+                    .await?
+            }
+        };
         if version.number != started.number {
             // The instances were told another number than was stored.
             let _ = inner.store.delete_version(version.id, self.now()).await;
@@ -2926,6 +2938,14 @@ impl<S: Store + 'static> Deployer<S> {
                         .is_none_or(|ends| now.backend.as_deref() == Some(&ends.to)))
         };
         for attempt in 0..CAS_ATTEMPTS {
+            if attempt > 0 {
+                // Another member may be writing the space's row: a
+                // moment, so that the tries are not all within it.
+                inner
+                    .clock
+                    .sleep(std::time::Duration::from_millis(50 * attempt as u64))
+                    .await;
+            }
             let mut space = self.space(space_id).await?;
             // An attempt before whose commit landed after it was read
             // again is found here, before another is tried: a commit

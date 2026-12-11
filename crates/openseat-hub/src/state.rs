@@ -618,6 +618,11 @@ pub struct BackendSlots {
     pub slots: DispatcherSlots,
     pub store: HubStore,
     pub backends: Arc<Backends>,
+    /// In a cluster: gives this node the spec of a space it was never told
+    /// of, so that it can answer for a space another node holds (C98).
+    pub respec: Option<crate::placement::Respec>,
+    /// The spaces that were just asked for, and when.
+    pub respecced: std::sync::Mutex<std::collections::HashMap<SpaceId, std::time::Instant>>,
 }
 
 /// How long a page on a stopped or missing backend waits before it
@@ -654,11 +659,53 @@ impl BackendSlots {
     }
 }
 
+impl BackendSlots {
+    /// A space this node has no spec of, though the database says it has
+    /// an active version: this node is asked to build the spec now, and
+    /// the request is told to come again (C98). `None` where the space is
+    /// really not deployed, or this node is no member of a cluster.
+    async fn told_to_wait(&self, space: SpaceId, refusal: &Refusal) -> Option<Grant> {
+        use openseat_store::repo::SpaceRepo;
+        let respec = self.respec.as_ref()?;
+        if refusal.code != ErrorCode::SpaceNotDeployed || refusal.holder.is_some() {
+            return None;
+        }
+        let row = self.store.space(space).await.ok()??;
+        row.active_version_id?;
+        let again = {
+            let mut asked = self.respecced.lock().unwrap_or_else(|e| e.into_inner());
+            let now = std::time::Instant::now();
+            let fresh = asked
+                .get(&space)
+                .is_some_and(|at| now.duration_since(*at) < Duration::from_secs(2));
+            if !fresh {
+                asked.insert(space, now);
+            }
+            !fresh
+        };
+        if again {
+            respec(space);
+        }
+        Some(Grant::Wait(openseat_dispatch::Wait {
+            retry_after: Duration::from_secs(1),
+        }))
+    }
+}
+
 impl Slots for BackendSlots {
     fn acquire(&self, space: SpaceId, request: Request) -> PortFuture<'_, Grant> {
         Box::pin(async move {
             match self.slots.acquire(space, request).await {
                 Grant::Granted(slot) => Grant::Granted(slot),
+                Grant::Refused(refusal) if self.respec.is_some() => {
+                    if let Some(told) = self.told_to_wait(space, &refusal).await {
+                        return told;
+                    }
+                    match self.backend_refusal(space).await {
+                        Some(refusal) => Grant::Refused(refusal),
+                        None => Grant::Refused(refusal),
+                    }
+                }
                 other => match self.backend_refusal(space).await {
                     Some(refusal) => Grant::Refused(refusal),
                     None => other,
