@@ -831,15 +831,27 @@ The default is `"any"`, and with one node the setting does nothing.
     decided the same way everywhere: `defaults.capacity.nodes` and the
     `nodes` that the operator's content types give are compared when a node
     joins, and a node whose values differ stays `joining` with
-    `node.mismatch`. The content types are compared by what their files
-    set as `nodes` (the files are not evaluated at the join), so set a type's
-    `nodes` in the same way on every node. An installation that sets these
-    defaults sets them on every node before it joins another.
+    `node.mismatch`. The operator's content type definitions are compared
+    as a whole: the name and a digest of each file's text (the files are not
+    evaluated at the join, and a setting made by an expression counts as
+    much as one made by a text). Definition files must be identical on every
+    node. A `content-types reload` compares the files on disk with those the
+    other active nodes recorded, and is refused with `node.mismatch` on a
+    difference; where the others have the same, or the node is alone, it
+    goes on and the node records what it has now. To change the definitions
+    of a cluster, stop the other nodes, change the files on every node,
+    reload on one, and start the others again. An installation that sets
+    these defaults sets them on every node before it joins another.
+*   **A draining node.** A member that is draining is never named holder, and
+    takes no run of a space that has no holder.
 *   **A holder that is gone.** The holder of a space that is gone (declared
     gone, or ended) is not cleared yet: the space stays on that name until
     the departure work of pieces 5.2d3 and 5.2e1 clears it. Until then an
     administrator who sees a gone holder frees the space by a change of its
-    `capacity.nodes` to `"any"` and back.
+    `capacity.nodes` to `"any"` and back. Where the space has no setting of its own, the
+    same is done by a change of `defaults.capacity.nodes` or of the content
+    type's `nodes` to `"any"` and back, on every node (and a reload of the
+    types).
 *   **A succession.** When a member is replaced by a start of the same name,
     the spaces it held pass to the successor.
 *   **A deployment** is made by the node that receives it, and its run (the
@@ -850,7 +862,10 @@ The default is `"any"`, and with one node the setting does nothing.
     node does not answer `503`. It sends the browser to the same address
     with a cookie that names the holder, and a balancer that keeps a
     browser on a node by that cookie sends the second request to the
-    holder. The cookie is named by `cluster.balancer_cookie`; it has no
+    holder. A node that has not been told within the last two seconds who
+    holds the space holds the first page request for the answer of its
+    claim, a second at most, so that the holder is reached by the second
+    request. The cookie is named by `cluster.balancer_cookie`; it has no
     domain, the path `/`, and is `Secure`, `HttpOnly` and `SameSite=Lax`
     (without `Secure` only where `server.allow_insecure_cookies` is on).
     The address is the one the node routed the request by, never a

@@ -2012,3 +2012,44 @@ pub async fn the_first_take_of_a_space_kept_on_one_member_makes_its_holder<S: St
         Taken::Yes(_)
     ));
 }
+
+/// [C158(3)] A member that is draining takes no run of a space kept on one
+/// member that has no holder: the run waits, and the member is not named
+/// holder; a member that may hold takes it.
+pub async fn a_draining_member_takes_no_run_of_a_space_without_a_holder<S: Store>(store: &S) {
+    use super::members::{confirmed, joined};
+    let w = world(store).await;
+    let alpha = joined(store, "alpha").await;
+    store.activate_member(&alpha.id).await.unwrap();
+    let beta = joined(store, "beta").await;
+    confirmed(store).await;
+    assert!(store.witness_member(&beta.id, &alpha.id).await.unwrap());
+    store.activate_member(&beta.id).await.unwrap();
+    assert!(store.drain_member(&beta.id, None).await.unwrap());
+    let kept = TakeGate {
+        one: true,
+        ..room(3, Concurrency::Allow)
+    };
+    let waiting = run(&w.one, &w.ada);
+    store.insert_run(&waiting).await.unwrap();
+    assert_eq!(
+        store
+            .take_run(&started(&waiting, T0 + 1), &beta.id, kept, false)
+            .await
+            .unwrap(),
+        Taken::NoRoom
+    );
+    assert_eq!(store.holder_of(w.report.id).await.unwrap(), None);
+    assert_eq!(store.run(waiting.id).await.unwrap(), Some(waiting.clone()));
+    assert!(matches!(
+        store
+            .take_run(&started(&waiting, T0 + 2), &alpha.id, kept, false)
+            .await
+            .unwrap(),
+        Taken::Yes(row) if row.node_id == alpha.id.as_str()
+    ));
+    assert_eq!(
+        store.holder_of(w.report.id).await.unwrap(),
+        Some(alpha.id.clone())
+    );
+}

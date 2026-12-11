@@ -1732,3 +1732,47 @@ async fn a_start_refused_as_held_stops_what_the_node_still_runs_of_the_space() {
     );
     drop(lease);
 }
+
+/// A page request of a space kept on one node.
+fn asking_a_page(h: &Hub, app: &App) -> JoinHandle<Acquired> {
+    let (d, space) = (h.d.clone(), app.space);
+    tokio::spawn(async move { d.acquire(space, Request::page()).await })
+}
+
+/// [C158(2)] A page request at a node that has no recent answer for a
+/// space kept on one node waits for the claim's answer: when another node
+/// holds the space, the first request is told so, and not answered with
+/// the starting page; a space that is not kept on one node gets the
+/// starting page at once.
+#[tokio::test]
+async fn the_first_page_of_a_one_node_space_waits_for_the_claim() {
+    let one = || {
+        service(4).tune(|s| {
+            s.capacity.nodes = Some(openseat_types::settings::Nodes::One);
+        })
+    };
+    let places = Places::default();
+    let h = Hub::new();
+    let _node = h.join(&places, None);
+    let app = one();
+    wanted(&h, &app, "h1").await;
+    places.claims(Claims::Held);
+    let page = asking_a_page(&h, &app);
+    h.run(secs(3)).await;
+    let Acquired::AtCapacity(refusal) = page.await.unwrap() else {
+        panic!("the first page was not told who holds the space");
+    };
+    assert_eq!(refusal.code, ErrorCode::NodeSpaceElsewhere);
+    assert_eq!(refusal.holder.as_deref(), Some("name-of-the-holder"));
+
+    // Not kept on one node: the starting page, at once.
+    let places = Places::default();
+    let h = Hub::new();
+    let _node = h.join(&places, None);
+    let app = service(4);
+    wanted(&h, &app, "h1").await;
+    places.claims(Claims::Held);
+    let page = asking_a_page(&h, &app);
+    h.run(secs(3)).await;
+    assert!(matches!(page.await.unwrap(), Acquired::Wait(_)));
+}

@@ -622,6 +622,11 @@ where
         )
         .await;
         boxed(
+            runs::a_draining_member_takes_no_run_of_a_space_without_a_holder,
+            &open().await,
+        )
+        .await;
+        boxed(
             placement::the_second_member_waits_for_the_confirmation,
             &open().await,
         )

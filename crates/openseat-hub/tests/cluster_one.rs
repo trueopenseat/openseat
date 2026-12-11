@@ -637,46 +637,28 @@ fn thirty_browsers_reach_the_holder_by_their_second_request_and_stay() {
     let host = at_balancer(&cluster, SPACE);
     let roam = at_balancer(&cluster, "roam");
 
-    // Visitors at all three nodes keep each node's knowledge of the
-    // holder fresh (a node believes a claim's answer for two seconds); a
-    // page that comes to a node that has not asked yet is answered with
-    // the page that says the space is starting, and the holder is
-    // known from the request after it.
-    let load = Load::start(&cluster, &token, 1);
+    // No visitors are kept at the nodes: a node that has not been asked
+    // for the space holds the first page for the claim's answer (C158(2)),
+    // and the browser is sent on at once.
     let mut browsers: Vec<_> = (0..30).map(|_| balancer.browser_at(&host)).collect();
-    let mut roaming: Vec<_> = (0..30).map(|_| balancer.browser_at(&roam)).collect();
     let mut sent_on = 0;
-    let mut cold = 0;
-    for (number, (browser, other)) in browsers.iter_mut().zip(roaming.iter_mut()).enumerate() {
+    for (number, browser) in browsers.iter_mut().enumerate() {
         // The first request may be at a node that does not hold the
-        // space: it is sent on, once, with the balancer's cookie. A node
-        // that has not asked for the holder within the last two seconds
-        // answers the page that says the space is starting, and sends the
-        // browser on at the request after it (a known lag of C98's
-        // two-second belief: the holder is reached at the third request
-        // then, not the second).
-        let mut second = page_through(browser, &token, "/");
-        let mut requests = 1;
-        while second.status != 200 && requests < 4 {
-            if second.status == 307 {
-                sent_on += 1;
-            } else {
-                assert!(
-                    second.status == 503 && second.text().contains("Starting"),
-                    "browser {number}: {}",
-                    second.text()
-                );
-                // The page reloads itself after a second.
-                cold += 1;
-                std::thread::sleep(Duration::from_secs(1));
-            }
-            second = page_through(browser, &token, "/");
-            requests += 1;
+        // space: it is sent on, once, with the balancer's cookie. The
+        // holder is reached by the second request at the latest, and the
+        // browser is never sent on twice in a row.
+        let mut statuses = vec![page_through(browser, &token, "/")];
+        if statuses[0].status == 307 {
+            sent_on += 1;
+            statuses.push(page_through(browser, &token, "/"));
         }
-        if requests > 2 {
-            assert!(cold > 0, "browser {number} needed {requests} requests");
-        }
-        assert_eq!(second.status, 200, "browser {number}: {}", second.text());
+        let seen: Vec<u16> = statuses.iter().map(|reply| reply.status).collect();
+        assert_eq!(
+            statuses.last().unwrap().status,
+            200,
+            "browser {number} did not reach the holder by its second request: {seen:?} {}",
+            statuses.last().unwrap().text()
+        );
         assert_eq!(
             balancer.node_of(browser),
             Some(held_index),
@@ -688,12 +670,14 @@ fn thirty_browsers_reach_the_holder_by_their_second_request_and_stay() {
             assert_eq!(again.status, 200, "browser {number}: {}", again.text());
             assert_eq!(balancer.node_of(browser), Some(held_index));
         }
-        // Its requests for the space on any node go on, at the node the
-        // cookie names, whatever it is.
-        // A node that has no instance of it yet starts one, and says so
-        // meanwhile.
+    }
+    // The same browsers' sessions with another space go on, at the node
+    // that space's cookie names, whatever it is. A node that has no
+    // instance of it yet starts one, and says so meanwhile.
+    for (number, browser) in browsers.iter_mut().enumerate() {
+        browser.go_to(&roam);
         let started = Instant::now();
-        while page_through(other, &token, "/").status != 200 {
+        while page_through(browser, &token, "/").status != 200 {
             assert!(
                 started.elapsed() < Duration::from_secs(90),
                 "browser {number} at roam: no answer"
@@ -701,7 +685,7 @@ fn thirty_browsers_reach_the_holder_by_their_second_request_and_stay() {
             std::thread::sleep(Duration::from_millis(500));
         }
         for _ in 0..3 {
-            let there = page_through(other, &token, "/");
+            let there = page_through(browser, &token, "/");
             assert_eq!(
                 there.status,
                 200,
@@ -709,6 +693,11 @@ fn thirty_browsers_reach_the_holder_by_their_second_request_and_stay() {
                 there.text()
             );
         }
+        // And back: the first space's cookie was kept for its host.
+        browser.go_to(&host);
+        let back = page_through(browser, &token, "/");
+        assert_eq!(back.status, 200, "browser {number}: {}", back.text());
+        assert_eq!(balancer.node_of(browser), Some(held_index));
     }
     assert!(
         sent_on > 0,
@@ -743,5 +732,4 @@ fn thirty_browsers_reach_the_holder_by_their_second_request_and_stay() {
     }
     assert!(refused > 0, "no browser was refused at a second arrival");
     balancer.ignore_the_cookie(false);
-    load.stop();
 }

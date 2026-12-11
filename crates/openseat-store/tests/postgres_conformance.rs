@@ -600,6 +600,8 @@ cases! {
         conformance::placement::the_holder_named_by_a_change_has_the_most_instances,
     runs_the_first_take_of_a_space_kept_on_one_member_makes_its_holder =>
         conformance::runs::the_first_take_of_a_space_kept_on_one_member_makes_its_holder,
+    runs_a_draining_member_takes_no_run_of_a_space_without_a_holder =>
+        conformance::runs::a_draining_member_takes_no_run_of_a_space_without_a_holder,
     placement_the_second_member_waits_for_the_confirmation =>
         conformance::placement::the_second_member_waits_for_the_confirmation,
     placement_the_maximum_and_a_stale_number =>

@@ -285,6 +285,14 @@ See the status and the known limitations in the [README](./README.md).
   it runs instances; `check` counts `defaults.capacity.nodes = "one"`; a
   succession locks the placement rows of the spaces it moves first. The
   documents say that a gone holder is not cleared until 5.2d3/5.2e1.
+- The second fix round (C158): a node that has no recent answer for a one-node
+  space holds the first page request for the claim's answer (a second at
+  most), so that a browser reaches the holder by its second request; the
+  operator's content type definitions are compared as the name and a digest
+  of each file's text, and `content-types reload` is refused where the other
+  active nodes record others; a draining member takes no run of a one-node
+  space that has no holder; the confirmation of a second node counts a
+  draining member that runs only users' own instances.
 
 ### Dashboard D2b: the sessions page (order 034, DB-32)
 

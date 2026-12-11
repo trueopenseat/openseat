@@ -266,7 +266,7 @@ impl Balancer {
         Browser {
             port: self.port,
             host: host.to_owned(),
-            jar: Jar::default(),
+            jars: Default::default(),
         }
     }
 
@@ -275,7 +275,7 @@ impl Balancer {
         Browser {
             port: self.port,
             host: self.host(),
-            jar: Jar::default(),
+            jars: Default::default(),
         }
     }
 
@@ -746,10 +746,17 @@ fn serve(mut client: TcpStream, inner: &Inner) {
 pub struct Browser {
     port: u16,
     host: String,
-    jar: Jar,
+    /// Cookies are kept for each host, as a browser keeps them.
+    jars: std::collections::BTreeMap<String, Jar>,
 }
 
 impl Browser {
+    /// The browser's next requests are for the space at `host`; the
+    /// cookies it has are kept for each host.
+    pub fn go_to(&mut self, host: &str) {
+        host.clone_into(&mut self.host);
+    }
+
     pub fn get(&mut self, path: &str) -> Reply {
         self.request("GET", path, &[], None)
     }
@@ -763,20 +770,22 @@ impl Browser {
         headers: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> Reply {
-        let cookies = self.jar.header();
+        let cookies = self.jars.entry(self.host.clone()).or_default().header();
         let mut all: Vec<(&str, &str)> = headers.to_vec();
         if !cookies.is_empty() {
             all.push(("Cookie", &cookies));
         }
         let reply = crate::common::http(self.port, method, &self.host, path, &all, body);
-        self.jar.take(&reply);
+        self.jars.entry(self.host.clone()).or_default().take(&reply);
         reply
     }
 
     /// The value of the cookie `name`.
     pub fn cookie(&self, name: &str) -> Option<String> {
-        self.jar
-            .header()
+        self.jars
+            .get(&self.host)
+            .map(Jar::header)
+            .unwrap_or_default()
             .split("; ")
             .filter_map(|pair| pair.split_once('='))
             .find(|(n, _)| *n == name)
@@ -796,7 +805,11 @@ impl Browser {
                 "Sec-WebSocket-Key",
                 tungstenite::handshake::client::generate_key(),
             );
-        let cookies = self.jar.header();
+        let cookies = self
+            .jars
+            .get(&self.host)
+            .map(Jar::header)
+            .unwrap_or_default();
         if !cookies.is_empty() {
             request = request.header("Cookie", cookies);
         }
