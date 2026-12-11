@@ -584,6 +584,7 @@ mod on_postgres {
             store.insert_space(&space).await.unwrap();
             let member = joined(store, "node-a").await;
             let claim = PlaceClaim {
+                short_for_ms: 0,
                 node: member.id.clone(),
                 space: space.id,
                 version: VersionId::new(),

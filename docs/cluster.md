@@ -700,6 +700,15 @@ instances there are. On SQLite the Hub is alone and decides by itself.
     spaces that have fewer instances than their minimum, waits half a
     second for each instance of the space it has (at most ten seconds)
     and up to half a second more, at random, and then asks for a place.
+    The nodes' looks are not aligned, so that a node cannot take more
+    places of a minimum than the others while they are not yet asked: for
+    the first 30 seconds that a space is below its minimum (counted by the
+    node, from its first look that found it so, and again after a break of
+    more than two looks), a node that holds more of the space's instances
+    than an active member that has the space's spec, and is not draining,
+    is refused. After the 30 seconds any node may take a place, so a node
+    that cannot take its place delays the minimum by 30 seconds at most.
+    Each node publishes the spaces it has a spec of with its heartbeat.
     After a node is lost, the other nodes make up the number within
     about a minute. A member that is `draining` does not count towards
     the minimum, so that others start before it stops.
@@ -846,8 +855,12 @@ The default is `"any"`, and with one node the setting does nothing.
     plain reload, which matches the first. Until the last node has reloaded,
     the nodes differ in their definitions. A node records its files only
     once they are loaded (and not when a file was skipped); if the record
-    cannot be written the reload says so and is to be made again. A start
-    or a join is compared with the oldest active member as before. A member
+    cannot be written the reload says that the definitions are in use but
+    not recorded, writes no `content_types.reload_first`, and is to be made
+    again. A start
+    or a join is compared with the oldest active member as before, and not
+    with every active member, which would refuse each node restarted in a
+    rolling change. A member
     that crashed and is still `active` counts with the files it recorded
     until it is declared gone; a plain reload needs another with the new
     files, and `--first` goes past it. An installation that sets these

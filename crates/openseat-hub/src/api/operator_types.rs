@@ -120,6 +120,10 @@ pub async fn reload(
             .await
             .map_err(|refusal| openseat_types::Error::new(refusal.code, refusal.message))?;
     }
+    // Whether this node's fingerprint was recorded, and the error when the
+    // definitions were loaded but recording failed.
+    let mut recorded = false;
+    let mut unrecorded = None;
     let response = match content_dir::load(&app).await {
         Ok(response) => {
             // What this node now has is what it records, once it is loaded
@@ -130,10 +134,16 @@ pub async fn reload(
                     .iter()
                     .any(|item| item.result == ReloadOutcome::Skipped)
             {
-                member
-                    .record_content_types(&app.config)
-                    .await
-                    .map_err(|refusal| openseat_types::Error::new(refusal.code, refusal.message))?;
+                match member.record_content_types(&app.config).await {
+                    Ok(()) => recorded = true,
+                    // The definitions are in use all the same: the reload
+                    // is written as an event below, and the error says
+                    // that they are not recorded.
+                    Err(refusal) => {
+                        unrecorded =
+                            Some(openseat_types::Error::new(refusal.code, refusal.message));
+                    }
+                }
             }
             response
         }
@@ -162,7 +172,10 @@ pub async fn reload(
             .filter(|item| item.result == outcome)
             .count()
     };
-    if first_used {
+    // `--first` is written only where the fingerprint was recorded: a
+    // reload that loaded nothing, skipped a file or could not record has
+    // not made this node the first of the change.
+    if first_used && recorded {
         app.events.record(
             Event::new("content_types.reload_first", app.now())
                 .actor(caller.user_id(), Some(caller.ctx.client)),
@@ -178,5 +191,8 @@ pub async fn reload(
                 "removed": count(ReloadOutcome::Removed),
             })),
     );
+    if let Some(error) = unrecorded {
+        return Err(error.into());
+    }
     Ok(ok(&response))
 }

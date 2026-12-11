@@ -1004,6 +1004,30 @@ impl Dispatcher {
             .map(|spec| (spec.wanted, spec.settings.spare_slots))
     }
 
+    /// The spaces this node has a spec of whose minimum is above 0, which
+    /// is what a node needs to take a place for the minimum: published with
+    /// each heartbeat, so that a claim for a space's minimum is compared
+    /// with the members that have the spec (C160(2)). A space with no
+    /// minimum is left out, so that the list stays short on a Hub that
+    /// has served many spaces.
+    pub fn spaces_with_spec(&self) -> Vec<SpaceId> {
+        let mut found: Vec<SpaceId> = self
+            .registry()
+            .values()
+            .filter(|shared| {
+                let core = shared.lock();
+                core.number_in_hand().is_some()
+                    && core
+                        .current
+                        .as_ref()
+                        .is_some_and(|spec| spec.settings.min_instances > 0)
+            })
+            .map(|shared| shared.id)
+            .collect();
+        found.sort();
+        found
+    }
+
     /// What this node publishes of the spaces it has instances of (stage
     /// 5, piece 5.2c2): for each, the instances counted per version and
     /// the free slots. A space whose instances have all ended is not

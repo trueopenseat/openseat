@@ -182,6 +182,32 @@ async fn a_cleaning_names_the_deployments_it_failed() {
     .await;
 }
 
+/// [C160(2)] The spread of a minimum reads the active members and what
+/// they publish on SQLite too. A join here ends every other member, so
+/// four members are made active again by hand, through a connection of
+/// the test's own.
+#[tokio::test]
+async fn a_minimum_is_spread_among_members_made_active_by_hand() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("hub.db");
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    let mut members = Vec::new();
+    for name in ["alpha", "beta", "gamma", "delta"] {
+        members.push(conformance::members::joined(&store, name).await);
+    }
+    let pool = one_connection(&path).await.unwrap();
+    sqlx::query(
+        "UPDATE nodes SET state = 'active', ended_at = NULL, ended_why = NULL, \
+             last_beat_at = NULL, cleaned_at = NULL",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let members: [openseat_store::model::Member; 4] = members.try_into().unwrap();
+    conformance::placement::the_minimum_is_spread_among(&store, members).await;
+}
+
 /// `check` reads the safeguards' facts from the file, read-only; the Hub's
 /// store reads the same through `HubStore` (5.1-C2).
 #[tokio::test]
