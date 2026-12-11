@@ -768,12 +768,26 @@ const TABS = [
     ["source", "Source"],
     ["mail", "Mail"],
 ];
+async function roleIn(space) {
+    if (space.id === undefined) {
+        return null;
+    }
+    try {
+        const answer = await call("/api/v1/spaces?limit=1&id=" + encodeURIComponent(space.id));
+        const row = answer.items.find((r) => r.name === space.name);
+        return row?.my_role ?? null;
+    }
+    catch {
+        return null;
+    }
+}
 async function spaceScreen(mine, name, tab, id) {
     const view = root();
     mount(view, h("p", { "aria-busy": "true" }, "Loading."));
     let space;
     try {
         space = await call("/api/v1/spaces/" + encodeURIComponent(name));
+        space.my_role = await roleIn(space);
     }
     catch (e) {
         if (!stale(mine)) {
@@ -1090,7 +1104,7 @@ function valueText(value) {
     return visible(cut(text === undefined ? "" : text, 200));
 }
 function mayRun(space) {
-    return space.my_role !== "viewer";
+    return space.my_role === "collaborator" || space.my_role === "owner";
 }
 function mayCancel(run) {
     return (run.state === "queued" || run.state === "running") && run.trigger !== "deploy" && run.trigger !== "rollback";

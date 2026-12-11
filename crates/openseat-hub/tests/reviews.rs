@@ -1627,6 +1627,12 @@ fn a_proof_by_password_is_recorded_as_an_event_and_the_name_is_compared_as_typed
 
 /// A job space of alice's, `nightly`, with a type but no deployment.
 fn add_job(w: &World) {
+    add_job_with(w, "nightly", None);
+}
+
+/// A job space of alice's with the given name and a stored schedule that
+/// need not be valid.
+fn add_job_with(w: &World, name: &str, schedule: Option<&str>) {
     use openseat_store::model::{Space, SpaceKind};
     use openseat_store::repo::{SpaceRepo, UserRepo};
     use openseat_types::id::{SpaceId, SpaceName};
@@ -1645,14 +1651,18 @@ fn add_job(w: &World) {
             created_at: T0,
             updated_at: T0 + 1,
             revision: 1,
-            name: "nightly".parse::<SpaceName>().unwrap(),
+            name: name.parse::<SpaceName>().unwrap(),
             content_type: "script".to_owned(),
             kind: SpaceKind::Job,
             title: None,
             external: None,
             owner_id: owner.id,
             visibility: Visibility::Private,
-            settings: SpaceSettings::default(),
+            settings: {
+                let mut settings = SpaceSettings::default();
+                settings.job.schedule = schedule.map(str::to_owned);
+                settings
+            },
             active_version_id: None,
             secrets_revision: 0,
             node_id: "node-1".to_owned(),
@@ -2178,4 +2188,41 @@ fn the_mail_settings_are_set_by_a_review_of_the_first_strength_in_words() {
         w.api_of("GET", "/api/v1/spaces/nightly/mail", None).json()["on_failure"],
         json!(["viewers"])
     );
+}
+
+#[test]
+fn a_schedule_that_no_longer_parses_is_cleared_by_a_review_showing_what_is_stored() {
+    let w = world();
+    add_job_with(&w, "broken", Some("not a schedule"));
+    let id = w.prepared_for("broken", json!([{ "kind": "schedule_clear" }]));
+    let page = w.page(&id).text();
+    assert!(page.contains("`not a schedule`"), "{page}");
+    assert_eq!(agree(&w.hub, &w.alice.cookie, &id).status, 303);
+    assert_eq!(w.review(&id).json()["state"], "done");
+    assert_eq!(w.schedule_of("broken").status, 404);
+}
+
+#[test]
+fn a_schedule_and_a_secret_in_one_review_are_made_in_order_and_the_review_is_strong() {
+    let w = world();
+    add_job(&w);
+    let changes = json!([
+        { "kind": "secret_set", "name": "TOKEN", "value": "v" },
+        { "kind": "schedule_set", "schedule": "0 7 * * *", "timezone": "Europe/Warsaw" }
+    ]);
+    let reply = w.prepare_for("nightly", changes);
+    assert_eq!(reply.status, 201, "{}", reply.text());
+    assert_eq!(reply.json()["strength"], "strong");
+    let id = reply.json()["id"].as_str().unwrap().to_owned();
+    // The schedule comes before the secret on the page, whatever the order
+    // it was asked in.
+    let page = w.page(&id).text();
+    let at_schedule = page.find("is given the schedule").expect(&page);
+    let at_secret = page.find("The secret TOKEN").expect(&page);
+    assert!(at_schedule < at_secret, "{page}");
+    let done = agree_strong(&w.hub, &w.alice.cookie, &id, PASSWORD, "nightly");
+    assert_eq!(done.status, 303, "{}", done.text());
+    let shown = w.schedule_of("nightly");
+    assert_eq!(shown.status, 200, "{}", shown.text());
+    assert_eq!(shown.json()["schedule"], "0 7 * * *");
 }

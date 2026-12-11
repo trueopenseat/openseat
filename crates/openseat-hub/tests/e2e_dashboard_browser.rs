@@ -239,6 +239,7 @@ fn the_dashboard_shows_runs_a_schedule_parameters_and_variants_and_changes_a_sch
     require_playwright();
     let hub = PlainHub::start(ON);
     let alice = hub.person("alice", "publisher");
+    hub.person("bob", "publisher");
     // A document-like job space with an active version that declares two
     // parameters, a variant with a schedule of its own, a run that
     // succeeded with a value given for it, and a run that waits (its time
@@ -246,8 +247,8 @@ fn the_dashboard_shows_runs_a_schedule_parameters_and_variants_and_changes_a_sch
     hub.runtime.block_on(async {
         use openseat_store::conformance::runs::run;
         use openseat_store::conformance::{bundle, version};
-        use openseat_store::model::{Space, SpaceKind};
-        use openseat_store::repo::{DeploymentRepo, RunRepo, SpaceRepo, UserRepo};
+        use openseat_store::model::{AccessRule, Principal, Space, SpaceKind, SpaceRole};
+        use openseat_store::repo::{AccessRepo, DeploymentRepo, RunRepo, SpaceRepo, UserRepo};
         use openseat_types::api::runs::RunState;
         use openseat_types::id::SpaceId;
         use openseat_types::params::{ParamDecls, VariantName};
@@ -283,6 +284,17 @@ fn the_dashboard_shows_runs_a_schedule_parameters_and_variants_and_changes_a_sch
             backend: None,
         };
         hub.app.store.insert_space(&space).await.unwrap();
+        // The owner's role, as the Hub gives it when it makes a space.
+        hub.app
+            .store
+            .put_access_rule(&AccessRule {
+                created_at: plain_hub::T0,
+                space_id: space.id,
+                principal: Principal::User(owner.id),
+                role: SpaceRole::Owner,
+            })
+            .await
+            .unwrap();
         let bundle = bundle(&space, &"b".repeat(64));
         hub.app.store.insert_bundle(&bundle).await.unwrap();
         let mut made = version(&bundle);
@@ -329,6 +341,28 @@ fn the_dashboard_shows_runs_a_schedule_parameters_and_variants_and_changes_a_sch
         let mut waits = run(&version, &owner);
         waits.not_before = Some(plain_hub::T0 * 2);
         hub.app.store.insert_run(&waits).await.unwrap();
+        // A job space of bob's that alice sees only through its visibility:
+        // she has no role in it, so `my_role` is absent.
+        let bob = hub.app.store.user_by_name("bob").await.unwrap().unwrap();
+        let open = Space {
+            id: SpaceId::new(),
+            created_at: plain_hub::T0,
+            updated_at: plain_hub::T0 + 1,
+            revision: 1,
+            name: "bobs-open".parse().unwrap(),
+            content_type: "script".to_owned(),
+            kind: SpaceKind::Job,
+            title: None,
+            external: None,
+            owner_id: bob.id,
+            visibility: Visibility::AllUsers,
+            settings: SpaceSettings::default(),
+            active_version_id: None,
+            secrets_revision: 0,
+            node_id: "node-1".to_owned(),
+            backend: None,
+        };
+        hub.app.store.insert_space(&open).await.unwrap();
     });
     let seen = drive(
         "dashboard_jobs.cjs",
@@ -337,12 +371,21 @@ fn the_dashboard_shows_runs_a_schedule_parameters_and_variants_and_changes_a_sch
             "dashboard": format!("http://dash.localhost:{}", hub.port),
             "cookie": alice.cookie,
             "space": "weekly",
+            "open_space": "bobs-open",
         }),
         String::new,
     );
     eprintln!("browser: Chromium {}", seen["browser"]);
     assert_eq!(seen["ok"], true, "{seen:#}");
     let text = |key: &str| seen[key].as_str().unwrap_or_default().to_owned();
+
+    // A space seen only through its visibility has no action button on any
+    // of the three parts.
+    assert_eq!(
+        seen["open_space_buttons"],
+        json!({ "Runs": 0, "Schedule": 0, "Parameters": 0 }),
+        "{seen}"
+    );
 
     // Runs: listed with their state and variant; the queued one has a button
     // that cancels it, and then it is cancelled.
@@ -431,23 +474,42 @@ fn the_dashboard_shows_runs_a_schedule_parameters_and_variants_and_changes_a_sch
         text("refused_at_preparation").contains("schedule.invalid"),
         "{seen}"
     );
-    // Only these things were asked of the Hub, besides reads: the exchange
-    // for a token, the token's own actions, and the preparing of reviews.
-    for post in seen["posts"].as_array().unwrap() {
-        let path = post.as_str().unwrap();
-        assert!(
-            path.ends_with("/runs")
-                || path.ends_with("/cancel")
-                || path.ends_with("/schedule/pause")
-                || path.ends_with("/schedule/resume")
-                || path.contains("/schedule/pause?variant=")
-                || path.contains("/schedule/resume?variant=")
-                || path == "/api/v1/reviews"
-                || path.ends_with("/dashboard-token")
-                || path.ends_with("/dashboard-token/renew"),
-            "{path}"
-        );
-    }
+    // Exactly these things were asked of the Hub, besides reads, in this
+    // order: the exchange for a token (at the start and after each trip to
+    // the Hub's page), the token's own actions, and the preparing of the
+    // three reviews. Nothing else, and nothing the token may not do.
+    let posts: Vec<String> = seen["posts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|post| {
+            let path = post.as_str().unwrap();
+            match path.strip_prefix("/api/v1/runs/") {
+                Some(rest) => format!("/api/v1/runs/<id>/{}", rest.rsplit('/').next().unwrap()),
+                None => path.to_owned(),
+            }
+        })
+        .collect();
+    assert_eq!(
+        posts,
+        [
+            "/api/v1/auth/dashboard-token",
+            "/api/v1/runs/<id>/cancel",
+            "/api/v1/spaces/weekly/runs",
+            "/api/v1/reviews",
+            "/api/v1/auth/dashboard-token",
+            "/api/v1/spaces/weekly/schedule/pause",
+            "/api/v1/spaces/weekly/schedule/resume",
+            "/api/v1/reviews",
+            "/api/v1/auth/dashboard-token",
+            "/api/v1/reviews",
+            "/api/v1/spaces/weekly/schedule/pause?variant=apac",
+            "/api/v1/spaces/weekly/schedule/resume?variant=apac",
+            "/api/v1/spaces/weekly/runs",
+            "/api/v1/auth/dashboard-token",
+        ],
+        "{seen}"
+    );
 
     // Parameters and variants.
     let params = text("params_text");
@@ -479,17 +541,31 @@ fn the_dashboard_shows_runs_a_schedule_parameters_and_variants_and_changes_a_sch
     assert!(seen["overflow_at_320"].as_i64().unwrap() <= 0, "{seen}");
     assert_eq!(seen["final_storage"], "{}", "{seen}");
     // The only things the browser objected to are the Hub's refusals that
-    // the screens asked for and showed (a schedule not set, a schedule that
-    // is not valid).
-    for error in seen["console_errors"].as_array().unwrap() {
-        assert!(
-            error
-                .as_str()
-                .unwrap()
-                .starts_with("Failed to load resource: the server responded with a status of 4"),
-            "{error}"
-        );
-    }
+    // the screens asked for and showed, by status: a schedule not set (2
+    // x 404), a schedule that is not valid (1 x 400), and the reads of a
+    // space the person sees only through its visibility, which the Hub
+    // refuses (4 x 403: no role, no run list, no schedule, no parameters).
+    let mut errors: Vec<String> = seen["console_errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e.as_str().unwrap().to_owned())
+        .collect();
+    errors.sort();
+    let refused = |status: &str| {
+        format!("Failed to load resource: the server responded with a status of {status}")
+    };
+    let mut expected = vec![
+        refused("400 (Bad Request)"),
+        refused("403 (Forbidden)"),
+        refused("403 (Forbidden)"),
+        refused("403 (Forbidden)"),
+        refused("403 (Forbidden)"),
+        refused("404 (Not Found)"),
+        refused("404 (Not Found)"),
+    ];
+    expected.sort();
+    assert_eq!(errors, expected, "{seen}");
 }
 
 #[test]

@@ -97,7 +97,10 @@ Hub's key, and the row's changes are emptied once the review ends.
   is prepared, what the route would refuse: a space that is a service
   (`schedule.not_job`), a schedule that is not valid or fires too often
   (`schedule.invalid`, `schedule.too_frequent`), a clear when there is none
-  (`schedule.not_set`), and a schedule the space already has. Pausing and
+  (`schedule.not_set`), and a schedule the space already has as it is
+  (`request.invalid`, nothing to change). A clear of a stored schedule that no
+  longer parses is not refused: the route clears it, and the words show the
+  text as stored. Pausing and
   resuming are not reviewed: the dashboard's token does them itself.
 - The deletion of a space is the only change of its review.
 - The access of a space, and its settings (with `self_access`), are two

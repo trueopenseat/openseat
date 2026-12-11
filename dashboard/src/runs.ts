@@ -34,10 +34,11 @@ function valueText(value: unknown): string {
 }
 
 // Whether the caller's role lets them start and cancel runs. The API says
-// the role (`my_role`); a viewer is refused, so the buttons are not shown.
-// Anything else is left to the API, whose refusal is shown as it is.
+// the role (`my_role`), which is absent for a space seen only through its
+// visibility. Only a collaborator or an owner may, so only they are shown the
+// buttons; the API's refusal of anything else is shown as it is.
 function mayRun(space: SpaceRow): boolean {
-  return space.my_role !== "viewer";
+  return space.my_role === "collaborator" || space.my_role === "owner";
 }
 
 // The runs of a deployment or a rollback are steps of it: to end one is to
