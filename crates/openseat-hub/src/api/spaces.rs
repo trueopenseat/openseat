@@ -596,10 +596,7 @@ pub async fn get(
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Viewer, Needed::Read).await?;
-    let with_nodes = access::may_deploy(
-        &caller.p.subject(),
-        &SpaceAccess::of(&granted.space, &granted.rules),
-    );
+    let with_nodes = super::acts_as_collaborator(&app, &caller.p, &granted);
     Ok(ok(&space_out(
         &app,
         granted.space,

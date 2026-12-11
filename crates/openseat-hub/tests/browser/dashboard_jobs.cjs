@@ -168,7 +168,11 @@ run([], async (browser, out, step) => {
   await page.getByRole('link', { name: input.open_space, exact: true }).click();
   await page.getByRole('heading', { name: input.open_space, level: 1 }).waitFor();
   out.open_space_buttons = {};
-  for (const [name, heading] of [['Runs', 'Runs'], ['Schedule', 'Schedule'], ['Parameters', 'Parameters']]) {
+  // Its viewer reads its runs; its schedule and parameters are for
+  // collaborators, and their tabs are not shown (DB-36).
+  out.open_space_tabs = await page.evaluate(() =>
+    Array.from(document.querySelectorAll('nav[aria-label="Parts of the space"] a')).map((a) => a.textContent));
+  for (const [name, heading] of [['Runs', 'Runs']]) {
     await tab(name, heading);
     out.open_space_buttons[name] = await page.evaluate(() => Array.from(document.querySelectorAll('#tab button')).filter((b) => !b.hidden).length);
   }
