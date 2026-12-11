@@ -29,6 +29,7 @@
     "src/addresses.ts",
     "src/source.ts",
     "src/mail.ts",
+    "src/admin.ts",
     "src/main.ts"
   ]
 }

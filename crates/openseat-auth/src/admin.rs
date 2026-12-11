@@ -185,7 +185,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// [`Auth::create_user`] refuses without looking at the actor.
     pub async fn check_new_user(&self, name: &str) -> Result<()> {
         crate::admin::check_name("user", name)?;
-        if self.inner.store.user_by_name(name).await.map_err(db)?.is_some() {
+        if self
+            .inner
+            .store
+            .user_by_name(name)
+            .await
+            .map_err(db)?
+            .is_some()
+        {
             return Err(StoreError::NameTaken.into());
         }
         Ok(())
@@ -290,7 +297,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
     pub async fn check_new_group(&self, name: &str) -> Result<()> {
         check_name("group", name)?;
         self.not_a_provider_group_name(name)?;
-        if self.inner.store.group_by_name(name).await.map_err(db)?.is_some() {
+        if self
+            .inner
+            .store
+            .group_by_name(name)
+            .await
+            .map_err(db)?
+            .is_some()
+        {
             return Err(StoreError::NameTaken.into());
         }
         Ok(())

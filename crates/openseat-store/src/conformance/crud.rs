@@ -3392,7 +3392,10 @@ pub async fn user_numbers_token_forms_and_sign_in_times<S: Store>(store: &S) {
     assert!(store.prove_session(old.id, ada.id, T0 + 40).await.unwrap());
     let proved = store.session(old.id).await.unwrap().unwrap();
     assert_eq!(proved.signed_in_at, Some(T0 + 40));
-    assert_eq!((proved.revision, proved.expires_at), (old.revision, old.expires_at));
+    assert_eq!(
+        (proved.revision, proved.expires_at),
+        (old.revision, old.expires_at)
+    );
     assert!(store.prove_session(old.id, ada.id, T0 + 10).await.unwrap());
     assert_eq!(
         store.session(old.id).await.unwrap().unwrap().signed_in_at,
@@ -3400,7 +3403,12 @@ pub async fn user_numbers_token_forms_and_sign_in_times<S: Store>(store: &S) {
         "an earlier proof arriving later does not move it back"
     );
     assert!(!store.prove_session(old.id, cy.id, T0 + 90).await.unwrap());
-    assert!(!store.prove_session(SessionId::new(), ada.id, T0 + 90).await.unwrap());
+    assert!(
+        !store
+            .prove_session(SessionId::new(), ada.id, T0 + 90)
+            .await
+            .unwrap()
+    );
     assert_eq!(
         store.session(old.id).await.unwrap().unwrap().signed_in_at,
         Some(T0 + 40)

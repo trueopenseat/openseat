@@ -8,6 +8,35 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### Dashboard D4a: administrators, the fresh sign-in, users and groups
+
+- The dashboard gains **Administration**, for administrators only, with
+  **Users** and **Groups**. An administrator's reads (users, a user, groups, a
+  group, a user's identities) answer a dashboard token only if its session
+  proved who the person is within 15 minutes, else `403
+  auth.fresh_signin_required`. The `identities` list is now in the dashboard
+  token's table as an administrator's read (it was a plain read that the
+  handler refused to administrators, `auth.forbidden`).
+- New Hub page `/auth/dashboard/fresh`: the **fresh sign-in** that keeps the
+  session. The password again (or the host password, or the provider asked
+  again where it is set to `fresh_sign_in`) moves the session's `signed_in_at`
+  forward in place, so the tokens of its other tabs are fresh too, and returns
+  to the dashboard and to the same screen. An account that cannot prove is told
+  the command line (`openseat login --admin`). New event `dashboard.fresh_sign_in`.
+- New store call `SessionRepo::prove_session` (moves `signed_in_at` forward,
+  never back), in both stores, with conformance cases.
+- New kinds of review change: `user_create`, `user_role`, `user_disable`,
+  `user_enable`, `user_reset_password`, `group_create`, `group_members` and
+  `group_delete`, all strong. They are the only change of their review and name
+  no space: `PrepareReview.space` is optional, and `Review.space` is replaced by
+  `Review.object` for them. The Hub refuses when the review is prepared what the
+  route refuses (and what changes nothing), and at the agreement refuses
+  `review.object_changed` when the account or group is no longer the one noted.
+  A one-time password is shown once on the Hub's page. The table of refused
+  routes now has words for the users and groups routes it listed as without.
+- The sqlite pins table is brought up to date (three migration files whose
+  header comments were corrected, and `sessions.rs`).
+
 ### Dashboard D3c2: addresses, source and mail (stage 3's part of a space's page)
 
 - The space page gains **Addresses**, **Source** and **Mail** (existing API

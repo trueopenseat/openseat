@@ -100,17 +100,52 @@ each list as old and new. A variant's own mail settings are shown and changed
 with the command line. A Hub with no mail server, a service, and an address
 outside the allowed domains are refused when the review is prepared.
 
+## Administration
+
+An administrator sees **Administration** in the frame, with **Users** and
+**Groups**. Nobody else sees the link, and the address `#/admin/...` is "Not
+found" for them (the Hub refuses their calls all the same, with
+`auth.forbidden`).
+
+**The sign-in again.** An administrator's reads (the users, a user, the groups,
+a group, a user's identities) are answered to a dashboard token only if its
+session proved who the person is within the last 15 minutes: a password typed,
+or a provider asked again. Otherwise the Hub answers `403
+auth.fresh_signin_required`. The screen then shows "Sign in again", which sends
+the browser to the Hub's page `/auth/dashboard/fresh`, takes the password (or
+sends the person on to their provider, if the provider is set to ask again,
+`fresh_sign_in`) and returns to the dashboard and to **the same screen**, with
+a new token. The session is kept and made fresh in place, so the person's other
+tabs go on and read again at once; no new session is made. The trip is the one
+of the first sign-in (session storage, three tries in a tab at most). The page
+is for administrators and for the session that proves. An account that cannot
+prove a fresh sign-in (a provider that does not set `fresh_sign_in`, an account
+with no password) gets a page that says so and names the command line:
+`openseat login --admin`, then `openseat admin users ...` or `openseat admin
+groups ...`.
+
+**Users.** The list (name, email, role, state, groups). Per user, the buttons
+make a review: a role (`Make administrator`, `Make publisher`, `Make viewer`,
+for the roles the user does not have), `Disable` or `Enable`, `Reset password`.
+**Create a user** takes a name, an optional email and a role. The buttons are
+not drawn for the administrator's own account (a person is not locked out from
+here: the command line does that).
+
+**Groups.** The list with members. A group is created with members, members are
+taken off one by one or added by name, and a group is deleted. A group of a
+sign-in provider is changed at the provider: the Hub refuses its members with
+the reason when the review is prepared.
+
+Every change is a **strong review** of the Hub's own (see
+[reviews.md](reviews.md)): it names no space, the page asks for the password
+and the name of the account or group, and the Hub makes it as the person. A
+one-time password (a new account, a reset) is shown once, on the Hub's page
+after the agreement, with a back link; it is in no redirect and no row.
+Changing an email and deleting an account are not on these screens: they are
+made with `openseat admin users`.
+
 ## Owed
 
-*   **Sign in again, and back to the same screen.** A call that needs a fresh
-    sign-in (an administrator's reads, `403 auth.fresh_signin_required`) shows
-    words that say what to do: sign in again at the Hub, then reload. The Hub
-    has no page that does it and returns to the dashboard: its "sign in again"
-    is a form on the tokens page (`/auth/account/tokens`) that posts to the Hub
-    and returns to that page. The dashboard links to the tokens page. A page
-    of the Hub that starts a fresh sign-in and returns to the dashboard's
-    address is owed; the dashboard then sends the browser to it and back to
-    the same screen.
 *   **Reviews, for the other screens.** The screens of a space make a review
     only for a schedule, addresses, a source and mail. A change of a setting, a secret, access or
     an integration still shows "This change needs a review, which this screen

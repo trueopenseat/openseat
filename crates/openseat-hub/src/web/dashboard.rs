@@ -133,13 +133,7 @@ fn is_challenge(challenge: &str) -> bool {
 /// A page of the fresh sign-in. The browser is sent on to the dashboard
 /// after it, and a form's policy applies to the redirects that follow it, so
 /// the dashboard's address is a target.
-fn fresh_page(
-    app: &App,
-    ctx: &Ctx,
-    status: StatusCode,
-    note: Note<'_>,
-    body: &str,
-) -> Response {
+fn fresh_page(app: &App, ctx: &Ctx, status: StatusCode, note: Note<'_>, body: &str) -> Response {
     let targets: Vec<String> = crate::dashboard::origin(&app.config).into_iter().collect();
     page_with_targets(app, ctx, status, "Sign in again", note, body, &targets)
 }
@@ -255,7 +249,13 @@ async fn fresh_person(
 /// The words of an account that cannot prove a fresh sign-in on a page
 /// (DB-18): the command line's command, and no way on to the provider.
 fn cannot(app: &App, ctx: &Ctx, error: &Error) -> Response {
-    fresh_page(app, ctx, status_of(error.code), Note::Error(&error.message), "")
+    fresh_page(
+        app,
+        ctx,
+        status_of(error.code),
+        Note::Error(&error.message),
+        "",
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -397,6 +397,10 @@ pub async fn fresh_submit(
             add_cookie(&mut response, Some(cookie));
             response
         }
-        FreshWay::Cannot => cannot(&app, &ctx, &openseat_auth::proof::cannot_prove_for_dashboard_words()),
+        FreshWay::Cannot => cannot(
+            &app,
+            &ctx,
+            &openseat_auth::proof::cannot_prove_for_dashboard_words(),
+        ),
     }
 }

@@ -362,7 +362,11 @@ fn an_ordinary_sign_in_at_a_provider_reads_no_user_until_the_provider_is_asked_a
     }
     // The exchange goes on from where the browser was sent.
     assert_eq!(ada.get(&to).status, 302);
-    assert!(world.events().contains(&"dashboard.fresh_sign_in".to_owned()));
+    assert!(
+        world
+            .events()
+            .contains(&"dashboard.fresh_sign_in".to_owned())
+    );
 }
 
 #[test]
@@ -420,7 +424,10 @@ fn a_callback_that_comes_in_another_session_proves_neither() {
     assert_eq!(reply.status, 403, "{}", reply.text());
     assert!(reply.text().contains("another session"), "{}", reply.text());
     assert_eq!(code_of(&ada.users(&token)), "auth.fresh_signin_required");
-    assert_eq!(code_of(&ada.users(&other_token)), "auth.fresh_signin_required");
+    assert_eq!(
+        code_of(&ada.users(&other_token)),
+        "auth.fresh_signin_required"
+    );
 }
 
 #[test]
@@ -440,7 +447,10 @@ fn a_provider_that_is_not_set_to_ask_again_cannot_prove_and_is_not_asked() {
         assert_eq!(reply.status, 403, "{}", reply.text());
         let text = reply.text();
         assert!(text.contains("openseat login --admin"), "{text}");
-        assert!(!text.contains("<form") && !text.contains("href=\"http"), "{text}");
+        assert!(
+            !text.contains("<form") && !text.contains("href=\"http"),
+            "{text}"
+        );
         assert!(reply.header("set-cookie").is_none(), "no flow was begun");
     }
     assert_eq!(code_of(&ada.users(&token)), "auth.fresh_signin_required");

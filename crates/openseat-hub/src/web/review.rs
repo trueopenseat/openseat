@@ -79,6 +79,15 @@ fn plain(app: &App, ctx: &Ctx, status: StatusCode, note: Note<'_>, body: &str) -
     page_with_targets(app, ctx, status, "Review a change", note, body, &targets)
 }
 
+/// A page that must not be kept by the browser or a cache.
+fn no_store(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
 fn back_link(app: &App, row: &Review, text: &str) -> String {
     match return_target(app, row) {
         Some(target) => format!(
@@ -104,7 +113,21 @@ fn gone(app: &App, ctx: &Ctx) -> Response {
 /// its kind and its id, so that two spaces are not taken for one another
 /// (DB-26 (8)).
 async fn changes_html(app: &App, row: &Review) -> Result<String, Error> {
-    let lines = words(&stored_of(row)?);
+    let stored = stored_of(row)?;
+    let lines = words(&stored);
+    // A review of an account or a group names it, and no space.
+    if let Some(object) = stored.first().and_then(reviews::Stored::object) {
+        let mut out = format!(
+            "<p>The dashboard asks the Hub to change the {} <strong>{}</strong>:</p><ul>",
+            object_word(object.kind),
+            escape(&visible(&object.name)),
+        );
+        for line in lines {
+            out.push_str(&format!("<li>{}</li>", escape(&line)));
+        }
+        out.push_str("</ul>");
+        return Ok(out);
+    }
     let kind = match app.store.space_by_name(&row.space_name).await? {
         Some(space) if space.id == row.space_id => format!("{:?}", space.kind).to_lowercase(),
         _ => "no longer existing".to_owned(),
@@ -120,6 +143,24 @@ async fn changes_html(app: &App, row: &Review) -> Result<String, Error> {
     }
     out.push_str("</ul>");
     Ok(out)
+}
+
+fn object_word(kind: openseat_types::api::reviews::ObjectKind) -> &'static str {
+    match kind {
+        openseat_types::api::reviews::ObjectKind::User => "account",
+        openseat_types::api::reviews::ObjectKind::Group => "group",
+    }
+}
+
+/// What the typed name is the name of: the space, or the account or group.
+fn named_thing(row: &Review) -> &'static str {
+    match stored_of(row)
+        .ok()
+        .and_then(|stored| stored.first().and_then(reviews::Stored::object))
+    {
+        Some(object) => object_word(object.kind),
+        None => "space",
+    }
 }
 
 fn shown_time(millis: i64) -> String {
@@ -237,8 +278,9 @@ pub async fn show(
 /// the proof by the way the account has, and the name of the space.
 async fn strong_asks(app: &App, p: &Principal, row: &Review) -> Result<String, Error> {
     let name_field = format!(
-        "<p>This is a strong change. To agree, type the name of the space, <strong>{}</strong>, \
+        "<p>This is a strong change. To agree, type the name of the {}, <strong>{}</strong>, \
          here:</p><p><input name=\"confirm\" autocomplete=\"off\" required></p>",
+        named_thing(row),
         escape(&visible(&row.space_name))
     );
     let button = "<button type=\"submit\">Make these changes</button></form>";
@@ -387,12 +429,29 @@ pub async fn decide(
     let outcome = match &result {
         Ok(reviews::Done::Made) => "done".to_owned(),
         Ok(reviews::Done::Begun) => "begun".to_owned(),
+        Ok(reviews::Done::Password { .. }) => "done".to_owned(),
         Err(failed) => failed.outcome(),
     };
     if let Err(e) = app.store.finish_review(&row.id, &outcome, app.now()).await {
         tracing::warn!(error = %e, "a review's outcome could not be recorded");
     }
     match result {
+        // The one-time password is shown here once, on the Hub's own page,
+        // and is in no redirect, no stored row and no log.
+        Ok(reviews::Done::Password { user, password }) => no_store(plain(
+            &app,
+            &ctx,
+            StatusCode::OK,
+            Note::Info("The changes were made."),
+            &format!(
+                "<p>The one-time password of the account <strong>{}</strong> is shown here once. \
+                 Give it to the person, who must change it when they sign in. The Hub keeps no \
+                 copy.</p><p><code>{}</code></p>{}",
+                escape(&visible(&user)),
+                escape(&password),
+                back_link(&app, &row, "Back to the dashboard")
+            ),
+        )),
         Ok(_) => match return_target(&app, &row) {
             Some(target) => redirect(StatusCode::SEE_OTHER, &target),
             None => plain(
@@ -467,7 +526,10 @@ async fn strong_proof(
     if form.confirm != row.space_name {
         return Err(refuse(Error::new(
             ErrorCode::RequestInvalid,
-            "The name typed is not the name of the space. Type it as the page shows it.",
+            format!(
+                "The name typed is not the name of the {}. Type it as the page shows it.",
+                named_thing(&row)
+            ),
         )));
     }
     let password = (!form.password.is_empty()).then_some(form.password.as_str());

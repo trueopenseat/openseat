@@ -3,6 +3,7 @@
 
 interface Me {
   name: string;
+  role?: string;
 }
 
 function hubFromPage(): string | null {
@@ -19,7 +20,7 @@ function hubFromPage(): string | null {
   }
 }
 
-function frame(user: string): void {
+function frame(user: string, admin: boolean): void {
   const app = document.getElementById("app");
   if (app === null) {
     return;
@@ -38,6 +39,8 @@ function frame(user: string): void {
           "ul",
           { class: "bar" },
           h("li", null, "Signed in as ", bdi(user)),
+          // The administration is for an administrator: no link for anyone else.
+          admin ? h("li", null, link(route("admin", "users"), "Administration")) : null,
           h("li", null, link(getHubOrigin() + "/auth/account", "Account pages")),
           // The Hub's sign-out is a form that posts to the Hub; its front page
           // has the button. The token is forgotten on the way.
@@ -109,7 +112,9 @@ async function start(): Promise<void> {
     }
     return;
   }
-  frame(me.name);
+  administrator = me.role === "admin";
+  signedInName = me.name;
+  frame(me.name, administrator);
   // Back from the Hub's page of a review: the screen it left, and how it ended.
   const review = takeReview();
   whenTheRouteChanges(() => {

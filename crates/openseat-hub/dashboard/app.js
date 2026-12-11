@@ -545,9 +545,9 @@ function dropStaleTrip() {
     }
 }
 let trip = null;
-function goThroughTheHub() {
+function goThroughTheHub(path = "/auth/dashboard") {
     if (trip === null) {
-        trip = makeTrip().then((going) => {
+        trip = makeTrip(path).then((going) => {
             if (!going) {
                 trip = null;
             }
@@ -556,7 +556,7 @@ function goThroughTheHub() {
     }
     return trip;
 }
-async function makeTrip() {
+async function makeTrip(path) {
     const tried = attemptsMade();
     if (tried >= MAX_ATTEMPTS) {
         return false;
@@ -571,7 +571,7 @@ async function makeTrip() {
     }
     const challenge = await digestOf(secret);
     const query = new URLSearchParams({ challenge, state });
-    window.location.assign(getHubOrigin() + "/auth/dashboard?" + query.toString());
+    window.location.assign(getHubOrigin() + path + "?" + query.toString());
     return true;
 }
 async function exchange(code, state) {
@@ -687,7 +687,7 @@ function root() {
 function failureText(e) {
     const f = e;
     if (f.code === "auth.fresh_signin_required") {
-        return "This needs a fresh sign-in. Sign in again at the Hub, then reload this screen.";
+        return "This needs a sign-in within the last 15 minutes. Sign in again, and you come back to this screen.";
     }
     if (f.code === "auth.review_required") {
         return "This change needs a review, which this screen does not make.";
@@ -699,9 +699,7 @@ function failureText(e) {
     return "Something went wrong.";
 }
 function failed(e) {
-    const again = e.code === "auth.fresh_signin_required"
-        ? [" ", link(getHubOrigin() + "/auth/account/tokens", "Sign in again at the Hub")]
-        : [];
+    const again = e.code === "auth.fresh_signin_required" ? [" ", freshSignInButton()] : [];
     return h("p", { role: "alert", class: "problem" }, failureText(e), ...again);
 }
 function table(head, rows) {
@@ -1089,7 +1087,10 @@ async function show() {
         return;
     }
     const [first, name, tab, id] = parts;
-    if (first === "spaces" && name !== undefined) {
+    if (first === "admin") {
+        await adminScreen(mine, name ?? "users");
+    }
+    else if (first === "spaces" && name !== undefined) {
         await spaceScreen(mine, name, tab ?? "status", id ?? null);
     }
     else {
@@ -1783,6 +1784,222 @@ function mailForm(name, at, data, message) {
     });
     return h("details", null, h("summary", null, "Change the mail settings"), h("p", null, "Separate the entries with commas. Empty lists mail nobody. You agree to the change on a page of the Hub."), h("div", { class: "field" }, h("label", null, "Mailed when a run succeeds ", success)), h("div", { class: "field" }, h("label", null, "Mailed when a run fails ", failure)), h("p", null, review));
 }
+const ROLES = ["admin", "publisher", "viewer"];
+function roleWords(role) {
+    return role === "admin" ? "administrator" : role;
+}
+let administrator = false;
+let signedInName = "";
+function mayAdminister() {
+    return administrator;
+}
+function freshSignInButton() {
+    return on(h("button", { type: "button" }, "Sign in again"), {
+        click: () => {
+            void goThroughTheHub("/auth/dashboard/fresh").then((going) => {
+                if (!going) {
+                    problem("The Hub did not give the dashboard a sign-in. Try again.", true);
+                }
+            });
+        },
+    });
+}
+async function adminReview(change, at, message) {
+    try {
+        const review = await send("/api/v1/reviews", {
+            changes: [change],
+            return_to: "/",
+        });
+        if (typeof review.id !== "string" || typeof review.page !== "string" || !goToReview(review.id, review.page, at)) {
+            mount(message, "The Hub's answer was not a review the dashboard can send you to.");
+        }
+    }
+    catch (e) {
+        mount(message, failed(e));
+    }
+}
+const ADMIN_PARTS = [
+    ["users", "Users"],
+    ["groups", "Groups"],
+];
+function adminNav(current) {
+    return h("nav", { "aria-label": "Parts of the administration" }, h("ul", { class: "tabs" }, ...ADMIN_PARTS.map(([key, label]) => h("li", null, h("a", { href: route("admin", key), "aria-current": key === current ? "page" : false }, label)))));
+}
+async function adminScreen(mine, part) {
+    const view = root();
+    if (!mayAdminister()) {
+        notFound();
+        return;
+    }
+    const body = h("div", null);
+    mount(view, h("h1", null, "Administration"), adminNav(part === "groups" ? "groups" : "users"), body);
+    if (part === "groups") {
+        await groupsScreen(mine, body);
+    }
+    else {
+        await usersScreen(mine, body);
+    }
+}
+async function usersScreen(mine, body) {
+    const at = route("admin", "users");
+    const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
+    const more = h("button", { type: "button", hidden: true }, "Load more");
+    const message = h("p", { "aria-live": "polite" });
+    mount(body, h("h2", null, "Users"), holder, more, message, createUserForm(at, message));
+    const rows = [];
+    let next = null;
+    const draw = () => {
+        mount(holder, rows.length === 0 ? h("p", null, "There are no users.") : usersTable(rows, at, message));
+        more.hidden = next === null;
+    };
+    const page = async () => {
+        try {
+            const after = next === null ? "" : "&after=" + encodeURIComponent(next);
+            const answer = await call("/api/v1/users?limit=50" + after);
+            if (stale(mine)) {
+                return;
+            }
+            rows.push(...answer.items);
+            next = answer.next;
+            draw();
+        }
+        catch (e) {
+            if (!stale(mine)) {
+                mount(holder, failed(e));
+            }
+        }
+    };
+    on(more, {
+        click: () => {
+            void page();
+        },
+    });
+    await page();
+}
+function usersTable(rows, at, message) {
+    return table(["Name", "Email", "Role", "State", "Groups", "Actions"], rows.map((u) => [
+        bdi(u.name),
+        u.email === null ? "" : bdi(u.email),
+        roleWords(u.role),
+        u.disabled ? "Disabled" : u.must_change_password ? "Enabled, one-time password" : "Enabled",
+        u.groups.length === 0 ? "" : h("span", null, ...u.groups.map((g, i) => (i === 0 ? bdi(g) : h("span", null, ", ", bdi(g))))),
+        userActions(u, at, message),
+    ]));
+}
+function userActions(user, at, message) {
+    if (user.name === signedInName) {
+        return h("span", null, "Your account");
+    }
+    const button = (label, change) => on(h("button", { type: "button", "aria-label": label + " " + visible(cut(user.name, 60)) }, label), {
+        click: () => {
+            void adminReview(change, at, message);
+        },
+    });
+    const roles = ROLES.filter((r) => r !== user.role).map((r) => button("Make " + roleWords(r), { kind: "user_role", name: user.name, role: r }));
+    return h("span", null, ...roles, user.disabled
+        ? button("Enable", { kind: "user_enable", name: user.name })
+        : button("Disable", { kind: "user_disable", name: user.name }), button("Reset password", { kind: "user_reset_password", name: user.name }));
+}
+function createUserForm(at, message) {
+    const name = h("input", { type: "text", id: "new-user-name", "aria-label": "Name of the new user" });
+    const email = h("input", { type: "text", id: "new-user-email", "aria-label": "Email address of the new user, if any" });
+    const create = (role) => on(h("button", { type: "button" }, "Create as " + roleWords(role)), {
+        click: () => {
+            const given = email.value.trim();
+            const change = {
+                kind: "user_create",
+                name: name.value.trim(),
+                role,
+            };
+            if (given !== "") {
+                change.email = given;
+            }
+            void adminReview(change, at, message);
+        },
+    });
+    return h("details", null, h("summary", null, "Create a user"), h("p", null, "The Hub shows the new account's one-time password once, on the page where you agree to the change."), h("div", { class: "field" }, h("label", null, "Name ", name)), h("div", { class: "field" }, h("label", null, "Email address (optional) ", email)), h("p", null, ...ROLES.map((r) => create(r))));
+}
+async function groupsScreen(mine, body) {
+    const at = route("admin", "groups");
+    const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
+    const more = h("button", { type: "button", hidden: true }, "Load more");
+    const message = h("p", { "aria-live": "polite" });
+    mount(body, h("h2", null, "Groups"), holder, more, message, createGroupForm(at, message));
+    const rows = [];
+    let next = null;
+    const draw = () => {
+        mount(holder, rows.length === 0 ? h("p", null, "There are no groups.") : groupsTable(rows, at, message));
+        more.hidden = next === null;
+    };
+    const page = async () => {
+        try {
+            const after = next === null ? "" : "&after=" + encodeURIComponent(next);
+            const answer = await call("/api/v1/groups?limit=50" + after);
+            if (stale(mine)) {
+                return;
+            }
+            rows.push(...answer.items);
+            next = answer.next;
+            draw();
+        }
+        catch (e) {
+            if (!stale(mine)) {
+                mount(holder, failed(e));
+            }
+        }
+    };
+    on(more, {
+        click: () => {
+            void page();
+        },
+    });
+    await page();
+}
+function groupsTable(rows, at, message) {
+    return table(["Name", "Members", "Actions"], rows.map((g) => [bdi(g.name), memberList(g, at, message), groupActions(g, at, message)]));
+}
+function memberList(group, at, message) {
+    if (group.members.length === 0) {
+        return h("span", null, "No members");
+    }
+    return h("ul", null, ...group.members.map((m) => h("li", null, bdi(m), " ", on(h("button", { type: "button", "aria-label": "Remove " + visible(cut(m, 60)) + " from " + visible(cut(group.name, 60)) }, "Remove"), {
+        click: () => {
+            void adminReview({ kind: "group_members", name: group.name, remove: [m] }, at, message);
+        },
+    }))));
+}
+function groupActions(group, at, message) {
+    const add = h("input", { type: "text", "aria-label": "Users to add to " + visible(cut(group.name, 60)) });
+    return h("span", null, h("label", null, "Add ", add), " ", on(h("button", { type: "button" }, "Add members"), {
+        click: () => {
+            const names = namesOf(add);
+            if (names.length === 0) {
+                mount(message, "Give the names of the users to add, separated by commas.");
+                return;
+            }
+            void adminReview({ kind: "group_members", name: group.name, add: names }, at, message);
+        },
+    }), " ", on(h("button", { type: "button", "aria-label": "Delete " + visible(cut(group.name, 60)) }, "Delete"), {
+        click: () => {
+            void adminReview({ kind: "group_delete", name: group.name }, at, message);
+        },
+    }));
+}
+function namesOf(input) {
+    return input.value
+        .split(",")
+        .map((part) => part.trim())
+        .filter((part) => part !== "");
+}
+function createGroupForm(at, message) {
+    const name = h("input", { type: "text", id: "new-group-name", "aria-label": "Name of the new group" });
+    const members = h("input", { type: "text", id: "new-group-members", "aria-label": "Members of the new group" });
+    return h("details", null, h("summary", null, "Create a group"), h("p", null, "Members are existing users, separated by commas. You agree to the change on a page of the Hub."), h("div", { class: "field" }, h("label", null, "Name ", name)), h("div", { class: "field" }, h("label", null, "Members ", members)), h("p", null, on(h("button", { type: "button" }, "Review the change"), {
+        click: () => {
+            void adminReview({ kind: "group_create", name: name.value.trim(), members: namesOf(members) }, at, message);
+        },
+    })));
+}
 function hubFromPage() {
     const meta = document.querySelector('meta[name="openseat-hub"]');
     const content = meta === null ? null : meta.getAttribute("content");
@@ -1797,12 +2014,12 @@ function hubFromPage() {
         return null;
     }
 }
-function frame(user) {
+function frame(user, admin) {
     const app = document.getElementById("app");
     if (app === null) {
         return;
     }
-    mount(app, h("header", { class: "top" }, h("a", { href: "#main", class: "skip" }, "Skip to the content"), link(route(), "Open Seat"), h("nav", { "aria-label": "The dashboard" }, h("ul", { class: "bar" }, h("li", null, "Signed in as ", bdi(user)), h("li", null, link(getHubOrigin() + "/auth/account", "Account pages")), h("li", null, on(link(getHubOrigin() + "/", "Sign out at the Hub"), { click: () => forgetSession() }))))), h("main", { id: "main" }, h("div", { id: "note", role: "status" }), h("div", { id: "view" })));
+    mount(app, h("header", { class: "top" }, h("a", { href: "#main", class: "skip" }, "Skip to the content"), link(route(), "Open Seat"), h("nav", { "aria-label": "The dashboard" }, h("ul", { class: "bar" }, h("li", null, "Signed in as ", bdi(user)), admin ? h("li", null, link(route("admin", "users"), "Administration")) : null, h("li", null, link(getHubOrigin() + "/auth/account", "Account pages")), h("li", null, on(link(getHubOrigin() + "/", "Sign out at the Hub"), { click: () => forgetSession() }))))), h("main", { id: "main" }, h("div", { id: "note", role: "status" }), h("div", { id: "view" })));
 }
 function problem(text, retry) {
     const app = document.getElementById("app");
@@ -1855,7 +2072,9 @@ async function start() {
         }
         return;
     }
-    frame(me.name);
+    administrator = me.role === "admin";
+    signedInName = me.name;
+    frame(me.name, administrator);
     const review = takeReview();
     whenTheRouteChanges(() => {
         void show();

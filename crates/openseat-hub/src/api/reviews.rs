@@ -25,12 +25,13 @@ use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_auth::Principal;
+use openseat_auth::access as rules;
+use openseat_auth::admin::UserChange;
 use openseat_auth::proof::ReviewProof;
 use openseat_store::model::Review as Row;
 use openseat_store::repo::{
     AccessRepo, GroupRepo, IntegrationRepo, ReviewRepo, SpaceRepo, UserRepo,
 };
-use openseat_types::api::PrincipalKind;
 use openseat_types::api::Timestamp;
 use openseat_types::api::access::AccessRule;
 use openseat_types::api::access::PutAccess;
@@ -38,14 +39,15 @@ use openseat_types::api::addresses::{AddAddress, AddressKind};
 use openseat_types::api::hub_socket::{Approve, Attach, AttachedAs, StateChange};
 use openseat_types::api::mail::SetMailSettings;
 use openseat_types::api::reviews::{
-    MAX_CHANGES, MAX_WAITING, PrepareReview, REVIEW_SECS, Review, ReviewChange, ReviewState,
-    Strength, is_simple_return,
+    MAX_CHANGES, MAX_WAITING, ObjectKind, PrepareReview, REVIEW_SECS, Review, ReviewChange,
+    ReviewObject, ReviewState, Strength, is_simple_return,
 };
 use openseat_types::api::schedules::SetSchedule;
 use openseat_types::api::secrets::PutSecret;
 use openseat_types::api::sources::SetSource;
 use openseat_types::api::spaces::UpdateSpace;
 use openseat_types::api::tokens::Needed;
+use openseat_types::api::{PrincipalKind, ServerRole};
 use openseat_types::id::SpaceName;
 use openseat_types::project::Visibility;
 use openseat_types::schedule::Missed;
@@ -192,6 +194,78 @@ pub enum Stored {
         was_failure: Vec<String>,
         revision: i64,
     },
+    /// An account created. Its one-time password is made when the review is
+    /// agreed to and shown once; nothing of it is kept.
+    UserCreate {
+        name: String,
+        #[serde(default)]
+        email: Option<String>,
+        role: ServerRole,
+    },
+    /// An account's role changed; the account is noted by id and revision.
+    UserRole {
+        name: String,
+        id: String,
+        revision: i64,
+        was: ServerRole,
+        role: ServerRole,
+    },
+    UserDisable {
+        name: String,
+        id: String,
+        revision: i64,
+    },
+    UserEnable {
+        name: String,
+        id: String,
+        revision: i64,
+    },
+    UserResetPassword {
+        name: String,
+        id: String,
+        revision: i64,
+    },
+    GroupCreate {
+        name: String,
+        members: Vec<String>,
+    },
+    /// A group's members: the list as it comes to be, beside the list it
+    /// has now, and the group's id and revision.
+    GroupMembers {
+        name: String,
+        id: String,
+        revision: i64,
+        was: Vec<String>,
+        members: Vec<String>,
+    },
+    GroupDelete {
+        name: String,
+        id: String,
+        revision: i64,
+        members: Vec<String>,
+    },
+}
+
+impl Stored {
+    /// The account or group an administration change is of, by kind and
+    /// name; `None` for a change of a space.
+    pub fn object(&self) -> Option<ReviewObject> {
+        let (kind, name) = match self {
+            Stored::UserCreate { name, .. }
+            | Stored::UserRole { name, .. }
+            | Stored::UserDisable { name, .. }
+            | Stored::UserEnable { name, .. }
+            | Stored::UserResetPassword { name, .. } => (ObjectKind::User, name),
+            Stored::GroupCreate { name, .. }
+            | Stored::GroupMembers { name, .. }
+            | Stored::GroupDelete { name, .. } => (ObjectKind::Group, name),
+            _ => return None,
+        };
+        Some(ReviewObject {
+            kind,
+            name: name.clone(),
+        })
+    }
 }
 
 /// A Git source as the Hub shows it.
@@ -571,6 +645,8 @@ pub fn strength_of(stored: &[Stored]) -> Strength {
             Stored::SourceClear { .. } | Stored::SourceUnfollow { .. } | Stored::MailSet { .. } => {
                 Strength::Confirm
             }
+            // Every change of an account or a group is strong (design §5, C7):
+            // it decides who may do what on the Hub.
             _ => Strength::Strong,
         })
         .max()
@@ -943,15 +1019,24 @@ pub fn failure(row: &Row) -> Option<(String, Option<u32>, Option<u32>)> {
 }
 
 pub fn to_api(row: &Row, now: i64) -> Result<Review, Error> {
-    let space = row.space_name.parse::<SpaceName>().map_err(|_| {
-        Error::new(
-            ErrorCode::StorageDatabaseUnavailable,
-            "a review names a space that cannot be",
-        )
-    })?;
+    let stored = stored_of(row)?;
+    // A review of an account or a group names no space: its row holds the
+    // object's name, and the nil id of no space.
+    let object = stored.first().and_then(Stored::object);
+    let space = if object.is_some() {
+        None
+    } else {
+        Some(row.space_name.parse::<SpaceName>().map_err(|_| {
+            Error::new(
+                ErrorCode::StorageDatabaseUnavailable,
+                "a review names a space that cannot be",
+            )
+        })?)
+    };
     Ok(Review {
         id: row.id.clone(),
         space,
+        object,
         state: state_of(row, now),
         created_at: Timestamp::from_millis(row.created_at),
         expires_at: Timestamp::from_millis(row.expires_at),
@@ -959,7 +1044,7 @@ pub fn to_api(row: &Row, now: i64) -> Result<Review, Error> {
         error: failure(row).map(|(code, _, _)| code),
         changes_made: failure(row).and_then(|(_, made, _)| made),
         changes_total: failure(row).and_then(|(_, _, total)| total),
-        strength: strength_of(&stored_of(row)?),
+        strength: strength_of(&stored),
     })
 }
 
@@ -986,6 +1071,14 @@ pub async fn create(
              and `-._~/`, with no `..` and no `//`",
         ));
     }
+    // A change of an account or a group names no space and is a review of
+    // its own (D4a).
+    if body.changes.iter().any(ReviewChange::is_administration) {
+        return create_admin(&app, &caller, dashboard.session, transport, body).await;
+    }
+    let Some(space_name) = body.space.as_ref() else {
+        return Err(invalid("a review of a space names the space in `space`"));
+    };
     // The changes of the owner alone (access, addresses, the owner's
     // approval, deletion) need the owner; the rest, a collaborator.
     let owner_only = body.changes.iter().any(|c| {
@@ -1005,7 +1098,7 @@ pub async fn create(
     let granted = space_for(
         &app,
         &caller.p,
-        body.space.as_str(),
+        space_name.as_str(),
         if owner_only {
             Role::Owner
         } else {
@@ -1217,6 +1310,21 @@ pub async fn create(
                     .await?,
                 );
             }
+            // Handled by `create_admin`, before this loop.
+            ReviewChange::UserCreate { .. }
+            | ReviewChange::UserRole { .. }
+            | ReviewChange::UserDisable { .. }
+            | ReviewChange::UserEnable { .. }
+            | ReviewChange::UserResetPassword { .. }
+            | ReviewChange::GroupCreate { .. }
+            | ReviewChange::GroupMembers { .. }
+            | ReviewChange::GroupDelete { .. } => {
+                return Err(bad(
+                    "a change of an account or a group is the only change of its review, and \
+                     names no space",
+                )
+                .into());
+            }
             ReviewChange::SecretSet { name, value, force } => {
                 check_secret_name(name)?;
                 refuse_twice(&mut named, "secret", name)?;
@@ -1377,6 +1485,480 @@ pub async fn create(
         std::time::Duration::from_secs(REVIEW_SECS as u64 + 1),
     ));
     Ok(created(&to_api(&row, now)?))
+}
+
+/// What the Hub refuses for a user's name that is not there (or is another
+/// account's) when a review is prepared or made.
+async fn user_named(app: &App, name: &str) -> Result<openseat_store::model::User, Error> {
+    app.store.user_by_name(name).await?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::RequestNotFound,
+            format!("There is no user {}.", visible(name)),
+        )
+    })
+}
+
+async fn group_named(app: &App, name: &str) -> Result<openseat_store::model::Group, Error> {
+    app.store.group_by_name(name).await?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::RequestNotFound,
+            format!("There is no group {}.", visible(name)),
+        )
+    })
+}
+
+fn stored_role(role: ServerRole) -> openseat_store::model::ServerRole {
+    super::users::role_in(role)
+}
+
+/// The members of a group by name, in order, each an existing user, with
+/// none twice.
+async fn checked_members(app: &App, names: &[String]) -> Result<Vec<String>, Error> {
+    let mut out: Vec<String> = Vec::new();
+    for name in names {
+        if app.store.user_by_name(name).await?.is_none() {
+            return Err(Error::new(
+                ErrorCode::RequestInvalid,
+                format!(
+                    "There is no user {}; a group's members are existing users.",
+                    visible(name)
+                ),
+            ));
+        }
+        if !out.contains(name) {
+            out.push(name.clone());
+        }
+    }
+    Ok(out)
+}
+
+async fn member_names(
+    app: &App,
+    group: &openseat_store::model::Group,
+) -> Result<Vec<String>, Error> {
+    let mut names: Vec<String> = app
+        .store
+        .list_group_members(group.id)
+        .await?
+        .into_iter()
+        .map(|u| u.name)
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+/// Prepares the review of one change to an account or a group (D4a). The
+/// person must be an administrator who signed in afresh within 15 minutes
+/// (the reads of administrators, design C7); the change is refused now
+/// where the route would refuse it, or where it would change nothing.
+async fn create_admin(
+    app: &Arc<App>,
+    caller: &Caller,
+    session: openseat_types::id::SessionId,
+    transport: openseat_auth::pam::Transport,
+    body: PrepareReview,
+) -> ApiResult<Response> {
+    if body.space.is_some() {
+        return Err(bad(
+            "a review of an account or a group names no space: it is a review of its own",
+        )
+        .into());
+    }
+    if body.changes.len() != 1 {
+        return Err(bad("a review of an account or a group holds that one change").into());
+    }
+    if !rules::may_administer(&caller.p.subject()) {
+        return Err(super::forbidden(
+            "Only an administrator may change accounts and groups.",
+        ));
+    }
+    let now = app.now();
+    if !caller.p.has_fresh_dashboard_sign_in(now) {
+        return Err(Error::new(
+            ErrorCode::AuthFreshSigninRequired,
+            "Changing accounts and groups needs a sign-in within the last 15 minutes. Sign in \
+             again, and the dashboard returns here.",
+        )
+        .into());
+    }
+    let (stored, name, revision) = match &body.changes[0] {
+        ReviewChange::UserCreate { name, email, role } => {
+            app.auth.check_new_user(name).await?;
+            (
+                Stored::UserCreate {
+                    name: name.clone(),
+                    email: email.clone(),
+                    role: *role,
+                },
+                name.clone(),
+                0,
+            )
+        }
+        ReviewChange::UserRole { name, role } => {
+            let user = user_named(app, name).await?;
+            let was = super::users::role_out(user.role);
+            if was == *role {
+                return Err(bad(format!(
+                    "The account {} has the role {} already.",
+                    visible(name),
+                    role_word(was)
+                ))
+                .into());
+            }
+            app.auth
+                .check_user_change(
+                    user.id,
+                    &UserChange {
+                        email: None,
+                        role: Some(stored_role(*role)),
+                        disabled: None,
+                    },
+                )
+                .await?;
+            (
+                Stored::UserRole {
+                    name: name.clone(),
+                    id: user.id.to_string(),
+                    revision: user.revision,
+                    was,
+                    role: *role,
+                },
+                name.clone(),
+                user.revision,
+            )
+        }
+        change @ (ReviewChange::UserDisable { name } | ReviewChange::UserEnable { name }) => {
+            let disable = matches!(change, ReviewChange::UserDisable { .. });
+            let user = user_named(app, name).await?;
+            if user.disabled == disable {
+                return Err(bad(format!(
+                    "The account {} is {} already.",
+                    visible(name),
+                    if disable { "disabled" } else { "enabled" }
+                ))
+                .into());
+            }
+            app.auth
+                .check_user_change(
+                    user.id,
+                    &UserChange {
+                        email: None,
+                        role: None,
+                        disabled: Some(disable),
+                    },
+                )
+                .await?;
+            let (id, revision) = (user.id.to_string(), user.revision);
+            let stored = if disable {
+                Stored::UserDisable {
+                    name: name.clone(),
+                    id,
+                    revision,
+                }
+            } else {
+                Stored::UserEnable {
+                    name: name.clone(),
+                    id,
+                    revision,
+                }
+            };
+            (stored, name.clone(), revision)
+        }
+        ReviewChange::UserResetPassword { name } => {
+            let user = user_named(app, name).await?;
+            (
+                Stored::UserResetPassword {
+                    name: name.clone(),
+                    id: user.id.to_string(),
+                    revision: user.revision,
+                },
+                name.clone(),
+                user.revision,
+            )
+        }
+        ReviewChange::GroupCreate { name, members } => {
+            app.auth.check_new_group(name).await?;
+            let members = checked_members(app, members).await?;
+            (
+                Stored::GroupCreate {
+                    name: name.clone(),
+                    members,
+                },
+                name.clone(),
+                0,
+            )
+        }
+        ReviewChange::GroupMembers { name, add, remove } => {
+            let group = group_named(app, name).await?;
+            openseat_auth::admin::require_local_group(&group)?;
+            let was = member_names(app, &group).await?;
+            let add = checked_members(app, add).await?;
+            if let Some(both) = add.iter().find(|a| remove.contains(a)) {
+                return Err(bad(format!(
+                    "The user {} is both added to the group and taken off it.",
+                    visible(both)
+                ))
+                .into());
+            }
+            if let Some(not) = remove.iter().find(|r| !was.contains(r)) {
+                return Err(bad(format!(
+                    "The user {} is not a member of the group {}.",
+                    visible(not),
+                    visible(name)
+                ))
+                .into());
+            }
+            if let Some(already) = add.iter().find(|a| was.contains(a)) {
+                return Err(bad(format!(
+                    "The user {} is a member of the group {} already.",
+                    visible(already),
+                    visible(name)
+                ))
+                .into());
+            }
+            let mut members: Vec<String> = was
+                .iter()
+                .filter(|m| !remove.contains(m))
+                .cloned()
+                .chain(add)
+                .collect();
+            members.sort();
+            if members == was {
+                return Err(bad("this changes no member of the group").into());
+            }
+            (
+                Stored::GroupMembers {
+                    name: name.clone(),
+                    id: group.id.to_string(),
+                    revision: group.revision,
+                    was,
+                    members,
+                },
+                name.clone(),
+                group.revision,
+            )
+        }
+        ReviewChange::GroupDelete { name } => {
+            let group = group_named(app, name).await?;
+            let members = member_names(app, &group).await?;
+            (
+                Stored::GroupDelete {
+                    name: name.clone(),
+                    id: group.id.to_string(),
+                    revision: group.revision,
+                    members,
+                },
+                name.clone(),
+                group.revision,
+            )
+        }
+        _ => unreachable!("only a change of an account or a group comes here"),
+    };
+    // Every one is strong: an account that cannot prove is told now, with
+    // the command that makes the change.
+    app.auth
+        .check_can_prove_for_review(&caller.p.user, transport)
+        .await?;
+    let id = app.auth.new_review_id()?;
+    let row = Row {
+        id,
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+        session_id: session,
+        user_id: caller.user_id(),
+        space_id: "00000000-0000-0000-0000-000000000000"
+            .parse()
+            .expect("the nil id is an id"),
+        space_name: name,
+        space_revision: revision,
+        return_to: body.return_to.clone(),
+        changes: serde_json::to_string(&[stored]).expect("changes serialise to JSON"),
+        from_addr: caller.ctx.client.to_string(),
+        expires_at: now + REVIEW_SECS * 1000,
+        used_at: None,
+        outcome: None,
+    };
+    if !app
+        .store
+        .insert_review(&row, MAX_WAITING as i64, now)
+        .await?
+    {
+        return Err(Error::new(
+            ErrorCode::ReviewTooMany,
+            format!(
+                "this session already has {MAX_WAITING} reviews waiting; agree to one or let one \
+                 run out"
+            ),
+        )
+        .into());
+    }
+    Ok(created(&to_api(&row, now)?))
+}
+
+/// Makes the one change of a review of an account or a group, as the person,
+/// by the same calls the routes make, on the object as the review noted it.
+async fn perform_admin(
+    app: &Arc<App>,
+    person: Principal,
+    row: &Row,
+    change: &Stored,
+) -> Result<Done, Error> {
+    let changed = |what: &str| {
+        Error::new(
+            ErrorCode::ReviewObjectChanged,
+            format!(
+                "{what} changed after this review was prepared, so the review makes nothing of \
+                 what it shows. Prepare the change again.",
+            ),
+        )
+    };
+    let account = |what: &str| changed(&format!("The account {}", visible(what)));
+    let group_gone = |what: &str| changed(&format!("The group {}", visible(what)));
+    // The user the review noted, as it is now: the same id and revision.
+    async fn user_as_noted(
+        app: &App,
+        name: &str,
+        id: &str,
+        revision: i64,
+    ) -> Option<openseat_store::model::User> {
+        app.store
+            .user_by_name(name)
+            .await
+            .ok()
+            .flatten()
+            .filter(|u| u.id.to_string() == id && u.revision == revision)
+    }
+    match change {
+        Stored::UserCreate { name, email, role } => {
+            if app.store.user_by_name(name).await?.is_some() {
+                return Err(account(name));
+            }
+            let made = app
+                .auth
+                .create_user(&person, name, email.as_deref(), stored_role(*role))
+                .await?;
+            Ok(Done::Password {
+                user: made.user.name,
+                password: made.password,
+            })
+        }
+        Stored::UserRole {
+            name,
+            id,
+            revision,
+            role,
+            ..
+        } => {
+            let user = user_as_noted(app, name, id, *revision)
+                .await
+                .ok_or_else(|| account(name))?;
+            app.auth
+                .update_user(
+                    &person,
+                    user.id,
+                    *revision,
+                    UserChange {
+                        email: None,
+                        role: Some(stored_role(*role)),
+                        disabled: None,
+                    },
+                )
+                .await?;
+            Ok(Done::Made)
+        }
+        Stored::UserDisable { name, id, revision } | Stored::UserEnable { name, id, revision } => {
+            let user = user_as_noted(app, name, id, *revision)
+                .await
+                .ok_or_else(|| account(name))?;
+            app.auth
+                .update_user(
+                    &person,
+                    user.id,
+                    *revision,
+                    UserChange {
+                        email: None,
+                        role: None,
+                        disabled: Some(matches!(change, Stored::UserDisable { .. })),
+                    },
+                )
+                .await?;
+            Ok(Done::Made)
+        }
+        Stored::UserResetPassword { name, id, revision } => {
+            let user = user_as_noted(app, name, id, *revision)
+                .await
+                .ok_or_else(|| account(name))?;
+            let reset = app.auth.reset_password(&person, user.id).await?;
+            Ok(Done::Password {
+                user: reset.user.name,
+                password: reset.password,
+            })
+        }
+        Stored::GroupCreate { name, members } => {
+            if app.store.group_by_name(name).await?.is_some() {
+                return Err(group_gone(name));
+            }
+            let ids = user_ids(app, members).await.map_err(|_| group_gone(name))?;
+            app.auth.create_group(&person, name, &ids).await?;
+            Ok(Done::Made)
+        }
+        Stored::GroupMembers {
+            name,
+            id,
+            revision,
+            was,
+            members,
+        } => {
+            let group = app
+                .store
+                .group_by_name(name)
+                .await?
+                .filter(|g| g.id.to_string() == *id && g.revision == *revision)
+                .ok_or_else(|| group_gone(name))?;
+            if member_names(app, &group).await? != *was {
+                return Err(group_gone(name));
+            }
+            let ids = user_ids(app, members).await.map_err(|_| group_gone(name))?;
+            app.auth
+                .update_group(&person, group.id, *revision, name, &ids)
+                .await?;
+            Ok(Done::Made)
+        }
+        Stored::GroupDelete {
+            name,
+            id,
+            revision,
+            members,
+        } => {
+            let group = app
+                .store
+                .group_by_name(name)
+                .await?
+                .filter(|g| g.id.to_string() == *id && g.revision == *revision)
+                .ok_or_else(|| group_gone(name))?;
+            if member_names(app, &group).await? != *members {
+                return Err(group_gone(name));
+            }
+            app.auth.delete_group(&person, group.id, *revision).await?;
+            Ok(Done::Made)
+        }
+        _ => {
+            let _ = row;
+            Err(Error::new(
+                ErrorCode::StorageDatabaseUnavailable,
+                "a review of an account or a group holds another change",
+            ))
+        }
+    }
+}
+
+async fn user_ids(app: &App, names: &[String]) -> Result<Vec<openseat_types::id::UserId>, Error> {
+    let mut ids = Vec::new();
+    for name in names {
+        ids.push(user_named(app, name).await?.id);
+    }
+    Ok(ids)
 }
 
 fn noted_integration(integration: &openseat_store::model::Integration) -> NotedIntegration {
@@ -1614,9 +2196,80 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
                     instances(*force)
                 ));
             }
+            Stored::UserCreate { name, email, role } => lines.push(format!(
+                "The account {name} is created with the role {}{}. It gets a one-time password, \
+                 which the Hub shows once after you agree and keeps no copy of.",
+                role_word(*role),
+                match email {
+                    Some(email) => format!(" and the email address {email}"),
+                    None => String::new(),
+                }
+            )),
+            Stored::UserRole {
+                name, was, role, ..
+            } => lines.push(format!(
+                "The role of the account {name} changes from {} to {}.",
+                role_word(*was),
+                role_word(*role)
+            )),
+            Stored::UserDisable { name, .. } => lines.push(format!(
+                "The account {name} is disabled: it cannot sign in, and its sessions end."
+            )),
+            Stored::UserEnable { name, .. } => lines.push(format!(
+                "The account {name} is enabled: it can sign in again."
+            )),
+            Stored::UserResetPassword { name, .. } => lines.push(format!(
+                "The password of the account {name} is replaced by a one-time password, which the \
+                 Hub shows once after you agree. Its sessions end and its API tokens are revoked."
+            )),
+            Stored::GroupCreate { name, members } => lines.push(format!(
+                "The group {name} is created with {}.",
+                members_text(members)
+            )),
+            Stored::GroupMembers {
+                name, was, members, ..
+            } => {
+                let added: Vec<String> = members
+                    .iter()
+                    .filter(|m| !was.contains(m))
+                    .cloned()
+                    .collect();
+                let removed: Vec<String> = was
+                    .iter()
+                    .filter(|m| !members.contains(m))
+                    .cloned()
+                    .collect();
+                if !added.is_empty() {
+                    lines.push(format!("The group {name} gains {}.", added.join(", ")));
+                }
+                if !removed.is_empty() {
+                    lines.push(format!("The group {name} loses {}.", removed.join(", ")));
+                }
+            }
+            Stored::GroupDelete { name, members, .. } => lines.push(format!(
+                "The group {name} is deleted, with its memberships and the access rules of spaces \
+                 that name it. It has {} now.",
+                members_text(members)
+            )),
         }
     }
     lines
+}
+
+fn role_word(role: ServerRole) -> &'static str {
+    match role {
+        ServerRole::Admin => "administrator",
+        ServerRole::Publisher => "publisher",
+        ServerRole::Viewer => "viewer",
+    }
+}
+
+fn members_text(members: &[String]) -> String {
+    if members.is_empty() {
+        "no members".to_owned()
+    } else {
+        format!("the members {}", members.join(", "))
+    }
 }
 
 /// An integration as the page names it: by name, kind and id.
@@ -1836,6 +2489,18 @@ pub async fn perform(
             });
         }
     };
+    // A change of an account or a group is the only change of its review,
+    // made as the person on the object as the review noted it.
+    if stored.len() == 1 && stored[0].object().is_some() {
+        return perform_admin(app, person, row, &stored[0])
+            .await
+            .map_err(|error| Failed {
+                made: Vec::new(),
+                begun: Vec::new(),
+                left: lines.concat(),
+                error,
+            });
+    }
     let stopped = |error: Error, _made: usize| stopped_with(error, &[]);
     let changed = |what: &str| {
         Error::new(
@@ -2265,6 +2930,17 @@ pub async fn perform(
                     .await
                     .map_err(error_of)
             }
+            // Made by `perform_admin`, before the space is looked for.
+            Stored::UserCreate { .. }
+            | Stored::UserRole { .. }
+            | Stored::UserDisable { .. }
+            | Stored::UserEnable { .. }
+            | Stored::UserResetPassword { .. }
+            | Stored::GroupCreate { .. }
+            | Stored::GroupMembers { .. }
+            | Stored::GroupDelete { .. } => Err(bad(
+                "a change of an account or a group is a review of its own",
+            )),
             Stored::SecretSet {
                 name: secret,
                 sealed,
@@ -2338,13 +3014,30 @@ enum Taken {
 }
 
 /// How a review that was not refused ended (DB-28 (4)).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Done {
     /// Every change was made.
     Made,
+    /// An account was made or its password replaced: the one-time password
+    /// is shown once, on the page, and kept nowhere.
+    Password { user: String, password: String },
     /// A change was begun and is being made by the deployer, the replacement
     /// of instances included; the space's page shows how it ends.
     Begun,
+}
+
+impl std::fmt::Debug for Done {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Done::Made => f.write_str("Made"),
+            Done::Begun => f.write_str("Begun"),
+            // The one-time password is not written to a log or a test's output.
+            Done::Password { user, .. } => f
+                .debug_struct("Password")
+                .field("user", user)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2383,10 +3076,18 @@ mod tests {
             ReviewChange::SourceClear {} => "source_clear",
             ReviewChange::SourceUnfollow {} => "source_unfollow",
             ReviewChange::MailSet { .. } => "mail_set",
+            ReviewChange::UserCreate { .. } => "user_create",
+            ReviewChange::UserRole { .. } => "user_role",
+            ReviewChange::UserDisable { .. } => "user_disable",
+            ReviewChange::UserEnable { .. } => "user_enable",
+            ReviewChange::UserResetPassword { .. } => "user_reset_password",
+            ReviewChange::GroupCreate { .. } => "group_create",
+            ReviewChange::GroupMembers { .. } => "group_members",
+            ReviewChange::GroupDelete { .. } => "group_delete",
         }
     }
 
-    const ALL_KINDS: [&str; 18] = [
+    const ALL_KINDS: [&str; 26] = [
         "settings",
         "secret_set",
         "secret_delete",
@@ -2405,6 +3106,14 @@ mod tests {
         "source_clear",
         "source_unfollow",
         "mail_set",
+        "user_create",
+        "user_role",
+        "user_disable",
+        "user_enable",
+        "user_reset_password",
+        "group_create",
+        "group_members",
+        "group_delete",
     ];
 
     /// Every route the dashboard's token may not use, as the table of
@@ -2480,13 +3189,18 @@ mod tests {
                 "t_types::RELOAD",
                 none("an administrator's change of the Hub"),
             ),
-            (
-                "t_users::CREATE",
-                none("users, groups and roles are the administrator's, with the client"),
-            ),
+            ("t_users::CREATE", Words::Of(Strong, &["user_create"])),
             (
                 "t_users::UPDATE",
-                none("users, groups and roles are the administrator's, with the client"),
+                Words::Of(
+                    Strong,
+                    &[
+                        "user_role",
+                        "user_disable",
+                        "user_enable",
+                        "user_reset_password",
+                    ],
+                ),
             ),
             (
                 "t_users::DELETE",
@@ -2500,18 +3214,9 @@ mod tests {
                 "t_identities::DELETE",
                 none("users, groups and roles are the administrator's, with the client"),
             ),
-            (
-                "t_groups::CREATE",
-                none("users, groups and roles are the administrator's, with the client"),
-            ),
-            (
-                "t_groups::PUT",
-                none("users, groups and roles are the administrator's, with the client"),
-            ),
-            (
-                "t_groups::DELETE",
-                none("users, groups and roles are the administrator's, with the client"),
-            ),
+            ("t_groups::CREATE", Words::Of(Strong, &["group_create"])),
+            ("t_groups::PUT", Words::Of(Strong, &["group_members"])),
+            ("t_groups::DELETE", Words::Of(Strong, &["group_delete"])),
             (
                 "t_tokens::CREATE",
                 none("a token is made on the Hub's token page"),
@@ -2690,6 +3395,100 @@ mod tests {
         assert!(!words(&[Stored::SourceClear { was: hostile }])[0].contains('\u{202e}'));
     }
 
+    #[test]
+    fn the_words_of_an_account_and_of_a_group_name_what_was_and_what_becomes() {
+        let one = |change: Stored| words(&[change]).join(" ");
+        let id = || "i".to_owned();
+        assert_eq!(
+            one(Stored::UserCreate {
+                name: "dora".into(),
+                email: Some("d@example.test".into()),
+                role: ServerRole::Publisher,
+            }),
+            "The account dora is created with the role publisher and the email address \
+             d@example.test. It gets a one-time password, which the Hub shows once after you \
+             agree and keeps no copy of."
+        );
+        assert_eq!(
+            one(Stored::UserRole {
+                name: "dora".into(),
+                id: id(),
+                revision: 2,
+                was: ServerRole::Viewer,
+                role: ServerRole::Admin,
+            }),
+            "The role of the account dora changes from viewer to administrator."
+        );
+        assert!(
+            one(Stored::UserDisable {
+                name: "dora".into(),
+                id: id(),
+                revision: 2
+            })
+            .contains("sessions end")
+        );
+        assert!(
+            one(Stored::UserEnable {
+                name: "dora".into(),
+                id: id(),
+                revision: 2
+            })
+            .contains("can sign in again")
+        );
+        assert!(
+            one(Stored::UserResetPassword {
+                name: "dora".into(),
+                id: id(),
+                revision: 2
+            })
+            .contains("API tokens are revoked")
+        );
+        assert_eq!(
+            one(Stored::GroupCreate {
+                name: "staff".into(),
+                members: Vec::new()
+            }),
+            "The group staff is created with no members."
+        );
+        assert_eq!(
+            one(Stored::GroupMembers {
+                name: "staff".into(),
+                id: id(),
+                revision: 1,
+                was: vec!["a".into(), "b".into()],
+                members: vec!["b".into(), "c".into()],
+            }),
+            "The group staff gains c. The group staff loses a."
+        );
+        assert!(
+            one(Stored::GroupDelete {
+                name: "staff".into(),
+                id: id(),
+                revision: 1,
+                members: vec!["a".into()],
+            })
+            .contains("access rules of spaces that name it. It has the members a now.")
+        );
+    }
+
+    #[test]
+    fn a_change_of_an_account_or_a_group_is_one_of_its_object_and_a_space_s_is_not() {
+        let user = Stored::UserDisable {
+            name: "u".into(),
+            id: "i".into(),
+            revision: 1,
+        };
+        assert_eq!(
+            user.object(),
+            Some(ReviewObject {
+                kind: ObjectKind::User,
+                name: "u".into()
+            })
+        );
+        assert_eq!(Stored::DeleteSpace.object(), None);
+        assert_eq!(strength_of(&[user]), Strength::Strong);
+    }
+
     fn facts(schedule: &str, timezone: &str, missed: Missed) -> ScheduleFacts {
         ScheduleFacts {
             schedule: schedule.to_owned(),
@@ -2773,6 +3572,50 @@ mod tests {
                         was_success: Vec::new(),
                         was_failure: Vec::new(),
                         revision: 0,
+                    },
+                    "user_create" => Stored::UserCreate {
+                        name: "u".into(),
+                        email: None,
+                        role: ServerRole::Viewer,
+                    },
+                    "user_role" => Stored::UserRole {
+                        name: "u".into(),
+                        id: "i".into(),
+                        revision: 1,
+                        was: ServerRole::Viewer,
+                        role: ServerRole::Admin,
+                    },
+                    "user_disable" => Stored::UserDisable {
+                        name: "u".into(),
+                        id: "i".into(),
+                        revision: 1,
+                    },
+                    "user_enable" => Stored::UserEnable {
+                        name: "u".into(),
+                        id: "i".into(),
+                        revision: 1,
+                    },
+                    "user_reset_password" => Stored::UserResetPassword {
+                        name: "u".into(),
+                        id: "i".into(),
+                        revision: 1,
+                    },
+                    "group_create" => Stored::GroupCreate {
+                        name: "g".into(),
+                        members: Vec::new(),
+                    },
+                    "group_members" => Stored::GroupMembers {
+                        name: "g".into(),
+                        id: "i".into(),
+                        revision: 1,
+                        was: Vec::new(),
+                        members: vec!["u".into()],
+                    },
+                    "group_delete" => Stored::GroupDelete {
+                        name: "g".into(),
+                        id: "i".into(),
+                        revision: 1,
+                        members: Vec::new(),
                     },
                     _ => continue,
                 };

@@ -17,6 +17,8 @@ dashboard's token, and no review can be made for it.
 | Change (`kind`) | The words say | Strength |
 | --- | --- | --- |
 | `settings` of the first strength | "The setting *key* changes from *old* to *new*" | Confirm |
+| `user_create`, `user_role`, `user_disable`, `user_enable`, `user_reset_password` | "The account *name* is created with the role *role*" (and that the Hub shows its one-time password once), "changes from *old* to *new*", "is disabled: it cannot sign in, and its sessions end", "is enabled", "is replaced by a one-time password ... its sessions end and its API tokens are revoked" | Strong |
+| `group_create`, `group_members`, `group_delete` | "The group *name* is created with the members ...", "gains *x*", "loses *y*", "is deleted, with its memberships and the access rules of spaces that name it" | Strong |
 | `secret_set` | The name of the secret, that its value is sealed and never shown, and that the instances receive it as an environment variable | Strong |
 | `secret_delete` | The name of the secret | Confirm |
 | `settings` of the launch command, its environment, the network, the identity a space is given, what it passes on, the connect identity | The same words | Strong |
@@ -115,6 +117,36 @@ Hub's key, and the row's changes are emptied once the review ends.
 - A strong review refuses at once, when it is prepared, an account that
   cannot prove who it is again (below), with the command that makes the
   change.
+
+### Reviews of accounts and groups
+
+The kinds above for users and groups (dashboard piece D4a) are the only
+change of their review, and the review **names no space**: `POST /reviews`
+carries no `space`, and the review reads back with `object` (`{kind, name}`)
+in place of `space`. They are prepared by an administrator whose session
+signed in afresh within 15 minutes (else `auth.fresh_signin_required`, as for
+the administrator's reads); a person who is not an administrator gets
+`auth.forbidden`. The Hub refuses when the review is prepared what the route
+refuses: a name that is not valid or is taken (`conflict.name_taken`), a
+group named by a provider's `group_map`, a member who is no user, the
+demotion or disabling of the last administrator who can sign in, a group of a
+provider (its members are the provider's), and what changes nothing (a role
+the user has, enabling an enabled user, adding a member who is one, taking
+off one who is not). It also refuses a review that adds and removes one user.
+Every one is strong: the page asks for the password (or the provider again)
+and the **name of the account or group**, typed. The review's row keeps the
+object's name in `space_name`, the nil id in `space_id`, and the revision of
+the object in `space_revision`; the changes hold the object's id and
+revision. At the agreement the Hub refuses (`review.object_changed`) a user
+or group that is not the one noted (another id, another revision, a name
+taken since, members changed since) and makes nothing. The change is made by
+the same calls as the route (`openseat-auth`'s `create_user`, `update_user`,
+`reset_password`, `create_group`, `update_group`, `delete_group`), as the
+person. A new account's or a reset's one-time password is made when the
+review is agreed to and shown **once**, on the Hub's page (`Cache-Control:
+no-store`), with the link back to the dashboard; it is not stored, not in the
+redirect, not in the review's outcome and not in the log. Changing an email
+and deleting an account have no words: they remain with the command line.
 
 ## The steps
 
