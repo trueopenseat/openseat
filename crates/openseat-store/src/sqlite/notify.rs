@@ -340,11 +340,15 @@ impl NotifyRepo for SqliteStore {
         stored.ok_or(StoreError::NotFound)
     }
 
-    async fn clear_notify(&self, space: SpaceId, expected: Option<i64>) -> StoreResult<bool> {
+    async fn clear_notify(
+        &self,
+        space: SpaceId,
+        expected: Option<(i64, Millis)>,
+    ) -> StoreResult<bool> {
         let id = space.to_string();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
-        let current: Option<i64> =
-            sqlx::query_scalar("SELECT revision FROM space_notify WHERE space_id = ?")
+        let current: Option<(i64, Millis)> =
+            sqlx::query_as("SELECT revision, created_at FROM space_notify WHERE space_id = ?")
                 .bind(&id)
                 .fetch_optional(&mut *tx)
                 .await

@@ -323,14 +323,18 @@ impl NotifyRepo for PgStore {
         })
     }
 
-    async fn clear_notify(&self, space: SpaceId, expected: Option<i64>) -> StoreResult<bool> {
+    async fn clear_notify(
+        &self,
+        space: SpaceId,
+        expected: Option<(i64, Millis)>,
+    ) -> StoreResult<bool> {
         let id = space.to_string();
         with_retry!(self, "clear_notify", |tx| {
             tx.guard_row(sql(LOCK_SPACE).bind(&id)).await?;
             let current = tx
                 .optional(sql(NOTIFY).bind(&id), notify_from)
                 .await?
-                .map(|row| row.revision);
+                .map(|row| (row.revision, row.created_at));
             if let (Some(expected), Some(current)) = (expected, current)
                 && expected != current
             {

@@ -36,6 +36,7 @@ dashboard's token, and no review can be made for it.
 | `source_clear` | The source that goes, and that the space can no longer be deployed from it | Confirm |
 | `source_unfollow` | That the space stops following its source, which stays for deployments by hand | Confirm |
 | `mail_set` | Whom a run that succeeds and a run that fails are mailed to, each list as old and new | Confirm |
+| `notify_clear` | The space and the host its notification posts to (never the address), that the Hub stops telling that host of the ends of the space's runs and deployments, and that the calls waiting are deleted | Confirm |
 
 Settings of the first strength are `capacity.*`, `retention.*`,
 `session.session_idle_timeout`, `session.session_confirm_timeout`,
@@ -110,6 +111,27 @@ Hub's key, and the row's changes are emptied once the review ends.
   longer parses is not refused: the route clears it, and the words show the
   text as stored. Pausing and
   resuming are not reviewed: the dashboard's token does them itself.
+- A space's notification is cleared once in a review (`notify_clear`), beside
+  any other change, since it is stored apart from the settings. It is the owner's to clear, as the route is: a
+  collaborator or a viewer is refused when they prepare it. The Hub refuses at
+  once a space with none (`notify.not_set`); at the agreement it refuses the
+  review (`review.object_changed`) if the notification is gone or changed (its
+  host, its revision or the time it was set: a notification set again after a
+  clear starts again at revision 1) since the words were written, and the
+  store compares them again in the transaction that deletes it. It works on a Hub with
+  notifications off, as the route does.
+- **An administrator who agrees to a review after fifteen minutes.** An
+  administrator reaches a space that is not theirs only within fifteen minutes
+  of a sign-in by proof (the dashboard's rule). The time may run out between
+  preparing a review and agreeing to it, and the Hub makes the changes as the
+  person by their session, so it asks again at the agreement: unless the
+  administrator gives a fresh proof (the password, or the provider asked
+  again, which a strong review asks for anyway), the review is judged by their
+  plain account, as if they were no administrator. The changes that are the
+  owner's alone (access, the space's own state, addresses, the owner's
+  approval, deletion, mail settings and the notification) need the account to
+  be an owner of the space; the others, a collaborator. Otherwise the review
+  makes nothing and says `auth.fresh_signin_required` (403).
 - The deletion of a space is the only change of its review.
 - The access of a space, and its settings (with `self_access`), are two
   reviews: each is made on the revision the review noted.

@@ -24,7 +24,13 @@ pub fn meta_of(app: &App) -> Meta {
             ContentMode::Host => content.host.clone(),
             ContentMode::Subdomain | ContentMode::SameOrigin => None,
         },
-        features: Vec::new(),
+        // Optional features the operator turned on, for clients that show
+        // or hide a part by them (the dashboard's Notifications part).
+        features: if app.notifications.is_some() {
+            vec!["notifications".to_owned()]
+        } else {
+            Vec::new()
+        },
         limits: Some(Limits {
             bundle_bytes: app.config.limits.bundle_size.as_bytes(),
             bundle_files: u64::from(app.config.limits.bundle_files),

@@ -2453,3 +2453,561 @@ fn a_source_that_changed_since_refuses_a_set_and_an_unfollow() {
     assert_eq!(done.status, 409, "{}", done.text());
     assert_eq!(w.review(&id).json()["error"], "review.object_changed");
 }
+
+// ---- the notification of a space (webhooks, W5a) -----------------------------
+
+const NOTIFY_ON: &str = "[dashboard]\nenabled = true\nhost = \"dash.test\"\n\
+    [notifications]\nenabled = true\nallow_private_hosts = [\"127.0.0.1\"]\n";
+
+/// A made-up address whose path stands for the part of an address that is a
+/// secret: no page may show it.
+const NOTIFY_URL: &str = "https://127.0.0.1:9/hooks/pathsecret0123456789";
+
+impl World {
+    /// Alice sets the notification of `nightly` with her own token, as the
+    /// command line does (`PUT` with the revision just read).
+    fn set_notify(&self, on: &str) -> Value {
+        self.set_notify_of("nightly", on)
+    }
+
+    fn set_notify_of(&self, space: &str, on: &str) -> Value {
+        let path = format!("/api/v1/spaces/{space}/notify");
+        let path = path.as_str();
+        let read = self.api_of("GET", path, None);
+        let revision = if read.status == 200 {
+            read.json()["revision"].to_string()
+        } else {
+            "0".to_owned()
+        };
+        let body = json!({ "url": NOTIFY_URL, "on": on }).to_string();
+        let reply = common::http(
+            self.hub.port,
+            "PUT",
+            &self.hub.host(),
+            path,
+            &[
+                ("Authorization", &format!("Bearer {}", self.alice.token)),
+                ("Content-Type", "application/json"),
+                ("If-Match", &revision),
+            ],
+            Some(body.as_bytes()),
+        );
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        reply.json()
+    }
+
+    fn nightly_id(&self) -> openseat_types::id::SpaceId {
+        self.hub.runtime.block_on(async {
+            use openseat_store::repo::SpaceRepo;
+            self.hub
+                .app
+                .store
+                .space_by_name("nightly")
+                .await
+                .unwrap()
+                .unwrap()
+                .id
+        })
+    }
+
+    fn events_of_nightly(&self, kind: &str) -> usize {
+        let id = self.nightly_id();
+        self.hub.runtime.block_on(async {
+            use openseat_store::repo::EventRepo;
+            self.hub
+                .app
+                .store
+                .list_events(Some(id), None, 1000)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.kind == kind)
+                .count()
+        })
+    }
+}
+
+#[test]
+fn a_notification_is_cleared_by_a_review_of_the_first_strength_in_words() {
+    let w = world_with_extra(NOTIFY_ON);
+    let clear = || w.prepare_for("nightly", json!([{ "kind": "notify_clear" }]));
+    // The Hub says which parts it has on, for the dashboard to show.
+    let meta = w.hub.api("GET", "/api/v1/meta", None, None).json();
+    assert_eq!(meta["features"], json!(["notifications"]));
+    // None set: nothing to clear, as the route says.
+    assert_eq!(code_of(&clear()), "notify.not_set");
+    let set = w.set_notify("failure");
+    assert_eq!(set["host"], "127.0.0.1");
+    // The token itself may not clear it.
+    let reply = call(
+        &w.hub,
+        "DELETE",
+        "/api/v1/spaces/nightly/notify",
+        &w.token,
+        None,
+    );
+    assert_eq!(code_of(&reply), "auth.review_required");
+    let reply = clear();
+    assert_eq!(reply.status, 201, "{}", reply.text());
+    assert_eq!(reply.json()["strength"], "confirm");
+    let id = reply.json()["id"].as_str().unwrap().to_owned();
+    // The words name the space and the host, and show neither the address
+    // nor the secret.
+    let page = w.page(&id).text();
+    assert!(
+        page.contains("The notification of the space nightly to 127.0.0.1 is cleared."),
+        "{page}"
+    );
+    assert!(
+        !page.contains("pathsecret") && !page.contains("oshn_") && !page.contains("https://127"),
+        "{page}"
+    );
+    let kept = w.hub.api(
+        "GET",
+        "/api/v1/spaces/nightly/notify",
+        Some(&w.hub.admin_person().token),
+        None,
+    );
+    assert_eq!(kept.status, 200, "{}", kept.text());
+    assert_eq!(w.events_of_nightly("notify.cleared"), 0);
+    assert_eq!(agree(&w.hub, &w.alice.cookie, &id).status, 303);
+    let after = w.api_of("GET", "/api/v1/spaces/nightly/notify", None);
+    assert_eq!(after.status, 404, "{}", after.text());
+    assert_eq!(code_of(&after), "notify.not_set");
+    // Recorded as the route records it.
+    assert_eq!(w.events_of_nightly("notify.cleared"), 1);
+    // A review is used once.
+    assert_eq!(agree(&w.hub, &w.alice.cookie, &id).status, 409);
+    // One clearing in a review.
+    w.set_notify("failure");
+    let twice = w.prepare_for(
+        "nightly",
+        json!([{ "kind": "notify_clear" }, { "kind": "notify_clear" }]),
+    );
+    assert_eq!(twice.status, 400, "{}", twice.text());
+}
+
+#[test]
+fn a_notification_that_changed_since_refuses_its_clearing_and_stays() {
+    let w = world_with_extra(NOTIFY_ON);
+    w.set_notify("failure");
+    let id = w.prepared_for("nightly", json!([{ "kind": "notify_clear" }]));
+    // Someone changes it meanwhile (its revision moves).
+    w.set_notify("always");
+    let done = agree(&w.hub, &w.alice.cookie, &id);
+    assert_eq!(done.status, 409, "{}", done.text());
+    assert_eq!(w.review(&id).json()["error"], "review.object_changed");
+    let shown = w.api_of("GET", "/api/v1/spaces/nightly/notify", None);
+    assert_eq!(shown.status, 200, "{}", shown.text());
+    assert_eq!(shown.json()["on"], "always");
+    assert_eq!(w.events_of_nightly("notify.cleared"), 0);
+    // Cleared by another hand meanwhile: the review makes nothing either.
+    let id = w.prepared_for("nightly", json!([{ "kind": "notify_clear" }]));
+    let gone = w.api_of("DELETE", "/api/v1/spaces/nightly/notify", None);
+    assert_eq!(gone.status, 204, "{}", gone.text());
+    let done = agree(&w.hub, &w.alice.cookie, &id);
+    assert_eq!(done.status, 409, "{}", done.text());
+    assert_eq!(w.review(&id).json()["error"], "review.object_changed");
+}
+
+#[test]
+fn only_the_owner_prepares_the_clearing_of_a_notification() {
+    use openseat_store::model::SpaceRole;
+    let w = world_with_extra(NOTIFY_ON);
+    w.set_notify("failure");
+    let id = w.nightly_id();
+    let bob = w.hub.person("bob", "publisher");
+    let carol = w.hub.person("carol", "publisher");
+    w.hub.grant_user(id, "bob", SpaceRole::Collaborator);
+    w.hub.grant_user(id, "carol", SpaceRole::Viewer);
+    let body = json!({ "space": "nightly", "return_to": "/",
+                       "changes": [{ "kind": "notify_clear" }] });
+    // A viewer and a collaborator may read the space but not clear what its
+    // owner set (`DELETE` needs the owner): no review is made for them.
+    for who in [&carol, &bob] {
+        let theirs = token_of(&w.hub, &who.cookie);
+        let reply = call(&w.hub, "POST", "/api/v1/reviews", &theirs, Some(&body));
+        assert_eq!(reply.status, 403, "{}: {}", who.name, reply.text());
+        assert_eq!(code_of(&reply), "auth.forbidden", "{}", reply.text());
+    }
+    // The owner may.
+    let reply = w.prepare_for("nightly", json!([{ "kind": "notify_clear" }]));
+    assert_eq!(reply.status, 201, "{}", reply.text());
+}
+
+#[test]
+fn an_administrator_without_a_fresh_sign_in_cannot_prepare_the_clearing_of_anothers_notification() {
+    let w = world_with_extra(NOTIFY_ON);
+    w.set_notify("failure");
+    let body = json!({ "space": "nightly", "return_to": "/",
+                       "changes": [{ "kind": "notify_clear" }] });
+    // An administrator who is no owner of the space reaches it by the role
+    // alone: with no sign-in in the last fifteen minutes, they have no more
+    // than their own account has (DB-25 (3)): nothing here.
+    let stale = token_of(&w.hub, &unproven_cookie(&w.hub, "admin"));
+    let reply = call(&w.hub, "POST", "/api/v1/reviews", &stale, Some(&body));
+    assert_eq!(reply.status, 403, "{}", reply.text());
+    assert_eq!(code_of(&reply), "auth.fresh_signin_required");
+    assert_eq!(
+        w.api_of("GET", "/api/v1/spaces/nightly/notify", None)
+            .status,
+        200
+    );
+    // With a fresh sign-in they may, as on any space.
+    let fresh = token_of(&w.hub, &w.hub.admin_person().cookie);
+    let reply = call(&w.hub, "POST", "/api/v1/reviews", &fresh, Some(&body));
+    assert_eq!(reply.status, 201, "{}", reply.text());
+}
+
+#[test]
+fn a_notification_changed_between_the_check_and_the_clearing_is_not_cleared() {
+    use openseat_store::repo::SpaceRepo;
+    use openseat_types::api::hooks::NotifyOn;
+    let w = world_with_extra(NOTIFY_ON);
+    add_job_with(&w, "racing", None);
+    w.set_notify_of("racing", "failure");
+    let id = w.prepared_for("racing", json!([{ "kind": "notify_clear" }]));
+    // Another hand changes the notification after the agreement's own check
+    // has passed and before the deletion: the deletion is made on the
+    // revision the review showed, in the store's one transaction.
+    let app = w.hub.app.clone();
+    let step: openseat_hub::api::notify::Step = Box::new(move || {
+        let app = app.clone();
+        Box::pin(async move {
+            let space = app.store.space_by_name("racing").await.unwrap().unwrap();
+            let shown = app.deployer.notify_settings(space.id).await.unwrap();
+            let address = app
+                .notifications
+                .as_ref()
+                .unwrap()
+                .check(NOTIFY_URL)
+                .await
+                .unwrap();
+            app.deployer
+                .set_notify(
+                    &space,
+                    space.owner_id,
+                    shown.revision,
+                    &address,
+                    NotifyOn::Always,
+                )
+                .await
+                .unwrap();
+        })
+    });
+    *openseat_hub::api::notify::BEFORE_CLEAR.lock().unwrap() = Some(("racing".to_owned(), step));
+    let done = agree(&w.hub, &w.alice.cookie, &id);
+    assert_eq!(done.status, 409, "{}", done.text());
+    assert_eq!(w.review(&id).json()["error"], "review.object_changed");
+    let shown = w.api_of("GET", "/api/v1/spaces/racing/notify", None);
+    assert_eq!(shown.status, 200, "{}", shown.text());
+    assert_eq!(shown.json()["on"], "always");
+    // The store itself refuses a stale revision and keeps the notification.
+    let space = w.hub.runtime.block_on(async {
+        w.hub
+            .app
+            .store
+            .space_by_name("racing")
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    let stale = w.hub.runtime.block_on(w.hub.app.deployer.clear_notify(
+        space.id,
+        space.owner_id,
+        Some((1, 0)),
+    ));
+    assert_eq!(
+        stale.unwrap_err().code,
+        openseat_types::ErrorCode::ConflictRevision
+    );
+    assert_eq!(
+        w.api_of("GET", "/api/v1/spaces/racing/notify", None).status,
+        200
+    );
+}
+
+#[test]
+fn an_owner_who_is_none_when_the_clearing_is_agreed_to_clears_nothing() {
+    use openseat_store::repo::{SpaceRepo, UserRepo};
+    let w = world_with_extra(NOTIFY_ON);
+    w.set_notify("failure");
+    let id = w.prepared_for("nightly", json!([{ "kind": "notify_clear" }]));
+    // Ownership moves to another account meanwhile.
+    w.hub.person("bob", "publisher");
+    w.hub.runtime.block_on(async {
+        let store = &w.hub.app.store;
+        let mut space = store.space_by_name("nightly").await.unwrap().unwrap();
+        space.owner_id = store.user_by_name("bob").await.unwrap().unwrap().id;
+        store.update_space(&space).await.unwrap();
+    });
+    let done = agree(&w.hub, &w.alice.cookie, &id);
+    // Ownership moving suspends the notification, so it is not what the
+    // review showed.
+    assert_eq!(done.status, 409, "{}", done.text());
+    assert_eq!(w.review(&id).json()["error"], "review.object_changed");
+    let kept = w.hub.api(
+        "GET",
+        "/api/v1/spaces/nightly/notify",
+        Some(&w.hub.admin_person().token),
+        None,
+    );
+    assert_eq!(kept.status, 200, "{}", kept.text());
+    assert_eq!(w.events_of_nightly("notify.cleared"), 0);
+}
+
+/// A session of `name` whose sign-in was proved `age_ms` ago.
+fn proved_cookie(hub: &PlainHub, name: &str, age_ms: i64) -> String {
+    use openseat_auth::session::CookieKind;
+    use openseat_store::model::Session;
+    use openseat_store::repo::UserRepo;
+    use openseat_types::id::SessionId;
+    let value = "p".repeat(43);
+    hub.runtime.block_on(async {
+        let user = hub.app.store.user_by_name(name).await.unwrap().unwrap();
+        let now = hub.app.now();
+        let session = Session {
+            id: SessionId::new(),
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            user_id: user.id,
+            value_hash: openseat_secrets::token_hash(&value),
+            expires_at: now + 3_600_000,
+            last_seen_at: now,
+            signed_in_at: Some(now - age_ms),
+            not_after: None,
+        };
+        hub.app.store.insert_session(&session).await.unwrap();
+        let cookie = hub
+            .app
+            .auth
+            .cookies()
+            .set(CookieKind::Session, &value, false)
+            .unwrap();
+        cookie.split(';').next().unwrap().to_owned()
+    })
+}
+
+/// A set-up of a stale administrator: an administrator whose sign-in is
+/// fresh enough to prepare a review and runs out of its fifteen minutes
+/// within two seconds. Returns the cookie and the dashboard token.
+fn nearly_stale_admin(w: &World) -> (String, String) {
+    let cookie = proved_cookie(&w.hub, "admin", 15 * 60_000 - 1_500);
+    let token = token_of(&w.hub, &cookie);
+    (cookie, token)
+}
+
+fn prepare_by(w: &World, token: &str, space: &str, changes: Value) -> String {
+    let body = json!({ "space": space, "return_to": "/", "changes": changes });
+    let reply = call(&w.hub, "POST", "/api/v1/reviews", token, Some(&body));
+    assert_eq!(reply.status, 201, "{}", reply.text());
+    reply.json()["id"].as_str().unwrap().to_owned()
+}
+
+fn after_the_fifteen_minutes() {
+    std::thread::sleep(std::time::Duration::from_millis(2_200));
+}
+
+fn error_of_review(w: &World, token: &str, id: &str) -> Value {
+    call(&w.hub, "GET", &format!("/api/v1/reviews/{id}"), token, None).json()["error"].clone()
+}
+
+#[test]
+fn a_stale_administrator_who_is_only_a_collaborator_cannot_agree_to_what_is_the_owners() {
+    use openseat_store::model::SpaceRole;
+    let w = world_with_extra(NOTIFY_ON);
+    w.set_notify("failure");
+    let space = w.nightly_id();
+    w.hub.grant_user(space, "admin", SpaceRole::Collaborator);
+    let (cookie, token) = nearly_stale_admin(&w);
+    let id = prepare_by(&w, &token, "nightly", json!([{ "kind": "notify_clear" }]));
+    after_the_fifteen_minutes();
+    let done = agree(&w.hub, &cookie, &id);
+    assert_eq!(done.status, 403, "{}", done.text());
+    assert_eq!(
+        error_of_review(&w, &token, &id),
+        "auth.fresh_signin_required"
+    );
+    assert_eq!(
+        w.api_of("GET", "/api/v1/spaces/nightly/notify", None)
+            .status,
+        200
+    );
+    assert_eq!(w.events_of_nightly("notify.cleared"), 0);
+}
+
+#[test]
+fn a_stale_administrator_who_owns_the_space_clears_it() {
+    let w = world_with_extra(NOTIFY_ON);
+    w.hub.add_space(
+        "adminsjob",
+        "admin",
+        Visibility::Private,
+        None,
+        "script",
+        T0 + 2,
+    );
+    let admin = w.hub.admin_person();
+    let body = json!({ "url": NOTIFY_URL, "on": "failure" }).to_string();
+    let set = common::http(
+        w.hub.port,
+        "PUT",
+        &w.hub.host(),
+        "/api/v1/spaces/adminsjob/notify",
+        &[
+            ("Authorization", &format!("Bearer {}", admin.token)),
+            ("Content-Type", "application/json"),
+            ("If-Match", "0"),
+        ],
+        Some(body.as_bytes()),
+    );
+    assert_eq!(set.status, 200, "{}", set.text());
+    let (cookie, token) = nearly_stale_admin(&w);
+    let id = prepare_by(&w, &token, "adminsjob", json!([{ "kind": "notify_clear" }]));
+    after_the_fifteen_minutes();
+    let done = agree(&w.hub, &cookie, &id);
+    assert_eq!(done.status, 303, "{}", done.text());
+    let gone = w.hub.api(
+        "GET",
+        "/api/v1/spaces/adminsjob/notify",
+        Some(&admin.token),
+        None,
+    );
+    assert_eq!(gone.status, 404, "{}", gone.text());
+}
+
+#[test]
+fn a_stale_administrator_who_is_a_collaborator_agrees_to_what_a_collaborator_may() {
+    use openseat_store::model::SpaceRole;
+    let w = world_with_extra(NOTIFY_ON);
+    let space = w.nightly_id();
+    w.hub.grant_user(space, "admin", SpaceRole::Collaborator);
+    let (cookie, token) = nearly_stale_admin(&w);
+    let id = prepare_by(
+        &w,
+        &token,
+        "nightly",
+        json!([{ "kind": "settings", "settings": { "capacity": { "max_instances": 3 } } }]),
+    );
+    after_the_fifteen_minutes();
+    let done = agree(&w.hub, &cookie, &id);
+    assert_eq!(done.status, 303, "{}", done.text());
+}
+
+#[test]
+fn a_stale_administrator_with_no_part_in_the_space_is_refused_and_a_proof_makes_them_fresh() {
+    let w = world_with_extra(NOTIFY_ON);
+    let strong_change = json!([{ "kind": "delete_space" }]);
+    // Of the first strength: refused once their fifteen minutes ran out.
+    let (cookie, token) = nearly_stale_admin(&w);
+    let id = prepare_by(
+        &w,
+        &token,
+        "report",
+        json!([{ "kind": "settings", "settings": { "capacity": { "max_instances": 3 } } }]),
+    );
+    // Strong: agreed to with the password, which is a proof of the same
+    // sign-in as a fresh one.
+    let strong = prepare_by(&w, &token, "report", strong_change);
+    after_the_fifteen_minutes();
+    let done = agree(&w.hub, &cookie, &id);
+    assert_eq!(done.status, 403, "{}", done.text());
+    assert_eq!(
+        error_of_review(&w, &token, &id),
+        "auth.fresh_signin_required"
+    );
+    let done = agree_strong(&w.hub, &cookie, &strong, PASSWORD, "report");
+    assert_eq!(done.status, 303, "{}", done.text());
+    let read = call(
+        &w.hub,
+        "GET",
+        &format!("/api/v1/reviews/{strong}"),
+        &token,
+        None,
+    );
+    assert_eq!(read.json()["state"], "done", "{}", read.text());
+}
+
+#[test]
+fn a_collaborator_cannot_prepare_the_deletion_of_a_space() {
+    use openseat_store::model::SpaceRole;
+    let w = world_with_extra(NOTIFY_ON);
+    let bob = w.hub.person("bob", "publisher");
+    w.hub
+        .grant_user(w.nightly_id(), "bob", SpaceRole::Collaborator);
+    let theirs = token_of(&w.hub, &bob.cookie);
+    let body = json!({ "space": "nightly", "return_to": "/",
+                       "changes": [{ "kind": "delete_space" }] });
+    let reply = call(&w.hub, "POST", "/api/v1/reviews", &theirs, Some(&body));
+    assert_eq!(reply.status, 403, "{}", reply.text());
+}
+
+#[test]
+fn a_collaborator_learns_nothing_of_the_access_from_a_review_of_it() {
+    use openseat_store::model::SpaceRole;
+    let w = world_with_extra(NOTIFY_ON);
+    let bob = w.hub.person("bob", "publisher");
+    w.hub
+        .grant_user(w.nightly_id(), "bob", SpaceRole::Collaborator);
+    let theirs = token_of(&w.hub, &bob.cookie);
+    // Whether the guess matches the space's access or not, the answer is
+    // the same refusal: the access is read only once the owner asks.
+    for guess in [
+        json!({ "kind": "access", "visibility": "public", "rules": [] }),
+        json!({ "kind": "access", "visibility": "all_users", "rules": [] }),
+    ] {
+        let body = json!({ "space": "nightly", "return_to": "/", "changes": [guess] });
+        let reply = call(&w.hub, "POST", "/api/v1/reviews", &theirs, Some(&body));
+        assert_eq!(reply.status, 403, "{}", reply.text());
+        assert!(
+            !reply.text().contains("access the space has"),
+            "{}",
+            reply.text()
+        );
+    }
+}
+
+#[test]
+fn a_notification_cleared_and_set_again_between_the_check_and_the_clearing_is_not_cleared() {
+    use openseat_store::repo::SpaceRepo;
+    use openseat_types::api::hooks::NotifyOn;
+    let w = world_with_extra(NOTIFY_ON);
+    add_job_with(&w, "again", None);
+    w.set_notify_of("again", "failure");
+    let id = w.prepared_for("again", json!([{ "kind": "notify_clear" }]));
+    // In the gap: cleared, and set again to the same host: its revision is 1
+    // again, as the review's was.
+    let app = w.hub.app.clone();
+    let step: openseat_hub::api::notify::Step = Box::new(move || {
+        let app = app.clone();
+        Box::pin(async move {
+            let space = app.store.space_by_name("again").await.unwrap().unwrap();
+            app.deployer
+                .clear_notify(space.id, space.owner_id, None)
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let address = app
+                .notifications
+                .as_ref()
+                .unwrap()
+                .check(NOTIFY_URL)
+                .await
+                .unwrap();
+            let shown = app
+                .deployer
+                .set_notify(&space, space.owner_id, 0, &address, NotifyOn::Failure)
+                .await
+                .unwrap();
+            assert_eq!(shown.revision, 1);
+        })
+    });
+    *openseat_hub::api::notify::BEFORE_CLEAR.lock().unwrap() = Some(("again".to_owned(), step));
+    let done = agree(&w.hub, &w.alice.cookie, &id);
+    assert_eq!(done.status, 409, "{}", done.text());
+    assert_eq!(w.review(&id).json()["error"], "review.object_changed");
+    let shown = w.api_of("GET", "/api/v1/spaces/again/notify", None);
+    assert_eq!(shown.status, 200, "{}", shown.text());
+    assert_eq!(shown.json()["revision"], 1);
+}

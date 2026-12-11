@@ -14,7 +14,8 @@
 //! owner's approval, the deletion of a space, and (dashboard piece D3c1) the
 //! schedule of a job, set or cleared, and (dashboard piece D3c2) the Git
 //! source of a space, set, cleared or no longer followed, and the space's mail
-//! settings. Every other change has no words and so no review: the token gets
+//! settings, and (webhooks piece W5a) the clearing of a space's notification.
+//! Every other change has no words and so no review: the token gets
 //! `auth.review_required` as before.
 
 use super::{
@@ -30,7 +31,8 @@ use openseat_auth::admin::UserChange;
 use openseat_auth::proof::ReviewProof;
 use openseat_store::model::Review as Row;
 use openseat_store::repo::{
-    AccessRepo, BackendRepo, GroupRepo, IntegrationRepo, ReviewRepo, SpaceRepo, UserRepo,
+    AccessRepo, BackendRepo, GroupRepo, IntegrationRepo, NotifyRepo, ReviewRepo, SessionRepo,
+    SpaceRepo, UserRepo,
 };
 use openseat_types::api::Timestamp;
 use openseat_types::api::access::AccessRule;
@@ -197,6 +199,17 @@ pub enum Stored {
         was_success: Vec<String>,
         was_failure: Vec<String>,
         revision: i64,
+    },
+    /// The space's notification cleared: the space and the host it posts to
+    /// (never the address), beside the notification's revision, which the
+    /// agreement checks is still the one shown.
+    NotifyClear {
+        space: String,
+        host: String,
+        revision: i64,
+        /// When the notification was set: a revision starts again at 1 when
+        /// one is set after a clear, so it is the pair that names it.
+        created_at: i64,
     },
     /// An account created. Its one-time password is made when the review is
     /// agreed to and shown once; nothing of it is kept.
@@ -783,9 +796,10 @@ pub fn strength_of(stored: &[Stored]) -> Strength {
             // reaches nothing: the first strength. Mail lists are at
             // Confirm in the design's table.
             Stored::SourceSet { .. } => Strength::Strong,
-            Stored::SourceClear { .. } | Stored::SourceUnfollow { .. } | Stored::MailSet { .. } => {
-                Strength::Confirm
-            }
+            Stored::SourceClear { .. }
+            | Stored::SourceUnfollow { .. }
+            | Stored::MailSet { .. }
+            | Stored::NotifyClear { .. } => Strength::Confirm,
             // Every change of an account or a group is strong (design §5, C7):
             // it decides who may do what on the Hub.
             _ => Strength::Strong,
@@ -1040,6 +1054,48 @@ fn source_not_set(space: &openseat_store::model::Space) -> super::ApiError {
     .into()
 }
 
+/// Whether a change is the owner's to make, as its route is: the access of
+/// the space and its own state, its addresses, the owner's approval, its
+/// deletion, its mail settings and its notification. Preparing a review and
+/// agreeing to it both ask it.
+fn needs_owner(change: &Stored) -> bool {
+    matches!(
+        change,
+        Stored::Access { .. }
+            | Stored::Settings {
+                self_access: Some(_),
+                ..
+            }
+            | Stored::AddressAdd { .. }
+            | Stored::AddressRemove { .. }
+            | Stored::AddressPrimary { .. }
+            | Stored::OwnerApprove { .. }
+            | Stored::DeleteSpace
+            | Stored::MailSet { .. }
+            | Stored::NotifyClear { .. }
+    )
+}
+
+/// A notification cleared: refused, as the route refuses it, when the space
+/// has none. The review names the host, which is all the API shows.
+async fn notify_clear_stored(
+    app: &App,
+    space: &openseat_store::model::Space,
+) -> Result<Stored, super::ApiError> {
+    let shown = app.deployer.notify_settings(space.id).await?;
+    let created_at = app
+        .store
+        .notify(space.id)
+        .await?
+        .map_or(0, |stored| stored.created_at);
+    Ok(Stored::NotifyClear {
+        space: space.name.to_string(),
+        host: shown.host,
+        revision: shown.revision,
+        created_at,
+    })
+}
+
 /// A source removed, or no longer followed: refused, as the route refuses
 /// it, when the space has none; and refused when there is nothing to turn
 /// off.
@@ -1220,8 +1276,10 @@ pub async fn create(
     let Some(space_name) = body.space.as_ref() else {
         return Err(invalid("a review of a space names the space in `space`"));
     };
-    // The changes of the owner alone (access, addresses, the owner's
-    // approval, deletion) need the owner; the rest, a collaborator.
+    // The person could make each change. A change that is the owner's alone
+    // is refused to a collaborator here, before anything the owner alone may
+    // read (the access, an approval's state) is looked at; `needs_owner` asks
+    // again below, once the changes are made into what is stored.
     let owner_only = body.changes.iter().any(|c| {
         matches!(
             c,
@@ -1233,9 +1291,9 @@ pub async fn create(
                 | ReviewChange::OwnerApprove { .. }
                 | ReviewChange::DeleteSpace {}
                 | ReviewChange::MailSet { .. }
+                | ReviewChange::NotifyClear {}
         )
     });
-    // The person could make each change.
     let granted = space_for(
         &app,
         &caller.p,
@@ -1277,6 +1335,7 @@ pub async fn create(
     let mut schedule: Option<Stored> = None;
     let mut source: Option<Stored> = None;
     let mut mail: Option<Stored> = None;
+    let mut notify: Option<Stored> = None;
     let mut delete = false;
     let mut named: Vec<String> = Vec::new();
     for change in &body.changes {
@@ -1451,6 +1510,12 @@ pub async fn create(
                     .await?,
                 );
             }
+            ReviewChange::NotifyClear {} => {
+                if notify.is_some() {
+                    return Err(bad("a review clears the notification of a space once").into());
+                }
+                notify = Some(notify_clear_stored(&app, &space).await?);
+            }
             // Handled by `create_admin`, before this loop.
             ReviewChange::UserCreate { .. }
             | ReviewChange::UserRole { .. }
@@ -1576,9 +1641,20 @@ pub async fn create(
     stored.extend(approvals);
     stored.extend(source);
     stored.extend(mail);
+    stored.extend(notify);
     stored.extend(secrets);
     if delete {
         stored.push(Stored::DeleteSpace);
+    }
+    if stored.iter().any(needs_owner) {
+        space_for(
+            &app,
+            &caller.p,
+            space_name.as_str(),
+            Role::Owner,
+            Needed::Deploy,
+        )
+        .await?;
     }
     // A strong review is agreed to with a proof: an account that cannot
     // give one is told so now, with the command that makes the change
@@ -2644,6 +2720,14 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
                 recipients_text(on_failure),
                 recipients_text(was_failure),
             )),
+            Stored::NotifyClear { space, host, .. } => lines.push(format!(
+                "The notification of the space {} to {} is cleared. The Hub stops telling that \
+                 host when a run or a deployment of the space ends, and the notifications \
+                 still waiting to be sent are deleted. Setting one again is done with the \
+                 command line.",
+                visible(space),
+                visible(host),
+            )),
             Stored::SecretDelete {
                 name,
                 force,
@@ -3252,6 +3336,53 @@ pub async fn perform(
                 0,
             )
         })?;
+    // An administrator reaches a space that is not theirs only within fifteen
+    // minutes of a sign-in by proof (DB-25 (3)); the time may have run out
+    // between preparing the review and agreeing to it. After that they have
+    // no more than their own account has.
+    {
+        let subject = person.subject();
+        if rules::may_administer(&subject) {
+            let now = app.now();
+            // A proof given for this review (a strong one) counts as a fresh
+            // sign-in, as it does for the changes of accounts and groups.
+            let fresh = strong
+                || app
+                    .store
+                    .session(row.session_id)
+                    .await
+                    .map_err(|e| stopped(e.into(), 0))?
+                    .and_then(|s| s.signed_in_at)
+                    .is_some_and(|at| {
+                        at <= now + 60_000 && now - at <= openseat_auth::dashboard::FRESH_SIGN_IN
+                    });
+            if !fresh {
+                let plain = rules::without_admin_role(&subject);
+                let stored_rules = app
+                    .store
+                    .list_access_rules(space.id)
+                    .await
+                    .map_err(|e| stopped(e.into(), 0))?;
+                let access = rules::SpaceAccess::of(&space, &stored_rules);
+                let allowed = if stored.iter().any(needs_owner) {
+                    rules::may_manage_access(&plain, &access)
+                } else {
+                    rules::may_deploy(&plain, &access)
+                };
+                if !allowed {
+                    return Err(stopped(
+                        Error::new(
+                            ErrorCode::AuthFreshSigninRequired,
+                            "An administrator reaches a space that is not their own only after a \
+                             sign-in within the last 15 minutes. Sign in again and prepare the \
+                             change again. Nothing was changed.",
+                        ),
+                        0,
+                    ));
+                }
+            }
+        }
+    }
     // The secrets it touches are as they were when the review was shown.
     let names: Vec<String> = app
         .store
@@ -3345,6 +3476,32 @@ pub async fn perform(
                     .await
                     .map_err(|e| stopped(error_of(e), 0))?,
             ),
+            Stored::NotifyClear {
+                host,
+                revision,
+                created_at,
+                ..
+            } => {
+                let moved = || {
+                    changed(&format!(
+                        "The notification of the space {}",
+                        visible(&row.space_name)
+                    ))
+                };
+                let made = app.store.notify(space.id).await.ok().flatten();
+                match app.deployer.notify_settings(space.id).await {
+                    Ok(n)
+                        if n.host == *host
+                            && n.revision == *revision
+                            && made.is_some_and(|m| m.created_at == *created_at) => {}
+                    Ok(_) => return Err(stopped(moved(), 0)),
+                    Err(e) if e.code == ErrorCode::NotifyNotSet => {
+                        return Err(stopped(moved(), 0));
+                    }
+                    Err(e) => return Err(stopped(e, 0)),
+                }
+                continue;
+            }
             Stored::MailSet {
                 was_success,
                 was_failure,
@@ -3654,6 +3811,33 @@ pub async fn perform(
                     error
                 }
             }),
+            // Compared and deleted in one transaction, on the revision shown:
+            // a change between the check above and here is not cleared.
+            Stored::NotifyClear {
+                revision,
+                created_at,
+                ..
+            } => super::notify::delete_at(
+                app,
+                &caller(),
+                &row.space_name,
+                Some((revision, created_at)),
+            )
+            .await
+            .map_err(|error| {
+                let error = error_of(error);
+                if matches!(
+                    error.code,
+                    ErrorCode::ConflictRevision | ErrorCode::NotifyNotSet
+                ) {
+                    changed(&format!(
+                        "The notification of the space {}",
+                        visible(&row.space_name)
+                    ))
+                } else {
+                    error
+                }
+            }),
             Stored::DeleteSpace => {
                 super::spaces::delete(State(app.clone()), caller(), Path(row.space_name.clone()))
                     .await
@@ -3810,6 +3994,7 @@ mod tests {
             ReviewChange::SourceClear {} => "source_clear",
             ReviewChange::SourceUnfollow {} => "source_unfollow",
             ReviewChange::MailSet { .. } => "mail_set",
+            ReviewChange::NotifyClear {} => "notify_clear",
             ReviewChange::UserCreate { .. } => "user_create",
             ReviewChange::UserRole { .. } => "user_role",
             ReviewChange::UserDisable { .. } => "user_disable",
@@ -3825,7 +4010,7 @@ mod tests {
         }
     }
 
-    const ALL_KINDS: [&str; 30] = [
+    const ALL_KINDS: [&str; 31] = [
         "settings",
         "secret_set",
         "secret_delete",
@@ -3844,6 +4029,7 @@ mod tests {
         "source_clear",
         "source_unfollow",
         "mail_set",
+        "notify_clear",
         "user_create",
         "user_role",
         "user_disable",
@@ -4030,7 +4216,7 @@ mod tests {
             ),
             (
                 "t_hooks::NOTIFY_DELETE",
-                none("a notification is cleared with `openseat notify`"),
+                Words::Of(Confirm, &["notify_clear"]),
             ),
         ]
     }
@@ -4138,6 +4324,18 @@ mod tests {
             was: source_facts_of(),
         }]);
         assert!(off[0].contains("stops following"), "{off:?}");
+        let cleared = words(&[Stored::NotifyClear {
+            space: "nightly".into(),
+            host: "alerts.example.test\u{202e}".into(),
+            revision: 3,
+            created_at: 1,
+        }]);
+        assert!(
+            cleared[0].starts_with("The notification of the space nightly to alerts.example.test")
+                && cleared[0].contains("is cleared")
+                && !cleared[0].contains('\u{202e}'),
+            "{cleared:?}"
+        );
         let mail = words(&[Stored::MailSet {
             on_success: vec!["viewers".into()],
             on_failure: vec!["owner".into(), "a@example.com\u{202e}".into()],
@@ -4464,6 +4662,12 @@ mod tests {
                     },
                     "source_unfollow" => Stored::SourceUnfollow {
                         was: source_facts_of(),
+                    },
+                    "notify_clear" => Stored::NotifyClear {
+                        space: "s".into(),
+                        host: "alerts.example.test".into(),
+                        revision: 1,
+                        created_at: 1,
                     },
                     "mail_set" => Stored::MailSet {
                         on_success: Vec::new(),
