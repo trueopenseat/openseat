@@ -8,6 +8,33 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### Dashboard D3c2: addresses, source and mail (stage 3's part of a space's page)
+
+- The space page gains **Addresses**, **Source** and **Mail** (existing API
+  only, with one scope change below). Addresses are shown to the owner, who
+  adds an alias or a custom domain, takes one off and chooses the primary
+  address, each a strong review (the kinds `address_add`, `address_remove` and
+  `address_primary` existed). The source is shown with the state of following;
+  setting it is a strong review, removing it and turning following off are
+  reviews of the first strength. The mail settings of the space are shown, and
+  the owner sets them by a review of the first strength.
+- New kinds of review change (`POST /api/v1/reviews`): `source_set` (strong),
+  `source_clear`, `source_unfollow` and `mail_set` (the first strength), with
+  words that give the old and the new source, and each recipient list. The Hub
+  refuses when the review is prepared what the route would (the source's
+  integration, parts and connection, following; a Hub with no mail, a service,
+  lists not allowed), refuses a change that is none, and at the agreement
+  refuses (`review.object_changed`) a source or mail lists that are no longer
+  what the words gave as old. They are made through the routes' own handlers,
+  and are not stored in the space's settings, so they may go beside any other
+  change. The table of refused routes now has words for `PUT`/`DELETE` of the
+  source, `DELETE` of its following and `PUT` of the mail settings.
+- `GET /spaces/{name}/addresses` needs the scope `read` (it was `deploy`), so
+  that the dashboard's token, which answers every read the role allows, can
+  show them. The owner role is still needed.
+- Tests: the table, strengths and words (unit); two review programs; a third
+  browser test (`e2e_dashboard_browser`).
+
 ### Dashboard D3c1: runs, schedule, parameters and variants (stage 2's part of a space's page)
 
 - The dashboard's space page gains three parts: **Runs** (the list, one run with
