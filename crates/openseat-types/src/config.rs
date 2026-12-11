@@ -4,7 +4,7 @@
 use crate::api::meta::ContentMode;
 use crate::dashboard::DashboardConfig;
 use crate::domain::{CustomDomains, DEFAULT_RESERVED_LABELS};
-use crate::settings::{Network, OperatorLimits, ServerDefaults, check_env_name};
+use crate::settings::{Network, Nodes, OperatorLimits, ServerDefaults, check_env_name};
 use crate::units::{ByteSize, Duration};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -376,11 +376,29 @@ impl Default for DefaultResources {
     }
 }
 
+/// The `[defaults.capacity]` table.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DefaultCapacity {
+    /// `capacity.nodes` of a space that sets none (stage 5, C75).
+    pub nodes: Nodes,
+}
+
+impl DefaultCapacity {
+    fn is_default(&self) -> bool {
+        *self == DefaultCapacity::default()
+    }
+}
+
 /// The `[defaults]` table.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DefaultsConfig {
     pub resources: DefaultResources,
+    /// Not written out at its default, so that a configuration of before
+    /// the key is written back as it was.
+    #[serde(skip_serializing_if = "DefaultCapacity::is_default")]
+    pub capacity: DefaultCapacity,
     /// Variables given to every instance, lowest precedence.
     pub env: BTreeMap<String, String>,
 }
@@ -1073,6 +1091,17 @@ pub fn name_from_host(host_name: &str) -> String {
         .collect()
 }
 
+/// Whether `name` can be the balancer's cookie: 1 to 64 letters, digits,
+/// `-` and `_`, the first a letter. The name goes into a header line, so
+/// nothing else is taken (C110).
+pub fn is_cookie_name(name: &str) -> bool {
+    name.len() <= 64
+        && name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// The `[cluster]` table (stage 5, milestone 5.2). Only with PostgreSQL;
 /// every key must be equal on every node.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1084,6 +1113,12 @@ pub struct ClusterConfig {
     pub run_grace: Duration,
     /// How often a node looks for changes and queued runs.
     pub poll_interval: Duration,
+    /// The name of the cookie that the balancer in front of the nodes
+    /// keeps a browser on its node by; its value is the node's name
+    /// (C98, C110). Without the key a space that another node holds is
+    /// answered with `503` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub balancer_cookie: Option<String>,
 }
 
 impl Default for ClusterConfig {
@@ -1092,6 +1127,7 @@ impl Default for ClusterConfig {
             node_timeout: Duration::from_secs(30),
             run_grace: Duration::from_secs(300),
             poll_interval: Duration::from_secs(2),
+            balancer_cookie: None,
         }
     }
 }
@@ -2392,6 +2428,7 @@ impl HubConfig {
                 ("node_timeout", c.node_timeout != default.node_timeout),
                 ("run_grace", c.run_grace != default.run_grace),
                 ("poll_interval", c.poll_interval != default.poll_interval),
+                ("balancer_cookie", c.balancer_cookie.is_some()),
             ];
             if let Some((key, _)) = differs.iter().find(|(_, differs)| *differs) {
                 return Err(fail(
@@ -2418,7 +2455,15 @@ impl HubConfig {
             (500..=60_000).contains(&c.poll_interval.as_millis()),
             "cluster.poll_interval",
             "must be from 500ms to 1m",
-        )
+        )?;
+        if let Some(name) = &c.balancer_cookie {
+            ensure(
+                is_cookie_name(name),
+                "cluster.balancer_cookie",
+                "must be 1 to 64 letters, digits, `-` and `_`, and begin with a letter",
+            )?;
+        }
+        Ok(())
     }
 
     fn validate_sources(&self) -> Check {
@@ -4125,6 +4170,7 @@ impl HubConfig {
             memory: self.defaults.resources.memory,
             pids: self.defaults.resources.pids,
             network: self.defaults.resources.network,
+            nodes: self.defaults.capacity.nodes,
         }
     }
 }
@@ -6201,6 +6247,7 @@ path = "/usr/bin/python3.12"
                 memory: ByteSize::from_mib(512),
                 pids: 64,
                 network: Network::Deny,
+                nodes: Nodes::Any,
             }
         );
         // Untouched, the conversions give the defaults of the settings rules.

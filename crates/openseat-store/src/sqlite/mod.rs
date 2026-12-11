@@ -162,6 +162,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         29,
         include_str!("../../migrations/sqlite/0029_change_note.sql"),
     ),
+    (30, include_str!("../../migrations/sqlite/0030_confirm.sql")),
     (31, include_str!("../../migrations/sqlite/0031_hooks.sql")),
     (
         32,

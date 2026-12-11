@@ -707,6 +707,7 @@ async fn the_placement_row_guards_the_limit_of_a_space_s_runs() {
             store.without_guard("take_run");
         }
         let room = TakeGate {
+            one: false,
             per_space: Some(1),
             concurrency: Concurrency::Allow,
         };

@@ -655,6 +655,7 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
                     &run,
                     &NodeId("node-1".to_owned()),
                     TakeGate {
+                        one: false,
                         per_space: Some(1),
                         concurrency: Concurrency::Queue,
                     },

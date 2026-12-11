@@ -575,7 +575,7 @@ jobs:
       - name: Build the tests
         run: |
           cargo build --locked -p openseat-cli
-          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_harness --test e2e_postgres --test members --test cluster_storage --test cluster_members --test cluster_likeness --test cluster_runs --test cluster_limits --test cluster_changes --no-run
+          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_harness --test e2e_postgres --test members --test cluster_storage --test cluster_members --test cluster_likeness --test cluster_runs --test cluster_limits --test cluster_changes --test cluster_one --no-run
       - name: Wait for the server
         run: |
           for _ in $(seq 60); do
@@ -698,6 +698,12 @@ jobs:
       - name: Test the changes of a space
         run: >-
           cargo test --locked -p openseat-hub --features cluster-preview --test cluster_changes
+          -- --test-threads=1
+      # A space on one node, its holder, and the confirmation of a second
+      # node (piece 5.2c3).
+      - name: Test a space on one node
+        run: >-
+          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_one
           -- --test-threads=1
       - name: The server's log
         if: failure()

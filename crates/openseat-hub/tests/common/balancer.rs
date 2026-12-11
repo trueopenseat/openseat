@@ -43,9 +43,9 @@
 //!     check still gets new browsers.
 //! *   The checks are made one node after another, each with a limit of
 //!     1 s, so a node that does not answer stretches the round.
-//! *   A [`Browser`] names the balancer's own host only, and its cookies
-//!     are not kept apart by host. A space's host cannot be asked through
-//!     it.
+//! *   A [`Browser`] names one host, the balancer's own unless made with
+//!     [`Balancer::browser_at`], and its cookies are not kept apart by
+//!     host.
 //! *   It speaks no TLS.
 
 #![allow(dead_code)]
@@ -149,6 +149,9 @@ struct Inner {
     state: Mutex<State>,
     changed: Condvar,
     closed: AtomicBool,
+    /// A balancer that does not look at its cookie: a fault of an
+    /// operator's, which a Hub must meet without a loop.
+    ignoring_cookie: AtomicBool,
 }
 
 impl Inner {
@@ -206,6 +209,7 @@ impl Balancer {
             }),
             changed: Condvar::new(),
             closed: AtomicBool::new(false),
+            ignoring_cookie: AtomicBool::new(false),
         });
         let checking = Arc::clone(&inner);
         std::thread::spawn(move || check_loop(&checking));
@@ -250,12 +254,28 @@ impl Balancer {
         self.inner.options.idle_limit
     }
 
+    /// From now on the balancer chooses a node for every request as if
+    /// the browser had no cookie (or back).
+    pub fn ignore_the_cookie(&self, ignoring: bool) {
+        self.inner.ignoring_cookie.store(ignoring, Ordering::SeqCst);
+    }
+
+    /// A browser with no cookie yet, that asks for `host`: the address of
+    /// a space, whose name the balancer passes on as it is.
+    pub fn browser_at(&self, host: &str) -> Browser {
+        Browser {
+            port: self.port,
+            host: host.to_owned(),
+            jars: Default::default(),
+        }
+    }
+
     /// A browser with no cookie yet.
     pub fn browser(&self) -> Browser {
         Browser {
             port: self.port,
             host: self.host(),
-            jar: Jar::default(),
+            jars: Default::default(),
         }
     }
 
@@ -628,7 +648,8 @@ fn serve(mut client: TcpStream, inner: &Inner) {
         .flat_map(|(_, v)| v.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
         .find(|(name, _)| name == cookie)
-        .map(|(_, value)| value.to_owned());
+        .map(|(_, value)| value.to_owned())
+        .filter(|_| !inner.ignoring_cookie.load(Ordering::SeqCst));
     let Some((node, chosen_now)) = choose(inner, named.as_deref()) else {
         return answer(client, 503, "the balancer has no node that is in\n");
     };
@@ -725,10 +746,17 @@ fn serve(mut client: TcpStream, inner: &Inner) {
 pub struct Browser {
     port: u16,
     host: String,
-    jar: Jar,
+    /// Cookies are kept for each host, as a browser keeps them.
+    jars: std::collections::BTreeMap<String, Jar>,
 }
 
 impl Browser {
+    /// The browser's next requests are for the space at `host`; the
+    /// cookies it has are kept for each host.
+    pub fn go_to(&mut self, host: &str) {
+        host.clone_into(&mut self.host);
+    }
+
     pub fn get(&mut self, path: &str) -> Reply {
         self.request("GET", path, &[], None)
     }
@@ -742,20 +770,22 @@ impl Browser {
         headers: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> Reply {
-        let cookies = self.jar.header();
+        let cookies = self.jars.entry(self.host.clone()).or_default().header();
         let mut all: Vec<(&str, &str)> = headers.to_vec();
         if !cookies.is_empty() {
             all.push(("Cookie", &cookies));
         }
         let reply = crate::common::http(self.port, method, &self.host, path, &all, body);
-        self.jar.take(&reply);
+        self.jars.entry(self.host.clone()).or_default().take(&reply);
         reply
     }
 
     /// The value of the cookie `name`.
     pub fn cookie(&self, name: &str) -> Option<String> {
-        self.jar
-            .header()
+        self.jars
+            .get(&self.host)
+            .map(Jar::header)
+            .unwrap_or_default()
             .split("; ")
             .filter_map(|pair| pair.split_once('='))
             .find(|(n, _)| *n == name)
@@ -775,7 +805,11 @@ impl Browser {
                 "Sec-WebSocket-Key",
                 tungstenite::handshake::client::generate_key(),
             );
-        let cookies = self.jar.header();
+        let cookies = self
+            .jars
+            .get(&self.host)
+            .map(Jar::header)
+            .unwrap_or_default();
         if !cookies.is_empty() {
             request = request.header("Cookie", cookies);
         }

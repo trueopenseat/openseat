@@ -153,6 +153,11 @@ where
         &open().await,
     )
     .await;
+    boxed(
+        runs::a_lone_member_takes_the_run_of_a_one_node_space,
+        &open().await,
+    )
+    .await;
     boxed(schedules::a_firing_moves_the_mark_once, &open().await).await;
     boxed(schedules::a_firing_passes_the_gate, &open().await).await;
     boxed(
@@ -564,6 +569,13 @@ where
         boxed(members::one_hub_on_its_database, &open().await).await;
     }
     boxed(placement::a_claim_adds_one, &open().await).await;
+    boxed(placement::the_first_claim_writes_the_holder, &open().await).await;
+    boxed(
+        placement::a_change_to_one_names_the_holder_and_a_change_to_any_frees_it,
+        &open().await,
+    )
+    .await;
+    boxed(placement::the_confirmation_is_recorded_once, &open().await).await;
     boxed(placement::the_maximum_and_a_stale_number, &open().await).await;
     boxed(
         placement::a_new_number_for_the_same_instances,
@@ -682,11 +694,56 @@ where
     if expect.several_members {
         boxed(placement::one_of_two_scales_down, &open().await).await;
         boxed(
+            placement::another_member_s_claim_is_refused_with_the_holder,
+            &open().await,
+        )
+        .await;
+        boxed(
+            placement::the_holder_named_by_a_change_has_the_most_instances,
+            &open().await,
+        )
+        .await;
+        boxed(
+            runs::the_first_take_of_a_space_kept_on_one_member_makes_its_holder,
+            &open().await,
+        )
+        .await;
+        boxed(
+            runs::a_draining_member_takes_no_run_of_a_space_without_a_holder,
+            &open().await,
+        )
+        .await;
+        boxed(
+            placement::the_second_member_waits_for_the_confirmation,
+            &open().await,
+        )
+        .await;
+        boxed(
+            placement::a_claim_that_does_not_ask_for_one_node_keeps_the_holder_and_a_draining_member_is_not_named,
+            &open().await,
+        )
+        .await;
+        boxed(
+            placement::the_confirmation_counts_a_draining_member_that_runs_instances,
+            &open().await,
+        )
+        .await;
+        boxed(
+            placement::the_confirmation_counts_a_draining_member_that_runs_a_user_s_own_instance,
+            &open().await,
+        )
+        .await;
+        boxed(
             placement::two_members_stamping_places_anew_stay_under_the_maximum,
             &open().await,
         )
         .await;
         boxed(placement::the_members_share_one_maximum, &open().await).await;
+        boxed(
+            placement::the_succession_moves_the_held_spaces,
+            &open().await,
+        )
+        .await;
         boxed(
             placement::a_draining_member_counts_for_no_minimum,
             &open().await,

@@ -248,6 +248,12 @@ codes! {
     NodeMismatch => "node.mismatch", None, Operator;
     NodeFilesystem => "node.filesystem", None, Operator;
     NodeSessionElsewhere => "node.session_elsewhere", Some(503), Operator;
+    // A space that another node holds, where the browser cannot be moved
+    // there (stage 5, C98).
+    NodeSpaceElsewhere => "node.space_elsewhere", Some(503), Operator;
+    // A second node that waits for the one confirmation (C98): shown as
+    // the reason a member stays `joining`.
+    NodeUnconfirmed => "node.unconfirmed", None, Operator;
     // A Hub cannot make or lock the directory of its member's lock
     // (C116(3)): a refusal at start.
     NodeRuntimeDir => "node.runtime_dir", None, Operator;
@@ -432,12 +438,20 @@ mod tests {
             assert_eq!(code.http_status(), None);
             assert_eq!(code.fault(), Fault::Operator);
         }
-        for code in [NodeNameTaken, NodeMismatch, NodeFilesystem, NodeRuntimeDir] {
+        for code in [
+            NodeNameTaken,
+            NodeMismatch,
+            NodeFilesystem,
+            NodeRuntimeDir,
+            NodeUnconfirmed,
+        ] {
             assert_eq!(code.http_status(), None);
             assert_eq!(code.fault(), Fault::Operator);
         }
         assert_eq!(NodeSessionElsewhere.http_status(), Some(503));
         assert_eq!(NodeSessionElsewhere.fault(), Fault::Operator);
+        assert_eq!(NodeSpaceElsewhere.http_status(), Some(503));
+        assert_eq!(NodeSpaceElsewhere.fault(), Fault::Operator);
         assert_eq!(BackendUnknown.http_status(), Some(400));
         assert_eq!(BackendUnknown.fault(), Fault::Bundle);
         assert_eq!(BackendNotAllowed.http_status(), Some(403));

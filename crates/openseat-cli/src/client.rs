@@ -606,6 +606,21 @@ impl Client {
         self.get(api::nodes::LIST.path)
     }
 
+    /// `GET /admin/nodes/confirmation` (stage 5, C98).
+    pub fn confirmation(&self) -> Result<api::nodes::Confirmation> {
+        self.get(api::nodes::CONFIRMATION.path)
+    }
+
+    /// `POST /admin/nodes/confirmation`: records the confirmation.
+    pub fn confirm_nodes(&self) -> Result<api::nodes::Confirmation> {
+        self.call(
+            Method::Post,
+            api::nodes::CONFIRM.path,
+            &serde_json::json!({}),
+            None,
+        )
+    }
+
     /// Reads every page of a list. `path` gets the `after` of the page
     /// before and returns the path with its query.
     pub fn list_all<T: DeserializeOwned>(

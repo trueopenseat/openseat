@@ -19,7 +19,8 @@ use openseat_types::id::SpaceId;
 use openseat_types::ports::{SignPurpose, Signer, Viewer};
 
 /// The names of the Hub's cookies without the `__Host-` prefix.
-const COOKIE_BASES: [&str; 4] = [
+const COOKIE_BASES: [&str; 5] = [
+    "openseat_elsewhere",
     "openseat_session",
     "openseat_content",
     "openseat_route",
@@ -675,13 +676,38 @@ pub fn rewrite_set_cookie(value: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Whether a `Set-Cookie` value sets the cookie `name`, with or without a
+/// `__Host-` or `__Secure-` prefix; compared as a browser does, with case.
+fn sets_cookie_named(value: &[u8], name: Option<&str>) -> bool {
+    let Some(name) = name.filter(|name| !name.is_empty()) else {
+        return false;
+    };
+    let pair = value.split(|&b| b == b';').next().unwrap_or(value);
+    let set = pair
+        .split(|&b| b == b'=')
+        .next()
+        .unwrap_or(pair)
+        .trim_ascii();
+    let set = String::from_utf8_lossy(set);
+    let set = set
+        .strip_prefix("__Host-")
+        .or_else(|| set.strip_prefix("__Secure-"))
+        .unwrap_or(&set);
+    set == name
+}
+
 /// Turns the headers an instance answered with into the headers the
 /// client receives. `set_cookies` are the Hub's own cookies to add.
+///
+/// `balancer` is the name of the cookie the balancer routes by
+/// (`cluster.balancer_cookie`): an application's `Set-Cookie` of that
+/// name never reaches the client, with a `Domain` or without (C110).
 pub fn response_headers(
     headers: &mut HeaderMap,
     request_id: &str,
     set_cookies: &[String],
     websocket: bool,
+    balancer: Option<&str>,
 ) {
     strip_hop_by_hop(headers);
     remove_where(headers, |name| name.starts_with("x-openseat-"));
@@ -689,6 +715,7 @@ pub fn response_headers(
     let cookies: Vec<HeaderValue> = headers
         .get_all(SET_COOKIE)
         .iter()
+        .filter(|value| !sets_cookie_named(value.as_bytes(), balancer))
         .filter_map(|value| rewrite_set_cookie(value.as_bytes()))
         .filter_map(|value| HeaderValue::from_bytes(&value).ok())
         .collect();

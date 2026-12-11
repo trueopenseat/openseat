@@ -590,6 +590,11 @@ pub struct PlaceLimits {
     pub max: u32,
     /// `min_instances`.
     pub min: u32,
+    /// `capacity.nodes = "one"`: the first claim of the space makes the
+    /// claimant its holder, and a claim of another member is refused with
+    /// [`Claimed::HeldBy`] (C75). A claim of a space that is not so kept,
+    /// at the space's present number, frees it.
+    pub one: bool,
 }
 
 /// Why a node asks for a place (C126).
@@ -619,8 +624,8 @@ pub enum Claimed {
     /// space's present one, which is given. It builds the spec again
     /// before it asks again.
     Stale { wanted: i64 },
-    /// Another node holds the space alone. Not answered before piece
-    /// 5.2c3.
+    /// Another node holds the space alone (C75), and is named. The node
+    /// starts nothing of the space and does not ask again soon.
     HeldBy(NodeId),
     /// The user's own instance of the space is on another node.
     UserElsewhere(NodeId),
@@ -647,6 +652,10 @@ pub struct RunningPlaces {
     pub wanted: i64,
     pub user: Option<UserId>,
     pub count: u32,
+    /// Instances of that user that run without a place: they are in no
+    /// entry, and count only towards the user's row, which is not
+    /// freed under them (C155(2)).
+    pub unplaced: u32,
 }
 
 /// What a comparison found running without a place: `lacking` instances
@@ -702,6 +711,14 @@ pub trait Placement: Send + Sync {
         min: u32,
         user: Option<UserId>,
     ) -> PortFuture<'a, Result<bool>>;
+
+    /// The name of the member `node`, as the balancer's cookie names it
+    /// (C98, C110): `None` for a member that is not known. A Hub with no
+    /// cluster knows none.
+    fn name_of<'a>(&'a self, node: NodeId) -> PortFuture<'a, Result<Option<String>>> {
+        let _ = node;
+        Box::pin(async { Ok(None) })
+    }
 
     /// Moves the node's places of `version` from one number to another:
     /// the node's spec did not change with the number, so nothing

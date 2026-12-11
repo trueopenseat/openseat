@@ -21,7 +21,8 @@ pub const DETECT: Route = Route::new(Method::Post, "/api/v1/content-types/detect
 pub const CHECK: Route = Route::new(Method::Post, "/api/v1/content-types/check");
 
 /// `POST /content-types/reload`. Role `admin`, scope `admin`. No body;
-/// answers `200` with [`ReloadResponse`].
+/// the query `first=true` is for the first node of a rolling change in a
+/// cluster (C159); answers `200` with [`ReloadResponse`].
 pub const RELOAD: Route = Route::new(Method::Post, "/api/v1/content-types/reload");
 
 /// The most bytes the text of one definition may have: a file of the

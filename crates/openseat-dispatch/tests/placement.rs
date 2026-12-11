@@ -72,7 +72,11 @@ fn given_back(places: &Places) -> usize {
 }
 
 fn limits(max: u32, min: u32) -> PlaceLimits {
-    PlaceLimits { max, min }
+    PlaceLimits {
+        max,
+        min,
+        one: false,
+    }
 }
 
 /// With no `Placement` the dispatcher decides alone: nothing is asked.
@@ -908,6 +912,94 @@ async fn kept_by_a_visitor_then(claims: Claims) -> (Places, Hub, NodePlaces, App
     (places, h, node, app, instance)
 }
 
+/// [C155(2)] An instance that runs without a place still counts for its
+/// user in the comparison: the row of the user is not freed under it, and
+/// another node cannot bind the user while it runs. Such an instance is
+/// one adopted from an earlier spec, which has no place of its own.
+#[tokio::test]
+async fn the_comparison_keeps_the_row_of_a_user_whose_instance_runs_without_a_place() {
+    let places = Places::default();
+    let first = Hub::new();
+    let app = per_user(4);
+    wanted(&first, &app, "h1").await;
+    let anna = Person::new("anna");
+    let waiting = asking_for(&first, &app, &anna);
+    first.run(secs(2)).await;
+    let Acquired::Granted(lease) = waiting.await.unwrap() else {
+        panic!("the user's instance was not started");
+    };
+    let instance = lease.instance_id().clone();
+    drop(lease);
+    first.d.shutdown();
+    first.settle().await;
+    first.clock.advance(secs(20));
+
+    // A Hub that starts over the same backend, with a spec of its own: the
+    // instance is of an earlier one, and has no place. The store has the
+    // row of the user from before.
+    let h = Hub::over(
+        first.backend.clone(),
+        first.clock.clone(),
+        openseat_dispatch::DispatchOptions::default(),
+    );
+    let node = h.join(&places, None);
+    assert_eq!(
+        node.claim(
+            app.space,
+            app.version,
+            0,
+            limits(4, 0),
+            ClaimReason::Demand,
+            Some(anna.user)
+        )
+        .await
+        .unwrap(),
+        Claimed::Yes
+    );
+    h.d.adopt(vec![(app.space, app.spec("h2"))]).await.unwrap();
+    h.settle().await;
+    assert!(
+        h.instances(app.space).iter().any(|i| i.id == instance),
+        "the earlier instance was adopted"
+    );
+    // The next claim is not answered, so only the comparison acts.
+    places.claims(Claims::Fail);
+    h.d.compare_places().await.unwrap();
+    assert_eq!(
+        places.bound_of(app.space, anna.user),
+        Some(node.id.clone()),
+        "the row of the user was freed under a running instance"
+    );
+}
+
+/// [C155(3)] An instance started for a user is never asked about: the
+/// question whether an idle instance may be stopped, and the reclaim that
+/// can answer stale after it, are made for instances of the scaler, which
+/// are of no user. An idle instance of a user ends with its place and its
+/// row given back together.
+#[tokio::test]
+async fn an_idle_instance_of_a_user_is_not_asked_about_and_frees_its_row_with_its_place() {
+    let places = Places::default();
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    let app = per_user(4);
+    wanted(&h, &app, "h1").await;
+    let anna = Person::new("anna");
+    let waiting = asking_for(&h, &app, &anna);
+    h.run(secs(2)).await;
+    let Acquired::Granted(lease) = waiting.await.unwrap() else {
+        panic!("the user's instance was not started");
+    };
+    drop(lease);
+    h.run(secs(30)).await;
+    assert_eq!(
+        count(&places, |asked| matches!(asked, Asked::Shrink { .. })),
+        0
+    );
+    assert_eq!(places.of(&node.id, app.space), 0);
+    assert_eq!(places.bound_of(app.space, anna.user), None);
+}
+
 /// [C139(2)] The claim that asks again for the place of an instance that
 /// took work is refused: the maximum is the cluster's, so the instance is
 /// stopped, with the cause `over_limit` and the event `space.over_limit`.
@@ -1156,12 +1248,17 @@ async fn a_rejoin_that_finds_the_row_on_another_node_stops_its_own_instance() {
     let compared = h.d.compare_places().await.unwrap();
     h.settle().await;
     assert_eq!(compared.stopped, vec![instance.clone()]);
-    let over = h.events.of("space.over_limit");
+    let over = h.events.of("space.user_elsewhere");
     assert_eq!(over.len(), 1);
+    assert_eq!(
+        h.events.count("space.over_limit"),
+        0,
+        "[52c2 L6] not over the limit"
+    );
     assert_eq!(over[0].detail["instances"][0], instance.as_str());
     assert_eq!(
         h.events.last_cause("instance.stopping").as_deref(),
-        Some("over_limit")
+        Some("session_elsewhere")
     );
     // The stopped instance had no place to give back, and the row of the
     // other node is left as it is.
@@ -1444,4 +1541,272 @@ async fn a_place_stamped_anew_stays_under_the_maximum() {
         "the busy instance was kept"
     );
     drop(busy);
+}
+
+/// [C155(1)] When the store moves fewer places than were asked, what stays
+/// behind is divided over the instances that hold a place and the
+/// give-backs still queued at the old number: a give-back queued frees one
+/// of the places that stay behind, so no instance is stopped for it.
+#[tokio::test]
+async fn a_queued_give_back_frees_a_place_that_stayed_at_the_old_number() {
+    let places = Places::default();
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    let app = service(2);
+    wanted(&h, &app, "h1").await;
+    let first = asking(&h, &app);
+    h.run(secs(1)).await;
+    let Acquired::Granted(busy) = first.await.unwrap() else {
+        panic!("the first instance was not started");
+    };
+    let second = asking(&h, &app);
+    h.run(secs(1)).await;
+    let Acquired::Granted(idle) = second.await.unwrap() else {
+        panic!("the second instance was not started");
+    };
+    let (kept, ended) = (busy.instance_id().clone(), idle.instance_id().clone());
+    drop(idle);
+    assert_eq!(places.of(&node.id, app.space), 2);
+    assert_eq!(places.raise(app.space), 1);
+    let other = places.node(std::sync::Arc::new(|| 0));
+    other
+        .claim(
+            app.space,
+            app.version,
+            1,
+            limits(2, 0),
+            ClaimReason::Demand,
+            None,
+        )
+        .await
+        .unwrap();
+    // The store does not answer for a while: the stamp anew is asked, and
+    // the idle instance ends, so its give-back is queued behind it.
+    places.answer(Answers::Held);
+    let spin = || async {
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+    };
+    let mut spec = app.spec("h1");
+    spec.wanted = 1;
+    let change = h.d.set_spec(app.space, spec, Gate::ReadyFirst);
+    spin().await;
+    h.d.stop_instance(app.space, &ended).unwrap();
+    spin().await;
+    assert_eq!(h.d.backs_owed(app.space), 1);
+    places.release();
+    spin().await;
+    change.wait().await.unwrap();
+    h.run(secs(4)).await;
+    assert_eq!(
+        count(&places, |asked| *asked
+            == Asked::Restamp {
+                from: 0,
+                to: 1,
+                answer: true,
+                left: 1
+            }),
+        1,
+        "the stamp anew did not leave a place behind"
+    );
+    assert_eq!(h.events.count("space.over_limit"), 0);
+    assert_eq!(
+        h.in_state(app.space, InstanceState::Ready),
+        vec![kept],
+        "the busy instance was stopped for a place that was given back"
+    );
+    drop(busy);
+}
+
+/// [C144 L9] An instance that is starting counts for its slots in what the
+/// node publishes, so that the other nodes do not add one each for the
+/// same `spare_slots` while it starts.
+#[tokio::test]
+async fn a_starting_instance_counts_for_its_slots_in_what_the_node_publishes() {
+    let places = Places::default();
+    let h = Hub::new();
+    let _node = h.join(&places, None);
+    let app = service(4);
+    wanted(&h, &app, "h1").await;
+    h.fake.push_behaviour(Behaviour::ReadyAfterProbes(5));
+    let waiting = asking(&h, &app);
+    h.run(Duration::from_millis(300)).await;
+    assert_eq!(h.in_state(app.space, InstanceState::Starting).len(), 1);
+    let published = h.d.published_spaces();
+    assert_eq!(published.len(), 1);
+    assert_eq!(
+        published[0].free_slots, 1,
+        "the starting instance's slot is not counted"
+    );
+    waiting.abort();
+}
+
+/// [52c1b-fix L5] A reclaim refused for another reason than room is told
+/// from one refused as full: held by another member is `space_elsewhere`
+/// with the event `space.held_elsewhere`, and a user's row elsewhere is
+/// `session_elsewhere`; only `Full` is over the limit.
+#[tokio::test]
+async fn a_refused_reclaim_is_told_apart_by_its_kind() {
+    for (claims, cause, event) in [
+        (Claims::Held, "space_elsewhere", "space.held_elsewhere"),
+        (
+            Claims::UserElsewhere,
+            "session_elsewhere",
+            "space.user_elsewhere",
+        ),
+        (Claims::Full, "over_limit", "space.over_limit"),
+    ] {
+        let (_places, h, _node, _app, _instance) = kept_by_a_visitor_then(claims).await;
+        h.settle().await;
+        assert_eq!(h.events.of(event).len(), 1, "{claims:?}");
+        assert_eq!(
+            h.events.last_cause("instance.stopping").as_deref(),
+            Some(cause),
+            "{claims:?}"
+        );
+        for other in [
+            "space.over_limit",
+            "space.held_elsewhere",
+            "space.user_elsewhere",
+        ] {
+            if other != event {
+                assert_eq!(h.events.count(other), 0, "{claims:?} {other}");
+            }
+        }
+    }
+}
+
+/// [C98] A visitor's start refused because another member holds the space
+/// is answered `node.space_elsewhere` with the holder's name, and does not
+/// pause the space as a crash would.
+#[tokio::test]
+async fn a_start_refused_as_held_is_answered_with_the_holder() {
+    let places = Places::default();
+    let h = Hub::new();
+    let _node = h.join(&places, None);
+    let app = service(4);
+    wanted(&h, &app, "h1").await;
+    places.claims(Claims::Held);
+    let waiting = asking(&h, &app);
+    h.run(secs(3)).await;
+    let refused = waiting.await.unwrap();
+    let Acquired::AtCapacity(refusal) = refused else {
+        panic!("the visitor was not refused");
+    };
+    assert_eq!(refusal.code, ErrorCode::NodeSpaceElsewhere);
+    assert_eq!(refusal.holder.as_deref(), Some("name-of-the-holder"));
+    assert_eq!(h.events.count("instance.crashed"), 0);
+}
+
+/// [C75] A start refused because another node holds the space stops what
+/// this node still runs of it, and the event says why; the instance that
+/// was refused never ran.
+#[tokio::test]
+async fn a_start_refused_as_held_stops_what_the_node_still_runs_of_the_space() {
+    let places = Places::default();
+    let h = Hub::new();
+    let _node = h.join(&places, None);
+    let app = service(4);
+    wanted(&h, &app, "h1").await;
+    // One visitor keeps the one slot of the one instance there is.
+    let first = asking(&h, &app);
+    h.run(secs(3)).await;
+    let Acquired::Granted(lease) = first.await.unwrap() else {
+        panic!("the first visitor got no slot");
+    };
+    assert_eq!(h.in_state(app.space, InstanceState::Ready).len(), 1);
+    // Another node now holds the space; the next visitor needs a start.
+    places.claims(Claims::Held);
+    let second = asking(&h, &app);
+    h.run(secs(3)).await;
+    let Acquired::AtCapacity(refusal) = second.await.unwrap() else {
+        panic!("the second visitor was not refused");
+    };
+    assert_eq!(refusal.code, ErrorCode::NodeSpaceElsewhere);
+    h.settle().await;
+    assert_eq!(h.events.of("space.held_elsewhere").len(), 1);
+    assert_eq!(
+        h.events.last_cause("instance.stopping").as_deref(),
+        Some("space_elsewhere")
+    );
+    drop(lease);
+}
+
+/// A page request of a space kept on one node.
+fn asking_a_page(h: &Hub, app: &App) -> JoinHandle<Acquired> {
+    let (d, space) = (h.d.clone(), app.space);
+    tokio::spawn(async move { d.acquire(space, Request::page()).await })
+}
+
+/// [C158(2)] A page request at a node that has no recent answer for a
+/// space kept on one node waits for the claim's answer: when another node
+/// holds the space, the first request is told so, and not answered with
+/// the starting page; a space that is not kept on one node gets the
+/// starting page at once.
+#[tokio::test]
+async fn the_first_page_of_a_one_node_space_waits_for_the_claim() {
+    let one = || {
+        service(4).tune(|s| {
+            s.capacity.nodes = Some(openseat_types::settings::Nodes::One);
+        })
+    };
+    let places = Places::default();
+    let h = Hub::new();
+    let _node = h.join(&places, None);
+    let app = one();
+    wanted(&h, &app, "h1").await;
+    places.claims(Claims::Held);
+    let page = asking_a_page(&h, &app);
+    h.run(secs(3)).await;
+    let Acquired::AtCapacity(refusal) = page.await.unwrap() else {
+        panic!("the first page was not told who holds the space");
+    };
+    assert_eq!(refusal.code, ErrorCode::NodeSpaceElsewhere);
+    assert_eq!(refusal.holder.as_deref(), Some("name-of-the-holder"));
+    // Within the belief of the answer, the next page is told at once; after
+    // it, the claim is asked again and the page waits for that answer too.
+    for pause in [1, 5, 5] {
+        h.run(secs(pause)).await;
+        let page = asking_a_page(&h, &app);
+        h.run(secs(3)).await;
+        let Acquired::AtCapacity(refusal) = page.await.unwrap() else {
+            panic!("a later page was not told who holds the space (after {pause} s)");
+        };
+        assert_eq!(refusal.code, ErrorCode::NodeSpaceElsewhere);
+    }
+
+    // Not kept on one node: the starting page, at once.
+    let places = Places::default();
+    let h = Hub::new();
+    let _node = h.join(&places, None);
+    let app = service(4);
+    wanted(&h, &app, "h1").await;
+    places.claims(Claims::Held);
+    let page = asking_a_page(&h, &app);
+    h.run(secs(3)).await;
+    assert!(matches!(page.await.unwrap(), Acquired::Wait(_)));
+}
+
+/// [C158(2), C159] A first page waits only for a claim that is in flight:
+/// where the claim is granted (this node holds the space) the page gets
+/// the starting page at once, and not after the full second.
+#[tokio::test]
+async fn the_first_page_of_the_holder_does_not_wait_the_second() {
+    let places = Places::default();
+    let h = Hub::new();
+    let _node = h.join(&places, None);
+    let app = service(4).tune(|s| {
+        s.capacity.nodes = Some(openseat_types::settings::Nodes::One);
+    });
+    wanted(&h, &app, "h1").await;
+    let page = asking_a_page(&h, &app);
+    for _ in 0..10 {
+        h.advance(Duration::from_millis(40)).await;
+    }
+    assert!(
+        page.is_finished(),
+        "the holder's first page waited for a claim that was granted"
+    );
+    assert!(!matches!(page.await.unwrap(), Acquired::AtCapacity(_)));
 }
