@@ -31,7 +31,8 @@ use openseat_auth::admin::UserChange;
 use openseat_auth::proof::ReviewProof;
 use openseat_store::model::Review as Row;
 use openseat_store::repo::{
-    AccessRepo, BackendRepo, GroupRepo, IntegrationRepo, ReviewRepo, SpaceRepo, UserRepo,
+    AccessRepo, BackendRepo, GroupRepo, IntegrationRepo, ReviewRepo, SessionRepo, SpaceRepo,
+    UserRepo,
 };
 use openseat_types::api::Timestamp;
 use openseat_types::api::access::AccessRule;
@@ -3293,6 +3294,53 @@ pub async fn perform(
                 0,
             )
         })?;
+    // An administrator reaches a space that is not theirs only within fifteen
+    // minutes of a sign-in by proof (DB-25 (3)); the time may have run out
+    // between preparing the review and agreeing to it. After that they have
+    // no more than their own account has.
+    {
+        let subject = person.subject();
+        if rules::may_administer(&subject) {
+            let now = app.now();
+            let fresh = app
+                .store
+                .session(row.session_id)
+                .await
+                .map_err(|e| stopped(e.into(), 0))?
+                .and_then(|s| s.signed_in_at)
+                .is_some_and(|at| {
+                    at <= now + 60_000 && now - at <= openseat_auth::dashboard::FRESH_SIGN_IN
+                });
+            if !fresh {
+                let plain = rules::without_admin_role(&subject);
+                let stored_rules = app
+                    .store
+                    .list_access_rules(space.id)
+                    .await
+                    .map_err(|e| stopped(e.into(), 0))?;
+                let access = rules::SpaceAccess::of(&space, &stored_rules);
+                let owner_only = stored
+                    .iter()
+                    .any(|c| matches!(c, Stored::NotifyClear { .. }));
+                let allowed = if owner_only {
+                    rules::may_manage_access(&plain, &access)
+                } else {
+                    rules::may_deploy(&plain, &access)
+                };
+                if !allowed {
+                    return Err(stopped(
+                        Error::new(
+                            ErrorCode::AuthFreshSigninRequired,
+                            "An administrator reaches a space that is not their own only after a \
+                             sign-in within the last 15 minutes. Sign in again and prepare the \
+                             change again. Nothing was changed.",
+                        ),
+                        0,
+                    ));
+                }
+            }
+        }
+    }
     // The secrets it touches are as they were when the review was shown.
     let names: Vec<String> = app
         .store
@@ -3387,15 +3435,19 @@ pub async fn perform(
                     .map_err(|e| stopped(error_of(e), 0))?,
             ),
             Stored::NotifyClear { host, revision, .. } => {
-                let now = app.deployer.notify_settings(space.id).await;
-                if !now.is_ok_and(|n| n.host == *host && n.revision == *revision) {
-                    return Err(stopped(
-                        changed(&format!(
-                            "The notification of the space {}",
-                            visible(&row.space_name)
-                        )),
-                        0,
-                    ));
+                let moved = || {
+                    changed(&format!(
+                        "The notification of the space {}",
+                        visible(&row.space_name)
+                    ))
+                };
+                match app.deployer.notify_settings(space.id).await {
+                    Ok(n) if n.host == *host && n.revision == *revision => {}
+                    Ok(_) => return Err(stopped(moved(), 0)),
+                    Err(e) if e.code == ErrorCode::NotifyNotSet => {
+                        return Err(stopped(moved(), 0));
+                    }
+                    Err(e) => return Err(stopped(e, 0)),
                 }
                 continue;
             }
@@ -3708,10 +3760,25 @@ pub async fn perform(
                     error
                 }
             }),
-            Stored::NotifyClear { .. } => {
-                super::notify::delete(State(app.clone()), caller(), Path(row.space_name.clone()))
+            // Compared and deleted in one transaction, on the revision shown:
+            // a change between the check above and here is not cleared.
+            Stored::NotifyClear { revision, .. } => {
+                super::notify::delete_at(app, &caller(), &row.space_name, Some(revision))
                     .await
-                    .map_err(error_of)
+                    .map_err(|error| {
+                        let error = error_of(error);
+                        if matches!(
+                            error.code,
+                            ErrorCode::ConflictRevision | ErrorCode::NotifyNotSet
+                        ) {
+                            changed(&format!(
+                                "The notification of the space {}",
+                                visible(&row.space_name)
+                            ))
+                        } else {
+                            error
+                        }
+                    })
             }
             Stored::DeleteSpace => {
                 super::spaces::delete(State(app.clone()), caller(), Path(row.space_name.clone()))

@@ -2467,7 +2467,12 @@ impl World {
     /// Alice sets the notification of `nightly` with her own token, as the
     /// command line does (`PUT` with the revision just read).
     fn set_notify(&self, on: &str) -> Value {
-        let path = "/api/v1/spaces/nightly/notify";
+        self.set_notify_of("nightly", on)
+    }
+
+    fn set_notify_of(&self, space: &str, on: &str) -> Value {
+        let path = format!("/api/v1/spaces/{space}/notify");
+        let path = path.as_str();
         let read = self.api_of("GET", path, None);
         let revision = if read.status == 200 {
             read.json()["revision"].to_string()
@@ -2650,4 +2655,158 @@ fn an_administrator_without_a_fresh_sign_in_cannot_prepare_the_clearing_of_anoth
     let fresh = token_of(&w.hub, &w.hub.admin_person().cookie);
     let reply = call(&w.hub, "POST", "/api/v1/reviews", &fresh, Some(&body));
     assert_eq!(reply.status, 201, "{}", reply.text());
+}
+
+#[test]
+fn a_notification_changed_between_the_check_and_the_clearing_is_not_cleared() {
+    use openseat_store::repo::SpaceRepo;
+    use openseat_types::api::hooks::NotifyOn;
+    let w = world_with_extra(NOTIFY_ON);
+    add_job_with(&w, "racing", None);
+    w.set_notify_of("racing", "failure");
+    let id = w.prepared_for("racing", json!([{ "kind": "notify_clear" }]));
+    // Another hand changes the notification after the agreement's own check
+    // has passed and before the deletion: the deletion is made on the
+    // revision the review showed, in the store's one transaction.
+    let app = w.hub.app.clone();
+    let step: openseat_hub::api::notify::Step = Box::new(move || {
+        let app = app.clone();
+        Box::pin(async move {
+            let space = app.store.space_by_name("racing").await.unwrap().unwrap();
+            let shown = app.deployer.notify_settings(space.id).await.unwrap();
+            let address = app
+                .notifications
+                .as_ref()
+                .unwrap()
+                .check(NOTIFY_URL)
+                .await
+                .unwrap();
+            app.deployer
+                .set_notify(
+                    &space,
+                    space.owner_id,
+                    shown.revision,
+                    &address,
+                    NotifyOn::Always,
+                )
+                .await
+                .unwrap();
+        })
+    });
+    *openseat_hub::api::notify::BEFORE_CLEAR.lock().unwrap() = Some(("racing".to_owned(), step));
+    let done = agree(&w.hub, &w.alice.cookie, &id);
+    assert_eq!(done.status, 409, "{}", done.text());
+    assert_eq!(w.review(&id).json()["error"], "review.object_changed");
+    let shown = w.api_of("GET", "/api/v1/spaces/racing/notify", None);
+    assert_eq!(shown.status, 200, "{}", shown.text());
+    assert_eq!(shown.json()["on"], "always");
+    // The store itself refuses a stale revision and keeps the notification.
+    let space = w.hub.runtime.block_on(async {
+        w.hub
+            .app
+            .store
+            .space_by_name("racing")
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    let stale = w.hub.runtime.block_on(w.hub.app.deployer.clear_notify(
+        space.id,
+        space.owner_id,
+        Some(1),
+    ));
+    assert_eq!(
+        stale.unwrap_err().code,
+        openseat_types::ErrorCode::ConflictRevision
+    );
+    assert_eq!(
+        w.api_of("GET", "/api/v1/spaces/racing/notify", None).status,
+        200
+    );
+}
+
+#[test]
+fn an_owner_who_is_none_when_the_clearing_is_agreed_to_clears_nothing() {
+    use openseat_store::repo::{SpaceRepo, UserRepo};
+    let w = world_with_extra(NOTIFY_ON);
+    w.set_notify("failure");
+    let id = w.prepared_for("nightly", json!([{ "kind": "notify_clear" }]));
+    // Ownership moves to another account meanwhile.
+    w.hub.person("bob", "publisher");
+    w.hub.runtime.block_on(async {
+        let store = &w.hub.app.store;
+        let mut space = store.space_by_name("nightly").await.unwrap().unwrap();
+        space.owner_id = store.user_by_name("bob").await.unwrap().unwrap().id;
+        store.update_space(&space).await.unwrap();
+    });
+    let done = agree(&w.hub, &w.alice.cookie, &id);
+    assert!(
+        done.status == 403 || done.status == 404 || done.status == 409,
+        "{} {}",
+        done.status,
+        done.text()
+    );
+    assert_ne!(
+        w.review(&id).json()["state"],
+        "done",
+        "{}",
+        w.review(&id).text()
+    );
+    assert_eq!(w.events_of_nightly("notify.cleared"), 0);
+}
+
+/// A session of `name` whose sign-in was proved `age_ms` ago.
+fn proved_cookie(hub: &PlainHub, name: &str, age_ms: i64) -> String {
+    use openseat_auth::session::CookieKind;
+    use openseat_store::model::Session;
+    use openseat_store::repo::UserRepo;
+    use openseat_types::id::SessionId;
+    let value = "p".repeat(43);
+    hub.runtime.block_on(async {
+        let user = hub.app.store.user_by_name(name).await.unwrap().unwrap();
+        let now = hub.app.now();
+        let session = Session {
+            id: SessionId::new(),
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            user_id: user.id,
+            value_hash: openseat_secrets::token_hash(&value),
+            expires_at: now + 3_600_000,
+            last_seen_at: now,
+            signed_in_at: Some(now - age_ms),
+            not_after: None,
+        };
+        hub.app.store.insert_session(&session).await.unwrap();
+        let cookie = hub
+            .app
+            .auth
+            .cookies()
+            .set(CookieKind::Session, &value, false)
+            .unwrap();
+        cookie.split(';').next().unwrap().to_owned()
+    })
+}
+
+#[test]
+fn an_administrator_whose_fifteen_minutes_ran_out_before_agreeing_clears_nothing() {
+    let w = world_with_extra(NOTIFY_ON);
+    w.set_notify("failure");
+    // Proved 14 minutes 58 seconds ago: fresh when prepared, not when agreed to.
+    let cookie = proved_cookie(&w.hub, "admin", 15 * 60_000 - 2_000);
+    let token = token_of(&w.hub, &cookie);
+    let body = json!({ "space": "nightly", "return_to": "/",
+                       "changes": [{ "kind": "notify_clear" }] });
+    let reply = call(&w.hub, "POST", "/api/v1/reviews", &token, Some(&body));
+    assert_eq!(reply.status, 201, "{}", reply.text());
+    let id = reply.json()["id"].as_str().unwrap().to_owned();
+    std::thread::sleep(std::time::Duration::from_millis(3_000));
+    let done = agree(&w.hub, &cookie, &id);
+    assert_ne!(done.status, 303, "{}", done.text());
+    assert_eq!(
+        w.api_of("GET", "/api/v1/spaces/nightly/notify", None)
+            .status,
+        200
+    );
+    assert_eq!(w.events_of_nightly("notify.cleared"), 0);
 }

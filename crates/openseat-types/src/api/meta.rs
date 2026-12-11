@@ -111,7 +111,8 @@ pub struct Meta {
     /// or in another mode, sends none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_host: Option<String>,
-    /// Names of optional features that are enabled. Empty in stage 1.
+    /// Names of optional features that are enabled: `notifications` when
+    /// `notifications.enabled` is set. Empty when none is.
     pub features: Vec<String>,
     /// What the server accepts, so that a client can refuse a bundle
     /// before uploading it. A server older than this field sends none.
