@@ -649,6 +649,7 @@ impl BackendSlots {
             code,
             message,
             retry_after: BACKEND_RETRY,
+            holder: None,
         })
     }
 }

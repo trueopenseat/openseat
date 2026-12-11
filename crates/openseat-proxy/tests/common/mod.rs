@@ -520,6 +520,7 @@ impl Slots for StubSlots {
                 Plan::Refuse(code) => Grant::Refused(Refusal {
                     code,
                     message: "The space has no free slot. Try again shortly.".to_owned(),
+                    holder: None,
                     retry_after: Duration::from_secs(10),
                 }),
             }
