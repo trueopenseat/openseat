@@ -117,7 +117,15 @@ pub async fn end(
         Err(e) => Err(e),
     };
     match result {
-        Ok(()) if Some(id) == p.session => signin(),
+        Ok(()) if Some(id) == p.session => {
+            let known = super::signin::known_update(&app, &ctx, &headers, p.user.id).await;
+            super::signin::signed_out(
+                &app,
+                &ctx,
+                known,
+                "/auth/signin?return=%2Fauth%2Faccount%2Fsessions",
+            )
+        }
         Ok(()) => redirect(StatusCode::SEE_OTHER, SESSIONS_ROUTE),
         Err(e) => render(&app, &ctx, &p, status_of(e.code), Note::Error(&e.message)).await,
     }

@@ -466,6 +466,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .delete_tokens_of_user(user)
             .await
             .map_err(db)?;
+        // An approval made with the old password is a credential not yet
+        // collected.
+        self.end_unclaimed_approvals(user).await?;
         self.end_sessions(user, keep).await
     }
 

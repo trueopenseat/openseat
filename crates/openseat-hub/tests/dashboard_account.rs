@@ -876,6 +876,40 @@ fn sessions_page_ends_one_and_all_the_others_under_the_form_token() {
     );
     assert_eq!(out.status, 303);
     assert_eq!(alive(&mut here), 303);
+
+    // It clears the cookies as the sign-out does: the session cookie is
+    // emptied and the known-browser cookie is dealt with alike.
+    let mut a = w.sign_in("pat");
+    let mut b = w.sign_in("pat");
+    let page = w
+        .browse(&mut a, "GET", "/auth/account/sessions", None)
+        .text();
+    let ended = w.browse(
+        &mut a,
+        "POST",
+        &own_end_action(&page),
+        Some(&format!("form_token={}", form_token(&page))),
+    );
+    let plain = w.browse(&mut b, "POST", "/auth/signout", Some(""));
+    let names = |r: &Reply| {
+        let mut n: Vec<(String, bool)> = r
+            .set_cookies()
+            .into_iter()
+            .map(|c| {
+                let (name, value) = c.split_once('=').unwrap();
+                (name.to_owned(), value.is_empty())
+            })
+            .collect();
+        n.sort();
+        n
+    };
+    assert_eq!(ended.status, 303);
+    assert!(
+        names(&ended)
+            .iter()
+            .any(|(n, empty)| n.contains("session") && *empty)
+    );
+    assert_eq!(names(&ended), names(&plain));
 }
 
 #[test]

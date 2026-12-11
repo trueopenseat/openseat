@@ -105,10 +105,15 @@ When it is changed:
 *   you stay signed in in this browser;
 *   every other browser sign-in of yours ends;
 *   **every API token of yours is revoked**, the one the command line uses
-    too. Run `openseat login` again where you used one.
+    too. Run `openseat login` again where you used one;
+*   the approvals of `openseat login` that were made in a browser and that
+    the command line has not yet collected end too, so a sign-in approved
+    with the old password gives no token afterwards.
 
 The page also has **Sign out everywhere else**. It ends every other browser
-sign-in of yours and keeps this one. It does not touch your tokens.
+sign-in of yours and keeps this one. It ends the approvals of
+`openseat login` that were made in a browser and not yet collected, as the
+sessions page does (below). It does not touch your tokens.
 
 ## The sessions page
 
@@ -134,9 +139,7 @@ Ending sessions also ends:
 *   the approvals of `openseat login` that you made in a browser and that
     the command line has not yet collected. The Hub does not record which
     of your sessions made an approval, so all of yours that wait go, and
-    the command line asks again;
-*   the dashboard's tokens bound to the ended session, when the dashboard
-    has them (they stop with the session).
+    the command line asks again.
 
 Your API tokens and your tokens for Posit Connect's clients stay. They are
 credentials of their own: list and end them on the tokens pages.

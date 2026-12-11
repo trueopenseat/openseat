@@ -21,7 +21,9 @@ See the status and the known limitations in the [README](./README.md).
   the changing pages that the same-origin guard tests (DB-22).
 - Ending sessions also deletes the user's approved device codes that were
   not yet collected; API and Connect tokens stay. "Sign out everywhere
-  else" does the same. New store methods `sessions_of_user` and
+  else" does the same, and so does a change or reset of the password
+  (an approval made with the old password gives no token after it).
+  New store methods `sessions_of_user` and
   `delete_approved_device_codes_of_user`, on both databases.
 
 ### Piece 5.2b2 of stage 5: claims on environments

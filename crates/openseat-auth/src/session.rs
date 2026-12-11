@@ -1085,6 +1085,34 @@ mod sessions_page_tests {
     }
 
     #[tokio::test]
+    async fn a_password_change_ends_the_unclaimed_approvals() {
+        let hub = hub().await;
+        let (here, _there, mine, theirs, _connect) = setup(&hub).await;
+        hub.auth
+            .change_password(
+                here.user.id,
+                crate::testing::PASSWORD,
+                "another long password",
+                here.session,
+                addr("192.0.2.1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(state_of(&hub, mine).await, None);
+        assert!(matches!(
+            hub.store
+                .poll_device_code("device-1", T0 + 2, 0)
+                .await
+                .unwrap(),
+            openseat_store::model::DevicePoll::Unknown
+        ));
+        assert_eq!(
+            state_of(&hub, theirs).await,
+            Some(DeviceCodeState::Approved)
+        );
+    }
+
+    #[tokio::test]
     async fn a_refused_end_changes_nothing() {
         let hub = hub().await;
         let (here, _there, mine, _theirs, _connect) = setup(&hub).await;
