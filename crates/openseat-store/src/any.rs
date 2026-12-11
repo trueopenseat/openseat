@@ -769,6 +769,7 @@ forward! {
         fn start_device_code(code: &DeviceCode, now: Millis, limit: DeviceStartLimit) -> StoreResult<DeviceStart>;
         fn decide_device_code(id: DeviceCodeId, user: UserId, approved_scopes: Option<&[String]>, signed_in_at: Option<Millis>, now: Millis) -> StoreResult<Option<DeviceCode>>;
         fn poll_device_code(device_code_hash: &str, now: Millis, min_interval: Millis) -> StoreResult<DevicePoll>;
+        fn delete_approved_device_codes_of_user(user: UserId) -> StoreResult<u64>;
         fn delete_expired_device_codes(now: Millis) -> StoreResult<u64>;
     }
     TokenRepo {
@@ -790,6 +791,7 @@ forward! {
     SessionRepo {
         fn insert_session(session: &Session) -> StoreResult<()>;
         fn session(id: SessionId) -> StoreResult<Option<Session>>;
+        fn sessions_of_user(user: UserId) -> StoreResult<Vec<Session>>;
         fn session_by_hash(value_hash: &str) -> StoreResult<Option<Session>>;
         fn touch_session(id: SessionId, last_seen_at: Millis, expires_at: Millis) -> StoreResult<()>;
         fn delete_session(id: SessionId) -> StoreResult<()>;

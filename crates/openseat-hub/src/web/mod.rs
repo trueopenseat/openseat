@@ -12,6 +12,7 @@ pub mod host;
 pub mod password;
 pub mod provider;
 pub mod saml;
+pub mod sessions;
 pub mod signin;
 pub mod space;
 pub mod tokens;
@@ -79,6 +80,9 @@ pub fn routes() -> Router<Arc<App>> {
             password::SIGN_OUT_OTHERS_ROUTE,
             post(password::sign_out_others),
         )
+        .route(sessions::SESSIONS_ROUTE, get(sessions::show))
+        .route(sessions::END_ROUTE, post(sessions::end))
+        .route(sessions::END_OTHERS_ROUTE, post(sessions::end_others))
         .route(tokens::TOKENS_ROUTE, get(tokens::show).post(tokens::create))
         .route(tokens::REVOKE_ROUTE, post(tokens::revoke))
         .route(tokens::SIGN_IN_AGAIN_ROUTE, post(tokens::sign_in_again))

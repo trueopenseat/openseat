@@ -264,14 +264,7 @@ pub async fn sign_out(
         && let Some(session) = principal.session
     {
         let _ = app.auth.sign_out(session).await;
-        // This browser no longer counts as known to the account.
-        if let Some(value) = cookie_value(&app, &headers, CookieKind::Known, ctx.https) {
-            known = app
-                .auth
-                .known_after_sign_out(principal.user.id, value)
-                .await
-                .ok();
-        }
+        known = known_update(&app, &ctx, &headers, principal.user.id).await;
     }
     // `?return=` brings the person back to a page after signing in again.
     let to = match query.return_to.as_deref() {
@@ -281,7 +274,24 @@ pub async fn sign_out(
         ),
         None => SIGNIN_PATH.to_owned(),
     };
-    let mut response = redirect(StatusCode::SEE_OTHER, &to);
+    signed_out(&app, &ctx, known, &to)
+}
+
+/// This browser no longer counts as known to the account.
+pub(super) async fn known_update(
+    app: &App,
+    ctx: &Ctx,
+    headers: &HeaderMap,
+    user: openseat_types::id::UserId,
+) -> Option<KnownCookie> {
+    let value = cookie_value(app, headers, CookieKind::Known, ctx.https)?;
+    app.auth.known_after_sign_out(user, value).await.ok()
+}
+
+/// The redirect of a sign-out: the session cookie cleared and the known
+/// cookie updated.
+pub(super) fn signed_out(app: &App, ctx: &Ctx, known: Option<KnownCookie>, to: &str) -> Response {
+    let mut response = redirect(StatusCode::SEE_OTHER, to);
     if let Some(cookie) = app
         .auth
         .cookies()

@@ -464,6 +464,14 @@ pub trait ProviderRepo: Send + Sync {
         now: Millis,
         min_interval: Millis,
     ) -> impl Future<Output = StoreResult<DevicePoll>> + Send;
+    /// Deletes the codes of `user` that were approved and not yet taken by
+    /// a poll: an approval that has not become a token. Pending codes
+    /// have no user, and a used code has become a token already. Returns
+    /// how many.
+    fn delete_approved_device_codes_of_user(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
     /// Deletes device codes that expired at or before `now`. Returns how
     /// many.
     fn delete_expired_device_codes(
@@ -544,6 +552,11 @@ pub trait TokenRepo: Send + Sync {
 pub trait SessionRepo: Send + Sync {
     fn insert_session(&self, session: &Session) -> impl Future<Output = StoreResult<()>> + Send;
     fn session(&self, id: SessionId) -> impl Future<Output = StoreResult<Option<Session>>> + Send;
+    /// Lists this user's sessions, newest first, with a stable id tie-breaker.
+    fn sessions_of_user(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = StoreResult<Vec<Session>>> + Send;
     fn session_by_hash(
         &self,
         value_hash: &str,
