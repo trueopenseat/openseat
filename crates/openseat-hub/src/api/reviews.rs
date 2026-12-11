@@ -1856,6 +1856,10 @@ mod tests {
                 "types::rebuilds::CANCEL",
                 none("an administrator's change of the Hub"),
             ),
+            (
+                "types::nodes::CONFIRM",
+                none("an administrator's change of the Hub"),
+            ),
             ("t_mail::PUT", none("an administrator's change of the Hub")),
             (
                 "t_mail::ME",
