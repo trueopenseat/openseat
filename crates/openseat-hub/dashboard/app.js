@@ -2050,7 +2050,7 @@ function usersTable(rows, at, message) {
 }
 function userActions(user, at, message) {
     if (user.name === signedInName) {
-        return h("span", null, "Your account");
+        return h("span", null, "Your account. Another administrator disables, demotes or deletes it.");
     }
     const button = (label, change) => on(h("button", { type: "button", "aria-label": label + " " + visible(cut(user.name, 60)) }, label), {
         click: () => {

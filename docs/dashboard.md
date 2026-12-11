@@ -161,8 +161,12 @@ groups ...`.
 make a review: a role (`Make administrator`, `Make publisher`, `Make viewer`,
 for the roles the user does not have), `Disable` or `Enable`, `Reset password`.
 **Create a user** takes a name, an optional email and a role. The buttons are
-not drawn for the administrator's own account (a person is not locked out from
-here: the command line does that).
+not drawn for the administrator's own account: its row says "Your account.
+Another administrator disables, demotes or deletes it." An administrator cannot
+disable, demote or delete their own account, whoever else is an administrator;
+the Hub refuses it with `409` `user.self_lockout`, for a review when it is
+prepared and again when it is agreed to. Resetting one's own password is not
+affected.
 
 **Groups.** The list with members. A group is created with members, members are
 taken off one by one or added by name, and a group is deleted. A group of a

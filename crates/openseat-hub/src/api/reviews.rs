@@ -1838,6 +1838,7 @@ async fn create_admin(
             }
             app.auth
                 .check_user_change(
+                    &caller.p,
                     user.id,
                     &UserChange {
                         email: None,
@@ -1871,6 +1872,7 @@ async fn create_admin(
             }
             app.auth
                 .check_user_change(
+                    &caller.p,
                     user.id,
                     &UserChange {
                         email: None,

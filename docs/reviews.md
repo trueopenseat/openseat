@@ -175,7 +175,9 @@ the administrator's reads); a person who is not an administrator gets
 `auth.forbidden`. The Hub refuses when the review is prepared what the route
 refuses: a name that is not valid or is taken (`conflict.name_taken`), a
 group named by a provider's `group_map`, a member who is no user, the
-demotion or disabling of the last administrator who can sign in, a group of a
+demotion or disabling of the last administrator who can sign in, the disabling
+or demotion of the person's own account (`409` `user.self_lockout`, also when it
+is agreed to), a group of a
 provider (its members are the provider's), and what changes nothing (a role
 the user has, enabling an enabled user, adding a member who is one, taking
 off one who is not). It also refuses a review that adds and removes one user.
